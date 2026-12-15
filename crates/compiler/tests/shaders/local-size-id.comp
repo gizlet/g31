@@ -1,0 +1,13 @@
+#version 310 es
+layout(local_size_x = 7, local_size_x_id = 5) in;
+layout(push_constant) uniform Params {
+    highp uint factor;
+    highp uint bias;
+} p;
+layout(set = 0, binding = 0, std430) writeonly buffer Result {
+    highp uint value[];
+} result;
+
+void main() {
+    result.value[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x * p.factor + p.bias;
+}

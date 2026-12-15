@@ -63,7 +63,7 @@ enum Kind<'a> {
         node: Option<usize>,
         spec: bool,
     },
-    Workgroup,
+    VectorConstant([u32; 3]),
     PushField(u32, u8),
     GlobalXPointer(u32),
     InvocationVector(u32),
@@ -122,7 +122,7 @@ impl Id<'_> {
                 }
                 d.non_readable = false;
             }
-            Kind::Workgroup => d.workgroup_size = false,
+            Kind::VectorConstant(_) => d.workgroup_size = false,
             Kind::Constant { spec: true, .. } => d.spec_id = None,
             _ => {}
         }
@@ -215,6 +215,38 @@ enum Phase {
     Done,
 }
 
+// Execution modes precede decorations and constant declarations. Keep
+// LocalSizeId references unresolved until the entire module is typed and
+// specialization values have replaced the original OpSpecConstant words.
+enum GroupSize {
+    Literal([u32; 3]),
+    Ids([u32; 3]),
+}
+
+impl GroupSize {
+    fn resolve(&self, ids: &[Id<'_>]) -> Option<[u32; 3]> {
+        let shape = match *self {
+            Self::Literal(literal) => literal,
+            Self::Ids(operands) => {
+                let mut shape = [0; 3];
+                for (dst, operand) in shape.iter_mut().zip(operands) {
+                    let Kind::Constant { ty, word, .. } = id(ids, operand)? else {
+                        return None;
+                    };
+                    // SPIR-V consumes the scalar as unsigned, independent
+                    // of the signedness of its OpTypeInt declaration.
+                    if !matches!(id(ids, ty)?, Kind::Scalar(Type::U32) | Kind::SignedIndex) {
+                        return None;
+                    }
+                    *dst = word;
+                }
+                shape
+            }
+        };
+        matches!(shape, [1..=64, 1, 1]).then_some(shape)
+    }
+}
+
 struct Parser<'a> {
     ids: Vec<Id<'a>>,
     nodes: Vec<Expr>,
@@ -224,7 +256,7 @@ struct Parser<'a> {
     // SSBO, push block and GlobalInvocationId input, respectively.
     variables: [Option<u32>; 3],
     version: u32,
-    local_size: [u32; 3],
+    local_size: GroupSize,
     indexed: bool,
     push_bytes: u32,
     output: Option<usize>,
@@ -259,7 +291,13 @@ impl<'a> Parser<'a> {
                 self.phase = LocalSize;
             }
             (LocalSize, 16, [n, 17, x @ 1..=64, 1, 1]) if *n == self.entry_id => {
-                self.local_size = [*x, 1, 1];
+                self.local_size = GroupSize::Literal([*x, 1, 1]);
+                self.phase = Decorations;
+            }
+            (LocalSize, 331, [n, 38, x, y, z])
+                if self.version >= 0x10200 && *n == self.entry_id =>
+            {
+                self.local_size = GroupSize::Ids([*x, *y, *z]);
                 self.phase = Decorations;
             }
             (Decorations, 71 | 72, _) => decorate(&mut self.ids, op, args)?,
@@ -462,14 +500,14 @@ impl<'a> Parser<'a> {
             (43 | 50, [ty, n, default]) => {
                 let spec = op == 50;
                 let mut word = *default;
-                if spec {
-                    let key = table.get(*n as usize)?.decorations.spec_id?;
-                    if let Some((_, value)) = specs.iter().find(|(k, _)| *k == key) {
-                        word = *value;
-                    }
+                if spec
+                    && let Some(key) = table.get(*n as usize)?.decorations.spec_id
+                    && let Some((_, value)) = specs.iter().find(|(k, _)| *k == key)
+                {
+                    word = *value;
                 }
                 let value = match id(table, *ty)? {
-                    SignedIndex if !spec => None,
+                    SignedIndex => None,
                     Scalar(t) => Some(self.push(Expr::Literal(t, word))?),
                     _ => return None,
                 };
@@ -483,17 +521,24 @@ impl<'a> Parser<'a> {
                     },
                 )
             }
-            (44, [ty, n, x, y, z]) => {
+            (44 | 51, [ty, n, x, y, z]) => {
                 let Vector3(t) = id(table, *ty)? else {
                     return None;
                 };
-                for (&v, expected) in [x, y, z].into_iter().zip(self.local_size) {
-                    if !matches!(id(table,v)?,Constant{ty:et,word,spec:false,..} if et==t && word==expected)
-                    {
+                let mut shape = [0; 3];
+                for (dst, &v) in shape.iter_mut().zip([x, y, z]) {
+                    let Constant {
+                        ty: et, word, spec, ..
+                    } = id(table, v)?
+                    else {
+                        return None;
+                    };
+                    if et != t || (op == 44 && spec) {
                         return None;
                     }
+                    *dst = word;
                 }
-                (*n, Workgroup)
+                (*n, VectorConstant(shape))
             }
             (59, [ptr, n, class]) => {
                 let Pointer(c, block) = id(table, *ptr)? else {
@@ -596,7 +641,7 @@ pub fn compile_spirv(
         entry_id: 0,
         variables: [None; 3],
         version,
-        local_size: [1; 3],
+        local_size: GroupSize::Literal([1; 3]),
         indexed: false,
         push_bytes: 0,
         output: None,
@@ -631,8 +676,16 @@ pub fn compile_spirv(
     {
         return Err(Entry);
     }
+    let local_size = parser.local_size.resolve(&parser.ids).ok_or(Layout)?;
+    // Require consistent effective dimensions when old glslang output
+    // also contains a WorkgroupSize composite. The same shape bounds all
+    // indexed writes and programs the job descriptor.
     if parser.indexed != vars[2].is_some()
-        || (!parser.indexed && parser.local_size != [1; 3])
+        || (!parser.indexed && local_size != [1; 3])
+        || parser.ids.iter().any(|id| {
+            id.decorations.workgroup_size
+                && matches!(id.kind, Kind::VectorConstant(words) if words != local_size)
+        })
         || parser
             .ids
             .iter()
@@ -664,7 +717,7 @@ pub fn compile_spirv(
         kernel: lower(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
         set: d.set.ok_or(Layout)?,
         binding: d.binding.ok_or(Layout)?,
-        local_size: parser.local_size,
+        local_size,
         push_bytes: parser.push_bytes,
     })
 }
