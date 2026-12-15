@@ -25,6 +25,7 @@ mod private;
 pub(crate) mod rendering;
 mod sampling;
 pub(crate) use pipeline::{Invocation, Recorded};
+pub(super) mod subgroup;
 pub(crate) mod swapchain;
 mod sync;
 mod template;
@@ -204,6 +205,8 @@ struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
     addresses: Option<Arc<address::Space>>,
+    size_control: bool,
+    full_subgroups: bool,
     memory_model: Option<&'static g31_abi::ComputeVisibility>,
     device_scope: bool,
     inline: bool,
@@ -300,6 +303,8 @@ impl Logical {
             sampled,
             private: private::State::default(),
             addresses: None,
+            size_control: false,
+            full_subgroups: false,
             memory_model: None,
             device_scope: false,
             inline: false,
@@ -415,6 +420,8 @@ pub(super) unsafe extern "system" fn open(
                     .ok_or(UNSUPPORTED)?,
             );
         }
+        logical.size_control = enabled.size_control;
+        logical.full_subgroups = enabled.full_subgroups;
         logical.device_scope = enabled.device_scope;
         logical.private = private::State::new(enabled.private_data, info)?;
         logical.inline = enabled.inline;

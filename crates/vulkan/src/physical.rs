@@ -246,8 +246,8 @@ unsafe extern "system" fn properties(
     let l = &mut out.limits;
     l.max_memory_allocation_count = super::device::address::LIMIT;
     l.max_compute_work_group_count = [65535, 1, 1];
-    l.max_compute_work_group_size = [64, 1, 1];
-    l.max_compute_work_group_invocations = 64;
+    l.max_compute_work_group_size = [crate::device::subgroup::MAX_LOCAL, 1, 1];
+    l.max_compute_work_group_invocations = crate::device::subgroup::MAX_LOCAL;
     l.max_bound_descriptor_sets = 8;
     l.max_per_stage_descriptor_uniform_buffers = 12;
     l.max_descriptor_set_uniform_buffers = 12;

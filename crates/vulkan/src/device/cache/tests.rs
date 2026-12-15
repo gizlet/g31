@@ -267,6 +267,7 @@ fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
             compute: &*(api.compute)(),
             graphics: Some(&*(api.graphics)()),
             address: api.compute_address(),
+            subgroups: api.compute_subgroup(),
             memory_model: api.compute_visibility(),
             device_scope: false,
             maintenance4: true,
@@ -313,6 +314,27 @@ fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
         assert!(!k.supported(compiler) && k.supported(full));
         assert!(matches!(k.build(full).unwrap().profile, Profile::Standard));
     }
+    let subgroup = key(spv!("subgroup-vmm"));
+    let without_basic = Compiler {
+        subgroups: None,
+        ..compiler
+    };
+    assert!(!subgroup.supported(disabled) && !subgroup.supported(without_basic));
+    assert!(subgroup.supported(compiler));
+    assert!(matches!(
+        subgroup.build(compiler).unwrap().profile,
+        Profile::Subgroup(_)
+    ));
+    let mut scoped_entries = Entries::default();
+    scoped_entries.insert(subgroup.clone(), fake()).unwrap();
+    let blob = scoped_entries.write(0x7003, 0, blob::MAX).unwrap();
+    let parsed = blob::parse(0x7003, 0, &blob).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(
+        parsed[0] == subgroup
+            && !parsed[0].supported(disabled)
+            && !parsed[0].supported(without_basic)
+    );
     let physical = [
         key(spv!("address-vmm-publish")),
         key(spv!("address-vmm-direct")),

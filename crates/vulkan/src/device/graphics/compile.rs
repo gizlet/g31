@@ -202,10 +202,8 @@ unsafe fn compile(
             if stage.s_type != Ty::PIPELINE_SHADER_STAGE_CREATE_INFO || stage.p_name.is_null() {
                 return Err(INVALID);
             }
-            if !stage.flags.is_empty()
-                || !stage.p_next.is_null()
-                || !stage.p_specialization_info.is_null()
-            {
+            subgroup::Launch::stage(request.logical, stage)?;
+            if !stage.p_specialization_info.is_null() {
                 return Err(UNSUPPORTED);
             }
             let i = match stage.stage {

@@ -1,4 +1,8 @@
-use super::*;
+//! Host coherent storage with independent binding and descriptor offsets.
+//! Verify untouched bytes on both sides of each shader-visible interval.
+use ash::vk::{self, BufferUsageFlags as Usage};
+
+pub(super) const GUARD: u32 = 0xc36a_9425;
 
 pub(super) struct Storage<'a> {
     d: &'a ash::Device,
@@ -79,20 +83,24 @@ impl<'a> Storage<'a> {
                 .copy_from_nonoverlapping(records.as_flattened().as_ptr(), records.len() * 4);
         })
     }
-    pub fn verify(&self, records: &[[u32; 4]]) {
+    pub fn inspect(&self, f: impl FnOnce(&[u32])) {
         let start = ((self.offset + self.base) / 4) as usize;
-        assert_eq!(records.len() * 16, self.size as usize);
+        let end = start + self.size as usize / 4;
         self.words(false, |p, n| {
             let all = unsafe { std::slice::from_raw_parts(p, n) };
             for (i, &got) in all.iter().enumerate() {
-                let want = i
-                    .checked_sub(start)
-                    .and_then(|j| records.as_flattened().get(j))
-                    .copied()
-                    .unwrap_or(GUARD);
-                assert_eq!(got, want, "visibility word {i}, storage starts at {start}");
+                if !(start..end).contains(&i) {
+                    assert_eq!(
+                        got, GUARD,
+                        "storage guard at word {i}, payload {start}..{end}"
+                    );
+                }
             }
+            f(&all[start..end])
         })
+    }
+    pub fn verify(&self, records: &[[u32; 4]]) {
+        self.inspect(|data| assert_eq!(data, records.as_flattened()))
     }
 }
 impl Drop for Storage<'_> {

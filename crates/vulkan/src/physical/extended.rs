@@ -1,6 +1,7 @@
 //! Core query forms and their promoted property blocks. The same heap and
 //! single hardware queue back both legacy and structured entry points.
 use super::*;
+use crate::device::subgroup::{MAX_GROUPS, SIZE};
 use std::ffi::c_void;
 
 pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
@@ -68,6 +69,9 @@ unsafe extern "system" fn properties2(
             match tag {
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => set!(
                     PhysicalDeviceVulkan11Properties,
+                    subgroup_size = SIZE,
+                    subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE,
+                    subgroup_supported_operations = vk::SubgroupFeatureFlags::BASIC,
                     max_per_set_descriptors = 25,
                     max_memory_allocation_size = limit
                 ),
@@ -114,6 +118,10 @@ unsafe extern "system" fn properties2(
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
                     set!(
                         PhysicalDeviceVulkan13Properties,
+                        min_subgroup_size = SIZE,
+                        max_subgroup_size = SIZE,
+                        max_compute_workgroup_subgroups = MAX_GROUPS,
+                        required_subgroup_size_stages = vk::ShaderStageFlags::COMPUTE,
                         max_buffer_size = limit,
                         max_inline_uniform_total_size = 1024,
                         max_inline_uniform_block_size = 256,
@@ -128,10 +136,21 @@ unsafe extern "system" fn properties2(
                     max_buffer_size = limit
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
-                    set!(PhysicalDeviceSubgroupProperties)
+                    set!(
+                        PhysicalDeviceSubgroupProperties,
+                        subgroup_size = SIZE,
+                        supported_stages = vk::ShaderStageFlags::COMPUTE,
+                        supported_operations = vk::SubgroupFeatureFlags::BASIC
+                    )
                 }
                 vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES => {
-                    set!(PhysicalDeviceSubgroupSizeControlProperties)
+                    set!(
+                        PhysicalDeviceSubgroupSizeControlProperties,
+                        min_subgroup_size = SIZE,
+                        max_subgroup_size = SIZE,
+                        max_compute_workgroup_subgroups = MAX_GROUPS,
+                        required_subgroup_size_stages = vk::ShaderStageFlags::COMPUTE
+                    )
                 }
                 vk::StructureType::PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES => {
                     set!(

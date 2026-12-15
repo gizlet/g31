@@ -23,6 +23,8 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) size_control: bool,
+    pub(super) full_subgroups: bool,
     pub(super) memory_model: bool,
     pub(super) device_scope: bool,
     pub(super) address: bool,
@@ -44,6 +46,8 @@ pub(super) struct Enabled {
 impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
+            "subgroupSizeControl" => Some(&mut self.size_control),
+            "computeFullSubgroups" => Some(&mut self.full_subgroups),
             "vulkanMemoryModel" => Some(&mut self.memory_model),
             "vulkanMemoryModelDeviceScope" => Some(&mut self.device_scope),
             "bufferDeviceAddress" => Some(&mut self.address),
@@ -228,6 +232,8 @@ mod tests {
                     data.payload[i] = vk::TRUE;
                     let mut expected = Enabled::default();
                     match *field {
+                        "subgroupSizeControl" => expected.size_control = true,
+                        "computeFullSubgroups" => expected.full_subgroups = true,
                         "vulkanMemoryModel" => expected.memory_model = true,
                         "vulkanMemoryModelDeviceScope" => expected.device_scope = true,
                         "bufferDeviceAddress" => expected.address = true,

@@ -3,8 +3,7 @@
 use super::*;
 use vk::{AccessFlags as Access, BufferUsageFlags as Usage, PipelineStageFlags as Stage};
 mod barrier;
-mod storage;
-use storage::Storage;
+use super::storage::{GUARD, Storage};
 
 pub(super) const LOCAL: u32 = 7;
 pub(super) const PARAMS: [u32; 3] = [0xffff_fffb, 0x1234_5678, 0xffff_ffc7];
@@ -17,7 +16,6 @@ pub(super) enum Variant {
 use Variant::*;
 pub(super) const CASES: [(u32, Variant); 3] =
     [(1, Optimized), (19, Unoptimized), (29, ExplicitBarrier)];
-pub(super) const GUARD: u32 = 0xc36a_9425;
 const TEST: &str = "device::tests::visibility::software_visibility_reference";
 
 fn module(producer: bool, device_scope: bool, variant: Variant) -> &'static [u8] {

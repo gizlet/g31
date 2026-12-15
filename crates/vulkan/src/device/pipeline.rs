@@ -10,6 +10,8 @@ pub(super) mod creation;
 #[cfg(test)]
 mod indexed;
 mod interface;
+#[cfg(test)]
+mod subgroup_tests;
 mod uniforms;
 #[cfg(test)]
 mod visibility_tests;
@@ -80,10 +82,11 @@ impl Kernel {
         match (self.indexed, x) {
             (false, 1) => Ok(4),
             (true, 1..=65535) => {
-                let stride = if matches!(self.program.profile, cache::Profile::Visibility(_)) {
-                    16
-                } else {
-                    4
+                let stride = match self.program.profile {
+                    cache::Profile::Visibility(_) => 16,
+                    cache::Profile::Subgroup(_) => g31_abi::SUBGROUP_STRIDE,
+                    cache::Profile::Standard => 4,
+                    cache::Profile::Address(_) => return Err(Error::InvalidRange),
                 };
                 Ok(u64::from(x) * u64::from(self.local_x) * stride)
             }
@@ -216,7 +219,17 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if matches!(self.kernel.program.profile, cache::Profile::Visibility(_)) {
+            if matches!(self.kernel.program.profile, cache::Profile::Subgroup(_)) {
+                let ops = render.api.compute_subgroup().ok_or(Error::DeviceLost)?;
+                (ops.submit_subgroup)(
+                    render.device,
+                    self.kernel.program.raw,
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if matches!(self.kernel.program.profile, cache::Profile::Visibility(_)) {
                 let ops = render.api.compute_visibility().ok_or(Error::DeviceLost)?;
                 (ops.submit_visibility)(
                     render.device,
@@ -350,12 +363,10 @@ unsafe fn compile(
     {
         return Err(INVALID);
     }
-    if !stage.p_next.is_null()
-        || !stage.flags.is_empty()
-        || stage.stage != vk::ShaderStageFlags::COMPUTE
-    {
+    if stage.stage != vk::ShaderStageFlags::COMPUTE {
         return Err(UNSUPPORTED);
     }
+    let launch = unsafe { subgroup::Launch::stage(request.logical, stage)? };
     let mut specs = Vec::<[u32; 2]>::new();
     if !stage.p_specialization_info.is_null() {
         let spec = &unsafe { items(stage.p_specialization_info, 1)? }[0];
@@ -395,30 +406,40 @@ unsafe fn compile(
     )?;
     let program = request.executable(key)?;
     if let cache::Profile::Address(info) = program.profile {
+        launch.check(info.local_x)?;
         let space = request.logical.addresses.as_ref().ok_or(UNSUPPORTED)?;
         return Ok(Pipeline::Address(address::Kernel::new(
             space, program, info, layout,
         )?));
     }
-    if let cache::Profile::Visibility(info) = program.profile {
-        if request.logical.memory_model.is_none()
-            || info.device_scope != 0 && !request.logical.device_scope
-        {
-            return Err(UNSUPPORTED);
+    let storage = match program.profile {
+        cache::Profile::Subgroup(info) => Some((info.local_x, info.set, info.binding, 0)),
+        cache::Profile::Visibility(info) => {
+            if request.logical.memory_model.is_none()
+                || info.device_scope != 0 && !request.logical.device_scope
+            {
+                return Err(UNSUPPORTED);
+            }
+            if info.device_scope > 1 || info.producer > 1 {
+                return Err(INVALID);
+            }
+            Some((
+                info.local_x,
+                info.set,
+                info.binding,
+                info.producer as usize * 12,
+            ))
         }
-        let set = info.set as usize;
-        let bytes = match info.producer {
-            0 => 0,
-            1 => 12,
-            _ => return Err(INVALID),
-        };
-        if !(1..=64).contains(&info.local_x)
-            || info.device_scope > 1
-            || layout.push < bytes
+        _ => None,
+    };
+    if let Some((local_x, set, binding, bytes)) = storage {
+        launch.check(local_x)?;
+        let set = set as usize;
+        if layout.push < bytes
             || layout
                 .sets
                 .get(set)
-                .is_none_or(|s| s.sampled || s.binding != Some(info.binding))
+                .is_none_or(|s| s.sampled || s.binding != Some(binding))
         {
             return Err(INVALID);
         }
@@ -430,7 +451,7 @@ unsafe fn compile(
             bytes,
             uniforms: Vec::new(),
             buffer_words: 0,
-            local_x: info.local_x,
+            local_x,
             indexed: true,
         })));
     }
@@ -451,7 +472,6 @@ unsafe fn compile(
     if !unsafe { (ops.reflect)(raw, &mut set, &mut binding, &mut size) }
         || !unsafe { (ops.grid)(raw, &mut kernel.local_x, &mut indexed) }
         || indexed > 1
-        || !(1..=64).contains(&kernel.local_x)
         || (indexed == 0 && kernel.local_x != 1)
         || !size.is_multiple_of(4)
         || size as usize > kernel.layout.push
@@ -463,6 +483,7 @@ unsafe fn compile(
     {
         return Err(INVALID);
     }
+    launch.check(kernel.local_x)?;
     kernel.set = set as usize;
     kernel.bytes = size as usize;
     kernel.uniforms = uniforms::reflect(request.logical, raw, &kernel.layout, kernel.bytes)?;

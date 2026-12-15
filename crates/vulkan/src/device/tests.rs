@@ -16,6 +16,10 @@ mod objects;
 mod promotion;
 #[cfg(target_os = "linux")]
 mod requirements;
+#[cfg(target_os = "linux")]
+mod storage;
+#[cfg(target_os = "linux")]
+mod subgroups;
 mod transfer_board;
 #[cfg(target_os = "linux")]
 mod uniform;

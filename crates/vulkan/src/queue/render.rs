@@ -22,14 +22,14 @@ unsafe impl Sync for Render {}
 impl Render {
     pub(crate) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
         let api =
-            g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::VISIBILITY_FEATURES)
+            g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::SUBGROUP_FEATURES)
                 .ok_or(Error::DeviceLost)?;
         // SAFETY: the core duplicates a validated render fd.
         let device = unsafe { (api.open)(node.as_raw_fd()) };
         if device.is_null() {
             return Err(Error::DeviceLost);
         }
-        if unsafe { api.compute_visibility() }.is_none() {
+        if unsafe { api.compute_subgroup() }.is_none() {
             unsafe { (api.close)(device) };
             return Err(Error::DeviceLost);
         }

@@ -3,6 +3,29 @@
 use super::*;
 
 pub(in crate::device) fn host(enabled: bool, maintenance4: bool) -> ash::Device {
+    fixture(enabled, maintenance4, |_, _| {})
+}
+pub(in crate::device) fn configured(
+    enabled: bool,
+    maintenance4: bool,
+    size_control: bool,
+    full_subgroups: bool,
+) -> ash::Device {
+    fixture(enabled, maintenance4, |logical, api| {
+        logical.size_control = size_control;
+        logical.full_subgroups = full_subgroups;
+        // SAFETY: the real compiler's root table remains loaded for the test.
+        logical.memory_model = Some(unsafe { api.compute_visibility().unwrap() });
+        logical.device_scope = true;
+        logical.addresses =
+            Some(address::Space::new(logical.queue.backend.render.as_ref().unwrap()).unwrap());
+    })
+}
+fn fixture(
+    enabled: bool,
+    maintenance4: bool,
+    configure: impl FnOnce(&mut Logical, &'static g31_abi::Api),
+) -> ash::Device {
     // SAFETY: the static core table remains loaded for the whole test.
     unsafe {
         let api = g31_abi::resolve(
@@ -23,6 +46,7 @@ pub(in crate::device) fn host(enabled: bool, maintenance4: bool) -> ash::Device 
         logical.dynamic_rendering = true;
         logical.cache_control = enabled;
         logical.maintenance4 = maintenance4;
+        configure(&mut logical, api);
         let device = vk::Device::new_handle(
             logical,
             Allocator::default(),

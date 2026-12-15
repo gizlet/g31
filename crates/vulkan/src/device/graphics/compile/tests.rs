@@ -1,5 +1,5 @@
 use super::*;
-use pipeline::creation::tests::{host, layout, shader};
+use pipeline::creation::tests::{configured, layout, shader};
 use vk::{
     PipelineCreateFlags as Flags, PipelineCreationFeedback as Feedback,
     PipelineCreationFeedbackFlags as Report,
@@ -24,7 +24,7 @@ fn shader_reuse_preserves_graphics_state_and_respects_maintenance4() {
     // the PFN calls. The immutable core compiler needs no render device.
     unsafe {
         for enabled in [false, true] {
-            let d = host(true, enabled);
+            let d = configured(true, enabled, enabled, true);
             let cache = d
                 .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
                 .unwrap();
@@ -120,6 +120,36 @@ fn shader_reuse_preserves_graphics_state_and_respects_maintenance4() {
             assert_eq!(view(second).stride, 16);
             assert!(view(second).format == bgra[0] && view(first).format == rgba[0]);
             assert_eq!(view(second).sampled, Some(0));
+
+            // Size control applies to the stage flags, including on a cache
+            // hit. Explicit size requests and full groups are compute-only.
+            for stage in 0..2 {
+                let mut sized = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(g31_abi::SUBGROUP_SIZE);
+                let mut modified = plain;
+                let mut target = render;
+                let build =
+                    |stages: &[vk::PipelineShaderStageCreateInfo<'_>],
+                     target: &mut vk::PipelineRenderingCreateInfo<'_>| {
+                        let pipeline = base.flags(fail).stages(stages).push_next(target);
+                        d.create_graphics_pipelines(cache, &[pipeline], None)
+                    };
+                modified[stage] = plain[stage]
+                    .flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
+                let varying = build(&modified, &mut target);
+                if enabled {
+                    let varying = varying.unwrap()[0];
+                    assert!(Arc::ptr_eq(&view(first).program, &view(varying).program));
+                    d.destroy_pipeline(varying, None);
+                } else {
+                    assert_eq!(varying.unwrap_err().1, UNSUPPORTED);
+                }
+                modified[stage] =
+                    plain[stage].flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+                assert_eq!(build(&modified, &mut target).unwrap_err().1, UNSUPPORTED);
+                modified[stage] = plain[stage].push_next(&mut sized);
+                assert_eq!(build(&modified, &mut target).unwrap_err().1, UNSUPPORTED);
+            }
 
             let mut gone = render;
             let warmed = base.flags(fail).push_next(&mut gone);

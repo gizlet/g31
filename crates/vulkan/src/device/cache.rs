@@ -51,6 +51,7 @@ pub(super) enum Profile {
     Standard,
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
+    Subgroup(g31_abi::SubgroupInfo),
 }
 pub(super) struct Executable {
     pub(super) profile: Profile,
@@ -74,6 +75,7 @@ struct Compiler {
     compute: &'static g31_abi::Compute,
     graphics: Option<&'static g31_abi::Graphics>,
     address: Option<&'static g31_abi::ComputeAddress>,
+    subgroups: Option<&'static g31_abi::ComputeSubgroup>,
     memory_model: Option<&'static g31_abi::ComputeVisibility>,
     device_scope: bool,
     maintenance4: bool,
@@ -82,6 +84,13 @@ impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            // SAFETY: Render owns a negotiated, process-lifetime root.
+            subgroups: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_subgroup() }),
             memory_model: d.memory_model,
             device_scope: d.device_scope,
             address: d.addresses.as_ref().map(|a| a.ops),
@@ -131,6 +140,7 @@ struct Requirements {
     device: bool,
     local_size_id: bool,
     atomic_add: bool,
+    subgroup: bool,
 }
 
 impl Requirements {
@@ -145,6 +155,7 @@ impl Requirements {
                 break;
             }
             match (word & 0xffff, &code[1..n]) {
+                (17, [61]) => req.subgroup = true, // GroupNonUniform
                 (17, [5345]) => req.vulkan = true,
                 (17, [5346]) => {
                     req.vulkan = true;
@@ -167,6 +178,7 @@ impl Requirements {
     fn supported(&self, device: Compiler) -> bool {
         (device.maintenance4 || !self.local_size_id)
             && (device.address.is_some() || !self.physical)
+            && (device.subgroups.is_some() || !self.subgroup)
             && (device.memory_model.is_some() || !self.vulkan)
             && (device.device_scope || !self.device)
     }
@@ -211,7 +223,9 @@ impl Key {
         match &*self.0 {
             Input::Compute(s, _) => s.requirements.supported(device),
             Input::Graphics(v, f) => {
-                v.requirements.supported(device)
+                !v.requirements.subgroup
+                    && !f.requirements.subgroup
+                    && v.requirements.supported(device)
                     && f.requirements.supported(device)
                     && (device.maintenance4 || !pipeline::needs_maintenance4(&v.words, &f.words))
             }
@@ -222,6 +236,23 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.requirements.subgroup => {
+                    let ops = device.subgroups.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::SubgroupInfo::default();
+                    let raw = (ops.compile_subgroup)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        profile: Profile::Subgroup(info),
+                        raw,
+                        destroy: ops.destroy_subgroup,
+                    }
+                }
                 Input::Compute(s, specs)
                     if s.requirements.vulkan
                         && !s.requirements.physical
