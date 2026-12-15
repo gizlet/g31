@@ -909,13 +909,13 @@ mod tests {
 }
 
 #[cfg(test)]
-mod faults {
+pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
 
     // Real reference counting and file lifetimes, but no GPU. The inert file
     // is one end of an unconnected pair, never a DRM device.
-    fn fixture() -> Device {
+    pub(crate) fn fixture() -> Device {
         let fd: OwnedFd = UnixStream::pair().unwrap().0.into();
         Device(Arc::new(Render {
             fd: fd.into(),
@@ -962,6 +962,11 @@ mod faults {
             observed: Status::Active,
             export_attempts: 0,
         }
+    }
+    pub(crate) fn test_fence(device: &Device, status: Status) -> Fence {
+        let fence = pending(device, vec![]).fence;
+        fence.finish(status);
+        fence
     }
     fn export(_: &Fence) -> io::Result<OwnedFd> {
         Ok(UnixStream::pair()?.0.into())

@@ -50,8 +50,58 @@ pub enum MrtOp<'a> {
         blend: &'a [BlendMode; 8],
         masks: [u8; 8],
     },
+    /// One original triangle, with its ordered edge or point slots
+    /// obtained from the GPU expansion. Barrier indices count this once.
+    Expanded {
+        draw: RasterDraw<'a>,
+        blend: &'a [BlendMode; 8],
+        masks: [u8; 8],
+        source: &'a crate::Expanded<'a>,
+        triangle: u32,
+    },
     Clear {
         clear: RectClear,
         masks: [u8; 8],
     },
+}
+
+impl<'a> MrtOp<'a> {
+    fn raster(&self) -> io::Result<RasterDraw<'a>> {
+        match self {
+            Self::Draw { draw, .. } if !draw.draw.program.polygon_input() => Ok(*draw),
+            Self::Expanded {
+                draw,
+                source,
+                triangle,
+                ..
+            } => source.raster(*draw, *triangle),
+            _ => Err(invalid("expected a draw with matching vertex storage")),
+        }
+    }
+    fn slots(&self) -> usize {
+        match self {
+            Self::Expanded { source, .. } => source.slots(),
+            _ => 1,
+        }
+    }
+    /// Every generated primitive has its own vertex slot, but inherits
+    /// the original primitive ID. Internal clears and restore draws
+    /// never advance an application counter.
+    pub(in crate::triangle) fn append_draw(
+        &self,
+        initial: [u8; 4],
+        draws: &mut Vec<RasterDraw<'a>>,
+        streams: &mut super::polygon::Streams<'a>,
+    ) -> io::Result<u8> {
+        let mut item = self.raster()?;
+        item.draw.triangle.clear = initial;
+        if let Self::Expanded {
+            source, triangle, ..
+        } = self
+        {
+            streams.add(draws.len(), source, *triangle)?;
+        }
+        draws.extend(std::iter::repeat_n(item, self.slots()));
+        Ok(item.draw.program.output_mask())
+    }
 }

@@ -176,6 +176,7 @@ impl Pass<'_> {
         }));
         let mut draws = Vec::new();
         let mut routes = Vec::new();
+        let mut polygons = crate::triangle::polygon::Streams::default();
         draws
             .try_reserve_exact(count.max(2))
             .map_err(io::Error::other)?;
@@ -195,11 +196,10 @@ impl Pass<'_> {
         }
         for (op, rgba) in ops.iter().zip(&uniforms) {
             match op {
-                MrtOp::Draw { draw, blend, masks } => {
-                    let mut item = *draw;
-                    item.draw.triangle.clear = initial;
-                    draws.push(item);
-                    routes.push(frame.routes(item.draw.program.output_mask(), *masks, **blend));
+                MrtOp::Draw { blend, masks, .. } | MrtOp::Expanded { blend, masks, .. } => {
+                    let writes = op.append_draw(initial, &mut draws, &mut polygons)?;
+                    let route = frame.routes(writes, *masks, **blend);
+                    routes.extend(std::iter::repeat_n(route, op.slots()));
                 }
                 MrtOp::Clear { clear, masks } => {
                     let masks = writable(*masks, frame.opaque());
@@ -264,6 +264,7 @@ impl Pass<'_> {
             frame,
             routes,
             extra,
+            polygons,
         };
         let wait;
         let deps = if let Some(f) = &loads.previous {

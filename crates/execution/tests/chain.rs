@@ -60,6 +60,71 @@ fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
 }
 
 #[test]
+fn expanded_points_and_lines_check_every_attribute_and_aligned_prefix() {
+    let table = Address::new(mapping(1).bo(), 320, 32);
+    for n in [1, 2] {
+        for lanes in 1..=4 {
+            let stride = lanes as u64 * 16;
+            let first = 3 * n;
+            let at = u64::from(first) * stride;
+            let size = at + u64::from(n) * stride;
+            let data = Mapping { size, ..mapping(2) };
+            let mut space = AddressSpace::new(table.bo.file);
+            space.insert(mapping(1)).unwrap();
+            space.insert(data).unwrap();
+            let attrs = (0..lanes)
+                .map(|i| (191 << 22) | (1 << 9) | (((at & 63) + 16 * i as u64) << 32))
+                .collect::<Vec<_>>();
+            let words = [
+                (data.gpu_va + (at & !63)) | 1,
+                stride | (((at & 63) + stride * u64::from(n)) << 32),
+            ];
+            let check = |bo, base, count, desc, attrs: &[u64]| {
+                let mut chain = Chain::new(table);
+                chain.polygon_stream(table, bo, base, count, desc, attrs)?;
+                Ok::<_, Error>(chain)
+            };
+            let chain = check(data, first, n, words, &attrs).unwrap();
+            assert_eq!(space.check(&chain).unwrap().handles(), [1, 2]);
+            for count in [0, 3, u32::MAX] {
+                assert!(check(data, first, count, words, &attrs).is_err());
+            }
+            assert!(check(data, first - 1, n, words, &attrs).is_err());
+            assert!(
+                check(
+                    Mapping {
+                        size: size - 1,
+                        ..data
+                    },
+                    first,
+                    n,
+                    words,
+                    &attrs
+                )
+                .is_err()
+            );
+            assert!(check(data, first, n, words, &[]).is_err());
+            assert!(check(data, first, n, words, &[0; 5]).is_err());
+            for i in 0..lanes {
+                for bit in [0, 9, 22, 32, 36, 63] {
+                    let mut bad = attrs.clone();
+                    bad[i] ^= 1 << bit;
+                    assert!(check(data, first, n, words, &bad).is_err());
+                }
+            }
+            space.remove(data.bo()).unwrap();
+            space
+                .insert(Mapping {
+                    generation: 45,
+                    ..data
+                })
+                .unwrap();
+            assert!(space.check(&chain).is_err());
+        }
+    }
+}
+
+#[test]
 fn vertex_stream_tracks_prefix_stride_and_final_vertex_range() {
     let input = Mapping {
         size: 172,

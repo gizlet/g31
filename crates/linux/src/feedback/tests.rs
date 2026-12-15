@@ -54,6 +54,43 @@ fn word(g: &Record, at: usize) -> u32 {
 }
 
 #[test]
+fn polygon_capture_records_real_vs_outputs_including_size_and_sparse_clip_groups() {
+    let src = include_str!("../../../compiler/tests/shaders/clip.vert")
+        .replace("tint =", "gl_PointSize=position.y+1.; tint =");
+    let vs = graphics::compile_shader(Shader::Vertex, &src).unwrap();
+    let fs = graphics::compile_shader(
+        Shader::Fragment,
+        include_str!("../../../compiler/tests/shaders/clip.frag"),
+    )
+    .unwrap();
+    for mask in [0, 0x81, 0xf8, 0xffu8] {
+        let p = graphics::link_with_clip_distances(&vs, &fs, mask).unwrap();
+        let stages = p.polygon().unwrap();
+        let stride = 16 * (3 + mask.count_ones().div_ceil(4));
+        assert_eq!(stages.raw_stride(), stride);
+        assert_eq!(stages.raster_stride(), 48);
+        let plan = Plan::new(stages.capture(), &[0.2, 0.9], 3 * 65535).unwrap();
+        assert_eq!(plan.strides, [stride]);
+        let out = outputs(&plan);
+        let storage = storage(&plan, &out);
+        let records = plan.encode(storage).unwrap();
+        assert!(valid(&plan, storage, &records));
+        assert_eq!(records.len(), 4);
+        assert_eq!(out[0].size, u64::from(stride) * 3 * 65535);
+        let mut short = out[0];
+        short.size -= 1;
+        assert!(!valid(
+            &plan,
+            Storage {
+                targets: &[short],
+                ..storage
+            },
+            &records
+        ));
+    }
+}
+
+#[test]
 fn input_attribute_upload_has_no_viewport_clipping_or_perspective_division() {
     let v = Vertex {
         position: [-3., 5., 8., -2.],

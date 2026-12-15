@@ -171,6 +171,7 @@ fn shared_blend_binary_returns_to_each_callers_actual_next_clause() {
     let batch = Batch {
         frame,
         extra: vec![],
+        polygons: Default::default(),
         routes: vec![route; 3],
     };
     let mut plan = Plan::new(&draws).unwrap();
@@ -303,6 +304,7 @@ fn inactive_high_exports_do_not_require_a_second_advanced_target() {
         frame,
         routes: vec![route],
         extra: vec![],
+        polygons: Default::default(),
     };
     let mut plan = Plan::new(&draws).unwrap();
     plan.mrt = Some(&batch);

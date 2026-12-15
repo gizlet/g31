@@ -25,21 +25,24 @@ fn written(masks: [u8; 8]) -> u8 {
 impl Budget {
     fn draws(self, op: &MrtOp<'_>) -> io::Result<usize> {
         let masks = match op {
-            MrtOp::Draw { masks, .. } | MrtOp::Clear { masks, .. } => *masks,
+            MrtOp::Draw { masks, .. }
+            | MrtOp::Expanded { masks, .. }
+            | MrtOp::Clear { masks, .. } => *masks,
         };
         if masks.iter().any(|m| *m > 15) {
             return Err(invalid("invalid indexed color mask"));
         }
         let masks = writable(masks, self.opaque);
         match op {
-            MrtOp::Draw { draw, blend, .. } => {
+            MrtOp::Draw { blend, .. } | MrtOp::Expanded { blend, .. } => {
+                let draw = op.raster()?;
                 let active = self.active & written(masks);
                 let colors = blends::indexed(draw.draw.program, active, masks, blend);
                 blends::validate(draw.draw.program, &colors, active)?;
                 draw.state
                     .validate_raster(draw.draw.triangle.size, self.depth)
                     .map_err(|_| invalid("invalid MRT draw raster state"))?;
-                Ok(1)
+                Ok(op.slots())
             }
             MrtOp::Clear { clear, .. } => {
                 clear.state(self.depth)?;
@@ -86,9 +89,11 @@ impl Budget {
                 if draws + cost > MAX_BATCH_DRAWS {
                     break;
                 }
-                if let MrtOp::Draw { draw, blend, masks } = op
-                    && !code.admit(
-                        draw,
+                if let MrtOp::Draw { blend, masks, .. } | MrtOp::Expanded { blend, masks, .. } = op
+                {
+                    let draw = op.raster()?;
+                    if !code.admit(
+                        &draw,
                         blends::indexed(
                             draw.draw.program,
                             self.active,
@@ -96,9 +101,9 @@ impl Budget {
                             blend,
                         ),
                         self.mode,
-                    )?
-                {
-                    break;
+                    )? {
+                        break;
+                    }
                 }
                 draws += cost;
                 end += 1;
@@ -268,7 +273,11 @@ impl<'a> Pass<'a> {
             next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
         };
         for op in ops {
-            if let MrtOp::Draw { draw, .. } = op {
+            if let MrtOp::Expanded { source, .. } = op {
+                source.check_device(device)?;
+            }
+            if !matches!(op, MrtOp::Clear { .. }) {
+                let draw = op.raster()?;
                 let d = draw.draw;
                 let t = d.triangle;
                 if t.size != size
@@ -381,6 +390,142 @@ mod tests {
             masks: [15; 8],
         }
     }
+    #[test]
+    fn expanded_packets_split_at_whole_triangles_and_keep_barrier_positions() {
+        use crate::{Expanded, Primitive, Status, submit::faults, triangle::polygon::Streams};
+        use g31_compiler::graphics::{self, Stage};
+        let device = faults::fixture();
+        let vs = graphics::compile_shader(
+            Stage::Vertex,
+            include_str!("../../../../compiler/tests/shaders/clip.vert"),
+        )
+        .unwrap();
+        let fs = graphics::compile_shader(
+            Stage::Fragment,
+            include_str!("../../../../compiler/tests/shaders/clip.frag"),
+        )
+        .unwrap();
+        let program = graphics::link_with_clip_distances(&vs, &fs, 255).unwrap();
+        let source = Expanded::fixture(&device, &program, Primitive::Lines, Status::Success);
+        source.wait(Duration::ZERO).unwrap();
+        source.check_device(&device).unwrap();
+        assert!(source.check_device(&faults::fixture()).is_err());
+        let failed = Expanded::fixture(
+            &device,
+            &program,
+            Primitive::Lines,
+            Status::Failed(libc::EIO),
+        );
+        assert!(failed.wait(Duration::ZERO).is_err());
+        assert!(failed.check_device(&device).is_err());
+        let other = graphics::link_with_clip_distances(&vs, &fs, 255).unwrap();
+        let draw = RasterDraw {
+            draw: BatchDraw {
+                program: &program,
+                uniforms: &[0., 1.],
+                triangle: INPUT,
+            },
+            state: RasterState {
+                primitive: Primitive::Lines,
+                position_z: Some([3.; 3]),
+                ..Default::default()
+            },
+            texture: None,
+        };
+        let op = MrtOp::Expanded {
+            draw,
+            blend: &[BlendMode::Replace; 8],
+            masks: [15; 8],
+            source: &source,
+            triangle: 0,
+        };
+        let raster = op.raster().unwrap();
+        assert!(std::ptr::eq(
+            raster.draw.program,
+            program.polygon().unwrap().raster()
+        ));
+        assert!(raster.state.position_z.is_none());
+        let budget = Budget {
+            active: 255,
+            opaque: 0,
+            depth: true,
+            mode: SampleMode::Layered4,
+            first: 0,
+            next: 72,
+        };
+        let mut ops = vec![op; 174];
+        for (id, op) in ops.iter_mut().enumerate() {
+            let MrtOp::Expanded { draw, .. } = op else {
+                unreachable!()
+            };
+            draw.state.primitive_id = 1000 + id as u32;
+        }
+        let mut next_id = 1000;
+        let mut lengths = vec![];
+        let mut waited = vec![];
+        budget
+            .run(
+                &ops,
+                &[] as &[&usize],
+                &[61, 174],
+                |id| {
+                    waited.push(*id);
+                    Ok(())
+                },
+                |ops, keep, draws, _| {
+                    let mut commands = vec![draw; if keep { 72 } else { 0 }];
+                    let mut streams = Streams::default();
+                    for op in ops {
+                        let at = commands.len();
+                        op.append_draw(INPUT.clear, &mut commands, &mut streams)?;
+                        assert_eq!(commands.len() - at, 17);
+                        assert!(
+                            commands[at..]
+                                .iter()
+                                .all(|r| r.state.primitive_id == next_id)
+                        );
+                        next_id += 1;
+                    }
+                    assert_eq!(streams.fences().count(), 1);
+                    assert_eq!(streams.buffers().count(), 1);
+                    assert_eq!(streams.fetches.len(), draws);
+                    assert_eq!(streams.fetches.iter().flatten().count(), 17 * ops.len());
+                    assert_eq!(commands.len(), draws);
+                    lengths.push(ops.len());
+                    Ok(lengths.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(lengths, [60, 1, 56, 56, 1]);
+        assert_eq!(next_id, 1174);
+        assert_eq!(waited, [1, 2, 3, 4]);
+        let mut invalid = ops.clone();
+        let MrtOp::Expanded { draw, triangle, .. } = invalid.last_mut().unwrap() else {
+            unreachable!()
+        };
+        draw.draw.program = &other;
+        assert!(source.raster(*draw, 0).is_err());
+        draw.draw.program = &program;
+        draw.state.primitive = Primitive::Points;
+        assert!(source.raster(*draw, 0).is_err());
+        draw.state.primitive = Primitive::Lines;
+        draw.state.depth_range = [0.5, 1.];
+        assert!(source.raster(*draw, 0).is_err());
+        draw.state.depth_range = [0., 1.];
+        *triangle = 1;
+        assert!(
+            budget
+                .run(
+                    &invalid,
+                    &[] as &[&usize],
+                    &[],
+                    |_| Ok(()),
+                    |_, _, _, _| panic!("submitted an invalid tail")
+                )
+                .is_err()
+        );
+    }
+
     #[test]
     fn unique_blend_kernels_limit_executable_size_while_shared_ones_reuse_storage() {
         use g31_compiler::graphics::{self, Stage};

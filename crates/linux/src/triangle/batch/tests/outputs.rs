@@ -74,6 +74,7 @@ fn sparse_outputs_use_one_geometry_record_and_one_fragment_job() {
             frame,
             routes: vec![routes],
             extra: vec![],
+            polygons: Default::default(),
         };
         let mut maps = map();
         maps[4] = first.mapping;
@@ -153,6 +154,7 @@ fn sparse_outputs_use_one_geometry_record_and_one_fragment_job() {
             frame,
             routes: vec![routes],
             extra: vec![],
+            polygons: Default::default(),
         };
         short.frame.slots[7].as_mut().unwrap().mapping.size -= 1;
         plan.mrt = Some(&short);
@@ -178,6 +180,7 @@ fn color_restore_samples_only_the_chosen_slot_and_never_any_attachment() {
         frame,
         routes: vec![route; 8],
         extra: vec![],
+        polygons: Default::default(),
     };
     let draws = sampled::quad(&program).repeat(4);
     let mut plan = Plan::new(&draws).unwrap();
@@ -267,6 +270,7 @@ fn opaque_attachment_keeps_destination_alpha_one_without_modifying_fragment_alph
             frame,
             routes: vec![route],
             extra: vec![],
+            polygons: Default::default(),
         };
         for continued in [false, true] {
             if continued {
@@ -345,6 +349,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         frame,
         routes: Vec::new(),
         extra: Vec::new(),
+        polygons: Default::default(),
     };
     let mut draws = Vec::new();
     for (slot, program) in programs.iter().enumerate() {

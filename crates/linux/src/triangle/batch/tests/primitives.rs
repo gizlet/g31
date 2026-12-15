@@ -203,6 +203,7 @@ fn clipped_point_and_line_exports_keep_all_interpolation_lanes_and_mrt_addresses
         frame,
         routes: vec![route; 2],
         extra: vec![],
+        polygons: Default::default(),
     };
     let mut plan = Plan::new(&draws).unwrap();
     plan.mrt = Some(&batch);

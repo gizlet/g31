@@ -55,6 +55,17 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
         ));
     }
     state.validate_vertex_inputs().map_err(io::Error::other)?;
+    if program.polygon_input() {
+        if state.primitive == crate::Primitive::Triangles
+            || state.position_z.is_some()
+            || state.position_w.is_some()
+            || state.uv.is_some()
+            || state.colors.is_some()
+        {
+            return Err(invalid("polygon raster shader requires an expanded VBO"));
+        }
+        return Ok(());
+    }
     let position = match program.position_components() {
         2 => state.position_z.is_none(),
         3 => state.position_z.is_some() && state.position_w.is_none(),
@@ -73,6 +84,9 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
 }
 
 impl<'a> Plan<'a> {
+    fn polygon(&self, index: usize) -> Option<super::polygon::Fetch> {
+        self.mrt?.polygons.fetches.get(index).copied().flatten()
+    }
     fn new(draws: &'a [BatchDraw<'a>]) -> io::Result<Self> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid triangle batch count"));
@@ -169,10 +183,19 @@ impl<'a> Plan<'a> {
             let state = self.states[i];
             let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
+            let polygon = self.polygon(i);
+            if program.polygon_input() != polygon.is_some() {
+                return Err(invalid("missing or unexpected polygon stream"));
+            }
             vertex_bindings(program, &state)?;
             let push = |stage| {
                 item.program
-                    .push(stage, item.triangle.size, item.uniforms)
+                    .push_for_primitive(
+                        stage,
+                        item.triangle.size,
+                        item.uniforms,
+                        state.primitive_id,
+                    )
                     .map_err(io::Error::other)
             };
             let code = addresses
@@ -260,6 +283,10 @@ impl<'a> Plan<'a> {
                     return Err(invalid("invalid primitive for an external triangle list"));
                 }
                 fetch.encode(&mut instance.geometry);
+            }
+            if let Some(fetch) = polygon {
+                fetch.check(program, state.primitive.vertices())?;
+                fetch.encode(geometry, &mut instance.geometry)?;
             }
             if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
@@ -354,6 +381,7 @@ impl<'a> Plan<'a> {
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
                 fetch: self.stream.and_then(|s| s.fetch(i)),
+                polygon: self.polygon(i),
                 blends,
                 vertices: self.states[i].primitive.vertices(),
                 programmable: self.states[i].programmable_point_size,
@@ -565,8 +593,14 @@ impl Device {
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
         code.write(0, &plan.code)?;
         let mut all = Vec::new();
-        all.try_reserve_exact(textures.len() + 6 + plan.mrt.map_or(0, |m| m.extra.len()))
-            .map_err(io::Error::other)?;
+        all.try_reserve_exact(
+            textures.len()
+                + 6
+                + plan
+                    .mrt
+                    .map_or(0, |m| m.extra.len() + m.polygons.sources.len()),
+        )
+        .map_err(io::Error::other)?;
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
         let ready = if let Some((src, _)) = external.as_ref().and_then(|p| p.input) {
@@ -574,6 +608,22 @@ impl Device {
             let fence =
                 self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, ImageUse::Vertex(src))?;
             all.pop();
+            fence
+        } else if let Some(mrt) = plan.mrt
+            && !mrt.polygons.sources.is_empty()
+        {
+            // Each expanded BO and every producer fence must accompany
+            // the consuming vertex work, even if a previous stream batch
+            // already used other records from the same BO.
+            let mut deps = Vec::new();
+            deps.try_reserve_exact(inputs.len() + mrt.polygons.sources.len())
+                .map_err(io::Error::other)?;
+            deps.extend_from_slice(inputs);
+            deps.extend(mrt.polygons.fences());
+            let fixed = all.len();
+            all.extend(mrt.polygons.buffers());
+            let fence = self.submit_inner(&vt, &all, &deps, Stage::VertexTiler, ImageUse::None)?;
+            all.truncate(fixed);
             fence
         } else {
             // If JS0 admission fails, any already accepted resolve geometry
@@ -706,6 +756,7 @@ mod tests {
     mod blend;
     mod msaa;
     mod outputs;
+    mod polygon;
     mod primitives;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;

@@ -7,6 +7,7 @@ mod interface;
 mod mixed;
 pub(super) mod mrt;
 pub(super) mod pass;
+pub(super) mod polygon;
 pub(super) mod raster;
 mod sampled;
 pub(super) mod vertices;
@@ -47,6 +48,7 @@ fn graph(
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
         fetch: None,
+        polygon: None,
         blends: [None; 8],
         vertices: 3,
         programmable: false,
@@ -70,6 +72,7 @@ struct Record<'a> {
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
     fetch: Option<vertices::Fetch>,
+    polygon: Option<polygon::Fetch>,
     blends: batch::blends::Calls,
     vertices: usize,
     programmable: bool,
@@ -330,7 +333,50 @@ fn batch_graph(
             800
         };
         let table_range = geo(table as u64, 16 * (outputs + 1) as u64);
-        let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.fetch {
+        if program.is_some_and(Program::polygon_input) != record.polygon.is_some() {
+            return Err(invalid("mismatched polygon fetch origin"));
+        }
+        let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.polygon {
+            let m = fetch.mapping;
+            if mrt.is_none()
+                || record.fetch.is_some()
+                || [geom, frag, code, heap, dst]
+                    .iter()
+                    .any(|b| b.reservation == m.reservation || b.bo() == m.bo())
+                || mrt.is_some_and(|f| {
+                    f.slots
+                        .iter()
+                        .flatten()
+                        .any(|p| p.mapping.reservation == m.reservation || p.mapping.bo() == m.bo())
+                })
+                || depth.is_some_and(|z| {
+                    z.mapping.reservation == m.reservation || z.mapping.bo() == m.bo()
+                })
+                || record.texture.is_some_and(|t| {
+                    t.mapping.bo() == m.bo()
+                        || t.separate_storage().is_some_and(|s| s.bo() == m.bo())
+                })
+                || word(460) & 0xffff != fetch.attributes
+                || g[784..800].iter().any(|&b| b != 0)
+            {
+                return Err(invalid("aliased polygon stream or invalid input count"));
+            }
+            fetch.check(program.ok_or(invalid("missing passthrough shader"))?, n)?;
+            space.insert(m).map_err(io::Error::other)?;
+            let table = triangle::EXTENDED_INPUT;
+            let attrs: [u64; 4] = std::array::from_fn(|lane| ptr(g, table + 8 * lane));
+            first
+                .polygon_stream(
+                    geo(768, 32),
+                    m,
+                    fetch.first,
+                    fetch.vertices,
+                    descriptor(768),
+                    &attrs[..fetch.attributes as usize],
+                )
+                .map_err(io::Error::other)?;
+            (table as u64, None, u64::from(fetch.attributes))
+        } else if let Some(fetch) = record.fetch {
             if [a, b, c, d].contains(&fetch.mapping.bo())
                 || writes(fetch.mapping.bo())
                 || mrt.is_some()
@@ -344,10 +390,10 @@ fn batch_graph(
             vertices::validate_shader(program.ok_or(invalid("missing external vertex program"))?)?;
             fetch.validate(g)?;
             let bo = space.insert(fetch.mapping).map_err(io::Error::other)?;
-            (832, Address::new(bo, fetch.start, fetch.size), 1)
+            (832, Some(Address::new(bo, fetch.start, fetch.size)), 1)
         } else {
             let (table, at, count) = vertex_layout(g, program)?;
-            (table, geo(at, bytes * count), count)
+            (table, Some(geo(at, bytes * count)), count)
         };
         let push = |linked: usize, old: u64| {
             if program.is_some() {
@@ -472,18 +518,20 @@ fn batch_graph(
         if ptr(g, 840) != (94 << 22) || g[terminator..terminator + 16].iter().any(|&b| b != 0) {
             return Err(invalid("invalid position or varying buffer table"));
         }
-        if record.fetch.is_some() {
-            first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
-        } else {
-            first
-                .primitive_stream(
-                    geo(768, 32),
-                    vertex_data,
-                    n,
-                    16 * attribute_count as u32,
-                    descriptor(768),
-                )
-                .map_err(io::Error::other)?;
+        if let Some(vertex_data) = vertex_data {
+            if record.fetch.is_some() {
+                first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
+            } else {
+                first
+                    .primitive_stream(
+                        geo(768, 32),
+                        vertex_data,
+                        n,
+                        16 * attribute_count as u32,
+                        descriptor(768),
+                    )
+                    .map_err(io::Error::other)?;
+            }
         }
         first
             .primitive_stream(table_range, positions, n, 16, descriptor(table))

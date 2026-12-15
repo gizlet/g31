@@ -294,6 +294,37 @@ impl Chain {
         Ok(())
     }
 
+    /// A clip workgroup emits independent point or line slots. Check
+    /// both tables, including each byte offset into the aligned prefix.
+    /// In particular, two point slots can share a cache line and have
+    /// identical base pointers without denoting the same vertex.
+    pub fn polygon_stream(
+        &mut self,
+        table: Address,
+        buffer: Mapping,
+        first: u32,
+        count: u32,
+        words: [u64; 2],
+        attributes: &[u64],
+    ) -> Result<(), Error> {
+        if !(1..=2).contains(&count)
+            || !first.is_multiple_of(count)
+            || !(1..=4).contains(&attributes.len())
+            || table.bytes != 32
+        {
+            return Err(Error::InvalidRange);
+        }
+        let stride = attributes.len() as u32 * 16;
+        let skip = (u64::from(first) * u64::from(stride)) & 63;
+        for (index, &word) in attributes.iter().enumerate() {
+            // RGBA32F, buffer zero, byte offset enabled.
+            if word != (191 << 22) | (1 << 9) | ((skip + 16 * index as u64) << 32) {
+                return Err(Error::UncoveredAddress);
+            }
+        }
+        self.vertex_stream(table, buffer, first, count, stride, words)
+    }
+
     /// Per-primitive records keep inputs, SNAP positions, interpolants and
     /// optional half-float point sizes in the same geometry BO. Unlike a
     /// strided VBO, these streams are tightly packed with no prefix. Expose

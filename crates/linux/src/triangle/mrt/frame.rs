@@ -29,6 +29,7 @@ pub(in crate::triangle) struct Batch<'a> {
     pub frame: Frame,
     pub routes: Vec<Routes>,
     pub extra: Vec<&'a Buffer>,
+    pub polygons: crate::triangle::polygon::Streams<'a>,
 }
 
 impl Plane {
