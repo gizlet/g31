@@ -18,6 +18,7 @@ type Dispatch = (u64, u32, u64, [u8; 8], u32);
 static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod graphics;
+mod pointers;
 mod transfer;
 mod uniforms;
 
@@ -43,6 +44,12 @@ unsafe extern "C" fn unmap(_: Token) {}
 unsafe extern "C" fn read_dispatch(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
     if ptr.is_null() || out.is_null() || !offset.is_multiple_of(4) {
         return false;
+    }
+    if let Some(values) = pointers::counts(ptr, offset) {
+        unsafe {
+            ptr::copy_nonoverlapping(values.as_ptr(), out, 3);
+        }
+        return true;
     }
     // SAFETY: accepted work pins this test allocation. The fixture
     // unmaps its application view before queue submission.
@@ -112,13 +119,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe {
-        g31_abi::resolve(
-            g31_core::g31_get_api_v1,
-            g31_abi::COMPUTE | g31_abi::COMPUTE_1D | g31_abi::COMPUTE_UNIFORMS,
-        )
-    }
-    .unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::ADDRESS_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -138,24 +139,30 @@ unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u
     true
 }
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<ComputeUniforms> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeAddress> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        ComputeUniforms {
-            uniforms: ext.uniforms,
-            read_uniform,
-            base: Compute {
-                compile: api.compile,
-                reflect: api.reflect,
-                destroy: api.destroy,
-                submit,
-                map,
-                unmap,
-                gpu_id: api.gpu_id,
-                grid: api.grid,
-                submit_1d,
-                read_dispatch,
+        g31_abi::ComputeAddress {
+            buffer_address: pointers::va,
+            compile_address: pointers::compile,
+            destroy_address: pointers::destroy,
+            submit_address: pointers::submit,
+            base: ComputeUniforms {
+                uniforms: ext.uniforms,
+                read_uniform,
+                base: Compute {
+                    compile: api.compile,
+                    reflect: api.reflect,
+                    destroy: api.destroy,
+                    submit,
+                    map,
+                    unmap,
+                    gpu_id: api.gpu_id,
+                    grid: api.grid,
+                    submit_1d,
+                    read_dispatch,
+                },
             },
         }
     }))
@@ -318,7 +325,22 @@ fn loader_vk04_submit() {
         assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
-        assert_eq!(f12.buffer_device_address, 0);
+        assert_eq!(f12.buffer_device_address, 1);
+        assert_eq!(f12.buffer_device_address_capture_replay, 0);
+        assert_eq!(f12.buffer_device_address_multi_device, 0);
+        let mut single = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        get_features2(
+            physical,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut single),
+        );
+        assert_eq!(
+            (
+                single.buffer_device_address,
+                single.buffer_device_address_capture_replay,
+                single.buffer_device_address_multi_device
+            ),
+            (1, 0, 0)
+        );
         assert_eq!(f13.inline_uniform_block, 1);
         assert_eq!(
             f13.descriptor_binding_inline_uniform_block_update_after_bind,
@@ -556,6 +578,25 @@ fn loader_vk04_submit() {
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
         assert_eq!(props.pipeline_cache_uuid, cache::uuid(0, 0));
+        let mut addr =
+            vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
+        let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut addr)
+            .push_next(&mut sync);
+        let mut enabled = vk::Device::null();
+        assert_eq!(
+            open(physical, &info, ptr::null(), &mut enabled),
+            vk::Result::SUCCESS
+        );
+        let api = ash::Device::load_with(
+            |n| gpa(enabled, n.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+            enabled,
+        );
+        pointers::exercise(&api);
+        api.destroy_device(None);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         let mut feature = promotion::flags();
         let mut hint =
             vk::DevicePrivateDataCreateInfo::default().private_data_slot_request_count(2);

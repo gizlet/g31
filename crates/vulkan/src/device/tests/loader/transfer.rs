@@ -39,7 +39,10 @@ pub(super) unsafe extern "C" fn capture(
         Call::Copy(start, offset, bytes, src == dst)
     } else if !data.is_null() {
         // SAFETY: submission owns this bounded inline block for this call.
-        unsafe { super::uniforms::observe(dst, offset, data, bytes as usize) };
+        unsafe {
+            super::uniforms::observe(dst, offset, data, bytes as usize);
+            super::pointers::update(dst, offset, data, bytes as usize)
+        };
         Call::Update(
             offset,
             unsafe { std::slice::from_raw_parts(data, bytes as usize) }.to_vec(),

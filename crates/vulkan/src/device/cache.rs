@@ -47,6 +47,7 @@ pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
 }
 
 pub(super) struct Executable {
+    pub(super) address: Option<g31_abi::AddressInfo>,
     pub(super) raw: Token,
     destroy: unsafe extern "C" fn(Token),
 }
@@ -66,12 +67,14 @@ impl Drop for Executable {
 struct Compiler {
     compute: &'static g31_abi::Compute,
     graphics: Option<&'static g31_abi::Graphics>,
+    address: Option<&'static g31_abi::ComputeAddress>,
     maintenance4: bool,
 }
 impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            address: d.addresses.as_ref().map(|a| a.ops),
             graphics: d
                 .queue
                 .backend
@@ -106,6 +109,22 @@ impl Stage {
     }
     fn bytes(&self) -> usize {
         self.words.len() * 4 + self.name.as_bytes().len() + 8
+    }
+    fn physical(&self) -> bool {
+        // SPIR-V OpMemoryModel PhysicalStorageBuffer64. The compiler
+        // independently checks capabilities, memory model and data flow.
+        let mut rest = &self.words[5..];
+        while let Some(&tag) = rest.first() {
+            let n = (tag >> 16) as usize;
+            if n == 0 || n > rest.len() {
+                return false;
+            }
+            if tag & 0xffff == 14 {
+                return n == 3 && rest[1] == 5348;
+            }
+            rest = &rest[n..];
+        }
+        false
     }
     fn local_size_id(&self) -> bool {
         let mut rest = &self.words[5..];
@@ -159,20 +178,42 @@ impl Key {
         }
     }
     fn supported(&self, device: Compiler) -> bool {
-        device.maintenance4
-            || match &*self.0 {
-                Input::Compute(s, _) => !s.local_size_id(),
-                Input::Graphics(v, f) => !pipeline::needs_maintenance4(&v.words, &f.words),
+        match &*self.0 {
+            Input::Compute(s, _) => {
+                (device.maintenance4 || !s.local_size_id())
+                    && (device.address.is_some() || !s.physical())
             }
+            Input::Graphics(v, f) => {
+                device.maintenance4 || !pipeline::needs_maintenance4(&v.words, &f.words)
+            }
+        }
     }
     fn build(&self, device: Compiler) -> Result<Arc<Executable>> {
         // SAFETY: keys own the complete aligned input and NUL-terminated
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.physical() => {
+                    let ops = device.address.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::AddressInfo::default();
+                    let raw = (ops.compile_address)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        address: Some(info),
+                        raw,
+                        destroy: ops.destroy_address,
+                    }
+                }
                 Input::Compute(s, specs) => {
                     let ops = device.compute;
                     Executable {
+                        address: None,
                         raw: (ops.compile)(
                             s.words.as_ptr(),
                             s.words.len(),
@@ -186,6 +227,7 @@ impl Key {
                 Input::Graphics(v, f) => {
                     let ops = device.graphics.ok_or(UNSUPPORTED)?;
                     Executable {
+                        address: None,
                         raw: (ops.compile)(
                             v.words.as_ptr(),
                             v.words.len(),

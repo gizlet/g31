@@ -2,6 +2,10 @@
 //! render device. The opt-in Linux loader test records dispatches without
 //! executing a shader or writing an output word.
 use super::*;
+#[cfg(target_os = "linux")]
+mod address;
+#[cfg(target_os = "linux")]
+mod address_reference;
 mod draw;
 mod image_board;
 #[cfg(target_os = "linux")]

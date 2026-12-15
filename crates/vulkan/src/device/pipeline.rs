@@ -46,6 +46,7 @@ pub(super) struct Kernel {
 }
 pub(super) enum Pipeline {
     Compute(Arc<Kernel>),
+    Address(Arc<address::Kernel>),
     Graphics(Arc<super::graphics::Pipeline>),
 }
 impl Object for vk::Pipeline {
@@ -372,6 +373,12 @@ unsafe fn compile(
         &specs,
     )?;
     let program = request.executable(key)?;
+    if let Some(info) = program.address {
+        let space = request.logical.addresses.as_ref().ok_or(UNSUPPORTED)?;
+        return Ok(Pipeline::Address(address::Kernel::new(
+            space, program, info, layout,
+        )?));
+    }
     let raw = program.raw;
     let mut kernel = Kernel {
         program,

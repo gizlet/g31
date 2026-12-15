@@ -189,6 +189,7 @@ fn merges_pin_programs_and_reject_foreign_sources_before_mutation() {
 fn fake() -> Arc<Executable> {
     unsafe extern "C" fn release(_: Token) {}
     Arc::new(Executable {
+        address: None,
         raw: ptr::dangling_mut(),
         destroy: release,
     })

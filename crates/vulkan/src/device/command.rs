@@ -31,6 +31,7 @@ struct Bindings {
     graphics: graphics::State,
     scope: Option<rendering::Scope>,
     pipeline: Option<Arc<Kernel>>,
+    address: Option<Arc<address::Kernel>>,
     sets: [Option<Bound>; MAX_SETS],
     bytes: [u8; MAX_PUSH],
     written: u64,
@@ -43,6 +44,7 @@ impl Default for Bindings {
             graphics: graphics::State::default(),
             scope: None,
             pipeline: None,
+            address: None,
             sets: std::array::from_fn(|_| None),
             bytes: [0; MAX_PUSH],
             written: 0,
@@ -301,7 +303,14 @@ unsafe extern "system" fn bind_pipeline(
                 (vk::PipelineBindPoint::COMPUTE, pipeline::Pipeline::Compute(k))
                     if k.layout.device == d =>
                 {
+                    state.address = None;
                     state.pipeline = Some(k.clone())
+                }
+                (vk::PipelineBindPoint::COMPUTE, pipeline::Pipeline::Address(k))
+                    if k.layout.device == d =>
+                {
+                    state.pipeline = None;
+                    state.address = Some(k.clone());
                 }
                 (vk::PipelineBindPoint::GRAPHICS, pipeline::Pipeline::Graphics(p))
                     if p.device == d =>
@@ -388,6 +397,32 @@ unsafe extern "system" fn push(
 }
 
 impl Bindings {
+    fn record_dispatch(
+        &self,
+        stream: &queue::Buffer,
+        x: u32,
+        maintenance4: bool,
+        indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
+    ) -> Result {
+        if self.scope.is_some() {
+            return Err(INVALID);
+        }
+        if let Some(k) = &self.address {
+            let packet = k.record(
+                x,
+                indirect,
+                &self.bytes,
+                self.push_size,
+                self.written,
+                maintenance4,
+            )?;
+            stream.address(packet).map_err(error)
+        } else {
+            stream
+                .dispatch(self.capture_compute(x, maintenance4, indirect)?)
+                .map_err(error)
+        }
+    }
     fn capture_compute(
         &self,
         groups_x: u32,
@@ -440,9 +475,7 @@ unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u3
             if [x, y, z].contains(&0) {
                 return Ok(());
             }
-            stream
-                .dispatch(state.capture_compute(x, cmd.get()?.device.get()?.maintenance4, None)?)
-                .map_err(error)
+            state.record_dispatch(stream, x, cmd.get()?.device.get()?.maintenance4, None)
         })
     }
 }
@@ -465,13 +498,12 @@ unsafe extern "system" fn dispatch_indirect(
             }
             let start = binding.offset.checked_add(offset).ok_or(INVALID)?;
             let indirect = (Arc::downgrade(binding), start);
-            stream
-                .dispatch(state.capture_compute(
-                    0,
-                    cmd.get()?.device.get()?.maintenance4,
-                    Some(indirect),
-                )?)
-                .map_err(error)
+            state.record_dispatch(
+                stream,
+                0,
+                cmd.get()?.device.get()?.maintenance4,
+                Some(indirect),
+            )
         })
     }
 }

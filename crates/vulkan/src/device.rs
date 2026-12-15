@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(crate) mod address;
 mod binding;
 pub(super) mod cache;
 mod command;
@@ -202,6 +203,7 @@ unsafe extern "system" fn destroy<H: Object>(_: vk::Device, h: H, _: Alloc<'_>) 
 struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
+    addresses: Option<Arc<address::Space>>,
     inline: bool,
     inline_update: bool,
     uniform_update: bool,
@@ -295,6 +297,7 @@ impl Logical {
         Self {
             sampled,
             private: private::State::default(),
+            addresses: None,
             inline: false,
             inline_update: false,
             uniform_update: false,
@@ -396,6 +399,9 @@ pub(super) unsafe extern "system" fn open(
             enabled.update,
             enabled.timeline,
         );
+        if enabled.address {
+            logical.addresses = Some(address::Space::new(&physical.render)?);
+        }
         logical.private = private::State::new(enabled.private_data, info)?;
         logical.inline = enabled.inline;
         logical.inline_update = enabled.inline_update;
@@ -494,6 +500,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkQueueWaitIdle" => entry!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkGetDeviceProcAddr" => entry!(proc_addr, vk::PFN_vkGetDeviceProcAddr),
         _ => memory::lookup(command)
+            .or_else(|| address::lookup(command))
             .or_else(|| maintenance::lookup(command))
             .or_else(|| private::lookup(command))
             .or_else(|| cache::lookup(command))

@@ -6,7 +6,7 @@ mod layouts;
 mod render;
 #[cfg(test)]
 mod tests;
-use crate::device::{event, transfer};
+use crate::device::{address, event, transfer};
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -62,6 +62,7 @@ enum Op {
     Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
+    Address(address::Recorded),
     Transfer(transfer::Recorded),
     Event(event::Recorded),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
@@ -91,6 +92,9 @@ impl Data {
             return Err(Error::InvalidSync);
         };
         let next = self.budget.after(&operation)?;
+        if matches!(operation, Op::Address(_)) {
+            stream.uses_device_addresses();
+        }
         stream.record(operation, accesses)?;
         self.budget = next;
         Ok(())
@@ -237,6 +241,7 @@ impl Queue {
 
 #[derive(Default)]
 struct Batch {
+    addresses: Option<Arc<address::Snapshot>>,
     layouts: layouts::Pending,
     budget: Budget,
     buffers: Vec<Arc<Buffer>>,
@@ -292,6 +297,9 @@ impl Batch {
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
+                Op::Address(packet) => self
+                    .work
+                    .push(Work::Address(packet.resolve(&mut self.addresses)?)),
                 Op::Secondary(child, generation) => {
                     if !generation.load(Ordering::Acquire) {
                         return Err(Error::StaleObject);
@@ -393,6 +401,7 @@ impl Buffer {
                 Op::Graphics(packet) => packet.resolve_for(false).is_err(),
                 Op::Clear(_) => false,
                 Op::Compute(packet) => !packet.live(),
+                Op::Address(packet) => !packet.live(),
                 Op::Event(event) => !event.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
                 Op::Layout(layout) => layout.resolve().is_err(),
@@ -497,6 +506,10 @@ impl Buffer {
         }
     }
 
+    pub(crate) fn address(&self, operation: address::Recorded) -> Result<()> {
+        self.data.lock().unwrap().push(Op::Address(operation), &[])
+    }
+
     pub(crate) fn dispatch(&self, operation: crate::device::Recorded) -> Result<()> {
         self.data.lock().unwrap().push(Op::Compute(operation), &[])
     }
@@ -552,6 +565,12 @@ impl Buffer {
             .parents
             .try_reserve(1)
             .map_err(|_| Error::OutOfMemory)?;
+        if let (Recording::Open(primary), Recording::Sealed(commands)) =
+            (&mut parent.recording, &child.recording)
+            && commands.uses_device_addresses()
+        {
+            primary.uses_device_addresses();
+        }
         parent.push(
             Op::Secondary(secondary.clone(), child.generation.clone()),
             &[],
@@ -602,6 +621,14 @@ fn inspect_work<T>(buffer: &Arc<Buffer>, select: impl Fn(Work) -> Option<T>) -> 
         .into_iter()
         .map(|work| select(work).ok_or(Error::InvalidSync))
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_addresses(buffer: &Arc<Buffer>) -> Result<Vec<address::Invocation>> {
+    inspect_work(buffer, |w| match w {
+        Work::Address(a) => Some(a),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

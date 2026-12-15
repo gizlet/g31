@@ -26,7 +26,8 @@ impl Render {
                 | g31_abi::ASYNC_CLEAR
                 | g31_abi::COMPUTE
                 | g31_abi::COMPUTE_1D
-                | g31_abi::COMPUTE_UNIFORMS,
+                | g31_abi::COMPUTE_UNIFORMS
+                | g31_abi::COMPUTE_ADDRESS,
         )
         .ok_or(Error::DeviceLost)?;
         // SAFETY: the core duplicates a validated render fd.
@@ -34,7 +35,7 @@ impl Render {
         if device.is_null() {
             return Err(Error::DeviceLost);
         }
-        if unsafe { api.compute_uniforms() }.is_none() {
+        if unsafe { api.compute_address() }.is_none() {
             unsafe { (api.close)(device) };
             return Err(Error::DeviceLost);
         }
@@ -157,6 +158,7 @@ pub(super) enum Work {
     Graphics(crate::device::graphics::Invocation),
     Clear(Clear),
     Compute(crate::device::Invocation),
+    Address(crate::device::address::Invocation),
     Transfer(crate::device::transfer::Invocation),
     Event(crate::device::event::Invocation),
 }
@@ -167,6 +169,7 @@ impl Work {
             Self::Graphics(target) => target.belongs_to(render),
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
+            Self::Address(invocation) => invocation.belongs_to(render),
             Self::Transfer(transfer) => transfer.belongs_to(render),
             Self::Event(_) => true, // single logical queue, validated at record time
         }
@@ -187,6 +190,10 @@ impl Active {
     fn begin(mut work: Work) -> Result<Option<Self>> {
         let (api, fence) = match &mut work {
             Work::Graphics(target) => target.start()?,
+            Work::Address(dispatch) => match dispatch.start().map_err(|_| Error::DeviceLost)? {
+                Some(job) => job,
+                None => return Ok(None),
+            },
             Work::Event(event) => {
                 // The preceding job has already retired successfully. A
                 // host signal was checked on admission, so never block here.

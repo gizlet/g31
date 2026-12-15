@@ -10,7 +10,8 @@ pub(crate) struct Allocation {
     live: AtomicBool,
     pub(crate) render: Option<Arc<Render>>,
     pub(crate) bo: g31_abi::Handle,
-    size: u64,
+    pub(super) size: u64,
+    pub(super) address: u64,
     mapped: AtomicBool,
 }
 
@@ -34,6 +35,7 @@ impl Allocation {
             render: Some(render.clone()),
             bo,
             size,
+            address: 0,
             mapped: AtomicBool::new(false),
         })
     }
@@ -221,10 +223,16 @@ unsafe extern "system" fn allocate(
     out: *mut vk::DeviceMemory,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
-        if out.is_null() || info.s_type != vk::StructureType::MEMORY_ALLOCATE_INFO {
+        let info = &items(info, 1)?[0];
+        if out.is_null()
+            || !out.is_aligned()
+            || info.s_type != vk::StructureType::MEMORY_ALLOCATE_INFO
+        {
             return Err(INVALID);
         }
+        out.write(vk::DeviceMemory::null());
+        let logical = device.get()?;
+        let address = address::allocation_flags(logical, info)?;
         if info.memory_type_index != 0
             || !(1..=u64::from(u32::MAX)).contains(&info.allocation_size)
             || info.allocation_size > device.get()?.max_buffer_size
@@ -243,18 +251,23 @@ unsafe extern "system" fn allocate(
         if bo.is_null() {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
-        create(
-            out,
-            alloc,
-            Arc::new(Allocation {
-                device,
-                live: AtomicBool::new(true),
-                render: Some(render),
-                bo,
-                size: info.allocation_size,
-                mapped: AtomicBool::new(false),
-            }),
-        )
+        let mut allocation = Arc::new(Allocation {
+            device,
+            live: AtomicBool::new(true),
+            render: Some(render),
+            bo,
+            size: info.allocation_size,
+            mapped: AtomicBool::new(false),
+            address: 0,
+        });
+        if address {
+            logical
+                .addresses
+                .as_ref()
+                .ok_or(UNSUPPORTED)?
+                .allocate(&mut allocation)?;
+        }
+        create(out, alloc, allocation)
     })
 }
 
@@ -270,13 +283,20 @@ unsafe extern "system" fn free_memory(device: vk::Device, memory: vk::DeviceMemo
 }
 
 impl Buffer {
+    pub(super) fn addressable(&self) -> bool {
+        self.usage
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+    }
     fn prepare(
         &self,
         device: vk::Device,
         allocation: &Arc<Allocation>,
         offset: u64,
     ) -> Result<Arc<Backing>> {
-        if self.device != device || self.binding.get().is_some() {
+        if self.device != device
+            || self.binding.get().is_some()
+            || self.addressable() && allocation.address == 0
+        {
             return Err(INVALID);
         }
         Backing::bind(device, allocation, offset, self.requirements())
@@ -300,6 +320,14 @@ unsafe extern "system" fn bind(
     status(|| unsafe {
         let buf = buffer.get()?;
         let backing = buf.prepare(device, mem.get()?, offset)?;
+        if buf.addressable() {
+            device
+                .get()?
+                .addresses
+                .as_ref()
+                .ok_or(UNSUPPORTED)?
+                .register(&[(buf, backing.clone())])?;
+        }
         buf.binding.set(backing).map_err(|_| INVALID)
     })
 }
@@ -331,6 +359,14 @@ unsafe extern "system" fn bind_many(
             let backing = buffer.prepare(device, info.memory.get()?, info.memory_offset)?;
             pending.push((buffer, backing));
         }
+        if pending.iter().any(|(b, _)| b.addressable()) {
+            device
+                .get()?
+                .addresses
+                .as_ref()
+                .ok_or(UNSUPPORTED)?
+                .register(&pending)?;
+        }
         for (buffer, backing) in pending {
             buffer.binding.set(backing).map_err(|_| INVALID)?;
         }
@@ -345,12 +381,19 @@ impl Buffer {
         device: vk::Device,
         info: &vk::BufferCreateInfo<'_>,
     ) -> Result<Self> {
-        let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+        let mut supported = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::UNIFORM_BUFFER
             | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
+        if info
+            .usage
+            .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+            && unsafe { device.get()? }.addresses.is_some()
+        {
+            supported |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
         if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
             return Err(INVALID);
         }
@@ -454,7 +497,7 @@ pub(super) unsafe fn write_requirements(
 }
 
 unsafe extern "system" fn map(
-    _: vk::Device,
+    device: vk::Device,
     memory: vk::DeviceMemory,
     offset: u64,
     size: u64,
@@ -463,6 +506,9 @@ unsafe extern "system" fn map(
 ) -> vk::Result {
     status(|| unsafe {
         let mem = memory.get()?;
+        if !mem.device.is_null() && mem.device != device {
+            return Err(INVALID);
+        }
         let render = mem.render.as_ref().ok_or(LOST)?;
         let remaining = mem.size.checked_sub(offset).ok_or(INVALID)?;
         let len = if size == vk::WHOLE_SIZE {
@@ -488,9 +534,10 @@ unsafe extern "system" fn map(
     })
 }
 
-unsafe extern "system" fn unmap(_: vk::Device, memory: vk::DeviceMemory) {
+unsafe extern "system" fn unmap(device: vk::Device, memory: vk::DeviceMemory) {
     unsafe {
         if let Ok(mem) = memory.get()
+            && (mem.device == device || mem.device.is_null())
             && let Some(render) = &mem.render
             && mem.mapped.load(Ordering::Acquire)
         {
@@ -501,14 +548,15 @@ unsafe extern "system" fn unmap(_: vk::Device, memory: vk::DeviceMemory) {
 }
 
 unsafe extern "system" fn coherent(
-    _: vk::Device,
+    device: vk::Device,
     n: u32,
     ranges: *const vk::MappedMemoryRange<'_>,
 ) -> vk::Result {
     status(|| unsafe {
         for range in items(ranges, n)? {
             let mem = range.memory.get()?;
-            if !mem.mapped.load(Ordering::Acquire)
+            if (!mem.device.is_null() && mem.device != device)
+                || !mem.mapped.load(Ordering::Acquire)
                 || range.offset >= mem.size
                 || (range.size != vk::WHOLE_SIZE
                     && (range.size == 0 || range.size > mem.size - range.offset))
@@ -533,6 +581,7 @@ pub(super) fn fixture(size: u64) -> vk::DeviceMemory {
             render: None,
             bo: ptr::null_mut(),
             size,
+            address: 0,
             mapped: AtomicBool::new(false),
         }),
         Allocator::default(),
