@@ -2195,8 +2195,8 @@
       "commands": [],
       "id": "SYS-FRAME-TIMING",
       "requires": "Correlate command cost, completion, memory traffic and display events for the same frame using the frozen benchmark inputs and clock domains.",
-      "section": "P0 measurements",
-      "source": "profiles/bench.toml",
+      "section": "Offline measurements",
+      "source": "profiles/README.md",
       "target": "system",
       "tests": [
         "CLOCK-23",
@@ -2262,8 +2262,8 @@
       "commands": [],
       "id": "SYS-OTA",
       "requires": "On each Gizlet OS board test staged update, boot confirmation, interrupted activation and recovery of the previous runtime.",
-      "section": "Gizlet OS host",
-      "source": "profiles/p0.toml",
+      "section": "Gizlet OS recovery",
+      "source": "profiles/README.md",
       "target": "system",
       "tests": [
         "OTA-19",

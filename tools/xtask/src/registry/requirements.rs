@@ -178,13 +178,35 @@ impl Inventory {
             "missing clause metadata for {id}"
         );
         if clause.target == "system" {
+            let path = Path::new(&clause.source);
             ensure!(
                 clause.commands.is_empty()
                     && (clause.source.starts_with("profiles/")
                         || clause.source.starts_with("docs/"))
-                    && Path::new(&clause.source).is_file(),
+                    && path
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && !path.is_symlink()
+                    && path.is_file(),
                 "invalid integration contract {id}"
             );
+            let source = fs::read_to_string(path)?;
+            let found = match path.extension().and_then(|s| s.to_str()) {
+                Some("toml") => {
+                    let doc: toml::Value = toml::from_str(&source)?;
+                    clause
+                        .section
+                        .split('.')
+                        .try_fold(&doc, |v, part| v.get(part))
+                        .is_some()
+                }
+                Some("md") => source
+                    .lines()
+                    .filter(|l| l.starts_with('#'))
+                    .any(|l| l.trim_start_matches('#').trim() == clause.section),
+                _ => false,
+            };
+            ensure!(found, "unresolved local section for {id}");
         } else {
             let api = self
                 .profiles

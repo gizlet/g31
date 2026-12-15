@@ -49,8 +49,8 @@ tests = ["STRESS", "LEAKS", "THERMAL", "SUSPEND"]
 [[clause]]
 id = "SYS-FRAME-TIMING"
 target = "system"
-source = "profiles/bench.toml"
-section = "P0 measurements"
+source = "profiles/README.md"
+section = "Offline measurements"
 requires = "Correlate command cost, completion, memory traffic and display events for the same frame using the frozen benchmark inputs and clock domains."
 commands = []
 tests = ["CLOCK-23", "CPU-COMMAND", "GPU-MEMORY", "END-TO-END"]
@@ -58,8 +58,8 @@ tests = ["CLOCK-23", "CPU-COMMAND", "GPU-MEMORY", "END-TO-END"]
 [[clause]]
 id = "SYS-OTA"
 target = "system"
-source = "profiles/p0.toml"
-section = "Gizlet OS host"
+source = "profiles/README.md"
+section = "Gizlet OS recovery"
 requires = "On each Gizlet OS board test staged update, boot confirmation, interrupted activation and recovery of the previous runtime."
 commands = []
 tests = ["OTA-19", "OTA-ROLLBACK"]

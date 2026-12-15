@@ -115,6 +115,15 @@ host benchmarks, QEMU checks and instrumented builds separately. Checksums
 bind bytes to a reviewed run. They cannot independently certify the collector
 or prove that a hardware assertion is truthful.
 
+## Gizlet OS recovery
+
+The [R36S](boards/r36s.toml) and [R36MAX2](boards/r36max2.toml) plans
+require both `OTA-19` and `OTA-ROLLBACK`. Record the staged generation,
+the matching launcher and runtime, the first confirmed display event
+and the generation selected after interrupting activation. Confirm that
+the prior generation can boot and display a frame again. The separate
+[H700 host](boards/h700.toml) uses `HOST-ROLLBACK` instead.
+
 ## Local prerequisite checks
 
 The read-only preflight inspects the local device tree, panel modes, kernel,
@@ -140,6 +149,11 @@ A missing file and an absent reviewed checksum are separate blockers. The
 preflight cannot create checksums for the plan or substitute host test data.
 
 ## Offline measurements
+
+Join `CLOCK-23` to `CPU-COMMAND`, `GPU-MEMORY` and `END-TO-END` in the
+[P0 plan](p0.toml) using frame and submission identifiers. Preserve the
+original clock domain of every interval and use the [reviewed input and
+budget policy](bench.toml) when comparing builds.
 
 Use `cargo xtask analyze --input experiment.json` to compare recorded traces.
 The [typed schema](../tools/xtask/src/stats.rs) and
