@@ -33,6 +33,8 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE_VISIBILITY
             | g31_abi::COMPUTE_SUBGROUP
             | g31_abi::COMPUTE_BALLOT
+            | g31_abi::COMPUTE_LAYOUT
+            | g31_abi::COMPUTE_DOT
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE

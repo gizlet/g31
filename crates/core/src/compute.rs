@@ -9,41 +9,52 @@ use std::{
 };
 
 mod address;
+#[cfg(test)]
+mod arithmetic_tests;
 mod ballot;
+mod dot;
 mod subgroup;
 mod visibility;
-static TABLE: g31_abi::ComputeBallot = g31_abi::ComputeBallot {
-    compile_ballot: ballot::compile,
-    destroy_ballot: ballot::destroy,
-    submit_ballot: ballot::submit,
-    base: g31_abi::ComputeSubgroup {
-        compile_subgroup: subgroup::compile,
-        destroy_subgroup: subgroup::destroy,
-        submit_subgroup: subgroup::submit,
-        base: g31_abi::ComputeVisibility {
-            compile_visibility: visibility::compile,
-            destroy_visibility: visibility::destroy,
-            submit_visibility: visibility::submit,
-            base: g31_abi::ComputeAddress {
-                buffer_address: address::buffer_address,
-                compile_address: address::compile,
-                destroy_address: address::destroy,
-                submit_address: address::submit,
-                base: ComputeUniforms {
-                    base: Compute {
-                        compile,
-                        reflect,
-                        destroy,
-                        submit,
-                        map,
-                        unmap,
-                        gpu_id,
-                        grid,
-                        submit_1d,
-                        read_dispatch,
+static TABLE: g31_abi::ComputeDot = g31_abi::ComputeDot {
+    compile_dot: dot::compile,
+    destroy_dot: dot::destroy,
+    submit_dot: dot::submit,
+    base: g31_abi::ComputeLayout {
+        compile_layout,
+        base: g31_abi::ComputeBallot {
+            compile_ballot: ballot::compile,
+            destroy_ballot: ballot::destroy,
+            submit_ballot: ballot::submit,
+            base: g31_abi::ComputeSubgroup {
+                compile_subgroup: subgroup::compile,
+                destroy_subgroup: subgroup::destroy,
+                submit_subgroup: subgroup::submit,
+                base: g31_abi::ComputeVisibility {
+                    compile_visibility: visibility::compile,
+                    destroy_visibility: visibility::destroy,
+                    submit_visibility: visibility::submit,
+                    base: g31_abi::ComputeAddress {
+                        buffer_address: address::buffer_address,
+                        compile_address: address::compile,
+                        destroy_address: address::destroy,
+                        submit_address: address::submit,
+                        base: ComputeUniforms {
+                            base: Compute {
+                                compile,
+                                reflect,
+                                destroy,
+                                submit,
+                                map,
+                                unmap,
+                                gpu_id,
+                                grid,
+                                submit_1d,
+                                read_dispatch,
+                            },
+                            uniforms,
+                            read_uniform,
+                        },
                     },
-                    uniforms,
-                    read_uniform,
                 },
             },
         },
@@ -60,6 +71,36 @@ unsafe extern "C" fn compile(
     name: *const c_char,
     entries: *const u32,
     count: usize,
+) -> Handle {
+    // A client using the old prefix has no way to negotiate compact layouts.
+    unsafe { compile_input(code, words, name, entries, count, null_mut()) }
+}
+
+unsafe extern "C" fn compile_layout(
+    code: *const u32,
+    words: usize,
+    name: *const c_char,
+    entries: *const u32,
+    count: usize,
+    needs_standard: *mut u32,
+) -> Handle {
+    if needs_standard.is_null() || !needs_standard.is_aligned() {
+        return null_mut();
+    }
+    // SAFETY: a writable output word remains live for the entire call.
+    unsafe {
+        needs_standard.write(0);
+        compile_input(code, words, name, entries, count, needs_standard)
+    }
+}
+
+unsafe fn compile_input(
+    code: *const u32,
+    words: usize,
+    name: *const c_char,
+    entries: *const u32,
+    count: usize,
+    needs_standard: *mut u32,
 ) -> Handle {
     if code.is_null()
         || !(5..=32768).contains(&words)
@@ -85,10 +126,22 @@ unsafe extern "C" fn compile(
             )
         }
     }
-    match compile_spirv(bytes, entry, &specs[..count]) {
-        Ok(module) => allocate(module).cast(),
-        Err(_) => null_mut(),
+    let Ok(module) = compile_spirv(bytes, entry, &specs[..count]) else {
+        return null_mut();
+    };
+    let compact = module.standard_layout;
+    if compact && needs_standard.is_null() {
+        return null_mut();
     }
+    let result = allocate(module);
+    if compact && !result.is_null() {
+        // SAFETY: the layout entry point validated the output. The legacy
+        // entry point returns above for every program requiring the flag.
+        unsafe {
+            needs_standard.write(1);
+        }
+    }
+    result.cast()
 }
 unsafe extern "C" fn reflect(
     kernel: Handle,
