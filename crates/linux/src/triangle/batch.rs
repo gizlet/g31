@@ -849,6 +849,7 @@ mod tests {
             size: [64; 2],
             levels: 1,
             clamped: false,
+            srgb: false,
             sampler: crate::Sampler::NEAREST,
             params: crate::SamplerParams::default(),
             source: crate::triangle::raster::TextureSource::Plane(Plane {

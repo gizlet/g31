@@ -112,6 +112,8 @@ pub(super) struct TextureInfo {
     pub levels: u8,
     /// The client explicitly limited its accessible mip range.
     pub clamped: bool,
+    /// Decode only the RGB channels of an owned normalized upload.
+    pub srgb: bool,
     pub sampler: Sampler,
     pub params: SamplerParams,
     pub source: TextureSource,
@@ -164,6 +166,7 @@ impl TextureInfo {
             size: [8, 8],
             levels: 1,
             clamped: false,
+            srgb: false,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
             source: TextureSource::Inline,
@@ -231,6 +234,9 @@ impl TextureInfo {
             layout: Layout::Linear { pitch: 0 },
         }; MAX_MIPS];
         let format = if let Some(plane) = self.plane() {
+            if self.srgb {
+                return Err(invalid("sRGB decoding requires an owned color upload"));
+            }
             let offset = u64::from(plane.offset);
             surfaces[0] = Surface {
                 gpu: plane
@@ -281,7 +287,7 @@ impl TextureInfo {
         Texture2D {
             size: self.size,
             format,
-            srgb: false,
+            srgb: self.srgb,
             mips: &surfaces[..count],
         }
         .encode_with_params(gpu, self.sampler, self.params)
@@ -394,7 +400,14 @@ impl Device {
         levels: &[&[u8]],
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        self.upload_tight(size, levels, sampler, SamplerParams::default(), false)
+        self.upload_tight(
+            size,
+            levels,
+            sampler,
+            SamplerParams::default(),
+            false,
+            false,
+        )
     }
 
     /// Upload exactly the level range selected by GL_TEXTURE_MAX_LEVEL or
@@ -418,7 +431,21 @@ impl Device {
         sampler: Sampler,
         params: SamplerParams,
     ) -> io::Result<SampledImage> {
-        self.upload_tight(size, levels, sampler, params, true)
+        self.upload_levels_with_encoding(size, levels, sampler, params, false)
+    }
+
+    /// Upload exactly the accessible levels in tightly packed RGBA8 form.
+    /// Expand RGB8 with opaque alpha before calling. For sRGB input, keep
+    /// the encoded bytes unchanged and let the texture unit decode RGB.
+    pub fn upload_levels_with_encoding(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+        params: SamplerParams,
+        srgb: bool,
+    ) -> io::Result<SampledImage> {
+        self.upload_tight(size, levels, sampler, params, true, srgb)
     }
 
     fn upload_tight(
@@ -428,6 +455,7 @@ impl Device {
         sampler: Sampler,
         params: SamplerParams,
         clamped: bool,
+        srgb: bool,
     ) -> io::Result<SampledImage> {
         chain_size(size, levels.len(), sampler, clamped)?;
         let mut pitched = [(&[][..], 0usize); MAX_MIPS];
@@ -439,7 +467,14 @@ impl Device {
             }
             pitched[i] = (*src, width);
         }
-        self.upload_pitched(size, &pitched[..levels.len()], sampler, params, clamped)
+        self.upload_pitched(
+            size,
+            &pitched[..levels.len()],
+            sampler,
+            params,
+            clamped,
+            srgb,
+        )
     }
 
     /// Each tuple is a source byte slice and its row pitch in bytes. Only
@@ -450,7 +485,14 @@ impl Device {
         levels: &[(&[u8], usize)],
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        self.upload_pitched(size, levels, sampler, SamplerParams::default(), false)
+        self.upload_pitched(
+            size,
+            levels,
+            sampler,
+            SamplerParams::default(),
+            false,
+            false,
+        )
     }
 
     fn upload_pitched(
@@ -460,6 +502,7 @@ impl Device {
         sampler: Sampler,
         params: SamplerParams,
         clamped: bool,
+        srgb: bool,
     ) -> io::Result<SampledImage> {
         params
             .validate()
@@ -471,6 +514,7 @@ impl Device {
             size,
             levels: levels.len() as u8,
             clamped,
+            srgb,
             sampler,
             params,
             source: TextureSource::Inline,
@@ -566,6 +610,7 @@ impl Device {
             size,
             levels: 1,
             clamped: false,
+            srgb: false,
             sampler,
             params: SamplerParams::default(),
             source: TextureSource::Plane(plane),
@@ -592,6 +637,7 @@ impl Device {
             size,
             levels: 1,
             clamped: false,
+            srgb: false,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
             source: TextureSource::Plane(Plane {
@@ -635,6 +681,70 @@ mod tests {
     };
     fn read(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn srgb_is_an_owned_texture_attribute_and_does_not_rewrite_pixels() {
+        let info = TextureInfo {
+            size: [4, 2],
+            levels: 2,
+            clamped: true,
+            srgb: true,
+            sampler: Sampler {
+                mip: Some(Filter::Linear),
+                ..clamp(true)
+            },
+            ..TextureInfo::probe(SRC)
+        };
+        // Encoded RGB, including expanded opaque RGB8 and fractional alpha.
+        let pixels = [11, 43, 173, 255, 128, 97, 241, 64].repeat(4);
+        let mip = [188, 100, 17, 33, 63, 0, 3, 255];
+        let levels = [(pixels.as_slice(), 16), (mip.as_slice(), 8)];
+        let srgb = upload_image(info, &levels).unwrap();
+        let linear = upload_image(
+            TextureInfo {
+                srgb: false,
+                ..info
+            },
+            &levels,
+        )
+        .unwrap();
+        assert_eq!(read(&srgb, 0), 0x6ec0_0022);
+        assert_eq!(read(&linear, 0), 0x2ec0_0022);
+        assert_eq!(srgb[4..], linear[4..]);
+        assert_eq!(srgb[320..336], pixels[..16]);
+        assert_eq!(srgb[384..400], pixels[16..]);
+        assert_eq!(srgb[448..456], mip);
+        let view = info.rebound(BO, Sampler::NEAREST, SamplerParams::default());
+        let descriptor = view.descriptor().unwrap();
+        assert_eq!(read(&descriptor, 0), 0x6ec0_0022);
+        assert_eq!(read(&descriptor, 32) & (1 << 22), 0); // sRGB override disabled
+        assert_eq!(descriptor[64..], srgb[64..TEXTURE_BYTES]);
+        assert_eq!(view.separate_storage(), Some(SRC));
+    }
+
+    #[test]
+    fn external_planes_and_depth_restore_cannot_opt_in_to_srgb() {
+        for depth_pair in [false, true] {
+            let original = TextureInfo {
+                source: TextureSource::Plane(Plane {
+                    depth_pair,
+                    mapping: SRC,
+                    format: Format::Rgba8,
+                    stride: 64,
+                    offset: 0,
+                }),
+                ..TextureInfo::probe(BO)
+            };
+            original.descriptor().unwrap();
+            let err = TextureInfo {
+                srgb: true,
+                ..original
+            }
+            .descriptor()
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
@@ -752,6 +862,7 @@ mod tests {
             sampler,
             levels: 2,
             clamped: true,
+            srgb: false,
             params: SamplerParams::default(),
             source: TextureSource::Inline,
         };
@@ -801,6 +912,7 @@ mod tests {
             size: [5, 3],
             levels: 3,
             clamped: false,
+            srgb: false,
             sampler,
             params: SamplerParams::default(),
             source: TextureSource::Inline,
@@ -856,6 +968,7 @@ mod tests {
                 size: [13, 7],
                 levels: 1,
                 clamped: false,
+                srgb: false,
                 sampler,
                 params: SamplerParams::default(),
                 source: TextureSource::Plane(Plane {
@@ -906,6 +1019,7 @@ mod tests {
             size: [3, 2],
             levels: 1,
             clamped: false,
+            srgb: false,
             sampler: clamp(false),
             params: SamplerParams::default(),
             source: TextureSource::Inline,
