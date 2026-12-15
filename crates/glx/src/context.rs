@@ -85,6 +85,7 @@ pub struct Context {
 impl Drop for Context {
     fn drop(&mut self) {
         if let Some(client) = self.owner.upgrade()
+            && let Some(_live) = client.subscriptions.connected()
             && let Ok(req) = glx::destroy_context(&client.conn, self.xid)
         {
             let _ = req.check();

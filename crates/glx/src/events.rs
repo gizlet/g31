@@ -3,15 +3,17 @@
 //! while an idle record identifies one exact pixmap ownership transfer.
 use super::{
     P,
-    x11::{Client, Library},
+    x11::{Client, Library, lock},
 };
 use std::{
+    collections::HashMap,
     ptr::null_mut,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use x11rb::{
     connection::{Connection, RequestConnection},
     protocol::present,
+    xcb_ffi::XCBConnection,
 };
 
 type Register = unsafe extern "C" fn(P, P, u32, *mut u32) -> P;
@@ -129,10 +131,54 @@ impl Feedback {
     }
 }
 
-pub struct Listener {
-    owner: Weak<Client>,
+struct Registration {
     api: &'static Events,
     queue: usize,
+    window: u32,
+}
+
+impl Registration {
+    fn close(self, conn: &XCBConnection, eid: u32) {
+        // Wait for server acknowledgement before removing the private queue.
+        // A destroyed application window may already have lost its selection.
+        if let Ok(req) = present::select_input(conn, eid, self.window, present::EventMask::NO_EVENT)
+        {
+            let _ = req.check();
+        }
+        // SAFETY: the display registry owns the queue exclusively and removes
+        // each registration exactly once, even if TLS outlives XCloseDisplay.
+        unsafe { (self.api.unregister)(conn.get_raw_xcb_connection(), self.queue as P) }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    queues: HashMap<u32, Registration>,
+    serial: u32,
+    closed: bool,
+}
+
+#[derive(Default)]
+pub struct Subscriptions(Mutex<State>);
+impl Subscriptions {
+    /// X11 resources may be released from TLS after Xlib started closing
+    /// the display. Pin its transport for the checked destroy request.
+    pub fn connected(&self) -> Option<impl Drop + '_> {
+        let state = lock(&self.0);
+        (!state.closed).then_some(state)
+    }
+
+    pub fn shutdown(&self, conn: &XCBConnection) {
+        let mut state = lock(&self.0);
+        state.closed = true;
+        for (eid, reg) in state.queues.drain() {
+            reg.close(conn, eid);
+        }
+    }
+}
+
+pub struct Listener {
+    owner: Weak<Client>,
     opcode: u8,
     eid: u32,
     window: u32,
@@ -142,12 +188,20 @@ impl Listener {
     pub fn create(c: &Arc<Client>, window: u32) -> Option<Self> {
         static API: OnceLock<Option<Events>> = OnceLock::new();
         let api = API.get_or_init(Events::load).as_ref()?;
+        let mut state = lock(&c.subscriptions.0);
+        if state.closed {
+            return None;
+        }
+        state.queues.try_reserve(1).ok()?;
         let opcode = c
             .conn
             .extension_information(present::X11_EXTENSION_NAME)
             .ok()??
             .major_opcode;
         let eid = c.conn.generate_id().ok()?;
+        if state.queues.contains_key(&eid) {
+            return None;
+        }
         // SAFETY: libxcb owns the borrowed Xlib connection. Each listener
         // reserves its own XID, without an optional client timestamp pointer.
         let queue = unsafe {
@@ -161,30 +215,46 @@ impl Listener {
         if queue.is_null() {
             return None;
         }
-        let listener = Self {
-            owner: Arc::downgrade(c),
+        let reg = Registration {
             api,
             queue: queue as usize,
-            opcode,
-            eid,
             window,
         };
         let mask = present::EventMask::COMPLETE_NOTIFY | present::EventMask::IDLE_NOTIFY;
-        present::select_input(&c.conn, eid, window, mask)
-            .ok()?
-            .check()
-            .ok()?;
-        Some(listener)
+        if !present::select_input(&c.conn, eid, window, mask).is_ok_and(|req| req.check().is_ok()) {
+            reg.close(&c.conn, eid);
+            return None;
+        }
+        state.queues.insert(eid, reg);
+        Some(Self {
+            owner: Arc::downgrade(c),
+            opcode,
+            eid,
+            window,
+        })
+    }
+
+    pub fn next_serial(&self) -> Option<u32> {
+        // Present reports to every active selection on the underlying X
+        // window. A replacement GLX drawable can receive its predecessor's
+        // late CompleteNotify, which contains a serial but no pixmap or fence.
+        let c = self.owner.upgrade()?;
+        let mut state = lock(&c.subscriptions.0);
+        state.queues.get(&self.eid)?;
+        state.serial = state.serial.checked_add(1)?;
+        Some(state.serial)
     }
 
     pub fn dispatch(&self, mut apply: impl FnMut(Event)) -> Option<()> {
         let c = self.owner.upgrade()?;
+        let state = lock(&c.subscriptions.0);
+        let reg = state.queues.get(&self.eid)?;
         let raw = c.conn.get_raw_xcb_connection();
         // A bounded queue drain keeps an unexpected event flood from
         // monopolizing the calling thread.
         for _ in 0..64 {
-            // SAFETY: self owns this private queue until unregister.
-            let p = unsafe { (self.api.poll)(raw, self.queue as P) }.cast::<u8>();
+            // SAFETY: the registry guard pins this queue through the poll.
+            let p = unsafe { (reg.api.poll)(raw, reg.queue as P) }.cast::<u8>();
             if p.is_null() {
                 return c.conn.has_error().is_none().then_some(());
             }
@@ -214,13 +284,10 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         if let Some(c) = self.owner.upgrade() {
-            if let Ok(req) =
-                present::select_input(&c.conn, self.eid, self.window, present::EventMask::NO_EVENT)
-            {
-                let _ = req.check();
+            let mut state = lock(&c.subscriptions.0);
+            if let Some(reg) = state.queues.remove(&self.eid) {
+                reg.close(&c.conn, self.eid);
             }
-            // SAFETY: deregister the unique special queue exactly once.
-            unsafe { (self.api.unregister)(c.conn.get_raw_xcb_connection(), self.queue as P) }
         }
     }
 }
@@ -388,6 +455,88 @@ mod tests {
                 .unwrap()
                 .triggered
         );
+
+        drop(listener);
+        assert!(lock(&c.subscriptions.0).queues.is_empty());
+        // A failed selection also rolls back registration.
+        assert!(Listener::create(&c, pixmap).is_none());
+        assert!(lock(&c.subscriptions.0).queues.is_empty());
+
+        let glx = c.screen(index as i32).unwrap();
+        let config = glx
+            .configs
+            .iter()
+            .find(|cfg| cfg.visual == screen.root_visual)
+            .unwrap();
+        let make = || crate::drawable::lookup(&c, &glx, config, window).unwrap();
+        let draw = make();
+        let rebind = make();
+        assert!(Arc::ptr_eq(&draw, &rebind));
+        let old = lock(&draw)
+            .targets
+            .listen(&c, window)
+            .unwrap()
+            .next_serial()
+            .unwrap();
+        for f in [fence, wait] {
+            sync::reset_fence(conn, f).unwrap().check().unwrap();
+        }
+        present::pixmap(
+            conn,
+            window,
+            pixmap,
+            old,
+            0,
+            0,
+            0,
+            0,
+            0,
+            wait,
+            fence,
+            0,
+            0,
+            0,
+            0,
+            &[],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        drop(draw);
+        assert_eq!(lock(&c.subscriptions.0).queues.len(), 1);
+        // The application keeps the underlying X window alive. Deleting its
+        // last GLX reference must deselect before the blocked flip retires.
+        drop(rebind);
+        assert!(lock(&c.subscriptions.0).queues.is_empty());
+        let replacement = make();
+        let mut target = lock(&replacement);
+        let listener = target.targets.listen(&c, window).unwrap();
+        let new = listener.next_serial().unwrap();
+        assert_ne!(old, new);
+        let mut other = Feedback::new(new, pixmap, fence);
+        sync::trigger_fence(conn, wait).unwrap().check().unwrap();
+        let start = Instant::now();
+        while !sync::query_fence(conn, fence)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .triggered
+        {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        listener.dispatch(|event| other.apply(event)).unwrap();
+        assert!(other.completed.is_none() && !other.idle);
+
+        // Emulate XCloseDisplay while a thread retains a current drawable.
+        c.subscriptions.shutdown(conn);
+        assert!(listener.dispatch(|_| unreachable!()).is_none());
+        assert!(listener.next_serial().is_none());
+        assert!(Listener::create(&c, window).is_none());
+        c.subscriptions.shutdown(conn);
+        drop(target);
+        drop(replacement);
+        assert!(lock(&c.subscriptions.0).queues.is_empty());
         // Only the fixture owns this X connection. The driver never reads
         // the application queue. Its MapNotify must still be present.
         let mut mapped = false;
@@ -402,7 +551,6 @@ mod tests {
             }
         }
         assert!(mapped);
-        drop(listener);
         for f in [fence, wait] {
             sync::destroy_fence(conn, f).unwrap().check().unwrap();
         }
@@ -411,5 +559,38 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
+        close_with_live_listener();
+    }
+
+    fn close_with_live_listener() {
+        let x = Library::load(c"libX11.so.6").unwrap();
+        // SAFETY: Xlib ABI. Open a second private display, then release it
+        // once, with the real vendor close hook and an outstanding selection.
+        let (open, close) = unsafe {
+            (
+                std::mem::transmute::<P, unsafe extern "C" fn(*const libc::c_char) -> P>(
+                    x.lookup(c"XOpenDisplay").unwrap(),
+                ),
+                std::mem::transmute::<P, unsafe extern "C" fn(P) -> i32>(
+                    x.lookup(c"XCloseDisplay").unwrap(),
+                ),
+            )
+        };
+        let display = unsafe { open(std::ptr::null()) };
+        assert!(!display.is_null());
+        let c = crate::x11::client(display).unwrap();
+        present::query_version(&c.conn, 1, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let listener = Listener::create(&c, c.conn.setup().roots[0].root).unwrap();
+        assert_eq!(lock(&c.subscriptions.0).queues.len(), 1);
+        unsafe { close(display) };
+        assert!(lock(&c.subscriptions.0).closed);
+        assert!(lock(&c.subscriptions.0).queues.is_empty());
+        assert!(c.subscriptions.connected().is_none());
+        // Even a stale owner must stop before touching the disconnected XCB.
+        assert!(listener.dispatch(|_| unreachable!()).is_none());
+        drop(listener);
     }
 }

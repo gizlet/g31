@@ -7,7 +7,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_ulong},
     os::fd::AsRawFd,
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
 };
 use x11rb::{
     connection::Connection,
@@ -229,9 +229,12 @@ impl Screen {
     }
 }
 
+type NativeWindows = HashMap<(u32, u32), Weak<Mutex<super::drawable::Drawable>>>;
 pub struct Client {
     pub contexts: Mutex<HashMap<usize, Arc<super::context::Context>>>,
     pub drawables: Mutex<HashMap<u32, Arc<Mutex<super::drawable::Drawable>>>>,
+    pub natives: Mutex<NativeWindows>,
+    pub subscriptions: super::events::Subscriptions,
     pub conn: XCBConnection,
     _extension: i32,
     screens: Mutex<HashMap<i32, Arc<Screen>>>,
@@ -244,6 +247,8 @@ impl Client {
             _extension: 0,
             screens: Default::default(),
             drawables: Default::default(),
+            natives: Default::default(),
+            subscriptions: Default::default(),
             contexts: Default::default(),
         })
     }
@@ -281,6 +286,11 @@ unsafe extern "C" fn closed(dpy: P, _: *mut Codes) -> i32 {
             .position(|(key, _)| *key == dpy as usize)
             .map(|i| clients.swap_remove(i).1)
     };
+    if let Some(c) = client.as_ref() {
+        // TLS may still own a drawable. Unregister its XGE queue while
+        // Xlib's borrowed connection is valid, even if no GLVND mapping exists.
+        c.subscriptions.shutdown(&c.conn);
+    }
     if let (Some(c), Some(remove)) = (client, super::REMOVE_CONFIG.get()) {
         for screen in lock(&c.screens).values() {
             for config in &screen.configs {
@@ -303,6 +313,7 @@ extern "C" fn finish() {
     if let Some(Some(x)) = XLIB.get() {
         let clients = std::mem::take(&mut *lock(&CLIENTS));
         for (key, client) in clients {
+            client.subscriptions.shutdown(&client.conn);
             // SAFETY: closed() removes dead X displays, and GLVND keeps
             // this module alive during its last active calls.
             unsafe {
@@ -341,6 +352,8 @@ pub fn client(dpy: P) -> Option<Arc<Client>> {
             let client = Arc::new(Client {
                 contexts: Mutex::default(),
                 drawables: Mutex::default(),
+                natives: Mutex::default(),
+                subscriptions: Default::default(),
                 conn,
                 _extension: extension,
                 screens: Mutex::default(),

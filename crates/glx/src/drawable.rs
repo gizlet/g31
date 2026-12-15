@@ -37,12 +37,17 @@ pub struct Drawable {
     pub screen: Arc<Screen>,
     pub config: u32,
     pub depth: u8,
+    pub depth_stencil: bool,
     pub extent: [u16; 2],
 }
 
 impl Drop for Drawable {
     fn drop(&mut self) {
+        self.targets.detach();
         let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let Some(_live) = owner.subscriptions.connected() else {
             return;
         };
         let c = &owner.conn;
@@ -90,7 +95,16 @@ pub fn lookup(
     if attrs.visual != cfg.visual {
         return None;
     }
-    Some(Arc::new(Mutex::new(Drawable {
+    // Rebinding a live legacy window must not lose its color or D24S8
+    // storage. Avoid owning the application window after the final unbind.
+    let mut natives = lock(&client.natives);
+    let key = (xid, cfg.id);
+    if let Some(draw) = natives.get(&key).and_then(Weak::upgrade) {
+        return Some(draw);
+    }
+    natives.retain(|_, draw| draw.strong_count() != 0);
+    natives.try_reserve(1).ok()?;
+    let draw = Arc::new(Mutex::new(Drawable {
         owner: Arc::downgrade(client),
         targets: Default::default(),
         kind: Kind::Native,
@@ -99,8 +113,11 @@ pub fn lookup(
         screen: screen.clone(),
         config: cfg.id,
         depth,
+        depth_stencil: cfg.get(12) == Some(24) && cfg.get(13) == Some(8),
         extent,
-    })))
+    }));
+    natives.insert(key, Arc::downgrade(&draw));
+    Some(draw)
 }
 
 impl Drawable {
@@ -110,7 +127,10 @@ impl Drawable {
             if depth != self.depth {
                 return None;
             }
-            self.extent = extent;
+            if self.extent != extent {
+                self.targets.resized();
+                self.extent = extent;
+            }
         }
         Some(())
     }
@@ -191,6 +211,7 @@ fn construct(
             screen: screen.clone(),
             config: cfg.id,
             depth,
+            depth_stencil: cfg.get(12) == Some(24) && cfg.get(13) == Some(8),
             extent,
         })),
     );
