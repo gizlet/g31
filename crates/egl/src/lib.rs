@@ -4,6 +4,8 @@ mod entry;
 mod gl;
 mod state;
 mod surface;
+#[doc(hidden)]
+pub mod wayland;
 const NOT_INITIALIZED: i32 = 0x3001;
 const BAD_ACCESS: i32 = 0x3002;
 const BAD_ALLOC: i32 = 0x3003;
@@ -39,7 +41,11 @@ extern "C" fn get_error() -> i32 {
     ERROR.replace(SUCCESS)
 }
 extern "C" fn release_thread() -> u32 {
+    let pending = state::flush_current();
     state::unbind();
+    if let Err(e) = pending {
+        return fail(e, 0);
+    }
     ERROR.set(SUCCESS);
     1
 }
