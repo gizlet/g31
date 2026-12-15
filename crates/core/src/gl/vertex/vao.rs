@@ -1,0 +1,827 @@
+//! Vertex array objects are private to a context. Only their buffer
+//! references are shared. Deleting a name detaches the *current* array,
+//! preserving every inactive VAO and every other context's storage pins.
+use super::*;
+
+pub(super) const MAX: usize = 16;
+const CURRENT: u32 = 0x8626;
+const FLOAT: u32 = 0x1406;
+const HALF: u32 = 0x140b;
+const FIXED: u32 = 0x140c;
+const DOUBLE: u32 = 0x140a;
+const SIGNED_PACKED: u32 = 0x8d9f;
+const UNSIGNED_PACKED: u32 = 0x8368;
+const BGRA: i32 = 0x80e1;
+
+#[derive(Clone)]
+pub(super) struct Attribute {
+    pub buffer: Option<Store>,
+    pub enabled: bool,
+    pub offset: usize,
+    pub stride: usize,
+    size: i32,
+    ty: u32,
+    normalized: bool,
+    integer: bool,
+    divisor: u32,
+}
+
+impl Default for Attribute {
+    fn default() -> Self {
+        Self {
+            buffer: None,
+            enabled: false,
+            offset: 0,
+            stride: 0,
+            size: 4,
+            ty: FLOAT,
+            normalized: false,
+            integer: false,
+            divisor: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Array {
+    pub element: Option<Store>,
+    pub attrs: [Attribute; MAX],
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Float([f32; 4]),
+    Signed([i32; 4]),
+    Unsigned([u32; 4]),
+}
+impl Value {
+    fn floats(self) -> [f32; 4] {
+        match self {
+            Self::Float(v) => v,
+            Self::Signed(v) => v.map(|x| x as f32),
+            Self::Unsigned(v) => v.map(|x| x as f32),
+        }
+    }
+    fn ints(self) -> [i32; 4] {
+        match self {
+            Self::Float(v) => v.map(|x| x.round_ties_even() as i32),
+            Self::Signed(v) => v,
+            Self::Unsigned(v) => v.map(|x| x as i32),
+        }
+    }
+}
+
+pub(super) struct Arrays {
+    pub bound: u32,
+    zero: Array,
+    named: HashMap<u32, Option<Array>>,
+    cursor: u32,
+    values: [Value; MAX],
+}
+impl Default for Arrays {
+    fn default() -> Self {
+        Self {
+            bound: 0,
+            zero: Array::default(),
+            named: HashMap::new(),
+            cursor: 0,
+            values: [Value::Float([0., 0., 0., 1.]); MAX],
+        }
+    }
+}
+
+impl Arrays {
+    pub fn active(&self) -> Result<&Array> {
+        if self.bound == 0 {
+            return Ok(&self.zero);
+        }
+        self.named
+            .get(&self.bound)
+            .and_then(Option::as_ref)
+            .ok_or(INVALID_OPERATION)
+    }
+    pub fn active_mut(&mut self) -> Result<&mut Array> {
+        if self.bound == 0 {
+            return Ok(&mut self.zero);
+        }
+        self.named
+            .get_mut(&self.bound)
+            .and_then(Option::as_mut)
+            .ok_or(INVALID_OPERATION)
+    }
+    pub fn gather(&self, location: usize, order: &VertexOrder) -> Result<Vec<[[f32; 2]; 3]>> {
+        let attr = self.active()?.attrs.get(location).ok_or(INVALID_VALUE)?;
+        let mut out = Vec::new();
+        let draws = order.indices.len() / 3 * order.instances;
+        out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
+        if !attr.enabled {
+            // Disabled attributes take the current context value. This is
+            // deliberately independent of the bound VAO.
+            let [x, y, _, _] = self.values[location].floats();
+            if !x.is_finite() || !y.is_finite() {
+                return Err(INVALID_OPERATION);
+            }
+            out.resize(draws, [[x, y]; 3]);
+            return Ok(out);
+        }
+        if attr.integer {
+            return Err(INVALID_OPERATION);
+        } // current linked inputs are float vec2
+        let bytes = lock(attr.buffer.as_ref().ok_or(INVALID_OPERATION)?);
+        for instance in 0..order.instances {
+            for indices in order.indices.as_chunks::<3>().0 {
+                let mut tri = [[0.; 2]; 3];
+                for (dst, &v) in tri.iter_mut().zip(indices) {
+                    let index = if attr.divisor == 0 {
+                        v
+                    } else {
+                        instance / attr.divisor as usize
+                    };
+                    let [x, y, _, _] = attr.read(&bytes.data, index)?;
+                    if !x.is_finite() || !y.is_finite() {
+                        return Err(INVALID_OPERATION);
+                    }
+                    *dst = [x, y];
+                }
+                out.push(tri);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Capture the element stream once, before locking any vertex inputs.
+/// Element and array bindings are allowed to alias the very same store.
+pub(super) struct VertexOrder {
+    indices: Vec<usize>,
+    instances: usize,
+}
+impl VertexOrder {
+    pub fn new(
+        array: &Array,
+        first: usize,
+        count: usize,
+        index: Option<(usize, usize)>,
+        instances: usize,
+        base_vertex: i32,
+    ) -> Result<Self> {
+        if !count.is_multiple_of(3)
+            || (count / 3)
+                .checked_mul(instances)
+                .is_none_or(|n| n > g31_linux::MAX_BATCH_DRAWS)
+        {
+            return Err(OUT_OF_MEMORY);
+        }
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(count)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        if let Some((at, width)) = index {
+            let element = array.element.as_ref().ok_or(INVALID_OPERATION)?;
+            if !matches!(width, 1 | 2 | 4) {
+                return Err(INVALID_ENUM);
+            }
+            let end = at
+                .checked_add(count.checked_mul(width).ok_or(INVALID_OPERATION)?)
+                .ok_or(INVALID_OPERATION)?;
+            let bytes = lock(element);
+            for part in bytes
+                .data
+                .get(at..end)
+                .ok_or(INVALID_OPERATION)?
+                .chunks_exact(width)
+            {
+                let mut raw = [0; 4];
+                raw[..width].copy_from_slice(part);
+                let n = i64::from(u32::from_le_bytes(raw)) + i64::from(base_vertex);
+                indices.push(usize::try_from(n).map_err(|_| INVALID_OPERATION)?);
+            }
+        } else {
+            indices.extend(first..first.checked_add(count).ok_or(INVALID_OPERATION)?);
+        }
+        Ok(Self { indices, instances })
+    }
+}
+
+pub(super) fn require(c: &Binding) -> Result<()> {
+    if c.client == Client::Desktop && !c.compatibility && c.inputs.vaos.bound == 0 {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(())
+}
+
+unsafe extern "C" fn generate_vao(n: i32, out: *mut u32) {
+    current(|c| {
+        if n < 0 || n > 0 && out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let arrays = &mut c.inputs.vaos;
+        let first = reserve_names(&mut arrays.named, &mut arrays.cursor, n as usize)?;
+        for i in 0..n as usize {
+            // SAFETY: caller supplies n writable names.
+            unsafe { out.add(i).write(first + i as u32) }
+        }
+        Ok(())
+    })
+}
+extern "C" fn bind(name: u32) {
+    current(|c| {
+        let arrays = &mut c.inputs.vaos;
+        if name != 0 {
+            arrays
+                .named
+                .get_mut(&name)
+                .ok_or(INVALID_OPERATION)?
+                .get_or_insert_with(Array::default);
+        }
+        arrays.bound = name;
+        Ok(())
+    })
+}
+extern "C" fn is_vao(name: u32) -> u8 {
+    current(|c| {
+        Ok(u8::from(
+            c.inputs.vaos.named.get(&name).is_some_and(Option::is_some),
+        ))
+    })
+}
+
+unsafe extern "C" fn delete_vao(n: i32, names: *const u32) {
+    current(|c| {
+        if n < 0 || n > 0 && names.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let arrays = &mut c.inputs.vaos;
+        for i in 0..n as usize {
+            // SAFETY: caller supplies n readable names.
+            let name = unsafe { names.add(i).read() };
+            if arrays.named.remove(&name).is_some() {
+                if arrays.bound == name {
+                    arrays.bound = 0
+                }
+                arrays.cursor = arrays.cursor.min(name - 1);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn location(index: u32) -> Result<usize> {
+    if (index as usize) < MAX {
+        Ok(index as usize)
+    } else {
+        Err(INVALID_VALUE)
+    }
+}
+
+pub(super) fn enable(index: u32, value: bool) {
+    current(|c| {
+        let i = location(index)?;
+        require(c)?;
+        c.inputs.vaos.active_mut()?.attrs[i].enabled = value;
+        Ok(())
+    })
+}
+extern "C" fn divisor(index: u32, n: u32) {
+    current(|c| {
+        let i = location(index)?;
+        require(c)?;
+        c.inputs.vaos.active_mut()?.attrs[i].divisor = n;
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Format {
+    pub size: i32,
+    pub ty: u32,
+    pub normalized: bool,
+    pub integer: bool,
+}
+fn scalar_bytes(ty: u32) -> Result<usize> {
+    match ty {
+        0x1400 | 0x1401 => Ok(1),
+        0x1402 | 0x1403 | HALF => Ok(2),
+        0x1404 | 0x1405 | FLOAT | FIXED | SIGNED_PACKED | UNSIGNED_PACKED => Ok(4),
+        DOUBLE => Ok(8),
+        _ => Err(INVALID_ENUM),
+    }
+}
+impl Format {
+    fn validate(self, client: Client) -> Result<()> {
+        if !(1..=4).contains(&self.size)
+            && !(self.size == BGRA && client == Client::Desktop && !self.integer)
+        {
+            return Err(INVALID_VALUE);
+        }
+        scalar_bytes(self.ty)?;
+        if self.integer && !matches!(self.ty, 0x1400..=0x1405)
+            || client == Client::Es && self.ty == DOUBLE
+            || client == Client::Desktop && self.ty == FIXED
+        {
+            return Err(INVALID_ENUM);
+        }
+        if (matches!(self.ty, SIGNED_PACKED | UNSIGNED_PACKED) && !matches!(self.size, 4 | BGRA))
+            || self.size == BGRA
+                && (!self.normalized
+                    || !matches!(self.ty, 0x1401 | SIGNED_PACKED | UNSIGNED_PACKED))
+        {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
+    current(|c| {
+        let index = location(index)?;
+        if stride < 0 {
+            return Err(INVALID_VALUE);
+        }
+        format.validate(c.client)?;
+        require(c)?;
+        let buffer = c.inputs.array.clone();
+        // Client memory arrays require a different lifetime contract. Never
+        // interpret a stale VBO offset as a user-space pointer.
+        if buffer.is_none() && offset != 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let attr = &mut c.inputs.vaos.active_mut()?.attrs[index];
+        let Format {
+            size,
+            ty,
+            normalized,
+            integer,
+        } = format;
+        *attr = Attribute {
+            buffer,
+            offset,
+            size,
+            ty,
+            normalized,
+            integer,
+            stride: stride as usize,
+            enabled: attr.enabled,
+            divisor: attr.divisor,
+        };
+        Ok(())
+    })
+}
+
+extern "C" fn integer_pointer(index: u32, size: i32, ty: u32, stride: i32, ptr: *const c_void) {
+    set(
+        index,
+        Format {
+            size,
+            ty,
+            normalized: false,
+            integer: true,
+        },
+        stride,
+        ptr as usize,
+    )
+}
+
+fn signed(n: i32, bits: u32, normalized: bool) -> f32 {
+    if !normalized {
+        return n as f32;
+    }
+    ((n as f64) / ((1u64 << (bits - 1)) - 1) as f64).max(-1.) as f32
+}
+fn unsigned(n: u32, bits: u32, normalized: bool) -> f32 {
+    if !normalized {
+        return n as f32;
+    }
+    ((n as f64) / ((1u64 << bits) - 1) as f64) as f32
+}
+
+fn half(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let e = (bits >> 10) & 31;
+    let frac = u32::from(bits & 1023);
+    match e {
+        0 => (if sign == 0 { 1. } else { -1. }) * (frac as f32 / 16_777_216.),
+        31 => f32::from_bits(sign | 0x7f80_0000 | (frac << 13)),
+        _ => f32::from_bits(sign | ((u32::from(e) + 112) << 23) | (frac << 13)),
+    }
+}
+
+impl Attribute {
+    #[cfg(test)]
+    pub fn set_vec2(&mut self) {
+        self.size = 2;
+    }
+    fn read(&self, data: &[u8], index: usize) -> Result<[f32; 4]> {
+        let word = scalar_bytes(self.ty)?;
+        let count = if self.size == BGRA {
+            4
+        } else {
+            self.size as usize
+        };
+        let packed = matches!(self.ty, SIGNED_PACKED | UNSIGNED_PACKED);
+        let bytes = if packed { 4 } else { word * count };
+        let stride = if self.stride == 0 { bytes } else { self.stride };
+        let start = index
+            .checked_mul(stride)
+            .and_then(|n| self.offset.checked_add(n))
+            .ok_or(INVALID_OPERATION)?;
+        let src = data
+            .get(start..start.checked_add(bytes).ok_or(INVALID_OPERATION)?)
+            .ok_or(INVALID_OPERATION)?;
+        let mut out = [0., 0., 0., 1.];
+        let n = self.normalized;
+        if packed {
+            let value = u32::from_le_bytes(src.try_into().unwrap());
+            for (i, lane) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                let raw = (value >> (i * 10)) & ((1u32 << bits) - 1);
+                *lane = if self.ty == SIGNED_PACKED {
+                    signed(((raw << (32 - bits)) as i32) >> (32 - bits), bits, n)
+                } else {
+                    unsigned(raw, bits, n)
+                };
+            }
+        } else {
+            for (dst, src) in out.iter_mut().zip(src.chunks_exact(word)) {
+                *dst = match self.ty {
+                    0x1400 => signed(i32::from(src[0] as i8), 8, n),
+                    0x1401 => unsigned(u32::from(src[0]), 8, n),
+                    0x1402 => signed(
+                        i32::from(i16::from_le_bytes(src.try_into().unwrap())),
+                        16,
+                        n,
+                    ),
+                    0x1403 => unsigned(
+                        u32::from(u16::from_le_bytes(src.try_into().unwrap())),
+                        16,
+                        n,
+                    ),
+                    0x1404 => signed(i32::from_le_bytes(src.try_into().unwrap()), 32, n),
+                    0x1405 => unsigned(u32::from_le_bytes(src.try_into().unwrap()), 32, n),
+                    FLOAT => f32::from_le_bytes(src.try_into().unwrap()),
+                    HALF => half(u16::from_le_bytes(src.try_into().unwrap())),
+                    FIXED => i32::from_le_bytes(src.try_into().unwrap()) as f32 / 65536.,
+                    DOUBLE => f64::from_le_bytes(src.try_into().unwrap()) as f32,
+                    _ => return Err(INVALID_ENUM),
+                }
+            }
+        }
+        if self.size == BGRA {
+            out.swap(0, 2)
+        }
+        Ok(out)
+    }
+}
+
+fn change(index: u32, value: Value) {
+    current(|c| {
+        c.inputs.vaos.values[location(index)?] = value;
+        Ok(())
+    })
+}
+
+extern "C" fn attrib1(index: u32, x: f32) {
+    change(index, Value::Float([x, 0., 0., 1.]))
+}
+extern "C" fn attrib2(index: u32, x: f32, y: f32) {
+    change(index, Value::Float([x, y, 0., 1.]))
+}
+extern "C" fn attrib3(index: u32, x: f32, y: f32, z: f32) {
+    change(index, Value::Float([x, y, z, 1.]))
+}
+extern "C" fn attrib4(index: u32, x: f32, y: f32, z: f32, w: f32) {
+    change(index, Value::Float([x, y, z, w]))
+}
+extern "C" fn attrib_i(index: u32, x: i32, y: i32, z: i32, w: i32) {
+    change(index, Value::Signed([x, y, z, w]))
+}
+extern "C" fn attrib_u(index: u32, x: u32, y: u32, z: u32, w: u32) {
+    change(index, Value::Unsigned([x, y, z, w]))
+}
+
+unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
+    if src.is_null() {
+        return super::super::dispatch::record_error(INVALID_VALUE);
+    }
+    let mut values = [0., 0., 0., 1.];
+    // SAFETY: the caller supplies one to four readable floats.
+    unsafe { std::ptr::copy_nonoverlapping(src, values.as_mut_ptr(), N) }
+    change(index, Value::Float(values))
+}
+
+fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {
+    let i = location(index)?;
+    if key == CURRENT {
+        if index == 0 && c.client == Client::Desktop {
+            return Err(INVALID_OPERATION);
+        }
+        return Ok((c.inputs.vaos.values[i], 4));
+    }
+    require(c)?;
+    let a = &c.inputs.vaos.active()?.attrs[i];
+    let n = match key {
+        0x8622 => a.enabled as i32,
+        0x8623 => a.size,
+        0x8624 => a.stride as i32,
+        0x8625 => a.ty as i32,
+        0x886a => a.normalized as i32,
+        0x88fd => a.integer as i32,
+        0x88fe => a.divisor as i32,
+        0x889f => number(&a.buffer),
+        _ => return Err(INVALID_ENUM),
+    };
+    Ok((Value::Signed([n, 0, 0, 0]), 1))
+}
+unsafe extern "C" fn query<T: Copy + FromValue>(index: u32, key: u32, out: *mut T) {
+    current(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let (v, count) = value(c, index, key)?;
+        let converted = T::convert(v);
+        // SAFETY: GL getters write four lanes only for CURRENT and one otherwise.
+        unsafe { std::ptr::copy_nonoverlapping(converted.as_ptr(), out, count) }
+        Ok(())
+    })
+}
+trait FromValue: Sized {
+    fn convert(v: Value) -> [Self; 4];
+}
+impl FromValue for f32 {
+    fn convert(v: Value) -> [Self; 4] {
+        v.floats()
+    }
+}
+impl FromValue for i32 {
+    fn convert(v: Value) -> [Self; 4] {
+        v.ints()
+    }
+}
+impl FromValue for u32 {
+    fn convert(v: Value) -> [Self; 4] {
+        v.ints().map(|x| x as u32)
+    }
+}
+impl FromValue for f64 {
+    fn convert(v: Value) -> [Self; 4] {
+        v.floats().map(f64::from)
+    }
+}
+
+unsafe extern "C" fn pointer(index: u32, key: u32, out: *mut *mut c_void) {
+    current(|c| {
+        let i = location(index)?;
+        if key != 0x8645 {
+            return Err(INVALID_ENUM);
+        }
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        require(c)?;
+        // SAFETY: one writable pointer output. The offset is never dereferenced.
+        unsafe { out.write(c.inputs.vaos.active()?.attrs[i].offset as *mut c_void) }
+        Ok(())
+    })
+}
+
+pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    match name {
+        b"glGenVertexArrays" | b"glGenVertexArraysOES" => generate_vao as _,
+        b"glBindVertexArray" | b"glBindVertexArrayOES" => bind as _,
+        b"glDeleteVertexArrays" | b"glDeleteVertexArraysOES" => delete_vao as _,
+        b"glIsVertexArray" | b"glIsVertexArrayOES" => is_vao as _,
+        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" => divisor as _,
+        b"glVertexAttribIPointer" => integer_pointer as _,
+        b"glGetVertexAttribiv" | b"glGetVertexAttribIiv" => query::<i32> as _,
+        b"glGetVertexAttribIuiv" => query::<u32> as _,
+        b"glGetVertexAttribfv" => query::<f32> as _,
+        b"glGetVertexAttribdv" => query::<f64> as _,
+        b"glGetVertexAttribPointerv" => pointer as _,
+        b"glVertexAttrib1f" => attrib1 as _,
+        b"glVertexAttrib2f" => attrib2 as _,
+        b"glVertexAttrib3f" => attrib3 as _,
+        b"glVertexAttrib4f" => attrib4 as _,
+        b"glVertexAttrib1fv" => attrib_vec::<1> as _,
+        b"glVertexAttrib2fv" => attrib_vec::<2> as _,
+        b"glVertexAttrib3fv" => attrib_vec::<3> as _,
+        b"glVertexAttrib4fv" => attrib_vec::<4> as _,
+        b"glVertexAttribI4i" => attrib_i as _,
+        b"glVertexAttribI4ui" => attrib_u as _,
+        _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::dispatch::table;
+    use super::*;
+    use std::ptr::null_mut;
+
+    unsafe fn error(api: &g31_abi::GlApi) -> u32 {
+        // SAFETY: the core table owns the GL ABI name and function.
+        let f = unsafe {
+            std::mem::transmute::<*const c_void, extern "C" fn() -> u32>((api.get_proc)(
+                c"glGetError".as_ptr(),
+            ))
+        };
+        f()
+    }
+
+    #[test]
+    fn obj02_detached_vao_pins_deleted_store_across_name_reuse() {
+        // SAFETY: only private CPU contexts, no GPU command submission.
+        unsafe {
+            let api = &*table();
+            let a = (api.create)(0x30a0, null_mut());
+            let b = (api.create)(0x30a0, a);
+            assert!(!a.is_null() && !b.is_null() && (api.bind)(a));
+            let mut arrays = [0; 2];
+            let mut name = 0;
+            generate_vao(2, arrays.as_mut_ptr());
+            generate(1, &mut name);
+            assert_eq!(is_vao(arrays[0]), 0);
+            bind(arrays[0]);
+            assert_eq!(is_vao(arrays[0]), 1);
+            bind_buffer(ARRAY, name);
+            bind_buffer(ELEMENT, name);
+            let payload = [0u8, 1, 2, 0xff, 10, 11, 20, 21, 30, 31];
+            data(ARRAY, 10, payload.as_ptr().cast(), 0x88e4);
+            attribute(0, 2, 0x1401, 0, 0, 4usize as *const c_void);
+            enable(0, true);
+            let old = current(|c| Ok(Arc::downgrade(c.inputs.array.as_ref().unwrap())));
+            bind(arrays[1]);
+            assert_eq!(current(|c| integer(c, 0x8895)), 0);
+            assert_eq!(current(|c| integer(c, 0x8894)), name as i32);
+            bind_buffer(ELEMENT, name);
+            assert!((api.bind)(b));
+            assert_eq!(is_vao(arrays[0]), 0);
+            assert_eq!(is_buffer(name), 1);
+            bind_buffer(ARRAY, name);
+            assert!((api.bind)(a));
+            delete(1, &name);
+            assert_eq!(is_buffer(name), 0);
+            assert_eq!(current(|c| integer(c, 0x8894)), 0);
+            assert_eq!(current(|c| integer(c, 0x8895)), 0);
+            let mut replacement = 0;
+            generate(1, &mut replacement);
+            assert_eq!(replacement, name);
+            bind_buffer(ARRAY, replacement);
+            data(ARRAY, 10, [0u8; 10].as_ptr().cast(), 0x88e4);
+            bind(arrays[0]);
+            assert_eq!(current(|c| integer(c, 0x8895)), name as i32);
+            let captured = current(|c| c.inputs.capture(0, 3, Some((0, 1))));
+            assert_eq!(captured, [[[10., 11.], [20., 21.], [30., 31.]]]);
+            assert!((api.bind)(b));
+            subdata(ARRAY, 4, 2, [42u8, 43].as_ptr().cast());
+            bind_buffer(ARRAY, 0);
+            assert!((api.bind)(a));
+            let changed = current(|c| c.inputs.capture(0, 3, Some((0, 1))));
+            assert_eq!(changed[0][0], [42., 43.]);
+            assert_eq!(captured[0][0], [10., 11.]);
+            assert!(old.upgrade().is_some());
+            delete_vao(1, arrays.as_ptr());
+            assert_eq!(current(|c| integer(c, 0x85b5)), 0);
+            assert!(old.upgrade().is_none());
+            assert_eq!(is_buffer(replacement), 1);
+            assert_eq!(error(api), 0);
+            assert!((api.unbind)(a));
+            (api.destroy)(a);
+            (api.destroy)(b);
+        }
+    }
+
+    #[test]
+    fn profile_rules_attribute_queries_and_default_components() {
+        // SAFETY: checked GL ABI input and output storage for each entry point.
+        unsafe {
+            let api = &*table();
+            for (client, core) in [
+                (0x30a2, true),
+                (0x30a0, false),
+                (g31_abi::DESKTOP_COMPAT, false),
+            ] {
+                let ctx = (api.create)(client, null_mut());
+                assert!((api.bind)(ctx));
+                enable(1, true);
+                assert_eq!(error(api), if core { INVALID_OPERATION } else { 0 });
+                let mut vao = 0;
+                generate_vao(1, &mut vao);
+                bind(vao);
+                let mut buffer = 0;
+                generate(1, &mut buffer);
+                bind_buffer(ARRAY, buffer);
+                attribute(1, 1, 0x1402, 1, 7, 5usize as *const c_void);
+                enable(1, true);
+                divisor(1, 2);
+                bind_buffer(ARRAY, 0);
+                for (param, expected) in [
+                    (0x8622, 1),
+                    (0x8623, 1),
+                    (0x8624, 7),
+                    (0x8625, 0x1402),
+                    (0x886a, 1),
+                    (0x88fd, 0),
+                    (0x88fe, 2),
+                    (0x889f, buffer as i32),
+                ] {
+                    let mut out = [-9i32; 2];
+                    query(1, param, out.as_mut_ptr());
+                    assert_eq!(out, [expected, -9]);
+                }
+                let mut offset = null_mut();
+                pointer(1, 0x8645, &mut offset);
+                assert_eq!(offset as usize, 5);
+                attrib2(1, 3., 5.);
+                bind(0);
+                let mut values = [-1.; 4];
+                query::<f32>(1, CURRENT, values.as_mut_ptr());
+                assert_eq!(values, [3., 5., 0., 1.]);
+                bind(vao);
+                attribute(1, 5, FLOAT, 0, 0, null());
+                assert_eq!(error(api), INVALID_VALUE);
+                let mut saved = 0i32;
+                query(1, 0x8623, &mut saved);
+                assert_eq!(saved, 1);
+                bind(vao + 5);
+                assert_eq!(error(api), INVALID_OPERATION);
+                assert_eq!(current(|c| integer(c, 0x85b5)), vao as i32);
+                assert_eq!(error(api), 0);
+                assert!((api.unbind)(ctx));
+                (api.destroy)(ctx);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_and_normalized_decoding_checks_the_complete_element() {
+        let mut a = Attribute {
+            size: 2,
+            ty: 0x1400,
+            normalized: true,
+            ..Default::default()
+        };
+        assert_eq!(a.read(&[128, 127], 0), Ok([-1., 1., 0., 1.]));
+        a.ty = 0x1403;
+        assert_eq!(a.read(&[0, 0, 255, 255], 0), Ok([0., 1., 0., 1.]));
+        a.ty = HALF;
+        assert_eq!(a.read(&[0, 0x3c, 0, 0xc0], 0), Ok([1., -2., 0., 1.]));
+        assert_eq!(half(1), 2.0f32.powi(-24));
+        assert!(half(0x7e01).is_nan());
+        a.ty = FIXED;
+        a.size = 1;
+        assert_eq!(
+            a.read(&(-32768i32).to_le_bytes(), 0),
+            Ok([-0.5, 0., 0., 1.])
+        );
+        a.ty = SIGNED_PACKED;
+        a.size = 4;
+        let packed = 512u32 | (511 << 10) | (2 << 30);
+        assert_eq!(a.read(&packed.to_le_bytes(), 0), Ok([-1., 1., 0., -1.]));
+        a.ty = UNSIGNED_PACKED;
+        assert_eq!(
+            a.read(&(1023u32 | 3 << 30).to_le_bytes(), 0),
+            Ok([1., 0., 0., 1.])
+        );
+        a.ty = 0x1401;
+        a.size = BGRA;
+        assert_eq!(a.read(&[0, 255, 255, 0], 0), Ok([1., 1., 0., 0.]));
+        assert_eq!(a.read(&[0, 0, 0], 0), Err(INVALID_OPERATION));
+        assert_eq!(a.read(&[0; 8], usize::MAX), Err(INVALID_OPERATION));
+        let packed = Format {
+            size: 3,
+            ty: UNSIGNED_PACKED,
+            integer: false,
+            normalized: true,
+        };
+        assert_eq!(packed.validate(Client::Es), Err(INVALID_OPERATION));
+    }
+
+    #[test]
+    fn instancing_repeats_selected_attribute_and_uses_context_constants() {
+        let mut names = Names::default();
+        let buffer = names.bind(71, true).unwrap().unwrap();
+        let mut vaos = Arrays::default();
+        {
+            let mut store = lock(&buffer);
+            store.resize(4).unwrap();
+            store.data.copy_from_slice(&[32, 40, 64, 80]);
+        }
+        vaos.zero.attrs[0] = Attribute {
+            size: 2,
+            ty: 0x1401,
+            enabled: true,
+            divisor: 2,
+            buffer: Some(buffer),
+            ..Default::default()
+        };
+        vaos.values[1] = Value::Float([4., 3., 2., 1.]);
+        let order = VertexOrder::new(&vaos.zero, 0, 3, None, 3, 0).unwrap();
+        let captured = vaos.gather(0, &order).unwrap();
+        assert_eq!(
+            captured,
+            [[[32., 40.]; 3], [[32., 40.]; 3], [[64., 80.]; 3]]
+        );
+        assert_eq!(vaos.gather(1, &order).unwrap(), [[[4., 3.]; 3]; 3]);
+        assert!(VertexOrder::new(&vaos.zero, 0, 3, None, usize::MAX, 0).is_err());
+    }
+}

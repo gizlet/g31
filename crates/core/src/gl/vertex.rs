@@ -1,5 +1,6 @@
 //! Buffer-backed vec2 attributes. Draws retain copied positions and uniform
 //! words, so later uploads and name deletion cannot modify queued work.
+mod vao;
 use super::{dispatch::current, objects::*};
 use g31_abi::Handle;
 use std::{
@@ -18,6 +19,8 @@ const ARRAY: u32 = 0x8892;
 const ELEMENT: u32 = 0x8893;
 const LIMIT: usize = 64 << 20;
 struct Bytes {
+    name: u32,
+    usage: u32,
     data: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
@@ -57,34 +60,53 @@ pub(super) struct Names {
     last: u32,
     budget: Arc<AtomicUsize>,
 }
+fn reserve_names<T>(map: &mut HashMap<u32, Option<T>>, cursor: &mut u32, n: usize) -> Result<u32> {
+    if n == 0 {
+        return Ok(0);
+    }
+    if map.len().saturating_add(n) > 65536 {
+        return Err(OUT_OF_MEMORY);
+    }
+    // ES/compatibility can implicitly create names, including values ahead
+    // of our cursor. Find a free interval without replacing those objects.
+    let mut next = *cursor;
+    let mut free = 0usize;
+    while free < n {
+        next = next.checked_add(1).ok_or(OUT_OF_MEMORY)?;
+        free = if map.contains_key(&next) { 0 } else { free + 1 };
+    }
+    map.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+    let start = next - (n as u32 - 1);
+    for key in start..=next {
+        map.insert(key, None);
+    }
+    *cursor = next;
+    Ok(start)
+}
 impl Names {
     fn gen_names(&mut self, n: usize) -> Result<u32> {
-        if n == 0 {
-            return Ok(0);
-        }
-        if self.buffers.len().saturating_add(n) > 65536 {
-            return Err(OUT_OF_MEMORY);
-        }
-        let end = self
-            .last
-            .checked_add(u32::try_from(n).map_err(|_| OUT_OF_MEMORY)?)
-            .ok_or(OUT_OF_MEMORY)?;
-        self.buffers.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
-        let start = self.last + 1;
-        for k in start..=end {
-            self.buffers.insert(k, None);
-        }
-        self.last = end;
-        Ok(start)
+        reserve_names(&mut self.buffers, &mut self.last, n)
     }
-    fn bind(&mut self, k: u32) -> Result<Option<Store>> {
+    fn bind(&mut self, k: u32, implicit: bool) -> Result<Option<Store>> {
         if k == 0 {
             return Ok(None);
+        }
+        if !self.buffers.contains_key(&k) {
+            if !implicit {
+                return Err(INVALID_OPERATION);
+            }
+            if self.buffers.len() >= 65536 {
+                return Err(OUT_OF_MEMORY);
+            }
+            self.buffers.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+            self.buffers.insert(k, None);
         }
         let slot = self.buffers.get_mut(&k).ok_or(INVALID_OPERATION)?;
         Ok(Some(
             slot.get_or_insert_with(|| {
                 Arc::new(Mutex::new(Bytes {
+                    name: k,
+                    usage: 0x88e4,
                     data: Vec::new(),
                     budget: self.budget.clone(),
                 }))
@@ -94,18 +116,11 @@ impl Names {
     }
 }
 #[derive(Default)]
-struct Attribute {
-    buffer: Option<Store>,
-    offset: usize,
-    stride: usize,
-    enabled: bool,
-}
-#[derive(Default)]
 pub(super) struct Inputs {
+    vaos: vao::Arrays,
     array: Option<Store>,
-    element: Option<Store>,
-    attribute: Attribute,
-    uv: Attribute,
+    copy_read: Option<Store>,
+    copy_write: Option<Store>,
     clear: Option<u32>,
     load_dirty: bool,
     reset_zs: bool,
@@ -124,55 +139,51 @@ impl Inputs {
     fn target(&mut self, target: u32) -> Result<&mut Option<Store>> {
         match target {
             ARRAY => Ok(&mut self.array),
-            ELEMENT => Ok(&mut self.element),
+            ELEMENT => Ok(&mut self.vaos.active_mut()?.element),
+            0x8f36 => Ok(&mut self.copy_read),
+            0x8f37 => Ok(&mut self.copy_write),
             _ => Err(INVALID_ENUM),
         }
     }
     fn forget(&mut self, store: &Store) {
-        for slot in [
-            &mut self.array,
-            &mut self.element,
-            &mut self.attribute.buffer,
-            &mut self.uv.buffer,
-        ] {
-            if slot.as_ref().is_some_and(|b| Arc::ptr_eq(b, store)) {
-                *slot = None
+        let forget = |slot: &mut Option<Store>| {
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, store)) {
+                *slot = None;
+            }
+        };
+        forget(&mut self.array);
+        forget(&mut self.copy_read);
+        forget(&mut self.copy_write);
+        if let Ok(array) = self.vaos.active_mut() {
+            forget(&mut array.element);
+            for attribute in &mut array.attrs {
+                forget(&mut attribute.buffer)
             }
         }
     }
+    #[cfg(test)]
     fn capture(
         &self,
         first: usize,
         count: usize,
         index: Option<(usize, usize)>,
     ) -> Result<Vec<[[f32; 2]; 3]>> {
-        self.gather(&self.attribute, first, count, index)
+        let order = vao::VertexOrder::new(self.vaos.active()?, first, count, index, 1, 0)?;
+        self.vaos.gather(0, &order)
     }
-    fn gather(
-        &self,
-        v: &Attribute,
-        first: usize,
-        count: usize,
-        index: Option<(usize, usize)>,
-    ) -> Result<Vec<[[f32; 2]; 3]>> {
-        if !v.enabled {
-            return Err(INVALID_OPERATION);
-        }
-        let store = v.buffer.as_ref().ok_or(INVALID_OPERATION)?;
-        if let Some((at, width)) = index {
-            let indices = self.element.as_ref().ok_or(INVALID_OPERATION)?;
-            let size = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
-            let end = at.checked_add(size).ok_or(INVALID_OPERATION)?;
-            // Copy indices before borrowing vertices. The same object may be
-            // both the element array and the source of vertex attributes.
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size).map_err(|_| OUT_OF_MEMORY)?;
-            bytes.extend_from_slice(lock(indices).data.get(at..end).ok_or(INVALID_OPERATION)?);
-            g31_linux::indexed_pairs(&lock(store).data, v.offset, v.stride, &bytes, width, 0)
-        } else {
-            g31_linux::vertex_pairs(&lock(store).data, v.offset, v.stride, first, count)
-        }
-        .map_err(|_| INVALID_OPERATION)
+}
+fn number(slot: &Option<Store>) -> i32 {
+    slot.as_ref().map_or(0, |store| lock(store).name as i32)
+}
+pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
+    match name {
+        0x85b5 => Ok(c.inputs.vaos.bound as i32),
+        0x8869 => Ok(vao::MAX as i32),
+        0x8894 => Ok(number(&c.inputs.array)),
+        0x8895 => Ok(number(&c.inputs.vaos.active()?.element)),
+        0x8f36 => Ok(number(&c.inputs.copy_read)),
+        0x8f37 => Ok(number(&c.inputs.copy_write)),
+        _ => Err(INVALID_ENUM),
     }
 }
 
@@ -200,8 +211,12 @@ extern "C" fn is_buffer(k: u32) -> u8 {
 }
 extern "C" fn bind_buffer(target: u32, name: u32) {
     current(|c| {
+        if target == ELEMENT {
+            vao::require(c)?
+        }
+        let implicit = c.client == Client::Es || c.compatibility;
         let slot = c.inputs.target(target)?;
-        *slot = lock(&c.objects).buffers.bind(name)?;
+        *slot = lock(&c.objects).buffers.bind(name, implicit)?;
         Ok(())
     })
 }
@@ -214,8 +229,11 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
         for i in 0..n as usize {
             // SAFETY: caller supplied n readable names.
             let key = unsafe { keys.add(i).read() };
-            if let Some(Some(store)) = group.buffers.buffers.remove(&key) {
-                c.inputs.forget(&store)
+            if let Some(store) = group.buffers.buffers.remove(&key) {
+                group.buffers.last = group.buffers.last.min(key - 1);
+                if let Some(store) = store {
+                    c.inputs.forget(&store)
+                }
             }
         }
         Ok(())
@@ -229,6 +247,7 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let mut b = lock(c.inputs.target(target)?.as_ref().ok_or(INVALID_OPERATION)?);
         b.resize(n)?;
+        b.usage = usage;
         if src.is_null() {
             b.data.fill(0)
         } else if n > 0 {
@@ -261,106 +280,204 @@ unsafe extern "C" fn attribute(
     index: u32,
     size: i32,
     ty: u32,
-    _normalized: u8,
+    normalized: u8,
     stride: i32,
     pointer: *const c_void,
 ) {
-    current(|c| {
-        if index > 1 || size != 2 || stride < 0 {
-            return Err(INVALID_VALUE);
-        }
-        if ty != 0x1406 {
-            return Err(INVALID_ENUM);
-        }
-        let buffer = c.inputs.array.clone().ok_or(INVALID_OPERATION)?;
-        let attr = if index == 0 {
-            &mut c.inputs.attribute
-        } else {
-            &mut c.inputs.uv
-        };
-        attr.buffer = Some(buffer);
-        attr.offset = pointer as usize;
-        attr.stride = stride as usize;
-        Ok(())
-    })
-}
-fn enable(index: u32, value: bool) {
-    current(|c| {
-        if index > 1 {
-            return Err(INVALID_VALUE);
-        }
-        if index == 0 {
-            c.inputs.attribute.enabled = value;
-        } else {
-            c.inputs.uv.enabled = value;
-        }
-        Ok(())
-    })
+    vao::set(
+        index,
+        vao::Format {
+            size,
+            ty,
+            normalized: normalized != 0,
+            integer: false,
+        },
+        stride,
+        pointer as usize,
+    )
 }
 extern "C" fn enabled(index: u32) {
-    enable(index, true)
+    vao::enable(index, true)
 }
 extern "C" fn disabled(index: u32) {
-    enable(index, false)
+    vao::enable(index, false)
 }
-fn draw(mode: u32, first: i32, count: i32, index: Option<(usize, usize)>) {
+fn admit(c: &Binding, n: usize) -> Result<()> {
+    c.frames.require_draw()?;
+    if c.inputs
+        .triangles()
+        .checked_add(n)
+        .is_none_or(|n| n > g31_linux::MAX_BATCH_DRAWS)
+    {
+        return Err(OUT_OF_MEMORY);
+    }
+    Ok(())
+}
+
+/// Append one immutable capture. Programmable and compatibility draws
+/// consume the same attachment checks and per-pass triangle budget.
+pub(super) fn append_captured(
+    c: &mut Binding,
+    state: Recorded,
+    vertices: Vec<[[f32; 2]; 3]>,
+    uv: Option<Vec<[[f32; 2]; 3]>>,
+) -> Result<()> {
+    if uv
+        .as_ref()
+        .is_some_and(|coords| coords.len() != vertices.len())
+        || uv.is_some() != state.program.uv_attribute().is_some()
+    {
+        return Err(INVALID_OPERATION);
+    }
+    if vertices.is_empty() {
+        return Ok(());
+    }
+    admit(c, vertices.len())?;
+    if vertices
+        .iter()
+        .chain(uv.iter().flatten())
+        .flatten()
+        .flatten()
+        .any(|v| !v.is_finite())
+    {
+        return Err(INVALID_OPERATION);
+    }
+    c.inputs.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+    c.inputs.pending.push(Packet {
+        state,
+        vertices,
+        uv,
+        raster: c.raster,
+    });
+    Ok(())
+}
+
+pub(super) type LegacyDraw = (Recorded, [[f32; 2]; 3], Option<[[f32; 2]; 3]>);
+
+/// Publish all triangles from one compatibility primitive as a unit. A
+/// rejected triangle leaves every previously accepted packet untouched.
+pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<()> {
+    if draws.is_empty() {
+        return Ok(());
+    }
+    admit(c, draws.len())?;
+    let previous = c.inputs.pending.len();
+    c.inputs
+        .pending
+        .try_reserve(draws.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let single = |points| -> Result<_> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
+        data.push(points);
+        Ok(data)
+    };
+    let result = draws.into_iter().try_for_each(|(state, vertices, uv)| {
+        append_captured(c, state, single(vertices)?, uv.map(single).transpose()?)
+    });
+    if result.is_err() {
+        c.inputs.pending.truncate(previous)
+    }
+    result
+}
+
+fn draw(
+    mode: u32,
+    first: i32,
+    count: i32,
+    index: Option<(usize, usize)>,
+    instances: i32,
+    base: i32,
+) {
     current(|c| {
         if mode != TRIANGLES {
             return Err(INVALID_ENUM);
         }
-        if first < 0 || count < 0 {
+        if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
-        let count = (count as usize) / 3 * 3;
-        if count == 0 {
+        vao::require(c)?;
+        let count = count as usize / 3 * 3;
+        if count == 0 || instances == 0 {
             return Ok(());
         }
-        c.frames.require_draw()?;
-        let queued = c.inputs.triangles();
-        if queued + count / 3 > g31_linux::MAX_BATCH_DRAWS {
-            return Err(OUT_OF_MEMORY);
-        }
+        let n = (count / 3)
+            .checked_mul(instances as usize)
+            .ok_or(OUT_OF_MEMORY)?;
+        admit(c, n)?;
         let state = c.record()?;
+        let arrays = &c.inputs.vaos;
+        let order = vao::VertexOrder::new(
+            arrays.active()?,
+            first as usize,
+            count,
+            index,
+            instances as usize,
+            base,
+        )?;
         let vertices = if state.program.active_attribute().is_some() {
-            c.inputs.capture(first as usize, count, index)?
+            arrays.gather(0, &order)?
         } else {
-            let mut v = Vec::new();
-            v.try_reserve_exact(count / 3).map_err(|_| OUT_OF_MEMORY)?;
-            v.resize(count / 3, [[0.; 2]; 3]);
-            v
+            let mut data = Vec::new();
+            data.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+            data.resize(n, [[0.; 2]; 3]);
+            data
         };
-        let uv = if state.program.uv_attribute().is_some() {
-            Some(
-                c.inputs
-                    .gather(&c.inputs.uv, first as usize, count, index)?,
-            )
-        } else {
-            None
-        };
-        c.inputs.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-        c.inputs.pending.push(Packet {
-            state,
-            vertices,
-            uv,
-            raster: c.raster,
-        });
-        Ok(())
+        let uv = state
+            .program
+            .uv_attribute()
+            .map(|_| arrays.gather(1, &order))
+            .transpose()?;
+        append_captured(c, state, vertices, uv)
     })
 }
+
 extern "C" fn arrays(mode: u32, first: i32, count: i32) {
-    draw(mode, first, count, None)
+    draw(mode, first, count, None, 1, 0)
 }
-unsafe extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
-    let n = match ty {
+extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
+    draw(mode, first, count, None, instances, 0)
+}
+fn indexed(mode: u32, count: i32, ty: u32, offset: *const c_void, instances: i32, base: i32) {
+    let bytes = match ty {
         0x1401 => 1,
         0x1403 => 2,
         0x1405 => 4,
-        _ => {
-            super::dispatch::record_error(INVALID_ENUM);
-            return;
-        }
+        _ => return super::dispatch::record_error(INVALID_ENUM),
     };
-    draw(mode, 0, count, Some((offset as usize, n)))
+    draw(
+        mode,
+        0,
+        count,
+        Some((offset as usize, bytes)),
+        instances,
+        base,
+    );
+}
+extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
+    indexed(mode, count, ty, offset, 1, 0)
+}
+extern "C" fn base_elements(mode: u32, count: i32, ty: u32, offset: *const c_void, base: i32) {
+    indexed(mode, count, ty, offset, 1, base)
+}
+extern "C" fn instanced_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    instances: i32,
+) {
+    indexed(mode, count, ty, offset, instances, 0)
+}
+extern "C" fn instanced_base_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    instances: i32,
+    base: i32,
+) {
+    indexed(mode, count, ty, offset, instances, base)
 }
 
 pub(super) extern "C" fn begin(color: u32) {
@@ -671,7 +788,11 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDisableVertexAttribArray" => disabled as _,
         b"glDrawArrays" => arrays as _,
         b"glDrawElements" => elements as _,
-        _ => null(),
+        b"glDrawElementsBaseVertex" => base_elements as _,
+        b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" => instanced_arrays as _,
+        b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" => instanced_elements as _,
+        b"glDrawElementsInstancedBaseVertex" => instanced_base_elements as _,
+        _ => vao::lookup(name),
     }
 }
 
@@ -684,17 +805,16 @@ mod tests {
     fn captures_interleaved_vertices_shared_with_element_indices() {
         let mut names = Names::default();
         let name = names.gen_names(1).unwrap();
-        let buf = names.bind(name).unwrap().unwrap();
-        let mut inputs = Inputs {
-            element: Some(buf.clone()),
-            attribute: Attribute {
-                offset: 4,
-                stride: 12,
-                enabled: true,
-                buffer: Some(buf.clone()),
-            },
-            ..Inputs::default()
-        };
+        let buf = names.bind(name, false).unwrap().unwrap();
+        let mut inputs = Inputs::default();
+        let array = inputs.vaos.active_mut().unwrap();
+        array.element = Some(buf.clone());
+        let v = &mut array.attrs[0];
+        v.offset = 4;
+        v.stride = 12;
+        v.enabled = true;
+        v.buffer = Some(buf.clone());
+        v.set_vec2();
         let points = [[0.0f32, 0.5], [-1.0, 0.0], [0.25, 1.0]];
         {
             let mut b = lock(&buf);
