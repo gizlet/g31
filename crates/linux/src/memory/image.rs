@@ -190,6 +190,12 @@ impl Buffer {
         self.0.image.state.load(Ordering::Acquire) == FAILED
     }
 
+    /// Distinct render files can import the same dma-buf under unrelated
+    /// GEM handles. Their image leases still refer to one write domain.
+    pub fn shares_image(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.image, &other.0.image)
+    }
+
     pub fn image_read(&self) -> io::Result<ImageRead> {
         self.0.image.read()
     }

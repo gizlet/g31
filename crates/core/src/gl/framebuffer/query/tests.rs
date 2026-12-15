@@ -286,6 +286,67 @@ fn texture_metadata_remains_available_without_claiming_renderability() {
 }
 
 #[test]
+fn color_readback_uses_only_the_selected_image_even_on_sparse_targets() {
+    for client in [ES, CORE, LEGACY] {
+        let gl = Gl::open(client, None);
+        let [fb] = names::<true, 1>();
+        bind(FBO, fb);
+        let mut textures = [0; 8];
+        // SAFETY: all eight output names are writable.
+        unsafe { (gl.gen_texture)(8, textures.as_mut_ptr()) }
+        let pixel = |i: u8| [i, 254 - i, 19 * i, 255];
+        for (index, tex) in textures.into_iter().enumerate() {
+            (gl.bind_texture)(TEXTURE_2D, tex);
+            let bytes = pixel(index as u8);
+            // SAFETY: exactly one four-byte texel and no pixel unpack buffer.
+            unsafe {
+                (gl.image)(
+                    TEXTURE_2D,
+                    0,
+                    RGBA8 as i32,
+                    1,
+                    1,
+                    0,
+                    RGBA,
+                    0x1401,
+                    bytes.as_ptr().cast(),
+                )
+            }
+            let point = COLOR0 + index as u32;
+            attach_texture(FBO, point, TEXTURE_2D, tex, 0);
+            assert_eq!(gl.fb(READ, point, OBJECT_NAME), Ok(tex));
+            assert_eq!(gl.sizes(point), [8, 8, 8, 8, 0, 0]);
+        }
+        assert_eq!(check(FBO), COMPLETE);
+        let read_pixel = || {
+            let mut bytes = [83u8; 6];
+            // SAFETY: one aligned row of RGBA8 plus two canaries.
+            unsafe { read(0, 0, 1, 1, RGBA, 0x1401, bytes.as_mut_ptr().add(1).cast()) }
+            assert_eq!((bytes[0], bytes[5]), (83, 83));
+            <[u8; 4]>::try_from(&bytes[1..5]).unwrap()
+        };
+        for index in [7, 0, 5, 1, 3, 6, 2, 4] {
+            routing::read(COLOR0 + u32::from(index));
+            assert_eq!(read_pixel(), pixel(index));
+            assert_eq!((gl.error)(), 0);
+        }
+        attach_texture(FBO, COLOR0 + 4, TEXTURE_2D, 0, 0);
+        assert_eq!(read_pixel(), [83; 4]);
+        assert_eq!(
+            (gl.error)(),
+            if client == ES {
+                INVALID_OPERATION
+            } else {
+                INVALID_FRAMEBUFFER
+            }
+        );
+        routing::read(COLOR7);
+        assert_eq!(read_pixel(), pixel(7));
+        assert_eq!((gl.error)(), 0);
+    }
+}
+
+#[test]
 fn errors_preserve_outputs_and_do_not_invent_default_surface_state() {
     let gl = Gl::open(ES, None);
     assert_eq!(gl.fb(FBO, 0x0405, OBJECT_TYPE), Err(INVALID_OPERATION));
@@ -303,7 +364,7 @@ fn errors_preserve_outputs_and_do_not_invent_default_surface_state() {
     assert_eq!(gl.fb(FBO, COLOR0, OBJECT_TYPE), Ok(0));
     assert_eq!(gl.fb(FBO, COLOR0, OBJECT_NAME), Ok(0));
     assert_eq!(gl.fb(FBO, COLOR0, RED_SIZE), Err(INVALID_OPERATION));
-    assert_eq!(gl.fb(FBO, COLOR1, OBJECT_TYPE), Err(INVALID_OPERATION));
+    assert_eq!(gl.fb(FBO, COLOR8, OBJECT_TYPE), Err(INVALID_OPERATION));
     assert_eq!(gl.fb(FBO, 0, OBJECT_TYPE), Err(INVALID_ENUM));
     assert_eq!(gl.fb(FBO, COLOR0, RB_WIDTH), Err(INVALID_ENUM));
     // SAFETY: rejected null destinations test the ABI guard.

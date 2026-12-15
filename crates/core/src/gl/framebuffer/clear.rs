@@ -32,14 +32,13 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
             (DEPTH_STENCIL, Values::Pair(..)) => 0x500,
             _ => return Err(INVALID_ENUM),
         };
-        // GL_MAX_DRAW_BUFFERS is one. Depth and stencil require zero too.
-        if index != 0 {
+        if !(0..8).contains(&index) || buffer != COLOR && index != 0 {
             return Err(INVALID_VALUE);
         }
         c.frames.require_draw()?;
         let (depth, stencil) = c.frames.aspects();
         let present = match buffer {
-            COLOR => c.frames.draw_color(),
+            COLOR => c.frames.draw_slots() & (1 << index) != 0,
             DEPTH => depth,
             STENCIL => stencil,
             _ => depth || stencil,
@@ -48,7 +47,11 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
             return Ok(());
         }
 
-        let mut state = c.raster;
+        let mut state = if buffer == COLOR {
+            c.raster.routed(1 << index)
+        } else {
+            c.raster
+        };
         // SAFETY: the checked selector determines the required element
         // count. Read unaligned client values immediately into this packet.
         let rgba = unsafe {

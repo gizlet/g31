@@ -243,6 +243,10 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 
 fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
+    if name == 0x0be2 || c.client == Client::Es && matches!(name, 0x80c8..=0x80cb | 0x8009 | 0x883d)
+    {
+        return c.raster.blend_param(name, index).map(i64::from);
+    }
     if name == 0x8e52 {
         if index != 0 {
             return Err(INVALID_VALUE);
@@ -278,6 +282,12 @@ unsafe extern "C" fn query(name: u32, index: u32, out: *mut i32) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == 0xc23 {
+            let value = c.raster.components(index)?.map(i32::from);
+            // SAFETY: COLOR_WRITEMASK returns exactly four components.
+            unsafe { out.cast::<[i32; 4]>().write_unaligned(value) }
+            return Ok(());
+        }
         let v = indexed(c, name, index)?;
         let value = if name == BINDING {
             v as i32
@@ -294,6 +304,12 @@ unsafe extern "C" fn query64(name: u32, index: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == 0xc23 {
+            let value = c.raster.components(index)?.map(i64::from);
+            // SAFETY: COLOR_WRITEMASK returns exactly four components.
+            unsafe { out.cast::<[i64; 4]>().write_unaligned(value) }
+            return Ok(());
+        }
         let value = indexed(c, name, index)?;
         unsafe { out.write_unaligned(value) }
         Ok(())
@@ -304,10 +320,44 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == 0xc23 {
+            let value = c.raster.components(0)?.map(i64::from);
+            // SAFETY: COLOR_WRITEMASK returns exactly four components.
+            unsafe { out.cast::<[i64; 4]>().write_unaligned(value) }
+            return Ok(());
+        }
         let value = super::super::dispatch::integer(c, name)?;
         unsafe { out.write_unaligned(i64::from(value)) }
         Ok(())
     })
+}
+
+fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
+    command(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        if name == 0xc23 {
+            let value = c.raster.components(index.unwrap_or(0))?;
+            // SAFETY: the GLboolean destination contains four components.
+            unsafe { out.cast::<[u8; 4]>().write_unaligned(value) }
+        } else {
+            let value = if let Some(i) = index {
+                indexed(c, name, i)? != 0
+            } else {
+                super::super::dispatch::integer(c, name)? != 0
+            };
+            // SAFETY: only scalar parameters reach this branch.
+            unsafe { out.write(value.into()) }
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn get_boolean(name: u32, out: *mut u8) {
+    boolean(name, None, out)
+}
+unsafe extern "C" fn get_boolean_i(name: u32, index: u32, out: *mut u8) {
+    boolean(name, Some(index), out)
 }
 
 fn order(mask: u32, valid: u32) {
@@ -515,6 +565,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glBindBufferBase" => base as _,
         b"glBindBufferRange" => range as _,
+        b"glGetBooleanv" => get_boolean as _,
+        b"glGetBooleani_v" => get_boolean_i as _,
         b"glGetIntegeri_v" => query as _,
         b"glGetInteger64i_v" => query64 as _,
         b"glGetInteger64v" => integer64 as _,

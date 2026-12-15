@@ -16,7 +16,7 @@ const ENCODING: u32 = 0x8210;
 const COMPONENT_TYPE: u32 = 0x8211;
 const RED_SIZE: u32 = 0x8212;
 const STENCIL_SIZE: u32 = 0x8217;
-const COLOR1: u32 = COLOR0 + 1;
+const COLOR8: u32 = COLOR0 + 8;
 const COLOR31: u32 = COLOR0 + 31;
 const TEXTURE: u32 = 0x1702;
 const LINEAR: u32 = 0x2601;
@@ -84,14 +84,16 @@ impl Attached {
 
     fn at(frame: &Frame, point: u32) -> Result<Option<Self>> {
         Ok(match point {
-            COLOR0 => frame.color.as_ref().map(|color| match color {
-                Attachment::Buffer(b) => Self::buffer(b),
-                Attachment::Texture(t) => Self {
-                    kind: TEXTURE,
-                    name: texture::name(t),
-                    format: texture::info(t).map_or(0, |(_, format)| format),
-                },
-            }),
+            COLOR0..=COLOR7 => frame.colors[(point - COLOR0) as usize]
+                .as_ref()
+                .map(|color| match color {
+                    Attachment::Buffer(b) => Self::buffer(b),
+                    Attachment::Texture(t) => Self {
+                        kind: TEXTURE,
+                        name: texture::name(t),
+                        format: texture::info(t).map_or(0, |(_, format)| format),
+                    },
+                }),
             DEPTH => frame.depth.as_ref().map(Self::buffer),
             STENCIL => frame.stencil.as_ref().map(Self::buffer),
             DEPTH_STENCIL => match (&frame.depth, &frame.stencil) {
@@ -99,8 +101,7 @@ impl Attached {
                 (Some(d), Some(s)) if Arc::ptr_eq(d, s) => Some(Self::buffer(d)),
                 _ => return Err(INVALID_OPERATION),
             },
-            // This implementation exposes one user color attachment.
-            COLOR1..=COLOR31 => return Err(INVALID_OPERATION),
+            COLOR8..=COLOR31 => return Err(INVALID_OPERATION),
             _ => return Err(INVALID_ENUM),
         })
     }
@@ -145,7 +146,12 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
                 UNORM
             }
         }
-        ENCODING if point == COLOR0 && matches!(image.format, SRGB8 | SRGB8_ALPHA8) => SRGB,
+        ENCODING
+            if (COLOR0..=COLOR7).contains(&point)
+                && matches!(image.format, SRGB8 | SRGB8_ALPHA8) =>
+        {
+            SRGB
+        }
         ENCODING => LINEAR,
         _ => return Err(INVALID_ENUM),
     })

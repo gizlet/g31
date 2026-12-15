@@ -155,6 +155,79 @@ impl Gl {
 }
 
 #[test]
+fn sparse_and_depth_only_fbos_validate_every_attachment_and_sample_count() {
+    for client in [ES, CORE] {
+        let gl = Gl::open(client, None);
+        let (_, rgba) = gl.target(4);
+        let aux = gl.name(gl.gen_rb);
+        (gl.bind_rb)(RBO, aux);
+        (gl.multi)(RBO, 0, RGBA8, 16, 16);
+        (gl.attach)(FBO, COLOR7, RBO, aux);
+        assert_eq!((gl.check)(FBO), INCOMPLETE_MULTISAMPLE);
+        (gl.multi)(RBO, 4, RGBA8, 12, 16);
+        assert_eq!((gl.check)(FBO), UNSUPPORTED);
+        (gl.multi)(RBO, 4, RGBA8, 16, 16);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        // SAFETY: deleting the first renderbuffer only detaches COLOR0.
+        unsafe { (gl.del_rb)(1, &rgba) }
+        assert_eq!(gl.attachment(COLOR7, OBJECT_NAME), aux);
+        assert_eq!(gl.attachment(COLOR0, OBJECT_NAME), 0);
+        if client == CORE {
+            assert_eq!((gl.check)(FBO), INCOMPLETE_DRAW_BUFFER);
+            assert_eq!(vertex::clear_mask(0x4000, 0), INVALID_FRAMEBUFFER);
+            routing::draw(COLOR7);
+            assert_eq!((gl.check)(FBO), INCOMPLETE_READ_BUFFER);
+        } else {
+            assert_eq!((gl.check)(FBO), COMPLETE);
+        }
+        routing::read(COLOR7);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        assert_eq!(gl.integer(SAMPLES), 4);
+        routing::read(0);
+        // SAFETY: zero names disable all draws on this FBO.
+        unsafe { routing::draw_many(0, null()) };
+        (gl.attach)(FBO, COLOR7, RBO, 0);
+        (gl.multi)(RBO, 4, D24S8, 16, 16);
+        (gl.attach)(FBO, DEPTH_STENCIL, RBO, aux);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        assert_eq!(gl.integer(SAMPLES), 4);
+        assert_eq!(vertex::clear_mask(0x4000, 1), 0);
+        assert!(!vertex::pending());
+        assert_eq!(vertex::clear_mask(0x500, 0), 0);
+        assert!(vertex::pending());
+        assert_eq!(current(|c| Ok(vertex::written_slots(c))), 0);
+        gl.expect(0);
+    }
+}
+
+#[test]
+fn aliased_slots_cannot_turn_a_recorded_clear_into_permanent_self_contention() {
+    for client in [ES, CORE] {
+        let gl = Gl::open(client, None);
+        let (_, rb) = gl.target(0);
+        (gl.attach)(FBO, COLOR0 + 1, RBO, rb);
+        let set = |modes: [u32; 2]| {
+            // SAFETY: both selectors stay readable for the call.
+            unsafe { routing::draw_many(2, modes.as_ptr()) }
+        };
+        set([COLOR0, COLOR0 + 1]);
+        assert_eq!((gl.check)(FBO), UNSUPPORTED);
+        assert_eq!(vertex::clear_mask(0x4000, 0), INVALID_FRAMEBUFFER);
+        assert!(!vertex::pending());
+        set([COLOR0, 0]);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        assert_eq!(vertex::clear_mask(0x4000, 1), 0);
+        gl.expect(0);
+        // Splitting the pass requires a render file. This intentionally
+        // device-less context must retain the old route and all old writes.
+        set([0, COLOR0 + 1]);
+        gl.expect(INVALID_OPERATION);
+        assert_eq!((gl.integer(0x8825), gl.integer(0x8826)), (COLOR0, 0));
+        assert_eq!(current(|c| Ok(vertex::written_slots(c))), 1);
+    }
+}
+
+#[test]
 fn requested_minimum_rounds_to_four_and_invalid_storage_is_transactional() {
     for client in [ES, CORE] {
         let gl = Gl::open(client, None);

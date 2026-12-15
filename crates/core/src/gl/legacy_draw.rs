@@ -18,10 +18,6 @@ void main(){
     gl_Position=mvp*point;
     tint=ca*basis.x+cb*basis.y+cc*third;
 }"#;
-const SOLID_FS: &str = r#"#version 330 core
-in vec4 tint;
-layout(location=0) out vec4 rgba;
-void main(){rgba=tint;}"#;
 const TEXTURE_VS: &str = r#"#version 330 core
 layout(location=0) in vec3 basis;
 layout(location=1) in vec2 coords;
@@ -37,35 +33,52 @@ void main(){
     uv=coords;
     smoothColor=primary;
 }"#;
-const TEXTURE_FS: &str = r#"#version 330 core
-in vec2 uv;
-in vec4 smoothColor;
-uniform sampler2D image;
-layout(location=0) out vec4 rgba;
-void main(){rgba=texture(image,uv)*smoothColor;}"#;
 const BASIS: [[f32; 2]; 3] = [[1., 0.], [0., 1.], [0., 0.]];
 
-fn compile(textured: bool) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
+fn compile(
+    textured: bool,
+    multi: bool,
+) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
+    // Generate the fixed-function primary color once. A second cached
+    // variant fans it out to every enabled buffer, including sparse slots.
+    let (inputs, expr) = if textured {
+        (
+            "in vec2 uv; in vec4 smoothColor; uniform sampler2D image;",
+            "texture(image,uv)*smoothColor",
+        )
+    } else {
+        ("in vec4 tint;", "tint")
+    };
+    let mut fs = format!("#version 330 core\n{inputs}\n");
+    let count = if multi { 8 } else { 1 };
+    for i in 0..count {
+        fs.push_str(&format!("layout(location={i}) out vec4 rgba{i};\n"))
+    }
+    fs.push_str(&format!("void main(){{vec4 result={expr};"));
+    for i in 0..count {
+        fs.push_str(&format!("rgba{i}=result;"))
+    }
+    fs.push('}');
     if textured {
         graphics::link(
             &graphics::compile_uv_vertex(TEXTURE_VS)?,
-            &graphics::compile_sampled_fragment(TEXTURE_FS)?,
+            &graphics::compile_sampled_fragment(&fs)?,
         )
     } else {
         graphics::link(
             &graphics::compile_shader(Stage::Vertex, SOLID_VS)?,
-            &graphics::compile_shader(Stage::Fragment, SOLID_FS)?,
+            &graphics::compile_shader(Stage::Fragment, &fs)?,
         )
     }
 }
 
-fn program(textured: bool) -> Result<Arc<Program>> {
-    static FIXED: [OnceLock<Arc<Program>>; 2] = [OnceLock::new(), OnceLock::new()];
-    let slot = &FIXED[textured as usize];
+fn program(textured: bool, multi: bool) -> Result<Arc<Program>> {
+    static FIXED: [OnceLock<Arc<Program>>; 4] = [const { OnceLock::new() }; 4];
+    let slot = &FIXED[textured as usize + 2 * multi as usize];
     if let Some(p) = slot.get() {
         return Ok(p.clone());
     }
-    let p = Arc::new(compile(textured).map_err(|_| INVALID_OPERATION)?);
+    let p = Arc::new(compile(textured, multi).map_err(|_| INVALID_OPERATION)?);
     Ok(slot.get_or_init(|| p).clone())
 }
 
@@ -124,7 +137,7 @@ pub(super) fn submit(
         .map(|unit| c.textures.selected(unit as i32))
         .transpose()?
         .flatten();
-    let binary = program(sample.is_some())?;
+    let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0)?;
     let mut packets = Vec::new();
     packets
         .try_reserve_exact(vertices.len() / 3)
@@ -168,11 +181,12 @@ mod tests {
     };
     #[test]
     fn generated_pairs_have_real_programs_and_push_records() {
-        for textured in [false, true] {
-            let generated = compile(textured).unwrap();
-            let p = program(textured).unwrap();
+        for (textured, multi) in [(false, false), (false, true), (true, false), (true, true)] {
+            let generated = compile(textured, multi).unwrap();
+            let p = program(textured, multi).unwrap();
             assert_eq!(generated.code(), p.code());
-            assert!(Arc::ptr_eq(&p, &program(textured).unwrap()));
+            assert_eq!(p.output_mask(), if multi { 255 } else { 1 });
+            assert!(Arc::ptr_eq(&p, &program(textured, multi).unwrap()));
             assert_eq!(p.uv_attribute().is_some(), textured);
             assert_eq!(p.sampler().is_some(), textured);
             assert_eq!(p.color_attribute().is_some(), textured);

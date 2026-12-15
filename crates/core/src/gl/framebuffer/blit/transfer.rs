@@ -4,10 +4,11 @@
 use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
 use g31_compiler::graphics::{self, Program};
 use g31_linux::{
-    BatchDraw, ColorAttachment, ColorLoad, Fence, Filter, ImageRead, RasterDraw, RasterState,
-    RenderOp, SampledImage, Sampler, Triangle,
+    BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
+    RasterState, SampledImage, Sampler, Triangle,
 };
 use std::{
+    fmt::Write,
     io,
     sync::{OnceLock, atomic::Ordering},
     time::Duration,
@@ -49,19 +50,36 @@ fn view_format(p: &Plane) -> u32 {
         p.format
     }
 }
-fn program() -> Result<&'static Program> {
-    static PROGRAM: OnceLock<Program> = OnceLock::new();
-    if let Some(p) = PROGRAM.get() {
+fn program(count: usize) -> Result<&'static Program> {
+    static PROGRAMS: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
+    if !(1..=8).contains(&count) {
+        return Err(INVALID_OPERATION);
+    }
+    let entry = &PROGRAMS[count - 1];
+    if let Some(p) = entry.get() {
         return Ok(p);
     }
     let vertex=graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}"
     ).map_err(|_|INVALID_OPERATION)?;
-    let fragment=graphics::compile_sampled_fragment(
-        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}"
-    ).map_err(|_|INVALID_OPERATION)?;
+    // The blit has no user shader. Pack the selected draw images in
+    // routing order and export one sampled texel to all of them.
+    let mut src = String::new();
+    src.try_reserve_exact(768).map_err(|_| OUT_OF_MEMORY)?;
+    src.push_str(
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source;",
+    );
+    for index in 0..count {
+        write!(src, "layout(location={index}) out vec4 dst{index};").map_err(|_| OUT_OF_MEMORY)?;
+    }
+    src.push_str("void main(){vec4 pixel=texture(source,uv);");
+    for index in 0..count {
+        write!(src, "dst{index}=pixel;").map_err(|_| OUT_OF_MEMORY)?;
+    }
+    src.push('}');
+    let fragment = graphics::compile_sampled_fragment(&src).map_err(|_| INVALID_OPERATION)?;
     let p = graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
-    Ok(PROGRAM.get_or_init(|| p))
+    Ok(entry.get_or_init(|| p))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
@@ -96,8 +114,9 @@ fn route(
 
 pub(super) struct Copy {
     src: Plane,
-    dst: Plane,
-    _read: ImageRead,
+    targets: Vec<Plane>,
+    depth: bool,
+    linear: bool,
     region: Region,
     route: Route,
     channels: u8,
@@ -133,17 +152,24 @@ fn draw_state(
     }
 }
 impl Copy {
-    pub(super) fn prepare(
-        device: &Device,
-        mut src: Plane,
-        dst: Plane,
+    pub(super) fn new(
+        src: Plane,
+        targets: Vec<Plane>,
         region: Region,
         depth: bool,
         channels: u8,
         linear: bool,
     ) -> Result<Self> {
-        let mut pin = src.buffer.image_read().map_err(error)?;
-        let route = route(
+        let dst = targets.first().ok_or(INVALID_OPERATION)?;
+        if depth && targets.len() != 1
+            || targets.len() > 8
+            || targets
+                .iter()
+                .any(|p| p.size != dst.size || p.samples != dst.samples)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let mut route = route(
             region,
             src.size,
             dst.size,
@@ -152,10 +178,43 @@ impl Copy {
             depth,
             channels,
         );
+        // A broadcast reduction needs one private resolved image, shared
+        // by every destination. Avoid reducing the source once per slot.
+        if targets.len() > 1 {
+            route = Route::Draw;
+        }
+        if route == Route::Draw {
+            program(targets.len())?;
+        }
+        Ok(Self {
+            src,
+            targets,
+            depth,
+            linear,
+            region,
+            route,
+            channels,
+            textures: Vec::new(),
+        })
+    }
+
+    fn aliases(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|p| p.buffer.handle() == self.src.buffer.handle())
+    }
+
+    fn prepare(&mut self, device: &Device) -> Result<()> {
+        let mut src = self.src.clone();
+        let dst = &self.targets[0];
+        let route = self.route;
+        let depth = self.depth;
+        let linear = self.linear;
         let reduce = !depth && src.samples == 4 && dst.samples == 0 && route != Route::Resolve;
-        if reduce || src.buffer.handle() == dst.buffer.handle() {
+        if reduce || self.aliases() {
             // Desktop GL allows non-overlapping rectangles of one image.
-            // Preserve the entire source before requesting exclusive access.
+            // An aliased source is already reserved for exclusive access.
+            // Preserve its original bytes before any destination is modified.
             let mut temp = Plane::storage(device, src.size, if reduce { 0 } else { src.samples })?;
             let a = attachment(&src);
             let b = attachment(&temp);
@@ -172,12 +231,10 @@ impl Copy {
             if src.format.to_le_bytes()[0] == b'X' {
                 temp.format = u32::from_le_bytes(*b"XB24");
             }
-            pin = temp.buffer.image_read().map_err(error)?;
             src = temp;
         }
         let mut textures = Vec::new();
         if route == Route::Draw {
-            program()?;
             let sampler = if linear { LINEAR } else { NEAREST };
             let count = if src.samples == 4 && dst.samples == 4 {
                 4
@@ -202,20 +259,15 @@ impl Copy {
                 textures.push(view);
             }
         }
-        Ok(Self {
-            src,
-            dst,
-            _read: pin,
-            region,
-            route,
-            channels,
-            textures,
-        })
+        self.src = src;
+        self.textures = textures;
+        Ok(())
     }
     fn issue(&self, d: &Device) -> Result<()> {
+        let target = &self.targets[0];
         let src = attachment(&self.src);
-        let dst = attachment(&self.dst);
-        let offset = u64::from(self.dst.offset);
+        let dst = attachment(target);
+        let offset = u64::from(target.offset);
         match self.route {
             Route::Copy => {
                 return wait(d.copy_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
@@ -225,7 +277,7 @@ impl Copy {
             }
             Route::Draw => {}
         }
-        let shader = program()?;
+        let shader = program(self.targets.len())?;
         let mut ops = Vec::new();
         ops.try_reserve_exact(self.textures.len() * 2)
             .map_err(|_| OUT_OF_MEMORY)?;
@@ -236,21 +288,25 @@ impl Copy {
         for (i, texture) in self.textures.iter().enumerate() {
             for (index, points) in points.iter().copied().enumerate() {
                 let state = draw_state(self.region, self.channels, self.textures.len(), i, index);
-                ops.push(RenderOp::Draw(RasterDraw {
-                    state,
-                    texture: Some(texture),
-                    draw: BatchDraw {
-                        program: shader,
-                        uniforms: &[],
-                        triangle: Triangle {
-                            size: dst.size,
-                            stride: dst.stride,
-                            points,
-                            clear: [0; 4],
-                            color: [0; 4],
+                ops.push(MrtOp::Draw {
+                    draw: RasterDraw {
+                        state,
+                        texture: Some(texture),
+                        draw: BatchDraw {
+                            program: shader,
+                            uniforms: &[],
+                            triangle: Triangle {
+                                size: dst.size,
+                                stride: dst.stride,
+                                points,
+                                clear: [0; 4],
+                                color: [0; 4],
+                            },
                         },
                     },
-                }));
+                    blend: [BlendMode::Replace; 8],
+                    masks: [self.channels; 8],
+                });
             }
         }
         let full = self.channels == 15
@@ -260,32 +316,72 @@ impl Copy {
         } else {
             ColorLoad::Keep
         };
-        wait(if self.dst.samples == 4 {
-            d.render_pass_streamed_msaa4(dst, offset, load, &ops, None, false, &[])
-        } else {
-            d.render_pass_at(dst, self.dst.offset, load, &ops, None, &[])
-        })
+        let mut colors = [None; 8];
+        for (slot, image) in colors.iter_mut().zip(&self.targets) {
+            *slot = Some(MrtColor {
+                target: attachment(image),
+                offset: image.offset.into(),
+                load,
+            });
+        }
+        wait(d.render_pass_streamed_mrt(
+            &colors[..self.targets.len()],
+            &ops,
+            None,
+            false,
+            target.samples,
+            &[],
+        ))
     }
 }
 
-pub(super) fn execute(device: &Device, color: Option<&Copy>, depth: Option<&Copy>) -> Result<()> {
-    let Some(first) = color.or(depth) else {
-        return Ok(());
-    };
-    let other = if color.is_some() {
-        depth.map(|ds| &ds.dst.buffer)
-    } else {
-        None
-    };
-    let write = first.dst.buffer.begin_image_write(other).map_err(error)?;
-    first.issue(device)?;
-    if let Some(zs) = depth {
-        if color.is_some() {
-            zs.issue(device)?;
+pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>) -> Result<()> {
+    let mut groups = [color, depth];
+    let mut reads = [None, None];
+    for (group, read) in groups.iter().zip(&mut reads) {
+        if let Some(copy) = group
+            && !copy.aliases()
+        {
+            *read = Some(copy.src.buffer.image_read().map_err(error)?);
         }
-        zs.dst.initialized.store(true, Ordering::Release);
     }
-    write.complete();
+    // Reserve every destination before submitting even a private snapshot.
+    // acquire_writes rolls back its accepted prefix on a busy alias.
+    let writes = super::acquire_writes(
+        groups
+            .iter()
+            .flatten()
+            .flat_map(|copy| copy.targets.iter().map(|p| &p.buffer)),
+    )
+    .map_err(error)?;
+    for copy in groups.iter_mut().flatten() {
+        if let Err(e) = copy.prepare(device) {
+            // None of the destinations has been written yet.
+            for write in writes {
+                write.complete();
+            }
+            return Err(e);
+        }
+    }
+    let mut issued = 0;
+    for copy in groups.iter().flatten() {
+        if let Err(e) = copy.issue(device) {
+            // Do not publish a partially completed broadcast. Leave
+            // targets which have never entered the GPU queue intact.
+            let affected = issued + if e == LOST { copy.targets.len() } else { 0 };
+            for write in writes.into_iter().skip(affected) {
+                write.complete();
+            }
+            return Err(if affected == 0 { e } else { LOST });
+        }
+        issued += copy.targets.len();
+    }
+    if let Some(depth) = &groups[1] {
+        depth.targets[0].initialized.store(true, Ordering::Release);
+    }
+    for write in writes {
+        write.complete();
+    }
     Ok(())
 }
 
@@ -328,8 +424,23 @@ mod tests {
         );
     }
     #[test]
+    fn broadcast_shader_exports_the_one_sample_to_every_compacted_slot() {
+        assert!(program(0).is_err());
+        assert!(program(9).is_err());
+        for n in 1..=8 {
+            let shader = program(n).unwrap();
+            assert_eq!(shader.output_mask(), ((1u16 << n) - 1) as u8);
+            assert_eq!(shader.interpolator_count(), 1);
+            assert_eq!(shader.sampler(), Some("source"));
+            assert_eq!(shader.uv_attribute(), Some("coords"));
+            assert_eq!(shader.uniform_words(), 0);
+            assert!(std::ptr::eq(program(n).unwrap(), shader));
+        }
+    }
+
+    #[test]
     fn clipped_copy_program_ignores_caller_shader_depth_blend_and_sample_state() {
-        let p = program().unwrap();
+        let p = program(1).unwrap();
         assert_eq!(p.position_components(), 2);
         assert_eq!(p.uv_attribute(), Some("coords"));
         assert_eq!(p.sampler(), Some("source"));

@@ -63,7 +63,7 @@ impl Inputs {
                 .ok_or(OUT_OF_MEMORY)?,
         };
         let ops = next.triangles - self.clears.len() - usize::from(clear);
-        let deferred = ops * size_of::<RenderOp>()
+        let deferred = ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
             + (self.pending.len() + usize::from(!clear)) * size_of::<Option<Prepared>>();
         let arrays = queue_space(&self.pending, !clear) + queue_space(&self.clears, clear);
         // The index scratch space has gone away by the time flush builds

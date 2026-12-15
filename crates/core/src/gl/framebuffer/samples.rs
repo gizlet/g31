@@ -7,6 +7,7 @@ use g31_linux::RasterState;
 pub(in crate::gl) struct Coverage {
     enabled: bool,
     alpha: bool,
+    alpha_to_one: bool,
     coverage: bool,
     pub value: f32,
     invert: bool,
@@ -19,6 +20,7 @@ impl Default for Coverage {
         Self {
             enabled: true,
             alpha: false,
+            alpha_to_one: false,
             coverage: false,
             value: 1.,
             invert: false,
@@ -31,6 +33,7 @@ impl Coverage {
     pub(in crate::gl) fn flag(&mut self, client: Client, cap: u32) -> Result<&mut bool> {
         match cap {
             0x809d if client == Client::Desktop => Ok(&mut self.enabled),
+            0x809f if client == Client::Desktop => Ok(&mut self.alpha_to_one),
             0x809e => Ok(&mut self.alpha),
             0x80a0 => Ok(&mut self.coverage),
             0x8e51 => Ok(&mut self.masked),
@@ -66,6 +69,7 @@ impl Coverage {
         }
         out.sample_mask = mask & 15;
         out.alpha_to_coverage = self.alpha;
+        out.alpha_to_one = self.alpha_to_one;
     }
 }
 

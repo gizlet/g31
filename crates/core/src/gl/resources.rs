@@ -49,11 +49,12 @@ impl<'a> Interface<'a> {
             .flat_map(interface::attributes);
         let output = graphics
             .filter(|_| self.kind == OUTPUT)
-            .and_then(|p| p.target())
-            .map(|name| Variable {
+            .into_iter()
+            .flat_map(|p| p.targets())
+            .map(|(slot, name)| Variable {
                 name,
                 ty: 0x8b52,
-                index: 0,
+                index: usize::from(slot),
             });
         let storage = compute.and_then(|p| match self.kind {
             BLOCK => Some(Variable {
@@ -332,6 +333,53 @@ mod tests {
         assert_eq!(used, N as i32);
         result
     }
+    #[test]
+    fn sparse_fragment_locations_have_dense_resource_indices() {
+        bound(|| {
+            let p = program(&[
+                (
+                    ShaderKind::Graphics(Stage::Vertex),
+                    "#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}",
+                ),
+                (
+                    ShaderKind::Graphics(Stage::Fragment),
+                    "#version 300 es
+                    precision highp float;
+                    layout(location=7) out vec4 last;
+                    layout(location=4) out vec4 inactive;
+                    layout(location=2) out vec4 first;
+                    void main(){last=vec4(0.75);first=vec4(0.5);}",
+                ),
+            ]);
+            // SAFETY: terminated names and one writable scalar for each query.
+            unsafe {
+                let mut n = -1;
+                interface_iv(p, OUTPUT, 0x92f5, &mut n);
+                assert_eq!(n, 2);
+                interface_iv(p, OUTPUT, 0x92f6, &mut n);
+                assert_eq!(n, 6);
+                for (i, (name, slot)) in [(c"first", 2), (c"last", 7)].into_iter().enumerate() {
+                    assert_eq!(resource_index(p, OUTPUT, name.as_ptr()), i as u32);
+                    assert_eq!(resource_location(p, OUTPUT, name.as_ptr()), slot);
+                    assert_eq!(
+                        values(
+                            p,
+                            OUTPUT,
+                            i as u32,
+                            [0x930e, 0x92fa, 0x92fb, 0x9306, 0x930a]
+                        ),
+                        [slot, 0x8b52, 1, 0, 1]
+                    );
+                    let mut out = [0u8; 8];
+                    resource_name(p, OUTPUT, i as u32, 8, &mut n, out.as_mut_ptr().cast());
+                    assert_eq!(&out[..n as usize], name.to_bytes());
+                }
+                assert_eq!(resource_index(p, OUTPUT, c"inactive".as_ptr()), u32::MAX);
+                assert_eq!(resource_location(p, OUTPUT, c"inactive".as_ptr()), -1);
+            }
+        })
+    }
+
     #[test]
     fn block_instance_and_dense_uniform_indices() {
         bound(|| {

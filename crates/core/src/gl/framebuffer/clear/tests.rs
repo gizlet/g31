@@ -158,7 +158,7 @@ fn color_none_and_disabled_writes_do_not_discard_previous_commands() {
     for client in CLIENTS {
         let gl = Commands::open(client, true);
         let draw = pf!(c"glDrawBuffers", unsafe extern "C" fn(i32, *const u32));
-        // SAFETY: GL_NONE and BACK are each supplied in one readable GLuint.
+        // SAFETY: one selector each. Desktop DrawBuffers requires BACK_LEFT.
         unsafe { draw(1, &0) };
         assert_eq!(clear_mask(0x4500, 0xff00_00ff), 0);
         // SAFETY: each input points to the four required components.
@@ -166,7 +166,8 @@ fn color_none_and_disabled_writes_do_not_discard_previous_commands() {
             (gl.fv)(COLOR, 0, [1.; 4].as_ptr());
             (gl.iv)(COLOR, 0, [0; 4].as_ptr());
             (gl.uiv)(COLOR, 0, [0; 4].as_ptr());
-            draw(1, &0x405);
+            let back = if client == 0x30a0 { 0x405 } else { 0x402 };
+            draw(1, &back);
         }
         pf!(c"glDepthMask", extern "C" fn(u8))(0);
         pf!(c"glStencilMask", Cap)(0);
@@ -215,7 +216,7 @@ fn invalid_form_index_and_incomplete_draw_target_do_not_read_values_or_queue_wor
             error(INVALID_ENUM);
             (gl.fi)(BOTH, -1, 0., 0);
             error(INVALID_VALUE);
-            (gl.fv)(COLOR, 1, null());
+            (gl.fv)(COLOR, 8, null());
             error(INVALID_VALUE);
             (gl.iv)(COLOR, -1, null());
             error(INVALID_VALUE);

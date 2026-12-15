@@ -77,14 +77,20 @@ impl<'a> Side<'a> {
             },
         })
     }
-    fn info(&self) -> Result<Info> {
+    fn attachment(f: &Frame, slot: Option<usize>) -> Option<&Attachment> {
+        match slot {
+            Some(i) => f.draw_attachment(i),
+            None => f.read_attachment(),
+        }
+    }
+    fn info(&self, slot: Option<usize>) -> Result<Info> {
         match self {
             Self::Object(f) => {
-                let attachment = f.color.as_ref().ok_or(INVALID_FRAMEBUFFER)?;
-                let (size, samples) = attachment.color_extent().ok_or(INVALID_FRAMEBUFFER)?;
-                let color = match attachment {
-                    Attachment::Texture(t) => texture::info(t).ok_or(INVALID_FRAMEBUFFER)?.1,
-                    Attachment::Buffer(b) => lock(b).image_format(),
+                let (size, samples) = f.extent().ok_or(INVALID_FRAMEBUFFER)?;
+                let color = match Self::attachment(f, slot) {
+                    Some(Attachment::Texture(t)) => texture::info(t).ok_or(INVALID_FRAMEBUFFER)?.1,
+                    Some(Attachment::Buffer(b)) => lock(b).image_format(),
+                    None => 0,
                 };
                 Ok(Info {
                     size,
@@ -109,7 +115,7 @@ impl<'a> Side<'a> {
             }),
         }
     }
-    fn plane(&self, d: &Device, zs: bool, writing: bool, info: Info) -> Result<Plane> {
+    fn plane(&self, d: &Device, zs: bool, slot: Option<usize>, info: Info) -> Result<Plane> {
         let mut p = match self {
             Self::Default { color, depth } => {
                 if zs {
@@ -127,8 +133,8 @@ impl<'a> Side<'a> {
                     .ok_or(INVALID_FRAMEBUFFER)?;
                 Attachment::Buffer(object.clone()).resolve(d)?
             }
-            Self::Object(f) => match f.color.as_ref().ok_or(INVALID_FRAMEBUFFER)? {
-                Attachment::Texture(t) if !writing => texture::blit_source(t, d)?,
+            Self::Object(f) => match Self::attachment(f, slot).ok_or(INVALID_FRAMEBUFFER)? {
+                Attachment::Texture(t) if slot.is_none() => texture::blit_source(t, d)?,
                 attachment => attachment.resolve(d)?,
             },
         };
@@ -144,18 +150,22 @@ impl<'a> Side<'a> {
         }
         Ok(p)
     }
-    fn same_image(&self, other: &Self, zs: bool) -> bool {
+    fn same_image(&self, other: &Self, slot: Option<usize>) -> bool {
         match (self, other) {
-            (Self::Object(a), Self::Object(b)) if zs => {
+            (Self::Object(a), Self::Object(b)) if slot.is_none() => {
                 let left = a.depth.as_ref().or(a.stencil.as_ref());
                 let right = b.depth.as_ref().or(b.stencil.as_ref());
                 left.zip(right).is_some_and(|(x, y)| Arc::ptr_eq(x, y))
             }
-            (Self::Object(a), Self::Object(b)) => match (&a.color, &b.color) {
-                (Some(Attachment::Texture(x)), Some(Attachment::Texture(y))) => Arc::ptr_eq(x, y),
-                (Some(Attachment::Buffer(x)), Some(Attachment::Buffer(y))) => Arc::ptr_eq(x, y),
-                _ => false,
-            },
+            (Self::Object(a), Self::Object(b)) => {
+                match (a.read_attachment(), Self::attachment(b, slot)) {
+                    (Some(Attachment::Texture(x)), Some(Attachment::Texture(y))) => {
+                        Arc::ptr_eq(x, y)
+                    }
+                    (Some(Attachment::Buffer(x)), Some(Attachment::Buffer(y))) => Arc::ptr_eq(x, y),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -187,26 +197,58 @@ fn validate(client: Client, r: Request, src: Info, dst: Info) -> Result<(bool, u
     Ok((color, (u8::from(depth) * 7) | (u8::from(stencil) * 8)))
 }
 
-fn perform(
+#[derive(Debug)]
+struct Selection {
+    src: Info,
+    dst: Info,
+    slots: u8,
+    zs: u8,
+    region: Region,
+    linear: bool,
+}
+
+fn select(
     c: &Binding,
     mut request: Request,
-    source: Side<'_>,
-    destination: Side<'_>,
-) -> Result<u32> {
-    let src = source.info()?;
-    let dst = destination.info()?;
-    if !c.frames.read_color() || !c.frames.draw_color() {
+    source: &Side<'_>,
+    destination: &Side<'_>,
+) -> Result<Option<Selection>> {
+    let src = source.info(None)?;
+    let slots = if request.mask & COLOR != 0 && c.frames.read_color() {
+        c.frames.draw_slots()
+    } else {
+        0
+    };
+    if slots == 0 {
         request.mask &= !COLOR;
     }
-    let (color, zs) = validate(c.client, request, src, dst)?;
-    if c.client == Client::Es
-        && ((color && source.same_image(&destination, false))
-            || (zs != 0 && source.same_image(&destination, true)))
-    {
+    let first = if slots == 0 {
+        0
+    } else {
+        slots.trailing_zeros() as usize
+    };
+    let dst = destination.info(Some(first))?;
+    let (_, zs) = validate(c.client, request, src, dst)?;
+    if zs != 0 && c.client == Client::Es && source.same_image(destination, None) {
         return Err(INVALID_OPERATION);
     }
-    if !color && zs == 0 {
-        return Ok(0);
+    // Validate every draw location before allocating storage or issuing
+    // any work. A late format or alias error cannot write an earlier slot.
+    for slot in 0..8 {
+        if slots & (1 << slot) == 0 {
+            continue;
+        }
+        let info = destination.info(Some(slot))?;
+        if info.color == 0 || info.size != dst.size || info.samples != dst.samples {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        validate(c.client, request, src, info)?;
+        if c.client == Client::Es && source.same_image(destination, Some(slot)) {
+            return Err(INVALID_OPERATION);
+        }
+    }
+    if slots == 0 && zs == 0 {
+        return Ok(None);
     }
     let Some(region) = Region::clip(
         request,
@@ -216,29 +258,61 @@ fn perform(
         dst.top_down,
         c.raster.scissor_box(),
     ) else {
+        return Ok(None);
+    };
+    let linear = request.filter == 0x2601
+        && src.samples == 0
+        && dst.samples == 0
+        && extent(request.src) != extent(request.dst);
+    Ok(Some(Selection {
+        src,
+        dst,
+        slots,
+        zs,
+        region,
+        linear,
+    }))
+}
+
+fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_>) -> Result<u32> {
+    let Some(Selection {
+        src,
+        dst,
+        slots,
+        zs,
+        region,
+        linear,
+    }) = select(c, request, &source, &destination)?
+    else {
         return Ok(0);
     };
     let d = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
     if vertex::lost(c) || d.is_lost() {
         return Err(LOST);
     }
-    let prepare = |is_depth: bool, channels: u8| {
-        let a = source.plane(d, is_depth, false, src)?;
-        let b = destination.plane(d, is_depth, true, dst)?;
-        let alias = a.buffer.handle() == b.buffer.handle();
-        if alias && c.client == Client::Es {
-            return Err(INVALID_OPERATION);
+    let prepare = |depth: bool, channels: u8| {
+        let a = source.plane(d, depth, None, src)?;
+        let mut targets = Vec::new();
+        let enabled = if depth { 1 } else { slots };
+        targets
+            .try_reserve_exact(enabled.count_ones() as usize)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        for index in 0..8 {
+            if enabled & (1 << index) == 0 {
+                continue;
+            }
+            let b = destination.plane(d, depth, Some(index), dst)?;
+            if a.buffer.handle() == b.buffer.handle() && c.client == Client::Es {
+                return Err(INVALID_OPERATION);
+            }
+            targets.push(b);
         }
-        let linear = request.filter == 0x2601
-            && src.samples == 0
-            && dst.samples == 0
-            && extent(request.src) != extent(request.dst);
-        Copy::prepare(d, a, b, region, is_depth, channels, linear)
+        Copy::new(a, targets, region, depth, channels, linear)
     };
-    let rgba = color.then(|| prepare(false, 15)).transpose()?;
+    let rgba = (slots != 0).then(|| prepare(false, 15)).transpose()?;
     let packed = (zs != 0).then(|| prepare(true, zs)).transpose()?;
-    transfer::execute(d, rgba.as_ref(), packed.as_ref())?;
-    Ok((if color { COLOR } else { 0 })
+    transfer::execute(d, rgba, packed)?;
+    Ok((if slots != 0 { COLOR } else { 0 })
         | (if zs & 7 != 0 { Z } else { 0 })
         | (if zs & 8 != 0 { S } else { 0 }))
 }
@@ -270,11 +344,21 @@ pub(super) unsafe extern "C" fn invoke(
             return Err(LOST);
         }
         if vertex::has_work(c) {
+            // Bad or empty blits must not consume queued draws. Recheck
+            // once more after the flush because attachments can be shared.
+            {
+                // SAFETY: the vendor pins both surface tokens through return.
+                let src = unsafe { Side::select(&c.frames, READ, read) }?;
+                let dst = unsafe { Side::select(&c.frames, DRAW, draw) }?;
+                if select(c, r, &src, &dst)?.is_none() {
+                    return Ok(0);
+                }
+            }
             if c.frames.draw == 0 {
                 return Err(INVALID_OPERATION);
             }
-            let (device, out) = c.frames.resolve(DRAW)?;
-            match vertex::flush_bound(c, &device, &out.color, out.depth.as_ref(), false) {
+            let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
+            match vertex::flush_bound(c, &device, &out.colors, out.depth.as_ref(), false) {
                 0 => (),
                 -1 => return Err(LOST),
                 g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
@@ -433,6 +517,129 @@ mod tests {
             },
         ] {
             assert_eq!(evaluate(Z, absent, full), Ok((false, 0)));
+        }
+    }
+    #[test]
+    fn selected_read_attachment_broadcasts_to_sparse_draw_locations_and_zs_once() {
+        // SAFETY: the resident context has no associated render device.
+        // The generated arrays are pinned through all entry point calls.
+        unsafe {
+            let api = &*crate::gl::table();
+            let token = (api.create)(0x30a2, std::ptr::null_mut());
+            assert!(!token.is_null() && (api.bind)(token));
+            let mut rb = [0; 5];
+            let mut fb = [0; 2];
+            generate::<false>(5, rb.as_mut_ptr());
+            generate::<true>(2, fb.as_mut_ptr());
+            for (name, frame, point) in [
+                (rb[0], fb[0], COLOR0 + 3),
+                (rb[1], fb[1], COLOR0 + 2),
+                (rb[2], fb[1], COLOR0 + 7),
+                (rb[3], fb[0], DEPTH_STENCIL),
+                (rb[4], fb[1], DEPTH_STENCIL),
+            ] {
+                bind(FBO, frame);
+                bind_renderbuffer(RBO, name);
+                let format = if point == DEPTH_STENCIL { D24S8 } else { RGBA8 };
+                renderbuffer_ms(RBO, 0, format, 16, 16);
+                attach_buffer(FBO, point, RBO, name);
+                routing::draw(0);
+                routing::read(0);
+                assert_eq!(check(FBO), COMPLETE);
+            }
+            bind(READ, fb[0]);
+            routing::read(COLOR0 + 3);
+            routing::draw_many(3, [COLOR0 + 7, 0, COLOR0 + 2].as_ptr());
+            let selection = || {
+                current(|c| {
+                    let read = c.frames.frame(READ)?;
+                    let draw = c.frames.frame(DRAW)?;
+                    let name = |a: Option<&Attachment>| match a {
+                        Some(Attachment::Buffer(b)) => Some(lock(b).name),
+                        _ => None,
+                    };
+                    assert_eq!(name(draw.draw_attachment(0)), Some(rb[2]));
+                    assert_eq!(name(draw.draw_attachment(2)), Some(rb[1]));
+                    assert_eq!(
+                        name(read.read_attachment()),
+                        c.frames.read_color().then_some(rb[0])
+                    );
+                    select(c, operation(), &Side::Object(read), &Side::Object(draw))
+                })
+                .unwrap()
+            };
+            let both = selection();
+            assert_eq!((both.slots, both.zs), (0b101, 15));
+            routing::read(0);
+            let zs = selection();
+            assert_eq!((zs.slots, zs.zs), (0, 15));
+            // Remove all colors: use the depth/stencil attachment's
+            // dimensions, without looking up or resolving color zero.
+            routing::draw(0);
+            attach_buffer(READ, COLOR0 + 3, RBO, 0);
+            for point in [COLOR0 + 2, COLOR0 + 7] {
+                attach_buffer(DRAW, point, RBO, 0);
+            }
+            assert_eq!(check(DRAW), COMPLETE);
+            assert_eq!(check(READ), COMPLETE);
+            let ds = current(|c| {
+                select(
+                    c,
+                    operation(),
+                    &Side::Object(c.frames.frame(READ)?),
+                    &Side::Object(c.frames.frame(DRAW)?),
+                )
+            })
+            .unwrap();
+            assert_eq!((ds.slots, ds.zs, ds.region.area), (0, 15, [0, 0, 16, 16]));
+            assert!((api.unbind)(token));
+            (api.destroy)(token);
+        }
+    }
+    #[test]
+    fn es_rejects_alias_in_last_draw_slot_before_flushing_an_earlier_one() {
+        // SAFETY: both framebuffers and their renderbuffers remain live
+        // through the calls. GL_NONE slots have no corresponding image.
+        unsafe {
+            let api = &*crate::gl::table();
+            let token = (api.create)(0x30a0, std::ptr::null_mut());
+            assert!(!token.is_null() && (api.bind)(token));
+            let mut rb = [0; 2];
+            let mut fb = [0; 2];
+            generate::<false>(2, rb.as_mut_ptr());
+            generate::<true>(2, fb.as_mut_ptr());
+            for i in 0..2 {
+                bind(FBO, fb[i]);
+                bind_renderbuffer(RBO, rb[i]);
+                renderbuffer_ms(RBO, 0, RGBA8, 16, 16);
+                attach_buffer(FBO, COLOR0, RBO, rb[i]);
+            }
+            bind(READ, fb[0]);
+            attach_buffer(DRAW, COLOR0 + 7, RBO, rb[0]);
+            routing::draw_many(8, [COLOR0, 0, 0, 0, 0, 0, 0, COLOR0 + 7].as_ptr());
+            let validation = || {
+                current(|c| {
+                    let read = Side::Object(c.frames.frame(READ)?);
+                    let draw = Side::Object(c.frames.frame(DRAW)?);
+                    Ok(Some(
+                        select(c, operation(), &read, &draw).map(|s| s.unwrap().slots),
+                    ))
+                })
+                .unwrap()
+            };
+            assert_eq!(validation(), Err(INVALID_OPERATION));
+            assert_eq!((api.clear_mask)(COLOR, 0x1234_5678), 0);
+            let mut written = u32::MAX;
+            assert_eq!(
+                invoke(operation(), null(), null(), &mut written),
+                INVALID_OPERATION
+            );
+            assert_eq!(written, 0);
+            assert!((api.pending)());
+            routing::draw_many(1, &COLOR0);
+            assert_eq!(validation(), Ok(1));
+            assert!((api.unbind)(token));
+            (api.destroy)(token);
         }
     }
     #[test]

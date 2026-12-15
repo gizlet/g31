@@ -32,6 +32,7 @@ const RBO: u32 = 0x8d41;
 const DRAW: u32 = 0x8ca9;
 const READ: u32 = 0x8ca8;
 const COLOR0: u32 = 0x8ce0;
+const COLOR7: u32 = COLOR0 + 7;
 const DEPTH: u32 = 0x8d00;
 const STENCIL: u32 = 0x8d20;
 const DEPTH_STENCIL: u32 = 0x821a;
@@ -42,6 +43,8 @@ const DEPTH24: u32 = 0x81a6;
 const COMPLETE: u32 = 0x8cd5;
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
+const INCOMPLETE_DRAW_BUFFER: u32 = 0x8cdb;
+const INCOMPLETE_READ_BUFFER: u32 = 0x8cdc;
 const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
@@ -131,6 +134,29 @@ impl Plane {
         self.format.to_le_bytes()[1] == b'R'
     }
 }
+/// Acquire every destination before issuing work. Failure at any point
+/// leaves earlier planes healthy, since no write has reached the kernel.
+pub(super) fn acquire_writes<'a>(
+    buffers: impl Iterator<Item = &'a Buffer>,
+) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
+    let mut leases = Vec::new();
+    leases
+        .try_reserve_exact(9)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    for b in buffers {
+        match b.begin_image_write(None) {
+            Ok(lease) => leases.push(lease),
+            Err(e) => {
+                for lease in leases {
+                    lease.complete()
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(leases)
+}
+
 #[derive(Default)]
 struct Renderbuffer {
     name: u32,
@@ -146,6 +172,19 @@ enum Attachment {
     Buffer(Shared),
 }
 impl Attachment {
+    fn backing(&self) -> Option<Buffer> {
+        match self {
+            Self::Buffer(b) => lock(b).plane.as_ref().map(|p| p.buffer.clone()),
+            Self::Texture(t) => texture::backing(t),
+        }
+    }
+    fn same_name_object(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Texture(a), Self::Texture(b)) => Arc::ptr_eq(a, b),
+            (Self::Buffer(a), Self::Buffer(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
     fn color_extent(&self) -> Option<([u32; 2], u32)> {
         let (size, samples) = match self {
             // Only return a size when the actual level is renderable.
@@ -173,30 +212,91 @@ impl Attachment {
 }
 #[derive(Default)]
 struct Frame {
-    read_none: bool,
-    draw_none: bool,
-    color: Option<Attachment>,
+    desktop: bool,
+    routes: routing::Routes,
+    colors: [Option<Attachment>; 8],
     depth: Option<Shared>,
     stencil: Option<Shared>,
 }
 impl Frame {
+    fn extent(&self) -> Option<([u32; 2], u32)> {
+        if let Some(color) = self.colors.iter().flatten().next() {
+            return color.color_extent();
+        }
+        let aux = lock(self.depth.as_ref().or(self.stencil.as_ref())?);
+        Some((aux.size, aux.samples))
+    }
     fn samples(&self) -> u32 {
-        self.color
-            .as_ref()
-            .and_then(Attachment::color_extent)
-            .map_or(0, |(_, n)| n)
+        self.extent().map_or(0, |(_, n)| n)
+    }
+    // Each FBD writeback needs exclusive ownership of its plane. Never
+    // mistake two references to our own destination for external contention.
+    fn aliases(&self, slots: u8) -> bool {
+        if slots.count_ones() < 2 {
+            return false;
+        }
+        let mut seen: [Option<(&Attachment, Option<Buffer>)>; 8] = Default::default();
+        for i in 0..8 {
+            if slots & (1 << i) == 0 {
+                continue;
+            }
+            let Some(a) = self.draw_attachment(i) else {
+                continue;
+            };
+            let buffer = a.backing();
+            if seen[..i].iter().flatten().any(|(b, other)| {
+                a.same_name_object(b)
+                    || buffer
+                        .as_ref()
+                        .zip(other.as_ref())
+                        .is_some_and(|(a, b)| a.shares_image(b))
+            }) {
+                return true;
+            }
+            seen[i] = Some((a, buffer));
+        }
+        false
     }
     fn status(&self) -> u32 {
-        let Some(color) = &self.color else {
-            return if self.depth.is_none() && self.stencil.is_none() {
+        let physical = self.storage_status();
+        if physical != COMPLETE {
+            return physical;
+        }
+        if self.aliases(self.routes.active) {
+            return UNSUPPORTED;
+        }
+        if !self.desktop {
+            return COMPLETE;
+        }
+        // GL 3.3 §4.4.4 checks both selectors for the FBO under test.
+        // ES framebuffers can have enabled but unattached color slots.
+        if self.routes.active & !self.attached() != 0 {
+            return INCOMPLETE_DRAW_BUFFER;
+        }
+        if self.routes.read != u8::MAX && self.read_attachment().is_none() {
+            return INCOMPLETE_READ_BUFFER;
+        }
+        COMPLETE
+    }
+    fn storage_status(&self) -> u32 {
+        let Some((size, samples)) = self.extent() else {
+            return if self.colors.iter().all(Option::is_none) {
                 MISSING
             } else {
-                UNSUPPORTED
+                INCOMPLETE
             };
         };
-        let Some((size, samples)) = color.color_extent() else {
-            return INCOMPLETE;
-        };
+        for color in self.colors.iter().flatten() {
+            let Some((other, count)) = color.color_extent() else {
+                return INCOMPLETE;
+            };
+            if count != samples {
+                return INCOMPLETE_MULTISAMPLE;
+            }
+            if other != size {
+                return UNSUPPORTED;
+            }
+        }
         for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
             if let Some(buf) = other {
                 let b = lock(buf);
@@ -218,11 +318,32 @@ impl Frame {
         }
         COMPLETE
     }
-    fn resolve(&self, d: &Device) -> Result<Output> {
-        if self.status() != COMPLETE {
+    fn resolve(&self, d: &Device, writes: u8) -> Result<Output> {
+        // Commands passed completeness checks when recorded. New selectors
+        // can invalidate subsequent draws without invalidating this prefix.
+        if self.storage_status() != COMPLETE || self.aliases(writes) {
             return Err(INVALID_FRAMEBUFFER);
         }
-        let color = self.color.as_ref().ok_or(INVALID_FRAMEBUFFER)?.resolve(d)?;
+        let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;
+        let mut colors: Colors = Default::default();
+        for (i, slot) in colors.iter_mut().enumerate() {
+            if writes & (1 << i) != 0 {
+                let p = self
+                    .draw_attachment(i)
+                    .ok_or(INVALID_FRAMEBUFFER)?
+                    .resolve(d)?;
+                if (p.size, p.samples) != extent {
+                    return Err(INVALID_FRAMEBUFFER);
+                }
+                *slot = Some(p);
+            }
+        }
+        // A Z/S-only pass must never acquire or rewrite an unselected
+        // attachment. The tiler still needs a valid color descriptor.
+        if writes == 0 {
+            colors[0] = Some(Plane::storage(d, extent.0, extent.1)?)
+        }
+
         let depth = self
             .depth
             .as_ref()
@@ -231,15 +352,16 @@ impl Frame {
             .transpose()?;
         if depth
             .as_ref()
-            .is_some_and(|p| p.size != color.size || p.samples != color.samples)
+            .is_some_and(|p| (p.size, p.samples) != extent)
         {
             return Err(INVALID_FRAMEBUFFER);
         }
-        Ok(Output { color, depth })
+        Ok(Output { colors, depth })
     }
 }
+pub(super) type Colors = [Option<Plane>; 8];
 pub(super) struct Output {
-    pub color: Plane,
+    pub colors: Colors,
     pub depth: Option<Plane>,
 }
 
@@ -343,10 +465,12 @@ impl Bindings {
     }
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {
-            if let Some(Some(f)) = self.names.map.get_mut(&id)
-                && matches!(&f.color,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,tex))
-            {
-                f.color = None
+            if let Some(Some(f)) = self.names.map.get_mut(&id) {
+                for slot in &mut f.colors {
+                    if matches!(slot,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,tex)) {
+                        *slot = None;
+                    }
+                }
             }
         }
     }
@@ -358,8 +482,10 @@ impl Bindings {
             let Some(Some(f)) = self.names.map.get_mut(&id) else {
                 continue;
             };
-            if matches!(&f.color,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
-                f.color = None;
+            for slot in &mut f.colors {
+                if matches!(slot,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
+                    *slot = None;
+                }
             }
             for other in [&mut f.depth, &mut f.stencil] {
                 if other.as_ref().is_some_and(|b| Arc::ptr_eq(b, buf)) {
@@ -368,9 +494,9 @@ impl Bindings {
             }
         }
     }
-    fn resolve(&self, target: u32) -> Result<(Device, Output)> {
+    fn resolve(&self, writes: u8) -> Result<(Device, Output)> {
         let d = self.device.as_ref().ok_or(INVALID_OPERATION)?;
-        Ok((d.clone(), self.frame(target)?.resolve(d)?))
+        Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes)?))
     }
 }
 extern "C" fn bound(read: bool) -> bool {
@@ -380,10 +506,11 @@ extern "C" fn flush() -> i32 {
     if !bound(false) || !vertex::pending() {
         return 0;
     }
-    let Some((device, out)) = current(|c| c.frames.resolve(DRAW).map(Some)) else {
+    let Some((device, out)) = current(|c| c.frames.resolve(vertex::written_slots(c)).map(Some))
+    else {
         return g31_abi::INVALID_LAYOUT;
     };
-    vertex::flush_target(&device, &out.color, out.depth.as_ref(), false)
+    vertex::flush_target(&device, &out.colors, out.depth.as_ref(), false)
 }
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
@@ -403,11 +530,20 @@ pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<
     if level != 0 || !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
     }
-    if !matches!(&c.frames.frame(DRAW)?.color,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,slot)) {
+    if !c
+        .frames
+        .frame(DRAW)?
+        .colors
+        .iter()
+        .any(|a| matches!(a,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,slot)))
+    {
         return Ok(());
     }
-    let (device, out) = c.frames.resolve(DRAW)?;
-    match vertex::flush_bound(c, &device, &out.color, out.depth.as_ref(), false) {
+    flush_current(c)
+}
+fn flush_current(c: &mut Binding) -> Result<()> {
+    let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
+    match vertex::flush_bound(c, &device, &out.colors, out.depth.as_ref(), false) {
         0 => Ok(()),
         g31_abi::NO_MEMORY => Err(OUT_OF_MEMORY),
         _ => Err(INVALID_OPERATION),
@@ -425,7 +561,10 @@ extern "C" fn bind(target: u32, name: u32) {
                 .map
                 .get_mut(&name)
                 .ok_or(INVALID_OPERATION)?
-                .get_or_insert_with(Frame::default);
+                .get_or_insert_with(|| Frame {
+                    desktop: c.client == Client::Desktop,
+                    ..Default::default()
+                });
         }
         if target != READ {
             c.frames.draw = name;
@@ -457,12 +596,15 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         if !c.frames.read_color() {
             return Err(INVALID_OPERATION);
         }
-        if let Some(Attachment::Texture(tex)) = &frame.color {
+        let attachment = frame.read_attachment().ok_or(INVALID_OPERATION)?;
+        if let Attachment::Texture(tex) = attachment {
             // SAFETY: forward the same GL client/PBO destination contract.
             return unsafe { texture::readback::attachment(c, request, tex) };
         }
-        let (_device, out) = c.frames.resolve(READ)?;
-        let plane = out.color;
+        let plane = attachment.resolve(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?)?;
+        if plane.samples != 0 {
+            return Err(INVALID_OPERATION);
+        }
         let source = g31_abi::pixel::Source {
             size: plane.size,
             stride: plane.stride,
@@ -662,7 +804,9 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
         };
         let f = c.frames.frame_mut(target)?;
         match attachment {
-            COLOR0 => f.color = buf.map(Attachment::Buffer),
+            COLOR0..=COLOR7 => {
+                f.colors[(attachment - COLOR0) as usize] = buf.map(Attachment::Buffer)
+            }
             DEPTH => f.depth = buf,
             STENCIL => f.stencil = buf,
             DEPTH_STENCIL => {
@@ -679,7 +823,7 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         return;
     }
     current(|c| {
-        if kind != TEXTURE_2D || attachment != COLOR0 {
+        if kind != TEXTURE_2D || !(COLOR0..=COLOR7).contains(&attachment) {
             return Err(INVALID_ENUM);
         }
         if level != 0 {
@@ -690,7 +834,7 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         } else {
             Some(Attachment::Texture(lock(&c.objects).textures.lookup(id)?))
         };
-        c.frames.frame_mut(target)?.color = slot;
+        c.frames.frame_mut(target)?.colors[(attachment - COLOR0) as usize] = slot;
         Ok(())
     })
 }

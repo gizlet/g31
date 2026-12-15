@@ -5,61 +5,116 @@ use super::*;
 const BACK: u32 = 0x0405;
 const NONE: u32 = 0;
 
+const OFF: u8 = u8::MAX;
+
+/// The permutation identifies tilebuffer slots until the pass ends. Merely
+/// disabling a slot is per-draw state and never reassigns previous draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Routes {
+    pub read: u8,
+    pub map: [u8; 8],
+    pub active: u8,
+}
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            read: 0,
+            map: [0, 1, 2, 3, 4, 5, 6, 7],
+            active: 1,
+        }
+    }
+}
+fn selector(mode: u32, default: bool) -> Result<u8> {
+    match mode {
+        NONE => Ok(OFF),
+        BACK if default => Ok(0),
+        COLOR0..=COLOR7 if !default => Ok((mode - COLOR0) as u8),
+        BACK | COLOR0..=0x8cff => Err(INVALID_OPERATION),
+        _ => Err(INVALID_ENUM),
+    }
+}
+impl Routes {
+    fn with_draw(mut self, client: Client, modes: &[u32]) -> Result<Self> {
+        self.active = 0;
+        for (i, &mode) in modes.iter().enumerate() {
+            let slot = selector(mode, false)?;
+            if slot == OFF {
+                continue;
+            }
+            let pos = self
+                .map
+                .iter()
+                .position(|&v| v == slot)
+                .ok_or(INVALID_OPERATION)?;
+            if self.active & (1 << pos) != 0 || client == Client::Es && i != usize::from(slot) {
+                return Err(INVALID_OPERATION);
+            }
+            self.map.swap(i, pos);
+            self.active |= 1 << i;
+        }
+        Ok(self)
+    }
+}
+impl Frame {
+    pub(super) fn read_attachment(&self) -> Option<&Attachment> {
+        self.colors.get(usize::from(self.routes.read))?.as_ref()
+    }
+    pub(super) fn draw_attachment(&self, index: usize) -> Option<&Attachment> {
+        self.colors[usize::from(self.routes.map[index])].as_ref()
+    }
+    pub(super) fn attached(&self) -> u8 {
+        (0..8).fold(0, |bits, i| {
+            bits | (u8::from(self.draw_attachment(i).is_some()) << i)
+        })
+    }
+}
 impl Bindings {
-    fn route(&self, point: u32) -> u32 {
-        if self.id(point) == Ok(0) {
-            let selected = if point == READ {
-                self.default_read
+    pub(in crate::gl) fn selection(&self, read: bool, index: usize) -> i32 {
+        let point = if read { READ } else { DRAW };
+        let value = if self.id(point) == Ok(0) {
+            if read {
+                self.default_read.unwrap_or(BACK)
+            } else if index == 0 {
+                self.default_draw.unwrap_or(BACK)
             } else {
-                self.default_draw
-            };
-            selected.unwrap_or(BACK)
+                NONE
+            }
         } else {
             self.frame(point).map_or(NONE, |f| {
-                let disabled = if point == READ {
-                    f.read_none
+                let r = f.routes;
+                if read && r.read != OFF {
+                    COLOR0 + u32::from(r.read)
+                } else if !read && r.active & (1 << index) != 0 {
+                    COLOR0 + u32::from(r.map[index])
                 } else {
-                    f.draw_none
-                };
-                if disabled { NONE } else { COLOR0 }
+                    NONE
+                }
             })
-        }
+        };
+        value as i32
     }
     pub(in crate::gl) fn read_color(&self) -> bool {
-        self.route(READ) != NONE
-    }
-    pub(in crate::gl) fn draw_color(&self) -> bool {
-        self.route(DRAW) != NONE
-    }
-    pub(in crate::gl) fn selection(&self, read: bool) -> i32 {
-        self.route(if read { READ } else { DRAW }) as i32
-    }
-    fn route_to(&mut self, point: u32, mode: u32) -> Result<()> {
-        let default = self.id(point)? == 0;
-        // One color attachment, with BACK denoting the vendor's current
-        // default image. A valid selector used on the wrong target is
-        // distinct from a token outside the attachment namespace.
-        if !matches!(mode, NONE | BACK | COLOR0) {
-            return Err(INVALID_ENUM);
-        }
-        if matches!((default, mode), (true, COLOR0) | (false, BACK)) {
-            return Err(INVALID_OPERATION);
-        }
-        if default {
-            if point == READ {
-                self.default_read = Some(mode);
-            } else {
-                self.default_draw = Some(mode);
-            }
+        if self.read == 0 {
+            self.default_read != Some(NONE)
         } else {
-            let frame = self.frame_mut(point)?;
-            if point == READ {
-                frame.read_none = mode == NONE;
-            } else {
-                frame.draw_none = mode == NONE;
-            }
+            self.frame(READ)
+                .is_ok_and(|f| f.read_attachment().is_some())
         }
-        Ok(())
+    }
+    pub(in crate::gl) fn draw_slots(&self) -> u8 {
+        if self.draw == 0 {
+            u8::from(self.default_draw != Some(NONE))
+        } else {
+            self.frame(DRAW)
+                .map_or(0, |f| f.attached() & f.routes.active)
+        }
+    }
+    pub(in crate::gl) fn all_slots(&self) -> u8 {
+        if self.draw == 0 {
+            1
+        } else {
+            self.frame(DRAW).map_or(0, Frame::attached)
+        }
     }
 }
 pub(super) extern "C" fn read(mode: u32) {
@@ -67,15 +122,45 @@ pub(super) extern "C" fn read(mode: u32) {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        c.frames.route_to(READ, mode)
+        let slot = selector(mode, c.frames.read == 0)?;
+        if c.frames.read == 0 {
+            c.frames.default_read = Some(mode)
+        } else {
+            c.frames.frame_mut(READ)?.routes.read = slot
+        }
+        Ok(())
     })
+}
+fn update(c: &mut Binding, modes: &[u32]) -> Result<()> {
+    if c.frames.draw == 0 {
+        if c.client == Client::Es && modes.len() != 1 || modes.len() > 1 {
+            return Err(INVALID_OPERATION);
+        }
+        let mode = modes.first().copied().unwrap_or(NONE);
+        selector(mode, true)?;
+        c.frames.default_draw = Some(mode);
+    } else {
+        let old = c.frames.frame(DRAW)?.routes;
+        let new = old.with_draw(c.client, modes)?;
+        if vertex::has_work(c) {
+            let f = c.frames.frame(DRAW)?;
+            let prior = vertex::written_slots(c);
+            // Even a stable permutation needs a pass boundary if two
+            // successive slots select different names for the same image.
+            if old.map != new.map || prior != 0 && f.aliases(prior | new.active) {
+                flush_current(c)?
+            }
+        }
+        c.frames.frame_mut(DRAW)?.routes = new;
+    }
+    Ok(())
 }
 pub(super) extern "C" fn draw(mode: u32) {
     current(|c| {
         if c.client != Client::Desktop || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        c.frames.route_to(DRAW, mode)
+        update(c, &[mode])
     })
 }
 pub(super) unsafe extern "C" fn draw_many(count: i32, names: *const u32) {
@@ -83,19 +168,30 @@ pub(super) unsafe extern "C" fn draw_many(count: i32, names: *const u32) {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        if !(0..=1).contains(&count) || count == 1 && names.is_null() {
+        if !(0..=8).contains(&count) || count > 0 && names.is_null() {
             return Err(INVALID_VALUE);
         }
-        if count == 0 && c.frames.draw == 0 && c.client == Client::Es {
-            return Err(INVALID_OPERATION);
+        let mut modes = [NONE; 8];
+        for (i, mode) in modes[..count as usize].iter_mut().enumerate() {
+            // SAFETY: count is bounded and the application supplies count GLenum values.
+            *mode = unsafe { names.add(i).read_unaligned() };
         }
-        // SAFETY: the one-buffer limit is checked before reading the sole selector.
-        let mode = if count == 0 {
-            NONE
-        } else {
-            unsafe { names.read_unaligned() }
-        };
-        c.frames.route_to(DRAW, mode)
+        let modes = &modes[..count as usize];
+        if c.client == Client::Desktop {
+            // The plural API only accepts individual window buffers, never
+            // selectors that may refer to more than one stereo image.
+            if modes.iter().any(|m| matches!(m, 0x404..=0x408)) {
+                return Err(INVALID_ENUM);
+            }
+            if c.frames.draw == 0
+                && modes.first() == Some(&0x402)
+                && modes[1..].iter().all(|&m| m == NONE)
+            {
+                c.frames.default_draw = Some(0x402);
+                return Ok(());
+            }
+        }
+        update(c, modes)
     })
 }
 
@@ -103,30 +199,44 @@ pub(super) unsafe extern "C" fn draw_many(count: i32, names: *const u32) {
 mod tests {
     use super::*;
     #[test]
+    fn a_permutation_is_stable_across_holes_and_rejects_duplicates() {
+        let r = Routes::default();
+        let route = [COLOR7, NONE, COLOR0];
+        let d = r.with_draw(Client::Desktop, &route).unwrap();
+        assert_eq!(d.map, [7, 1, 0, 3, 4, 5, 6, 2]);
+        assert_eq!(d.active, 5);
+        assert_eq!(d.with_draw(Client::Desktop, &[]).unwrap().map, d.map);
+        assert_eq!(r.with_draw(Client::Es, &route), Err(INVALID_OPERATION));
+        assert_eq!(
+            d.with_draw(Client::Desktop, &[COLOR7, COLOR7]),
+            Err(INVALID_OPERATION)
+        );
+        assert_eq!(
+            r.with_draw(Client::Es, &[NONE, COLOR0 + 1]).unwrap().active,
+            2
+        );
+    }
+    #[test]
     fn independent_routes_are_preserved_when_rebinding_the_same_fbo() {
         let mut f = Bindings::default();
-        assert_eq!(f.route(DRAW), BACK);
-        f.route_to(READ, NONE).unwrap();
+        assert_eq!(f.selection(false, 0), BACK as i32);
+        f.default_read = Some(NONE);
         for i in [1, 2] {
             f.names.map.insert(i, Some(Frame::default()));
         }
         f.draw = 1;
         f.read = 2;
-        f.route_to(DRAW, NONE).unwrap();
-        assert!(!f.draw_color() && f.read_color());
+        f.frame_mut(DRAW).unwrap().routes.active = 0;
+        f.frame_mut(READ).unwrap().routes.read = 7;
+        assert_eq!(f.selection(true, 0), COLOR7 as i32);
+        assert_eq!(f.selection(false, 0), 0);
         f.draw = 2;
         f.read = 1;
-        assert_eq!(f.route(READ), COLOR0);
-        assert!(f.draw_color());
-        f.route_to(READ, NONE).unwrap();
-        assert_eq!(f.route_to(READ, BACK), Err(INVALID_OPERATION));
-        assert_eq!(f.route_to(DRAW, COLOR0 + 1), Err(INVALID_ENUM));
-        f.draw = 1;
-        assert!(!f.draw_color() && !f.read_color());
+        assert_eq!(f.selection(true, 0), COLOR0 as i32);
+        assert_eq!(f.selection(false, 0), COLOR0 as i32);
+        assert_eq!(selector(BACK, false), Err(INVALID_OPERATION));
+        assert_eq!(selector(COLOR0, true), Err(INVALID_OPERATION));
         f.read = 0;
-        f.draw = 0;
-        assert!(!f.read_color() && f.draw_color());
-        assert_eq!(f.route_to(DRAW, COLOR0), Err(INVALID_OPERATION));
-        assert_eq!(f.route(DRAW), BACK);
+        assert!(!f.read_color());
     }
 }

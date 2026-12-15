@@ -440,6 +440,9 @@ pub(super) fn info(slot: &Slot) -> Option<([u32; 2], u32)> {
     let base = tex.level.as_ref()?;
     Some((base.size, base.internal))
 }
+pub(super) fn backing(slot: &Slot) -> Option<g31_linux::Buffer> {
+    lock(slot).level.as_ref()?.source.buffer().cloned()
+}
 pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let base = tex.level.as_ref()?;

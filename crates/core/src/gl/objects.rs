@@ -31,10 +31,10 @@ fn compile_stage(
             graphics::compile_uv_vertex(source).or_else(|_| graphics::compile_compat_vertex(source))
         }
         Stage::Vertex => graphics::compile_uv_vertex(source).map_err(|_| initial),
-        Stage::Fragment if source.contains("sampler2D") => {
-            graphics::compile_sampled_fragment(source)
-        }
-        Stage::Fragment => Err(initial),
+        Stage::Fragment if compatibility => graphics::compile_compat_fragment(source)
+            .or_else(|_| graphics::compile_sampled_fragment(source))
+            .map_err(|_| initial),
+        Stage::Fragment => graphics::compile_sampled_fragment(source).map_err(|_| initial),
     })
 }
 
@@ -100,25 +100,53 @@ struct Executable {
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
-    variants: Mutex<Vec<(u8, Arc<Program>)>>,
+    variants: Mutex<Vec<(VariantKey, Arc<Program>)>>,
     values: Mutex<Values>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VariantKey {
+    clip: u8,
+    broadcast: u8,
+}
 impl Executable {
-    fn variant(&self, mask: u8) -> Result<Arc<Program>> {
-        if mask == 0 {
+    fn variant(&self, mask: u8, enabled: u8) -> Result<Arc<Program>> {
+        let broadcast = if self.program.broadcast_color() {
+            enabled.max(1)
+        } else {
+            1
+        };
+        if mask == 0 && broadcast == 1 {
             return Ok(self.program.clone());
         }
+        let key = VariantKey {
+            clip: mask,
+            broadcast,
+        };
         let mut v = lock(&self.variants);
-        if let Some((_, program)) = v.iter().find(|(m, _)| *m == mask) {
+        if let Some((_, program)) = v.iter().find(|(m, _)| *m == key) {
             return Ok(program.clone());
         }
         let vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
-        let fs = compile_stage(Stage::Fragment, &self.sources[1], false)
+        let fs = compile_stage(Stage::Fragment, &self.sources[1], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
-        let compiled =
-            graphics::link_with_clip_distances(&vs, &fs, mask).map_err(|_| INVALID_OPERATION)?;
-        if compiled.uniforms() != self.program.uniforms() {
+        // Freeze the active locations from the installed executable. New
+        // bindings, even a failed relink, do not affect these variants.
+        let mut slots = [("", 0); 8];
+        for (dest, (slot, name)) in slots.iter_mut().zip(self.program.targets()) {
+            *dest = (name, u32::from(slot));
+        }
+        let compiled = graphics::link_with_broadcast(
+            &vs,
+            &fs,
+            mask,
+            &slots[..self.program.targets().len()],
+            broadcast,
+        )
+        .map_err(|_| INVALID_OPERATION)?;
+        if compiled.uniforms() != self.program.uniforms()
+            || !compiled.targets().eq(self.program.targets())
+        {
             return Err(INVALID_OPERATION);
         }
         let compiled = Arc::new(compiled);
@@ -127,7 +155,7 @@ impl Executable {
             v.remove(0);
         }
         v.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-        v.push((mask, compiled.clone()));
+        v.push((key, compiled.clone()));
         Ok(compiled)
     }
 }
@@ -154,6 +182,7 @@ pub struct Link {
     // A binding request affects future links only. Installed programs and
     // their pending draws retain the resolved slots of their own generation.
     bindings: super::interface::Bindings,
+    outputs: super::fragment::Bindings,
     pub(super) validated: bool,
     installed: usize,
     pub deleted: bool,
@@ -297,6 +326,10 @@ impl Objects {
             .bindings
             .bind(index, name)
     }
+    pub(super) fn bind_output(&mut self, p: u32, slot: u32, name: &[u8]) -> Result<()> {
+        self.program(p)?;
+        self.programs.get_mut(&p).unwrap().outputs.bind(slot, name)
+    }
     pub(super) fn validate(&mut self, name: u32) -> Result<()> {
         self.program(name)?;
         let p = self.programs.get_mut(&name).unwrap();
@@ -410,9 +443,14 @@ impl Objects {
         };
         let (vertex, a) = stage(Stage::Vertex)?;
         let (fragment, b) = stage(Stage::Fragment)?;
-        graphics::link(&vertex, &fragment)
-            .map(|program| (program, [a, b]))
-            .map_err(|d| d.to_string())
+        graphics::link_with_targets(
+            &vertex,
+            &fragment,
+            0,
+            &self.programs[&p].outputs.requests()?,
+        )
+        .map(|program| (program, [a, b]))
+        .map_err(|d| d.to_string())
     }
 }
 pub type Group = Arc<Mutex<Objects>>;
@@ -516,7 +554,10 @@ impl Binding {
                     .find(|u| u.name == graphics::COMPAT_MVP)
                     .map(|u| usize::from(u.word));
                 let needs_compatibility = builtin_mvp.is_some()
-                    || program.active_attribute() == Some(graphics::COMPAT_VERTEX);
+                    || program.active_attribute() == Some(graphics::COMPAT_VERTEX)
+                    || (self.compatibility
+                        && (compile_stage(Stage::Vertex, &sources[0], false).is_err()
+                            || compile_stage(Stage::Fragment, &sources[1], false).is_err()));
                 let binary = Installed::Graphics(Arc::new(Executable {
                     builtin_mvp,
                     needs_compatibility,
@@ -606,7 +647,7 @@ impl Binding {
     pub fn record(&self) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
-        let program = bin.variant(self.clip_mask)?;
+        let program = bin.variant(self.clip_mask, self.frames.draw_slots())?;
         let src = lock(&bin.values);
         let mut values = Vec::new();
         values

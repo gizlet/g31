@@ -618,15 +618,16 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     Ok(match name {
         0x821d => 1,
         0x8b8d => c.current() as i32,
-        0x8cdf | 0x8824 => 1,
-        0x0c02 => c.frames.selection(true),
-        0x0c01 if c.client == Client::Desktop => c.frames.selection(false),
-        0x8825 => c.frames.selection(false),
+        0x8cdf | 0x8824 => 8,
+        0x0c02 => c.frames.selection(true, 0),
+        0x0c01 if c.client == Client::Desktop => c.frames.selection(false, 0),
+        0x8825..=0x882c => c.frames.selection(false, (name - 0x8825) as usize),
+        0x0be2 | 0x80c8..=0x80cb | 0x8009 | 0x883d => c.raster.blend_param(name, 0)?,
         0x84e8 => 16384,
         0x8d57 => 4,
         0x80a8 => i32::from(c.frames.samples()? != 0),
         0x80a9 => c.frames.samples()? as i32,
-        0x809d | 0x809e | 0x80a0 | 0x80aa | 0x80ab | 0x8e51 | 0x8e59 => {
+        0x809d..=0x80a0 | 0x80aa | 0x80ab | 0x8e51 | 0x8e59 => {
             c.raster.samples.integer(c.client, name)?
         }
         0x0d02..=0x0d05 | 0x8b9a | 0x8b9b => super::pack::get(c, name)?,
@@ -653,9 +654,18 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        let value = integer(c, name)?;
-        // SAFETY: currently supported parameters all write exactly one GLint.
-        unsafe { out.write(value) };
+        if name == 0xc23 {
+            if c.legacy.in_begin() {
+                return Err(INVALID_OPERATION);
+            }
+            let value = c.raster.components(0)?.map(i32::from);
+            // SAFETY: COLOR_WRITEMASK returns four components.
+            unsafe { out.cast::<[i32; 4]>().write_unaligned(value) }
+        } else {
+            let value = integer(c, name)?;
+            // SAFETY: integer only accepts scalar parameters.
+            unsafe { out.write_unaligned(value) }
+        }
         Ok(())
     })
 }
@@ -676,6 +686,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {
         return legacy;
+    }
+    let fragment = super::fragment::lookup(name);
+    if !fragment.is_null() {
+        return fragment;
     }
     let frame = super::framebuffer::lookup(name);
     if !frame.is_null() {

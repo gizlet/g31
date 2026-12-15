@@ -18,6 +18,22 @@ const CCW: u32 = 0x0901;
 const SRC_ALPHA: u32 = 0x302;
 const INV_ALPHA: u32 = 0x303;
 
+mod indexed;
+#[derive(Clone, Copy)]
+struct Color {
+    blend: bool,
+    mode: BlendMode,
+    mask: u8,
+}
+impl Color {
+    fn resolve(self) -> BlendMode {
+        if self.blend {
+            self.mode
+        } else {
+            BlendMode::Replace
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct State {
     pub samples: super::framebuffer::samples::Coverage,
@@ -27,9 +43,7 @@ pub(super) struct State {
     face: u32,
     winding: u32,
     scissor: bool,
-    blend: bool,
-    factors: [u32; 4],
-    color: u8,
+    colors: [Color; 8],
     depth: bool,
     depth_test: DepthTest,
     range: [f32; 2],
@@ -48,9 +62,11 @@ impl Default for State {
             face: BACK,
             winding: CCW,
             scissor: false,
-            blend: false,
-            factors: [1, 0, 1, 0],
-            color: 15,
+            colors: [Color {
+                blend: false,
+                mode: BlendMode::Replace,
+                mask: 15,
+            }; 8],
             depth: false,
             depth_test: DepthTest {
                 compare: Compare::Less,
@@ -122,11 +138,25 @@ impl State {
         }
         self
     }
-    pub(super) fn routed(mut self, write: bool) -> Self {
-        if !write {
-            self.color = 0;
+    pub(super) fn routed(mut self, slots: u8) -> Self {
+        for (i, slot) in self.colors.iter_mut().enumerate() {
+            if slots & (1 << i) == 0 {
+                slot.mask = 0
+            }
         }
         self
+    }
+    pub(super) fn masks(self) -> [u8; 8] {
+        self.colors.map(|v| v.mask)
+    }
+    pub(super) fn written(self) -> u8 {
+        self.masks()
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, &m)| bits | (u8::from(m != 0) << i))
+    }
+    pub(super) fn blends(self) -> [BlendMode; 8] {
+        self.colors.map(Color::resolve)
     }
     pub(super) fn scissor_box(&self) -> Option<[i32; 4]> {
         self.clip.filter(|_| self.scissor)
@@ -142,7 +172,6 @@ impl State {
     fn flag(&mut self, cap: u32) -> Result<&mut bool> {
         match cap {
             CULL => Ok(&mut self.cull),
-            BLEND => Ok(&mut self.blend),
             SCISSOR => Ok(&mut self.scissor),
             DEPTH => Ok(&mut self.depth),
             STENCIL => Ok(&mut self.stencil),
@@ -169,12 +198,8 @@ impl State {
             } else {
                 None
             },
-            blend: if self.blend {
-                factors(self.factors)?
-            } else {
-                BlendMode::Replace
-            },
-            color_mask: self.color,
+            blend: self.colors[0].resolve(),
+            color_mask: self.colors[0].mask,
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
             stencil: (ds && self.stencil).then_some(self.stencil_test),
@@ -186,8 +211,13 @@ impl State {
             ..RasterState::default()
         })
     }
-    pub(super) fn full_clear(&self) -> bool {
-        self.color == 15 && !(self.scissor && self.clip.is_some())
+    pub(super) fn full_clear(&self, slots: u8) -> bool {
+        self.scissor_box().is_none()
+            && self
+                .colors
+                .iter()
+                .enumerate()
+                .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
     }
     pub(super) fn initialize(&mut self, w: u32, h: u32) {
         if w > 0 && h > 0 {
@@ -210,7 +240,11 @@ impl State {
         let scissor = self.resolve(height, flip, zs)?.scissor;
         Ok(g31_linux::RectClear {
             color,
-            color_mask: if mask & 0x4000 != 0 { self.color } else { 0 },
+            color_mask: if mask & 0x4000 != 0 {
+                self.colors[0].mask
+            } else {
+                0
+            },
             scissor,
             depth: (zs && mask & 0x100 != 0 && self.depth_test.write).then_some(self.clear_depth),
             stencil: (zs && mask & 0x400 != 0 && self.stencil_test.write_mask != 0)
@@ -254,7 +288,15 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
         }
         return Ok(c.clip_mask & mask != 0);
     }
-    let flag = if matches!(cap, 0x809d | 0x809e | 0x80a0 | 0x8e51) {
+    if cap == BLEND {
+        if let Some(v) = update {
+            for slot in &mut c.raster.colors {
+                slot.blend = v
+            }
+        }
+        return Ok(c.raster.colors[0].blend);
+    }
+    let flag = if matches!(cap, 0x809d..=0x80a0 | 0x8e51) {
         c.raster.samples.flag(c.client, cap)?
     } else {
         c.raster.flag(cap)?
@@ -312,38 +354,6 @@ extern "C" fn scissor(x: i32, y: i32, w: i32, h: i32) {
             return Err(INVALID_VALUE);
         }
         c.raster.clip = Some([x, y, w, h]);
-        Ok(())
-    })
-}
-extern "C" fn blend_func(src: u32, dst: u32) {
-    blend_separate(src, dst, src, dst)
-}
-extern "C" fn blend_separate(src: u32, dst: u32, a: u32, b: u32) {
-    current(|c| {
-        let v = [src, dst, a, b];
-        factors(v)?;
-        c.raster.factors = v;
-        Ok(())
-    })
-}
-extern "C" fn equation(mode: u32) {
-    equation_separate(mode, mode)
-}
-extern "C" fn equation_separate(rgb: u32, alpha: u32) {
-    current(|_| {
-        if rgb == 0x8006 && alpha == 0x8006 {
-            Ok(())
-        } else {
-            Err(INVALID_ENUM)
-        }
-    })
-}
-extern "C" fn color_mask(r: u8, g: u8, b: u8, a: u8) {
-    current(|c| {
-        c.raster.color = u8::from(r != 0)
-            | u8::from(g != 0) << 1
-            | u8::from(b != 0) << 2
-            | u8::from(a != 0) << 3;
         Ok(())
     })
 }
@@ -415,11 +425,6 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glFrontFace" => front_face as _,
         b"glScissor" => scissor as _,
         b"glViewport" => viewport as _,
-        b"glBlendFunc" => blend_func as _,
-        b"glBlendFuncSeparate" => blend_separate as _,
-        b"glBlendEquation" => equation as _,
-        b"glBlendEquationSeparate" => equation_separate as _,
-        b"glColorMask" => color_mask as _,
         b"glDepthFunc" => depth_func as _,
         b"glDepthMask" => depth_mask as _,
         b"glDepthRange" => depth_range as _,
@@ -430,7 +435,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glStencilFunc" => stencil_func as _,
         b"glStencilMask" => stencil_mask as _,
         b"glStencilOp" => stencil_ops as _,
-        _ => null(),
+        _ => indexed::lookup(n),
     }
 }
 
@@ -461,8 +466,11 @@ mod tests {
             scissor: true,
             depth: true,
             stencil: true,
-            blend: true,
-            factors: [SRC_ALPHA, INV_ALPHA, 1, INV_ALPHA],
+            colors: [Color {
+                blend: true,
+                mode: BlendMode::SrcOver,
+                mask: 15,
+            }; 8],
             ..State::default()
         };
         let native = state.resolve(64, true, false).unwrap();

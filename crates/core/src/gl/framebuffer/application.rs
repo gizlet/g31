@@ -97,6 +97,9 @@ macro_rules! gl {
     }};
 }
 
+#[path = "application/mrt.rs"]
+mod mrt;
+
 fn api() -> &'static g31_abi::GlApi {
     // SAFETY: the resident dispatch table has static storage.
     unsafe { &*table() }
@@ -106,10 +109,10 @@ fn expect(code: u32) {
     assert_eq!(gl!(c"glGetError", extern "C" fn() -> u32)(), code)
 }
 
-fn link(es: bool, sampled: bool) -> (u32, i32) {
+fn link_program(stages: [[CString; 2]; 2]) -> u32 {
     let program = gl!(c"glCreateProgram", extern "C" fn() -> u32)();
     assert_ne!(program, 0);
-    for (stage, strings) in [0x8b31, 0x8b30].into_iter().zip(shaders(es, sampled)) {
+    for (stage, strings) in [0x8b31, 0x8b30].into_iter().zip(stages) {
         let id = gl!(c"glCreateShader", extern "C" fn(u32) -> u32)(stage);
         assert_ne!(id, 0);
         let pointers = strings.each_ref().map(|s| s.as_ptr());
@@ -130,17 +133,21 @@ fn link(es: bool, sampled: bool) -> (u32, i32) {
     }
     gl!(c"glLinkProgram", extern "C" fn(u32))(program);
     let status = gl!(c"glGetProgramiv", unsafe extern "C" fn(u32, u32, *mut i32));
+    let mut ok = 0;
+    // SAFETY: GL_LINK_STATUS writes one GLint.
+    unsafe { status(program, 0x8b82, &mut ok) };
+    assert_eq!(ok, 1);
+    expect(0);
+    program
+}
+fn link(es: bool, sampled: bool) -> (u32, i32) {
+    let program = link_program(shaders(es, sampled));
     let location = gl!(
         c"glGetUniformLocation",
         unsafe extern "C" fn(u32, *const c_char) -> i32
     );
-    let mut ok = 0;
-    // SAFETY: GL_LINK_STATUS writes one GLint. Both names are NUL terminated.
-    let slot = unsafe {
-        status(program, 0x8b82, &mut ok);
-        assert_eq!(ok, 1, "link es={es} sampled={sampled}");
-        location(program, if sampled { c"source" } else { c"tint" }.as_ptr())
-    };
+    // SAFETY: both uniform names are terminated strings.
+    let slot = unsafe { location(program, if sampled { c"source" } else { c"tint" }.as_ptr()) };
     assert!(slot >= 0);
     expect(0);
     (program, slot)

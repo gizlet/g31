@@ -2,6 +2,7 @@
 const MAX_ATTRIBS: usize = 16;
 mod compute;
 mod dispatch;
+mod fragment;
 mod framebuffer;
 mod interface;
 mod legacy;
