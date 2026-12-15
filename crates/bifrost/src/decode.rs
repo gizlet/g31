@@ -97,7 +97,7 @@ impl ClearRgba8 {
         // Verify a single color attachment with 1 KiB allocated, no depth
         // buffer, tiler or programmable frame state.
         validate(wd(108) == 0x0100_1080 && wd(112) == 0x0001_0000 && empty(116..192))?;
-        validate(wd(192) == 0x0400_0000 && wd(196) == 0x8688_0299 && empty(200..224))?;
+        validate(wd(192) == 0x0400_0000 && wd(196) == 0x8688_8299 && empty(200..224))?;
         let destination = read64(b, 224);
         let stride = wd(232);
         let surface = wd(236);

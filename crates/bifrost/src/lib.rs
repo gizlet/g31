@@ -7,7 +7,9 @@ use std::fmt;
 
 mod compute;
 mod decode;
+mod frame;
 pub use compute::{COMPUTE_BYTES, encode_scalar_compute};
+pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, Surface, Target};
 pub mod isa;
 mod tile;
 pub use decode::{ClearRgba8, WriteJob};
@@ -185,46 +187,22 @@ pub fn encode_clear_rgba8(
     stride: u32,
     rgba: [u8; 4],
 ) -> Result<[u8; CLEAR_BYTES], Error> {
-    let job_end = end(job_gpu, CLEAR_BYTES as u64, 64)?;
-    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
-        return Err(Error::InvalidExtent);
+    let mut image = [0; CLEAR_BYTES];
+    let color = Target {
+        surface: Surface {
+            gpu: dst_gpu,
+            bytes: u64::from(stride) * u64::from(height),
+            layout: Layout::Linear { pitch: stride },
+        },
+        clear: Color::Rgba8(rgba),
+        resolve: false,
+    };
+    ClearPass {
+        extent: [width, height],
+        samples: Samples::One,
+        colors: &[color],
+        depth: None,
     }
-    if !stride.is_multiple_of(64) || stride < width * 4 {
-        return Err(Error::InvalidStride);
-    }
-    let size = stride.checked_mul(height).ok_or(Error::InvalidStride)?;
-    let dst_end = end(dst_gpu, size.into(), 64)?;
-    if job_gpu < dst_end && dst_gpu < job_end {
-        return Err(Error::Overlap);
-    }
-    let mut bytes = [0; CLEAR_BYTES];
-    single(JobType::Fragment, &mut bytes);
-    let x = width - 1;
-    let y = height - 1;
-    word(&mut bytes, 36, (x >> 4) | ((y >> 4) << 16));
-    // The low bit tags a multi-target FBD. One target, no ZS/CRC extension.
-    double(&mut bytes, 40, (job_gpu + 64) | 1);
-
-    let fbd = &mut bytes[64..192];
-    double(fbd, 16, job_gpu + 256);
-    word(fbd, 32, x | y << 16);
-    word(fbd, 40, x | y << 16);
-    let layout = TileLayout::select(&[4], Samples::One)?;
-    word(fbd, 44, layout.fb_word(1, Samples::One));
-    word(fbd, 48, 1 << 16); // D24 internal, depth and stencil writes disabled.
-    // No draws, so no tiler context or frame shaders.
-
-    let rt = &mut bytes[192..256];
-    word(rt, 0, 1 << 26); // internal R8G8B8A8
-    const RGBA: u32 = (1 << 3) | (2 << 6) | (3 << 9);
-    // Store clean tiles even with no geometry. Linear, RGBA8, write enabled.
-    word(rt, 4, (1 << 31) | RGBA << 16 | (2 << 8) | (19 << 3) | 1);
-    double(rt, 32, dst_gpu);
-    word(rt, 40, stride);
-    word(rt, 44, size);
-    for lane in rt[48..].as_chunks_mut::<4>().0 {
-        lane.copy_from_slice(&rgba);
-    }
-    bytes[256..].copy_from_slice(&Samples::One.locations());
-    Ok(bytes)
+    .encode(job_gpu, &mut image)?;
+    Ok(image)
 }
