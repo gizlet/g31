@@ -4,7 +4,8 @@ use super::{CLIP_DEPTH, Error, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive, Raster
 use crate::{
     double, end,
     triangle::{
-        CLIP_BUFFERS, GEOMETRY_BYTES, POINT_SIZE, POSITIONS, VARYING_BUFFERS, VARYING_DATA, VS_PUSH,
+        CLIP_BUFFERS, EXTENDED_INPUT, EXTENDED_VERTICES, GEOMETRY_BYTES, POINT_SIZE, POSITIONS,
+        VARYING_BUFFERS, VARYING_DATA, VS_PUSH,
     },
     word,
 };
@@ -108,10 +109,36 @@ impl RasterState {
                 width = base + POINT_SIZE as u64;
             }
             let stride = get(b, 776);
-            if !matches!(stride, 16 | 32 | 48) || stride != 16 * (get(b, 460) & 0xffff) {
+            let external = ptr(b, 136) == base + EXTENDED_INPUT as u64
+                && ptr(b, 768) != ((base + EXTENDED_VERTICES as u64) | 1);
+            if !(matches!(stride, 16 | 32 | 48) || stride == 64 && external)
+                || stride != 16 * (get(b, 460) & 0xffff)
+            {
                 return Err(Error::InvalidStride);
             }
-            word(b, 780, n * stride);
+            let mut bytes = n * stride;
+            if external {
+                // A GPU-expanded stream starts on an arbitrary float4
+                // boundary inside its first 64-byte address block.
+                let skip = get(b, EXTENDED_INPUT + 4);
+                if skip >= 64
+                    || !skip.is_multiple_of(1 << stride.trailing_zeros())
+                    || ptr(b, 768) & 63 != 1
+                    || (0..stride / 16).any(|i| {
+                        ptr(b, EXTENDED_INPUT + 8 * i as usize)
+                            != (191 << 22) | (1 << 9) | (u64::from(skip + 16 * i) << 32)
+                    })
+                {
+                    return Err(Error::InvalidStride);
+                }
+                bytes += skip;
+                let gpu = ptr(b, 768) & !63;
+                let stop = end(gpu, bytes.into(), 64)?;
+                if gpu < base + GEOMETRY_BYTES as u64 && base < stop {
+                    return Err(Error::Overlap);
+                }
+            }
+            word(b, 780, bytes);
             for i in 0..count {
                 let stride = if writes && i + 1 == count { 2 } else { 16 };
                 word(b, table + i * 16 + 12, n * stride);

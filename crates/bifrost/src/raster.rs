@@ -270,6 +270,9 @@ impl StencilTest {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RasterState {
     pub primitive: Primitive,
+    /// Index of the source primitive in the application draw, before
+    /// clipping or expansion into independent edge and point jobs.
+    pub primitive_id: u32,
     /// Fixed point size or line width in pixels.
     pub primitive_size: f32,
     /// Select the VS size array for points. The VS may also write an
@@ -313,6 +316,7 @@ impl Default for RasterState {
     fn default() -> Self {
         Self {
             primitive: Primitive::Triangles,
+            primitive_id: 0,
             primitive_size: 1.,
             programmable_point_size: false,
             point_coord_lower_left: false,

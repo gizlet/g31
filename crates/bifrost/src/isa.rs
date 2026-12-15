@@ -28,17 +28,30 @@ pub enum Alu {
     FMax(u8, u8),
 }
 
-const FMA_NOP: u32 = 0x701963;
-const ADD_NOP: u32 = 0x3d964;
+pub(crate) const FMA_NOP: u32 = 0x701963;
+pub(crate) const ADD_NOP: u32 = 0x3d964;
 const STORE: u128 = 6;
 
 // Bits 75..77 of the tuple live in the sync byte. The header occupies the
 // high 45 bits of this format. Use no embedded constants or passthrough.
-fn clause(ports: u128, fma: u32, add: u32, header: u128) -> [u8; 16] {
+pub(crate) fn clause(ports: u128, fma: u32, add: u32, header: u128) -> [u8; 16] {
     let add = u128::from(add);
     let sync = 0x48 | add >> 17;
     let tuple = ports | u128::from(fma) << 35 | (add & 0x1ffff) << 58;
     (sync | tuple << 8 | header << 83).to_le_bytes()
+}
+
+// EC0's bottom nibble travels in FAU selector 4. Format 12 supplies
+// the upper 60 bits and a second unused constant whose top nibble
+// makes M1 zero (no PC modifier).
+pub(crate) fn extended(regs: u128, fma: u32, add: u32, header: u128, pair: u64) -> [u8; 32] {
+    let mut tuple = clause(regs | 0x40 | u128::from(pair & 15), fma, add, header);
+    tuple[0] &= !0x40;
+    let quad = 0x70 | (u128::from(pair >> 4) << 8) | (u128::from(pair >> 60) << 124);
+    let mut out = [0; 32];
+    out[..16].copy_from_slice(&tuple);
+    out[16..].copy_from_slice(&quad.to_le_bytes());
+    out
 }
 
 /// Use the low 16 work registers in the 32-register split file. For two
@@ -47,6 +60,14 @@ fn clause(ports: u128, fma: u32, add: u32, header: u128) -> [u8; 16] {
 /// third operand. In one-tuple clauses the write ports wrap to this tuple.
 fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
     if dst >= 16 || src.iter().any(|&s| s >= 16) {
+        return Err(Error::InvalidRegister);
+    }
+    full_ports(dst, src, add)
+}
+
+/// Full register file for compute kernels explicitly using 64 registers.
+pub(crate) fn full_ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
+    if dst >= 64 || src.len() > 3 || src.iter().any(|r| *r >= 64) {
         return Err(Error::InvalidRegister);
     }
     let mut read = [0; 3];
@@ -76,10 +97,15 @@ fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
         (_, false) => 9, // write FMA via r3
     };
     bits |= u128::from(if n == 3 { read[2] } else { dst }) << 14;
-    bits |= u128::from(read[0]) << 20;
     if n < 2 {
-        bits |= (mode << 2 | if n == 0 { 2 } else { 0 }) << 25;
+        bits |= u128::from(read[0] & 31) << 20;
+        bits |= (mode << 2 | if n == 0 { 2 } else { u128::from(read[0] >> 5) }) << 25;
     } else {
+        if read[0] > 31 {
+            read[0] = 63 - read[0];
+            read[1] = 63 - read[1];
+        }
+        bits |= u128::from(read[0]) << 20;
         bits |= u128::from(read[1]) << 25 | mode << 31;
     }
     Ok((bits, selectors))
@@ -88,6 +114,19 @@ fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
 /// Emit one arithmetic clause. Set before_store for the last computation,
 /// which announces a STORE in the successor and waits on memory slot zero.
 pub fn alu(dst: u8, op: Alu, before_store: bool) -> Result<[u8; 16], Error> {
+    encode_alu(dst, op, before_store, ports)
+}
+
+pub(crate) fn full_alu(dst: u8, op: Alu) -> Result<[u8; 16], Error> {
+    encode_alu(dst, op, false, full_ports)
+}
+
+fn encode_alu(
+    dst: u8,
+    op: Alu,
+    before_store: bool,
+    ports: impl Fn(u8, &[u8], bool) -> Result<(u128, u32), Error>,
+) -> Result<[u8; 16], Error> {
     use Alu::*;
     let (regs, fma, add) = match op {
         GlobalInvocationX => {

@@ -4,7 +4,7 @@
 //! and r61 (sample ID). Never write these or consume fragment uniforms.
 mod advanced;
 
-use super::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, ports};
+use super::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, extended, ports};
 use crate::{
     Error, MAX_COLORS,
     blend::{Arithmetic, Channel, Equation, Factor, LogicOp},
@@ -28,19 +28,6 @@ const XOR: u32 = 0x325000;
 /// Includes the required zero prefetch tail. The caller can concatenate
 /// multiple returned programs directly at 16-byte aligned addresses.
 pub const MAX_BYTES: usize = 2048;
-
-// EC0's bottom nibble travels in FAU selector 4. Format 12 supplies
-// the upper 60 bits and a second unused constant whose top nibble
-// makes M1 zero (no PC modifier).
-fn extended(regs: u128, fma: u32, add: u32, header: u128, pair: u64) -> [u8; 32] {
-    let mut tuple = clause(regs | 0x40 | u128::from(pair & 15), fma, add, header);
-    tuple[0] &= !0x40;
-    let quad = 0x70 | (u128::from(pair >> 4) << 8) | (u128::from(pair >> 60) << 124);
-    let mut out = [0; 32];
-    out[..16].copy_from_slice(&tuple);
-    out[16..].copy_from_slice(&quad.to_le_bytes());
-    out
-}
 
 /// A single v7 tile message with four f32 lanes and RGBA8_TB conversion.
 /// r12/r13 carry the packed pixel and coverage inputs. The surrounding
