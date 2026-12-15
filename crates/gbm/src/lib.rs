@@ -1,6 +1,7 @@
 //! GBM C ABI. The caller owns the original DRM fd and keeps devices alive
 //! until their last BO/surface is destroyed. All GPU storage is owned and
 //! released via the resident core's versioned function table.
+mod display;
 mod layout;
 mod surface;
 mod transfer;
@@ -10,6 +11,7 @@ use g31_core as _;
 use layout::Layout;
 use std::{
     ffi::{c_char, c_void},
+    os::fd::{AsRawFd, BorrowedFd, IntoRawFd},
     ptr::{null, null_mut},
     sync::Mutex,
 };
@@ -29,11 +31,12 @@ struct Device {
     fd: i32,
     core: &'static Api,
     render: Handle,
+    kms: Option<display::Display>,
 }
 
 impl Device {
     fn display(&self) -> bool {
-        false
+        self.kms.is_some()
     }
 }
 
@@ -56,10 +59,21 @@ unsafe extern "C" fn gbm_create_device(fd: i32) -> *mut Device {
     };
     // SAFETY: open validates the caller's borrowed DRM file and takes a duplicate.
     let render = unsafe { (core.open)(fd) };
-    if render.is_null() {
-        return reject(null_mut(), libc::ENODEV);
-    }
-    abi::allocate(Device { fd, core, render })
+    let (render, kms) = if render.is_null() {
+        // SAFETY: the caller retains this file through device destruction.
+        match display::Display::open(unsafe { BorrowedFd::borrow_raw(fd) }, core) {
+            Ok((display, render)) => (render, Some(display)),
+            Err(e) => return reject(null_mut(), e.raw_os_error().unwrap_or(libc::ENODEV)),
+        }
+    } else {
+        (render, None)
+    };
+    abi::allocate(Device {
+        fd,
+        core,
+        render,
+        kms,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -132,6 +146,7 @@ struct Bo {
     device: *mut Device,
     core: &'static Api,
     storage: Handle,
+    scanout: Option<std::sync::Arc<display::Scanout>>,
     layout: Layout,
     user: Mutex<User>,
 }
@@ -155,6 +170,25 @@ union BoHandle {
 unsafe fn allocate_bo(device: *mut Device, layout: Layout, fd: Option<i32>) -> *mut Bo {
     // SAFETY: caller has validated this live device.
     let dev = unsafe { &*device };
+    let exported;
+    let (scanout, layout, fd) = match (&dev.kms, fd) {
+        (Some(kms), None) => {
+            let (scanout, actual) = match kms.allocate(layout) {
+                Ok(pair) => pair,
+                Err(e) => return reject(null_mut(), e.raw_os_error().unwrap_or(libc::EINVAL)),
+            };
+            exported = match scanout.export() {
+                Ok(fd) => fd,
+                Err(e) => return reject(null_mut(), e.raw_os_error().unwrap_or(libc::EIO)),
+            };
+            (Some(scanout), actual, Some(exported.as_raw_fd()))
+        }
+        (Some(kms), Some(fd)) => match kms.import(fd) {
+            Ok(scanout) => (Some(scanout), layout, Some(fd)),
+            Err(e) => return reject(null_mut(), e.raw_os_error().unwrap_or(libc::EINVAL)),
+        },
+        (None, fd) => (None, layout, fd),
+    };
     // SAFETY: caller owns any input fd for the call. Core validates the
     // complete plane including stride and offset, and retains its own fd.
     let storage = unsafe {
@@ -181,6 +215,7 @@ unsafe fn allocate_bo(device: *mut Device, layout: Layout, fd: Option<i32>) -> *
         device,
         core: dev.core,
         storage,
+        scanout,
         layout,
         user: Mutex::new(User {
             data: null_mut(),
@@ -336,7 +371,11 @@ unsafe extern "C" fn gbm_bo_get_handle_for_plane(bo: *mut Bo, plane: i32) -> BoH
     // SAFETY: query the live core storage borrowed from this BO.
     let handle = unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
         || reject(0, libc::EINVAL),
-        |b| unsafe { (b.core.handle)(b.storage) },
+        |b| {
+            b.scanout
+                .as_ref()
+                .map_or_else(|| unsafe { (b.core.handle)(b.storage) }, |s| s.handle)
+        },
     );
     BoHandle { u64: handle.into() }
 }
@@ -352,7 +391,13 @@ unsafe extern "C" fn gbm_bo_get_fd_for_plane(bo: *mut Bo, plane: i32) -> i32 {
     // SAFETY: core transfers ownership of a new fd to the C caller.
     unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
         || reject(-1, libc::EINVAL),
-        |b| unsafe { (b.core.export)(b.storage) },
+        |b| match &b.scanout {
+            Some(scanout) => scanout.export().map_or_else(
+                |e| reject(-1, e.raw_os_error().unwrap_or(libc::EIO)),
+                IntoRawFd::into_raw_fd,
+            ),
+            None => unsafe { (b.core.export)(b.storage) },
+        },
     )
 }
 
@@ -472,6 +517,7 @@ mod tests {
             device: null_mut(),
             core,
             storage: null_mut(),
+            scanout: None,
             layout: Layout::linear(7, 3, 1, 0, false).unwrap(),
             user: Mutex::new(User {
                 data: null_mut(),
