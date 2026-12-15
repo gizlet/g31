@@ -4,6 +4,8 @@
 use g31_compiler::{Error, Expr::*, Type::*, *};
 #[path = "scalar/compute.rs"]
 mod compute;
+#[path = "scalar/uniform.rs"]
+mod uniform;
 
 const JOB: u64 = 0x0200_0000;
 const CODE: u64 = 0x0300_0000;

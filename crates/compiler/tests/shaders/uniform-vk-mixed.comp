@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 7) in;
+layout(push_constant) uniform Push {
+    uint origin;
+    uint tail;
+} pc;
+layout(std140, set = 0, binding = 3) uniform Scale {
+    layout(offset = 4) uint factor;
+    layout(offset = 252) uint bias;
+} params;
+layout(std140, set = 0, binding = 4) uniform Multiplier {
+    layout(offset = 16380) uint multiplier;
+} wide;
+layout(std140, set = 1, binding = 3) uniform Additional {
+    layout(offset = 16) uint value;
+} extra;
+layout(std430, set = 0, binding = 0) writeonly buffer Result {
+    uint value[];
+} result;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = (x + pc.origin) * params.factor + params.bias;
+    result.value[x] = y * wide.multiplier + extra.value + params.factor + pc.tail;
+}

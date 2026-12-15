@@ -158,6 +158,38 @@ spirv-val --target-env vulkan1.3 local-size-id.spv
 spirv-val --target-env vulkan1.3 local-size-id-raw.spv
 ```
 
+## Vulkan uniform and inline blocks
+
+These fixtures use glslang 16.7.0 and SPIRV-Tools 1.4.363.0. Inline
+uniform blocks and buffer-backed uniform blocks use the same SPIR-V
+`Uniform` storage class and `Block` decoration. The descriptor layout
+chooses how the submitted words are fetched.
+
+`uniform-vk.spv` and its unoptimized `-raw` counterpart read factor and
+bias from bytes 4 and 252 of set 0, binding 3. The `-set1` module moves
+the input to set 1. All three write one uint per global X invocation to
+set 0, binding 0 with seven invocations per group.
+
+The named `-mixed` module uses an eight-byte push prefix, two uniform
+blocks in set 0 and another at binding 3 in set 1. Its multiplier occupies
+the last full word of a 16 KiB descriptor. The second load of factor
+shares the first packed input. The scalar `-float` module is a compiler
+boundary test. It reads a word starting at byte 16,384, beyond the ICD's
+maximum uniform range, so that reflection must retain that full offset.
+
+```console
+glslang -g0 -Os -V --target-env vulkan1.1 -o uniform-vk.spv uniform-vk.comp
+glslang -g0 -V --target-env vulkan1.1 -o uniform-vk-raw.spv uniform-vk.comp
+glslang -g0 -Os -V --target-env vulkan1.1 -o uniform-vk-set1.spv uniform-vk-set1.comp
+glslang -V --target-env vulkan1.2 -o uniform-vk-mixed.spv uniform-vk-mixed.comp
+glslang -V --target-env vulkan1.2 -o uniform-vk-float.spv uniform-vk-float.comp
+spirv-val --target-env vulkan1.1 uniform-vk.spv
+spirv-val --target-env vulkan1.1 uniform-vk-raw.spv
+spirv-val --target-env vulkan1.1 uniform-vk-set1.spv
+spirv-val --target-env vulkan1.2 uniform-vk-mixed.spv
+spirv-val --target-env vulkan1.2 uniform-vk-float.spv
+```
+
 ## Indexed GLSL ES compute
 
 These std430 shaders store exactly one 32-bit word at each global X
