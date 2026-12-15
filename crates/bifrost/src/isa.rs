@@ -146,3 +146,79 @@ pub fn store_and_end(value: u8) -> Result<[u8; 16], Error> {
     let header = u128::from(value) << 18 | STORE << 35;
     Ok(clause(ports, FMA_NOP, store, header))
 }
+
+/// Two executable entry points for a flat, opaque, single-triangle draw.
+/// Each starts on a 256-byte boundary and has its own zero prefetch tail.
+pub const GRAPHICS_CODE_BYTES: usize = 512;
+pub const FRAGMENT_ENTRY: usize = 256;
+
+/// One F32 attribute in slot zero contains (NDC x, NDC y, z, 1).
+/// u0 and u1 are (scale,bias) for the viewport X and Y components.
+/// The FS uses two independent uniform pairs containing linear RGBA.
+pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
+    const NBTB: u128 = (3 << 11) | (1 << 16);
+    const ATTR: u128 = 2;
+    const ATEST: u128 = 13;
+    const BLEND: u128 = 9;
+    let mut b = [0; GRAPHICS_CODE_BYTES];
+    let mut at = 0;
+    let mut emit = |ports, fma, add, header| {
+        b[at..at + 16].copy_from_slice(&clause(ports, fma, add, header));
+        at += 16;
+    };
+    // VS: preload r61 and r62 (vertex and instance). High-register reads
+    // encode 63-r with the ordering reversed, here 2 and 1 respectively.
+    let ids = (2 << 20) | (1 << 25) | (8 << 31);
+    // LD_ATTR_IMM.v4.f32 r0..3, r61, r62, #0; wait slot 0 before use.
+    emit(ids, FMA_NOP, 0x43808, NBTB | (1 << 24) | (ATTR << 35));
+    for lane in 0u128..2 {
+        let ports = (0x80 + lane) | (lane << 8) | (lane << 14) | (lane << 20) | (36 << 25);
+        // FMA rN, rN, uN.lo, uN.hi. The position output uses pre-divided
+        // NDC and W=1, so no implicit perspective or depth conversion.
+        let header = NBTB | if lane == 1 { ATTR << 40 } else { 0 };
+        emit(ports, 4 << 3 | 5 << 6, ADD_NOP, header);
+    }
+    // LEA_ATTR_IMM.f32 r4..6, r61, r62, #0, using the varying table.
+    // Wait before consuming address and conversion in ST_CVT.
+    emit(
+        ids,
+        FMA_NOP,
+        0xc0808,
+        NBTB | (4 << 18) | (1 << 24) | (ATTR << 35) | (STORE << 40),
+    );
+    // ST_CVT.v4 r0..3, r4, r5, r6. Port 2 is a third read.
+    let cvt = (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31);
+    emit(cvt, FMA_NOP, 0xc9e88, STORE << 35);
+
+    let mut at = FRAGMENT_ENTRY;
+    let mut emit = |ports, fma, add, header| {
+        b[at..at + 16].copy_from_slice(&clause(ports, fma, add, header));
+        at += 16;
+    };
+    // FS: BLEND consumes the first four registers. Last move waits on
+    // the oldest outstanding depth operation before issuing ATEST.
+    for channel in 0u128..4 {
+        let ports = (0x80 + channel / 2) | (channel << 8) | (channel << 14) | (38 << 25);
+        let header = NBTB
+            | if channel == 3 {
+                (1 << 30) | (ATEST << 40)
+            } else {
+                0
+            };
+        emit(ports, 0x70196c | (channel as u32 & 1), ADD_NOP, header);
+    }
+    // ATEST r60, r60, r3. The alpha-test parameter is FAU 5. Both
+    // staging and register write ports target cumulative coverage.
+    let atest = 5 | (60 << 8) | (60 << 14) | (3 << 20) | (60 << 25) | (13 << 31);
+    emit(
+        atest,
+        FMA_NOP,
+        0xc8f41,
+        NBTB | (60 << 18) | (0xc1 << 24) | (ATEST << 35) | (BLEND << 40),
+    );
+    // BLEND r48, coverage=r60, descriptor=FAU 8. Slot 7 and slot 6 have
+    // both been waited upon, and slot 0 contains the ATEST completion.
+    let blend = 8 | (48 << 8) | (48 << 14) | (28 << 20) | (53 << 25);
+    emit(blend, FMA_NOP, 0xca960, BLEND << 35);
+    b
+}

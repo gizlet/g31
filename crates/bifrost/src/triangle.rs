@@ -1,0 +1,202 @@
+//! One nonindexed opaque triangle for the JM graphics path. Communicate
+//! input positions and color through attribute and push data, with reusable
+//! executable code. Each draw owns fresh tiler context, heap and writebacks.
+use crate::{
+    CLEAR_BYTES, Error, JobType, Samples, Tiler, double, encode_clear_rgba8, end, isa, single, word,
+};
+
+/// Geometry image layout. Vertex and tiler headers, then aligned descriptors
+/// and the per-draw input/output area. The trailing tiler allocation includes
+/// the heap descriptor at CONTEXT + 192.
+pub const GEOMETRY_BYTES: usize = 1344;
+pub const TILER_JOB: usize = 192;
+pub const POSITIONS: usize = 1024;
+pub const CONTEXT: usize = 1088;
+pub const HEAP_BYTES: u32 = 2 << 20;
+const VS: usize = 448;
+const FS: usize = 512;
+const TLS: usize = 640;
+const VIEWPORT: usize = 704;
+const INPUT_BUFFER: usize = 768;
+const OUTPUT_BUFFER: usize = 800;
+const INPUT: usize = 832;
+const OUTPUT: usize = 840;
+const VIEW: usize = 864;
+const COLOR: usize = 896;
+const VERTICES: usize = 960;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Addresses {
+    pub geometry: u64,
+    pub fragment: u64,
+    pub code: u64,
+    pub heap: u64,
+    pub target: u64,
+}
+
+#[derive(Debug)]
+pub struct Jobs {
+    pub geometry: [u8; GEOMETRY_BYTES],
+    pub fragment: [u8; CLEAR_BYTES],
+    pub code: [u8; isa::GRAPHICS_CODE_BYTES],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Triangle {
+    pub size: [u32; 2],
+    pub stride: u32,
+    /// Normalized device coordinates, Z=0.5 and W=1. The hardware
+    /// performs the viewport map, position snap and primitive binning.
+    pub points: [[f32; 2]; 3],
+    pub color: [u8; 4],
+    pub clear: [u8; 4],
+}
+
+fn validate(a: Addresses, target_bytes: u64) -> Result<(), Error> {
+    let regions = [
+        (a.geometry, GEOMETRY_BYTES as u64, 64),
+        (a.fragment, CLEAR_BYTES as u64, 64),
+        (a.code, isa::GRAPHICS_CODE_BYTES as u64, 16),
+        (a.heap, u64::from(HEAP_BYTES), u64::from(HEAP_BYTES)),
+        (a.target, target_bytes, 64),
+    ];
+    for (i, &(gpu, len, alignment)) in regions.iter().enumerate() {
+        let last = end(gpu, len, alignment)?;
+        if regions[..i]
+            .iter()
+            .any(|&(start, n, _)| start < last && gpu < start + n)
+        {
+            return Err(Error::Overlap);
+        }
+    }
+    if a.code >> 24 != (a.code + isa::GRAPHICS_CODE_BYTES as u64 - 1) >> 24 {
+        return Err(Error::InvalidAddress);
+    }
+    Ok(())
+}
+
+fn vec4(b: &mut [u8], at: usize, values: [f32; 4]) {
+    for (i, x) in values.into_iter().enumerate() {
+        word(b, at + i * 4, x.to_bits());
+    }
+}
+
+impl Triangle {
+    /// Submit geometry on JS1, then submit fragment on JS0 with the
+    /// geometry completion point as input. Both chains retain their
+    /// reachable descriptors, shader BO and the private HEAP | NOEXEC BO.
+    pub fn encode(&self, a: Addresses, tiler_features: u64) -> Result<Jobs, Error> {
+        let [w, h] = self.size;
+        if self
+            .points
+            .iter()
+            .flatten()
+            .any(|x| !(-1.0..=1.0).contains(x))
+        {
+            return Err(Error::InvalidExtent);
+        }
+        let mut fragment = encode_clear_rgba8(a.fragment, a.target, w, h, self.stride, self.clear)?;
+        validate(a, u64::from(self.stride) * u64::from(h))?;
+        let addr = |offset: usize| a.geometry + offset as u64;
+        let mut g = [0; GEOMETRY_BYTES];
+        let b = &mut g[..];
+        // Vertex → tiler. Single instance with three independent vertices.
+        single(JobType::Vertex, b);
+        double(b, 24, addr(TILER_JOB));
+        word(b, 32, 2);
+        word(b, 36, 0x2800_0000); // split=2, group Z at bit 32
+        word(b, 40, 5 << 26);
+        word(b, 64, 3);
+        for (field, offset) in [
+            (112, VIEW),
+            (120, VS),
+            (128, INPUT_BUFFER),
+            (136, INPUT),
+            (144, OUTPUT_BUFFER),
+            (152, OUTPUT),
+            (176, TLS),
+        ] {
+            double(b, field, addr(offset));
+        }
+        let t = &mut b[TILER_JOB..VS];
+        word(t, 16, 2 << 16 | (JobType::Tiler as u32) << 1 | 1);
+        word(t, 20, 1);
+        word(t, 32, 2);
+        word(t, 36, 0x2800_0000);
+        // TRIANGLES, no index buffer, first provoking vertex, both Z culls.
+        word(t, 40, 8 | (7 << 15) | (6 << 26));
+        word(t, 52, 2);
+        word(t, 64, 1.0f32.to_bits());
+        double(t, 72, addr(CONTEXT));
+        word(t, 128, 3);
+        for (field, offset) in [
+            (144, POSITIONS),
+            (176, COLOR),
+            (184, FS),
+            (224, VIEWPORT),
+            (240, TLS),
+        ] {
+            double(t, field, addr(offset));
+        }
+
+        double(b, VS, a.code);
+        word(b, VS + 12, 0x0001_0001); // one input attribute, one output varying
+        word(b, VS + 16, 2 << 12);
+        word(b, VS + 48, (3 << 13) | (2 << 15)); // vertex/instance ID and two uniform pairs
+        double(b, FS, a.code + isa::FRAGMENT_ENTRY as u64);
+        word(b, FS + 16, (2 << 8) | (2 << 12)); // fixed depth source and split register file
+        word(b, FS + 32, (7 << 24) | 0xffff); // depth ALWAYS, all samples
+        word(b, FS + 48, (1 << 7) | (2 << 15)); // coverage and two uniform pairs
+        // Replace all channels: source + source * zero. Fixed opaque
+        // conversion of four f32 channels into RGBA8 tile-buffer format.
+        word(b, FS + 64, (1 << 9) | (1 << 11));
+        word(b, FS + 68, 0xf012_2122);
+        word(b, FS + 72, 1 | (3 << 3));
+        word(b, FS + 76, (237 << 12) | (1 << 24));
+        word(b, TLS + 4, 31);
+        vec4(
+            b,
+            VIEWPORT,
+            [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ],
+        );
+        word(b, VIEWPORT + 20, 1.0f32.to_bits());
+        word(b, VIEWPORT + 28, (w - 1) | ((h - 1) << 16));
+
+        // Type 1D, FP32 vec4, 16-byte stride. Each table has a zeroed
+        // terminator descriptor to prevent prefetch past the allocation.
+        for (buffer, offset) in [(INPUT_BUFFER, VERTICES), (OUTPUT_BUFFER, POSITIONS)] {
+            double(b, buffer, addr(offset) | 1);
+            word(b, buffer + 8, 16);
+            word(b, buffer + 12, 48);
+        }
+        word(b, INPUT, 191 << 22); // RGBA32F with RGBA order
+        word(b, OUTPUT, 94 << 22); // SNAP4 writes the position vector
+        let x = w as f32 * 0.5;
+        let y = h as f32 * 0.5;
+        vec4(b, VIEW, [x, x, y, y]);
+        vec4(b, COLOR, self.color.map(|v| f32::from(v) / 255.0));
+        for (i, [x, y]) in self.points.into_iter().enumerate() {
+            vec4(b, VERTICES + i * 16, [x, y, 0.5, 1.0]);
+        }
+        let tiler = Tiler {
+            extent: self.size,
+            samples: Samples::One,
+            features: tiler_features,
+            heap_gpu: a.heap,
+            heap_bytes: HEAP_BYTES,
+        };
+        b[CONTEXT..].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
+        // Enable bin traversal. The fragment-only clear form leaves this null.
+        double(&mut fragment, 120, addr(CONTEXT));
+        Ok(Jobs {
+            geometry: g,
+            fragment,
+            code: isa::flat_shaders(),
+        })
+    }
+}

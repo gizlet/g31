@@ -14,6 +14,7 @@ pub mod isa;
 mod storage;
 mod tile;
 mod transfer;
+pub mod triangle;
 pub use decode::{ClearRgba8, WriteJob};
 pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
@@ -73,6 +74,8 @@ pub enum JobType {
     WriteValue = 2,
     CacheFlush = 3,
     Compute = 4,
+    Vertex = 5,
+    Tiler = 7,
     Fragment = 9,
 }
 
@@ -103,6 +106,8 @@ impl JobHeader {
             2 => JobType::WriteValue,
             3 => JobType::CacheFlush,
             4 => JobType::Compute,
+            5 => JobType::Vertex,
+            7 => JobType::Tiler,
             9 => JobType::Fragment,
             _ => return Err(Error::InvalidJob),
         };
