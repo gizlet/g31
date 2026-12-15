@@ -46,6 +46,40 @@ fn verify() -> Result<()> {
     Ok(())
 }
 
+fn probe_glx() -> Result<()> {
+    ensure!(build::native(), "GLX testing requires Linux AArch64");
+    let cwd = env::current_dir()?;
+    let libs = env::join_paths([cwd.join("dist/runtime/lib"), cwd.join("dist/weston/lib")])?;
+    let temp = cwd.join("target/x11");
+    std::fs::create_dir_all(&temp)?;
+    for fixture in ["probe", "loader"] {
+        let bin = temp.join(fixture);
+        run(Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+            .arg(format!("crates/glx/tests/{fixture}.c"))
+            .args(["-lGLX", "-lX11", "-ldl", "-o"])
+            .arg(&bin))?;
+        // Only the client uses the staged driver. Xvfb has no G31 hardware.
+        let mut cmd = Command::new("timeout");
+        cmd.env_remove("__GLX_VENDOR_LIBRARY_NAME")
+            .env("TMPDIR", &temp)
+            .args([
+                "20",
+                "xvfb-run",
+                "-a",
+                "-s",
+                "-screen 0 640x480x24 -screen 1 320x240x24 +extension GLX -nolisten tcp -noreset",
+                "env",
+            ])
+            .arg(format!("LD_LIBRARY_PATH={}", libs.to_string_lossy()));
+        if fixture == "loader" {
+            cmd.arg("__GLX_VENDOR_LIBRARY_NAME=g31");
+        }
+        run(cmd.arg(bin))?;
+    }
+    Ok(())
+}
+
 fn dispatch(args: &[String]) -> Result<()> {
     match args {
         [cmd, opt, case] if cmd == "replay" && opt == "--case" => replay::replay(case.as_ref()),
@@ -71,6 +105,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "generate" => registry::check(true),
         [cmd] if cmd == "registry" => registry::check(false),
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
+        [cmd] if cmd == "probe-glx" => probe_glx(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {
             package::package(
