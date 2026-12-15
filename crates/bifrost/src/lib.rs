@@ -11,8 +11,10 @@ mod frame;
 pub use compute::{COMPUTE_BYTES, encode_scalar_compute};
 pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, Surface, Target};
 pub mod isa;
+mod storage;
 mod tile;
 pub use decode::{ClearRgba8, WriteJob};
+pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub enum Error {
     InvalidStride,
     InvalidSamples,
     InvalidTarget,
+    InvalidTiler,
+    InvalidScratch,
     TileOverflow,
 }
 
