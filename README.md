@@ -85,7 +85,7 @@ with a separate CPU implementation. The latter requires Lavapipe and the
 Khronos validation layer on the test host.
 
 ```console
-cargo test --locked --offline -p g31-vulkan loader_vk04_submit -- --ignored
+cargo xtask probe-vk-commands
 cargo xtask probe-wsi
 cargo xtask probe-wayland-wire
 cargo xtask probe-vk-reference

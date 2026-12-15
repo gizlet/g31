@@ -417,6 +417,24 @@ commands = ["vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceImageFormatPro
 tests = ["VK-REQ", "VK-QUEUE"]
 
 [[clause]]
+id = "VK13-ATTACHMENT-RESOLVE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/renderpass.html#renderpass-resolve-operations"
+section = "Render Pass Multisample Resolve Operations"
+requires = "For supported multisample color targets, check resolve attachment layout, sample masking and load and store order in both render pass versions and dynamic rendering. Preserve the first resolved image while rendering again to a second target."
+commands = ["vkCreateRenderPass", "vkCreateRenderPass2", "vkCmdBeginRendering", "vkCmdDraw", "vkCmdEndRendering", "vkCmdEndRenderPass", "vkCmdEndRenderPass2"]
+tests = ["VK-QUEUE", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-REGION-RESOLVE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/copies.html#copies-resolve"
+section = "Resolving Multisample Images"
+requires = "For supported normalized color formats, resolve multiple subregions with differing origins and pitches. Compare coverage and untouched bytes, verify synchronization and reject invalid sample counts, formats, usage and overlapping storage."
+commands = ["vkCmdResolveImage", "vkCmdResolveImage2", "vkCmdPipelineBarrier2", "vkGetImageMemoryRequirements2"]
+tests = ["VK-QUEUE", "VK-ASYNC", "CTS-VK13"]
+
+[[clause]]
 id = "VK13-TIMELINE-LIMITS"
 target = "vulkan.1.3.common"
 source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"

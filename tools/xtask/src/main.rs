@@ -112,6 +112,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
         [cmd] if cmd == "probe-sdk" => package::sdk::probe(),
         [cmd] if cmd == "probe-vk-reference" => accept::reference(),
+        [cmd] if cmd == "probe-vk-commands" => accept::vk_commands(),
         [cmd] if cmd == "probe-gles-reference" => package::gles_reference(),
         [cmd] if cmd == "probe-wsi" => accept::wsi(),
         [cmd] if cmd == "probe-wayland-wire" => accept::wayland_wire(),

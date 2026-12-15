@@ -1367,7 +1367,12 @@
         "glGetIntegerv",
         "glTexImage2DMultisample",
         "glRenderbufferStorageMultisample",
+        "glGetMultisamplefv",
+        "glSampleCoverage",
+        "glSampleMaski",
         "glCheckFramebufferStatus",
+        "glReadBuffer",
+        "glDrawBuffer",
         "glBlitFramebuffer",
         "glGetError"
       ],
@@ -1720,7 +1725,12 @@
       "commands": [
         "glGetInternalformativ",
         "glRenderbufferStorageMultisample",
+        "glGetMultisamplefv",
+        "glSampleCoverage",
+        "glSampleMaski",
         "glCheckFramebufferStatus",
+        "glReadBuffer",
+        "glDrawBuffers",
         "glBlitFramebuffer",
         "glReadPixels"
       ],
@@ -2340,6 +2350,26 @@
       "target": "vulkan.1.3.common",
       "tests": [
         "VK-ASYNC"
+      ]
+    },
+    {
+      "commands": [
+        "vkCreateRenderPass",
+        "vkCreateRenderPass2",
+        "vkCmdBeginRendering",
+        "vkCmdDraw",
+        "vkCmdEndRendering",
+        "vkCmdEndRenderPass",
+        "vkCmdEndRenderPass2"
+      ],
+      "id": "VK13-ATTACHMENT-RESOLVE",
+      "requires": "For supported multisample color targets, check resolve attachment layout, sample masking and load and store order in both render pass versions and dynamic rendering. Preserve the first resolved image while rendering again to a second target.",
+      "section": "Render Pass Multisample Resolve Operations",
+      "source": "https://docs.vulkan.org/spec/latest/chapters/renderpass.html#renderpass-resolve-operations",
+      "target": "vulkan.1.3.common",
+      "tests": [
+        "VK-QUEUE",
+        "CTS-VK13"
       ]
     },
     {
@@ -3496,6 +3526,24 @@
       "tests": [
         "VK-04",
         "JM-15"
+      ]
+    },
+    {
+      "commands": [
+        "vkCmdResolveImage",
+        "vkCmdResolveImage2",
+        "vkCmdPipelineBarrier2",
+        "vkGetImageMemoryRequirements2"
+      ],
+      "id": "VK13-REGION-RESOLVE",
+      "requires": "For supported normalized color formats, resolve multiple subregions with differing origins and pitches. Compare coverage and untouched bytes, verify synchronization and reject invalid sample counts, formats, usage and overlapping storage.",
+      "section": "Resolving Multisample Images",
+      "source": "https://docs.vulkan.org/spec/latest/chapters/copies.html#copies-resolve",
+      "target": "vulkan.1.3.common",
+      "tests": [
+        "VK-QUEUE",
+        "VK-ASYNC",
+        "CTS-VK13"
       ]
     },
     {
@@ -6293,6 +6341,7 @@
         "r36s"
       ],
       "clauses": [
+        "VK13-ATTACHMENT-RESOLVE",
         "VK13-BUFFER-LIMITS",
         "VK13-COMPRESSED-FORMATS",
         "VK13-CONFORMANCE",
@@ -6314,6 +6363,7 @@
         "VK13-PRIVATE-DATA",
         "VK13-PROMOTED-OPTIONALS",
         "VK13-PROMOTIONS",
+        "VK13-REGION-RESOLVE",
         "VK13-REQUIRED-FORMATS",
         "VK13-ROBUST-BUFFERS",
         "VK13-ROBUST-IMAGES",
@@ -7092,6 +7142,7 @@
         "VK13-HOST-INPUT-LIFETIME",
         "VK13-LOST-DEVICE",
         "VK13-PUSH-CAPTURE",
+        "VK13-REGION-RESOLVE",
         "VK13-TIMELINE-PUBLICATION",
         "VK13-ZERO-WORK"
       ],
@@ -7124,6 +7175,7 @@
       ],
       "clauses": [
         "VK13-ADDRESS-REACHABILITY",
+        "VK13-ATTACHMENT-RESOLVE",
         "VK13-BINARY-REUSE",
         "VK13-CLASSIC-RENDER",
         "VK13-COMPUTE-LIMITS",
@@ -7139,6 +7191,7 @@
         "VK13-MULTISAMPLE",
         "VK13-QUEUE-OWNERSHIP",
         "VK13-QUEUE-TOPOLOGY",
+        "VK13-REGION-RESOLVE",
         "VK13-RENDER-COMPATIBILITY",
         "VK13-SEPARATE-DEPTH-STENCIL",
         "VK13-SYNC2",

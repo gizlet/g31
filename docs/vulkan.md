@@ -10,7 +10,7 @@ path. Loading an ICD through a Vulkan 1.3 loader does not qualify a device.
 | --- | --- | --- |
 | `cargo xtask registry` | Reads the locked Vulkan XML and checks the [feature inventory](../registry/vulkan-features.inc) against the C SDK field offsets | Checks structure layout |
 | `cargo test --locked --offline -p g31-vulkan` | Public function signatures, resource ownership, submission ordering, failure cases and command replay | No hardware commands |
-| `cargo test --locked --offline -p g31-vulkan loader_vk04_submit -- --ignored` | A Linux child loads libvulkan and the actual dispatch functions through direct driver loading. The recorder retains the shader compiler and captures transfer, compute and draw arguments at the last ABI boundary | No G31 pixels |
+| `cargo xtask probe-vk-commands` | A Linux child loads libvulkan and the actual dispatch functions through direct driver loading. The recorder retains the shader compiler and captures transfer, compute, draw and resolve arguments at the last ABI boundary | No G31 pixels |
 | `cargo xtask probe-wsi` | A test-only headless surface exercises the Vulkan loader, binary waits, render-pass transitions and image reuse. A private Xvfb session exercises Present events and shutdown. | Xvfb lacks DRI3 hardware |
 | `cargo xtask probe-wayland-wire` | Private libwayland sockets exercise v3/v4 dma-buf negotiation, feedback tables, FIFO pacing, mailbox commits and late release | Test compositor and test storage |
 | `cargo xtask probe-vk-reference` | Separate ARM64 Linux processes select Lavapipe and the Khronos validation layer. Both render modes run the [draw workload](../crates/vulkan/src/device/tests/draw.rs). An [XCB workload](../crates/vulkan/src/device/tests/draw/reference/present.rs) presents, resizes, replaces the swapchain and checks the virtual screen. | Validates the workload and software reference pixels only |
@@ -89,7 +89,7 @@ reader still requires synchronization and completion.
 ## Four-sample color
 
 The diagnostic device accepts optimal RGBA8 and BGRA8 UNORM color
-attachments at one or four samples. Linear transfer and presentation
+and transfer images at one or four samples. Linear transfer and presentation
 images stay single-sampled. Image requirements include the complete
 padded storage of all four planes. Optimal tiling exposes no subresource
 row layout to the application.
@@ -110,6 +110,24 @@ both channel orders, pixel coverage, alpha, unchanged padding and the
 contents of the first resolve after the second. A separate loader
 recorder checks the G31 draw arguments and command order. Native G31
 sample coverage and timing remain unverified.
+
+`vkCmdResolveImage` and `vkCmdResolveImage2` record their regions by value.
+Each nonempty 2D region needs matching formats, a four-sample transfer
+source and a single-sample transfer destination. The device validates
+both origins and the full suballocation ranges, including row padding.
+The `G31_GRAPHICS_RESOLVE_REGIONS` ABI tail passes each region to the core.
+For partial resolves a [private single-sample image](../crates/linux/src/triangle/pass/msaa/region.rs)
+holds the full source reduction. A dependent GPU copy writes just the
+selected runs of bytes in the destination. The intermediate costs one
+additional source-sized image per active region. Its performance on
+the handhelds remains unmeasured.
+
+The [region workload](../crates/vulkan/src/device/tests/draw/msaa/workload/regions.rs)
+uses two rectangles, unequal source and destination sizes and nonzero
+origins. Both API forms run on both channel orders. The software check
+verifies the untouched pixels and padding alongside the resolved pixels.
+The loader trace verifies the copied region data after the caller has
+overwritten its original arrays.
 
 ## Indexed compute
 
@@ -137,7 +155,8 @@ guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
 The explicitly ignored `hardware_spirv_readback`, `hardware_transfer_compute_readback`,
-`hardware_linear_image_transfer_readback` and `hardware_graphics_readback`
+`hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
+`hardware_msaa_readback`
 tests submit real work only on a selected G31 render node. The host
 workflow never runs these tests. Physical readback, device addresses,
 full feature and limit coverage, native presentation qualification, display timing and CTS

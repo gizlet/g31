@@ -64,6 +64,21 @@ pub fn reference() -> Result<()> {
             );
         }
     }
+    let regions = fixture(
+        "device::tests::draw::reference::software_region_resolve_reference",
+        false,
+        Some(&manifest),
+    )?;
+    for command in ["vkCmdResolveImage", "vkCmdResolveImage2"] {
+        for format in ["RGBA8", "BGRA8"] {
+            let proof =
+                format!("command={command}, format={format}, 4x regions and guards verified");
+            ensure!(
+                regions.lines().any(|line| line.ends_with(&proof)),
+                "missing region resolve for {format}, {command}"
+            );
+        }
+    }
     let dispatches = fixture(
         "device::tests::indexed::software_indexed_reference",
         false,
@@ -190,20 +205,31 @@ pub fn wayland_wire() -> Result<()> {
     Ok(())
 }
 
+pub fn vk_commands() -> Result<()> {
+    ensure!(
+        build::native(),
+        "Vulkan loader checks require Linux AArch64"
+    );
+    let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    for signal in [
+        "loader dynamic=false, 4x draw and resolve callbacks verified",
+        "loader dynamic=true, 4x draw and resolve callbacks verified",
+        "loader command=vkCmdResolveImage, 4x region callbacks verified",
+        "loader command=vkCmdResolveImage2, 4x region callbacks verified",
+    ] {
+        ensure!(
+            proof.contains(signal),
+            "incomplete loader trace, missing {signal}"
+        );
+    }
+    Ok(())
+}
+
 fn loaders() -> Result<()> {
     package::sdk::probe()?;
     package::probe_egl()?;
     probe_glx()?;
-    run(Command::new("cargo").args([
-        "test",
-        "--offline",
-        "--locked",
-        "-p",
-        "g31-vulkan",
-        "loader_vk04_submit",
-        "--",
-        "--ignored",
-    ]))?;
+    vk_commands()?;
     let root = Path::new("dist/runtime").canonicalize()?;
     run(Command::new("cargo")
         .args([

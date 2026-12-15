@@ -165,7 +165,7 @@ source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
 section = "OpenGL ES 3.2 §§9.4, 16.2.1, 20.3"
 requires = "For reported multisample counts, resolve complete offscreen targets into compatible single-sample images and compare subsequent textured blending and untouched border pixels."
 tests = ["PASS-03", "PIPE-17", "CTS-ES32"]
-commands = ["glGetInternalformativ", "glRenderbufferStorageMultisample", "glCheckFramebufferStatus", "glBlitFramebuffer", "glReadPixels"]
+commands = ["glGetInternalformativ", "glRenderbufferStorageMultisample", "glGetMultisamplefv", "glSampleCoverage", "glSampleMaski", "glCheckFramebufferStatus", "glReadBuffer", "glDrawBuffers", "glBlitFramebuffer", "glReadPixels"]
 
 [[clause]]
 id = "GLES32-ADVANCED-BLEND"
@@ -347,7 +347,7 @@ source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
 section = "OpenGL 3.3 Core §§3.8.6, 4.3.2, 4.4.4"
 requires = "For reported color, integer and depth sample limits, verify supported multisample allocations, incomplete combinations, defined resolves and errors for excessive counts."
 tests = ["CTS-GL33", "GL-LIMIT"]
-commands = ["glGetIntegerv", "glTexImage2DMultisample", "glRenderbufferStorageMultisample", "glCheckFramebufferStatus", "glBlitFramebuffer", "glGetError"]
+commands = ["glGetIntegerv", "glTexImage2DMultisample", "glRenderbufferStorageMultisample", "glGetMultisamplefv", "glSampleCoverage", "glSampleMaski", "glCheckFramebufferStatus", "glReadBuffer", "glDrawBuffer", "glBlitFramebuffer", "glGetError"]
 
 [[clause]]
 id = "GL33-CLIPPED-PRIMITIVES"
