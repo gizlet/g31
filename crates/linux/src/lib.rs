@@ -2,6 +2,7 @@
 //! owns a distinct handle space and GPU virtual address space.
 mod blit;
 mod compute;
+mod feedback;
 pub mod kms;
 mod memory;
 mod probe;
@@ -11,6 +12,7 @@ mod timing;
 mod triangle;
 mod uapi;
 pub use blit::BufferTransfer;
+pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
 pub use g31_bifrost::Samples;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
 pub use g31_bifrost::raster::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};

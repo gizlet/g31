@@ -60,6 +60,54 @@ fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
 }
 
 #[test]
+fn vertex_stream_tracks_prefix_stride_and_final_vertex_range() {
+    let input = Mapping {
+        size: 172,
+        ..mapping(2)
+    };
+    let mut space = AddressSpace::new(input.file);
+    let table = Address::new(space.insert(mapping(1)).unwrap(), 320, 32);
+    let id = space.insert(input).unwrap();
+    let words = [(input.gpu_va + 64) | 1, 4 | (108u64 << 32)];
+    let make = |buffer: Mapping, first, count, stride, desc| {
+        let mut chain = Chain::new(table);
+        chain.vertex_stream(table, buffer, first, count, stride, desc)?;
+        Ok::<_, Error>(chain)
+    };
+    let valid = make(input, 17, 26, 4, words).unwrap();
+    assert_eq!(space.check(&valid).unwrap().handles(), [1, 2]);
+    for (first, count, stride) in [
+        (17, 0, 4),
+        (17, 27, 4),
+        (16, 26, 4),
+        (17, 26, 0),
+        (17, 26, 2),
+        (u32::MAX, 26, 4),
+        (17, 65536, 4),
+    ] {
+        assert!(make(input, first, count, stride, words).is_err());
+    }
+    for bit in [0, 1, 6, 7, 32, 34, 63] {
+        for field in 0..2 {
+            let mut bad = words;
+            bad[field] ^= 1 << bit;
+            assert!(make(input, 17, 26, 4, bad).is_err());
+        }
+    }
+    assert!(make(Mapping { size: 171, ..input }, 17, 26, 4, words).is_err());
+    assert!(make(Mapping { file: 9, ..input }, 17, 26, 4, words).is_err());
+    assert!(make(Mapping { handle: 1, ..input }, 17, 26, 4, words).is_err());
+    space.remove(id).unwrap();
+    space
+        .insert(Mapping {
+            generation: input.generation + 1,
+            ..input
+        })
+        .unwrap();
+    assert_eq!(space.check(&valid).unwrap_err(), Error::StaleObject);
+}
+
+#[test]
 fn blend_pc_and_return_cover_the_exact_fragment_tail_and_blend_executable() {
     let code = Mapping {
         gpu_va: (1 << 32) - 4096,

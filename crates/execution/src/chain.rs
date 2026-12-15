@@ -246,6 +246,54 @@ impl Chain {
             .push((target, Some(encoded_va)));
     }
 
+    /// Verify a v7 1D attribute or varying buffer descriptor for an ordered
+    /// vertex range. Each stream starts at byte zero of its own BO. The
+    /// hardware base is rounded down to a cache line, so the advertised
+    /// byte count must include any prefix before the first selected vertex.
+    pub fn vertex_stream(
+        &mut self,
+        table: Address,
+        buffer: Mapping,
+        first: u32,
+        count: u32,
+        stride: u32,
+        words: [u64; 2],
+    ) -> Result<(), Error> {
+        if buffer.file != table.bo.file {
+            return Err(Error::ForeignFile);
+        }
+        if buffer.handle == table.bo.handle
+            || table.bytes < 16
+            || !(1..=65535).contains(&count)
+            || stride == 0
+        {
+            return Err(Error::InvalidRange);
+        }
+        if !buffer.gpu_va.is_multiple_of(64)
+            || !stride.is_multiple_of(4)
+            || !table.offset.is_multiple_of(16)
+            || !table.bytes.is_multiple_of(16)
+        {
+            return Err(Error::InvalidAlignment);
+        }
+        let start = u64::from(first) * u64::from(stride);
+        let base = start & !63;
+        let span = count
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add((start - base) as u32))
+            .ok_or(Error::InvalidRange)?;
+        let gpu = buffer.resolve(base, u64::from(span))?;
+        if words != [gpu | 1, u64::from(stride) | (u64::from(span) << 32)] {
+            return Err(Error::UncoveredAddress);
+        }
+        self.reference(
+            table,
+            Address::new(buffer.bo(), base, u64::from(span)),
+            words[0] & !63,
+        );
+        Ok(())
+    }
+
     /// v7 BLEND shader descriptors carry two truncated pointers (Return
     /// Value in word 2, PC in word 3). Both inherit the high 32 bits of
     /// the fragment PC. The return offset, if present, points into that

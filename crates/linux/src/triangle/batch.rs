@@ -44,6 +44,9 @@ struct Packet {
 }
 
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
+    if program.vertex_only() {
+        return Err(invalid("capture-only vertices cannot enter a tiler pass"));
+    }
     state.validate_vertex_inputs().map_err(io::Error::other)?;
     let position = match program.position_components() {
         2 => state.position_z.is_none(),

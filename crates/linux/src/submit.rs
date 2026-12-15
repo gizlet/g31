@@ -284,6 +284,7 @@ impl Drop for RenderWrite {
 pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
+    Feedback(&'a [&'a Buffer]),
     Vertex(&'a Buffer),
     Target(&'a mut Option<Arc<RenderWrite>>),
     Geometry(Arc<RenderWrite>),
@@ -296,6 +297,7 @@ struct Leases {
     write: Option<crate::ImageWrite>,
     target: Option<Arc<RenderWrite>>,
     _pin: Option<Arc<RenderWrite>>,
+    feedback: Vec<crate::ImageWrite>,
 }
 
 impl ImageUse<'_> {
@@ -307,6 +309,26 @@ impl ImageUse<'_> {
             Self::Transfer(dst, src) => {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::Feedback(outputs) => {
+                if !(1..=4).contains(&outputs.len()) {
+                    return Err(invalid("invalid feedback stream count"));
+                }
+                leases
+                    .feedback
+                    .try_reserve_exact(outputs.len())
+                    .map_err(io::Error::other)?;
+                // A failed acquisition leaves every earlier output untouched.
+                // No hardware job has been accepted at this point.
+                for b in outputs {
+                    match b.begin_image_write(None) {
+                        Ok(write) => leases.feedback.push(write),
+                        Err(e) => {
+                            leases.release(true);
+                            return Err(e);
+                        }
+                    }
+                }
             }
             Self::Geometry(pin) => leases._pin = Some(pin),
             Self::Target(reservation) => {
@@ -334,6 +356,11 @@ impl Leases {
         }
         if valid && let Some(write) = self.write {
             write.complete();
+        }
+        if valid {
+            for write in self.feedback {
+                write.complete();
+            }
         }
     }
 }
@@ -684,16 +711,7 @@ impl Device {
             self.id(),
             &buffers.iter().map(Buffer::mapping).collect::<Vec<_>>(),
         )?;
-        let mut in_syncs = Vec::with_capacity(inputs.len());
-        for f in inputs {
-            if f.0.render.id != self.id() {
-                return Err(invalid("foreign syncobj"));
-            }
-            if f.status() != Status::Active {
-                f.status().result()?;
-            }
-            in_syncs.push(f.0.handle);
-        }
+        let (in_syncs, deps) = dependencies(self.id(), inputs)?;
         let progress = self.progress()?;
         let permit = Permit::take(&progress.count)?;
         let fence = Fence::create(self, false)?;
@@ -702,7 +720,7 @@ impl Device {
         let mut pending = Pending {
             _permit: permit,
             fence: fence.clone(),
-            deps: inputs.iter().map(|d| (*d).clone()).collect(),
+            deps,
             buffers,
             leases: Leases::default(),
             file: None,
@@ -753,6 +771,38 @@ impl Device {
         progress.enqueue(pending)?;
         Ok(fence)
     }
+}
+
+// Separate feedback streams can each refer to the same earlier draw.
+// Preserve the input order for error reporting while passing one syncobj
+// and retaining one software predecessor for each distinct fence.
+fn dependencies(device: u64, inputs: &[&Fence]) -> io::Result<(Vec<u32>, Vec<Fence>)> {
+    let mut handles = Vec::new();
+    let mut deps = Vec::new();
+    handles
+        .try_reserve_exact(inputs.len())
+        .map_err(io::Error::other)?;
+    deps.try_reserve_exact(inputs.len())
+        .map_err(io::Error::other)?;
+    let mut seen = std::collections::HashSet::new();
+    if inputs.len() > 1 {
+        seen.try_reserve(inputs.len()).map_err(io::Error::other)?;
+    }
+    for &f in inputs {
+        if f.0.render.id != device {
+            return Err(invalid("foreign syncobj"));
+        }
+        if inputs.len() > 1 && !seen.insert(f.id()) {
+            continue;
+        }
+        let status = f.status();
+        if status != Status::Active {
+            status.result()?;
+        }
+        handles.push(f.0.handle);
+        deps.push(f.clone());
+    }
+    Ok((handles, deps))
 }
 
 impl Fence {
@@ -979,6 +1029,79 @@ mod faults {
         drop(bo.begin_image_write(None).unwrap());
         reject(&device, 0, None);
         assert!(device.0.progress.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn input_fences_shared_across_feedback_targets_are_waited_once() {
+        let d = fixture();
+        let a = pending(&d, vec![]).fence;
+        let b = pending(&d, vec![]).fence;
+        let copy = b.clone();
+        let targets = [&b, &a, &copy, &a];
+        let (syncs, deps) = dependencies(d.id(), &targets).unwrap();
+        assert_eq!(syncs, [b.0.handle, a.0.handle]);
+        assert_eq!(
+            deps.iter().map(Fence::id).collect::<Vec<_>>(),
+            [b.id(), a.id()]
+        );
+        assert!(dependencies(fixture().id(), &targets).is_err());
+        b.finish(Status::Failed(libc::ECANCELED));
+        assert_eq!(
+            dependencies(d.id(), &targets).unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+    }
+
+    #[test]
+    fn feedback_stream_leases_rollback_as_one_before_admission() {
+        let d = fixture();
+        let outputs: [Buffer; 4] = std::array::from_fn(|_| Buffer::retirement_fixture(&d));
+        let refs = outputs.each_ref();
+        let busy = outputs[3].image_read().unwrap();
+        assert!(ImageUse::Feedback(&refs).reserve().is_err());
+        for b in &outputs[..3] {
+            b.begin_image_write(None).unwrap().complete();
+        }
+        drop(busy);
+        assert!(
+            ImageUse::Feedback(&[refs[0], refs[1], refs[0]])
+                .reserve()
+                .is_err()
+        );
+        assert!(ImageUse::Feedback(&[]).reserve().is_err());
+        assert!(ImageUse::Feedback(&[refs[0]; 5]).reserve().is_err());
+        ImageUse::Feedback(&refs).reserve().unwrap().release(true);
+        assert!(outputs.iter().all(|b| b.image_read().is_ok()));
+    }
+
+    #[test]
+    fn feedback_retires_every_output_before_the_shared_fence_and_honors_failed_dependencies() {
+        for outcome in [Status::Success, Status::Failed(libc::ECANCELED)] {
+            let d = fixture();
+            let mut input = pending(&d, vec![]);
+            let mut job = pending(&d, vec![input.fence.clone()]);
+            let outputs: [Buffer; 4] = std::array::from_fn(|_| Buffer::retirement_fixture(&d));
+            let observer = job.fence.clone();
+            job.leases = ImageUse::Feedback(&outputs.each_ref()).reserve().unwrap();
+            job.buffers.extend(outputs.iter().cloned());
+            let pinned = Arc::downgrade(&outputs[3].0);
+            drop(outputs);
+            assert!(pinned.upgrade().is_some());
+            assert!(!job.advance_with(export, |_| Ok(Status::Success), ready));
+            assert_eq!(observer.status(), Status::Active);
+            for output in &job.buffers[1..] {
+                assert!(output.image_read().is_err());
+            }
+            assert!(input.advance_with(export, |_| Ok(outcome), ready));
+            assert!(job.advance_with(export, |_| unreachable!(), ready));
+            assert_eq!(observer.status(), outcome);
+            for output in &job.buffers[1..] {
+                assert_eq!(output.image_failed(), outcome != Status::Success);
+                assert_eq!(output.image_read().is_ok(), outcome == Status::Success);
+            }
+            drop(job);
+            assert!(pinned.upgrade().is_none());
+        }
     }
 
     #[test]
