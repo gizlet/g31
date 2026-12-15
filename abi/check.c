@@ -3,7 +3,7 @@
 _Static_assert(sizeof(struct g31_header) == 16, "g31_header size");
 _Static_assert(_Alignof(struct g31_header) == 8, "g31_header alignment");
 _Static_assert(sizeof(struct g31_api_v1) == 128, "g31_api_v1 size");
-_Static_assert(sizeof(struct g31_gl_api) == 40, "GL callbacks");
+_Static_assert(sizeof(struct g31_gl_api) == 48, "GL callbacks");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
 _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
@@ -50,7 +50,7 @@ static int shaders(const struct g31_gl_api *gl) {
     use(p);
     del_program(p);
     use(0);
-    if (get_error() || !gl->bind(NULL)) return 8;
+    if (get_error() || !gl->unbind(ctx) || gl->unbind(ctx)) return 8;
     gl->destroy(ctx);
     return 0;
 }

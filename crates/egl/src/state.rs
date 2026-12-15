@@ -20,7 +20,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::CLEAR_RGBA8
     | g31_abi::SURFACES
     | g31_abi::DEVICE_PINS
-    | g31_abi::SHADER_OBJECTS;
+    | g31_abi::SHADER_OBJECTS
+    | g31_abi::CONDITIONAL_BIND;
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
 }
@@ -208,12 +209,13 @@ fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
 }
 pub fn unbind() {
     CURRENT.with_borrow_mut(|b| {
-        if b.is_some()
-            && let Ok(table) = dispatch()
+        if let Some(prev) = b.as_ref()
+            && let Some(shader) = &lock(&prev.context).shader
         {
-            // SAFETY: null unbinds this thread only.
+            // SAFETY: the old EGL binding pins the handle. A more recent GLX
+            // binding on this thread must be left alone.
             unsafe {
-                (table.bind)(null_mut());
+                (shader.table.unbind)(shader.handle);
             }
         }
         *b = None;

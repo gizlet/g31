@@ -32,6 +32,7 @@ static TABLE: GlApi = GlApi {
     bind,
     get_proc,
     record_error,
+    unbind,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
@@ -65,6 +66,19 @@ unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
 unsafe extern "C" fn destroy(ctx: Handle) {
     // SAFETY: transfer the external context handle. TLS retains bound state.
     unsafe { release(ctx.cast::<Arc<Session>>()) }
+}
+unsafe extern "C" fn unbind(expected: Handle) -> bool {
+    // SAFETY: the window system retains the expected context until return.
+    let Some(expected) = (unsafe { expected.cast::<Arc<Session>>().as_ref() }) else {
+        return false;
+    };
+    CURRENT.with_borrow_mut(|slot| {
+        if !slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)) {
+            return false;
+        }
+        *slot = None;
+        true
+    })
 }
 unsafe extern "C" fn bind(ctx: Handle) -> bool {
     CURRENT.with_borrow_mut(|old| {
@@ -240,7 +254,10 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
                 0x8b84 => len(&program.log),
                 0x8b85 => program.shaders().len() as i32,
                 0x8b86 => program.binary().map_or(0, |p| p.uniforms().len() as i32),
-                0x8b89 => program.linked().into(),
+                0x8b89 => program
+                    .binary()
+                    .is_ok_and(|p| p.active_attribute().is_some())
+                    .into(),
                 _ => return Err(INVALID_ENUM),
             }
         };
@@ -302,7 +319,10 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                 .position(|u| u.name.as_bytes() == name)
                 .map(|i| i as i32)
         } else {
-            (program.attribute().as_bytes() == name).then_some(0)
+            program
+                .active_attribute()
+                .is_some_and(|s| s.as_bytes() == name)
+                .then_some(0)
         })
     })
     .unwrap_or(-1)
@@ -336,6 +356,24 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_window_system_unbind_preserves_newer_context() {
+        // SAFETY: the two window systems keep their handles until teardown.
+        unsafe {
+            let egl = create(0x30a0, null_mut());
+            let glx = create(0x30a2, null_mut());
+            assert!(bind(egl) && bind(glx));
+            let s = create_shader(0x8b31);
+            assert_ne!(s, 0);
+            assert!(!unbind(egl));
+            assert_eq!(is_shader(s), 1);
+            assert!(unbind(glx));
+            assert!(!unbind(glx));
+            assert_eq!(is_shader(s), 0);
+            destroy(glx);
+            destroy(egl);
+        }
+    }
     #[test]
     fn threaded_bind_snapshot_and_diagnostics() {
         // SAFETY: each owner remains live during queries. The second thread

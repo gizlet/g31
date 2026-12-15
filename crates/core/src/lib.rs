@@ -18,7 +18,8 @@ static TABLE: Api = Api {
             | g31_abi::SURFACES
             | g31_abi::ASYNC_CLEAR
             | g31_abi::DEVICE_PINS
-            | g31_abi::SHADER_OBJECTS,
+            | g31_abi::SHADER_OBJECTS
+            | g31_abi::CONDITIONAL_BIND,
     ),
     open,
     close,

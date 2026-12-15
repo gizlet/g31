@@ -12,6 +12,7 @@ pub const CLEAR_RGBA8: u64 = 4;
 pub const SURFACES: u64 = 8;
 pub const DEVICE_PINS: u64 = 32;
 pub const SHADER_OBJECTS: u64 = 64;
+pub const CONDITIONAL_BIND: u64 = 128;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -52,6 +53,7 @@ pub struct GlApi {
     pub bind: unsafe extern "C" fn(Handle) -> bool,
     pub get_proc: unsafe extern "C" fn(*const std::ffi::c_char) -> *const c_void,
     pub record_error: extern "C" fn(u32),
+    pub unbind: unsafe extern "C" fn(Handle) -> bool,
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -137,7 +139,7 @@ mod tests {
         assert_eq!(size_of::<Header>(), 16);
         assert_eq!(std::mem::offset_of!(Api, open), 16);
         assert_eq!(API_BYTES, 128);
-        assert_eq!(size_of::<GlApi>(), 40);
+        assert_eq!(size_of::<GlApi>(), 48);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         for args in [
