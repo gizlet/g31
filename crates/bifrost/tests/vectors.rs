@@ -159,3 +159,47 @@ fn reject_reserved_bits_and_wrong_relocations() {
         assert!(WriteJob::decode(&copy).is_err(), "byte {at}");
     }
 }
+
+fn compare(actual: &[u8], expected: &[u8]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a, e, "byte {i:#x}");
+    }
+}
+
+#[test]
+fn full_probe_images_against_independent_vectors() {
+    const BASE: u64 = 0x0200_0000;
+    compare(
+        &encode_clear_rgba8(BASE, DST, 32, 32, 128, [17, 85, 201, 255]).unwrap(),
+        include_bytes!("v7/js0-clear.bin"),
+    );
+    compare(
+        &encode_write_value(DST, WriteValue::U64(0x4d61_6c69_4733_3121)).unwrap(),
+        include_bytes!("v7/js1-write.bin"),
+    );
+    compare(
+        &encode_write_value(DST, WriteValue::SystemTimestamp).unwrap(),
+        include_bytes!("v7/js1-timestamp.bin"),
+    );
+    compare(
+        &encode_scalar_compute(BASE, 0x0300_0000, 208, DST, &[91, 37, 12]).unwrap(),
+        include_bytes!("v7/js1-compute.bin"),
+    );
+    let mut code = [0; 208];
+    use g31_bifrost::isa::{self, Alu};
+    for (i, (dst, op)) in [
+        (0, Alu::Uniform(0)),
+        (1, Alu::Uniform(1)),
+        (2, Alu::Uniform(2)),
+        (3, Alu::Mul(0, 1)),
+        (0, Alu::Add(3, 2)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        code[i * 16..i * 16 + 16].copy_from_slice(&isa::alu(dst, op, i == 4).unwrap());
+    }
+    code[80..96].copy_from_slice(&isa::store_and_end(0).unwrap());
+    compare(&code, include_bytes!("v7/mad.bin"));
+}

@@ -40,6 +40,8 @@ pub fn encode_scalar_compute(
 
     let mut b = [0; COMPUTE_BYTES];
     single(JobType::Compute, &mut b);
+    // Match the JM compute barrier even for a single isolated dispatch.
+    b[17] |= 1;
     // Local and group dimensions are all one. Each consumes zero bits in
     // the invocation bitfield, and the thread group split is zero as well.
     word(&mut b, 40, 3 << 26); // task split: sum ceil(log2(local_dim + 1))
