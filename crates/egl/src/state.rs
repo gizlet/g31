@@ -23,7 +23,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::SHADER_OBJECTS
     | g31_abi::CONDITIONAL_BIND
     | g31_abi::LINEAR_DRAWS
-    | g31_abi::INTEROP;
+    | g31_abi::INTEROP
+    | g31_abi::RASTER;
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
 }
@@ -45,12 +46,33 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub key: usize,
+    pub id: i32,
+    pub format: u32,
+    pub depth_stencil: bool,
+}
+impl Config {
+    fn all() -> Result<[Self; 4]> {
+        let config = |n: i32| -> Result<Self> {
+            Ok(Self {
+                key: id()?,
+                id: n,
+                format: if n % 2 == 1 { XR24 } else { AR24 },
+                depth_stencil: n > 2,
+            })
+        };
+        Ok([config(1)?, config(2)?, config(3)?, config(4)?])
+    }
+}
 pub struct Display {
     pub platform: u32,
     pub native: usize,
     pub generation: u64,
     pub render: Option<Arc<Render>>,
-    pub configs: [(usize, u32); 2],
+    pub configs: [Config; 4],
+    pub diagnostic: bool,
     pub images: HashMap<usize, image::Imported>,
     pub syncs: HashMap<usize, Arc<sync::Sync>>,
     pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
@@ -61,12 +83,12 @@ impl Display {
     pub fn ready(&self) -> Result<Arc<Render>> {
         self.render.clone().ok_or(NOT_INITIALIZED)
     }
-    pub fn format(&self, config: P) -> Result<u32> {
+    pub fn config(&self, config: P) -> Result<Config> {
         self.ready()?;
         self.configs
             .iter()
-            .find(|(k, _)| *k == config as usize)
-            .map(|(_, f)| *f)
+            .find(|c| c.key == config as usize && (self.diagnostic || !c.depth_stencil))
+            .copied()
             .ok_or(BAD_CONFIG)
     }
     pub fn initialize(&mut self) -> Result<()> {
@@ -96,6 +118,9 @@ impl Display {
             return Err(NOT_INITIALIZED);
         }
         self.render = Some(Arc::new(Render { api, handle }));
+        // This opt-in never synthesizes a render device or changes EGL_CONFORMANT.
+        self.diagnostic =
+            std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
         Ok(())
     }
     pub fn terminate(&mut self) {
@@ -104,6 +129,7 @@ impl Display {
         self.syncs.clear();
         self.surfaces.clear();
         self.render = None;
+        self.diagnostic = false;
     }
     pub fn add_surface(&mut self, surface: Surface) -> Result<P> {
         // Destroying a handle does not end a current binding on another thread.
@@ -167,7 +193,8 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
             native: native as usize,
             generation,
             render: None,
-            configs: [(id()?, XR24), (id()?, AR24)],
+            configs: Config::all()?,
+            diagnostic: false,
             images: HashMap::new(),
             syncs: HashMap::new(),
             contexts: HashMap::new(),
@@ -180,6 +207,9 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
 
 #[derive(Default)]
 pub struct Context {
+    pub config_id: i32,
+    pub client: u32,
+    pub requested_major: i32,
     pub dependencies: Vec<Arc<sync::Sync>>,
     pub markers: Vec<Weak<sync::Sync>>,
     pub color: [u8; 4],
@@ -201,19 +231,30 @@ impl Drop for Shader {
     }
 }
 impl Context {
-    pub fn new(share: Option<&Arc<Mutex<Self>>>) -> Result<Self> {
+    pub fn new(
+        client: u32,
+        major: i32,
+        config_id: i32,
+        share: Option<&Arc<Mutex<Self>>>,
+    ) -> Result<Self> {
         let table = dispatch()?;
         let share = share.map(|s| lock(s));
+        if share.as_ref().is_some_and(|s| s.client != client) {
+            return Err(BAD_MATCH);
+        }
         let other = share
             .as_ref()
             .and_then(|s| s.shader.as_ref())
             .map_or(null_mut(), |s| s.handle);
         // SAFETY: display and optional share token stay borrowed through create.
-        let handle = unsafe { (table.create)(0x30a0, other) };
+        let handle = unsafe { (table.create)(client, other) };
         if handle.is_null() {
             return Err(BAD_ALLOC);
         }
         Ok(Self {
+            config_id,
+            client,
+            requested_major: major,
             shader: Some(Shader { table, handle }),
             ..Self::default()
         })
@@ -327,11 +368,15 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
             if busy(c, old.map(|b| &b.context)) {
                 return Err(BAD_ACCESS);
             }
+            let config_id = lock(c).config_id;
             let bind = |p: P| -> Result<Option<Arc<Mutex<Surface>>>> {
                 if p.is_null() {
                     return Ok(None);
                 }
                 let s = d.surfaces.get(&(p as usize)).ok_or(BAD_SURFACE)?;
+                if config_id != 0 && lock(s).config_id != config_id {
+                    return Err(BAD_MATCH);
+                }
                 if busy(s, old.and_then(|b| b.draw.as_ref()))
                     && busy(s, old.and_then(|b| b.read.as_ref()))
                 {
@@ -351,6 +396,11 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                 if !unsafe { (shader.table.bind)(shader.handle) } {
                     return Err(BAD_ACCESS);
                 }
+                let ([w, h], zs) = back.as_ref().map_or(([0, 0], false), |s| {
+                    let surface = lock(s);
+                    (surface.size, surface.depth_stencil)
+                });
+                (shader.table.configure)(w, h, zs);
             }
             *prev = Some(Current {
                 display: handle as usize,
@@ -412,7 +462,8 @@ mod tests {
                 api,
                 handle: null_mut(),
             })),
-            configs: [(id().unwrap(), XR24), (id().unwrap(), AR24)],
+            configs: Config::all().unwrap(),
+            diagnostic: false,
             images: HashMap::new(),
             syncs: HashMap::new(),
             contexts: HashMap::new(),

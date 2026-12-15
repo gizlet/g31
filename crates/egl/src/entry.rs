@@ -75,8 +75,7 @@ extern "C" fn terminate(d: P) -> Bool {
 unsafe extern "C" fn initialize(d: P, major: *mut i32, minor: *mut i32) -> Bool {
     check(display(d, |s| {
         s.initialize()?;
-        // Only expose the legacy display protocol in this development loader.
-        // No GL client API or conformance bits are advertised.
+        // No EGL version upgrade until the complete protocol is qualified.
         // SAFETY: version outputs are independently optional EGLint pointers.
         unsafe {
             if !major.is_null() {
@@ -95,22 +94,23 @@ pub(super) fn query(d: P, name: i32) -> *const c_char {
         Ok(match name {
             0x3053 => c"G31".as_ptr(),
             0x3054 => c"1.0 G31 development".as_ptr(),
+            EXTENSIONS if s.diagnostic=>c"EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_image_base EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_MESA_image_dma_buf_export EGL_KHR_fence_sync EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync".as_ptr(),
+            0x308d if s.diagnostic=>c"OpenGL OpenGL_ES".as_ptr(),
             EXTENSIONS | 0x308d => c"".as_ptr(),
             _ => return Err(BAD_PARAMETER),
         })
     }))
 }
 
-fn attr(fmt: u32, on_window: bool, k: i32) -> st::Result<i32> {
+fn attr(config: st::Config, on_window: bool, diagnostic: bool, k: i32) -> st::Result<i32> {
+    let fmt = config.format;
     let alpha = fmt == st::AR24;
     Ok(match k {
-        CONFIG_ID => {
-            if alpha {
-                2
-            } else {
-                1
-            }
-        }
+        CONFIG_ID => config.id,
+        RENDERABLE if diagnostic => 4 | 8 | 64,
+        0x3027 if diagnostic => 0x3051,
+        0x3025 if config.depth_stencil => 24,
+        0x3026 if config.depth_stencil => 8,
         NATIVE_VISUAL => fmt as i32,
         SURFACE_TYPE => PBUFFER | if on_window { WINDOW } else { 0 },
         0x3020 => {
@@ -140,7 +140,9 @@ fn attr(fmt: u32, on_window: bool, k: i32) -> st::Result<i32> {
 }
 extern "C" fn config_attrib(d: P, config: P, k: i32, out: *mut i32) -> Bool {
     integer(
-        display(d, |s| attr(s.format(config)?, s.platform == st::GBM, k)),
+        display(d, |s| {
+            attr(s.config(config)?, s.platform == st::GBM, s.diagnostic, k)
+        }),
         out,
     )
 }
@@ -161,19 +163,22 @@ unsafe extern "C" fn choose(d: P, p: *const i32, out: *mut P, n: i32, count: *mu
             return Err(BAD_PARAMETER);
         }
         let mut used = 0;
-        for (id, fmt) in s.configs {
+        for config in s.configs {
+            if !s.diagnostic && config.depth_stencil {
+                continue;
+            }
             let mut keep = true;
             // SAFETY: an EGLint key/value list provided by the caller.
             unsafe {
                 attrs(p, |k, v| {
-                    keep &= matches(k, v, attr(fmt, s.platform == st::GBM, k)?);
+                    keep &= matches(k, v, attr(config, s.platform == st::GBM, s.diagnostic, k)?);
                     Ok(())
                 })?;
             }
             if keep && (out.is_null() || used < n) {
                 // SAFETY: used is strictly below the caller's array length.
                 if !out.is_null() {
-                    unsafe { out.add(used as usize).write(id as P) }
+                    unsafe { out.add(used as usize).write(config.key as P) }
                 }
                 used += 1;
             }
@@ -189,7 +194,7 @@ unsafe extern "C" fn configs(d: P, out: *mut P, n: i32, count: *mut i32) -> Bool
 }
 unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
     accept(display(d, |s| {
-        let fmt = s.format(config)?;
+        let cfg = s.config(config)?;
         let mut size = [0; 2];
         // SAFETY: EGL passes a 32-bit terminated attribute list.
         unsafe {
@@ -203,13 +208,15 @@ unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
                 Ok(())
             })?
         }
-        let surf = surface::Surface::pbuffer(s.ready()?, size, fmt == st::XR24)?;
+        let mut surf = surface::Surface::pbuffer(s.ready()?, size, cfg.format == st::XR24)?;
+        surf.config_id = cfg.id;
+        surf.depth_stencil = cfg.depth_stencil;
         s.add_surface(surf)
     }))
 }
 fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P {
     accept(display(d, |s| {
-        let fmt = s.format(config)?;
+        let cfg = s.config(config)?;
         if s.platform != st::GBM || native.is_null() {
             return Err(BAD_NATIVE_WINDOW);
         }
@@ -220,7 +227,10 @@ fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P 
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
-        let surf = surface::Surface::window(st::api()?, s.native as P, s.generation, native, fmt)?;
+        let mut surf =
+            surface::Surface::window(st::api()?, s.native as P, s.generation, native, cfg.format)?;
+        surf.config_id = cfg.id;
+        surf.depth_stencil = cfg.depth_stencil;
         s.add_surface(surf)
     }))
 }
@@ -238,6 +248,7 @@ extern "C" fn query_surface(d: P, surface: P, k: i32, out: *mut i32) -> Bool {
             match k {
                 WIDTH => Ok(image.size[0] as i32),
                 HEIGHT => Ok(image.size[1] as i32),
+                CONFIG_ID => Ok(image.config_id),
                 _ => Err(BAD_ATTRIBUTE),
             }
         }),
@@ -270,14 +281,18 @@ extern "C" fn destroy_context(d: P, ctx: P) -> Bool {
 }
 unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
     accept(display(d, |s| {
-        let fmt = s.format(c)?;
+        s.ready()?;
+        if !s.diagnostic {
+            return Err(BAD_MATCH);
+        }
+        let config_id = if c.is_null() { 0 } else { s.config(c)?.id };
         if !share.is_null() && !s.contexts.contains_key(&(share as usize)) {
             return Err(BAD_CONTEXT);
         }
-        if super::dispatch::client() != 0x30a0 {
-            return Err(BAD_MATCH);
-        }
+        let client = super::dispatch::client();
         let mut major = 1;
+        let mut minor = 0;
+        let mut profile = 0;
         // SAFETY: caller supplies a terminated EGLint attribute array.
         unsafe {
             attrs(p, |k, v| match k {
@@ -285,34 +300,62 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
                     major = v;
                     Ok(())
                 }
+                0x30fb => {
+                    minor = v;
+                    Ok(())
+                }
+                0x30fd if client == 0x30a2 => {
+                    profile = v;
+                    Ok(())
+                }
+                0x30fc if v == 0 => Ok(()),
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
-        let flag = match major {
-            1 => 1,
-            2 => 4,
-            3 => 64,
-            _ => return Err(BAD_ATTRIBUTE),
-        };
-        if attr(fmt, s.platform == st::GBM, RENDERABLE)? & flag == 0 {
-            return Err(BAD_MATCH);
-        }
+        requested(client, major, minor, profile)?;
         let key = st::id()?;
         s.contexts.try_reserve(1).map_err(|_| BAD_ALLOC)?;
-        let context = st::Context::new(s.contexts.get(&(share as usize)))?;
+        let context =
+            st::Context::new(client, major, config_id, s.contexts.get(&(share as usize)))?;
         s.contexts.insert(key, Arc::new(Mutex::new(context)));
         Ok(key as P)
     }))
 }
-extern "C" fn query_context(d: P, ctx: P, _: i32, _: *mut i32) -> Bool {
-    check(display(d, |s| {
-        s.ready()?;
-        if s.contexts.contains_key(&(ctx as usize)) {
-            Err(BAD_ATTRIBUTE)
-        } else {
-            Err(BAD_CONTEXT)
+fn requested(client: u32, major: i32, minor: i32, profile: i32) -> st::Result<()> {
+    if major <= 0 || minor < 0 {
+        return Err(BAD_ATTRIBUTE);
+    }
+    match client {
+        0x30a0 if matches!((major, minor), (2, 0) | (3, 0..=2)) && profile == 0 => Ok(()),
+        0x30a2 if matches!((major, minor), (1, 0..=5) | (2, 0..=1) | (3, 0..=3)) => {
+            if (major, minor) >= (3, 2) {
+                if profile == 2 {
+                    return Err(BAD_MATCH);
+                }
+                if !matches!(profile, 0 | 1) {
+                    return Err(BAD_ATTRIBUTE);
+                }
+            }
+            Ok(())
         }
-    }))
+        _ => Err(BAD_MATCH),
+    }
+}
+extern "C" fn query_context(d: P, ctx: P, key: i32, out: *mut i32) -> Bool {
+    integer(
+        display(d, |s| {
+            s.ready()?;
+            let c = lock(s.contexts.get(&(ctx as usize)).ok_or(BAD_CONTEXT)?);
+            match key {
+                CONFIG_ID => Ok(c.config_id),
+                0x3097 => Ok(c.client as i32),
+                0x3098 => Ok(c.requested_major),
+                0x3086 => Ok(0x3084),
+                _ => Err(BAD_ATTRIBUTE),
+            }
+        }),
+        out,
+    )
 }
 extern "C" fn wait() -> Bool {
     check(st::flush_current())
@@ -426,5 +469,32 @@ mod tests {
         assert!(matches(0x3024, 5, 8));
         assert!(!matches(0x3025, 24, 0));
         assert!(!matches(SURFACE_TYPE, WINDOW, PBUFFER));
+    }
+}
+
+#[cfg(test)]
+mod qualification {
+    use super::*;
+    #[test]
+    fn nonconformant_diagnostic_configs_and_profiles() {
+        let c = st::Config {
+            key: 1,
+            id: 4,
+            format: st::AR24,
+            depth_stencil: true,
+        };
+        for diagnostic in [true, false] {
+            assert_eq!(attr(c, true, diagnostic, 0x3042), Ok(0));
+        }
+        assert_eq!(attr(c, true, false, RENDERABLE), Ok(0));
+        assert_eq!(attr(c, true, true, RENDERABLE), Ok(4 | 8 | 64));
+        assert_eq!(attr(c, true, true, 0x3025), Ok(24));
+        assert_eq!(attr(c, true, true, 0x3026), Ok(8));
+        assert_eq!(attr(c, true, true, 0x3027), Ok(0x3051));
+        assert_eq!(requested(0x30a2, 3, 1, 1), Ok(()));
+        assert_eq!(requested(0x30a2, 3, 3, 2), Err(BAD_MATCH));
+        assert_eq!(requested(0x30a2, 3, 3, 3), Err(BAD_ATTRIBUTE));
+        assert_eq!(requested(0x30a0, 3, 3, 0), Err(BAD_MATCH));
+        assert_eq!(requested(0x30a0, 1, 0, 0), Err(BAD_MATCH));
     }
 }

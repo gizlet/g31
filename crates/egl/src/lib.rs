@@ -82,7 +82,7 @@ extern "C" fn find_platform(native: P) -> u32 {
 extern "C" fn supports_api(api: u32) -> u32 {
     // GLVND must be able to route the client API family before selecting
     // configs. Version bits remain subject to per-config qualification.
-    u32::from(api == 0x30a0)
+    u32::from(matches!(api, 0x30a0 | 0x30a2))
 }
 extern "C" fn platform_display(platform: u32, native: P, attrs: *const isize) -> P {
     entry::platform(platform, native, attrs)

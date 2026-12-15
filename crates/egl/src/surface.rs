@@ -93,6 +93,8 @@ impl Layout {
     }
 }
 pub(crate) struct Surface {
+    pub(crate) config_id: i32,
+    pub(crate) depth_stencil: bool,
     target: Target,
     pub(crate) size: [u32; 2],
     layout: Layout,
@@ -124,6 +126,8 @@ impl Surface {
             return Err(BAD_ALLOC);
         }
         Ok(Self {
+            config_id: 0,
+            depth_stencil: false,
             target: Target::Offscreen(Storage { render: device, bo }, stride),
             size,
             layout: Layout {
@@ -157,6 +161,8 @@ impl Surface {
         }
         linear_size(info.width, info.height).ok_or(BAD_MATCH)?;
         Ok(Self {
+            config_id: 0,
+            depth_stencil: false,
             target: Target::Native(
                 Window {
                     native,

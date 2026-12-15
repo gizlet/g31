@@ -35,7 +35,13 @@ extern "C" fn clear(mask: u32) {
         let Some(s) = draw else {
             return record(c, INVALID_FRAMEBUFFER);
         };
-        // Current configs contain only a color attachment.
+        let Ok(table) = state::dispatch() else {
+            return record(c, INVALID_OPERATION);
+        };
+        let error = (table.clear_mask)(mask, u32::from_le_bytes(c.color));
+        if error != 0 {
+            return record(c, error);
+        }
         if mask & COLOR == 0 {
             return;
         }
@@ -45,8 +51,6 @@ extern "C" fn clear(mask: u32) {
         if let Err(e) = lock(s).clear(api, c.color) {
             c.lost = e == CONTEXT_LOST;
             record(c, if c.lost { 0x507 } else { INVALID_OPERATION });
-        } else if let Ok(table) = state::dispatch() {
-            (table.begin)(u32::from_le_bytes(c.color));
         }
     })
 }
