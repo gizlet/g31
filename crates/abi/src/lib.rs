@@ -45,6 +45,11 @@ pub const COMPUTE_ADDRESS: u64 = 1 << 26;
 pub const COMPUTE_VISIBILITY: u64 = 1 << 27;
 pub const COMPUTE_SUBGROUP: u64 = 1 << 28;
 pub const COMPUTE_BALLOT: u64 = 1 << 29;
+pub const COMPUTE_LAYOUT: u64 = 1 << 30;
+pub const COMPUTE_DOT: u64 = 1 << 31;
+pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
+pub const DOT_FEATURES: u64 = LAYOUT_FEATURES | COMPUTE_DOT;
+pub const DOT_STRIDE: u64 = 32;
 pub const BALLOT_FEATURES: u64 = SUBGROUP_FEATURES | COMPUTE_BALLOT;
 /// Per-program feature requirements, independent of the ABI negotiation bits.
 pub const BALLOT_DYNAMIC: u32 = 1;
@@ -429,7 +434,82 @@ pub struct ComputeBallot {
         unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
 }
 
+/// Uses the existing standard executable handle and its original destructor.
+/// The last argument receives whether the declared uniform block needs base
+/// array or structure alignment instead of extended alignment.
+#[repr(C)]
+pub struct ComputeLayout {
+    pub base: ComputeBallot,
+    pub compile_layout: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut u32,
+    ) -> Handle,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DotInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+    pub width: u32,
+    pub components: u32,
+    pub packed: u32,
+    pub maintenance4: u32,
+}
+
+#[repr(C)]
+pub struct ComputeDot {
+    pub base: ComputeLayout,
+    pub compile_dot: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut DotInfo,
+    ) -> Handle,
+    pub destroy_dot: unsafe extern "C" fn(Handle),
+    pub submit_dot:
+        unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider keeps each negotiated table immutable and live for
+    /// the lifetime of this root. Check the entire prefix before casting.
+    pub unsafe fn compute_dot(&self) -> Option<&ComputeDot> {
+        if !self.header.supports(MAJOR, MINOR, API_BYTES, DOT_FEATURES) {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeDot>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
+    /// # Safety
+    /// The feature bits describe the complete layout extension, which
+    /// must remain valid through the lifetime of the root.
+    pub unsafe fn compute_layout(&self) -> Option<&ComputeLayout> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, LAYOUT_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeLayout>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The root advertises this extension only for a complete, immutable
     /// table whose lifetime covers the root. Negotiate before extending.
@@ -669,6 +749,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
         assert_eq!(size_of::<ComputeAddress>(), 128);
+        assert_eq!(size_of::<ComputeLayout>(), 208);
+        assert_eq!(std::mem::offset_of!(ComputeLayout, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeLayout, compile_layout), 200);
+        assert_eq!(size_of::<DotInfo>(), 28);
+        assert_eq!(size_of::<ComputeDot>(), 232);
+        assert_eq!(std::mem::offset_of!(ComputeDot, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeDot, compile_dot), 208);
+        assert_eq!(std::mem::offset_of!(ComputeDot, destroy_dot), 216);
+        assert_eq!(std::mem::offset_of!(ComputeDot, submit_dot), 224);
         assert_eq!(size_of::<BallotInfo>(), 32);
         assert_eq!(std::mem::offset_of!(BallotInfo, declared_push_mask), 28);
         assert_eq!(std::mem::offset_of!(BallotInfo, push_mask), 24);

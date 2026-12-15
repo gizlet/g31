@@ -33,6 +33,9 @@ enum { G31_COMPUTE_ADDRESS = 67108864 };
 enum { G31_COMPUTE_VISIBILITY = 134217728 };
 enum { G31_COMPUTE_SUBGROUP = 268435456, G31_SUBGROUP_SIZE = 4, G31_SUBGROUP_STRIDE = 32 };
 enum { G31_COMPUTE_BALLOT = 536870912 };
+#define G31_COMPUTE_LAYOUT (UINT64_C(1) << 30)
+#define G31_COMPUTE_DOT (UINT64_C(1) << 31)
+enum { G31_DOT_STRIDE = 32 };
 enum {
     G31_BALLOT_DYNAMIC = 1, G31_BALLOT_EXTENDED = 2, G31_BALLOT_INT8 = 4,
     G31_BALLOT_INT16 = 8, G31_BALLOT_FLOAT16 = 16, G31_BALLOT_INT64 = 32,
@@ -156,6 +159,29 @@ struct g31_compute_ballot {
     void *(*submit_ballot)(void *device, void *program, const uint8_t *push,
                            size_t bytes, void *bo, uint64_t offset, uint32_t groups,
                            uint64_t range);
+};
+/* The layout extension returns ordinary compute tokens. The output flag
+ * is 1 only when base alignment is required by a declared uniform block.
+ * Clients must enable uniformBufferStandardLayout before using such a token. */
+struct g31_compute_layout {
+    struct g31_compute_ballot base;
+    void *(*compile_layout)(const uint32_t *spirv, size_t words, const char *entry,
+                            const uint32_t *specs, size_t pairs, uint32_t *needs_standard);
+};
+struct g31_dot_info {
+    uint32_t set, binding, local_x, width, components, packed, maintenance4;
+};
+/* Dot program tokens belong to these callbacks. Push words contain the
+ * low component first within each vector, followed by one accumulator.
+ * Each 32-byte row keeps its last eight bytes untouched. */
+struct g31_compute_dot {
+    struct g31_compute_layout base;
+    void *(*compile_dot)(const uint32_t *spirv, size_t words, const char *entry,
+                         const uint32_t *specs, size_t pairs, struct g31_dot_info *info);
+    void (*destroy_dot)(void *program);
+    void *(*submit_dot)(void *device, void *program, const uint8_t *push,
+                        size_t bytes, void *bo, uint64_t offset, uint32_t groups,
+                        uint64_t range);
 };
 struct g31_pixel_request {
     int32_t rect[4];
