@@ -42,6 +42,130 @@ fn single_linear_normalized_level() {
     );
 }
 
+fn mip_descriptor(
+    format: Format,
+    sampler: Sampler,
+    params: SamplerParams,
+) -> Result<[u8; TEXTURE_BYTES], Error> {
+    let levels: [Surface; 4] = std::array::from_fn(|i| Surface {
+        gpu: LEVEL.gpu + (i as u64) * 4096,
+        ..LEVEL
+    });
+    Texture2D {
+        size: [8; 2],
+        format,
+        srgb: false,
+        mips: &levels,
+    }
+    .encode_with_params(DESC, sampler, params)
+}
+
+#[test]
+fn v7_sampler_matches_hand_packed_lod_and_logical_border_words() {
+    let sampler = Sampler {
+        min: Filter::Linear,
+        mag: Filter::Nearest,
+        mip: Some(Filter::Linear),
+        wrap: [Wrap::Border, Wrap::Mirrored],
+    };
+    let custom = SamplerParams {
+        min_lod: 0.25,
+        max_lod: 2.75,
+        bias: -1.25,
+        border: [0.125, 0.5, 2.0, -0.75],
+    };
+    // The first 32 bytes are texture state. The eight sampler words are
+    // fields from v7.xml, independent of the upload's storage byte order.
+    for format in [Format::Rgba8, Format::Bgra8, Format::Rgbx8, Format::Bgrx8] {
+        let original = mip_descriptor(format, sampler, SamplerParams::default()).unwrap();
+        let bytes = mip_descriptor(format, sampler, custom).unwrap();
+        assert_eq!(bytes[..32], original[..32]);
+        assert_eq!(bytes[64..], original[64..]);
+        assert_eq!(word(&bytes, 12), 0x0300_0000);
+        assert_eq!(
+            std::array::from_fn(|i| word(&bytes, 32 + i * 4)),
+            [
+                0xd62b_c901,
+                0x02c0_0040,
+                0x0000_fec0,
+                0,
+                0x3e00_0000,
+                0x3f00_0000,
+                0x3f80_0000,
+                0
+            ]
+        );
+    }
+    let t = Sampler {
+        wrap: [Wrap::Clamp, Wrap::Border],
+        ..sampler
+    };
+    let bytes = mip_descriptor(Format::Rgba8, t, custom).unwrap();
+    assert_eq!(word(&bytes, 32), 0xd629_b901);
+}
+
+#[test]
+fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy() {
+    let trilinear = Sampler {
+        mip: Some(Filter::Linear),
+        ..Sampler::NEAREST
+    };
+    for (min_lod, max_lod, bias, limits, signed) in [
+        (-f32::MAX, f32::MAX, f32::MAX, 0x0300_0000, 0x1000),
+        (-2.0, -1.0, -f32::MAX, 0x0000_0000, 0xf000),
+        (14.0, 15.0, -0.0, 0x0300_0300, 0),
+        (1.5, 1.5, 2.75, 0x0180_0180, 0x02c0),
+        (0.5 / 256.0, 2.5 / 256.0, -0.5 / 256.0, 0x0003_0001, 0xffff),
+        (0.49 / 256.0, 2.49 / 256.0, 0.5 / 256.0, 0x0002_0000, 1),
+    ] {
+        let params = SamplerParams {
+            min_lod,
+            max_lod,
+            bias,
+            border: [1.; 4],
+        };
+        let bytes = mip_descriptor(Format::Rgba8, trilinear, params).unwrap();
+        assert_eq!((word(&bytes, 36), word(&bytes, 40)), (limits, signed));
+        assert!(bytes[44..64].iter().all(|&b| b == 0));
+        let base = mip_descriptor(Format::Rgba8, Sampler::NEAREST, params).unwrap();
+        assert_eq!((word(&base, 36), word(&base, 40)), (0, signed));
+    }
+}
+
+#[test]
+fn invalid_lod_or_border_never_reaches_packing() {
+    let reject = |params| {
+        assert_eq!(
+            mip_descriptor(Format::Rgba8, Sampler::NEAREST, params),
+            Err(Error::InvalidSampler)
+        )
+    };
+    reject(SamplerParams {
+        min_lod: 2.,
+        max_lod: 1.,
+        ..Default::default()
+    });
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        reject(SamplerParams {
+            min_lod: bad,
+            ..Default::default()
+        });
+        reject(SamplerParams {
+            max_lod: bad,
+            ..Default::default()
+        });
+        reject(SamplerParams {
+            bias: bad,
+            ..Default::default()
+        });
+        for i in 0..4 {
+            let mut p = SamplerParams::default();
+            p.border[i] = bad;
+            reject(p);
+        }
+    }
+}
+
 #[test]
 fn tiled_non_square_mip_chain_and_wrapping() {
     let l0 = Surface {

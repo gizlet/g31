@@ -35,6 +35,7 @@ pub enum Error {
     InvalidExtent,
     InvalidStride,
     InvalidSamples,
+    InvalidSampler,
     InvalidTarget,
     InvalidTiler,
     InvalidScratch,

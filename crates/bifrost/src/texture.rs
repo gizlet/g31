@@ -5,6 +5,8 @@ use crate::{Error, Surface, double, end, word};
 
 pub const MAX_MIPS: usize = 15;
 pub const TEXTURE_BYTES: usize = 64 + MAX_MIPS * 16;
+/// Supported sampler bias, applied in both directions before LOD selection.
+pub const MAX_LOD_BIAS: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -19,6 +21,7 @@ pub enum Format {
 pub enum Wrap {
     Repeat = 8,
     Clamp = 9,
+    Border = 11,
     Mirrored = 12,
 }
 
@@ -34,6 +37,41 @@ pub struct Sampler {
     pub mag: Filter,
     pub mip: Option<Filter>,
     pub wrap: [Wrap; 2],
+}
+
+/// Extra state of a normalized sampler. LOD zero refers to the first
+/// visible level. Border values are in the logical RGBA coordinate order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplerParams {
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub bias: f32,
+    pub border: [f32; 4],
+}
+
+impl Default for SamplerParams {
+    fn default() -> Self {
+        Self {
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        }
+    }
+}
+
+impl SamplerParams {
+    pub fn validate(self) -> Result<(), Error> {
+        if self.min_lod > self.max_lod
+            || !self.min_lod.is_finite()
+            || !self.max_lod.is_finite()
+            || !self.bias.is_finite()
+            || !self.border.into_iter().all(f32::is_finite)
+        {
+            return Err(Error::InvalidSampler);
+        }
+        Ok(())
+    }
 }
 
 impl Sampler {
@@ -76,6 +114,16 @@ impl Texture2D<'_> {
     /// gpu points to the texture header. Bind gpu+32 as the sampler table.
     /// The hardware interprets each level independently at its own pitch.
     pub fn encode(&self, gpu: u64, sampler: Sampler) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_with_params(gpu, sampler, SamplerParams::default())
+    }
+
+    pub fn encode_with_params(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        params.validate()?;
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
         let [w, h] = self.size;
         if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
@@ -123,8 +171,25 @@ impl Texture2D<'_> {
         word(&mut image, 12, max_level << 24);
         double(&mut image, 16, gpu + 64);
         word(&mut image, 32, sampler.first_word());
+        // V7 Sampler: two unsigned 5.8 values, separated by the compare
+        // function, followed by signed 8.8 bias. Round ties away from zero.
         if sampler.mip.is_some() {
-            word(&mut image, 36, max_level << 24);
+            let lod = |v: f32| (v.clamp(0.0, max_level as f32) * 256.0).round() as u32;
+            word(
+                &mut image,
+                36,
+                lod(params.min_lod) | lod(params.max_lod) << 16,
+            );
+        }
+        let bias = (params.bias.clamp(-MAX_LOD_BIAS, MAX_LOD_BIAS) * 256.0).round() as i16;
+        word(&mut image, 40, u32::from(bias as u16));
+        if sampler.wrap.contains(&Wrap::Border) {
+            // Linear and U-tiled textures use the hardware component order
+            // in the format and an identity post-swizzle. The sampler takes
+            // logical channels, even when the pixel bytes are stored BGRA.
+            for (i, channel) in params.border.into_iter().enumerate() {
+                word(&mut image, 48 + 4 * i, channel.clamp(0.0, 1.0).to_bits());
+            }
         }
         Ok(image)
     }
