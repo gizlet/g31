@@ -7,6 +7,8 @@
 //! disable. Keep the GPU fence and any other consumers' references separately.
 
 use super::{drm, invalid, next_id, unsupported};
+mod snapshot;
+pub use snapshot::{Output, Snapshot};
 use std::{io, os::fd::BorrowedFd};
 
 const FLIP_COMPLETE: u32 = 2;

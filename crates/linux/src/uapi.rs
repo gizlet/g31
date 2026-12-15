@@ -104,6 +104,37 @@ pub const SYNC_IMPORT: Request<SyncHandle> = Request::new(RW, DRM, 0xc2);
 pub const SYNC_WAIT: Request<SyncWait> = Request::new(RW, DRM, 0xc3);
 pub const FILE_INFO: Request<FileInfo> = Request::new(RW, b'>', 4);
 
+layout!(Resources,64,{fb_ptr:u64,crtc_ptr:u64,connector_ptr:u64,encoder_ptr:u64,
+fb_count:u32,crtc_count:u32,connector_count:u32,encoder_count:u32,min_width:u32,max_width:u32,min_height:u32,max_height:u32});
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(C)]
+pub(crate) struct Mode {
+    pub clock: u32,
+    pub hdisplay: u16,
+    pub hsync_start: u16,
+    pub hsync_end: u16,
+    pub htotal: u16,
+    pub hskew: u16,
+    pub vdisplay: u16,
+    pub vsync_start: u16,
+    pub vsync_end: u16,
+    pub vtotal: u16,
+    pub vscan: u16,
+    pub vrefresh: u32,
+    pub flags: u32,
+    pub kind: u32,
+    pub name: [u8; 32],
+}
+layout!(Crtc,104,{connectors:u64,count:u32,crtc:u32,fb:u32,x:u32,y:u32,gamma:u32,valid:u32,mode:Mode});
+layout!(Encoder,20,{id:u32,kind:u32,crtc:u32,possible:u32,clones:u32});
+layout!(Connector,80,{encoders:u64,modes:u64,props:u64,values:u64,mode_count:u32,prop_count:u32,encoder_count:u32,
+encoder:u32,id:u32,kind:u32,kind_index:u32,status:u32,mm_width:u32,mm_height:u32,subpixel:u32,pad:u32});
+pub const GET_RESOURCES: Request<Resources> = Request::new(RW, DRM, 0xa0);
+pub const GET_CRTC: Request<Crtc> = Request::new(RW, DRM, 0xa1);
+pub const SET_CRTC: Request<Crtc> = Request::new(RW, DRM, 0xa2);
+pub const GET_ENCODER: Request<Encoder> = Request::new(RW, DRM, 0xa6);
+pub const GET_CONNECTOR: Request<Connector> = Request::new(RW, DRM, 0xa7);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +144,14 @@ mod tests {
     #[test]
     fn linux_lp64_commands() {
         assert_eq!(VERSION.0, 0xc0406400);
+        assert_eq!(GET_RESOURCES.0, 0xc04064a0);
+        assert_eq!(GET_CRTC.0, 0xc06864a1);
+        assert_eq!(SET_CRTC.0, 0xc06864a2);
+        assert_eq!(GET_ENCODER.0, 0xc01464a6);
+        assert_eq!(GET_CONNECTOR.0, 0xc05064a7);
+        assert_eq!(size_of::<Mode>(), 68);
+        assert_eq!(offset_of!(Crtc, mode), 36);
+        assert_eq!(offset_of!(Connector, id), 48);
         assert_eq!(PAGE_FLIP.0, 0xc01864b0);
         assert_eq!(offset_of!(PageFlip, user_data), 16);
         assert_eq!(GET_CAP.0, 0xc010640c);
