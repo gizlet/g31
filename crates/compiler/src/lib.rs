@@ -3,6 +3,7 @@
 //! Floating-point and integer source types are never implicitly converted.
 #![forbid(unsafe_code)]
 pub mod address;
+pub mod ballot;
 pub mod geometry;
 pub mod glsl;
 pub mod polygon;

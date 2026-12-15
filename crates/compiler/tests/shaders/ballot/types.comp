@@ -1,0 +1,29 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_subgroup_extended_types_int8 : require
+#extension GL_EXT_shader_subgroup_extended_types_int16 : require
+#extension GL_EXT_shader_subgroup_extended_types_int64 : require
+#extension GL_EXT_shader_subgroup_extended_types_float16 : require
+layout(local_size_x=8) in;
+struct Row { uint value[8]; uint reserved[8]; };
+layout(set=0,binding=0,std430) writeonly buffer Output { Row rows[]; } outp;
+layout(push_constant,std430) uniform Args { uint source; } arg;
+void main() {
+   uint x=gl_GlobalInvocationID.x;
+   uint id=arg.source;
+   u8vec4 a=unpack8(x ^ 0xff00807fu);
+   u16vec2 b=unpack16(x ^ 0x9876ffffu);
+   f16vec2 c=unpackFloat2x16(x ^ 0x80007e01u);
+   uint64_t d=pack64(uvec2(x ^ 0x80000000u, x ^ 0x60000007u));
+   outp.rows[x].value[0]=pack32(subgroupBroadcast(a,id));
+   outp.rows[x].value[1]=pack32(subgroupBroadcast(b,id));
+   outp.rows[x].value[2]=packFloat2x16(subgroupBroadcast(c,id));
+   uvec2 e=unpack32(subgroupBroadcast(d,id));
+   outp.rows[x].value[3]=e.x;
+   outp.rows[x].value[4]=e.y;
+   outp.rows[x].value[5]=pack32(subgroupBroadcastFirst(a));
+   outp.rows[x].value[6]=pack32(subgroupBroadcastFirst(b));
+   outp.rows[x].value[7]=packFloat2x16(subgroupBroadcastFirst(c));
+}

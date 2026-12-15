@@ -418,3 +418,10 @@ spirv-val --target-env vulkan1.1 subgroup-id-legacy.spv
 spirv-val --target-env vulkan1.2 subgroup-barrier.spv
 spirv-val --target-env vulkan1.2 subgroup-vmm.spv
 ```
+
+## Subgroup ballot and broadcast
+
+The [ballot fixture matrix](ballot/README.md) documents the source operand,
+specialization, required features, record layout and reproduction commands
+for each raw and optimized module. The nonuniform cases are compiler
+negatives only.

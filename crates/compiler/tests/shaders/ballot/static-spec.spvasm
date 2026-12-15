@@ -1,0 +1,182 @@
+; SPIR-V
+; Version: 1.3
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 156
+; Schema: 0
+               OpCapability Shader
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformBallot
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %4 "main" %11 %17 %126 %132 %138 %144 %150
+               OpExecutionMode %4 LocalSize 8 1 1
+               OpDecorate %200 SpecId 29
+               OpDecorate %11 BuiltIn GlobalInvocationId
+               OpDecorate %17 RelaxedPrecision
+               OpDecorate %17 BuiltIn SubgroupLocalInvocationId
+               OpDecorate %18 RelaxedPrecision
+               OpDecorate %26 Block
+               OpMemberDecorate %26 0 Offset 4
+               OpDecorate %46 ArrayStride 4
+               OpDecorate %48 ArrayStride 4
+               OpMemberDecorate %49 0 Offset 0
+               OpMemberDecorate %49 1 Offset 4
+               OpMemberDecorate %49 2 Offset 8
+               OpMemberDecorate %49 3 Offset 12
+               OpMemberDecorate %49 4 Offset 28
+               OpMemberDecorate %49 5 Offset 32
+               OpMemberDecorate %49 6 Offset 36
+               OpMemberDecorate %49 7 Offset 40
+               OpMemberDecorate %49 8 Offset 44
+               OpMemberDecorate %49 9 Offset 48
+               OpMemberDecorate %49 10 Offset 52
+               OpMemberDecorate %49 11 Offset 56
+               OpMemberDecorate %49 12 Offset 60
+               OpMemberDecorate %49 13 Offset 64
+               OpMemberDecorate %49 14 Offset 68
+               OpMemberDecorate %49 15 Offset 72
+               OpMemberDecorate %49 16 Offset 76
+               OpDecorate %50 ArrayStride 128
+               OpDecorate %51 Block
+               OpMemberDecorate %51 0 NonReadable
+               OpMemberDecorate %51 0 Offset 0
+               OpDecorate %53 NonReadable
+               OpDecorate %53 Binding 0
+               OpDecorate %53 DescriptorSet 0
+               OpDecorate %126 BuiltIn SubgroupEqMask
+               OpDecorate %132 BuiltIn SubgroupLtMask
+               OpDecorate %138 BuiltIn SubgroupLeMask
+               OpDecorate %144 BuiltIn SubgroupGeMask
+               OpDecorate %150 BuiltIn SubgroupGtMask
+               OpDecorate %155 BuiltIn WorkgroupSize
+          %2 = OpTypeVoid
+          %3 = OpTypeFunction %2
+          %6 = OpTypeInt 32 0
+          %9 = OpTypeVector %6 3
+         %10 = OpTypePointer Input %9
+         %11 = OpVariable %10 Input
+         %12 = OpConstant %6 0
+         %13 = OpTypePointer Input %6
+         %17 = OpVariable %13 Input
+         %21 = OpConstant %6 2882338816
+         %23 = OpTypeBool
+         %26 = OpTypeStruct %6
+         %27 = OpTypePointer PushConstant %26
+         %28 = OpVariable %27 PushConstant
+         %29 = OpTypeInt 32 1
+         %30 = OpConstant %29 1
+         %31 = OpTypePointer PushConstant %6
+         %36 = OpConstant %6 1
+         %39 = OpTypeVector %6 4
+         %43 = OpConstant %6 3
+         %45 = OpConstant %6 4
+         %46 = OpTypeArray %6 %45
+         %47 = OpConstant %6 13
+         %48 = OpTypeArray %6 %47
+         %49 = OpTypeStruct %6 %6 %6 %46 %6 %6 %6 %6 %6 %6 %6 %6 %6 %6 %6 %6 %48
+         %50 = OpTypeRuntimeArray %49
+         %51 = OpTypeStruct %50
+         %52 = OpTypePointer StorageBuffer %51
+         %53 = OpVariable %52 StorageBuffer
+         %54 = OpConstant %29 0
+         %57 = OpTypePointer StorageBuffer %6
+         %64 = OpConstant %29 2
+         %69 = OpConstant %29 3
+         %87 = OpConstant %29 4
+         %93 = OpConstant %29 5
+         %99 = OpConstant %29 6
+        %104 = OpConstant %29 7
+        %109 = OpConstant %29 8
+        %114 = OpConstant %29 9
+        %119 = OpConstant %29 10
+        %124 = OpConstant %29 11
+        %125 = OpTypePointer Input %39
+        %126 = OpVariable %125 Input
+        %131 = OpConstant %29 12
+        %132 = OpVariable %125 Input
+        %137 = OpConstant %29 13
+        %138 = OpVariable %125 Input
+        %143 = OpConstant %29 14
+        %144 = OpVariable %125 Input
+        %149 = OpConstant %29 15
+        %150 = OpVariable %125 Input
+        %154 = OpConstant %6 8
+        %155 = OpConstantComposite %9 %154 %36 %36
+        %200 = OpSpecConstant %6 1
+          %4 = OpFunction %2 None %3
+          %5 = OpLabel
+         %14 = OpAccessChain %13 %11 %12
+         %15 = OpLoad %6 %14
+         %18 = OpLoad %6 %17
+         %22 = OpBitwiseXor %6 %15 %21
+         %32 = OpAccessChain %31 %28 %12
+         %33 = OpLoad %6 %32
+         %35 = OpShiftRightLogical %6 %33 %18
+         %37 = OpBitwiseAnd %6 %35 %36
+         %38 = OpINotEqual %23 %37 %12
+         %44 = OpGroupNonUniformBallot %39 %43 %38
+         %58 = OpAccessChain %57 %53 %54 %15 %54
+               OpStore %58 %18
+         %61 = OpGroupNonUniformBroadcast %6 %43 %22 %200
+         %62 = OpAccessChain %57 %53 %54 %15 %30
+               OpStore %62 %61
+         %66 = OpGroupNonUniformBroadcastFirst %6 %43 %22
+         %67 = OpAccessChain %57 %53 %54 %15 %64
+               OpStore %67 %66
+         %71 = OpCompositeExtract %6 %44 0
+         %72 = OpAccessChain %57 %53 %54 %15 %69 %54
+               OpStore %72 %71
+         %75 = OpCompositeExtract %6 %44 1
+         %76 = OpAccessChain %57 %53 %54 %15 %69 %30
+               OpStore %76 %75
+         %80 = OpCompositeExtract %6 %44 2
+         %81 = OpAccessChain %57 %53 %54 %15 %69 %64
+               OpStore %81 %80
+         %84 = OpCompositeExtract %6 %44 3
+         %85 = OpAccessChain %57 %53 %54 %15 %69 %69
+               OpStore %85 %84
+         %89 = OpGroupNonUniformInverseBallot %23 %43 %44
+         %90 = OpSelect %6 %89 %36 %12
+         %91 = OpAccessChain %57 %53 %54 %15 %87
+               OpStore %91 %90
+         %95 = OpGroupNonUniformBallotBitExtract %23 %43 %44 %200
+         %96 = OpSelect %6 %95 %36 %12
+         %97 = OpAccessChain %57 %53 %54 %15 %93
+               OpStore %97 %96
+        %101 = OpGroupNonUniformBallotBitCount %6 %43 Reduce %44
+        %102 = OpAccessChain %57 %53 %54 %15 %99
+               OpStore %102 %101
+        %106 = OpGroupNonUniformBallotBitCount %6 %43 InclusiveScan %44
+        %107 = OpAccessChain %57 %53 %54 %15 %104
+               OpStore %107 %106
+        %111 = OpGroupNonUniformBallotBitCount %6 %43 ExclusiveScan %44
+        %112 = OpAccessChain %57 %53 %54 %15 %109
+               OpStore %112 %111
+        %116 = OpGroupNonUniformBallotFindLSB %6 %43 %44
+        %117 = OpAccessChain %57 %53 %54 %15 %114
+               OpStore %117 %116
+        %121 = OpGroupNonUniformBallotFindMSB %6 %43 %44
+        %122 = OpAccessChain %57 %53 %54 %15 %119
+               OpStore %122 %121
+        %127 = OpAccessChain %13 %126 %12
+        %128 = OpLoad %6 %127
+        %129 = OpAccessChain %57 %53 %54 %15 %124
+               OpStore %129 %128
+        %133 = OpAccessChain %13 %132 %12
+        %134 = OpLoad %6 %133
+        %135 = OpAccessChain %57 %53 %54 %15 %131
+               OpStore %135 %134
+        %139 = OpAccessChain %13 %138 %12
+        %140 = OpLoad %6 %139
+        %141 = OpAccessChain %57 %53 %54 %15 %137
+               OpStore %141 %140
+        %145 = OpAccessChain %13 %144 %12
+        %146 = OpLoad %6 %145
+        %147 = OpAccessChain %57 %53 %54 %15 %143
+               OpStore %147 %146
+        %151 = OpAccessChain %13 %150 %12
+        %152 = OpLoad %6 %151
+        %153 = OpAccessChain %57 %53 %54 %15 %149
+               OpStore %153 %152
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,39 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x=8, local_size_x_id=5) in;
+struct Row {
+    uint lane, chosen, first;
+    uint bits[4];
+    uint inv, extract, total, incl, excl, low, high;
+    uint eq, lt, le, ge, gt;
+    uint guards[13];
+};
+layout(set=0,binding=0,std430) writeonly buffer Output { Row rows[]; } outp;
+layout(push_constant,std430) uniform Args { uint source, predicate; } arg;
+void main() {
+   uint x=gl_GlobalInvocationID.x, lane=gl_SubgroupInvocationID;
+   uint source=arg.source;
+   uint payload=x ^ 0xabcd0000u;
+   bool test=((arg.predicate>>lane)&1u)!=0u;
+   uvec4 vote=subgroupBallot(test);
+   outp.rows[x].lane=lane;
+   outp.rows[x].chosen=subgroupBroadcast(payload,source);
+   outp.rows[x].first=subgroupBroadcastFirst(payload);
+   outp.rows[x].bits[0]=vote.x;
+   outp.rows[x].bits[1]=vote.y;
+   outp.rows[x].bits[2]=vote.z;
+   outp.rows[x].bits[3]=vote.w;
+   outp.rows[x].inv=uint(subgroupInverseBallot(vote));
+   outp.rows[x].extract=uint(subgroupBallotBitExtract(vote,source));
+   outp.rows[x].total=subgroupBallotBitCount(vote);
+   outp.rows[x].incl=subgroupBallotInclusiveBitCount(vote);
+   outp.rows[x].excl=subgroupBallotExclusiveBitCount(vote);
+   outp.rows[x].low=subgroupBallotFindLSB(vote);
+   outp.rows[x].high=subgroupBallotFindMSB(vote);
+   outp.rows[x].eq=gl_SubgroupEqMask.x;
+   outp.rows[x].lt=gl_SubgroupLtMask.x;
+   outp.rows[x].le=gl_SubgroupLeMask.x;
+   outp.rows[x].ge=gl_SubgroupGeMask.x;
+   outp.rows[x].gt=gl_SubgroupGtMask.x;
+}

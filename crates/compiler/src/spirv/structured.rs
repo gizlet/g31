@@ -16,6 +16,7 @@ pub(crate) enum Model {
     Physical,
     Logical,
     Subgroup,
+    Ballot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub(crate) enum Type<'a> {
     Uint,
     Int,
     Bool,
+    Unsigned(u32),
+    Half,
+    Packed(u32, u32),
+    Fixed(u32, u32),
     Vector(u32),
     Array(u32),
     Struct(&'a [u32]),
@@ -49,22 +54,24 @@ pub(crate) enum Def<'a, V, P> {
 struct Decoration {
     block: bool,
     builtin: Option<u32>,
-    stride: bool,
+    stride: Option<u32>,
     spec: Option<u32>,
     set: Option<u32>,
     binding: Option<u32>,
-    offset: [Option<u32>; 8],
+    // Offset + 1 keeps an absent entry distinct from byte zero while
+    // retaining one word per member. Offsets are required to be aligned.
+    offset: [Option<std::num::NonZeroU32>; 17],
     relaxed: bool,
     non_readable: bool,
-    read_only: u8,
-    write_only: u8,
+    read_only: u32,
+    write_only: u32,
 }
 #[derive(Clone, Copy)]
 struct Id<'a, V, P> {
     def: Def<'a, V, P>,
     decor: Decoration,
     named: bool,
-    members: u8,
+    members: u32,
 }
 pub(crate) struct Parser<'a, V, P> {
     ids: Vec<Id<'a, V, P>>,
@@ -75,7 +82,9 @@ pub(crate) struct Parser<'a, V, P> {
     pub(crate) push: Option<u32>,
     pub(crate) input: Option<u32>,
     pub(crate) storage: Option<u32>,
-    subgroup: [Option<u32>; 4],
+    subgroup: [Option<u32>; 9],
+    pub(crate) scalar_caps: u8,
+    pub(crate) size_id: bool,
     pub(crate) device_scope: bool,
     pub(crate) vulkan_memory: bool,
     model: Model,
@@ -133,12 +142,38 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
     }
     pub(crate) fn store_local(&mut self, id: u32, ptr: u32, value: u32) -> Option<()> {
         let v = self.value(value, self.pointer(ptr, FUNCTION)?)?;
-        self.ids.get_mut(id as usize)?.def = Def::Local(ptr, Some(v));
+        self.assign_local(id, v)
+    }
+    pub(crate) fn assign_local(&mut self, id: u32, v: V) -> Option<()> {
+        let Def::Local(_, slot) = &mut self.ids.get_mut(id as usize)?.def else {
+            return None;
+        };
+        *slot = Some(v);
         Some(())
     }
     pub(crate) fn descriptor(&self, id: u32) -> Option<(u32, u32)> {
         let d = self.ids.get(id as usize)?.decor;
         Some((d.set?, d.binding?))
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.code[1]
+    }
+    pub(crate) fn stride(&self, id: u32) -> Option<u32> {
+        self.ids.get(id as usize)?.decor.stride
+    }
+    pub(crate) fn field_offset(&self, id: u32, index: usize) -> Option<u32> {
+        self.ids
+            .get(id as usize)?
+            .decor
+            .offset
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|offset| offset.get() - 1)
+    }
+    pub(crate) fn builtin(&self, id: u32) -> Option<u32> {
+        self.ids.get(id as usize)?.decor.builtin
     }
 
     fn parse(&mut self, name: &str, specs: &[[u32; 2]]) -> Option<u32> {
@@ -150,6 +185,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         const VULKAN: u8 = 4;
         const DEVICE: u8 = 8;
         const BASIC: u8 = 16;
+        const BALLOT: u8 = 32;
         let mut capabilities = 0;
         while self.peek()? == 17 {
             let (_, [cap]) = self.next()? else {
@@ -158,9 +194,18 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             let bit = match *cap {
                 1 => SHADER,
                 5347 if self.model == Model::Physical => ADDRESS,
-                5345 => VULKAN,
-                5346 if self.model != Model::Subgroup => DEVICE,
-                61 if self.model == Model::Subgroup => BASIC,
+                5345 if self.model != Model::Ballot => VULKAN,
+                5346 if matches!(self.model, Model::Physical | Model::Logical) => DEVICE,
+                61 if matches!(self.model, Model::Subgroup | Model::Ballot) => BASIC,
+                64 if self.model == Model::Ballot => BALLOT,
+                w @ (9 | 11 | 22 | 39) if self.model == Model::Ballot => {
+                    let flag = 1 << [39, 22, 9, 11].iter().position(|&k| k == w)?;
+                    if self.scalar_caps & flag != 0 {
+                        return None;
+                    }
+                    self.scalar_caps |= flag;
+                    continue;
+                }
                 _ => return None,
             };
             if capabilities & bit != 0 {
@@ -173,6 +218,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 Model::Physical => ADDRESS,
                 Model::Logical => VULKAN,
                 Model::Subgroup => BASIC,
+                Model::Ballot => BASIC | BALLOT,
             };
         self.device_scope = capabilities & DEVICE != 0;
         self.vulkan_memory = capabilities & VULKAN != 0;
@@ -249,7 +295,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             return None;
         }
         self.define(*id, Def::Function)?;
-        let local = if mode == 331 {
+        self.size_id = mode == 331;
+        let local = if self.size_id {
             [
                 self.integer(*x, true)?,
                 self.integer(*y, true)?,
@@ -260,9 +307,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         };
         // With the legacy GLSL specialization form a decorated
         // WorkgroupSize composite takes precedence over literal LocalSize.
-        // Only the subgroup dialect accepts this fallback. Other kernels
-        // retain their existing, stricter dimensions proof.
-        let effective = if self.model == Model::Subgroup && mode == 16 {
+        // Both subgroup dialects support this form. Other kernels retain
+        // their existing, stricter dimensions proof.
+        let effective = if matches!(self.model, Model::Subgroup | Model::Ballot) && mode == 16 {
             self.ids
                 .iter()
                 .find_map(|id| match id.def {
@@ -301,7 +348,11 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             let (_, [ptr, id, FUNCTION]) = self.next()? else {
                 return None;
             };
-            if self.ty(self.pointer(*ptr, FUNCTION)?)? != Type::Uint {
+            let ty = self.ty(self.pointer(*ptr, FUNCTION)?)?;
+            if ty != Type::Uint
+                && !(self.model == Model::Ballot
+                    && matches!(ty, Type::Bool | Type::Packed(..) | Type::Unsigned(64)))
+            {
                 return None;
             }
             self.define(*id, Def::Local(*ptr, None))?;
@@ -344,7 +395,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         );
         let mut parser = Self {
             storage: None,
-            subgroup: [None; 4],
+            subgroup: [None; 9],
+            scalar_caps: 0,
+            size_id: false,
             device_scope: false,
             vulkan_memory: false,
             model,

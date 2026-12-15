@@ -12,7 +12,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 self.ids.get_mut(*id as usize)?.named = true;
                 text
             }
-            (6, [id, member, text @ ..]) if *id != 0 && *member < 8 => {
+            (6, [id, member, text @ ..]) if *id != 0 && *member < 17 => {
                 self.ids.get_mut(*id as usize)?.members |= 1 << member;
                 text
             }
@@ -35,18 +35,27 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         }
         let d = &mut self.ids.get_mut(id as usize)?.decor;
         match (op, tail) {
-            (71, [0]) if self.model == Model::Subgroup && !d.relaxed => d.relaxed = true,
-            (71, [25]) if self.model == Model::Subgroup && !d.non_readable => d.non_readable = true,
+            (71, [0]) if matches!(self.model, Model::Subgroup | Model::Ballot) && !d.relaxed => {
+                d.relaxed = true
+            }
+            (71, [25])
+                if matches!(self.model, Model::Subgroup | Model::Ballot) && !d.non_readable =>
+            {
+                d.non_readable = true
+            }
             (71, [1, key]) if d.spec.is_none() => d.spec = Some(*key),
             (71, [2]) if !d.block => d.block = true,
             (71, [6, stride])
-                if !d.stride
+                if d.stride.is_none()
                     && matches!(
                         (self.model, *stride),
-                        (Model::Physical, 4) | (Model::Logical, 16) | (Model::Subgroup, 32)
+                        (Model::Physical, 4)
+                            | (Model::Logical, 16)
+                            | (Model::Subgroup, 32)
+                            | (Model::Ballot, 4 | 64 | 128)
                     ) =>
             {
-                d.stride = true
+                d.stride = Some(*stride)
             }
             (71, [33, binding]) if self.model != Model::Physical && d.binding.is_none() => {
                 d.binding = Some(*binding)
@@ -59,13 +68,23 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             {
                 d.builtin = Some(*b)
             }
+            (71, [11, b @ (41 | 4416..=4420)])
+                if self.model == Model::Ballot && d.builtin.is_none() =>
+            {
+                d.builtin = Some(*b)
+            }
             (71, [11, b @ (25 | 28)]) if d.builtin.is_none() => d.builtin = Some(*b),
-            (72, [i, 35, offset]) if *i < 8 && offset.is_multiple_of(4) => {
-                if d.offset[*i as usize].replace(*offset).is_some() {
+            (72, [i, 35, offset]) if *i < 17 && offset.is_multiple_of(4) => {
+                let encoded = std::num::NonZeroU32::new(offset.checked_add(1)?)?;
+                if d.offset[*i as usize].replace(encoded).is_some() {
                     return None;
                 }
             }
-            (72, [0, 25]) if self.model == Model::Subgroup && d.write_only == 0 => d.write_only = 1,
+            (72, [0, 25])
+                if matches!(self.model, Model::Subgroup | Model::Ballot) && d.write_only == 0 =>
+            {
+                d.write_only = 1
+            }
             (72, [i, kind @ (24 | 25)]) if *i < 4 && self.model == Model::Physical => {
                 let bit = 1 << i;
                 if (d.read_only | d.write_only) & bit != 0 {
@@ -86,10 +105,43 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         use Type::*;
         let (id, ty) = match (op, args) {
             (19, [id]) => (*id, Void),
-            (20, [id]) if self.model == Model::Subgroup => (*id, Bool),
+            (20, [id]) if matches!(self.model, Model::Subgroup | Model::Ballot) => (*id, Bool),
+            (21, [id, w @ (8 | 16 | 64), 0]) if self.model == Model::Ballot => {
+                let bit = match *w {
+                    8 => 1,
+                    16 => 2,
+                    _ => 8,
+                };
+                if self.scalar_caps & bit == 0 {
+                    return None;
+                }
+                (*id, Unsigned(*w))
+            }
+            (22, [id, 16]) if self.model == Model::Ballot && self.scalar_caps & 4 != 0 => {
+                (*id, Half)
+            }
             (21, [id, 32, 0]) => (*id, Uint),
             (21, [id, 32, 1]) => (*id, Int),
             (23, [id, t, 3]) if self.ty(*t)? == Uint => (*id, Vector(*t)),
+            (23, [id, t, n])
+                if self.model == Model::Ballot
+                    && matches!(
+                        (self.ty(*t)?, *n),
+                        (Uint, 2 | 4) | (Half | Unsigned(16), 2) | (Unsigned(8), 4)
+                    ) =>
+            {
+                (*id, Packed(*t, *n))
+            }
+            (28, [id, t, len]) if self.model == Model::Ballot && self.ty(*t)? == Uint => {
+                let n = self.integer(*len, false)?;
+                if !matches!(n, 4 | 8 | 13) {
+                    return None;
+                }
+                (*id, Fixed(*t, n))
+            }
+            (29, [id, t]) if self.model == Model::Ballot && matches!(self.ty(*t)?, Struct(_)) => {
+                (*id, Array(*t))
+            }
             (29, [id, t])
                 if matches!(
                     (self.model, self.ty(*t)?),
@@ -102,12 +154,14 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             }
             (30, [id, fields @ ..])
                 if (1..=4).contains(&fields.len())
-                    || self.model == Model::Subgroup && fields.len() == 8 =>
+                    || self.model == Model::Subgroup && fields.len() == 8
+                    || self.model == Model::Ballot && fields.len() == 17 =>
             {
                 for &field in fields {
                     if !matches!(
                         self.def(field)?,
-                        Def::Forward | Def::Type(Uint | Array(_) | Pointer(PHYSICAL, _))
+                        Def::Forward
+                            | Def::Type(Uint | Array(_) | Fixed(..) | Pointer(PHYSICAL, _))
                     ) {
                         return None;
                     }
@@ -121,6 +175,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     (PUSH, Pointer(PHYSICAL, _))
                     | (PHYSICAL, Uint | Struct(_) | Pointer(PHYSICAL, _))
                         if self.model == Model::Physical => {}
+                    (INPUT, Packed(_, 4)) | (FUNCTION, Packed(..) | Bool | Unsigned(64))
+                        if self.model == Model::Ballot => {}
                     (STORAGE, Uint | Struct(_)) if self.model != Model::Physical => (),
                     _ => return None,
                 }
@@ -177,6 +233,16 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     (PUSH, Struct(_)) if self.model != Model::Subgroup => &mut self.push,
                     (INPUT, Vector(_)) => &mut self.input,
                     (STORAGE, Struct(_)) if self.model != Model::Physical => &mut self.storage,
+                    (INPUT, Uint) if self.model == Model::Ballot && self.builtin(*id)? == 41 => {
+                        &mut self.subgroup[3]
+                    }
+                    (INPUT, Packed(t, 4)) if self.model == Model::Ballot && self.ty(t)? == Uint => {
+                        let b = self.builtin(*id)?;
+                        let k = [4416, 4420, 4419, 4417, 4418]
+                            .iter()
+                            .position(|&a| a == b)?;
+                        &mut self.subgroup[4 + k]
+                    }
                     (INPUT, Uint) if self.model == Model::Subgroup => {
                         let builtin = self.ids.get(*id as usize)?.decor.builtin?;
                         let field = [36, 38, 40, 41].iter().position(|&n| n == builtin)?;
@@ -192,7 +258,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             _ => return None,
         };
         // Only aggregates may be redeclared with identical structure.
-        if !matches!(ty, Struct(_) | Array(_)) && self.ids.iter().any(|v| v.def == Def::Type(ty)) {
+        if !matches!(ty, Struct(_) | Array(_) | Fixed(..))
+            && self.ids.iter().any(|v| v.def == Def::Type(ty))
+        {
             return None;
         }
         self.define(id, Def::Type(ty))
@@ -216,7 +284,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     d.relaxed = false;
                 }
                 Def::Global(_) if self.storage == Some(index as u32) => {
-                    if self.model == Model::Subgroup {
+                    if matches!(self.model, Model::Subgroup | Model::Ballot) {
                         if !d.non_readable {
                             return None;
                         }
@@ -233,13 +301,16 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     group = true;
                     d.builtin = None;
                 }
-                Def::Type(Type::Array(_)) if d.stride => d.stride = false,
+                Def::Type(Type::Array(_)) if d.stride.is_some() => d.stride = None,
+                Def::Type(Type::Fixed(..)) if d.stride == Some(4) => d.stride = None,
+                Def::Type(Type::Fixed(..)) => return None,
                 Def::Type(Type::Array(_)) => return None,
                 Def::Type(Type::Struct(fields)) => {
                     let nested = matches!(
                         (self.model, fields.len()),
                         (Model::Logical, 4) | (Model::Subgroup, 8)
-                    );
+                    ) || self.model == Model::Ballot
+                        && (fields.len() == 17 || matches!(self.ty(fields[0])?, Type::Fixed(..)));
                     if d.block == nested {
                         return None;
                     }
@@ -274,13 +345,13 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             return None;
         };
         let d = self.ids.get(ty as usize)?.decor;
-        if d.read_only != read
-            || d.write_only != write
+        if d.read_only != u32::from(read)
+            || d.write_only != u32::from(write)
             || fields.len() != layout.len()
             || layout
                 .iter()
                 .enumerate()
-                .any(|(i, &n)| d.offset[i] != Some(n))
+                .any(|(i, &n)| self.field_offset(ty, i) != Some(n))
         {
             return None;
         }
