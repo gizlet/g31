@@ -111,6 +111,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
         [cmd] if cmd == "probe-sdk" => package::sdk::probe(),
         [cmd] if cmd == "probe-vk-reference" => accept::reference(),
+        [cmd] if cmd == "probe-wsi" => accept::wsi(),
+        [cmd] if cmd == "probe-wayland-wire" => accept::wayland_wire(),
         [cmd] if cmd == "probe-glx" => probe_glx(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {

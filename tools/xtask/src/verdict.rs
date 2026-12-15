@@ -261,6 +261,7 @@ impl Candidate {
             "runtime/share/glvnd/egl_vendor.d/50_g31.json",
             "runtime/share/vulkan/icd.d/g31_icd.json",
             "fixtures/bin/g31-probe",
+            "fixtures/src/vulkan-wsi.c",
         ] {
             ensure!(doc.files.contains_key(file), "missing payload {file}");
         }

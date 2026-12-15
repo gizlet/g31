@@ -69,8 +69,15 @@ Khronos validation layer on the test host.
 
 ```console
 cargo test --locked --offline -p g31-vulkan loader_vk04_submit -- --ignored
+cargo xtask probe-wsi
+cargo xtask probe-wayland-wire
 cargo xtask probe-vk-reference
 ```
+
+The [presentation checks](docs/vulkan.md#presentation) use an isolated
+test surface, private Wayland sockets and virtual X servers. The Wayland
+protocol fixtures require libwayland-client 1.23 or newer. The installed
+ICD exposes platform extensions only in explicit diagnostic mode.
 
 ## Code and measurements
 

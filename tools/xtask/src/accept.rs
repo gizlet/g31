@@ -36,39 +36,129 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
-    let result = Command::new("timeout")
+    let diagnostics = fixture(
+        "device::tests::draw::reference::software_draw_reference",
+        false,
+        Some(&manifest),
+    )?;
+    ensure!(
+        ["dynamic=false", "dynamic=true"]
+            .into_iter()
+            .all(|mode| diagnostics
+                .lines()
+                .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
+        "Vulkan validation and pixel checks did not finish in both rendering modes"
+    );
+    let presentation = fixture(
+        "device::tests::draw::reference::present::software_present_reference",
+        false,
+        Some(&manifest),
+    )?;
+    ensure!(
+        presentation.contains("XCB FIFO screen pixels verified"),
+        "no software swapchain readback"
+    );
+    Ok(())
+}
+
+// These Linux tests need their own loader or window server. Select named
+// tests explicitly: running all ignored tests would include real GPU work.
+fn fixture(test: &str, xvfb: bool, reference: Option<&Path>) -> Result<String> {
+    let mut cmd = Command::new("timeout");
+    cmd.arg("120");
+    if xvfb {
+        cmd.args([
+            "xvfb-run",
+            "-a",
+            "-s",
+            "-screen 0 128x96x24 -nolisten tcp -noreset",
+        ]);
+    }
+    if let Some(file) = reference {
+        cmd.env("G31_REFERENCE_LVP", file);
+    }
+    let result = cmd
         .args([
-            "120",
             "cargo",
             "test",
-            "--locked",
             "--offline",
+            "--locked",
             "-p",
             "g31-vulkan",
-            "device::tests::draw::reference::software_draw_reference",
+            test,
             "--",
             "--exact",
             "--ignored",
             "--nocapture",
+            "--test-threads=1",
         ])
-        .env("G31_REFERENCE_LVP", manifest)
         .env_remove("G31_REFERENCE_CHILD")
+        .env_remove("G31_WSI_TEST_CHILD")
         .env_remove("G31_DIAGNOSTIC")
         .env_remove("G31_RENDER_NODE")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("G31_TEST_XVFB", "1")
         .output()
-        .context("starting Vulkan CPU reference")?;
+        .with_context(|| format!("running {test}"))?;
+    let text = String::from_utf8_lossy(&result.stdout);
     let diagnostics = String::from_utf8_lossy(&result.stderr);
-    eprint!("{diagnostics}");
-    eprint!("{}", String::from_utf8_lossy(&result.stdout));
+    eprint!("{diagnostics}{text}");
     ensure!(
-        result.status.success()
-            && ["dynamic=false", "dynamic=true"]
-                .into_iter()
-                .all(|mode| diagnostics
-                    .lines()
-                    .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
-        "Vulkan validation and pixel checks did not finish in both rendering modes"
+        result.status.success() && text.contains("test result: ok. 1 passed; 0 failed"),
+        "fixture {test} did not pass"
     );
+    Ok(diagnostics.into_owned())
+}
+
+pub fn wsi() -> Result<()> {
+    ensure!(build::native(), "the WSI checks require Linux AArch64");
+    let dist = Path::new("dist").canonicalize()?;
+    let src = dist.join("fixtures/src/vulkan-wsi.c");
+    ensure!(
+        fs::read(&src)? == fs::read("crates/vulkan/tests/wsi_loader.c")?,
+        "unexpected Vulkan WSI probe source"
+    );
+    let exe = Path::new("target/wsi-loader");
+    run(Command::new("cc")
+        .args(["-Wall", "-Wextra", "-Werror", "-std=c11", "-I"])
+        .arg(dist.join("sdk/include"))
+        .arg(src)
+        .args(["-ldl", "-o"])
+        .arg(exe))?;
+    let lib = dist.join("runtime/lib");
+    run(Command::new("timeout")
+        .arg("30")
+        .arg(exe)
+        .arg(lib.join("libvulkan_g31.so"))
+        .env("LD_LIBRARY_PATH", &lib)
+        .env("LD_BIND_NOW", "1")
+        .env_remove("LD_PRELOAD")
+        .env_remove("G31_DIAGNOSTIC")
+        .env_remove("G31_RENDER_NODE")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET"))?;
+    fixture("device::swapchain::tests::loader_wsi06", false, None)?;
+    fixture(
+        "wsi::x11::present_queue::tests::xvfb_private_present_events_release_and_borrowed_display_lifetime",
+        true,
+        None,
+    )?;
+    Ok(())
+}
+pub fn wayland_wire() -> Result<()> {
+    ensure!(
+        build::native(),
+        "the Wayland protocol checks require Linux AArch64"
+    );
+    for test in [
+        "real_queue_orders_callbacks_release_and_retired_storage",
+        "new_surface_feedback_obsoletes_old_imports_without_losing_their_releases",
+    ] {
+        fixture(&format!("wsi::wayland::tests::wire::{test}"), false, None)?;
+    }
     Ok(())
 }
 
@@ -156,6 +246,12 @@ pub fn assess(command: &str) -> Result<Value> {
     if current && command != "bench" {
         if build::native() {
             failed |= !step(&mut steps, "system loaders", loaders);
+            failed |= !step(&mut steps, "Vulkan swapchain and X11 events", wsi);
+            if std::env::var_os("G31_TEST_WAYLAND_WIRE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                failed |= !step(&mut steps, "Wayland dma-buf protocol", wayland_wire);
+            }
             if std::env::var_os("G31_REFERENCE_LVP").is_some() {
                 failed |= !step(&mut steps, "Vulkan CPU reference", reference);
             }

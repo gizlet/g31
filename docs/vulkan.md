@@ -11,14 +11,18 @@ path. Loading an ICD through a Vulkan 1.3 loader does not qualify a device.
 | `cargo xtask registry` | Reads the locked Vulkan XML and checks the [feature inventory](../registry/vulkan-features.inc) against the C SDK field offsets | Checks structure layout |
 | `cargo test --locked --offline -p g31-vulkan` | Public function signatures, resource ownership, submission ordering, failure cases and command replay | No hardware commands |
 | `cargo test --locked --offline -p g31-vulkan loader_vk04_submit -- --ignored` | A Linux child loads libvulkan and the actual dispatch functions through direct driver loading. The recorder retains the shader compiler and captures transfer, compute and draw arguments at the last ABI boundary | No G31 pixels |
-| `cargo xtask probe-vk-reference` | A separate ARM64 Linux process selects Lavapipe and the Khronos validation layer. Traditional and dynamic rendering both run the [draw workload](../crates/vulkan/src/device/tests/draw.rs) | Validates the workload and CPU reference pixels only |
+| `cargo xtask probe-wsi` | A test-only headless surface exercises the Vulkan loader, binary waits, render-pass transitions and image reuse. A private Xvfb session exercises Present events and shutdown. | Xvfb lacks DRI3 hardware |
+| `cargo xtask probe-wayland-wire` | Private libwayland sockets exercise v3/v4 dma-buf negotiation, feedback tables, FIFO pacing, mailbox commits and late release | Test compositor and test storage |
+| `cargo xtask probe-vk-reference` | Separate ARM64 Linux processes select Lavapipe and the Khronos validation layer. Both render modes run the [draw workload](../crates/vulkan/src/device/tests/draw.rs). An [XCB workload](../crates/vulkan/src/device/tests/draw/reference/present.rs) presents, resizes, replaces the swapchain and checks the virtual screen. | Validates the workload and software reference pixels only |
 
 For the last check, install the distribution's Mesa Vulkan drivers and
 Vulkan validation layers in the test environment. The command looks for
 one `lvp_icd.*json` under `/usr/share/vulkan/icd.d`. Use an absolute
 `G31_REFERENCE_LVP` path for a separate Lavapipe installation. Supplying
 that variable also selects the reference check during `cargo xtask accept`.
-The reference loader is separate from all deployment artifacts.
+The reference loader is separate from all deployment artifacts. The XCB
+check needs Xvfb. It verifies the entire root-window region at 64 by 48
+and 111 by 73, including the first visible frame after replacement.
 
 The draw targets a 16 by 8 linear image and a strided vertex buffer. At each
 pixel center an integer edge test determines coverage. Thirty samples receive
@@ -26,6 +30,33 @@ the gradient. The remaining 98 must match the clear value exactly. Each
 interpolated byte is allowed one unit of quantization error. The traditional
 pass writes RGBA and the dynamic pass writes BGRA. Readback uses the queried
 memory type, binding alignment, subresource offset and row pitch.
+
+## Presentation
+
+The [swapchain](../crates/vulkan/src/device/swapchain.rs) keeps one
+ownership record per image. Recording may precede acquisition. Queue
+admission checks the current owner and projected layout. Present consumes
+the application's binary waits, then passes the image to its platform.
+The next acquisition requires **both** the ticket for that wait and the
+native consumer's release. A render fence by itself never releases a slot.
+Replacement retires the old chain even when constructing its successor
+fails. An already acquired image on the old chain may still be presented.
+
+The diagnostic ICD uses exclusive, single-layer, linear swapchain images
+and one queue family. A surface advertises its negotiated format and
+composite alpha. The driver checks the actual native objects again when
+registering each image.
+
+| Path | Requirements and ownership | Release evidence |
+| --- | --- | --- |
+| [Direct display](../crates/vulkan/src/wsi/display.rs) | Supply the existing DRM master or lease to `vkGetDrmDisplayEXT` and `vkAcquireDrmDisplayEXT`. The caller enables atomic mode, provides an active, unmirrored, full-screen primary plane and keeps the previous framebuffer alive. The driver duplicates the same open file and imports its scanout buffers. | A private CRTC output fence releases the previous scanout. The driver leaves the caller's event stream and master ownership alone. |
+| [Wayland](../crates/vulkan/src/wsi/wayland.rs) | Borrow the specified display and surface, use a dedicated event queue, and require a successful compositor import. The attach and commit requests are issued before the present call returns. FIFO uses frame callbacks. MAILBOX permits superseding commits. | A matching `wl_buffer.release` makes the buffer reusable. A frame callback only governs pacing. |
+| [XCB and Xlib](../crates/vulkan/src/wsi/x11.rs) | Require a local Linux server, verified Unix peer, matching Xauthority, visual, geometry, DRI3 support and linear import. A private connection isolates protocol traffic from the application. Anonymous and remote transports are unsupported. | Present completion governs FIFO pacing. Reuse also requires the matching idle notification and fence. |
+
+With libwayland-client 1.23 or newer, `G31_TEST_WAYLAND_WIRE=1` includes
+the private Wayland tests in `cargo xtask accept`. The headless Vulkan
+surface is compiled only into the test harness. Normal deployment does
+not expose a synthetic display or a software ICD.
 
 ## Current scope
 
@@ -58,5 +89,5 @@ The explicitly ignored `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback` and `hardware_graphics_readback`
 tests submit real work only on a selected G31 render node. The host
 workflow never runs these tests. Physical readback, device addresses,
-full feature and limit coverage, WSI, display timing and CTS qualification
+full feature and limit coverage, native presentation qualification, display timing and CTS
 remain open. See the [P0 evidence rules](../profiles/README.md).

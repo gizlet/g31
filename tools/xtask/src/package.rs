@@ -191,6 +191,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
+        ("crates/vulkan/tests/wsi_loader.c", "vulkan-wsi.c"),
         ("abi/egl_loader.c", "egl-loader.c"),
     ] {
         put(root, &format!("fixtures/src/{name}"), fs::read(source)?)?;
