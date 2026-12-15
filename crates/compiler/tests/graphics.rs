@@ -821,3 +821,39 @@ fn vec3_position_alone_uses_attribute_zero_without_varying_exports() {
         .replace("color =", "gl_FragColor =");
     assert_eq!(pair(&es100, &legacy).code(), p.code());
 }
+
+#[test]
+fn last_color_lane_is_pinned_until_the_last_channel_and_pressure_fails_closed() {
+    // Only .a of the color is read (slot 63). Keep other lanes NaN to
+    // catch an off-by-one mask or a clobber of r15 by scalar temporaries.
+    let src = COLORED_FS.replace(
+        "texelColor*colDiffuse*fragColor",
+        "(colDiffuse + texelColor.bgra) * (fragColor.aaaa + texelColor)",
+    );
+    let p = colored_pair(COLORED_VS, &src);
+    let mut values = M.to_vec();
+    values.extend([0.5, 0.25, 1., 0.75]);
+    let push = p.push(Stage::Fragment, [32; 2], &values).unwrap();
+    let out = model_all(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        [
+            [0.125, 0.5, f32::NAN, f32::NAN],
+            [f32::NAN, f32::NAN, f32::NAN, 0.25],
+            [f32::NAN; 4],
+        ],
+    );
+    assert_eq!(out[0], Some([0.46875, 0.5625, 1.125, 0.9375]));
+    let full = COLORED_FS.replace(
+        "texelColor*colDiffuse*fragColor",
+        "(texelColor * fragColor) * (1.0 * (2.0 * (3.0 * (4.0 * 5.0))))",
+    );
+    let vs = compile_uv_vertex(COLORED_VS).unwrap();
+    let fs = compile_sampled_fragment(&full).unwrap();
+    assert!(
+        link(&vs, &fs)
+            .unwrap_err()
+            .reason
+            .contains("register pressure")
+    );
+}
