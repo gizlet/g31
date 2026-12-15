@@ -298,6 +298,13 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Submitted> {
+        if linked.is_some_and(|(program, _)| {
+            program.uv_attribute().is_some() || program.sampler().is_some()
+        }) {
+            return Err(invalid(
+                "sampled and UV programs require a raster draw binding",
+            ));
+        }
         let output_bytes = u64::from(draw.stride) * u64::from(draw.size[1]);
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < output_bytes {
             return Err(invalid("invalid triangle destination"));

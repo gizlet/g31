@@ -269,11 +269,21 @@ impl Device {
         format: u32,
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        if bo.file_id() != self.id() || bo.is_heap() {
-            return Err(invalid("expected one local non-heap source plane"));
+        if bo.is_heap() {
+            return Err(invalid("expected a non-heap source plane"));
         }
+        // An EGL image can outlive its original render context. GEM names
+        // and GPU addresses are meaningful only in the submitting file.
+        // PRIME import installs a new local mapping of the same storage.
+        let local = if bo.file_id() == self.id() {
+            bo.clone()
+        } else {
+            use std::os::fd::AsFd;
+            let fd = bo.export()?;
+            self.import(fd.as_fd())?
+        };
         let plane = Plane {
-            mapping: bo.mapping(),
+            mapping: local.mapping(),
             offset,
             stride,
             format: fourcc(format)?,
@@ -288,7 +298,7 @@ impl Device {
         buffer.write(0, &info.descriptor()?)?;
         Ok(SampledImage {
             buffer,
-            source: Some(bo.clone()),
+            source: Some(local),
             info,
         })
     }
