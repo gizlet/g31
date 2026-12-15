@@ -50,8 +50,8 @@ impl<'a> Interface<'a> {
         let output = graphics
             .filter(|_| self.kind == OUTPUT)
             .into_iter()
-            .flat_map(|p| p.targets())
-            .map(|(slot, name)| Variable {
+            .flat_map(|p| p.indexed_targets())
+            .map(|(slot, _, name)| Variable {
                 name,
                 ty: 0x8b52,
                 index: usize::from(slot),

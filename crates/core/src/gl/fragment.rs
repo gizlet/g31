@@ -7,11 +7,11 @@ use std::{
 };
 
 #[derive(Default)]
-pub(super) struct Bindings(HashMap<String, u32>);
+pub(super) struct Bindings(HashMap<String, (u32, u32)>);
 
 impl Bindings {
-    pub fn bind(&mut self, slot: u32, name: &[u8]) -> Result<()> {
-        if slot >= 8 {
+    pub fn bind(&mut self, slot: u32, index: u32, name: &[u8]) -> Result<()> {
+        if slot >= 8 || index > 1 || index == 1 && slot != 0 {
             return Err(INVALID_VALUE);
         }
         if name.starts_with(b"gl_") {
@@ -22,22 +22,26 @@ impl Bindings {
             return Ok(());
         };
         if let Some(old) = self.0.get_mut(name) {
-            *old = slot;
+            *old = (slot, index);
         } else {
             let mut key = String::new();
             key.try_reserve_exact(name.len())
                 .map_err(|_| OUT_OF_MEMORY)?;
             key.push_str(name);
             self.0.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-            self.0.insert(key, slot);
+            self.0.insert(key, (slot, index));
         }
         Ok(())
     }
-    pub fn requests(&self) -> std::result::Result<Vec<(&str, u32)>, String> {
+    pub fn requests(&self) -> std::result::Result<Vec<(&str, u32, u32)>, String> {
         let mut list = Vec::new();
         list.try_reserve_exact(self.0.len())
             .map_err(|_| "fragment binding allocation failed".to_owned())?;
-        list.extend(self.0.iter().map(|(name, slot)| (name.as_str(), *slot)));
+        list.extend(
+            self.0
+                .iter()
+                .map(|(name, &(slot, index))| (name.as_str(), slot, index)),
+        );
         Ok(list)
     }
 }
@@ -53,13 +57,12 @@ unsafe fn request(program: u32, slot: u32, index: Option<u32>, name: *const c_ch
         if name.is_null() || slot >= 8 || index.is_some_and(|i| i > 1) {
             return Err(INVALID_VALUE);
         }
-        if index == Some(1) {
-            // Dual-source blending requires an independent secondary export.
-            return Err(INVALID_OPERATION);
+        if index == Some(1) && slot != 0 {
+            return Err(INVALID_VALUE);
         }
         // SAFETY: the application provides one terminated name through this call.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-        lock(&c.objects).bind_output(program, slot, name)
+        lock(&c.objects).bind_output(program, slot, index.unwrap_or(0), name)
     })
 }
 unsafe extern "C" fn bind(program: u32, slot: u32, name: *const c_char) {
@@ -84,8 +87,12 @@ unsafe extern "C" fn location<const INDEX: bool>(program: u32, name: *const c_ch
         let binary = link.binary()?;
         // SAFETY: a GL name remains live for the duration of this query.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-        Ok(binary.targets().find_map(|(slot, n)| {
-            (n.as_bytes() == name).then_some(if INDEX { 0 } else { slot as i32 })
+        Ok(binary.indexed_targets().find_map(|(slot, index, n)| {
+            (n.as_bytes() == name).then_some(if INDEX {
+                i32::from(index)
+            } else {
+                i32::from(slot)
+            })
         }))
     })
     .unwrap_or(-1)
@@ -254,6 +261,124 @@ mod tests {
             assert_eq!(after.values, [0.; 4]);
             assert_eq!(before.values, clipped.values);
             assert_eq!(error(), 0);
+        }
+    }
+
+    #[test]
+    fn indexed_rebinding_and_failed_relink_preserve_the_installed_pair() {
+        let _session = Session::open(CORE);
+        let p = program(
+            "#version 330 core
+            in vec2 p;out float gl_ClipDistance[1];
+            void main(){gl_Position=vec4(p,0.0,1.0);gl_ClipDistance[0]=p.x;}",
+            "#version 330 core
+            uniform vec4 inputColor;out vec4 base;out vec4 factors;
+            void main(){factors=inputColor.abgr;base=inputColor;}",
+        );
+        // SAFETY: each PFN uses the corresponding C signature. All source
+        // names are live and NUL terminated for the duration of each call.
+        unsafe {
+            let bind = gl!(c"glBindFragDataLocation", Bind);
+            let indexed = gl!(
+                c"glBindFragDataLocationIndexed",
+                unsafe extern "C" fn(u32, u32, u32, *const c_char)
+            );
+            let place = gl!(c"glGetFragDataLocation", Query);
+            let index = gl!(c"glGetFragDataIndex", Query);
+            let error = gl!(c"glGetError", extern "C" fn() -> u32);
+            let a = c"base".as_ptr();
+            let b = c"factors".as_ptr();
+            bind(p, 0, a);
+            indexed(p, 0, 1, b);
+            for (slot, source) in [(1, 1), (8, 0), (0, 2), (0, u32::MAX)] {
+                indexed(p, slot, source, b);
+                assert_eq!(error(), INVALID_VALUE);
+            }
+            indexed(p, 0, 1, c"gl_reserved".as_ptr());
+            assert_eq!(error(), INVALID_OPERATION);
+            link(p, true);
+            assert_eq!(
+                [place(p, a), place(p, b), index(p, a), index(p, b)],
+                [0, 0, 0, 1]
+            );
+            assert_eq!(error(), 0);
+            gl!(c"glUniform4f", extern "C" fn(i32, f32, f32, f32, f32))(0, 0.25, 0.5, 0.75, 1.);
+            let first = packet();
+            assert!(first.program.dual_source());
+            assert_eq!(first.program.output_mask(), 1);
+            bind(p, 1, a);
+            assert_eq!(index(p, b), 1);
+            link(p, false);
+            assert_eq!(index(p, b), -1);
+            assert_eq!(error(), INVALID_OPERATION);
+            gl!(c"glEnable", extern "C" fn(u32))(0x3000);
+            let clipped = packet();
+            assert!(clipped.program.dual_source());
+            assert_eq!(clipped.program.clip_distance_mask(), 1);
+            assert_eq!(clipped.values, [0.25, 0.5, 0.75, 1.]);
+            assert!(
+                clipped
+                    .program
+                    .indexed_targets()
+                    .eq(first.program.indexed_targets())
+            );
+            // Ordinary binding must replace the old index as well as the
+            // location. The new link now has two separate render targets.
+            bind(p, 0, b);
+            link(p, true);
+            assert_eq!(
+                [place(p, a), place(p, b), index(p, a), index(p, b)],
+                [1, 0, 0, 0]
+            );
+            let next = packet();
+            assert!(!next.program.dual_source());
+            assert_eq!(next.program.output_mask(), 3);
+            assert!(next.program.blend_return(0) > next.program.fragment_entry());
+            assert_eq!(next.values, [0.; 4]);
+            indexed(p, 0, 1, a);
+            link(p, true);
+            assert_eq!([index(p, a), index(p, b)], [1, 0]);
+            assert_eq!(error(), 0);
+        }
+    }
+
+    #[test]
+    fn shader_locations_override_api_indices_and_old_syntax_can_bind_a_secondary() {
+        let _session = Session::open(CORE);
+        // SAFETY: all command names and both variables are C literals.
+        unsafe {
+            let bind = gl!(c"glBindFragDataLocation", Bind);
+            let indexed = gl!(
+                c"glBindFragDataLocationIndexed",
+                unsafe extern "C" fn(u32, u32, u32, *const c_char)
+            );
+            let get = gl!(c"glGetFragDataIndex", Query);
+            let a = c"base".as_ptr();
+            let b = c"factor".as_ptr();
+            for version in ["130", "140", "330 core"] {
+                let vertex = format!(
+                    "#version {version}\nin vec2 p;void main(){{gl_Position=vec4(p,0.0,1.0);}}"
+                );
+                let (main, second) = if version == "330 core" {
+                    ("layout(location=0) ", "layout(location=0,index=1) ")
+                } else {
+                    ("", "")
+                };
+                let fragment = format!(
+                    "#version {version}\n{main}out vec4 base;{second}out vec4 factor;void main(){{base=vec4(0.5);factor=vec4(0.25);}}"
+                );
+                let p = program(&vertex, &fragment);
+                if version == "330 core" {
+                    indexed(p, 0, 1, a);
+                    bind(p, 7, b);
+                } else {
+                    indexed(p, 0, 1, b);
+                }
+                link(p, true);
+                assert_eq!([get(p, a), get(p, b)], [0, 1]);
+                assert!(packet().program.dual_source());
+            }
+            assert_eq!(gl!(c"glGetError", extern "C" fn() -> u32)(), 0);
         }
     }
 

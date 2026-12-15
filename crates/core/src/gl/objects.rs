@@ -132,20 +132,22 @@ impl Executable {
             .map_err(|_| INVALID_OPERATION)?;
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
-        let mut slots = [("", 0); 8];
-        for (dest, (slot, name)) in slots.iter_mut().zip(self.program.targets()) {
-            *dest = (name, u32::from(slot));
+        let mut slots = [("", 0, 0); 8];
+        for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
+            *dest = (name, u32::from(slot), u32::from(index));
         }
-        let compiled = graphics::link_with_broadcast(
+        let compiled = graphics::link_with_indexed_targets(
             &vs,
             &fs,
             mask,
-            &slots[..self.program.targets().len()],
+            &slots[..self.program.indexed_targets().len()],
             broadcast,
         )
         .map_err(|_| INVALID_OPERATION)?;
         if compiled.uniforms() != self.program.uniforms()
-            || !compiled.targets().eq(self.program.targets())
+            || !compiled
+                .indexed_targets()
+                .eq(self.program.indexed_targets())
         {
             return Err(INVALID_OPERATION);
         }
@@ -326,9 +328,13 @@ impl Objects {
             .bindings
             .bind(index, name)
     }
-    pub(super) fn bind_output(&mut self, p: u32, slot: u32, name: &[u8]) -> Result<()> {
+    pub(super) fn bind_output(&mut self, p: u32, slot: u32, index: u32, name: &[u8]) -> Result<()> {
         self.program(p)?;
-        self.programs.get_mut(&p).unwrap().outputs.bind(slot, name)
+        self.programs
+            .get_mut(&p)
+            .unwrap()
+            .outputs
+            .bind(slot, index, name)
     }
     pub(super) fn validate(&mut self, name: u32) -> Result<()> {
         self.program(name)?;
@@ -443,11 +449,12 @@ impl Objects {
         };
         let (vertex, a) = stage(Stage::Vertex)?;
         let (fragment, b) = stage(Stage::Fragment)?;
-        graphics::link_with_targets(
+        graphics::link_with_indexed_targets(
             &vertex,
             &fragment,
             0,
             &self.programs[&p].outputs.requests()?,
+            1,
         )
         .map(|program| (program, [a, b]))
         .map_err(|d| d.to_string())
