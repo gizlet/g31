@@ -47,6 +47,9 @@ int main(void) {
         "glXGetFBConfigAttrib","glXGetFBConfigs","glXGetSelectedEvent","glXGetVisualFromFBConfig",
         "glXMakeContextCurrent","glXQueryContext","glXQueryDrawable","glXSelectEvent",
         "glCreateShader","glShaderSource","glCompileShader","glGetError",
+        "glDrawBuffers","glReadBuffer","glClearBufferfv","glBlitFramebuffer",
+        "glEnablei","glDisablei","glIsEnabledi","glColorMaski","glGetBooleani_v",
+        "glGetIntegeri_v","glBindFragDataLocation","glGetFragDataLocation",
         "glXCreateContextAttribsARB","glBindFramebuffer","glBindFramebufferEXT",
         "glEGLImageTargetTexture2DOES","glEGLImageTargetRenderbufferStorageOES"
     };

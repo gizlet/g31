@@ -59,6 +59,13 @@ int main(int argc, char **argv) {
     struct check state={.dir=argv[1]};
     dl_iterate_phdr(loaded,&state);
     REQUIRE(state.vendor==1 && state.core==1 && !state.unexpected);
+    const char *mrt[]={
+        "glDrawBuffers","glReadBuffer","glClearBufferfv","glBlitFramebuffer",
+        "glEnablei","glDisablei","glIsEnabledi","glColorMaski",
+        "glGetBooleani_v","glGetIntegeri_v","glGetFragDataLocation",
+        "glBlendFunci","glBlendFuncSeparatei","glBlendEquationi","glBlendEquationSeparatei"
+    };
+    for(size_t i=0;i<sizeof(mrt)/sizeof(*mrt);i++) REQUIRE(lookup(mrt[i]));
     CreateExt legacy=(CreateExt)lookup("eglGetPlatformDisplayEXT");
     REQUIRE(legacy && lookup("eglCreatePlatformWindowSurfaceEXT") &&
         lookup("eglCreatePlatformPixmapSurfaceEXT"));
