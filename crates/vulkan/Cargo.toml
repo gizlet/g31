@@ -1,0 +1,16 @@
+[package]
+name = "g31-vulkan"
+build = "../../abi/link.rs"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = { version = "=0.38.0", default-features = false }
+g31-abi = { path = "../abi" }
+
+[dev-dependencies]
+g31-core = { path = "../core" }
