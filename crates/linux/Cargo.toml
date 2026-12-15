@@ -1,0 +1,9 @@
+[package]
+name = "g31-linux"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

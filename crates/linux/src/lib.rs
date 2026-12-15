@@ -1,0 +1,243 @@
+//! Panfrost job manager interface for Linux AArch64. Each opened render node
+//! owns a distinct handle space and GPU virtual address space.
+mod uapi;
+
+use std::{
+    fs::File,
+    io,
+    os::fd::BorrowedFd,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use uapi as drm;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coherency {
+    Unknown,
+    None,
+    AceLite,
+    Ace,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub drm_version: [u32; 3],
+    pub gpu_id: u32,
+    pub gpu_revision: u32,
+    pub shader_present: u64,
+    pub js_present: u64,
+    pub tiler_features: u64,
+    pub thread_tls_alloc: u64,
+    pub max_threads: u64,
+    pub coherent: bool,
+    pub coherency: Coherency,
+    pub syncobj: bool,
+    pub timeline: bool,
+    pub timestamp_frequency: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device(Arc<Render>);
+
+#[derive(Debug)]
+struct Render {
+    fd: File,
+    id: u64,
+    info: DeviceInfo,
+}
+
+fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn unsupported(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, msg)
+}
+
+fn next_id() -> io::Result<u64> {
+    static ID: AtomicU64 = AtomicU64::new(1);
+    ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map_err(|_| io::Error::other("DRM identity space exhausted"))
+}
+
+impl Device {
+    /// Require a Panfrost render node. Never issue GPU-specific ioctls to a
+    /// display node, even when the display also advertises DRM sync objects.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let fd = open_render(path.as_ref())?;
+        Self::from_file(fd)
+    }
+
+    /// Duplicate the caller’s render fd. Use Device::clone when sharing a file.
+    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::from_file(File::from(fd.try_clone_to_owned()?))
+    }
+
+    fn from_file(fd: File) -> io::Result<Self> {
+        validate_render(&fd)?;
+        let info = DeviceInfo::query(&fd)?;
+        Ok(Self(Arc::new(Render {
+            fd,
+            id: next_id()?,
+            info,
+        })))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+    pub fn info(&self) -> &DeviceInfo {
+        &self.0.info
+    }
+
+    pub fn timestamp(&self) -> io::Result<u64> {
+        if self.info().timestamp_frequency.is_none() {
+            return Err(unsupported("no Panfrost GPU timestamp clock"));
+        }
+        param(&self.0.fd, 41)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_render(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !cfg!(all(target_pointer_width = "64", target_endian = "little")) {
+        return Err(unsupported("requires little endian Linux LP64"));
+    }
+    File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_render(fd: &File) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let stat = fd.metadata()?;
+    if !stat.file_type().is_char_device()
+        || libc::major(stat.rdev()) != 226
+        || !(128..=191).contains(&libc::minor(stat.rdev()))
+    {
+        return Err(invalid("expected a DRM render node"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_render(_: &Path) -> io::Result<File> {
+    Err(unsupported("the Panfrost kernel interface requires Linux"))
+}
+
+fn param(fd: &File, param: u32) -> io::Result<u64> {
+    let mut arg = drm::Param {
+        param,
+        ..Default::default()
+    };
+    drm::GET_PARAM.call(fd, &mut arg)?;
+    Ok(arg.value)
+}
+
+fn cap(fd: &File, id: u64) -> io::Result<bool> {
+    let mut arg = drm::Capability { id, value: 0 };
+    drm::GET_CAP.call(fd, &mut arg)?;
+    Ok(arg.value != 0)
+}
+
+fn require_g31(id: u64, js: u64, shaders: u64) -> io::Result<()> {
+    // panfrost_model_cmp masks legacy product version bits for Bifrost.
+    if id > 0xffff || id & 0xf00f != 0x7003 {
+        return Err(unsupported("expected Mali-G31"));
+    }
+    if js & 3 != 3 || shaders == 0 {
+        return Err(invalid("missing G31 job slots or shader cores"));
+    }
+    Ok(())
+}
+
+impl DeviceInfo {
+    fn query(fd: &File) -> io::Result<Self> {
+        let mut name = [0u8; 64];
+        let mut v = drm::Version {
+            name_len: name.len() as u64,
+            name: name.as_mut_ptr() as u64,
+            ..Default::default()
+        };
+        drm::VERSION.call(fd, &mut v)?;
+        if name.get(..v.name_len as usize) != Some(b"panfrost".as_slice())
+            || v.major != 1
+            || v.minor < 1
+            || v.patchlevel < 0
+        {
+            return Err(unsupported("expected Panfrost DRM 1.1 or newer 1.x"));
+        }
+        let syncobj = cap(fd, 0x13)?;
+        if !syncobj {
+            return Err(unsupported("DRM binary sync objects unavailable"));
+        }
+        let gpu_id = param(fd, 0)?;
+        let js_present = param(fd, 7)?;
+        let shader_present = param(fd, 2)?;
+        require_g31(gpu_id, js_present, shader_present)?;
+        let coherency = if v.minor < 6 {
+            Coherency::Unknown
+        } else {
+            match param(fd, 44)? {
+                0 => Coherency::AceLite,
+                1 => Coherency::Ace,
+                31 => Coherency::None,
+                _ => return Err(unsupported("unknown GPU coherency mode")),
+            }
+        };
+        Ok(Self {
+            gpu_id: gpu_id as u32,
+            drm_version: [1, v.minor as u32, v.patchlevel as u32],
+            gpu_revision: param(fd, 1)?
+                .try_into()
+                .map_err(|_| invalid("invalid GPU revision"))?,
+            shader_present,
+            js_present,
+            tiler_features: param(fd, 10)?,
+            thread_tls_alloc: param(fd, 39)?,
+            max_threads: param(fd, 14)?,
+            coherent: matches!(coherency, Coherency::AceLite | Coherency::Ace),
+            coherency,
+            syncobj,
+            timeline: cap(fd, 0x14)?,
+            timestamp_frequency: if v.minor >= 3 {
+                Some(param(fd, 42)?).filter(|hz| *hz > 0)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn validate_render(_: &File) -> io::Result<()> {
+    Err(unsupported("the Panfrost kernel interface requires Linux"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn product_is_g31_and_both_slots_work() {
+        for id in [0x7003, 0x7093, 0x7213] {
+            require_g31(id, 7, 1).unwrap();
+        }
+        for id in [0x7002, 0x6003, 0x17003, 0x9003] {
+            assert!(require_g31(id, 7, 1).is_err());
+        }
+        assert!(require_g31(0x7003, 1, 1).is_err());
+        assert!(require_g31(0x7003, 3, 0).is_err());
+    }
+
+    #[test]
+    fn non_render_file_is_rejected() {
+        assert!(Device::open("/dev/null").is_err());
+    }
+}
