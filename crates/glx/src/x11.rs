@@ -234,6 +234,16 @@ pub struct Client {
     screens: Mutex<HashMap<i32, Arc<Screen>>>,
 }
 impl Client {
+    #[cfg(test)]
+    pub fn fixture(conn: XCBConnection) -> Arc<Self> {
+        Arc::new(Self {
+            conn,
+            _extension: 0,
+            screens: Default::default(),
+            drawables: Default::default(),
+            contexts: Default::default(),
+        })
+    }
     pub fn screen(&self, index: i32) -> Option<Arc<Screen>> {
         if let Some(screen) = lock(&self.screens).get(&index) {
             return Some(screen.clone());

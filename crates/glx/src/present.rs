@@ -4,11 +4,13 @@
 use super::{
     P,
     drawable::{Drawable, Kind},
+    events::{Feedback, Listener},
     x11::{Client, Library, Screen},
 };
 use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{Arc, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection,
@@ -46,6 +48,7 @@ fn idle_fd() -> Option<OwnedFd> {
 }
 
 struct Image {
+    feedback: Feedback,
     screen: Arc<Screen>,
     owner: Weak<Client>,
     bo: P,
@@ -128,6 +131,7 @@ impl Image {
             return None;
         }
         let mut image = Self {
+            feedback: Feedback::default(),
             screen: draw.screen.clone(),
             owner: Arc::downgrade(c),
             bo,
@@ -184,7 +188,9 @@ impl Image {
             return Some(true);
         };
         let reply = sync::query_fence(&c.conn, fence).ok()?.reply().ok()?;
-        if !reply.triggered {
+        // CompleteNotify describes a frame disposition, including skips.
+        // It never substitutes for the server's idle fence.
+        if !reply.triggered || self.feedback.completed.is_none() {
             return Some(false);
         }
         sync::destroy_fence(&c.conn, fence).ok()?.check().ok()?;
@@ -203,6 +209,7 @@ impl Image {
             .check()
             .ok()?;
         self.idle = Some(fence);
+        self.feedback = Feedback::new(serial, pixmap, fence);
         // No application events are consumed here. Until the idle fence
         // signals, even a successful CompleteNotify cannot make this free.
         present::pixmap(
@@ -282,6 +289,7 @@ impl Image {
 
 #[derive(Default)]
 pub struct Targets {
+    listener: Option<Listener>,
     back: Option<Image>,
     submitted: Vec<Image>,
     serial: u32,
@@ -298,7 +306,15 @@ impl Drawable {
         {
             self.targets.back = None;
         }
-        if self.targets.back.is_none() {
+        let started = Instant::now();
+        while self.targets.back.is_none() {
+            if let Some(listener) = &self.targets.listener {
+                listener.dispatch(|event| {
+                    for image in &mut self.targets.submitted {
+                        image.feedback.apply(event)
+                    }
+                })?;
+            }
             let mut index = 0;
             while index < self.targets.submitted.len() {
                 let image = &mut self.targets.submitted[index];
@@ -311,12 +327,21 @@ impl Drawable {
                     self.targets.back = Some(ready)
                 }
             }
-        }
-        if self.targets.back.is_none() {
-            if self.targets.submitted.len() >= 3 {
+            if self.targets.back.is_some() {
+                break;
+            }
+            if self.targets.submitted.len() < 3 {
+                self.targets.back = Some(Image::create(c, self)?);
+                break;
+            }
+            // Back pressure on a full three-image window is normal. Only
+            // the caller's frame is waiting, never Xlib's event dispatcher.
+            // Keep all pins if the display fails to retire any image.
+            if started.elapsed() >= Duration::from_secs(2) {
                 return None;
             }
-            self.targets.back = Some(Image::create(c, self)?);
+            std::thread::sleep(Duration::from_millis(1));
+            self.resize(c)?;
         }
         self.targets.back.as_mut()
     }
@@ -329,6 +354,9 @@ impl Drawable {
     pub fn swap(&mut self, c: &Arc<Client>) -> Option<()> {
         if !matches!(self.kind, Kind::Window | Kind::Native) {
             return Some(());
+        }
+        if self.targets.listener.is_none() {
+            self.targets.listener = Some(Listener::create(c, self.native)?);
         }
         self.image(c)?;
         self.targets.submitted.try_reserve(1).ok()?;

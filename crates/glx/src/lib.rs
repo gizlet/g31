@@ -3,6 +3,7 @@
 mod config;
 mod context;
 mod drawable;
+mod events;
 mod present;
 mod x11;
 #[cfg(test)]
