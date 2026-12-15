@@ -1,7 +1,9 @@
 //! Device-independent recording, allocation and execution for the G31 driver.
 #![forbid(unsafe_code)]
 
+mod buffer;
 mod chain;
+pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
 
 pub use chain::{Address, AddressSpace, Bo, Chain, CheckedChain, Mapping};
 
@@ -17,6 +19,8 @@ pub enum Error {
     UncoveredAddress,
     MissingCycleCounter,
     OutOfMemory,
+    BudgetExceeded,
+    Busy,
 }
 
 impl std::fmt::Display for Error {
