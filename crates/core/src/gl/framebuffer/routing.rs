@@ -117,18 +117,46 @@ impl Bindings {
         }
     }
 }
+impl Binding {
+    pub(in crate::gl) fn apply_read_buffer(&mut self, mode: u32) -> Result<()> {
+        let slot = selector(mode, self.frames.read == 0)?;
+        if self.frames.read == 0 {
+            self.frames.default_read = Some(mode);
+        } else {
+            self.frames.frame_mut(READ)?.routes.read = slot;
+        }
+        Ok(())
+    }
+
+    pub(in crate::gl) fn apply_draw_buffers(&mut self, modes: &[u32], plural: bool) -> Result<()> {
+        if plural && self.client == Client::Desktop {
+            // The plural API only accepts individual window buffers, never
+            // selectors that may refer to more than one stereo image.
+            if modes.iter().any(|m| matches!(m, 0x404..=0x408)) {
+                return Err(INVALID_ENUM);
+            }
+            if self.frames.draw == 0
+                && modes.first() == Some(&0x402)
+                && modes[1..].iter().all(|&m| m == NONE)
+            {
+                self.frames.default_draw = Some(0x402);
+                return Ok(());
+            }
+        }
+
+        update(self, modes)
+    }
+}
 pub(super) extern "C" fn read(mode: u32) {
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = selector(mode, c.frames.read == 0)?;
-        if c.frames.read == 0 {
-            c.frames.default_read = Some(mode)
+        if c.compatibility {
+            super::super::legacy::read_buffer(c, mode)
         } else {
-            c.frames.frame_mut(READ)?.routes.read = slot
+            c.apply_read_buffer(mode)
         }
-        Ok(())
     })
 }
 fn update(c: &mut Binding, modes: &[u32]) -> Result<()> {
@@ -160,7 +188,11 @@ pub(super) extern "C" fn draw(mode: u32) {
         if c.client != Client::Desktop || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        update(c, &[mode])
+        if c.compatibility {
+            super::super::legacy::draw_buffer(c, mode)
+        } else {
+            c.apply_draw_buffers(&[mode], false)
+        }
     })
 }
 pub(super) unsafe extern "C" fn draw_many(count: i32, names: *const u32) {
@@ -177,21 +209,11 @@ pub(super) unsafe extern "C" fn draw_many(count: i32, names: *const u32) {
             *mode = unsafe { names.add(i).read_unaligned() };
         }
         let modes = &modes[..count as usize];
-        if c.client == Client::Desktop {
-            // The plural API only accepts individual window buffers, never
-            // selectors that may refer to more than one stereo image.
-            if modes.iter().any(|m| matches!(m, 0x404..=0x408)) {
-                return Err(INVALID_ENUM);
-            }
-            if c.frames.draw == 0
-                && modes.first() == Some(&0x402)
-                && modes[1..].iter().all(|&m| m == NONE)
-            {
-                c.frames.default_draw = Some(0x402);
-                return Ok(());
-            }
+        if c.compatibility {
+            super::super::legacy::draw_buffers(c, modes)
+        } else {
+            c.apply_draw_buffers(modes, true)
         }
-        update(c, modes)
     })
 }
 

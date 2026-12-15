@@ -31,29 +31,53 @@ impl State {
         } as i32)
     }
 }
-fn update(index: Option<u32>, es_only: bool, apply: impl Fn(&mut Color) -> Result<()>) {
-    current(|c| {
-        if c.legacy.in_begin() || es_only && c.client != Client::Es {
+/// By-value blend and color commands are valid both in immediate mode
+/// and in a compatibility display list. The latter can be replayed in a
+/// different context with its own current framebuffer and color slots.
+#[derive(Clone, Copy)]
+pub(in crate::gl) enum ColorUpdate {
+    Enable(u32, bool),
+    Mask(u8),
+    Factors([u32; 4]),
+    Equation(u32, u32),
+}
+impl ColorUpdate {
+    pub(super) fn issue(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
+        if c.legacy.in_begin()
+            || (index.is_some()
+                && c.client != Client::Es
+                && matches!(self, Self::Factors(..) | Self::Equation(..)))
+        {
             return Err(INVALID_OPERATION);
         }
-        if let Some(i) = index {
-            apply(c.raster.colors.get_mut(i as usize).ok_or(INVALID_VALUE)?)
+        if c.compatibility {
+            super::super::legacy::color_state(c, index, self)
         } else {
-            for slot in &mut c.raster.colors {
-                apply(slot)?
-            }
-            Ok(())
+            self.apply(c, index)
         }
-    })
+    }
+    pub(in crate::gl) fn apply(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
+        let slots = &mut c.raster.colors;
+        let selected = if let Some(i) = index {
+            std::slice::from_mut(slots.get_mut(i as usize).ok_or(INVALID_VALUE)?)
+        } else {
+            slots.as_mut_slice()
+        };
+        match self {
+            Self::Enable(BLEND, value) => selected.iter_mut().for_each(|slot| slot.blend = value),
+            Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
+            Self::Factors(values) => {
+                let mode = factors(values)?;
+                selected.iter_mut().for_each(|slot| slot.mode = mode);
+            }
+            Self::Equation(ADD, ADD) => (),
+            _ => return Err(INVALID_ENUM),
+        }
+        Ok(())
+    }
 }
 extern "C" fn enable_i<const ON: bool>(cap: u32, i: u32) {
-    update(Some(i), false, |s| {
-        if cap != BLEND {
-            return Err(INVALID_ENUM);
-        }
-        s.blend = ON;
-        Ok(())
-    })
+    current(|c| ColorUpdate::Enable(cap, ON).issue(c, Some(i)))
 }
 extern "C" fn enabled(cap: u32, i: u32) -> u8 {
     current(|c| {
@@ -71,10 +95,7 @@ fn components(index: Option<u32>, v: [u8; 4]) {
         .iter()
         .enumerate()
         .fold(0, |m, (i, &v)| m | (u8::from(v != 0) << i));
-    update(index, false, |s| {
-        s.mask = mask;
-        Ok(())
-    })
+    current(|c| ColorUpdate::Mask(mask).issue(c, index))
 }
 extern "C" fn mask(r: u8, g: u8, b: u8, a: u8) {
     components(None, [r, g, b, a])
@@ -83,10 +104,7 @@ extern "C" fn mask_i(i: u32, r: u8, g: u8, b: u8, a: u8) {
     components(Some(i), [r, g, b, a])
 }
 fn set(index: Option<u32>, v: [u32; 4]) {
-    update(index, index.is_some(), |s| {
-        s.mode = factors(v)?;
-        Ok(())
-    })
+    current(|c| ColorUpdate::Factors(v).issue(c, index))
 }
 extern "C" fn func(s: u32, d: u32) {
     set(None, [s, d, s, d])
@@ -101,13 +119,7 @@ extern "C" fn separate_i(i: u32, s: u32, d: u32, a: u32, b: u32) {
     set(Some(i), [s, d, a, b])
 }
 fn check(index: Option<u32>, rgb: u32, alpha: u32) {
-    update(index, index.is_some(), |_| {
-        if rgb == ADD && alpha == ADD {
-            Ok(())
-        } else {
-            Err(INVALID_ENUM)
-        }
-    })
+    current(|c| ColorUpdate::Equation(rgb, alpha).issue(c, index))
 }
 extern "C" fn equation(mode: u32) {
     check(None, mode, mode)

@@ -19,6 +19,7 @@ const SRC_ALPHA: u32 = 0x302;
 const INV_ALPHA: u32 = 0x303;
 
 mod indexed;
+pub(super) use indexed::ColorUpdate;
 #[derive(Clone, Copy)]
 struct Color {
     blend: bool,
@@ -290,9 +291,7 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
     }
     if cap == BLEND {
         if let Some(v) = update {
-            for slot in &mut c.raster.colors {
-                slot.blend = v
-            }
+            ColorUpdate::Enable(BLEND, v).issue(c, None)?;
         }
         return Ok(c.raster.colors[0].blend);
     }

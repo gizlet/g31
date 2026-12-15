@@ -19,6 +19,8 @@ mod entry;
 mod matrix;
 pub(super) use entry::lookup;
 #[cfg(test)]
+mod routing_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod texture_tests;
@@ -54,6 +56,10 @@ enum Op {
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
     BindTexture(u32),
+    ReadBuffer(u32),
+    DrawBuffer(u32),
+    DrawBuffers(Arc<[u32]>),
+    ColorState(Option<u32>, super::raster::ColorUpdate),
     Base(u32),
     Call(u32),
     Calls(Arc<[u32]>),
@@ -75,7 +81,7 @@ impl Drop for Body {
 impl Body {
     fn push(&mut self, op: &Op) -> Result<()> {
         let payload = match op {
-            Op::Calls(names) => std::mem::size_of_val(names.as_ref()),
+            Op::Calls(names) | Op::DrawBuffers(names) => std::mem::size_of_val(names.as_ref()),
             Op::Matrix(_) => size_of::<matrix::Op>(),
             Op::Upload(data) => size_of::<texture::Upload>()
                 .checked_add(data.byte_len())
@@ -503,6 +509,10 @@ impl Execution {
             Op::ActiveTexture(unit) => texture::select(c, *unit),
             Op::TextureParameter(target, p, v) => texture::parameter(c, *target, *p, *v),
             Op::BindTexture(name) => texture::bind_name(c, *name),
+            Op::ReadBuffer(mode) => c.apply_read_buffer(*mode),
+            Op::DrawBuffer(mode) => c.apply_draw_buffers(&[*mode], false),
+            Op::DrawBuffers(modes) => c.apply_draw_buffers(modes, true),
+            Op::ColorState(slot, change) => change.apply(c, *slot),
             Op::Upload(data) => {
                 // Nested calls can repeatedly reference the same payload.
                 // Bound copied bytes per top-level replay as well as the
@@ -619,6 +629,35 @@ pub(super) fn upload(c: &mut Binding, data: Arc<texture::Upload>) -> Result<()> 
         return Err(INVALID_OPERATION);
     }
     issue(c, Op::Upload(data), super::legacy_draw::submit)
+}
+
+/// Framebuffer bindings themselves execute immediately. Buffer selectors
+/// instead resolve against the FBO current when the list executes.
+pub(super) fn read_buffer(c: &mut Binding, mode: u32) -> Result<()> {
+    issue(c, Op::ReadBuffer(mode), super::legacy_draw::submit)
+}
+
+pub(super) fn draw_buffer(c: &mut Binding, mode: u32) -> Result<()> {
+    issue(c, Op::DrawBuffer(mode), super::legacy_draw::submit)
+}
+
+pub(super) fn draw_buffers(c: &mut Binding, modes: &[u32]) -> Result<()> {
+    if c.legacy.compiler.is_none() {
+        return c.apply_draw_buffers(modes, true);
+    }
+    issue(
+        c,
+        Op::DrawBuffers(Arc::from(modes)),
+        super::legacy_draw::submit,
+    )
+}
+
+pub(super) fn color_state(
+    c: &mut Binding,
+    index: Option<u32>,
+    change: super::raster::ColorUpdate,
+) -> Result<()> {
+    issue(c, Op::ColorState(index, change), super::legacy_draw::submit)
 }
 
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
