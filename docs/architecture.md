@@ -136,10 +136,9 @@ The [Linux pass](../crates/linux/src/triangle/mrt.rs) submits each
 application triangle once, even for sparse outputs. Colors have independent
 stores and blend state. The pass shares one depth/stencil attachment and
 holds every destination until the last fence. A pass with no color writes
-uses a temporary plane for the tiler. The supported blend factors remain
-limited to the fixed equations in [RasterState](../crates/bifrost/src/raster.rs).
-Secondary blend sources, advanced blend equations and logical operations
-remain outside this path.
+uses a temporary plane for the tiler. GL 3.3 checks for missing selected
+read and draw attachments. The ES path discards writes to unbound slots.
+Two simultaneous destinations sharing a write lease are unsupported.
 
 The [PIPE-17 application](../crates/egl/tests/mrt.c) compares all eight
 images after masked writes, a stencil increment, sparse draws and a
@@ -148,6 +147,35 @@ alpha-to-one and indexed ES blend factors. Host tests compile the same
 shader strings and inspect captured commands. The llvmpipe run checks
 the application's pixel expectations independently. Native writeback,
 sample restoration and stencil behavior still need board readback.
+
+## Tile blending
+
+The [GL state](../crates/core/src/gl/raster/indexed.rs) captures the
+RGB and alpha equations, factors, constant and write mask for each draw.
+The desktop path also supports the 16 logical operations on RGBA8.
+The common replace, alpha and additive combinations use fixed-function
+descriptors. Other combinations use a [Bifrost blend program](../crates/bifrost/src/isa/blend.rs)
+that reads the current sample with `LD_TILE`, preserves masked channels
+and writes through an immediate opaque `BLEND` descriptor. A four-sample
+draw with a programmable blend and multisampling enabled requests
+sample-frequency execution and the sample ID preload.
+
+Desktop GLSL 3.30 can assign two vectors to location zero through explicit
+indices or `glBindFragDataLocationIndexed`. Both feed one blend operation.
+The limit for secondary sources is one draw buffer. Ordinary draws can
+still use eight. The [linker](../crates/linux/src/triangle/batch/blends.rs)
+shares identical blend programs within a batch while keeping each caller's
+return address. It places the fragment and blend programs in one executable
+buffer and checks both job graphs, including the prefetch range. The last
+call returns to address zero.
+
+The [blend application](../crates/egl/tests/blend.c) exercises one and four
+samples, logic operations, separate arithmetic, indexed ES state and both
+forms of desktop dual-source binding. The [instruction tests](../crates/bifrost/tests/blend_isa.rs)
+decode and evaluate emitted clauses independently on the host. Neither the
+host model nor a successful llvmpipe run qualifies the GPU. Real tile data,
+rounding and coverage need device checks. The ES advanced blend modes and
+their barrier semantics remain open.
 
 ## GLES compute
 

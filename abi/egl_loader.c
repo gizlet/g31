@@ -63,6 +63,7 @@ int main(int argc, char **argv) {
         "glDrawBuffers","glReadBuffer","glClearBufferfv","glBlitFramebuffer",
         "glEnablei","glDisablei","glIsEnabledi","glColorMaski",
         "glGetBooleani_v","glGetIntegeri_v","glGetFragDataLocation",
+        "glLogicOp","glBlendColor","glGetFragDataIndex","glBindFragDataLocationIndexed",
         "glBlendFunci","glBlendFuncSeparatei","glBlendEquationi","glBlendEquationSeparatei"
     };
     for(size_t i=0;i<sizeof(mrt)/sizeof(*mrt);i++) REQUIRE(lookup(mrt[i]));

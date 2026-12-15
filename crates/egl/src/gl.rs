@@ -210,11 +210,17 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     #[test]
-    fn vendor_resolves_the_mrt_app_without_a_current_context() {
+    fn vendor_resolves_color_output_apps_without_a_current_context() {
         // GLVND can return a trampoline even when the vendor is missing
         // the target. Check the vendor lookup for every GL call as well.
         let mut calls = std::collections::BTreeSet::new();
-        for prefix in include_str!("../tests/mrt.c").split('(') {
+        for prefix in [
+            include_str!("../tests/mrt.c"),
+            include_str!("../tests/blend.c"),
+        ]
+        .into_iter()
+        .flat_map(|source| source.split('('))
+        {
             let name = prefix
                 .trim_end()
                 .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
@@ -226,6 +232,7 @@ mod tests {
             }
         }
         assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
+        assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
         for name in calls {
             let symbol = std::ffi::CString::new(name).unwrap();
             assert!(!proc(&symbol).is_null(), "missing {name}");

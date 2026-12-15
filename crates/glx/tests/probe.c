@@ -50,6 +50,7 @@ int main(void) {
         "glDrawBuffers","glReadBuffer","glClearBufferfv","glBlitFramebuffer",
         "glEnablei","glDisablei","glIsEnabledi","glColorMaski","glGetBooleani_v",
         "glGetIntegeri_v","glBindFragDataLocation","glGetFragDataLocation",
+        "glLogicOp","glBlendColor","glGetFragDataIndex","glBindFragDataLocationIndexed",
         "glXCreateContextAttribsARB","glBindFramebuffer","glBindFramebufferEXT",
         "glEGLImageTargetTexture2DOES","glEGLImageTargetRenderbufferStorageOES"
     };
