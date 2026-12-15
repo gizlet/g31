@@ -1,0 +1,11 @@
+#version 320 es
+layout(local_size_x=1) in;
+layout(location=0) uniform highp float x;
+layout(location=1) uniform highp float y;
+layout(location=2) uniform highp float z;
+layout(binding=1, std430) writeonly buffer Output {
+    highp float value;
+} target;
+void main() {
+    target.value = fma(x, y, z);
+}

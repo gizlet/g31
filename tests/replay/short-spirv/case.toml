@@ -1,0 +1,4 @@
+schema = 1
+encoding = "spirv"
+input_sha256 = "b263db113857145cd1ec390021310f185f50bd5e3027f4111c1c5d9b7c0890a4"
+expected = "error:Header"

@@ -1,0 +1,4 @@
+schema = 1
+encoding = "glsl"
+input_sha256 = "f50b8723019f0a868c55f1c0ae4d4991b31caf4bff016dcd3d0d4a6eb96f228e"
+expected = "code:2ffb85acaea7e6d66a39005ce08b5514bb655de9ee49d5279ab7c8d9e6da6c01"

@@ -1,7 +1,9 @@
 //! Run from the repository root via cargo xtask.
+mod bench;
 mod build;
 mod package;
 mod registry;
+mod replay;
 mod verdict;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -20,6 +22,7 @@ fn run(cmd: &mut Command) -> Result<()> {
 fn verify() -> Result<()> {
     verdict::verify_plan()?;
     registry::check(false)?;
+    replay::suite()?;
     run(Command::new("cargo").args(["fmt", "--all", "--", "--check"]))?;
     run(Command::new("cargo").args(["test", "--workspace", "--locked", "--offline"]))?;
     run(Command::new("cc").args([
@@ -44,6 +47,25 @@ fn verify() -> Result<()> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args {
+        [cmd, opt, case] if cmd == "replay" && opt == "--case" => replay::replay(case.as_ref()),
+        [cmd, p, h, s, suite]
+            if cmd == "test"
+                && p == "--profile"
+                && h == "host"
+                && s == "--suite"
+                && suite == "required" =>
+        {
+            verify()
+        }
+        [cmd, p, h, t, plan]
+            if cmd == "bench"
+                && p == "--profile"
+                && h == "host"
+                && t == "--plan"
+                && plan == "profiles/bench.toml" =>
+        {
+            bench::host()
+        }
         [cmd] if cmd == "fetch" => registry::fetch(),
         [cmd] if cmd == "generate" => registry::check(true),
         [cmd] if cmd == "registry" => registry::check(false),

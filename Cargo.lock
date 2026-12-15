@@ -547,6 +547,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "g31-compiler",
+ "g31-execution",
  "goblin",
  "roxmltree",
  "serde",

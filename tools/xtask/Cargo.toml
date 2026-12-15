@@ -13,3 +13,5 @@ goblin = "0.10"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 roxmltree = "0.21"
+g31-execution = { path = "../../crates/execution" }
+g31-compiler = { path = "../../crates/compiler" }
