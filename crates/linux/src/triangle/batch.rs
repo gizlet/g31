@@ -543,6 +543,30 @@ mod tests {
     }
 
     #[test]
+    fn trilinear_source_requires_coverage_through_the_last_texel() {
+        let program = crate::triangle::sampled::program().unwrap();
+        let draws = crate::triangle::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let mut source = TextureInfo::probe(Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 1280,
+            gpu_va: 0x07000000,
+            ..map()[0]
+        });
+        source.levels = 4;
+        source.sampler.mip = Some(crate::Filter::Linear);
+        plan.textures.fill(Some(source));
+        let image = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&image, map()).unwrap();
+        assert!(space.check(&vt).is_ok() && space.check(&fs).is_ok());
+        source.mapping.size -= 1;
+        plan.textures.fill(Some(source));
+        assert!(plan.graph(&image, map()).is_err());
+    }
+
+    #[test]
     fn direct_view_retains_separate_descriptor_and_plane_on_both_slots() {
         use crate::triangle::raster::Plane;
         let program = crate::triangle::sampled::program().unwrap();

@@ -4,7 +4,7 @@ use super::{Buffer, Device, Mapping, MemoryKind, Triangle, batch::BatchDraw, inv
 use g31_bifrost::{
     ClearPass, Color, Depth, Layout, Samples, Surface, Target,
     raster::RasterState,
-    texture::{Filter, Format, Sampler, TEXTURE_BYTES, Texture2D},
+    texture::{Filter, Format, MAX_MIPS, Sampler, TEXTURE_BYTES, Texture2D},
     triangle::{CONTEXT, StoreOrder},
 };
 use std::io;
@@ -95,6 +95,7 @@ impl From<DepthStencil<'_>> for DepthInfo {
 pub(super) struct TextureInfo {
     pub mapping: Mapping,
     pub size: [u32; 2],
+    pub levels: u8,
     pub sampler: Sampler,
     pub plane: Option<Plane>,
 }
@@ -134,76 +135,139 @@ impl TextureInfo {
         Self {
             mapping,
             size: [8, 8],
+            levels: 1,
             sampler: Sampler::NEAREST,
             plane: None,
         }
     }
     pub fn descriptor(self) -> io::Result<[u8; TEXTURE_BYTES]> {
         let gpu = self.mapping.gpu_va;
-        if self.sampler.mip.is_some() || self.mapping.size < TEXTURE_BYTES as u64 {
+        let count = usize::from(self.levels);
+        let allocation = chain_size(self.size, count, self.sampler)?;
+        if self.mapping.size < TEXTURE_BYTES as u64 || self.plane.is_some() && count != 1 {
             return Err(invalid(
-                "expected one texture level and a complete descriptor",
+                "expected one external level and a complete descriptor",
             ));
         }
-        let (pitch, _) = layout(self.size)?;
-        let plane = self.plane.unwrap_or(Plane {
-            mapping: self.mapping,
-            offset: sampled::PIXELS as u32,
-            stride: pitch,
-            format: Format::Rgba8,
-        });
-        let offset = u64::from(plane.offset);
-        let bytes = plane
-            .mapping
-            .size
-            .checked_sub(offset)
-            .ok_or(invalid("offset past sampled plane"))?;
-        Texture2D {
-            size: self.size,
-            format: plane.format,
-            srgb: false,
-            mips: &[Surface {
+        let mut surfaces = [Surface {
+            gpu: 0,
+            bytes: 0,
+            layout: Layout::Linear { pitch: 0 },
+        }; MAX_MIPS];
+        let format = if let Some(plane) = self.plane {
+            let offset = u64::from(plane.offset);
+            surfaces[0] = Surface {
                 gpu: plane
                     .mapping
                     .gpu_va
                     .checked_add(offset)
                     .ok_or(invalid("texture address overflow"))?,
-                bytes,
+                bytes: plane
+                    .mapping
+                    .size
+                    .checked_sub(offset)
+                    .ok_or(invalid("offset past sampled plane"))?,
                 layout: Layout::Linear {
                     pitch: plane.stride,
                 },
-            }],
+            };
+            plane.format
+        } else {
+            if self.mapping.size < u64::from(allocation) {
+                return Err(invalid("incomplete mip storage"));
+            }
+            let mut offset = sampled::PIXELS as u64;
+            for (i, s) in surfaces[..count].iter_mut().enumerate() {
+                let (pitch, length) = level_layout(self.size, i)?;
+                *s = Surface {
+                    gpu: gpu
+                        .checked_add(offset)
+                        .ok_or(invalid("mip address overflow"))?,
+                    bytes: u64::from(length),
+                    layout: Layout::Linear { pitch },
+                };
+                offset += u64::from(length);
+            }
+            Format::Rgba8
+        };
+        Texture2D {
+            size: self.size,
+            format,
+            srgb: false,
+            mips: &surfaces[..count],
         }
         .encode(gpu, self.sampler)
         .map_err(io::Error::other)
     }
 }
 
-fn layout([width, height]: [u32; 2]) -> io::Result<(u32, u32)> {
+pub(super) fn level_layout([w, h]: [u32; 2], i: usize) -> io::Result<(u32, u32)> {
+    if i >= MAX_MIPS {
+        return Err(invalid("invalid mip level"));
+    }
+    let [width, height] = [(w >> i).max(1), (h >> i).max(1)];
     if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
         return Err(invalid("invalid texture extent"));
     }
     let pitch = (width * 4).next_multiple_of(64);
-    Ok((pitch, sampled::PIXELS as u32 + pitch * height))
+    Ok((pitch, pitch * height))
 }
 
-fn upload_image(info: TextureInfo, src: &[u8]) -> io::Result<Vec<u8>> {
-    let (pitch, size) = layout(info.size)?;
-    let width = info.size[0] as usize * 4;
-    if src.len() != width * info.size[1] as usize {
-        return Err(invalid("expected tightly packed RGBA8 texture"));
+fn chain_size(size: [u32; 2], count: usize, sampler: Sampler) -> io::Result<u32> {
+    if size.contains(&0) || size.iter().any(|&n| n > 16384) {
+        return Err(invalid("invalid mip base"));
     }
+    let max = size[0].max(size[1]).ilog2() as usize + 1;
+    if count == 0 || count > max || (sampler.mip.is_some() && count != max) {
+        return Err(invalid("incomplete or excess mip levels"));
+    }
+    let mut total = sampled::PIXELS as u32;
+    for i in 0..count {
+        total = total
+            .checked_add(level_layout(size, i)?.1)
+            .ok_or(invalid("mip storage overflow"))?;
+    }
+    Ok(total)
+}
+
+fn validate_upload(size: [u32; 2], levels: &[(&[u8], usize)], sampler: Sampler) -> io::Result<u32> {
+    let bytes = chain_size(size, levels.len(), sampler)?;
+    for (i, &(src, pitch)) in levels.iter().enumerate() {
+        let width = (size[0] >> i).max(1) as usize * 4;
+        let height = (size[1] >> i).max(1) as usize;
+        let end = pitch
+            .checked_mul(height - 1)
+            .and_then(|n| n.checked_add(width))
+            .ok_or(invalid("source mip pitch overflow"))?;
+        if pitch < width || src.len() < end {
+            return Err(invalid("source mip overrun"));
+        }
+    }
+    Ok(bytes)
+}
+
+fn upload_image(info: TextureInfo, levels: &[(&[u8], usize)]) -> io::Result<Vec<u8>> {
+    if info.plane.is_some() || levels.len() != usize::from(info.levels) {
+        return Err(invalid("mip layout mismatch"));
+    }
+    let size = validate_upload(info.size, levels, info.sampler)?;
     let descriptor = info.descriptor()?;
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize)
         .map_err(io::Error::other)?;
     data.resize(size as usize, 0);
     data[..TEXTURE_BYTES].copy_from_slice(&descriptor);
-    for (row, source) in data[sampled::PIXELS..]
-        .chunks_exact_mut(pitch as usize)
-        .zip(src.chunks_exact(width))
-    {
-        row[..width].copy_from_slice(source);
+    let mut at = sampled::PIXELS;
+    for (i, &(src, pitch)) in levels.iter().enumerate() {
+        let (row, len) = level_layout(info.size, i)?;
+        let width = (info.size[0] >> i).max(1) as usize * 4;
+        for (y, dst) in data[at..at + len as usize]
+            .chunks_exact_mut(row as usize)
+            .enumerate()
+        {
+            dst[..width].copy_from_slice(&src[y * pitch..y * pitch + width]);
+        }
+        at += len as usize;
     }
     Ok(data)
 }
@@ -226,18 +290,48 @@ impl Device {
         src: &[u8],
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        let (_, bytes) = layout(size)?;
-        if src.len() != size[0] as usize * size[1] as usize * 4 {
-            return Err(invalid("invalid RGBA8 upload size"));
+        self.upload_levels(size, &[src], sampler)
+    }
+
+    /// Tightly packed RGBA8 mip inputs, base level first. Mip-filtering
+    /// samplers require every level through the 1×1 image.
+    pub fn upload_levels(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+    ) -> io::Result<SampledImage> {
+        chain_size(size, levels.len(), sampler)?;
+        let mut pitched = [(&[][..], 0usize); MAX_MIPS];
+        for (i, src) in levels.iter().enumerate() {
+            let width = (size[0] >> i).max(1) as usize * 4;
+            let height = (size[1] >> i).max(1) as usize;
+            if src.len() != width * height {
+                return Err(invalid("expected tight mip data"));
+            }
+            pitched[i] = (*src, width);
         }
+        self.upload_pitched_levels(size, &pitched[..levels.len()], sampler)
+    }
+
+    /// Each tuple is a source byte slice and its row pitch in bytes. Only
+    /// visible texels are read. Padding after the last row is optional.
+    pub fn upload_pitched_levels(
+        &self,
+        size: [u32; 2],
+        levels: &[(&[u8], usize)],
+        sampler: Sampler,
+    ) -> io::Result<SampledImage> {
+        let bytes = validate_upload(size, levels, sampler)?;
         let buffer = self.allocate(bytes, MemoryKind::Data)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
+            levels: levels.len() as u8,
             sampler,
             plane: None,
         };
-        buffer.write(0, &upload_image(info, src)?)?;
+        buffer.write(0, &upload_image(info, levels)?)?;
         Ok(SampledImage {
             buffer,
             source: None,
@@ -292,6 +386,7 @@ impl Device {
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
+            levels: 1,
             sampler,
             plane: Some(plane),
         };
@@ -331,6 +426,56 @@ mod tests {
     }
 
     #[test]
+    fn non_power_of_two_trilinear_levels_have_independent_pitches() {
+        let sampler = Sampler {
+            mip: Some(Filter::Linear),
+            ..clamp(true)
+        };
+        let info = TextureInfo {
+            mapping: BO,
+            size: [5, 3],
+            levels: 3,
+            sampler,
+            plane: None,
+        };
+        let base: [u8; 68] = std::array::from_fn(|i| i as u8);
+        let middle = [0xa9; 8];
+        let tail = [0x65; 4];
+        let levels = [(&base[..], 24), (&middle[..], 8), (&tail[..], 32)];
+        let image = upload_image(info, &levels).unwrap();
+        assert_eq!(image.len(), 640);
+        assert_eq!(read(&image, 8), 0x00022688);
+        assert_eq!(read(&image, 12), 2 << 24);
+        assert_eq!(read(&image, 32) >> 30, 3);
+        assert_eq!(read(&image, 36), 2 << 24);
+        for (at, offset, len) in [(64, 320, 192), (80, 512, 64), (96, 576, 64)] {
+            assert_eq!(read(&image, at), BO.gpu_va as u32 + offset);
+            assert_eq!((read(&image, at + 8), read(&image, at + 12)), (64, len));
+        }
+        for i in 0..3 {
+            let start = 320 + 64 * i;
+            assert_eq!(&image[start..start + 20], &base[i * 24..i * 24 + 20]);
+            assert!(image[start + 20..start + 64].iter().all(|&b| b == 0));
+        }
+        assert_eq!(&image[512..520], middle.as_slice());
+        assert_eq!(&image[576..580], tail.as_slice());
+        for count in [0, 1, 2, 4, 15, usize::MAX] {
+            assert!(chain_size(info.size, count, sampler).is_err());
+        }
+        assert!(chain_size([1, 1], 1, sampler).is_ok());
+        assert!(chain_size([16384, 1], 15, sampler).is_ok());
+        assert!(chain_size([0, 1], 1, sampler).is_err());
+        let mut nearest = info;
+        nearest.sampler.mip = Some(Filter::Nearest);
+        assert_eq!(read(&nearest.descriptor().unwrap(), 32) >> 30, 0);
+        nearest.mapping.size = 639;
+        assert!(nearest.descriptor().is_err());
+        for bad in [(&base[..67], 24), (&base[..], 19), (&base[..], usize::MAX)] {
+            assert!(upload_image(info, &[bad, levels[1], levels[2]]).is_err());
+        }
+    }
+
+    #[test]
     fn independent_sampler_filters_and_all_fourccs() {
         let sampler = Sampler {
             min: Filter::Nearest,
@@ -342,6 +487,7 @@ mod tests {
             let info = TextureInfo {
                 mapping: BO,
                 size: [13, 7],
+                levels: 1,
                 sampler,
                 plane: Some(Plane {
                     mapping: SRC,
@@ -366,16 +512,17 @@ mod tests {
         let mut info = TextureInfo {
             mapping: BO,
             size: [3, 2],
+            levels: 1,
             sampler: clamp(false),
             plane: None,
         };
         let data: [u8; 24] = std::array::from_fn(|i| i as u8);
-        let b = upload_image(info, &data).unwrap();
+        let b = upload_image(info, &[(&data, 12)]).unwrap();
         let dst = &b[sampled::PIXELS..];
         assert_eq!(&dst[..12], &data[..12]);
         assert_eq!(&dst[64..76], &data[12..]);
         assert!(dst[12..64].iter().all(|&n| n == 0));
-        assert!(upload_image(info, &data[..23]).is_err());
+        assert!(upload_image(info, &[(&data[..23], 12)]).is_err());
         for (offset, stride) in [(1, 64), (0, 12), (4032, 64), (0, u32::MAX)] {
             info.plane = Some(Plane {
                 mapping: SRC,

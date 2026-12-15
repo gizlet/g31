@@ -185,7 +185,7 @@ fn batch_graph(
             }
             let texture = Address::new(bo, 0, 32);
             let sampler = Address::new(bo, 32, 32);
-            let level = Address::new(bo, 64, 16);
+            let level = Address::new(bo, 64, 16 * u64::from(info.levels));
             let bytes = info.descriptor()?;
             let (source, offset) = if let Some(plane) = info.plane {
                 let source = plane.mapping.bo();
@@ -201,14 +201,23 @@ fn batch_graph(
             } else {
                 (bo, sampled::PIXELS as u64)
             };
-            let pixels = Address::new(source, offset, ptr(&bytes, 72) >> 32);
             first.reference(tiler, texture, ptr(g, 352));
             first.reference(tiler, sampler, ptr(g, 360));
             second.indirect(arena, texture);
             second.indirect(arena, sampler);
             for chain in [&mut first, &mut second] {
                 chain.reference(texture, level, ptr(&bytes, 16));
-                chain.reference(level, pixels, ptr(&bytes, 64));
+                let mut base = offset;
+                for mip in 0..usize::from(info.levels) {
+                    let size = if let Some(plane) = info.plane {
+                        u64::from(plane.stride) * u64::from(info.size[1])
+                    } else {
+                        u64::from(raster::level_layout(info.size, mip)?.1)
+                    };
+                    let pixels = Address::new(source, base, size);
+                    chain.reference(level, pixels, ptr(&bytes, 64 + 16 * mip));
+                    base += size;
+                }
             }
         } else if record.texture.is_some()
             || ptr(g, 352) != 0
