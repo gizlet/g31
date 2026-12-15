@@ -10,6 +10,10 @@ on:
     branches: [main, codex/native-g31]
   workflow_dispatch:
     inputs:
+      upload:
+        description: Rebuild the verified commit and retain the matching development package.
+        type: boolean
+        default: false
       pull_request_number:
         description: Pull request to run for; leave empty to run on the selected ref.
         required: false
@@ -49,6 +53,9 @@ jobs:
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
     runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
     timeout-minutes: 45
+    outputs:
+      revision: ${{ steps.identity.outputs.revision }}
+      digest: ${{ steps.identity.outputs.digest }}
     # The job runs pull-request code: read-only token and no secrets.
     permissions:
       contents: read
@@ -60,7 +67,8 @@ jobs:
         with:
           ref: ${{ needs.start.outputs.head_sha || github.sha }}
           persist-credentials: false
-      - name: Check host and install build prerequisites
+      - &prerequisites
+        name: Check host and install build prerequisites
         run: |
           test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = aarch64
@@ -68,7 +76,8 @@ jobs:
             sudo apt-get update -q
             sudo apt-get install -y --no-install-recommends build-essential xz-utils libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth
           fi
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      - &rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.100.0
           components: clippy,rustfmt
@@ -93,6 +102,43 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
+      - name: Record the exact tested inputs and package digest
+        id: identity
+        run: |
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          sha256sum dist/graphics.json dist/*.tar >> "$GITHUB_STEP_SUMMARY"
+
+  # Fetching an artifact action must not prevent the verification job from
+  # starting. The second runner has its own checkout and no shared workspace.
+  archive:
+    name: Retain matching development package
+    needs: package
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.upload && inputs.pull_request_number == '')
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.package.outputs.revision }}
+          persist-credentials: false
+      - *prerequisites
+      - *rust
+      - run: cargo fetch --locked
+      - run: cargo xtask fetch
+      - run: cargo xtask build --target aarch64-unknown-linux-gnu --release
+      - run: cargo xtask package --manifest dist/graphics.json
+      - name: Require byte-identical files
+        env:
+          TESTED: ${{ needs.package.outputs.digest }}
+        run: |
+          cd dist
+          printf '%s  SHA256SUMS\n' "$TESTED" | sha256sum -c -
+          sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: g31-arm64-development

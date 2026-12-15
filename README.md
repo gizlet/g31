@@ -41,6 +41,11 @@ test against the built core. The [CI workflow](.github/workflows/ci.yml)
 uses a self-hosted Linux ARM64 runner for these jobs. Loader tests require
 system GLVND, libvulkan, X11 development headers, Xvfb, xauth and timeout.
 
+Branch and PR validation records the tested commit and file checksums.
+Pushes to main and manual non-PR runs with `upload` enabled also run an
+independent archive job. It rebuilds exactly the tested commit on ARM64
+and compares the complete checksum list before retaining the artifacts.
+
 ```console
 cargo xtask probe-egl
 cargo xtask probe-glx
