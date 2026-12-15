@@ -133,6 +133,8 @@ impl State {
             depth: (ds && self.depth).then_some(self.depth_test),
             stencil: (ds && self.stencil).then_some(self.stencil_test),
             uv: None,
+            position_z: None,
+            colors: None,
             flip_y,
         })
     }

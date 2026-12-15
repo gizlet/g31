@@ -66,6 +66,7 @@ impl Shader {
 }
 struct Executable {
     program: Arc<Program>,
+    locations: [u8; 3],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
@@ -105,6 +106,9 @@ struct Values {
 #[derive(Default)]
 pub struct Link {
     attached: Vec<u32>,
+    // A binding request affects future links only. Installed programs and
+    // their pending draws retain the resolved slots of their own generation.
+    bindings: super::interface::Bindings,
     installed: usize,
     pub deleted: bool,
     pub log: String,
@@ -120,6 +124,30 @@ impl Link {
     pub fn binary(&self) -> Result<&Program> {
         Ok(&self.executable.as_ref().ok_or(INVALID_OPERATION)?.program)
     }
+    pub fn attribute(&self, name: &[u8]) -> Result<Option<i32>> {
+        let executable = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
+        Ok(super::interface::attributes(&executable.program)
+            .find(|a| a.name.as_bytes() == name)
+            .map(|a| executable.locations[a.index] as i32))
+    }
+    pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
+        let bin = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
+        let index = location as usize;
+        let values = lock(&bin.values);
+        if bin.program.sampler().is_some() && index == bin.program.uniforms().len() {
+            return Ok(UniformValue::Sampler(values.sampler));
+        }
+        let u = bin.program.uniforms().get(index).ok_or(INVALID_OPERATION)?;
+        let (start, count) = (u.word as usize, u.components as usize);
+        let mut out = [0.; 16];
+        out[..count].copy_from_slice(&values.numeric[start..start + count]);
+        Ok(UniformValue::Numeric(out, count))
+    }
+}
+
+pub(super) enum UniformValue {
+    Numeric([f32; 16], usize),
+    Sampler(i32),
 }
 
 #[derive(Default)]
@@ -185,6 +213,14 @@ impl Objects {
         let id = self.name()?;
         self.programs.insert(id, Link::default());
         Ok(id)
+    }
+    pub fn bind_attribute(&mut self, p: u32, index: u32, name: &[u8]) -> Result<()> {
+        self.program(p)?;
+        self.programs
+            .get_mut(&p)
+            .unwrap()
+            .bindings
+            .bind(index, name)
     }
     pub fn attach(&mut self, p: u32, s: u32, client: Client) -> Result<()> {
         let attached = &self.program(p)?.attached;
@@ -292,6 +328,7 @@ pub struct Binding {
 }
 pub struct Recorded {
     pub program: Arc<Program>,
+    pub(super) locations: [u8; 3],
     pub values: Vec<f32>,
     pub(super) texture: Option<super::texture::Sample>,
 }
@@ -316,10 +353,13 @@ impl Binding {
     pub fn link(&mut self, name: u32) -> Result<()> {
         let mut table = lock(&self.objects);
         table.program(name)?;
-        let result = table.link_stages(name);
+        let result = table.link_stages(name).and_then(|(program, sources)| {
+            let locations = table.programs[&name].bindings.resolve(&program)?;
+            Ok((program, sources, locations))
+        });
         let link = table.programs.get_mut(&name).unwrap();
         match result {
-            Ok((program, sources)) => {
+            Ok((program, sources, locations)) => {
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(program.uniform_words())
@@ -327,6 +367,7 @@ impl Binding {
                 values.resize(program.uniform_words(), 0.);
                 let binary = Arc::new(Executable {
                     program: Arc::new(program),
+                    locations,
                     sources,
                     variants: Mutex::default(),
                     values: Mutex::new(Values {
@@ -411,6 +452,7 @@ impl Binding {
             .transpose()?;
         Ok(Recorded {
             program,
+            locations: bin.locations,
             values,
             texture,
         })

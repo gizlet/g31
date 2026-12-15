@@ -144,6 +144,7 @@ pub(super) fn submit(
         packets.push((
             Recorded {
                 program: binary.clone(),
+                locations: [0, 1, 2],
                 values,
                 texture,
             },

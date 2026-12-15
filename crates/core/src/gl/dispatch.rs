@@ -1,5 +1,5 @@
 //! API-facing shader and program operations shared by EGL and GLX.
-use super::objects::*;
+use super::{interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
 use g31_compiler::graphics::Stage;
 use std::{
@@ -213,6 +213,30 @@ extern "C" fn uniform4f(i: i32, x: f32, y: f32, z: f32, w: f32) {
     current(|c| c.uniform(i, &[x, y, z, w]))
 }
 
+unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *const f32) {
+    current(|c| {
+        if c.legacy.in_begin() || c.current() == 0 {
+            return Err(INVALID_OPERATION);
+        }
+        if count < 0 {
+            return Err(INVALID_VALUE);
+        }
+        if i == -1 || count == 0 {
+            return Ok(());
+        }
+        // All numeric uniforms in this language subset are non-array.
+        if count != 1 {
+            return Err(INVALID_OPERATION);
+        }
+        if value.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: GL requires N values, consumed before return even if the
+        // client changes the source before the next draw.
+        c.uniform(i, &unsafe { value.cast::<[f32; N]>().read_unaligned() })
+    })
+}
+
 unsafe extern "C" fn source(
     s: u32,
     count: i32,
@@ -287,10 +311,15 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
                 0x8b86 => program.binary().map_or(0, |p| {
                     p.uniforms().len() as i32 + i32::from(p.sampler().is_some())
                 }),
-                0x8b89 => program.binary().map_or(0, |p| {
-                    i32::from(p.active_attribute().is_some())
-                        + i32::from(p.uv_attribute().is_some())
-                }),
+                0x8b87 => program
+                    .binary()
+                    .map_or(0, |p| interface::max_name(interface::uniforms(p))),
+                0x8b89 => program
+                    .binary()
+                    .map_or(0, |p| interface::attributes(p).count() as i32),
+                0x8b8a => program
+                    .binary()
+                    .map_or(0, |p| interface::max_name(interface::attributes(p))),
                 _ => return Err(INVALID_ENUM),
             }
         };
@@ -336,39 +365,105 @@ unsafe extern "C" fn shader_log(s: u32, size: i32, len: *mut i32, out: *mut c_ch
 unsafe extern "C" fn shader_source(s: u32, size: i32, len: *mut i32, out: *mut c_char) {
     current(|c| string_output(&lock(&c.objects).shader(s)?.source, size, len, out))
 }
+unsafe extern "C" fn bind_attribute(p: u32, index: u32, name: *const c_char) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if name.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: a GL attribute name is NUL-terminated and remains live
+        // until the binding has been copied.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        lock(&c.objects).bind_attribute(p, index, name)
+    })
+}
+
+unsafe extern "C" fn active<const UNIFORM: bool>(
+    p: u32,
+    index: u32,
+    capacity: i32,
+    length: *mut i32,
+    size: *mut i32,
+    ty: *mut u32,
+    name: *mut c_char,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if capacity < 0 || size.is_null() || ty.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let table = lock(&c.objects);
+        let program = table.program(p)?.binary().map_err(|_| INVALID_VALUE)?;
+        let var = if UNIFORM {
+            interface::uniforms(program).nth(index as usize)
+        } else {
+            interface::attributes(program).nth(index as usize)
+        }
+        .ok_or(INVALID_VALUE)?;
+        string_output(var.name, capacity, length, name)?;
+        // SAFETY: two mandatory scalar outputs, validated above. The
+        // compiler currently accepts only non-array attributes and uniforms.
+        unsafe {
+            size.write_unaligned(1);
+            ty.write_unaligned(var.ty)
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn get_uniform<const INTEGER: bool>(p: u32, location: i32, out: *mut c_void) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let value = lock(&c.objects).program(p)?.uniform_value(location)?;
+        // SAFETY: glGetUniform requires space for the queried uniform's
+        // complete value. Preserve integer precision for sampler queries.
+        unsafe {
+            match value {
+                UniformValue::Sampler(n) if INTEGER => out.cast::<i32>().write_unaligned(n),
+                UniformValue::Sampler(n) => out.cast::<f32>().write_unaligned(n as f32),
+                UniformValue::Numeric(values, n) => {
+                    for (i, &v) in values[..n].iter().enumerate() {
+                        if INTEGER {
+                            out.cast::<i32>().add(i).write_unaligned(v.round() as i32)
+                        } else {
+                            out.cast::<f32>().add(i).write_unaligned(v)
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
     current::<Option<i32>>(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         if name.is_null() {
             return Err(INVALID_VALUE);
         }
         // SAFETY: GL name is a borrowed NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let t = lock(&c.objects);
-        let program = t.program(p)?.binary()?;
-        Ok(if uniform {
-            program
-                .uniforms()
-                .iter()
-                .position(|u| u.name.as_bytes() == name)
-                .map(|i| i as i32)
-                .or_else(|| {
-                    program
-                        .sampler()
-                        .is_some_and(|s| s.as_bytes() == name)
-                        .then_some(program.uniforms().len() as i32)
-                })
+        let link = t.program(p)?;
+        if uniform {
+            Ok(interface::uniforms(link.binary()?)
+                .find(|v| v.name.as_bytes() == name)
+                .map(|v| v.index as i32))
         } else {
-            program
-                .active_attribute()
-                .is_some_and(|s| s.as_bytes() == name)
-                .then_some(0)
-                .or_else(|| {
-                    program
-                        .uv_attribute()
-                        .is_some_and(|s| s.as_bytes() == name)
-                        .then_some(1)
-                })
-        })
+            link.attribute(name)
+        }
     })
     .unwrap_or(-1)
 }
@@ -492,9 +587,14 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
         return raster;
     }
     macro_rules! commands{
-        ($($gl:literal=>$f:ident),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>super::vertex::lookup(name)}}
+        ($($gl:literal=>$f:expr),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>super::vertex::lookup(name)}}
     }
     commands! {
+        b"glBindAttribLocation"=>bind_attribute,
+        b"glGetActiveUniform"=>active::<true>, b"glGetActiveAttrib"=>active::<false>,
+        b"glGetUniformfv"=>get_uniform::<false>,b"glGetUniformiv"=>get_uniform::<true>,
+        b"glUniform1fv"=>uniform_vector::<1>, b"glUniform2fv"=>uniform_vector::<2>,
+        b"glUniform3fv"=>uniform_vector::<3>, b"glUniform4fv"=>uniform_vector::<4>,
         b"glGetString"=>get_string,
         b"glGetStringi"=>indexed_string,b"glGetIntegerv"=>get_integer,
         b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
@@ -512,6 +612,147 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attached(vertex: &str, fragment: &str) -> u32 {
+        let p = create_program();
+        for (stage, text) in [(0x8b31, vertex), (0x8b30, fragment)] {
+            let shader = create_shader(stage);
+            // SAFETY: the slice is readable through its explicit byte length.
+            unsafe { source(shader, 1, &text.as_ptr().cast(), &(text.len() as i32)) };
+            compile(shader);
+            attach(p, shader);
+            delete_shader(shader);
+        }
+        p
+    }
+    const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
+    const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn shared_program_installs_frozen_attribute_maps_per_context() {
+        // SAFETY: both sessions own live handles, names are NUL terminated.
+        unsafe {
+            let a = create(0x30a0, null_mut());
+            assert!(bind(a));
+            let b = create(0x30a0, a);
+            let p = attached(&VS.replace("layout(location = 0) ", ""), FS);
+            let name = c"position".as_ptr();
+            bind_attribute(p, 5, name);
+            bind_attribute(p, 1, c"unused".as_ptr());
+            link(p);
+            use_program(p);
+            assert_eq!(attrib_location(p, name), 5);
+            assert_eq!(attrib_location(p, c"unused".as_ptr()), -1);
+            let before = current(|c| c.record().map(Some)).unwrap();
+            assert!(bind(b));
+            use_program(p);
+            bind_attribute(p, 8, name);
+            assert_eq!(attrib_location(p, name), 5);
+            link(p);
+            assert_eq!(attrib_location(p, name), 8);
+            assert_eq!(current(|c| Ok(c.record()?.locations[0])), 8);
+            assert!(bind(a));
+            assert_eq!(current(|c| Ok(c.record()?.locations[0])), 5);
+            assert_eq!(before.locations[0], 5);
+            use_program(p);
+            assert_eq!(current(|c| Ok(c.record()?.locations[0])), 8);
+            assert_eq!(get_error(), 0);
+            bind_attribute(p, 16, name);
+            assert_eq!(get_error(), INVALID_VALUE);
+            bind_attribute(p, 0, c"gl_Position".as_ptr());
+            assert_eq!(get_error(), INVALID_OPERATION);
+            let explicit = attached(VS, FS);
+            bind_attribute(explicit, 6, name);
+            link(explicit);
+            assert_eq!(attrib_location(explicit, name), 0);
+            assert_eq!(get_error(), 0);
+            unbind(a);
+            destroy(a);
+            destroy(b);
+        }
+    }
+
+    #[test]
+    fn reflection_truncation_vector_uniforms_and_noncurrent_readback() {
+        // SAFETY: all output dimensions, object names and handles live for
+        // the duration of their calls. The last lane is a guard value.
+        unsafe {
+            let a = create(0x30a0, null_mut());
+            assert!(bind(a));
+            let p = attached(VS, FS);
+            link(p);
+            use_program(p);
+            for (what, expected) in [(0x8b86, 2), (0x8b87, 6), (0x8b89, 1), (0x8b8a, 9)] {
+                let mut n = -1;
+                program_iv(p, what, &mut n);
+                assert_eq!(n, expected);
+            }
+            let mut name = [255u8; 6];
+            let (mut size, mut ty, mut len) = (0, 0, -1);
+            active::<false>(
+                p,
+                0,
+                5,
+                &mut len,
+                &mut size,
+                &mut ty,
+                name.as_mut_ptr().cast(),
+            );
+            assert_eq!((len, size, ty), (4, 1, 0x8b50));
+            assert_eq!(&name, b"posi\0\xff");
+            active::<true>(p, 1, 0, &mut len, &mut size, &mut ty, null_mut());
+            assert_eq!((len, size, ty), (0, 1, 0x8b52));
+            let location = uniform_location(p, c"gain".as_ptr());
+            let mut src = [0.1, 0.2, 0.4, 0.8];
+            uniform_vector::<4>(location, 1, src.as_ptr());
+            src.fill(0.);
+            use_program(0);
+            let mut value = [-1f32; 5];
+            get_uniform::<false>(p, location, value.as_mut_ptr().cast());
+            assert_eq!(value, [0.1, 0.2, 0.4, 0.8, -1.]);
+            assert_eq!(get_error(), 0);
+            use_program(p);
+            uniform_vector::<3>(location, 1, src.as_ptr());
+            assert_eq!(get_error(), INVALID_OPERATION);
+            uniform_vector::<4>(location, 2, null());
+            assert_eq!(get_error(), INVALID_OPERATION);
+            active::<true>(p, 2, 0, &mut len, &mut size, &mut ty, null_mut());
+            assert_eq!(get_error(), INVALID_VALUE);
+            assert_eq!((len, size, ty), (0, 1, 0x8b52));
+            unbind(a);
+            destroy(a);
+        }
+    }
+
+    #[test]
+    fn active_slot_collision_fails_link_before_replacing_the_current_binding() {
+        let src = include_str!("../../../compiler/tests/shaders/ui.vert")
+            .replace("layout(location=0) ", "")
+            .replace("layout(location=1) ", "");
+        let fs = "#version 300 es\nprecision highp float; in vec2 uv; out vec4 outColor; void main(){outColor=vec4(uv,0.,1.);}";
+        // SAFETY: shader sources remain live and the output is one GLint.
+        unsafe {
+            let a = create(0x30a0, null_mut());
+            assert!(bind(a));
+            let p = attached(&src, fs);
+            bind_attribute(p, 0, c"vertexTexCoord".as_ptr());
+            link(p);
+            use_program(p);
+            let pos = c"position".as_ptr();
+            assert_eq!(attrib_location(p, pos), 1);
+            bind_attribute(p, 0, pos);
+            link(p);
+            let mut linked = -1;
+            program_iv(p, 0x8b82, &mut linked);
+            assert_eq!((linked, get_error()), (0, 0));
+            assert_eq!(current(|c| Ok(c.record()?.locations)), [1, 0, 0]);
+            bind_attribute(p, 7, pos);
+            link(p);
+            assert_eq!(current(|c| Ok(c.record()?.locations)), [7, 0, 0]);
+            assert_eq!(get_error(), 0);
+            unbind(a);
+            destroy(a);
+        }
+    }
     #[test]
     fn stale_window_system_unbind_preserves_newer_context() {
         // SAFETY: the two window systems keep their handles until teardown.
