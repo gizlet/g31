@@ -270,7 +270,8 @@ impl<'a> Reader<'a> {
             .flatten()
             .any(|d| d.name == name)
             || self.sampler == Some(name)
-            || matches!(name, "texture" | "texture2D" | "sampler2D")
+            || name == "sampler2D"
+            || (self.profile == Profile::Sampled && matches!(name, "texture" | "texture2D"))
         {
             return Err(error(line, "duplicate or excessive declarations"));
         }

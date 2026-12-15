@@ -613,9 +613,28 @@ fn independent_xyz_uv_and_color_survive_matrix_sampling_and_tint() {
         assert_eq!(f[0], Some([0.03125, 0.03125, 0.09375, 0.1875]));
         if matches!(version, "100" | "300 es") {
             let conditional = fs.replace("precision mediump float;", HIGH_PRECISION);
-            assert_eq!(p.code(), colored_pair(&vs, &conditional).code());
+            let highp_vs = vs.replace("precision mediump float;", "precision highp float;");
+            assert_eq!(p.code(), colored_pair(&highp_vs, &conditional).code());
         }
     }
+}
+
+#[test]
+fn varying_color_does_not_depend_on_a_live_uniform_tint() {
+    let fs = COLORED_FS.replace("texelColor*colDiffuse*fragColor", "fragColor*texelColor");
+    let p = colored_pair(COLORED_VS, &fs);
+    assert_eq!(p.uniform_words(), 16);
+    let push = p.push(Stage::Fragment, [32; 2], &M).unwrap();
+    assert!(push.is_empty());
+    let out = model_all(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        [[0.25, 0.5, 0., 1.], [0.5, 0.25, 1., 0.25], [f32::NAN; 4]],
+    );
+    assert_eq!(out[0], Some([0.125, 0.125, 0.75, 0.125]));
+    // Legacy nonsampling code may still use texture as a variable.
+    let legacy = "#version 120\nuniform vec4 texture;void main(){gl_FragColor=texture;}";
+    compile_shader(Stage::Fragment, legacy).unwrap();
 }
 
 #[test]
