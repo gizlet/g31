@@ -47,6 +47,8 @@ pub(super) struct Bindings {
     pub indirect: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
     pending: VecDeque<Arc<Write>>,
+    issued: u64,
+    last_feedback: u64,
     failed: Arc<AtomicBool>,
 }
 impl Bindings {
@@ -63,6 +65,26 @@ impl Bindings {
         }
     }
 
+    pub(super) fn feedback_sequence(&self) -> u64 {
+        self.last_feedback
+    }
+    /// Poll only up to the query's own high-water mark. A later dispatch
+    /// or capture must not delay a result already ready on the GPU.
+    pub(super) fn query_ready(&mut self, sequence: u64, wait: bool) -> Result<bool> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(CONTEXT_LOST);
+        }
+        let start = Instant::now();
+        while self.issued - (self.pending.len() as u64) < sequence {
+            let w = self.pending.front().ok_or(INVALID_OPERATION)?;
+            if !wait && w.fence.status() == Status::Active {
+                return Ok(false);
+            }
+            w.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
+            self.pending.pop_front();
+        }
+        Ok(true)
+    }
     fn poll(&mut self, drain: bool) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
@@ -202,6 +224,9 @@ pub(in crate::gl) extern "C" fn finish() -> u32 {
 
 fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {
     command(|c| {
+        if target == feedback::BUFFER {
+            return feedback::bind_buffer(c, index, name, range);
+        }
         if c.client != Client::Es || target != SHADER {
             return Err(INVALID_ENUM);
         }
@@ -243,6 +268,9 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 
 fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
+    if matches!(name, 0x8c8f | 0x8c84 | 0x8c85) {
+        return c.inputs.feedback.indexed(c.client, name, index);
+    }
     if name == 0x0be2 || c.client == Client::Es && matches!(name, 0x80c8..=0x80cb | 0x8009 | 0x883d)
     {
         return c.raster.blend_param(name, index).map(i64::from);
@@ -571,6 +599,163 @@ pub(in crate::gl) fn dispatch(
         .retain(|old| !covered(&old.target, &write.target));
     bytes.writes.push_back(write.clone());
     buffers.pending.push_back(write);
+    buffers.issued += 1;
+    Ok(())
+}
+
+/// A single vertex job produces up to four streams. Acquire distinct stores
+/// in pointer order, but bind GPU outputs in variation order. The same GL
+/// buffer may be used for disjoint ranges in separate streams.
+pub(super) fn capture(
+    buffers: &mut Bindings,
+    device: &Device,
+    targets: &[feedback::Target],
+    program: &g31_compiler::graphics::Program,
+    values: &[f32],
+    vertices: &[g31_linux::Vertex],
+) -> Result<()> {
+    if targets.is_empty() || targets.len() > 4 || vertices.is_empty() {
+        return Err(INVALID_OPERATION);
+    }
+    if buffers.failed.load(Ordering::Acquire) || device.is_lost() {
+        return Err(CONTEXT_LOST);
+    }
+    buffers.poll(buffers.pending.len() + targets.len() > MAX_PENDING)?;
+    let strides = program.feedback().ok_or(INVALID_OPERATION)?.strides();
+    if strides.len() != targets.len()
+        || targets
+            .iter()
+            .zip(strides)
+            .any(|(t, &s)| vertices.len().checked_mul(s as usize) != Some(t.range.len()))
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let mut stores = Vec::new();
+    stores
+        .try_reserve_exact(targets.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    for (i, t) in targets.iter().enumerate() {
+        if t.range.is_empty()
+            || targets[..i].iter().any(|other| {
+                Arc::ptr_eq(&t.store, &other.store)
+                    && t.range.start < other.range.end
+                    && other.range.start < t.range.end
+            })
+        {
+            return Err(INVALID_OPERATION);
+        }
+        stores.push(&t.store)
+    }
+    stores.sort_unstable_by_key(|s| Arc::as_ptr(s));
+    stores.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    let mut locked = Vec::new();
+    locked
+        .try_reserve_exact(stores.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let which = |t: &feedback::Target| {
+        stores
+            .iter()
+            .position(|s| Arc::ptr_eq(s, &t.store))
+            .unwrap()
+    };
+    for store in &stores {
+        let mut bytes = lock(store);
+        if bytes.mapping.is_some() {
+            return Err(INVALID_OPERATION);
+        }
+        if bytes
+            .writes
+            .iter()
+            .any(|w| w.failed.load(Ordering::Acquire))
+        {
+            return Err(CONTEXT_LOST);
+        }
+        if bytes.writes.len() + targets.len() > MAX_PENDING
+            || bytes
+                .writes
+                .back()
+                .is_some_and(|w| w.buffer.file_id() != device.id())
+        {
+            let n = bytes.data.len();
+            bytes.sync_range(0..n)?;
+        }
+        bytes
+            .writes
+            .try_reserve(targets.len())
+            .map_err(|_| OUT_OF_MEMORY)?;
+        locked.push(bytes)
+    }
+    if targets
+        .iter()
+        .any(|t| t.range.end > locked[which(t)].data.len())
+    {
+        return Err(INVALID_OPERATION);
+    }
+    buffers
+        .pending
+        .try_reserve(targets.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let next = buffers
+        .issued
+        .checked_add(targets.len() as u64)
+        .ok_or(OUT_OF_MEMORY)?;
+    let mut outputs = Vec::new();
+    outputs
+        .try_reserve_exact(targets.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    for t in targets {
+        let len = t.range.len();
+        let size = len.next_multiple_of(device.info().page_size as usize);
+        let budget = &locked[which(t)].gpu_budget;
+        let charge = match Charge::reserve(budget, size) {
+            Ok(charge) => charge,
+            Err(_) => {
+                buffers.poll(true)?;
+                for b in &mut locked {
+                    let n = b.data.len();
+                    b.sync_range(0..n)?;
+                }
+                Charge::reserve(&locked[which(t)].gpu_budget, size)?
+            }
+        };
+        let bo = device
+            .allocate(len as u32, MemoryKind::Data)
+            .map_err(|e| classify(device, e))?;
+        outputs.push((bo, charge));
+    }
+    // Each previous queue entry is ordered after its store's predecessor.
+    // Keep dependencies on all participating stores. New writes to distinct
+    // subranges use private BOs and cannot overwrite an earlier snapshot.
+    let mut deps = Vec::new();
+    let mut dst = Vec::new();
+    deps.try_reserve_exact(locked.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    dst.try_reserve_exact(outputs.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
+    deps.extend(
+        locked
+            .iter()
+            .filter_map(|b| b.writes.back().map(|w| &w.fence)),
+    );
+    dst.extend(outputs.iter().map(|(buffer, _)| buffer));
+    let fence = device
+        .transform_feedback(program, values, vertices, &dst, &deps)
+        .map_err(|e| classify(device, e))?;
+    for (t, (buffer, charge)) in targets.iter().zip(outputs) {
+        let bytes = &mut locked[which(t)];
+        let w = Arc::new(Write {
+            buffer,
+            target: t.range.clone(),
+            fence: fence.clone(),
+            failed: buffers.failed.clone(),
+            _charge: charge,
+        });
+        bytes.writes.retain(|old| !covered(&old.target, &t.range));
+        bytes.writes.push_back(w.clone());
+        buffers.pending.push_back(w);
+    }
+    buffers.issued = next;
+    buffers.last_feedback = next;
     Ok(())
 }
 

@@ -343,6 +343,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
     } else {
         let program = t.program(name)?;
         match pname {
+            0x8c7f | 0x8c83 | 0x8c76 => super::feedback_program::parameter(program, pname)?,
             0x8b80 => program.deleted.into(),
             0x8b82 => program.linked().into(),
             0x8b83 => program.validated.into(),
@@ -699,6 +700,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {
         return legacy;
+    }
+    let tf = super::feedback_program::lookup(name);
+    if !tf.is_null() {
+        return tf;
     }
     let fragment = super::fragment::lookup(name);
     if !fragment.is_null() {

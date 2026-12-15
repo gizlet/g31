@@ -55,6 +55,8 @@ enum Op {
     Normal([f32; 3]),
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
+    Discard(bool),
+    Query(u32, Option<u32>),
     BindTexture(u32),
     ReadBuffer(u32),
     DrawBuffer(u32),
@@ -476,7 +478,11 @@ impl Execution {
                 // vertices, so an incomplete lower unit cannot mask the
                 // actual stage. Multiple complete stages still need a
                 // multi-sample program and are rejected at submission.
-                let mut mask = c.legacy.enabled;
+                let mut mask = if c.inputs.discard() {
+                    0
+                } else {
+                    c.legacy.enabled
+                };
                 if mask.count_ones() > 1 {
                     let mut pending = mask;
                     while pending != 0 {
@@ -497,6 +503,11 @@ impl Execution {
                 Ok(())
             }
             Op::Matrix(op) => c.legacy.matrices.apply(**op),
+            Op::Discard(enabled) => c
+                .inputs
+                .feedback_flag(c.client, RASTERIZER_DISCARD, Some(*enabled))
+                .map(|_| ()),
+            Op::Query(target, id) => c.inputs.query(*target, *id),
             Op::EnableTexture(enabled) => {
                 let bit = 1 << c.legacy.matrices.unit;
                 if *enabled {
@@ -660,6 +671,15 @@ pub(super) fn color_state(
     issue(c, Op::ColorState(index, change), super::legacy_draw::submit)
 }
 
+pub(super) const RASTERIZER_DISCARD: u32 = 0x8c89;
+pub(super) fn discard(c: &mut Binding, enabled: bool) -> Result<()> {
+    issue(c, Op::Discard(enabled), super::legacy_draw::submit)
+}
+/// Begin/EndQuery are display-list commands. Name allocation, deletion
+/// and result inspection always execute against the calling context.
+pub(super) fn query(c: &mut Binding, target: u32, id: Option<u32>) -> Result<()> {
+    issue(c, Op::Query(target, id), super::legacy_draw::submit)
+}
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
     issue(c, Op::EnableTexture(enabled), super::legacy_draw::submit)
 }

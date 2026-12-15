@@ -5,7 +5,10 @@ use super::compute::ComputeProgram;
 use g31_compiler::graphics::{self, Language, Program, Stage};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 pub const INVALID_VALUE: u32 = 0x501;
@@ -115,7 +118,7 @@ impl Executable {
         } else {
             1
         };
-        if mask == 0 && broadcast == 1 {
+        if self.program.vertex_only() || (mask == 0 && broadcast == 1) {
             return Ok(self.program.clone());
         }
         let key = VariantKey {
@@ -136,12 +139,19 @@ impl Executable {
         for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
             *dest = (name, u32::from(slot), u32::from(index));
         }
-        let compiled = graphics::link_with_indexed_targets(
+        let capture = self.program.feedback();
+        let names: Vec<_> = capture
+            .into_iter()
+            .flat_map(|f| f.varyings().iter().map(|v| v.name.as_str()))
+            .collect();
+        let compiled = graphics::link_with_feedback(
             &vs,
-            &fs,
+            Some(&fs),
             mask,
             &slots[..self.program.indexed_targets().len()],
             broadcast,
+            &names,
+            capture.is_none_or(|f| f.interleaved()),
         )
         .map_err(|_| INVALID_OPERATION)?;
         if compiled.uniforms() != self.program.uniforms()
@@ -185,6 +195,9 @@ pub struct Link {
     // their pending draws retain the resolved slots of their own generation.
     bindings: super::interface::Bindings,
     outputs: super::fragment::Bindings,
+    feedback: super::feedback_program::Request,
+    pub(super) feedback_separate: bool,
+    active_feedback: Arc<AtomicUsize>,
     pub(super) validated: bool,
     installed: usize,
     pub deleted: bool,
@@ -192,6 +205,9 @@ pub struct Link {
     executable: Option<Installed>,
 }
 impl Link {
+    fn expired(&self) -> bool {
+        self.deleted && self.installed == 0 && self.active_feedback.load(Ordering::Acquire) == 0
+    }
     pub fn linked(&self) -> bool {
         self.executable.is_some()
     }
@@ -259,12 +275,45 @@ pub struct Objects {
     pub(super) buffers: super::vertex::Names,
     pub(super) textures: super::texture::Names,
     pub(super) renderbuffers: super::framebuffer::Buffers,
+    sweep_pending: Arc<AtomicBool>,
     last: u32,
     shaders: HashMap<u32, Shader>,
     programs: HashMap<u32, Link>,
 }
+// An active object can be paused and unbound. Keep the program name and
+// its attached shaders alive in that case, even across shared contexts.
+pub(super) struct FeedbackHold {
+    group: Weak<Mutex<Objects>>,
+    active: Arc<AtomicUsize>,
+    pending: Arc<AtomicBool>,
+    name: u32,
+}
+impl Drop for FeedbackHold {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(group) = self.group.upgrade()
+        {
+            if let Ok(mut table) = group.try_lock() {
+                table.collect(self.name);
+            } else {
+                // Object teardown may itself hold the table. A zero-count
+                // deleted name is invisible immediately and swept on allocation.
+                self.pending.store(true, Ordering::Release);
+            }
+        }
+    }
+}
 impl Objects {
     fn name(&mut self) -> Result<u32> {
+        if self.sweep_pending.swap(false, Ordering::AcqRel) {
+            while let Some(name) = self
+                .programs
+                .iter()
+                .find_map(|(&id, p)| p.expired().then_some(id))
+            {
+                self.collect(name);
+            }
+        }
         self.last = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
         Ok(self.last)
     }
@@ -287,13 +336,16 @@ impl Objects {
         })
     }
     pub fn program(&self, name: u32) -> Result<&Link> {
-        self.programs.get(&name).ok_or_else(|| {
-            if self.shaders.contains_key(&name) {
-                INVALID_OPERATION
-            } else {
-                INVALID_VALUE
-            }
-        })
+        self.programs
+            .get(&name)
+            .filter(|p| !p.expired())
+            .ok_or_else(|| {
+                if self.shaders.contains_key(&name) {
+                    INVALID_OPERATION
+                } else {
+                    INVALID_VALUE
+                }
+            })
     }
     pub fn new_shader(&mut self, stage: Stage) -> Result<u32> {
         self.create_shader(ShaderKind::Graphics(stage))
@@ -335,6 +387,15 @@ impl Objects {
             .unwrap()
             .outputs
             .bind(slot, index, name)
+    }
+    pub(super) fn feedback_request(
+        &mut self,
+        p: u32,
+        request: super::feedback_program::Request,
+    ) -> Result<()> {
+        self.program(p)?;
+        self.programs.get_mut(&p).unwrap().feedback = request;
+        Ok(())
     }
     pub(super) fn validate(&mut self, name: u32) -> Result<()> {
         self.program(name)?;
@@ -413,10 +474,7 @@ impl Objects {
         Ok(())
     }
     fn collect(&mut self, p: u32) {
-        if self
-            .programs
-            .get(&p)
-            .is_some_and(|l| l.deleted && l.installed == 0)
+        if self.programs.get(&p).is_some_and(Link::expired)
             && let Some(program) = self.programs.remove(&p)
         {
             for s in program.attached {
@@ -430,7 +488,8 @@ impl Objects {
         compatibility: bool,
     ) -> std::result::Result<(Program, [Arc<str>; 2]), String> {
         let ids = &self.programs[&p].attached;
-        if ids.len() != 2 {
+        let feedback = &self.programs[&p].feedback;
+        if ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
             return Err("expected one vertex and one fragment shader".into());
         }
         let stage = |stage| {
@@ -448,15 +507,24 @@ impl Objects {
                 .map_err(|d| d.to_string())
         };
         let (vertex, a) = stage(Stage::Vertex)?;
-        let (fragment, b) = stage(Stage::Fragment)?;
-        graphics::link_with_indexed_targets(
+        let fragment = (ids.len() == 2)
+            .then(|| stage(Stage::Fragment))
+            .transpose()?;
+        graphics::link_with_feedback(
             &vertex,
-            &fragment,
+            fragment.as_ref().map(|(s, _)| s),
             0,
             &self.programs[&p].outputs.requests()?,
             1,
+            &feedback.names()?,
+            !feedback.separate,
         )
-        .map(|program| (program, [a, b]))
+        .map(|program| {
+            (
+                program,
+                [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
+            )
+        })
         .map_err(|d| d.to_string())
     }
 }
@@ -505,15 +573,42 @@ impl Binding {
             _ => Err(INVALID_OPERATION),
         }
     }
+    pub(super) fn feedback_program(&self) -> Result<Arc<Program>> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let p = &bin.graphics()?.program;
+        p.feedback().ok_or(INVALID_OPERATION)?;
+        Ok(p.clone())
+    }
+    pub(super) fn hold_feedback(&self) -> Result<FeedbackHold> {
+        self.feedback_program()?;
+        let name = self.current();
+        let table = lock(&self.objects);
+        let active = table.program(name)?.active_feedback.clone();
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map_err(|_| OUT_OF_MEMORY)?;
+        Ok(FeedbackHold {
+            group: Arc::downgrade(&self.objects),
+            active,
+            pending: table.sweep_pending.clone(),
+            name,
+        })
+    }
     pub fn link(&mut self, name: u32) -> Result<()> {
         let mut table = lock(&self.objects);
-        let attached = table.program(name)?.shaders();
+        let link = table.program(name)?;
+        if self.inputs.feedback_uses(name) || link.active_feedback.load(Ordering::Acquire) != 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let attached = link.shaders();
         if let Some(compute) = attached
             .iter()
             .map(|s| &table.shaders[s])
             .find(|s| s.stage == ShaderKind::Compute)
         {
-            let result = if attached.len() != 1 || self.client != Client::Es {
+            let result = if !link.feedback.empty() {
+                Err("transform feedback requires a vertex stage".to_owned())
+            } else if attached.len() != 1 || self.client != Client::Es {
                 Err("a compute stage must be linked by itself in GLES".to_owned())
             } else {
                 compute
@@ -526,6 +621,7 @@ impl Binding {
             link.validated = false;
             match result {
                 Ok(bin) => {
+                    link.feedback_separate = link.feedback.separate;
                     let binary = Installed::Compute(Arc::new(bin));
                     link.log.clear();
                     link.executable = Some(binary.clone());
@@ -543,6 +639,11 @@ impl Binding {
         let result = table
             .link_stages(name, self.compatibility)
             .and_then(|(program, sources)| {
+                // GLES 3.2 §7.3 requires both stages in a non-separable
+                // graphics program even if rasterization will be discarded.
+                if self.client == Client::Es && program.vertex_only() {
+                    return Err("GLES graphics program lacks a fragment shader".into());
+                }
                 let locations = table.programs[&name].bindings.resolve(&program)?;
                 Ok((program, sources, locations))
             });
@@ -564,7 +665,9 @@ impl Binding {
                     || program.active_attribute() == Some(graphics::COMPAT_VERTEX)
                     || (self.compatibility
                         && (compile_stage(Stage::Vertex, &sources[0], false).is_err()
-                            || compile_stage(Stage::Fragment, &sources[1], false).is_err()));
+                            || (!program.vertex_only()
+                                && compile_stage(Stage::Fragment, &sources[1], false).is_err())));
+                link.feedback_separate = link.feedback.separate;
                 let binary = Installed::Graphics(Arc::new(Executable {
                     builtin_mvp,
                     needs_compatibility,
@@ -591,6 +694,9 @@ impl Binding {
         Ok(())
     }
     pub fn use_program(&mut self, p: u32) -> Result<()> {
+        if self.inputs.feedback_running() {
+            return Err(INVALID_OPERATION);
+        }
         let mut table = lock(&self.objects);
         let new = if p == 0 {
             None
@@ -665,9 +771,19 @@ impl Binding {
         Ok(())
     }
     pub fn record(&self) -> Result<Recorded> {
+        self.capture(false)
+    }
+    pub(super) fn record_discard(&self) -> Result<Recorded> {
+        self.capture(true)
+    }
+    fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
-        let program = bin.variant(self.clip_mask, self.frames.draw_slots())?;
+        let program = if discard {
+            bin.program.clone()
+        } else {
+            bin.variant(self.clip_mask, self.frames.draw_slots())?
+        };
         let src = lock(&bin.values);
         let mut values = Vec::new();
         values
@@ -685,6 +801,7 @@ impl Binding {
         let texture = bin
             .program
             .sampler()
+            .filter(|_| !discard)
             .map(|_| self.textures.capture(src.sampler))
             .transpose()?;
         Ok(Recorded {
@@ -697,8 +814,10 @@ impl Binding {
 }
 impl Drop for Binding {
     fn drop(&mut self) {
-        if self.bound.is_some() {
-            let _ = self.use_program(0);
+        if let Some((name, _)) = self.bound.take() {
+            let mut table = lock(&self.objects);
+            table.programs.get_mut(&name).unwrap().installed -= 1;
+            table.collect(name);
         }
     }
 }

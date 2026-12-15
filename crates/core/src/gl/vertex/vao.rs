@@ -192,11 +192,88 @@ impl Arrays {
     }
 }
 
+impl Arrays {
+    /// Capture non-rasterized vertices in their assembled order. No
+    /// expression evaluation happens during this copy of the GL inputs.
+    /// # Safety
+    /// Indexed client vertex memory is readable for the duration of draw.
+    pub(super) unsafe fn vertices(
+        &self,
+        order: &VertexOrder,
+        record: &Recorded,
+    ) -> Result<Vec<g31_linux::Vertex>> {
+        let n = order
+            .indices
+            .len()
+            .checked_mul(order.instances)
+            .ok_or(OUT_OF_MEMORY)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.resize(n, g31_linux::Vertex::default());
+        let array = self.active()?;
+        let inputs = [
+            record.program.active_attribute(),
+            record.program.uv_attribute(),
+            record.program.color_attribute(),
+        ];
+        for (stream, (name, loc)) in inputs.into_iter().zip(record.locations).enumerate() {
+            let Some(name) = name else { continue };
+            let attr = &array.attrs[loc as usize];
+            let attr = if name == g31_compiler::graphics::COMPAT_VERTEX && !attr.enabled {
+                array
+                    .conventional
+                    .get(&conventional::VERTEX)
+                    .filter(|a| a.enabled)
+                    .unwrap_or(attr)
+            } else {
+                attr
+            };
+            let pin = if attr.enabled {
+                if attr.integer {
+                    return Err(INVALID_OPERATION);
+                }
+                let pin = attr.buffer.as_ref().map(storage::readable).transpose()?;
+                if pin.is_none() && (self.bound != 0 || !attr.client) {
+                    return Err(INVALID_OPERATION);
+                }
+                pin
+            } else {
+                None
+            };
+            let data = pin.as_ref().map(|b| b.data.as_slice());
+            for (instance, block) in out.chunks_mut(order.indices.len()).enumerate() {
+                for (vertex, &index) in block.iter_mut().zip(&order.indices) {
+                    let lanes = if attr.enabled {
+                        let src = if attr.divisor == 0 {
+                            index
+                        } else {
+                            instance / attr.divisor as usize
+                        };
+                        // SAFETY: same live client or locked VBO contract as gather.
+                        unsafe { attr.read_source(data, src)? }
+                    } else {
+                        self.values[loc as usize].floats()
+                    };
+                    match stream {
+                        0 => vertex.position = lanes,
+                        1 => vertex.uv = [lanes[0], lanes[1]],
+                        _ => vertex.color = lanes,
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Capture the element stream once, before locking any vertex inputs.
 /// Element and array bindings are allowed to alias the very same store.
 pub(super) struct VertexOrder {
-    indices: Vec<usize>,
-    instances: usize,
+    pub(super) indices: Vec<usize>,
+    pub(super) instances: usize,
 }
 impl VertexOrder {
     /// # Safety
@@ -204,7 +281,7 @@ impl VertexOrder {
     /// indices before reading any attribute so every stream sees the same
     /// winding and the same provoking vertex, including across JM batches.
     pub unsafe fn primitives(
-        arrays: &Arrays,
+        c: &Binding,
         mode: u32,
         first: usize,
         count: usize,
@@ -212,16 +289,45 @@ impl VertexOrder {
         instances: usize,
         base: i32,
     ) -> Result<Self> {
-        if mode == TRIANGLES {
+        let arrays = &c.inputs.vaos;
+        let restart = index.and_then(|(_, w)| c.inputs.feedback.restart(c.client, w));
+        if mode == TRIANGLES && restart.is_none() {
             return unsafe { Self::new(arrays, first, count, index, instances, base) };
         }
-        let input = unsafe { Self::elements(arrays, first, count, index, instances, base)? };
-        let (output, indices) = crate::gl::legacy::expand(mode, input.indices)?;
-        if output != TRIANGLES || (indices.len() / 3).saturating_mul(instances) > MAX_TRIANGLES {
-            return Err(INVALID_OPERATION);
-        }
-        Ok(Self { indices, instances })
+        let input =
+            unsafe { Self::elements(arrays, first, count, index, instances, base, restart)? };
+        input.assemble(mode, restart.is_some())
     }
+
+    fn assemble(mut self, mode: u32, restart: bool) -> Result<Self> {
+        if restart {
+            let mut indices = Vec::new();
+            // Compare restart markers before adding base_vertex. Each
+            // resulting segment starts with fresh winding and fan origin.
+            for part in self
+                .indices
+                .split(|i| *i == usize::MAX)
+                .filter(|p| !p.is_empty())
+            {
+                let mut segment = Vec::new();
+                segment
+                    .try_reserve_exact(part.len())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                segment.extend_from_slice(part);
+                let (_, out) = crate::gl::legacy::expand(mode, segment)?;
+                indices.try_reserve(out.len()).map_err(|_| OUT_OF_MEMORY)?;
+                indices.extend(out);
+            }
+            self.indices = indices;
+        } else {
+            self.indices = crate::gl::legacy::expand(mode, self.indices)?.1;
+        }
+        if self.indices.len().saturating_mul(self.instances) > g31_linux::MAX_FEEDBACK_VERTICES {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(self)
+    }
+
     /// # Safety
     /// On the default ES/compatibility VAO without an element buffer,
     /// the caller supplies count readable indices of the selected width.
@@ -242,7 +348,7 @@ impl VertexOrder {
             return Err(OUT_OF_MEMORY);
         }
         // SAFETY: the checked triangle count bounds the copied index data.
-        unsafe { Self::elements(arrays, first, count, index, instances, base_vertex) }
+        unsafe { Self::elements(arrays, first, count, index, instances, base_vertex, None) }
     }
 
     /// # Safety
@@ -255,6 +361,7 @@ impl VertexOrder {
         index: Option<(usize, usize)>,
         instances: usize,
         base_vertex: i32,
+        restart: Option<u32>,
     ) -> Result<Self> {
         // A non-persistent mapping invalidates any enabled array, including
         // locations omitted by the linked executable. Do not retain these
@@ -290,7 +397,12 @@ impl VertexOrder {
             for part in stream.chunks_exact(width) {
                 let mut raw = [0; 4];
                 raw[..width].copy_from_slice(part);
-                let n = i64::from(u32::from_le_bytes(raw)) + i64::from(base_vertex);
+                let value = u32::from_le_bytes(raw);
+                if Some(value) == restart {
+                    indices.push(usize::MAX);
+                    continue;
+                }
+                let n = i64::from(value) + i64::from(base_vertex);
                 if n < 0 {
                     return Err(INVALID_OPERATION);
                 }

@@ -247,3 +247,163 @@ fn bad_selectors_are_deferred_and_never_mutate_a_pending_route() {
     assert!((api.pending)() && blending(0));
     (api.begin)(0);
 }
+
+const GENERATED: u32 = 0x8c87;
+const WRITTEN: u32 = 0x8c88;
+
+fn primitive(mode: u32, n: usize) {
+    gl!(c"glBegin", Set)(mode);
+    let vertex = gl!(c"glVertex2f", extern "C" fn(f32, f32));
+    for i in 0..n {
+        vertex((i & 1) as f32, ((i >> 1) & 1) as f32)
+    }
+    gl!(c"glEnd", extern "C" fn())();
+}
+fn queries() -> [u32; 2] {
+    let generate = gl!(c"glGenQueries", Generate);
+    let mut ids = [0; 2];
+    // SAFETY: space for two names in the current context.
+    unsafe { generate(2, ids.as_mut_ptr()) }
+    error(0);
+    ids
+}
+fn result(id: u32) -> u32 {
+    let get = gl!(
+        c"glGetQueryObjectuiv",
+        unsafe extern "C" fn(u32, u32, *mut u32)
+    );
+    let mut value = u32::MAX;
+    // SAFETY: read a single scalar query after EndQuery.
+    unsafe { get(id, 0x8866, &mut value) }
+    error(0);
+    value
+}
+
+#[test]
+fn fixed_primitives_count_before_discard_and_only_after_successful_assembly() {
+    let _ctx = Context::open(None);
+    // SAFETY: the static table tracks only this thread's host context.
+    let api = unsafe { &*table() };
+    let [generated, written] = queries();
+    let begin = gl!(c"glBeginQuery", Pair);
+    let end = gl!(c"glEndQuery", Set);
+    begin(GENERATED, generated);
+    begin(WRITTEN, written);
+    gl!(c"glEnable", Set)(RASTERIZER_DISCARD);
+    primitive(0, 3); // Three points.
+    primitive(1, 5); // Two lines and one trailing vertex.
+    primitive(2, 3); // Three segments, including the closing line.
+    primitive(3, 4); // Three line strip segments.
+    primitive(4, 2); // Incomplete triangle.
+    primitive(5, 5); // Three strip triangles.
+    primitive(6, 4); // Two fan triangles.
+    primitive(7, 5); // Two triangles, plus an incomplete quad.
+    error(0);
+    assert!(!(api.pending)());
+    gl!(c"glDisable", Set)(RASTERIZER_DISCARD);
+    primitive(4, 3);
+    error(0);
+    assert!((api.pending)());
+    // A rejected primitive must not advance either counter.
+    gl!(c"glEnable", Set)(0x3000);
+    primitive(4, 3);
+    error(INVALID_OPERATION);
+    end(GENERATED);
+    end(WRITTEN);
+    assert_eq!((result(generated), result(written)), (19, 0));
+    assert!((api.pending)());
+}
+
+#[test]
+fn discard_and_query_commands_replay_in_order_in_the_callers_context() {
+    let first = Context::open(None);
+    // SAFETY: pending() observes the calling context, with no device attached.
+    let api = unsafe { &*table() };
+    let [generated, _] = queries();
+    let compile = gl!(c"glNewList", Pair);
+    let finish = gl!(c"glEndList", extern "C" fn());
+    let call = gl!(c"glCallList", Set);
+    let enabled = gl!(c"glIsEnabled", extern "C" fn(u32) -> u8);
+    let is_query = gl!(c"glIsQuery", extern "C" fn(u32) -> u8);
+    compile(1, COMPILE);
+    gl!(c"glEnable", Set)(RASTERIZER_DISCARD);
+    finish();
+    compile(2, COMPILE);
+    gl!(c"glBeginQuery", Pair)(GENERATED, generated);
+    call(1);
+    primitive(4, 3);
+    gl!(c"glEndQuery", Set)(GENERATED);
+    finish();
+    error(0);
+    assert_eq!(enabled(RASTERIZER_DISCARD), 0);
+    assert_eq!(is_query(generated), 0);
+    assert!(!(api.pending)());
+    let second = Context::open(Some(&first));
+    // Display lists share names, query objects are local to a context.
+    call(2);
+    error(INVALID_OPERATION);
+    assert_eq!(enabled(RASTERIZER_DISCARD), 1);
+    assert!(!(api.pending)());
+    let [local, _] = queries();
+    assert_eq!(local, generated);
+    call(2);
+    assert_eq!(result(local), 1);
+    assert!(!(api.pending)());
+    compile(3, COMPILE_AND_EXECUTE);
+    gl!(c"glDisable", Set)(RASTERIZER_DISCARD);
+    finish();
+    assert_eq!(integer(RASTERIZER_DISCARD), 0);
+    assert!(!(api.pending)());
+    first.resume();
+    assert_eq!(is_query(generated), 0);
+    assert_eq!(enabled(RASTERIZER_DISCARD), 0);
+    call(2);
+    assert_eq!(result(generated), 1);
+    assert_eq!(integer(RASTERIZER_DISCARD), 1);
+    gl!(c"glBegin", Set)(4);
+    call(3);
+    gl!(c"glEnd", extern "C" fn())();
+    error(INVALID_OPERATION);
+    assert_eq!(enabled(RASTERIZER_DISCARD), 1);
+    call(3);
+    primitive(4, 3);
+    error(0);
+    assert!((api.pending)());
+    second.resume();
+    assert!(!(api.pending)());
+    assert_eq!(enabled(RASTERIZER_DISCARD), 0);
+}
+
+#[test]
+fn discard_in_a_client_array_list_counts_the_copied_stream_at_replay_only() {
+    let _ctx = Context::open(None);
+    // SAFETY: no device or command retirement is needed for this query.
+    let api = unsafe { &*table() };
+    let [generated, _] = queries();
+    let data = [[0f32, 0.], [1., 0.], [0., 1.], [1., 1.]];
+    let pointer = gl!(
+        c"glVertexPointer",
+        unsafe extern "C" fn(i32, u32, i32, *const c_void)
+    );
+    let draw = gl!(c"glDrawArrays", unsafe extern "C" fn(u32, i32, i32));
+    // SAFETY: four XY pairs remain live until the draw command returns.
+    unsafe { pointer(2, 0x1406, 0, data.as_ptr().cast()) }
+    gl!(c"glEnableClientState", Set)(0x8074);
+    let begin = gl!(c"glBeginQuery", Pair);
+    let end = gl!(c"glEndQuery", Set);
+    begin(GENERATED, generated);
+    gl!(c"glNewList", Pair)(1, COMPILE);
+    gl!(c"glEnable", Set)(RASTERIZER_DISCARD);
+    // SAFETY: the enabled vertex array has four elements.
+    unsafe { draw(5, 0, 4) }
+    gl!(c"glEndList", extern "C" fn())();
+    gl!(c"glDisableClientState", Set)(0x8074);
+    end(GENERATED);
+    assert_eq!(result(generated), 0);
+    begin(GENERATED, generated);
+    gl!(c"glCallList", Set)(1);
+    gl!(c"glCallList", Set)(1);
+    end(GENERATED);
+    assert_eq!(result(generated), 4);
+    assert!(!(api.pending)());
+}

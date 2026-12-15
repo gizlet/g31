@@ -10,6 +10,8 @@ mod capture;
 #[cfg(test)]
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
+mod feedback;
+mod query;
 mod storage;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
@@ -114,6 +116,24 @@ fn reserve_names<T>(map: &mut HashMap<u32, Option<T>>, cursor: &mut u32, n: usiz
     *cursor = next;
     Ok(start)
 }
+/// # Safety
+/// The output span has room for n generated GLuint names.
+unsafe fn generate_local<T>(
+    map: &mut HashMap<u32, Option<T>>,
+    last: &mut u32,
+    n: i32,
+    out: *mut u32,
+) -> Result<()> {
+    if n < 0 || n > 0 && out.is_null() {
+        return Err(INVALID_VALUE);
+    }
+    let start = reserve_names(map, last, n as usize)?;
+    for i in 0..n as usize {
+        // SAFETY: the caller provides n slots, possibly unaligned.
+        unsafe { out.add(i).write_unaligned(start + i as u32) }
+    }
+    Ok(())
+}
 impl Names {
     fn gen_names(&mut self, n: usize) -> Result<u32> {
         reserve_names(&mut self.buffers, &mut self.last, n)
@@ -153,6 +173,8 @@ impl Names {
 pub(super) struct Inputs {
     budget: budget::Usage,
     storage: storage::Bindings,
+    feedback: feedback::Bindings,
+    queries: query::Queries,
     submission_failed: bool,
     client_unit: u32,
     vaos: vao::Arrays,
@@ -196,9 +218,13 @@ impl Packet {
     }
 }
 impl Inputs {
+    pub(in crate::gl) fn record_generated(&mut self, n: usize) {
+        self.queries.record(n, 0)
+    }
     fn target(&mut self, target: u32, client: Client) -> Result<&mut Option<Store>> {
         match target {
             ARRAY => Ok(&mut self.array),
+            feedback::BUFFER => Ok(&mut self.feedback.generic),
             ELEMENT => Ok(&mut self.vaos.active_mut()?.element),
             0x8f36 => Ok(&mut self.copy_read),
             0x8f37 => Ok(&mut self.copy_write),
@@ -221,6 +247,7 @@ impl Inputs {
         forget(&mut self.pixel_pack);
         forget(&mut self.pixel_unpack);
         self.storage.forget(store);
+        self.feedback.forget(store);
         if let Ok(array) = self.vaos.active_mut() {
             forget(&mut array.element);
             for attribute in array
@@ -251,6 +278,9 @@ fn number(slot: &Option<Store>) -> i32 {
 }
 pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     match name {
+        0x8c8f | 0x8c89 | 0x8f9d | 0x8f9e | 0x8d69 | 0x8c80 | 0x8c8a | 0x8c8b | 0x8e23..=0x8e25 => {
+            c.inputs.feedback.integer(c.client, name)
+        }
         0x85b5 => Ok(c.inputs.vaos.bound as i32),
         0x8869 => Ok(MAX_ATTRIBS as i32),
         0x8894 => Ok(number(&c.inputs.array)),
@@ -601,45 +631,87 @@ unsafe fn draw(
             };
         }
         let count = count as usize;
-        let (count, triangles) = match mode {
-            TRIANGLES => (count / 3 * 3, count / 3),
-            5 | 6 => (count, count.saturating_sub(2)),
-            7 if c.compatibility => (count / 4 * 4, count / 4 * 2),
-            8 if c.compatibility => (count / 2 * 2, (count / 2).saturating_sub(1) * 2),
-            9 if c.compatibility => (count, count.saturating_sub(2)),
+        let instances = instances as usize;
+        let restart =
+            index.is_some_and(|(_, width)| c.inputs.feedback.restart(c.client, width).is_some());
+        let (class, width, primitives) = match mode {
+            0 => (0, 1, count),
+            1 => (1, 2, count / 2),
+            2 => (1, 2, if count >= 2 { count } else { 0 }),
+            3 => (1, 2, count.saturating_sub(1)),
+            TRIANGLES => (TRIANGLES, 3, count / 3),
+            5 | 6 => (TRIANGLES, 3, count.saturating_sub(2)),
+            7 if c.compatibility => (TRIANGLES, 3, count / 4 * 2),
+            8 if c.compatibility => (TRIANGLES, 3, (count / 2).saturating_sub(1) * 2),
+            9 if c.compatibility => (TRIANGLES, 3, count.saturating_sub(2)),
             _ => return Err(INVALID_ENUM),
         };
+        let discard = c.inputs.discard();
+        if class != TRIANGLES && !discard {
+            return Err(INVALID_OPERATION);
+        }
         vao::require(c)?;
         c.validate_blend()?;
-        if triangles == 0 || instances == 0 {
+        c.inputs.feedback.validate_mode(class)?;
+        if primitives == 0 || instances == 0 {
             return Ok(());
         }
-        let n = triangles
-            .checked_mul(instances as usize)
-            .ok_or(OUT_OF_MEMORY)?;
-        admit(c, n)?;
-        let state = c.record()?;
-        // During expansion the input and output index arrays coexist.
-        let scratch = if mode == TRIANGLES {
-            count
+        let count = if !restart && matches!(mode, 1 | TRIANGLES) {
+            primitives * width
         } else {
-            count + 3 * triangles
+            count
         };
-        c.inputs.check_draw(&state, n, scratch)?;
+        let maximum = primitives.checked_mul(instances).ok_or(OUT_OF_MEMORY)?;
+        if count > g31_linux::MAX_FEEDBACK_VERTICES
+            || maximum.saturating_mul(width) > g31_linux::MAX_FEEDBACK_VERTICES
+        {
+            return Err(OUT_OF_MEMORY);
+        }
+        if !discard {
+            admit(c, if restart { 0 } else { maximum })?;
+        } else if lost(c) {
+            return Err(0x507);
+        }
+        let state = if discard {
+            c.record_discard()?
+        } else {
+            c.record()?
+        };
+        if !discard && state.program.vertex_only() {
+            return Err(INVALID_OPERATION);
+        }
+        let scratch = count
+            + if mode != TRIANGLES || restart {
+                primitives * width
+            } else {
+                0
+            };
+        if !discard && !restart {
+            c.inputs.check_draw(&state, maximum, scratch)?
+        }
         let arrays = &c.inputs.vaos;
-        // SAFETY: this synchronous capture completes before the GL caller
-        // can release or overwrite its arrays. Any enabled VBO takes priority.
+        // SAFETY: the GL client retains the indices and arrays through draw.
         let order = unsafe {
-            vao::VertexOrder::primitives(
-                arrays,
-                mode,
-                first as usize,
-                count,
-                index,
-                instances as usize,
-                base,
-            )?
+            vao::VertexOrder::primitives(c, mode, first as usize, count, index, instances, base)?
         };
+        let total = order.indices.len() * order.instances;
+        if total == 0 {
+            return Ok(());
+        }
+        let plan = c.inputs.feedback.plan(class, total, &state.program)?;
+        if discard {
+            c.inputs
+                .check_capture(total, order.indices.len(), scratch)?;
+            // SAFETY: the same borrow covers point, line and triangle streams.
+            let vertices = unsafe { arrays.vertices(&order, &state)? };
+            return c
+                .inputs
+                .captured(c.frames.device.as_ref(), plan, Some((&state, &vertices)));
+        }
+        let n = total / 3;
+        let work = order.indices.len()
+            + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
+        c.inputs.check_draw(&state, n, scratch.max(work))?;
         let [position, texture, color] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
         let (vertices, position_z, position_w) = match state.program.position_components() {
@@ -689,7 +761,14 @@ unsafe fn draw(
             .color_attribute()
             .map(|_| unsafe { arrays.gather(color, &order) })
             .transpose()?;
-        append(c, state, vertices, uv, position_z, position_w, colors)
+        let old = c.inputs.budget;
+        append(c, state, vertices, uv, position_z, position_w, colors)?;
+        let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
+        if outcome.is_err() {
+            c.inputs.pending.pop();
+            c.inputs.budget = old;
+        }
+        outcome
     })
 }
 
@@ -825,6 +904,9 @@ pub(super) fn clear_bound(
         return Err(INVALID_VALUE);
     }
     c.frames.require_draw()?;
+    if c.inputs.discard() {
+        return Ok(());
+    }
     let (depth, stencil) = c.frames.aspects();
     let slots = c.frames.draw_slots();
     let state = state.routed(if mask & 0x4000 != 0 { slots } else { 0 });
@@ -1306,6 +1388,11 @@ fn submit_bound<'a>(
     })
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    for entry in [feedback::lookup(name), query::lookup(name)] {
+        if !entry.is_null() {
+            return entry;
+        }
+    }
     let storage = storage::lookup(name);
     if !storage.is_null() {
         return storage;

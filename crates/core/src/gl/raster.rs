@@ -357,6 +357,15 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
     if c.legacy.in_begin() {
         return Err(INVALID_OPERATION);
     }
+    if cap == super::legacy::RASTERIZER_DISCARD && c.compatibility {
+        if let Some(on) = update {
+            super::legacy::discard(c, on)?
+        }
+        return Ok(c.inputs.discard());
+    }
+    if matches!(cap, super::legacy::RASTERIZER_DISCARD | 0x8f9d | 0x8d69) {
+        return c.inputs.feedback_flag(c.client, cap, update);
+    }
     if (0x3000..0x3008).contains(&cap) {
         if c.client != Client::Desktop {
             return Err(INVALID_ENUM);

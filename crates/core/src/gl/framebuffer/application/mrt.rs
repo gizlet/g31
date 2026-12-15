@@ -47,7 +47,7 @@ fn routes(modes: &[u32]) {
     // SAFETY: count is the length of the supplied array.
     unsafe { set(modes.len() as i32, modes.as_ptr()) }
 }
-fn query(name: u32) -> u32 {
+pub(super) fn query(name: u32) -> u32 {
     let get = gl!(c"glGetIntegerv", unsafe extern "C" fn(u32, *mut i32));
     let mut result = [-1; 2];
     // SAFETY: callers query one scalar followed by a canary.
@@ -56,7 +56,7 @@ fn query(name: u32) -> u32 {
     assert_eq!(result[1], -1);
     result[0] as u32
 }
-fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
+pub(super) fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
     let versions = app
         .split_once("const char *parts[] = {")
         .unwrap()

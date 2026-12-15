@@ -221,8 +221,32 @@ pub(in crate::gl::vertex) unsafe fn draw(
     // SAFETY: first copy the complete element sequence, then the active
     // client arrays. Compilation of a display list retains no host pointers.
     unsafe {
-        let order = VertexOrder::elements(&c.inputs.vaos, first, count, index, instances, base)?;
-        capture(c, Some(mode), &order.indices, instances)
+        let restart = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
+        let order = VertexOrder::elements(
+            &c.inputs.vaos,
+            first,
+            count,
+            index,
+            instances,
+            base,
+            restart,
+        )?;
+        if restart.is_some() || instances > 1 {
+            // A new instance is also a primitive boundary. Assemble once,
+            // before duplicating the conventional client-array streams.
+            let expanded = order.assemble(mode, restart.is_some())?;
+            if expanded.indices.is_empty() {
+                return Ok(());
+            }
+            let class = match mode {
+                0 => 0,
+                1..=3 => 1,
+                _ => 4,
+            };
+            capture(c, Some(class), &expanded.indices, instances)
+        } else {
+            capture(c, Some(mode), &order.indices, instances)
+        }
     }
 }
 pub(in crate::gl::vertex) fn lookup(name: &[u8]) -> *const c_void {

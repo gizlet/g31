@@ -98,6 +98,16 @@ impl Inputs {
         self.projected(n, streams, Entry::Draw, scratch).map(|_| ())
     }
 
+    pub(super) fn check_capture(&self, n: usize, indices: usize, assembly: usize) -> Result<()> {
+        let scratch = (n * size_of::<g31_linux::Vertex>() + indices * size_of::<usize>())
+            .max(assembly * size_of::<usize>());
+        let overhead =
+            allocation(&self.pending) + allocation(&self.clears) + allocation(&self.barriers);
+        if self.budget.streams + overhead + scratch > MAX_BYTES {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(())
+    }
     pub(super) fn push_packet(&mut self, packet: Packet) -> Result<()> {
         let streams = allocation(&packet.state.values)
             + allocation(&packet.vertices)

@@ -117,19 +117,34 @@ pub(super) fn submit(
     vertices: &[Vertex],
     mvp: [f32; 16],
 ) -> Result<()> {
-    if !c.compatibility
-        || c.client != Client::Desktop
-        || c.current() != 0
-        || mode != 4
-        || !vertices.len().is_multiple_of(3)
-        || c.clip_mask != 0
-    {
+    if !c.compatibility || c.client != Client::Desktop || c.current() != 0 {
         return Err(INVALID_OPERATION);
     }
-    if vertices.is_empty() {
+    // Legacy assembly has already removed incomplete groups and expanded
+    // loops, strips, fans and polygons into independent primitives.
+    let width = match mode {
+        0 => 1,
+        1 => 2,
+        4 => 3,
+        _ => return Err(INVALID_OPERATION),
+    };
+    if !vertices.len().is_multiple_of(width) {
+        return Err(INVALID_OPERATION);
+    }
+    let count = vertices.len() / width;
+    // PRIMITIVES_GENERATED observes the stream before discard and clip.
+    // No shader is installed here, so transform feedback cannot be active.
+    if c.inputs.discard() {
+        c.inputs.record_generated(count);
         return Ok(());
     }
-    if vertices.len() / 3 > vertex::MAX_TRIANGLES {
+    if mode != 4 || c.clip_mask != 0 {
+        return Err(INVALID_OPERATION);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if count > vertex::MAX_TRIANGLES {
         return Err(OUT_OF_MEMORY);
     }
     let stage = c.legacy.texture_stage()?;
@@ -167,7 +182,9 @@ pub(super) fn submit(
             sample.as_ref().map(|_| triangle.map(|v| v.color)),
         ));
     }
-    vertex::append_legacy(c, packets)
+    vertex::append_legacy(c, packets)?;
+    c.inputs.record_generated(count);
+    Ok(())
 }
 
 #[cfg(test)]

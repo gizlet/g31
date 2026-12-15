@@ -43,7 +43,7 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
             STENCIL => stencil,
             _ => depth || stencil,
         };
-        if !present {
+        if !present || c.inputs.discard() {
             return Ok(());
         }
 

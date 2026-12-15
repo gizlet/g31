@@ -69,7 +69,21 @@ impl<'a> Interface<'a> {
             }),
             _ => None,
         });
-        uniforms.chain(inputs).chain(output).chain(storage)
+        let feedback = (self.kind == FEEDBACK)
+            .then_some(link)
+            .into_iter()
+            .flat_map(super::feedback_program::varyings)
+            .enumerate()
+            .map(|(index, v)| Variable {
+                name: &v.name,
+                ty: super::feedback_program::ty(v),
+                index,
+            });
+        uniforms
+            .chain(inputs)
+            .chain(output)
+            .chain(storage)
+            .chain(feedback)
     }
     fn resource(&self, index: u32) -> Result<Variable<'a>> {
         self.variables().nth(index as usize).ok_or(INVALID_VALUE)
@@ -80,7 +94,7 @@ impl<'a> Interface<'a> {
         }
         Ok(self.variables().enumerate().find(|(_, v)| {
             let key = v.name.as_bytes();
-            key == name || key.strip_suffix(b"[0]") == Some(name)
+            key == name || (self.kind != FEEDBACK && key.strip_suffix(b"[0]") == Some(name))
         }))
     }
     fn location(&self, var: &Variable<'_>) -> Result<i32> {
@@ -113,6 +127,9 @@ impl<'a> Interface<'a> {
         let value = match key {
             0x92f9 => var.name.len() as i32 + 1,
             0x92fa if kind != BLOCK => var.ty as i32,
+            0x92fb if kind == FEEDBACK => super::feedback_program::varyings(self.link)[var.index]
+                .size
+                .into(),
             0x92fb if kind != BLOCK => i32::from(!array),
             // Default-block uniforms have no buffer offset, stride or block.
             0x92fc..=0x92ff | 0x9301 if kind == UNIFORM => -1,
@@ -131,7 +148,7 @@ impl<'a> Interface<'a> {
             0x9303 if kind == BLOCK => 4,
             0x9304 if kind == BLOCK => 1,
             0x9305 if kind == BLOCK => 0,
-            0x9306..=0x930b => match (key, kind) {
+            0x9306..=0x930b if kind != FEEDBACK => match (key, kind) {
                 (0x930b, _) => compute.is_some().into(),
                 (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
                 (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {
