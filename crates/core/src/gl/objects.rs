@@ -334,6 +334,99 @@ mod tests {
     use super::*;
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+
+    fn installed() -> (Binding, u32, u32, u32) {
+        let mut context = Binding::new(Client::Es, Group::default());
+        let mut objects = lock(&context.objects);
+        let program = objects.new_program().unwrap();
+        let [vs, fs] = [(Stage::Vertex, VS), (Stage::Fragment, FS)].map(|(stage, source)| {
+            let id = objects.new_shader(stage).unwrap();
+            let shader = objects.shader_mut(id).unwrap();
+            shader.source = Arc::from(source);
+            shader.compile(Client::Es);
+            assert!(shader.compiled(), "{}", shader.log);
+            objects.attach(program, id, Client::Es).unwrap();
+            id
+        });
+        drop(objects);
+        context.link(program).unwrap();
+        context.use_program(program).unwrap();
+        (context, program, vs, fs)
+    }
+
+    #[test]
+    fn successful_relink_replaces_current_executable_and_resets_uniforms() {
+        let (mut c, p, _, fs) = installed();
+        c.uniform(0, &[1., 0.5]).unwrap();
+        c.uniform(1, &[0.5, 0.25, 1., 1.]).unwrap();
+        let before = c.record().unwrap();
+        assert_eq!(before.values, [1., 0.5, 0.5, 0.25, 1., 1.]);
+        {
+            let mut table = lock(&c.objects);
+            let sh = table.shader_mut(fs).unwrap();
+            sh.source = Arc::from(FS.replace("tint.bgra * gain", "vec4(1.0)"));
+            sh.compile(Client::Es);
+            assert!(sh.compiled());
+        }
+        // Compiling an attached stage cannot replace a linked binary.
+        assert!(Arc::ptr_eq(&before.program, &c.record().unwrap().program));
+        c.link(p).unwrap();
+        assert_eq!(c.current(), p);
+        let after = c.record().unwrap();
+        assert!(!Arc::ptr_eq(&before.program, &after.program));
+        assert_ne!(before.program.code(), after.program.code());
+        assert_eq!(before.program.uniforms().len(), 2);
+        assert_eq!(before.values, [1., 0.5, 0.5, 0.25, 1., 1.]);
+        assert_eq!(after.program.uniforms().len(), 1);
+        assert_eq!(after.values, [0., 0.]);
+        assert_eq!(c.uniform(1, &[1.; 4]), Err(INVALID_OPERATION));
+        assert_eq!(lock(&c.objects).program(p).unwrap().installed, 1);
+        let mut shared = Binding::new(Client::Es, c.objects.clone());
+        shared.use_program(p).unwrap();
+        shared.uniform(0, &[0.125, 1.]).unwrap();
+        assert_eq!(c.record().unwrap().values, [0.125, 1.]);
+        assert_eq!(after.values, [0., 0.]);
+    }
+
+    #[test]
+    fn deferred_delete_waits_for_every_context_and_every_attachment() {
+        let (mut c, p, vs, fs) = installed();
+        let group = c.objects.clone();
+        let mut peer = Binding::new(Client::Es, group.clone());
+        peer.use_program(p).unwrap();
+        peer.use_program(p).unwrap();
+        let captured = peer.record().unwrap();
+        let other = {
+            let mut t = lock(&group);
+            assert_eq!(t.program(p).unwrap().installed, 2);
+            let other = t.new_program().unwrap();
+            t.attach(other, vs, Client::Es).unwrap();
+            t.delete_shader(vs).unwrap();
+            t.delete_shader(fs).unwrap();
+            t.delete_program(p).unwrap();
+            other
+        };
+        c.use_program(0).unwrap();
+        {
+            let table = lock(&group);
+            let pending = table.program(p).unwrap();
+            assert!(pending.deleted);
+            assert_eq!(pending.installed, 1);
+            assert!(table.shader(vs).unwrap().deleted);
+            assert!(table.shader(fs).unwrap().deleted);
+        }
+        // Dropping a current context must release its program exactly once.
+        drop(peer);
+        let mut table = lock(&group);
+        assert_eq!(table.program(p).err(), Some(INVALID_VALUE));
+        assert_eq!(table.shader(fs).err(), Some(INVALID_VALUE));
+        assert_eq!(table.shader(vs).unwrap().refs, 1);
+        table.detach(other, vs).unwrap();
+        assert_eq!(table.shader(vs).err(), Some(INVALID_VALUE));
+        table.delete_program(other).unwrap();
+        assert!(table.shaders.is_empty() && table.programs.is_empty());
+        assert!(!captured.program.code().is_empty());
+    }
     #[test]
     fn changes_to_sources_and_uniforms_do_not_rewrite_old_draws() {
         let mut c = Binding::new(Client::Es, Group::default());
