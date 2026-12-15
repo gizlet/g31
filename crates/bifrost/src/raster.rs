@@ -370,6 +370,25 @@ impl RasterState {
             (3 << 8) | (2 << 12) | (3 << 21) | (3 << 23) | (1 << 28),
         );
     }
+    /// Check fixed-function raster state without allocating geometry.
+    /// Streamed submissions can check all draws before publishing a prefix.
+    /// Attribute validity is checked separately by validate_vertex_inputs.
+    pub fn validate_raster(&self, size: [u32; 2], has_zs: bool) -> Result<(), Error> {
+        if size.iter().any(|x| !(1..=65536).contains(x))
+            || self.depth_range.iter().any(|x| !(0.0..=1.0).contains(x))
+            || self
+                .viewport
+                .is_some_and(|v| v[2..].iter().any(|n| !(0..=65536).contains(n)))
+            || self.scissor.is_some_and(|r| r[2] < 0 || r[3] < 0)
+        {
+            return Err(Error::InvalidExtent);
+        }
+        if self.color_mask > 15 || (!has_zs && (self.depth.is_some() || self.stencil.is_some())) {
+            return Err(Error::InvalidTarget);
+        }
+        Ok(())
+    }
+
     /// Patch a fresh linked draw before job chaining. The framebuffer
     /// carries depth and stencil together when either test is enabled.
     pub fn apply(
@@ -378,14 +397,7 @@ impl RasterState {
         size: [u32; 2],
         has_zs: bool,
     ) -> Result<(), Error> {
-        if size.iter().any(|x| !(1..=65536).contains(x))
-            || self.depth_range.iter().any(|x| !(0.0..=1.0).contains(x))
-        {
-            return Err(Error::InvalidExtent);
-        }
-        if self.color_mask > 15 || (!has_zs && (self.depth.is_some() || self.stencil.is_some())) {
-            return Err(Error::InvalidTarget);
-        }
+        self.validate_raster(size, has_zs)?;
         self.validate_vertex_inputs()?;
         let four = match sample_pattern(b) {
             0 => false,
@@ -395,9 +407,6 @@ impl RasterState {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);
         let sc = self.scissor.unwrap_or(full);
-        if vp[2..].iter().any(|n| !(0..=65536).contains(n)) || sc[2..].iter().any(|n| *n < 0) {
-            return Err(Error::InvalidExtent);
-        }
         if let Some(z) = self.position_z {
             bind_vertex_inputs(
                 b,

@@ -398,6 +398,52 @@ fn alpha_to_one_is_independent_of_coverage_and_disabled_targets() {
 }
 
 #[test]
+fn preflight_matches_the_encoder_at_raster_boundaries() {
+    let original = linked(0, SampleMode::Layered4);
+    let routes = [Some(ColorState::default()); 8];
+    let state = RasterState {
+        viewport: Some([i32::MIN, i32::MAX, 0, 65536]),
+        scissor: Some([i32::MIN, i32::MAX, i32::MAX, 0]),
+        depth_range: [1., 0.],
+        ..RasterState::depth_restore()
+    };
+    for (draw, size, zs, expected) in [
+        (state, DRAW.size, true, Ok(())),
+        (state, DRAW.size, false, Err(Error::InvalidTarget)),
+        (state, [0, 16], true, Err(Error::InvalidExtent)),
+        (state, [16, 65537], true, Err(Error::InvalidExtent)),
+        (
+            RasterState {
+                scissor: Some([0, 0, -1, 2]),
+                ..state
+            },
+            DRAW.size,
+            true,
+            Err(Error::InvalidExtent),
+        ),
+        (
+            RasterState {
+                depth_range: [f32::INFINITY, 0.],
+                ..state
+            },
+            DRAW.size,
+            true,
+            Err(Error::InvalidExtent),
+        ),
+    ] {
+        let mut b = original;
+        assert_eq!(draw.validate_raster(size, zs), expected);
+        assert_eq!(draw.apply_mrt(&mut b, size, zs, &routes), expected);
+        if expected.is_err() {
+            assert_eq!(b, original);
+        } else {
+            // A zero-area viewport suppresses both faces, without a wrapped rectangle.
+            assert_eq!(b[320] & 0xc0, 0xc0);
+        }
+    }
+}
+
+#[test]
 fn reject_unlinked_relocated_or_invalid_blends_before_patching() {
     let state = RasterState::default();
     let valid = Some(ColorState::default());

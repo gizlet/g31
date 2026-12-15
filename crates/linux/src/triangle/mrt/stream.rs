@@ -29,9 +29,9 @@ impl Budget {
         }
         match op {
             MrtOp::Draw { draw, .. } => {
-                if !self.depth && (draw.state.depth.is_some() || draw.state.stencil.is_some()) {
-                    return Err(invalid("MRT draw requires depth/stencil storage"));
-                }
+                draw.state
+                    .validate_raster(draw.draw.triangle.size, self.depth)
+                    .map_err(|_| invalid("invalid MRT draw raster state"))?;
                 Ok(1)
             }
             MrtOp::Clear { clear, .. } => {
@@ -49,6 +49,11 @@ impl Budget {
         mut wait: impl FnMut(&F) -> io::Result<()>,
         mut send: impl FnMut(&[MrtOp<'_>], bool, usize, &[&F]) -> io::Result<F>,
     ) -> io::Result<F> {
+        // The first send can already publish snapshot copies and write
+        // all attachments. Reject an invalid tail before any such work.
+        for op in ops {
+            self.draws(op)?;
+        }
         let mut prior = None;
         loop {
             let mut draws = if prior.is_some() {
@@ -223,7 +228,6 @@ impl<'a> Pass<'a> {
             next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
         };
         for op in ops {
-            budget.draws(op)?;
             if let MrtOp::Draw { draw, .. } = op {
                 let d = draw.draw;
                 let t = d.triangle;
@@ -316,6 +320,59 @@ mod tests {
             masks: [15; 8],
         }
     }
+    #[test]
+    fn invalid_tail_never_publishes_a_prefix_or_starts_a_restore() {
+        let budget = Budget {
+            active: 255,
+            depth: true,
+            first: 0,
+            next: 72,
+        };
+        let program = g31_compiler::graphics::clear_target(7).unwrap();
+        let valid = operation(&program);
+        let mut ops = vec![valid; MAX_BATCH_DRAWS + 1];
+        for state in [
+            RasterState {
+                viewport: Some([0, 0, -1, 16]),
+                ..Default::default()
+            },
+            RasterState {
+                viewport: Some([0, 0, 16, 65537]),
+                ..Default::default()
+            },
+            RasterState {
+                scissor: Some([0, 0, 16, -1]),
+                ..Default::default()
+            },
+            RasterState {
+                depth_range: [0., f32::NAN],
+                ..Default::default()
+            },
+            RasterState {
+                depth_range: [-0.2, 1.],
+                ..Default::default()
+            },
+            RasterState {
+                color_mask: 16,
+                ..Default::default()
+            },
+        ] {
+            let MrtOp::Draw { draw, .. } = &mut ops[MAX_BATCH_DRAWS] else {
+                unreachable!()
+            };
+            draw.state = state;
+            for first in [0, 72] {
+                let result = Budget { first, ..budget }.run(
+                    &ops,
+                    &[&123u32],
+                    |_| panic!("unexpected wait"),
+                    |_, _, _, _| panic!("prefix accepted before tail validation"),
+                );
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+    }
+
     #[test]
     fn continuations_fit_all_nine_four_sample_restores_and_whole_masked_clears() {
         let budget = Budget {
