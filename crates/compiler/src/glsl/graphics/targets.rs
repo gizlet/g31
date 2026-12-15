@@ -95,6 +95,25 @@ impl<'a> Outputs<'a> {
         self.add(None, Some(slot), line, Some(value))
     }
 
+    /// GLSL ES 3.00 through 3.20 require every fragment location in
+    /// the source once more than one output variable is declared.
+    pub fn validate_es(&self) -> Result<()> {
+        if self.entries.len() > 1 {
+            let mut reserved = 0u8;
+            for output in &self.entries {
+                let location = output.location.ok_or(error(
+                    output.line,
+                    "multiple ES fragment outputs require explicit locations",
+                ))?;
+                if reserved & (1 << location) != 0 {
+                    return Err(error(output.line, "conflicting fragment output locations"));
+                }
+                reserved |= 1 << location;
+            }
+        }
+        Ok(())
+    }
+
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {
         self.entries.iter().filter_map(|d| d.value)
     }

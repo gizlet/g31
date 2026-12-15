@@ -609,6 +609,9 @@ impl<'a> Reader<'a> {
             };
             self.declaration(location)?;
         }
+        if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
+            self.outputs.validate_es()?;
+        }
         if self.profile == Profile::Compatibility && self.input.is_none() {
             // Conventional input aliases hardware position index zero.
             // Do not expose it in the explicit-position subset.

@@ -282,3 +282,24 @@ fn reject_ambiguous_outputs_bad_indices_duplicate_names_and_truncations() {
     let core = "#version 330 core\nvoid main(){gl_FragData[1]=vec4(1.0);}";
     assert!(compile_compat_fragment(core).is_err());
 }
+
+#[test]
+fn es_multiple_locations_must_be_explicit_even_for_unused_declarations() {
+    for version in [300, 310, 320] {
+        let valid = format!(
+            "#version {version} es\nprecision highp float;\nlayout(location=3) out vec4 a;\nlayout(location=7) out vec4 b;void main(){{a=vec4(0.5);}}"
+        );
+        assert!(compile_shader(Stage::Fragment, &valid).is_ok());
+        for replacement in ["", "layout(location=3) "] {
+            let invalid = valid.replace("layout(location=7) ", replacement);
+            assert_eq!(
+                compile_shader(Stage::Fragment, &invalid).unwrap_err().line,
+                4
+            );
+        }
+        let single = valid
+            .replace("layout(location=7) out vec4 b;", "")
+            .replace("layout(location=3) ", "");
+        assert!(compile_shader(Stage::Fragment, &single).is_ok());
+    }
+}
