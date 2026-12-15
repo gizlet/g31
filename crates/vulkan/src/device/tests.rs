@@ -4,6 +4,8 @@
 use super::*;
 mod draw;
 mod image_board;
+#[cfg(target_os = "linux")]
+mod indexed;
 mod transfer_board;
 
 thread_local! {
@@ -11,7 +13,13 @@ thread_local! {
 }
 
 fn host() -> vk::Device {
-    let api = unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE) }.unwrap();
+    let api = unsafe {
+        g31_abi::resolve(
+            g31_core::g31_get_api_v1,
+            g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+        )
+    }
+    .unwrap();
     let compute = unsafe { (api.compute)().as_ref() }.unwrap();
     let logical = Logical::new(queue::host_fixture(), compute, true, true);
     vk::Device::new_handle(
@@ -171,12 +179,34 @@ fn timeline_can_be_signaled_after_the_ffi_submit_returns() {
 
 #[test]
 fn c_abi_compute_late_updates_and_dynamic_offsets() {
-    for dynamic in [false, true] {
-        compute_case(host(), dynamic, false);
+    for (dynamic, mode) in CASES {
+        compute_case(host(), dynamic, false, mode, None);
     }
 }
 
-pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Scalar,
+    Direct,
+    Indirect,
+}
+const CASES: [(bool, Mode); 6] = [
+    (false, Mode::Scalar),
+    (true, Mode::Scalar),
+    (false, Mode::Direct),
+    (true, Mode::Direct),
+    (false, Mode::Indirect),
+    (true, Mode::Indirect),
+];
+
+fn compute_case(d: vk::Device, dynamic: bool, hardware: bool, mode: Mode, bad_count: Option<u32>) {
+    assert!(bad_count.is_none() || (!hardware && mode == Mode::Indirect && LOADER.get().is_some()));
+    let indexed = mode != Mode::Scalar;
+    let push_bytes = if indexed { 8 } else { 12 };
+    let elements = if indexed { 3 * 7 } else { 1 };
+    // Both commands are disjoint from the largest output [52,136).
+    // Their contents are deliberately not valid during recording.
+    let mut expected = [0x3cu8; 256];
     let submitting = hardware || LOADER.get().is_some();
     let alloc = ptr::null();
     let mut pipeline = vk::Pipeline::null();
@@ -236,7 +266,12 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
         vk::DescriptorType::STORAGE_BUFFER
     };
     unsafe {
-        let mut code = include_bytes!("../../../compiler/tests/shaders/mad.spv")
+        let bytes: &[u8] = if indexed {
+            include_bytes!("../../../compiler/tests/shaders/indexed-vk.spv")
+        } else {
+            include_bytes!("../../../compiler/tests/shaders/mad.spv")
+        };
+        let mut code = bytes
             .as_chunks::<4>()
             .0
             .iter()
@@ -282,7 +317,9 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             vk::Result::SUCCESS
         );
         let schemas = [schema];
-        let range = [vk::PushConstantRange::default().stage_flags(stage).size(12)];
+        let range = [vk::PushConstantRange::default()
+            .stage_flags(stage)
+            .size(push_bytes)];
         let create = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&schemas)
             .push_constant_ranges(&range);
@@ -307,11 +344,13 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
         let specs = vk::SpecializationInfo::default()
             .map_entries(&spec_entries)
             .data(&data);
-        let compute = vk::PipelineShaderStageCreateInfo::default()
+        let mut compute = vk::PipelineShaderStageCreateInfo::default()
             .stage(stage)
             .name(c"main")
-            .module(shader)
-            .specialization_info(&specs);
+            .module(shader);
+        if !indexed {
+            compute = compute.specialization_info(&specs);
+        }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(compute)
             .layout(layout);
@@ -383,9 +422,11 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             ),
             vk::Result::ERROR_OUT_OF_POOL_MEMORY
         );
-        let info = vk::BufferCreateInfo::default()
-            .size(128)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        if mode == Mode::Indirect {
+            usage |= vk::BufferUsageFlags::INDIRECT_BUFFER;
+        }
+        let info = vk::BufferCreateInfo::default().size(128).usage(usage);
         assert_eq!(
             call!(
                 d,
@@ -428,7 +469,7 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             let binding = [vk::DescriptorBufferInfo {
                 buffer,
                 offset,
-                range: 4,
+                range: elements * 4,
             }];
             let patch = vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -519,10 +560,31 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             layout,
             stage,
             0,
-            12,
+            push_bytes,
             values.as_ptr().cast()
         );
-        call!(d, c"vkCmdDispatch", PFN_vkCmdDispatch, cmd, 1, 1, 1);
+        if mode == Mode::Indirect {
+            for offset in [104, 116] {
+                call!(
+                    d,
+                    c"vkCmdDispatchIndirect",
+                    PFN_vkCmdDispatchIndirect,
+                    cmd,
+                    buffer,
+                    offset
+                );
+            }
+        } else {
+            call!(
+                d,
+                c"vkCmdDispatch",
+                PFN_vkCmdDispatch,
+                cmd,
+                if indexed { 3 } else { 1 },
+                1,
+                1
+            );
+        }
         call!(d, c"vkCmdDispatch", PFN_vkCmdDispatch, cmd, 0, 1, 1);
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -551,6 +613,35 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             write(20);
         }
         if submitting {
+            if mode == Mode::Indirect {
+                let mut p = ptr::null_mut();
+                assert_eq!(
+                    call!(
+                        d,
+                        c"vkMapMemory",
+                        PFN_vkMapMemory,
+                        d,
+                        memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                        &mut p
+                    ),
+                    vk::Result::SUCCESS
+                );
+                for (dest, word) in expected[136..160].as_chunks_mut::<4>().0.iter_mut().zip([
+                    bad_count.unwrap_or(3),
+                    1,
+                    1,
+                    0,
+                    1,
+                    1,
+                ]) {
+                    dest.copy_from_slice(&word.to_le_bytes());
+                }
+                ptr::copy_nonoverlapping(expected.as_ptr().add(136), p.cast::<u8>().add(136), 24);
+                call!(d, c"vkUnmapMemory", PFN_vkUnmapMemory, d, memory);
+            }
             let mut q = vk::Queue::null();
             call!(
                 d,
@@ -592,36 +683,80 @@ pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
                     1,
                     5_000_000_000
                 ),
-                vk::Result::SUCCESS
+                if bad_count.is_some() {
+                    LOST
+                } else {
+                    vk::Result::SUCCESS
+                }
             );
-            let mut p = ptr::null_mut();
-            assert_eq!(
-                call!(
-                    d,
-                    c"vkMapMemory",
-                    PFN_vkMapMemory,
-                    d,
-                    memory,
-                    0,
-                    vk::WHOLE_SIZE,
-                    vk::MemoryMapFlags::empty(),
-                    &mut p
-                ),
-                vk::Result::SUCCESS
-            );
-            let mut expected = [0x3c; 256];
-            let offset = if dynamic { 44 } else { 52 };
-            if hardware {
-                expected[offset..offset + 4].copy_from_slice(&(91u32 * 37 + 12 - 13).to_le_bytes());
+            if bad_count.is_some() {
+                // The queue had already accepted the packet. Neither a late
+                // range failure nor an impossible grid can be retried.
+                assert_eq!(
+                    call!(d, c"vkGetFenceStatus", PFN_vkGetFenceStatus, d, fence),
+                    LOST
+                );
+                assert_eq!(call!(d, c"vkQueueWaitIdle", PFN_vkQueueWaitIdle, q), LOST);
+                assert_eq!(call!(d, c"vkDeviceWaitIdle", PFN_vkDeviceWaitIdle, d), LOST);
+                assert_eq!(
+                    call!(
+                        d,
+                        c"vkQueueSubmit",
+                        PFN_vkQueueSubmit,
+                        q,
+                        0,
+                        ptr::null(),
+                        vk::Fence::null()
+                    ),
+                    LOST
+                );
+            } else {
+                let mut p = ptr::null_mut();
+                assert_eq!(
+                    call!(
+                        d,
+                        c"vkMapMemory",
+                        PFN_vkMapMemory,
+                        d,
+                        memory,
+                        0,
+                        vk::WHOLE_SIZE,
+                        vk::MemoryMapFlags::empty(),
+                        &mut p
+                    ),
+                    vk::Result::SUCCESS
+                );
+                let offset = if dynamic { 44 } else { 52 };
+                if hardware && indexed {
+                    for i in 0..elements as usize {
+                        let start = offset + i * 4;
+                        expected[start..start + 4]
+                            .copy_from_slice(&(i as u32 * 91 + 37).to_le_bytes());
+                    }
+                } else if hardware {
+                    expected[offset..offset + 4]
+                        .copy_from_slice(&(91u32 * 37 + 12 - 13).to_le_bytes());
+                }
+                assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 256), expected);
+                call!(d, c"vkUnmapMemory", PFN_vkUnmapMemory, d, memory);
             }
-            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 256), expected);
-            call!(d, c"vkUnmapMemory", PFN_vkUnmapMemory, d, memory);
             call!(d, c"vkDestroyFence", PFN_vkDestroyFence, d, fence, alloc);
         } else {
             let stream = &cmd.get().unwrap().stream;
             let first = queue::inspect_dispatches(stream).unwrap();
-            assert_eq!(first.len(), 1);
-            assert_eq!(first[0].push, [91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0]);
+            assert_eq!(first.len(), if mode == Mode::Indirect { 2 } else { 1 });
+            assert_eq!(
+                first[0].push,
+                [91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0][..push_bytes as usize]
+            );
+            assert_eq!(
+                first[0].groups_x,
+                match mode {
+                    Mode::Scalar => 1,
+                    Mode::Direct => 3,
+                    Mode::Indirect => 0,
+                }
+            );
             assert_eq!(first[0].offset(), if dynamic { 44 } else { 52 });
             write(28);
             if dynamic {
@@ -693,7 +828,7 @@ fn hardware_spirv_readback() {
     let queue = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(0)
         .queue_priorities(&priority)];
-    for dynamic in [false, true] {
+    for (dynamic, mode) in CASES {
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
             .descriptor_binding_storage_buffer_update_after_bind(true);
         let create = vk::DeviceCreateInfo::default()
@@ -707,7 +842,7 @@ fn hardware_spirv_readback() {
                 vk::Result::SUCCESS
             );
         }
-        compute_case(d, dynamic, true);
+        compute_case(d, dynamic, true, mode, None);
     }
 }
 

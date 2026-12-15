@@ -97,7 +97,11 @@ fn callbacks(enabled: bool) -> &'static Api {
         // SAFETY: the resident ABI table contains a header and function
         // pointers. All callbacks reached with fixture tokens are replaced.
         let original = unsafe {
-            let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+            let api = g31_abi::resolve(
+                g31_core::g31_get_api_v1,
+                g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            )
+            .unwrap();
             ptr::read(api)
         };
         let mut header = original.header;

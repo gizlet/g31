@@ -25,6 +25,8 @@ pub const BUFFER_TRANSFER: u64 = 32768;
 pub const GRAPHICS: u64 = 65536;
 /// The GL dispatch table appends a wait for submitted SSBO writes.
 pub const GL_COMPUTE: u64 = 1 << 17;
+/// Appends kernel dimensions, range-checked submission and indirect reads.
+pub const COMPUTE_1D: u64 = 1 << 18;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -146,6 +148,10 @@ pub struct Compute {
     pub map: unsafe extern "C" fn(Handle, u64, usize) -> *mut u8,
     pub unmap: unsafe extern "C" fn(Handle),
     pub gpu_id: unsafe extern "C" fn(Handle) -> u32,
+    pub grid: unsafe extern "C" fn(Handle, *mut u32, *mut u32) -> bool,
+    pub submit_1d:
+        unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
+    pub read_dispatch: unsafe extern "C" fn(Handle, Handle, u64, *mut u32) -> bool,
 }
 
 #[repr(C)]
@@ -267,7 +273,8 @@ mod tests {
         assert_eq!(size_of::<GraphicsDraw>(), 64);
         assert_eq!(std::mem::offset_of!(GraphicsDraw, target), 24);
         assert_eq!(std::mem::offset_of!(GraphicsDraw, clear), 56);
-        assert_eq!(size_of::<Compute>(), 56);
+        assert_eq!(std::mem::offset_of!(Compute, grid), 56);
+        assert_eq!(size_of::<Compute>(), 80);
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);

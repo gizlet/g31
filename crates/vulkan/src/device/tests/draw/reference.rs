@@ -30,7 +30,7 @@ unsafe extern "system" fn diagnostic(
     vk::FALSE
 }
 
-fn reference(
+pub(in crate::device::tests) fn reference(
     test: &str,
     extra: &[*const c_char],
     run: impl FnOnce(&ash::Entry, &ash::Instance, vk::PhysicalDevice, &str),

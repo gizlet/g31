@@ -49,6 +49,19 @@ pub fn reference() -> Result<()> {
                 .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
         "Vulkan validation and pixel checks did not finish in both rendering modes"
     );
+    let dispatches = fixture(
+        "device::tests::indexed::software_indexed_reference",
+        false,
+        Some(&manifest),
+    )?;
+    for groups in [1, 19, 4093] {
+        ensure!(
+            dispatches.lines().any(|line| line.ends_with(&format!(
+                "groups={groups} local=7 indexed dispatch and guards verified"
+            ))),
+            "missing validated Vulkan compute output for {groups} groups"
+        );
+    }
     let presentation = fixture(
         "device::tests::draw::reference::present::software_present_reference",
         false,

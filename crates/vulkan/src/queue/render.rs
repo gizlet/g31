@@ -21,8 +21,10 @@ unsafe impl Sync for Render {}
 
 impl Render {
     pub(crate) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
-        let api = g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::COMPUTE)
-            .ok_or(Error::DeviceLost)?;
+        let api = g31_abi::core(
+            g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+        )
+        .ok_or(Error::DeviceLost)?;
         // SAFETY: the core duplicates a validated render fd.
         let device = unsafe { (api.open)(node.as_raw_fd()) };
         if device.is_null() {
@@ -187,7 +189,13 @@ impl Active {
                 event.complete()?;
                 return Ok(None);
             }
-            Work::Compute(dispatch) => dispatch.start()?,
+            // Indirect counts are unknown until this accepted work runs.
+            // Invalid device-side parameters stop the execution queue, so
+            // pending fences and all later submissions must see device loss.
+            Work::Compute(dispatch) => match dispatch.start().map_err(|_| Error::DeviceLost)? {
+                Some(job) => job,
+                None => return Ok(None),
+            },
             Work::Transfer(transfer) => transfer.start()?,
             Work::Clear(clear) => {
                 let image = &clear.image;

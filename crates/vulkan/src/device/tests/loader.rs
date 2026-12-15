@@ -14,6 +14,9 @@ thread_local! {
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+type Dispatch = (u64, u32, u64, [u8; 8]);
+static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
+static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod graphics;
 mod transfer;
 
@@ -36,6 +39,48 @@ unsafe extern "C" fn map(ptr: Token, offset: u64, bytes: usize) -> *mut u8 {
     unsafe { data.as_mut_ptr().add(offset as usize) }
 }
 unsafe extern "C" fn unmap(_: Token) {}
+unsafe extern "C" fn read_dispatch(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
+    if ptr.is_null() || out.is_null() || !offset.is_multiple_of(4) {
+        return false;
+    }
+    // SAFETY: accepted work pins this test allocation. The fixture
+    // unmaps its application view before queue submission.
+    let data = unsafe { &*ptr.cast::<Vec<u8>>() };
+    let Some(words) = data.get(offset as usize..).and_then(|s| s.get(..12)) else {
+        return false;
+    };
+    COMMANDS.lock().unwrap().push(offset);
+    for (i, word) in words.as_chunks::<4>().0.iter().enumerate() {
+        unsafe { out.add(i).write_unaligned(u32::from_le_bytes(*word)) };
+    }
+    true
+}
+unsafe extern "C" fn submit_1d(
+    _: Token,
+    kernel: Token,
+    input: *const u8,
+    bytes: usize,
+    buffer: Token,
+    offset: u64,
+    groups: u32,
+    range: u64,
+) -> Token {
+    if kernel.is_null() || buffer.is_null() || input.is_null() || bytes != 8 {
+        return ptr::null_mut();
+    }
+    let mut local = 0;
+    let mut indexed = 0;
+    // SAFETY: pipeline owners keep a real compiled token and push snapshot.
+    if !unsafe { ((*((core().compute)())).grid)(kernel, &mut local, &mut indexed) }
+        || (local, indexed) != (7, 1)
+    {
+        return ptr::null_mut();
+    }
+    let push = unsafe { input.cast::<[u8; 8]>().read_unaligned() };
+    INDEXED.lock().unwrap().push((offset, groups, range, push));
+    LIVE.fetch_add(1, Ordering::SeqCst);
+    Box::into_raw(Box::new(false)).cast()
+}
 unsafe extern "C" fn submit(
     _: Token,
     kernel: Token,
@@ -62,7 +107,13 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE) }.unwrap()
+    unsafe {
+        g31_abi::resolve(
+            g31_core::g31_get_api_v1,
+            g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+        )
+    }
+    .unwrap()
 }
 
 extern "C" fn table() -> *const Compute {
@@ -77,6 +128,9 @@ extern "C" fn table() -> *const Compute {
             map,
             unmap,
             gpu_id: api.gpu_id,
+            grid: api.grid,
+            submit_1d,
+            read_dispatch,
         }
     })
 }
@@ -200,6 +254,9 @@ fn loader_vk04_submit() {
             c"Host dispatch recorder"
         );
         assert_eq!(props.api_version, 0);
+        assert_eq!(props.limits.max_compute_work_group_count, [65535, 1, 1]);
+        assert_eq!(props.limits.max_compute_work_group_size, [64, 1, 1]);
+        assert_eq!(props.limits.max_compute_work_group_invocations, 64);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
             .queue_priorities(&[1.0])];
@@ -322,7 +379,10 @@ fn loader_vk04_submit() {
             graphics::exercise(d, gpa, dynamic);
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
-        for dynamic in [false, true] {
+        for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([
+            (false, Mode::Indirect, Some(4)),
+            (true, Mode::Indirect, Some(65536)),
+        ]) {
             let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
                 .descriptor_binding_storage_buffer_update_after_bind(true);
             let info = vk::DeviceCreateInfo::default()
@@ -334,12 +394,18 @@ fn loader_vk04_submit() {
                 vk::Result::SUCCESS
             );
             LOADER.set(Some(gpa));
-            compute_case(device, dynamic, false);
+            compute_case(device, dynamic, false, mode, bad_count);
             LOADER.set(None);
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
         let push = vec![91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0];
         assert_eq!(*LOG.lock().unwrap(), [(52, push.clone()), (44, push)]);
+        let values = [91, 0, 0, 0, 37, 0, 0, 0];
+        assert_eq!(
+            *INDEXED.lock().unwrap(),
+            [52, 44, 52, 44].map(|offset| (offset, 3, 84, values))
+        );
+        assert_eq!(*COMMANDS.lock().unwrap(), [136, 148, 136, 148, 136, 136]);
         destroy(instance, ptr::null());
         ENABLED.set(false);
         assert_eq!(dlclose(library), 0);

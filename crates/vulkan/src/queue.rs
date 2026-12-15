@@ -367,16 +367,26 @@ impl Buffer {
     }
     pub fn state(&self) -> State {
         let _lock = self.domain.lock().unwrap();
+        self.inspect(&mut std::collections::HashSet::new())
+    }
+
+    // The caller owns the shared domain lock. execute() only permits
+    // primary -> secondary edges, so this takes at most two data locks in
+    // that order. Inspect a repeated simultaneous-use generation once.
+    fn inspect(&self, seen: &mut std::collections::HashSet<*const AtomicBool>) -> State {
         let mut data = self.data.lock().unwrap();
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
                 Op::Graphics(packet) => packet.resolve().is_err(),
-                Op::Clear(_) | Op::Compute(_) => false,
+                Op::Clear(_) => false,
+                Op::Compute(packet) => !packet.live(),
                 Op::Event(event) => !event.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
                 Op::Layout(layout) => layout.resolve().is_err(),
                 Op::Secondary(child, generation) => {
-                    child.data.lock().unwrap().state();
+                    if generation.load(Ordering::Acquire) && seen.insert(Arc::as_ptr(generation)) {
+                        child.inspect(seen);
+                    }
                     !generation.load(Ordering::Acquire)
                 }
             });

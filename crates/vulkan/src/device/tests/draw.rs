@@ -1,7 +1,7 @@
 //! One workload for the loader recorder, independent software reference
 //! and explicitly selected board. The recorder never produces pixels.
 #[cfg(target_os = "linux")]
-mod reference;
+pub(super) mod reference;
 use super::*;
 #[cfg(target_os = "linux")]
 use vk::{AccessFlags2 as Access, ImageLayout as L, PipelineStageFlags2 as Stage};
@@ -153,7 +153,7 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
     unsafe {
         let api = g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS | g31_abi::COMPUTE,
+            g31_abi::GRAPHICS | g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
         )
         .unwrap();
         let render = Arc::new(queue::Render {

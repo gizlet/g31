@@ -27,7 +27,11 @@ impl Session {
         // SAFETY: use the private CPU-only queue, resolving the same PFN
         // table as the ICD. No device nodes or GPU operation are involved.
         unsafe {
-            let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+            let api = g31_abi::resolve(
+                g31_core::g31_get_api_v1,
+                g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            )
+            .unwrap();
             let mut device = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
             device.synchronization2 = enabled;
             device.queue.synchronization2 = enabled;

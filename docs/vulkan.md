@@ -68,7 +68,8 @@ A successful admission advances the projected layout. Visibility to a host
 reader still requires synchronization and completion.
 
 * **VK-04** covers dynamic offsets and late storage-buffer descriptor updates
-  in separate sets. The compute path supports the existing scalar kernel subset.
+  in separate sets. The compute path accepts a scalar store or an indexed
+  store using the X component of the global invocation ID.
 * **VK-ASYNC** exercises legacy and synchronization2 commands, future timeline
   waits, binary dependencies, empty batches and allocator callback scope.
   Event waits require a prior host signal or an ordered matching device set.
@@ -85,7 +86,32 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
-The explicitly ignored `hardware_transfer_compute_readback`,
+## Indexed compute
+
+The [SPIR-V tests](../crates/compiler/tests/spirv_indexed.rs) exercise
+versions 1.0, 1.3, 1.5 and 1.6 of a seven-lane kernel. The linker verifies
+a single storage descriptor, four-byte array stride, constant workgroup
+size and the source of the store index. It rejects data-dependent indices.
+The X dimension allows 1–64 invocations per group and 1–65,535 groups.
+The Y and Z dimensions each support a single invocation and group.
+
+`vkCmdDispatch` captures push data when recorded. Static descriptors are
+checked during recording and rechecked on submission. Update-after-bind
+descriptors resolve at submission. `vkCmdDispatchIndirect` retains the
+command allocation and reads its three words only after preceding queue
+operations retire. Zero work needs no GPU submission. Invalid indirect
+counts or writes extending beyond the effective descriptor range stop
+the accepted queue with device loss. The private `G31_COMPUTE_1D` feature
+gates the appended compute callbacks.
+
+The loader recorder covers both dispatch forms, including command data
+written after recording and late failures. The separate
+[Lavapipe test](../crates/vulkan/src/device/tests/indexed.rs) runs
+1, 19 and 4,093 groups and verifies every result and the surrounding
+guard words under the Khronos validation layer. Neither test establishes
+that a G31 executed these instructions.
+
+The explicitly ignored `hardware_spirv_readback`, `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback` and `hardware_graphics_readback`
 tests submit real work only on a selected G31 render node. The host
 workflow never runs these tests. Physical readback, device addresses,

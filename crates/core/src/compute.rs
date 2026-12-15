@@ -16,6 +16,9 @@ static TABLE: Compute = Compute {
     map,
     unmap,
     gpu_id,
+    grid,
+    submit_1d,
+    read_dispatch,
 };
 pub extern "C" fn table() -> *const Compute {
     &TABLE
@@ -76,6 +79,20 @@ unsafe extern "C" fn reflect(
     }
     true
 }
+unsafe extern "C" fn grid(kernel: Handle, local_x: *mut u32, indexed: *mut u32) -> bool {
+    if local_x.is_null() || indexed.is_null() {
+        return false;
+    }
+    // SAFETY: caller holds the immutable compile result and two scalar outputs.
+    let Some(module) = (unsafe { kernel.cast::<Module>().as_ref() }) else {
+        return false;
+    };
+    unsafe {
+        local_x.write_unaligned(module.local_size[0]);
+        indexed.write_unaligned(u32::from(module.kernel.indexed()));
+    }
+    true
+}
 unsafe extern "C" fn destroy(kernel: Handle) {
     // SAFETY: final external ownership of this compile result is transferred back.
     unsafe { release(kernel.cast::<Module>()) }
@@ -103,6 +120,55 @@ unsafe extern "C" fn submit(
     bo: Handle,
     offset: u64,
 ) -> Handle {
+    // SAFETY: the original scalar callback grants exactly one writable word.
+    unsafe { issue(device, kernel, data, len, bo, offset, None) }
+}
+unsafe extern "C" fn submit_1d(
+    device: Handle,
+    kernel: Handle,
+    data: *const u8,
+    len: usize,
+    bo: Handle,
+    offset: u64,
+    groups_x: u32,
+    range: u64,
+) -> Handle {
+    // SAFETY: same handle and push lifetime as scalar submission.
+    unsafe {
+        issue(
+            device,
+            kernel,
+            data,
+            len,
+            bo,
+            offset,
+            Some((groups_x, range)),
+        )
+    }
+}
+
+fn span(module: &Module, offset: u64, capacity: u64, dispatch: Option<(u32, u64)>) -> bool {
+    let (groups, range) = dispatch.unwrap_or((1, 4));
+    let [local, y, z] = module.local_size;
+    dispatch.is_some() == module.kernel.indexed()
+        && (1..=65535).contains(&groups)
+        && (1..=64).contains(&local)
+        && (dispatch.is_some() || local == 1)
+        && y == 1
+        && z == 1
+        && offset.is_multiple_of(4)
+        && u64::from(groups) * u64::from(local) * 4 <= range
+        && offset.checked_add(range).is_some_and(|end| end <= capacity)
+}
+unsafe fn issue(
+    device: Handle,
+    kernel: Handle,
+    data: *const u8,
+    len: usize,
+    bo: Handle,
+    offset: u64,
+    dispatch: Option<(u32, u64)>,
+) -> Handle {
     // SAFETY: caller retains all three typed core tokens through the submit.
     let (Some(device), Some(kernel), Some(dst)) = (
         unsafe { device.cast::<Device>().as_ref() },
@@ -111,7 +177,10 @@ unsafe extern "C" fn submit(
     ) else {
         return null_mut();
     };
-    if len != kernel.push_bytes as usize || (len > 0 && data.is_null()) {
+    if !span(kernel, offset, dst.size(), dispatch)
+        || len != kernel.push_bytes as usize
+        || (len > 0 && data.is_null())
+    {
         return null_mut();
     }
     // SAFETY: the caller supplies exactly the reflected push range.
@@ -123,9 +192,42 @@ unsafe extern "C" fn submit(
     let Some((values, words)) = constants(kernel, bytes) else {
         return null_mut();
     };
-    crate::fence::issue(|| {
-        device.dispatch_scalar_at(&kernel.kernel, &values[..words], dst, offset, &[])
+    crate::fence::issue(|| match dispatch {
+        Some((groups, _)) => device.dispatch_1d_at(
+            &kernel.kernel,
+            &values[..words],
+            dst,
+            offset,
+            groups,
+            kernel.local_size[0],
+            &[],
+        ),
+        None => device.dispatch_scalar_at(&kernel.kernel, &values[..words], dst, offset, &[]),
     })
+}
+unsafe extern "C" fn read_dispatch(device: Handle, bo: Handle, offset: u64, out: *mut u32) -> bool {
+    // SAFETY: the queue retains the device and command allocation until
+    // this synchronous read returns. No borrowed pointer escapes.
+    let (Some(device), Some(bo)) = (unsafe { device.cast::<Device>().as_ref() }, unsafe {
+        bo.cast::<Buffer>().as_ref()
+    }) else {
+        return false;
+    };
+    if out.is_null() || !offset.is_multiple_of(4) || device.id() != bo.file_id() || device.is_lost()
+    {
+        return false;
+    }
+    let mut data = [0; 12];
+    if bo.read(offset, &mut data).is_err() {
+        return false;
+    }
+    // SAFETY: Vulkan's dispatch command has exactly three u32 fields.
+    for (i, word) in data.as_chunks::<4>().0.iter().enumerate() {
+        unsafe {
+            out.add(i).write_unaligned(u32::from_le_bytes(*word));
+        }
+    }
+    true
 }
 unsafe extern "C" fn map(bo: Handle, offset: u64, len: usize) -> *mut u8 {
     // SAFETY: caller retains the BO for the entire mapping and synchronizes accesses.
@@ -148,6 +250,42 @@ unsafe extern "C" fn gpu_id(device: Handle) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_callback_and_storage_boundaries() {
+        let bytes = include_bytes!("../../compiler/tests/shaders/indexed-vk.spv");
+        // SAFETY: compile copies the input and returns a token owned by this test.
+        unsafe {
+            let h = compile(
+                bytes.as_ptr().cast(),
+                bytes.len() / 4,
+                c"main".as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+            assert!(!h.is_null());
+            let (mut x, mut indexed) = (0, 0);
+            assert!(grid(h, &mut x, &mut indexed));
+            assert_eq!((x, indexed), (7, 1));
+            assert!(!grid(h, &mut x, null_mut()));
+            let module = &*h.cast::<Module>();
+            let used = 19 * 7 * 4;
+            assert!(span(module, 12, 12 + used, Some((19, used))));
+            assert!(!span(module, 12, 12 + used, None));
+            for (offset, groups, range) in [
+                (10, 19, used),
+                (12, 0, used),
+                (12, 19, used - 1),
+                (12, 19, used + 1),
+                (12, 65536, used),
+                (12, 1, u64::MAX),
+                (u64::MAX - 3, 1, 28),
+            ] {
+                assert!(!span(module, offset, 12 + used, Some((groups, range))));
+            }
+            assert!(!read_dispatch(null_mut(), null_mut(), 0, &mut x));
+            destroy(h);
+        }
+    }
     #[test]
     fn spirv_and_specializations_are_copied_and_reflected() {
         let mut source = include_bytes!("../../compiler/tests/shaders/mad.spv").to_vec();
@@ -187,7 +325,12 @@ mod tests {
             let (mut set, mut binding, mut len) = (99, 99, 99);
             assert!(reflect(handle, &mut set, &mut binding, &mut len));
             assert_eq!((set, binding, len), (0, 0, 12));
+            let (mut x, mut indexed) = (0, 1);
+            assert!(grid(handle, &mut x, &mut indexed));
+            assert_eq!((x, indexed), (1, 0));
             let module = &*handle.cast::<Module>();
+            assert!(span(module, 4, 8, None));
+            assert!(!span(module, 4, 8, Some((1, 4))));
             let (push, n) = constants(module, &[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0]).unwrap();
             assert_eq!(&push[..n], &[1, 2, 3]);
             assert!(constants(module, &[0; 11]).is_none());

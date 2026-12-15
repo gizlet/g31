@@ -382,7 +382,11 @@ mod tests {
         // SAFETY: no hardware callbacks are made. The fixture exposes the
         // ordinary public functions through the driver's device PFN table.
         unsafe {
-            let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+            let api = g31_abi::resolve(
+                g31_core::g31_get_api_v1,
+                g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            )
+            .unwrap();
             let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
             logical.max_buffer_size = max_bytes;
             let d = vk::Device::new_handle(

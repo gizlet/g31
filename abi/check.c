@@ -9,7 +9,8 @@ _Static_assert(sizeof(struct g31_graphics_draw) == 64, "graphics draw");
 _Static_assert(offsetof(struct g31_graphics_draw,target) == 24, "target BO");
 _Static_assert(offsetof(struct g31_graphics_draw,clear) == 56, "clear RGBA");
 _Static_assert(offsetof(struct g31_api_v1,transfer_buffer) == 144, "buffer transfer extension");
-_Static_assert(sizeof(struct g31_compute) == 56, "compute callbacks");
+_Static_assert(offsetof(struct g31_compute,grid) == 56, "compute prefix");
+_Static_assert(sizeof(struct g31_compute) == 80, "compute callbacks");
 _Static_assert(offsetof(struct g31_api_v1,compute) == 136, "compute table");
 _Static_assert(offsetof(struct g31_api_v1,interop) == 128, "interop offset");
 _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
@@ -273,7 +274,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -285,6 +286,8 @@ int main(void) {
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     if (!api->compute() || api->compute()->gpu_id(NULL) ||
+        api->compute()->grid(NULL,NULL,NULL) || api->compute()->read_dispatch(NULL,NULL,0,NULL) ||
+        api->compute()->submit_1d(NULL,NULL,NULL,0,NULL,0,1,4) ||
         api->compute()->compile(NULL,0,"main",NULL,0) ||
         api->compute()->map(NULL,0,1) || api->compute()->submit(NULL,NULL,NULL,0,NULL,0)) return 10;
     struct g31_image_desc desc = {0};

@@ -222,9 +222,9 @@ unsafe extern "system" fn properties(
         out.device_type = vk::PhysicalDeviceType::CPU;
     }
     let l = &mut out.limits;
-    l.max_compute_work_group_count = [1; 3];
-    l.max_compute_work_group_size = [1; 3];
-    l.max_compute_work_group_invocations = 1;
+    l.max_compute_work_group_count = [65535, 1, 1];
+    l.max_compute_work_group_size = [64, 1, 1];
+    l.max_compute_work_group_invocations = 64;
     l.max_bound_descriptor_sets = 8;
     l.max_per_stage_descriptor_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers = 1;

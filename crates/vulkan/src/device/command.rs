@@ -31,6 +31,7 @@ struct Bindings {
     sets: [Option<Bound>; MAX_SETS],
     bytes: [u8; MAX_PUSH],
     written: u64,
+    push_size: usize,
     error: Option<vk::Result>,
 }
 impl Default for Bindings {
@@ -42,6 +43,7 @@ impl Default for Bindings {
             sets: std::array::from_fn(|_| None),
             bytes: [0; MAX_PUSH],
             written: 0,
+            push_size: 0,
             error: None,
         }
     }
@@ -324,14 +326,15 @@ unsafe extern "system" fn bind_sets(
         record(cmd, |_, state| {
             let layout = layout.get()?;
             let first = first as usize;
-            if point != vk::PipelineBindPoint::COMPUTE || first + count as usize > layout.sets.len()
+            if layout.device != cmd.get()?.device
+                || point != vk::PipelineBindPoint::COMPUTE
+                || first + count as usize > layout.sets.len()
             {
                 return Err(INVALID);
             }
             let mut offsets = items(dynamic_offsets, dynamic_count)?;
             for (i, &set) in items(sets, count)?.iter().enumerate() {
-                state.sets[first + i] =
-                    Some(Bound::capture(set, layout.sets[first + i], &mut offsets)?);
+                state.sets[first + i] = Some(Bound::capture(set, layout, first + i, &mut offsets)?);
             }
             if !offsets.is_empty() {
                 return Err(INVALID);
@@ -353,18 +356,59 @@ unsafe extern "system" fn push(
         record(cmd, |_, state| {
             let start = offset as usize;
             let end = start + size as usize;
-            if stage != vk::ShaderStageFlags::COMPUTE
+            let layout = layout.get()?;
+            if layout.device != cmd.get()?.device
+                || stage != vk::ShaderStageFlags::COMPUTE
                 || size == 0
                 || !size.is_multiple_of(4)
                 || !offset.is_multiple_of(4)
-                || end > layout.get()?.push
+                || end > layout.push
             {
                 return Err(INVALID);
+            }
+            if state.push_size != layout.push {
+                state.written = 0;
+                state.push_size = layout.push;
             }
             state.bytes[start..end].copy_from_slice(items(values.cast(), size)?);
             state.written |= ((1u64 << (size / 4)) - 1) << (offset / 4);
             Ok(())
         })
+    }
+}
+
+impl Bindings {
+    fn capture_compute(
+        &self,
+        groups_x: u32,
+        indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
+    ) -> Result<Recorded> {
+        if self.scope.is_some() {
+            return Err(INVALID);
+        }
+        let kernel = self.pipeline.as_ref().ok_or(INVALID)?.clone();
+        if groups_x > 65535 || !kernel.indexed && groups_x > 1 {
+            return Err(UNSUPPORTED);
+        }
+        let required = (1u64 << (kernel.bytes / 4)) - 1;
+        if self.written & required != required
+            || kernel.bytes != 0 && self.push_size != kernel.layout.push
+        {
+            return Err(INVALID);
+        }
+        let binding = self.sets[kernel.set].as_ref().ok_or(INVALID)?.clone();
+        let mut push = Vec::new();
+        push.try_reserve_exact(kernel.bytes).map_err(|_| OOM)?;
+        push.extend_from_slice(&self.bytes[..kernel.bytes]);
+        let packet = Recorded {
+            kernel,
+            binding,
+            push,
+            groups_x,
+            indirect,
+        };
+        packet.preflight()?;
+        Ok(packet)
     }
 }
 
@@ -374,24 +418,39 @@ unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u3
             if state.scope.is_some() {
                 return Err(INVALID);
             }
+            if x > 65535 || y > 1 || z > 1 {
+                return Err(UNSUPPORTED);
+            }
             if [x, y, z].contains(&0) {
                 return Ok(());
             }
-            if [x, y, z] != [1; 3] {
-                return Err(UNSUPPORTED);
-            }
-            let kernel = state.pipeline.as_ref().ok_or(INVALID)?.clone();
-            let required = (1u64 << (kernel.bytes / 4)) - 1;
-            if state.written & required != required {
+            stream
+                .dispatch(state.capture_compute(x, None)?)
+                .map_err(error)
+        })
+    }
+}
+
+unsafe extern "system" fn dispatch_indirect(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+) {
+    // SAFETY: public handles are validated before borrowing their backing.
+    unsafe {
+        record(cmd, |stream, state| {
+            let source = buffer.get()?;
+            let binding =
+                source.backing(cmd.get()?.device, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+            if !offset.is_multiple_of(4)
+                || offset.checked_add(12).is_none_or(|end| end > source.size)
+            {
                 return Err(INVALID);
             }
-            let binding = state.sets[kernel.set].as_ref().ok_or(INVALID)?.clone();
+            let start = binding.offset.checked_add(offset).ok_or(INVALID)?;
+            let indirect = (Arc::downgrade(binding), start);
             stream
-                .dispatch(Recorded {
-                    push: state.bytes[..kernel.bytes].to_vec(),
-                    kernel,
-                    binding,
-                })
+                .dispatch(state.capture_compute(0, Some(indirect))?)
                 .map_err(error)
         })
     }
@@ -503,6 +562,7 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdBindDescriptorSets" => entry!(bind_sets, vk::PFN_vkCmdBindDescriptorSets),
         b"vkCmdPushConstants" => entry!(push, vk::PFN_vkCmdPushConstants),
         b"vkCmdDispatch" => entry!(dispatch, vk::PFN_vkCmdDispatch),
+        b"vkCmdDispatchIndirect" => entry!(dispatch_indirect, vk::PFN_vkCmdDispatchIndirect),
         b"vkCmdExecuteCommands" => entry!(execute, vk::PFN_vkCmdExecuteCommands),
         b"vkCmdPipelineBarrier" => entry!(barrier, vk::PFN_vkCmdPipelineBarrier),
         _ => None,

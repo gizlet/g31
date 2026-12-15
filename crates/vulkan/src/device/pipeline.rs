@@ -6,6 +6,9 @@ use super::{
     *,
 };
 
+#[cfg(test)]
+mod indexed;
+
 pub(super) const MAX_PUSH: usize = 62 * 4;
 pub(super) const MAX_SETS: usize = 8;
 pub(super) struct Module {
@@ -30,6 +33,8 @@ pub(super) struct Kernel {
     pub layout: Arc<PipelineLayout>,
     pub set: usize,
     pub bytes: usize,
+    pub local_x: u32,
+    pub indexed: bool,
     raw: g31_abi::Handle,
     ops: &'static g31_abi::Compute,
 }
@@ -55,25 +60,87 @@ pub(crate) struct Recorded {
     pub(super) kernel: Arc<Kernel>,
     pub(super) push: Vec<u8>,
     pub(super) binding: Bound,
+    // Zero is exclusively the deferred size of an indirect dispatch. A
+    // direct zero-work command never reaches the execution queue.
+    pub(super) groups_x: u32,
+    pub(super) indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
 }
 
 pub(crate) struct Invocation {
     kernel: Arc<Kernel>,
     pub(crate) push: Vec<u8>,
     output: View,
+    pub(crate) groups_x: u32,
+    indirect: Option<(Arc<memory::Allocation>, u64)>,
+}
+
+impl Kernel {
+    fn required(&self, x: u32) -> std::result::Result<u64, Error> {
+        match (self.indexed, x) {
+            (false, 1) => Ok(4),
+            (true, 1..=65535) => Ok(u64::from(x) * u64::from(self.local_x) * 4),
+            _ => Err(Error::InvalidRange),
+        }
+    }
 }
 
 impl Recorded {
-    pub(crate) fn resolve(&self) -> std::result::Result<Invocation, Error> {
-        let layout = self.kernel.layout.sets[self.kernel.set];
+    pub(crate) fn live(&self) -> bool {
+        self.indirect
+            .as_ref()
+            .is_none_or(|(commands, _)| commands.upgrade().is_some_and(|b| b.memory.live()))
+            && self.binding.live(&self.kernel.layout, self.kernel.set)
+    }
+
+    fn output(&self) -> std::result::Result<View, Error> {
         let output = self
             .binding
-            .resolve(layout)
+            .resolve(&self.kernel.layout, self.kernel.set)
             .map_err(|_| Error::StaleObject)?;
+        // A valid descriptor can be captured before an earlier transfer
+        // has written the indirect command. Validate its final span at start.
+        let bytes = if self.indirect.is_some() {
+            4
+        } else {
+            self.kernel.required(self.groups_x)?
+        };
+        if bytes > output.range {
+            return Err(Error::InvalidRange);
+        }
+        Ok(output)
+    }
+
+    pub(super) fn preflight(&self) -> Result {
+        if !self.kernel.layout.sets[self.kernel.set].late {
+            self.output().map_err(error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self) -> std::result::Result<Invocation, Error> {
+        // Late descriptors are resolved for each executable instance. A
+        // later update cannot change an already accepted BO or byte range.
+        let output = self.output()?;
+        let indirect = match &self.indirect {
+            Some((binding, offset)) => {
+                let object = binding
+                    .upgrade()
+                    .filter(|b| b.memory.live())
+                    .ok_or(Error::StaleObject)?;
+                Some((object.memory.clone(), *offset))
+            }
+            None => None,
+        };
+        let mut push = Vec::new();
+        push.try_reserve_exact(self.push.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        push.extend_from_slice(&self.push);
         Ok(Invocation {
             kernel: self.kernel.clone(),
-            push: self.push.clone(),
+            push,
             output,
+            groups_x: self.groups_x,
+            indirect,
         })
     }
 }
@@ -85,26 +152,75 @@ impl Invocation {
             .render
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            && self.indirect.as_ref().is_none_or(|(mem, _)| {
+                mem.render
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            })
     }
 
     pub(crate) fn start(
         &self,
-    ) -> std::result::Result<(&'static g31_abi::Api, g31_abi::Handle), Error> {
+    ) -> std::result::Result<Option<(&'static g31_abi::Api, g31_abi::Handle)>, Error> {
         let mem = &self.output.memory;
         let render = mem.render.as_ref().ok_or(Error::DeviceLost)?;
+        // Called by the queue worker only after earlier work has retired.
+        // Resubmitting an executable reads its current indirect parameters.
+        let groups_x = if let Some((commands, offset)) = &self.indirect {
+            let mut groups = [0; 3];
+            // SAFETY: both allocations and the validated 12-byte input
+            // range are held through the read. No client map is replaced.
+            if !self.belongs_to(render)
+                || !unsafe {
+                    (self.kernel.ops.read_dispatch)(
+                        render.device,
+                        commands.bo,
+                        *offset,
+                        groups.as_mut_ptr(),
+                    )
+                }
+            {
+                return Err(Error::DeviceLost);
+            }
+            if groups[0] > 65535 || groups[1] > 1 || groups[2] > 1 {
+                return Err(Error::InvalidRange);
+            }
+            if groups.contains(&0) {
+                return Ok(None);
+            }
+            groups[0]
+        } else {
+            self.groups_x
+        };
+        if self.kernel.required(groups_x)? > self.output.range {
+            return Err(Error::InvalidRange);
+        }
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            (self.kernel.ops.submit)(
-                render.device,
-                self.kernel.raw,
-                self.push.as_ptr(),
-                self.push.len(),
-                mem.bo,
-                self.output.offset,
-            )
+            if self.kernel.indexed {
+                (self.kernel.ops.submit_1d)(
+                    render.device,
+                    self.kernel.raw,
+                    self.push.as_ptr(),
+                    self.push.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else {
+                (self.kernel.ops.submit)(
+                    render.device,
+                    self.kernel.raw,
+                    self.push.as_ptr(),
+                    self.push.len(),
+                    mem.bo,
+                    self.output.offset,
+                )
+            }
         };
-        Ok((render.api, fence))
+        Ok(Some((render.api, fence)))
     }
 
     #[cfg(test)]
@@ -128,8 +244,14 @@ unsafe extern "system" fn layout(
             return Err(UNSUPPORTED);
         }
         let mut sets = Vec::new();
+        sets.try_reserve_exact(info.set_layout_count as usize)
+            .map_err(|_| OOM)?;
         for layout in items(info.p_set_layouts, info.set_layout_count)? {
-            sets.push(*layout.get()?);
+            let layout = layout.get()?;
+            if layout.device != device {
+                return Err(INVALID);
+            }
+            sets.push(*layout);
         }
         let push = if let Some(range) =
             items(info.p_push_constant_ranges, info.push_constant_range_count)?.first()
@@ -234,9 +356,17 @@ unsafe fn compile(
         layout,
         set: 0,
         bytes: 0,
+        local_x: 0,
+        indexed: false,
     };
+    let mut indexed = 0;
     let (mut set, mut binding, mut size) = (0, 0, 0);
     if !unsafe { (ops.reflect)(raw, &mut set, &mut binding, &mut size) }
+        || !unsafe { (ops.grid)(raw, &mut kernel.local_x, &mut indexed) }
+        || indexed > 1
+        || !(1..=64).contains(&kernel.local_x)
+        || (indexed == 0 && kernel.local_x != 1)
+        || !size.is_multiple_of(4)
         || size as usize > kernel.layout.push
         || kernel
             .layout
@@ -248,6 +378,7 @@ unsafe fn compile(
     }
     kernel.set = set as usize;
     kernel.bytes = size as usize;
+    kernel.indexed = indexed != 0;
     Ok(Arc::new(kernel))
 }
 

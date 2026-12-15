@@ -21,6 +21,7 @@ enum { G31_LEGACY_STATE = 16384, G31_DESKTOP_COMPAT = 0x10030a2 };
 enum { G31_BUFFER_TRANSFER = 32768 };
 enum { G31_GRAPHICS = 65536 };
 enum { G31_GL_COMPUTE = 131072 };
+enum { G31_COMPUTE_1D = 262144 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -40,6 +41,13 @@ struct g31_compute {
     uint8_t *(*map)(void *bo, uint64_t offset, size_t bytes);
     void (*unmap)(void *bo);
     uint32_t (*gpu_id)(void *device);
+    /* G31_COMPUTE_1D. The first seven callbacks keep their original layout.
+     * The writable range is in bytes after the effective descriptor offset.
+     * read_dispatch copies three counts after earlier queue work retires. */
+    bool (*grid)(void *kernel, uint32_t *local_x, uint32_t *indexed);
+    void *(*submit_1d)(void *device, void *kernel, const uint8_t *push, size_t push_bytes,
+                       void *bo, uint64_t offset, uint32_t groups_x, uint64_t range);
+    bool (*read_dispatch)(void *device, void *bo, uint64_t offset, uint32_t groups[3]);
 };
 struct g31_gl_api {
     void *(*create)(uint32_t client,void *share);

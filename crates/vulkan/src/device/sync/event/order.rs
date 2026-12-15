@@ -165,7 +165,9 @@ impl Recorded {
                 .filter(|b| b.memory.live())
                 .ok_or(Error::StaleObject)?;
             pins.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-            pins.push(backing);
+            // Retain storage, not the VkBuffer lifetime token. Pending
+            // events cannot make a stale reference in another stream live.
+            pins.push(backing.memory.clone());
         }
         let mut tokens = Vec::new();
         tokens
@@ -199,7 +201,7 @@ impl Recorded {
 
 pub(crate) struct Invocation {
     tokens: Vec<Reservation>,
-    _pins: Vec<Arc<memory::Backing>>,
+    _pins: Vec<Arc<memory::Allocation>>,
 }
 impl Invocation {
     pub(crate) fn complete(&mut self) -> Execution<()> {
@@ -216,4 +218,42 @@ impl Invocation {
         }
         Ok(())
     }
+}
+
+#[test]
+fn event_pins_memory_without_extending_the_buffer_generation() {
+    let handle = memory::fixture(16);
+    // SAFETY: transfer the fixture's allocation into the sole binding.
+    let memory = unsafe {
+        let owned = handle.get().unwrap().clone();
+        handle.release();
+        owned
+    };
+    let allocation = Arc::downgrade(&memory);
+    let binding = Arc::new(memory::Backing { memory, offset: 0 });
+    let event = Arc::new(Event {
+        device_only: false,
+        state: Mutex::default(),
+    });
+    let ignored = vk::QUEUE_FAMILY_IGNORED;
+    let dependency = Dependency(vec![Scope {
+        src: Stage::COPY,
+        read: vk::AccessFlags2::TRANSFER_WRITE,
+        dst: Stage::DRAW_INDIRECT,
+        write: vk::AccessFlags2::INDIRECT_COMMAND_READ,
+        buffer: Some((Resource(Arc::downgrade(&binding)), 4, 12, ignored, ignored)),
+    }]);
+    let packet = Recorded {
+        events: vec![Arc::downgrade(&event)],
+        action: Action::Set(Signal::Modern(Arc::new(dependency))),
+    };
+    let mut pending = packet.resolve().unwrap();
+    drop(binding);
+    assert!(!packet.live());
+    assert!(matches!(packet.resolve(), Err(Error::StaleObject)));
+    assert!(allocation.upgrade().is_some());
+    pending.complete().unwrap();
+    drop(pending);
+    assert!(event.state.lock().unwrap().is_set());
+    assert!(allocation.upgrade().is_none());
 }

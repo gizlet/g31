@@ -21,7 +21,11 @@ const BGRA: F = F::B8G8R8A8_UNORM;
 fn device(dynamic: bool, sync2: bool) -> ash::Device {
     // SAFETY: same CPU-only backend and core table as the device tests.
     unsafe {
-        let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+        let api = g31_abi::resolve(
+            g31_core::g31_get_api_v1,
+            g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+        )
+        .unwrap();
         let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
         logical.max_buffer_size = 4096;
         logical.dynamic_rendering = dynamic;

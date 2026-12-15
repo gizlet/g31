@@ -124,16 +124,25 @@ impl Object for vk::Buffer {
     type Data = Buffer;
 }
 
+/// A descriptor stores a weak buffer identity. A resolved dispatch holds
+/// the allocation through completion even when later descriptors change.
 #[derive(Clone)]
-pub(super) struct View {
-    pub memory: Arc<Allocation>,
-    pub offset: u64,
+pub(super) struct Descriptor {
+    binding: std::sync::Weak<Backing>,
+    pub(super) device: vk::Device,
+    relative: u64,
     available: u64,
     range: u64,
 }
 
+pub(super) struct View {
+    pub memory: Arc<Allocation>,
+    pub offset: u64,
+    pub range: u64,
+}
+
 impl View {
-    pub(super) unsafe fn from_descriptor(info: &vk::DescriptorBufferInfo) -> Result<Self> {
+    pub(super) unsafe fn from_descriptor(info: &vk::DescriptorBufferInfo) -> Result<Descriptor> {
         let buffer = unsafe { info.buffer.get()? };
         let binding = buffer.backing(buffer.device, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let available = buffer.size.checked_sub(info.offset).ok_or(INVALID)?;
@@ -145,20 +154,44 @@ impl View {
         if !info.offset.is_multiple_of(4) || range < 4 || range > available {
             return Err(INVALID);
         }
-        Ok(Self {
-            memory: binding.memory.clone(),
-            offset: binding.offset + info.offset,
+        Ok(Descriptor {
+            binding: Arc::downgrade(binding),
+            device: buffer.device,
+            relative: info.offset,
             available,
             range,
         })
     }
+}
 
-    pub(super) fn shifted(mut self, delta: u32) -> Result<Self> {
+impl Descriptor {
+    pub(super) fn shifted(&self, delta: u32) -> Result<View> {
+        // WHOLE_SIZE resolves to the original tail, so a nonzero dynamic
+        // offset cannot shorten it or escape the declared VkBuffer span.
         if !delta.is_multiple_of(4) || u64::from(delta) > self.available - self.range {
             return Err(INVALID);
         }
-        self.offset += u64::from(delta);
-        Ok(self)
+        let buffer = self
+            .binding
+            .upgrade()
+            .filter(|b| b.memory.live())
+            .ok_or(INVALID)?;
+        let offset = buffer
+            .offset
+            .checked_add(self.relative)
+            .and_then(|base| base.checked_add(u64::from(delta)))
+            .ok_or(INVALID)?;
+        if offset
+            .checked_add(self.range)
+            .is_none_or(|end| end > buffer.memory.size)
+        {
+            return Err(INVALID);
+        }
+        Ok(View {
+            memory: buffer.memory.clone(),
+            offset,
+            range: self.range,
+        })
     }
 }
 
@@ -295,6 +328,7 @@ unsafe extern "system" fn create_buffer(
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
         let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;

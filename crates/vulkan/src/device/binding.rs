@@ -1,9 +1,14 @@
-//! A scalar kernel writes one storage descriptor. Empty intermediate sets
+//! Each compute kernel writes one storage descriptor. Empty intermediate sets
 //! preserve the SPIR-V set number. Dynamic bindings cannot be update-after-bind.
-use super::{memory::View, *};
+use super::{
+    memory::{Descriptor, View},
+    pipeline::PipelineLayout,
+    *,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
+    pub device: vk::Device,
     pub binding: Option<u32>,
     pub dynamic: bool,
     pub late: bool,
@@ -24,7 +29,7 @@ impl Object for vk::DescriptorSetLayout {
 struct Contents {
     live: bool,
     revision: u64,
-    view: Option<View>,
+    view: Option<Descriptor>,
 }
 
 pub(super) struct Set {
@@ -38,16 +43,19 @@ impl Object for vk::DescriptorSet {
 #[derive(Clone)]
 pub(super) struct Bound {
     set: Arc<Set>,
+    layout: Arc<PipelineLayout>,
     revision: u64,
     delta: u32,
 }
 impl Bound {
     pub(super) unsafe fn capture(
         handle: vk::DescriptorSet,
-        layout: Layout,
+        pipeline: &Arc<PipelineLayout>,
+        index: usize,
         dynamic: &mut &[u32],
     ) -> Result<Self> {
         let set = unsafe { handle.get()? };
+        let layout = *pipeline.sets.get(index).ok_or(INVALID)?;
         if set.layout != layout {
             return Err(INVALID);
         }
@@ -62,12 +70,24 @@ impl Bound {
         let revision = set.data.lock().unwrap().revision;
         Ok(Self {
             set: set.clone(),
+            layout: pipeline.clone(),
             revision,
             delta,
         })
     }
 
-    pub(super) fn resolve(&self, expected: Layout) -> Result<View> {
+    fn contents(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+    ) -> Result<std::sync::MutexGuard<'_, Contents>> {
+        let expected = *pipeline.sets.get(index).ok_or(INVALID)?;
+        if self.layout.device != pipeline.device
+            || self.layout.push != pipeline.push
+            || self.layout.sets.get(..=index) != pipeline.sets.get(..=index)
+        {
+            return Err(INVALID);
+        }
         let data = self.set.data.lock().unwrap();
         if !data.live
             || expected != self.set.layout
@@ -75,11 +95,32 @@ impl Bound {
         {
             return Err(INVALID);
         }
-        data.view.clone().ok_or(INVALID)?.shifted(self.delta)
+        Ok(data)
+    }
+
+    pub(super) fn live(&self, pipeline: &PipelineLayout, index: usize) -> bool {
+        self.contents(pipeline, index).is_ok_and(|data| {
+            // A late set must still exist, but its descriptor may be
+            // missing or replaced right up to queue admission.
+            self.set.layout.late
+                || data
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.shifted(self.delta).is_ok())
+        })
+    }
+
+    pub(super) fn resolve(&self, pipeline: &PipelineLayout, index: usize) -> Result<View> {
+        self.contents(pipeline, index)?
+            .view
+            .as_ref()
+            .ok_or(INVALID)?
+            .shifted(self.delta)
     }
 }
 
 pub(super) struct Pool {
+    device: vk::Device,
     allocator: Allocator,
     flags: vk::DescriptorPoolCreateFlags,
     limit: u32,
@@ -122,6 +163,7 @@ unsafe extern "system" fn create_layout(
             return Err(UNSUPPORTED);
         }
         let mut layout = Layout {
+            device,
             binding: None,
             dynamic: false,
             late: false,
@@ -191,6 +233,7 @@ unsafe extern "system" fn create_pool(
             out,
             alloc,
             Pool {
+                device,
                 allocator: Allocator::copy(alloc)?,
                 flags: info.flags,
                 limit: info.max_sets,
@@ -202,14 +245,14 @@ unsafe extern "system" fn create_pool(
 }
 
 unsafe extern "system" fn allocate(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::DescriptorSetAllocateInfo<'_>,
     out: *mut vk::DescriptorSet,
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
         let pool = info.descriptor_pool.get()?;
-        if out.is_null() {
+        if out.is_null() || !out.is_aligned() || pool.device != device {
             return Err(INVALID);
         }
         ptr::write_bytes(out, 0, info.descriptor_set_count as usize);
@@ -222,6 +265,9 @@ unsafe extern "system" fn allocate(
         }
         let mut remaining = pool.sizes;
         let mut charge = |layout: Layout| -> Result {
+            if layout.device != device {
+                return Err(INVALID);
+            }
             if layout.late
                 && !pool
                     .flags
@@ -271,13 +317,16 @@ unsafe extern "system" fn allocate(
 }
 
 unsafe extern "system" fn free(
-    _: vk::Device,
+    device: vk::Device,
     pool: vk::DescriptorPool,
     n: u32,
     handles: *const vk::DescriptorSet,
 ) -> vk::Result {
     status(|| unsafe {
         let pool = pool.get()?;
+        if pool.device != device {
+            return Err(INVALID);
+        }
         if !pool
             .flags
             .contains(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
@@ -297,12 +346,16 @@ unsafe extern "system" fn free(
 }
 
 unsafe extern "system" fn reset(
-    _: vk::Device,
+    device: vk::Device,
     pool: vk::DescriptorPool,
     _: vk::DescriptorPoolResetFlags,
 ) -> vk::Result {
     status(|| unsafe {
-        let mut sets = pool.get()?.sets.lock().unwrap();
+        let pool = pool.get()?;
+        if pool.device != device {
+            return Err(INVALID);
+        }
+        let mut sets = pool.sets.lock().unwrap();
         let owned = std::mem::take(&mut *sets);
         drop(sets);
         for s in owned {
@@ -312,16 +365,23 @@ unsafe extern "system" fn reset(
     })
 }
 
-unsafe fn replace(handle: vk::DescriptorSet, binding: u32, value: Option<View>) {
-    if let Ok(set) = unsafe { handle.get() } {
+unsafe fn replace(
+    device: vk::Device,
+    handle: vk::DescriptorSet,
+    binding: u32,
+    value: Option<Descriptor>,
+) {
+    if let Ok(set) = unsafe { handle.get() }
+        && set.layout.device == device
+    {
         let mut data = set.data.lock().unwrap();
         data.revision = data.revision.wrapping_add(1);
-        data.view = value.filter(|_| set.layout.binding == Some(binding));
+        data.view = value.filter(|v| set.layout.binding == Some(binding) && v.device == device);
     }
 }
 
 unsafe extern "system" fn update(
-    _: vk::Device,
+    device: vk::Device,
     n: u32,
     writes: *const vk::WriteDescriptorSet<'_>,
     m: u32,
@@ -335,31 +395,40 @@ unsafe extern "system" fn update(
             let Ok(set) = w.dst_set.get() else {
                 continue;
             };
-            let view = if w.dst_array_element == 0
+            let view = if w.s_type == vk::StructureType::WRITE_DESCRIPTOR_SET
+                && w.p_next.is_null()
+                && w.dst_array_element == 0
                 && w.descriptor_count == 1
                 && w.descriptor_type == set.layout.ty()
             {
-                w.p_buffer_info
-                    .as_ref()
-                    .and_then(|i| View::from_descriptor(i).ok())
+                items(w.p_buffer_info, 1)
+                    .ok()
+                    .and_then(|i| View::from_descriptor(&i[0]).ok())
             } else {
                 None
             };
-            replace(w.dst_set, w.dst_binding, view);
+            replace(device, w.dst_set, w.dst_binding, view);
         }
         for c in copies {
+            let Ok(dst) = c.dst_set.get() else {
+                continue;
+            };
             let view = c
                 .src_set
                 .get()
                 .ok()
                 .filter(|set| {
-                    set.layout.binding == Some(c.src_binding)
+                    c.s_type == vk::StructureType::COPY_DESCRIPTOR_SET
+                        && c.p_next.is_null()
+                        && set.layout.device == device
+                        && set.layout.ty() == dst.layout.ty()
+                        && set.layout.binding == Some(c.src_binding)
                         && c.src_array_element == 0
                         && c.dst_array_element == 0
                         && c.descriptor_count == 1
                 })
                 .and_then(|set| set.data.lock().unwrap().view.clone());
-            replace(c.dst_set, c.dst_binding, view);
+            replace(device, c.dst_set, c.dst_binding, view);
         }
     }
 }

@@ -27,6 +27,7 @@ static TABLE: Api = Api {
             | g31_abi::INTEROP
             | g31_abi::RASTER
             | g31_abi::COMPUTE
+            | g31_abi::COMPUTE_1D
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE
