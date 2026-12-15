@@ -1,0 +1,139 @@
+//! Single owner of DRM objects. All pointers crossing this boundary are opaque.
+//! Callers must keep a handle alive until the last invocation using it returns.
+use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
+use g31_linux::{Buffer, Device, MemoryKind};
+use std::{
+    os::fd::{BorrowedFd, IntoRawFd},
+    ptr::{null, null_mut},
+};
+
+static TABLE: Api = Api {
+    header: Header::new(LINEAR | PRIME),
+    open,
+    close,
+    create,
+    import,
+    destroy,
+    handle,
+    export,
+    transfer,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn g31_get_api_v1(
+    major: u16,
+    minor: u16,
+    bytes: u32,
+    features: u64,
+) -> *const Header {
+    if TABLE.header.supports(major, minor, bytes, features) {
+        &TABLE.header
+    } else {
+        null()
+    }
+}
+
+unsafe extern "C" fn open(fd: i32) -> Handle {
+    if fd < 0 {
+        return null_mut();
+    }
+    // SAFETY: the caller retains the render fd, Device takes its own duplicate.
+    let dev = Device::from_fd(unsafe { BorrowedFd::borrow_raw(fd) });
+    dev.map_or(null_mut(), |d| allocate(d).cast())
+}
+
+unsafe extern "C" fn close(dev: Handle) {
+    // SAFETY: transfers the device returned by open. BOs retain their own references.
+    unsafe { release(dev.cast::<Device>()) }
+}
+
+unsafe extern "C" fn create(dev: Handle, bytes: u32) -> Handle {
+    // SAFETY: caller borrows a device from open for the duration of this operation.
+    let Some(dev) = (unsafe { dev.cast::<Device>().as_ref() }) else {
+        return null_mut();
+    };
+    dev.allocate(bytes, MemoryKind::Data)
+        .map_or(null_mut(), |b| allocate(b).cast())
+}
+
+unsafe extern "C" fn import(dev: Handle, fd: i32, min_bytes: u64) -> Handle {
+    if fd < 0 || min_bytes == 0 {
+        return null_mut();
+    }
+    // SAFETY: live device and caller's dma-buf descriptor are borrowed for import only.
+    let Some(dev) = (unsafe { dev.cast::<Device>().as_ref() }) else {
+        return null_mut();
+    };
+    let Ok(bo) = dev.import(unsafe { BorrowedFd::borrow_raw(fd) }) else {
+        return null_mut();
+    };
+    if bo.size() < min_bytes {
+        return null_mut();
+    }
+    allocate(bo).cast()
+}
+
+unsafe extern "C" fn destroy(bo: Handle) {
+    // SAFETY: caller hands back one BO created or imported above.
+    unsafe { release(bo.cast::<Buffer>()) }
+}
+unsafe extern "C" fn handle(bo: Handle) -> u32 {
+    // SAFETY: a valid BO is borrowed for the lifetime of the query.
+    unsafe { bo.cast::<Buffer>().as_ref() }.map_or(0, Buffer::handle)
+}
+unsafe extern "C" fn export(bo: Handle) -> i32 {
+    // SAFETY: a valid BO is borrowed and the exported fd is handed to the caller.
+    unsafe { bo.cast::<Buffer>().as_ref() }
+        .and_then(|b| b.export().ok())
+        .map_or(-1, IntoRawFd::into_raw_fd)
+}
+unsafe extern "C" fn transfer(
+    bo: Handle,
+    offset: u64,
+    data: *mut u8,
+    len: usize,
+    write: bool,
+) -> i32 {
+    // SAFETY: caller keeps the BO live for the operation and supplies non-aliasing host memory.
+    let Some(b) = (unsafe { bo.cast::<Buffer>().as_ref() }) else {
+        return -1;
+    };
+    if data.is_null()
+        || len == 0
+        || len > isize::MAX as usize
+        || offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > b.size())
+    {
+        return -1;
+    }
+    let r = if write {
+        // SAFETY: caller supplies len readable bytes.
+        b.write(offset, unsafe { std::slice::from_raw_parts(data, len) })
+    } else {
+        // SAFETY: caller supplies len exclusively writable bytes.
+        b.read(offset, unsafe { std::slice::from_raw_parts_mut(data, len) })
+    };
+    if r.is_ok() { 0 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stable_address_and_failure_paths() {
+        // SAFETY: statically owned table and documented error values.
+        unsafe {
+            let table = g31_abi::resolve(g31_get_api_v1, PRIME | LINEAR).unwrap();
+            assert!(std::ptr::eq(table, &TABLE));
+            assert!(g31_abi::resolve(g31_get_api_v1, 4).is_none());
+            assert!((table.open)(-1).is_null());
+            assert!((table.create)(null_mut(), 1).is_null());
+            assert!((table.import)(null_mut(), -1, 0).is_null());
+            assert_eq!((table.export)(null_mut()), -1);
+            assert_eq!((table.transfer)(null_mut(), 0, null_mut(), 0, false), -1);
+            (table.close)(null_mut());
+            (table.destroy)(null_mut());
+        }
+    }
+}

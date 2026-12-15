@@ -20,6 +20,14 @@ name = "g31-bifrost"
 version = "0.1.0"
 
 [[package]]
+name = "g31-core"
+version = "0.1.0"
+dependencies = [
+ "g31-abi",
+ "g31-linux",
+]
+
+[[package]]
 name = "g31-execution"
 version = "0.1.0"
 
@@ -27,6 +35,7 @@ version = "0.1.0"
 name = "g31-linux"
 version = "0.1.0"
 dependencies = [
+ "g31-execution",
  "libc",
 ]
 

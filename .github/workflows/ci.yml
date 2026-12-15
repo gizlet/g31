@@ -47,7 +47,7 @@ jobs:
       !cancelled() && (
         needs.start.outputs.run == 'true'
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
-    runs-on: ${{ fromJSON(vars.RUNNERS)['linux-arm64'] }}
+    runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
     timeout-minutes: 45
     # The job runs pull-request code: read-only token and no secrets.
     permissions:
