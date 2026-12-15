@@ -35,7 +35,8 @@ pub struct Program {
     position_width: u8,
     locations: [Option<u8>; 3],
     color: Option<String>,
-    targets: Vec<(u8, String)>,
+    targets: Vec<(u8, u8, String)>,
+    blend_returns: [usize; 8],
     output_mask: u8,
     broadcast: bool,
     varying: Option<String>,
@@ -104,7 +105,26 @@ impl Program {
     pub fn targets(&self) -> impl ExactSizeIterator<Item = (u8, &str)> + '_ {
         self.targets
             .iter()
-            .map(|(slot, name)| (*slot, name.as_str()))
+            .map(|(slot, _, name)| (*slot, name.as_str()))
+    }
+    /// Active outputs with their blend source indices. A secondary
+    /// contributes to the same color target as the primary.
+    pub fn indexed_targets(&self) -> impl ExactSizeIterator<Item = (u8, u8, &str)> + '_ {
+        self.targets
+            .iter()
+            .map(|(slot, index, name)| (*slot, *index, name.as_str()))
+    }
+    pub fn dual_source(&self) -> bool {
+        self.targets.iter().any(|&(_, index, _)| index == 1)
+    }
+    /// Byte offset from code() of the clause following this BLEND.
+    /// Bifrost terminates on a zero link. An absent target also returns 0.
+    pub fn blend_return(&self, slot: usize) -> usize {
+        self.blend_returns.get(slot).copied().unwrap_or_default()
+    }
+    /// The same return point relative to the fragment entry.
+    pub fn blend_return_offset(&self, slot: usize) -> usize {
+        self.blend_return(slot).saturating_sub(self.fragment_entry)
     }
     pub fn output_mask(&self) -> u8 {
         self.output_mask
@@ -208,6 +228,13 @@ impl Emitter<'_> {
     }
 
     fn scalar(&mut self, root: usize, target: u8) -> Result<()> {
+        // Reserve r0..3 for stores and r8..11 for attribute/texel.
+        // A second FS interpolant lives in r12..15 across sampling.
+        let color = self.shader.stage == Stage::Fragment && self.shader.color_varying.is_some();
+        self.scalar_with(root, target, if color { 0x00f0 } else { 0xf0f0 })
+    }
+
+    fn scalar_with(&mut self, root: usize, target: u8, scratch: u16) -> Result<()> {
         let source = self.shader;
         let refs = &mut self.refs;
         refs.fill(0);
@@ -228,10 +255,7 @@ impl Emitter<'_> {
             pending.push((i, true));
             pending.extend(source.nodes[i].sources().rev().map(|s| (s, false)));
         }
-        // Reserve r0..3 for stores and r8..11 for attribute/texel.
-        // A second FS interpolant lives in r12..15 across sampling.
-        let color = source.stage == Stage::Fragment && source.color_varying.is_some();
-        let mut free = if color { 0x00f0u16 } else { 0xf0f0u16 };
+        let mut free = scratch;
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
@@ -290,7 +314,7 @@ impl Emitter<'_> {
             for s in e.sources() {
                 self.refs[s] -= 1;
                 let reg = self.assigned[s];
-                if self.refs[s] == 0 && (reg < 8 || !color && reg >= 12) {
+                if self.refs[s] == 0 && scratch & (1 << reg) != 0 {
                     free |= 1 << reg;
                 }
             }
@@ -320,6 +344,19 @@ impl Emitter<'_> {
             live[i] = true;
         }
         let inputs = dependencies(self.shader, &mut live);
+        let direct = self.shader.sampler.is_some()
+            && value.idx[..4].iter().enumerate().all(|(i, &node)| {
+                self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
+            });
+        self.fragment_inputs(inputs, direct)?;
+        if direct {
+            Ok(())
+        } else {
+            self.pack_vector(value)
+        }
+    }
+
+    fn fragment_inputs(&mut self, inputs: u64, direct: bool) -> Result<()> {
         if inputs >> COLOR_INPUT != 0 {
             self.emit(Op::InterpolateClip(1))?;
             for i in 0..4 {
@@ -333,18 +370,56 @@ impl Emitter<'_> {
             self.emit(Op::Interpolate)?;
             if self.shader.sampler.is_some() {
                 self.emit(Op::Sample2D)?;
-                if value.idx[..4].iter().enumerate().all(|(i, &node)| {
-                    self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
-                }) {
-                    return Ok(());
-                }
-                // Move the returned texel out of the BLEND staging registers.
-                for i in 0..4 {
-                    self.emit(Op::Move { dst: 8 + i, src: i })?;
+                if !direct {
+                    // Move the returned texel out of the BLEND staging registers.
+                    for i in 0..4 {
+                        self.emit(Op::Move { dst: 8 + i, src: i })?;
+                    }
                 }
             }
         }
-        self.pack_vector(value)
+        Ok(())
+    }
+
+    fn dual(&mut self, primary: Option<Value>, secondary: Value) -> Result<()> {
+        // BI_OPCODE_BLEND's second input is implicit. The v7 blend shader
+        // ABI reads src0 at r0..3, src1 at r4..7 and coverage at r60.
+        // Load shared inputs once; TEX writes r0..3 and may not be issued
+        // after any of the eight exported lanes have been staged.
+        let mut nodes = [None; 8];
+        for (i, value) in [primary, Some(secondary)].into_iter().enumerate() {
+            if let Some(v) = value {
+                for lane in 0..4 {
+                    nodes[i * 4 + lane] = Some(v.idx[lane]);
+                }
+            }
+        }
+        let mut inputs = 0;
+        let mut preserve = [0u16; 8];
+        // Materialize lanes in ABI order, reclaiming consumed interpolant
+        // registers. Protect every completed lane from later temporaries.
+        for i in (0..8).rev() {
+            if let Some(root) = nodes[i] {
+                let mut live = [false; super::MAX_NODES];
+                live[root] = true;
+                inputs |= dependencies(self.shader, &mut live);
+            }
+            preserve[i] = ((inputs & 15) as u16) << 8 | ((inputs >> COLOR_INPUT) as u16) << 12;
+        }
+        self.fragment_inputs(inputs, false)?;
+        for (i, node) in nodes.into_iter().enumerate() {
+            let staged = (1u16 << i) - 1;
+            if let Some(root) = node {
+                self.scalar_with(root, i as u8, !(staged | preserve[i]))?;
+            } else {
+                // A missing primary has undefined color. Give ATEST an
+                // opaque alpha instead of transmitting stale registers.
+                let op = self.literal(i as u8, if i == 3 { 1f32.to_bits() } else { 0 }, 1)?;
+                self.emit(op)?;
+            }
+        }
+        self.emit(Op::AlphaTest)?;
+        self.emit(Op::BlendTarget(0))
     }
 
     fn stage(&mut self, write_varying: bool, clip: u8, colors: Slots) -> Result<()> {
@@ -445,10 +520,18 @@ impl Emitter<'_> {
                     count = count.saturating_sub(4);
                     slot += 1;
                 }
+                if let Some(i) = colors.secondary {
+                    let secondary = self.shader.outputs.entries[i]
+                        .value
+                        .ok_or(error(1, "missing secondary color"))?;
+                    let primary =
+                        colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value);
+                    return self.dual(primary, secondary);
+                }
                 // A broadcast gl_FragColor still supplies alpha even when
                 // the draw-buffer routing disables the RT0 write.
-                let exported_alpha =
-                    colors.0[0].is_some() || self.shader.outputs.builtin == Some(Builtin::Color);
+                let exported_alpha = colors.primary[0].is_some()
+                    || self.shader.outputs.builtin == Some(Builtin::Color);
                 if !exported_alpha {
                     // Coverage depends on color zero only. Nonzero-only
                     // passes receive opaque alpha before their first export.
@@ -518,7 +601,7 @@ fn build(
     clip: u8,
     colors: Slots,
     code: &mut Vec<u8>,
-) -> Result<Vec<Push>> {
+) -> Result<(Vec<Push>, [usize; 8])> {
     let oom = |_| error(1, "out of memory");
     let mut slots = reserve(64).map_err(oom)?;
     if shader.stage == Stage::Vertex {
@@ -575,14 +658,22 @@ fn build(
     let ops = &emitter.instructions;
     code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
+    let mut returns = [0; 8];
     for (i, op) in ops.iter().enumerate() {
         let bytes = op
             .encode(ops.get(i + 1).copied())
             .map_err(|_| error(1, "graphics encoding failed"))?;
         code.extend_from_slice(&bytes);
+        if let Op::BlendTarget(slot) = *op
+            && i + 1 < ops.len()
+        {
+            // Every encoded clause is one quadword. Only point to live
+            // clauses, never to the trailing instruction prefetch padding.
+            returns[usize::from(slot)] = code.len();
+        }
     }
     code.resize(code.len() + PREFETCH_PADDING, 0);
-    Ok(emitter.slots)
+    Ok((emitter.slots, returns))
 }
 
 pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
@@ -618,6 +709,38 @@ pub fn link_with_broadcast(
     mask: u8,
     bindings: &[(&str, u32)],
     enabled: u8,
+) -> Result<Program> {
+    link_bound(vertex, fragment, mask, enabled, |name| {
+        bindings
+            .iter()
+            .rev()
+            .find_map(|&(n, loc)| (n == name).then_some((loc, 0)))
+    })
+}
+
+/// Bind each user output to a (color number, source index) pair. A named
+/// GLSL layout always wins over a matching host-side request.
+pub fn link_with_indexed_targets(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    bindings: &[(&str, u32, u32)],
+    enabled: u8,
+) -> Result<Program> {
+    link_bound(vertex, fragment, mask, enabled, |name| {
+        bindings
+            .iter()
+            .rev()
+            .find_map(|&(n, loc, index)| (n == name).then_some((loc, index)))
+    })
+}
+
+fn link_bound(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    enabled: u8,
+    binding: impl Fn(&str) -> Option<(u32, u32)>,
 ) -> Result<Program> {
     if (vertex.stage, fragment.stage) != (Stage::Vertex, Stage::Fragment) {
         return Err(error(1, "expected vertex and fragment stages"));
@@ -668,22 +791,29 @@ pub fn link_with_broadcast(
     };
     let broadcast = matches!(fragment.language, Language::Desktop(_))
         && fragment.outputs.builtin == Some(Builtin::Color);
-    let mut colors = fragment.outputs.resolve(bindings)?;
+    let mut colors = fragment.outputs.resolve(binding)?;
+    if colors.secondary.is_some() && !matches!(fragment.language, Language::Desktop(_)) {
+        return Err(error(1, "secondary outputs require desktop GL"));
+    }
     if broadcast && enabled != 0 {
-        colors = Slots(std::array::from_fn(|i| {
-            (enabled & (1 << i) != 0).then_some(0)
-        }));
+        colors.primary = std::array::from_fn(|i| (enabled & (1 << i) != 0).then_some(0));
     }
     let mut targets = reserve(8).map_err(|_| error(1, "out of memory"))?;
     for (location, i) in colors.iter() {
         if let Some(name) = fragment.outputs.entries[i].name {
-            targets.push((location, owned(name)?));
+            targets.push((location, 0, owned(name)?));
         }
+    }
+    if let Some(i) = colors.secondary {
+        let name = fragment.outputs.entries[i]
+            .name
+            .ok_or(error(1, "unnamed secondary output"))?;
+        targets.push((0, 1, owned(name)?));
     }
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
-    let vertex_push = build(
+    let (vertex_push, _) = build(
         vertex,
         &mut uniforms,
         &mut words,
@@ -693,7 +823,7 @@ pub fn link_with_broadcast(
         &mut code,
     )?;
     let fragment_entry = code.len();
-    let fragment_push = build(
+    let (fragment_push, blend_returns) = build(
         fragment,
         &mut uniforms,
         &mut words,
@@ -723,6 +853,7 @@ pub fn link_with_broadcast(
             .map(|d| owned(d.name))
             .transpose()?,
         targets,
+        blend_returns,
         output_mask: colors.mask(),
         broadcast,
         sampler: fragment.sampler.map(owned).transpose()?,

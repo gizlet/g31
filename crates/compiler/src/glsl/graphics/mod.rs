@@ -6,7 +6,7 @@ mod spirv;
 mod targets;
 pub use emit::{
     Program, Uniform, clear_target, copy_target, depth_restore, link, link_with_broadcast,
-    link_with_clip_distances, link_with_targets,
+    link_with_clip_distances, link_with_indexed_targets, link_with_targets,
 };
 pub use spirv::link_spirv;
 use targets::{Builtin, Outputs};
@@ -147,7 +147,43 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn declaration(&mut self, location: Option<u32>) -> Result<()> {
+    fn layout(&mut self) -> Result<(Option<u32>, u8)> {
+        if !self.p.eat("layout") {
+            return Ok((None, 0));
+        }
+        self.p.expect("(")?;
+        let mut location = None;
+        let mut index = None;
+        loop {
+            let token = self.p.take()?;
+            let slot = match token.text {
+                "location" => &mut location,
+                "index"
+                    if self.stage == Stage::Fragment && self.language == Language::Desktop(330) =>
+                {
+                    &mut index
+                }
+                _ => return Err(error(token.line, "unsupported layout qualifier")),
+            };
+            self.p.expect("=")?;
+            if slot.replace(self.p.decimal()?).is_some() {
+                return Err(error(token.line, "repeated layout qualifier"));
+            }
+            if !self.p.eat(",") {
+                break;
+            }
+        }
+        self.p.expect(")")?;
+        if location.is_none() || index.is_some_and(|i| i > 1) {
+            return Err(error(
+                self.p.current().line,
+                "fragment index requires a location and index 0 or 1",
+            ));
+        }
+        Ok((location, index.unwrap_or(0) as u8))
+    }
+
+    fn declaration(&mut self, location: Option<u32>, index: u8) -> Result<()> {
         let storage = self.p.take()?;
         let line = storage.line;
         let modern = self.language.modern();
@@ -179,7 +215,7 @@ impl<'a> Reader<'a> {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
         if !vertex && output {
-            return self.outputs.declare(decl, location);
+            return self.outputs.declare(decl, location, index);
         }
         if self.profile == Profile::Sampled {
             match (input, output, decl.width) {
@@ -597,17 +633,8 @@ impl<'a> Reader<'a> {
                 self.default_precision = true;
                 continue;
             }
-            let location = if self.p.eat("layout") {
-                self.p.expect("(")?;
-                self.p.expect("location")?;
-                self.p.expect("=")?;
-                let n = self.p.decimal()?;
-                self.p.expect(")")?;
-                Some(n)
-            } else {
-                None
-            };
-            self.declaration(location)?;
+            let (location, index) = self.layout()?;
+            self.declaration(location, index)?;
         }
         if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
             self.outputs.validate_es()?;

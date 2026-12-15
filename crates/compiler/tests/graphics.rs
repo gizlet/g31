@@ -35,6 +35,15 @@ fn model_outputs(
     push: &[u32],
     inputs: [[f32; 4]; 3],
 ) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    model_exports(code, push, inputs, |_, _| {})
+}
+
+fn model_exports(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; 3],
+    mut blend: impl FnMut(usize, [f32; 4]),
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
     let mut coverage = None;
     let mut r = [f32::NAN; 16];
     let mut addr = None;
@@ -94,6 +103,7 @@ fn model_outputs(
                 let fau = (a >> 8) & 255;
                 assert!((8..=15).contains(&fau));
                 let target = (fau - 8) as usize;
+                blend(target, r[4..8].try_into().unwrap());
                 if !discarded {
                     assert!(output[target].replace(r[..4].try_into().unwrap()).is_none());
                 }

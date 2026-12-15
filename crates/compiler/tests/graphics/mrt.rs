@@ -303,3 +303,193 @@ fn es_multiple_locations_must_be_explicit_even_for_unused_declarations() {
         assert!(compile_shader(Stage::Fragment, &single).is_ok());
     }
 }
+
+fn pair_values(p: &Program, values: &[f32], inputs: [[f32; 4]; 3]) -> ([f32; 4], [f32; 4]) {
+    assert!(p.dual_source());
+    assert_eq!(p.output_mask(), 1);
+    assert_eq!(p.blend_return(0), 0);
+    let mut exports = Vec::new();
+    let push = p.push(Stage::Fragment, [16, 16], values).unwrap();
+    let (colors, alpha) = model_exports(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        inputs,
+        |rt, secondary| exports.push((rt, secondary)),
+    );
+    assert_eq!(exports.len(), 1);
+    assert_eq!(exports[0].0, 0);
+    let primary = colors[0].unwrap();
+    assert_eq!(alpha, Some(primary[3]));
+    (primary, exports[0].1)
+}
+
+#[test]
+fn dual_source_stages_both_outputs_at_one_blend_and_reuses_live_uniforms() {
+    use g31_compiler::graphics::link_with_indexed_targets;
+    let vs = compile_shader(Stage::Vertex, VS2).unwrap();
+    let fs = compile_shader(
+        Stage::Fragment,
+        "#version 330 core
+        layout(index=1, location=0) out vec4 factors;
+        layout(location=0,index=0) out vec4 base;
+        uniform vec4 first;
+        uniform vec4 second;
+        void main(){
+            vec4 delta=first * second;
+            factors=delta.bgra + first.abgr*0.25;
+            base=first*0.5;
+        }",
+    )
+    .unwrap();
+    let p =
+        link_with_indexed_targets(&vs, &fs, 0, &[("base", 7, 0), ("factors", 3, 0)], 1).unwrap();
+    assert_eq!(
+        p.indexed_targets().collect::<Vec<_>>(),
+        [(0, 0, "base"), (0, 1, "factors")]
+    );
+    assert_eq!(p.target(), Some("base"));
+    assert_eq!(p.uniform_words(), 8);
+    assert_eq!(
+        pair_values(&p, &[1., 0.5, 0.25, 0.125, 0.5, 0.25, 1., 0.5], UNDEFINED),
+        ([0.5, 0.25, 0.125, 0.0625], [0.28125, 0.1875, 0.625, 0.3125])
+    );
+    // The API may choose the second source after compilation. Automatic
+    // assignment of the remaining variable uses location zero, index zero.
+    let fs = compile_shader(
+        Stage::Fragment,
+        "#version 330 core
+        out vec4 a;out vec4 b;
+        void main(){a=vec4(0.75);b=vec4(0.5);}",
+    )
+    .unwrap();
+    let args = [("a", 1, 0), ("a", 0, 1)];
+    let p = link_with_indexed_targets(&vs, &fs, 0, &args, 1).unwrap();
+    assert_eq!(
+        p.indexed_targets().collect::<Vec<_>>(),
+        [(0, 0, "b"), (0, 1, "a")]
+    );
+    assert_eq!(pair_values(&p, &[], UNDEFINED), ([0.5; 4], [0.75; 4]));
+    let p = link_with_indexed_targets(&vs, &fs, 0, &[("a", 0, 1), ("a", 0, 0)], 1).unwrap();
+    assert!(!p.dual_source());
+    assert_eq!(p.output_mask(), 3);
+}
+
+#[test]
+fn secondary_inputs_can_share_a_live_texel_and_a_color_varying() {
+    let (vs, _) = colored_sources("330");
+    let fs = "#version 330 core
+        in vec2 fragTexCoord;in vec4 fragColor;
+        uniform sampler2D source;
+        uniform vec4 tint;
+        out vec4 base;
+        layout(location=0,index=1) out vec4 factor;
+        void main(){
+            vec4 t=texture(source,fragTexCoord);
+            base=fragColor*t;
+            factor=t.bgra*fragColor.abgr+tint;
+        }";
+    let p = colored_pair(&vs, fs);
+    let mut values = vec![0.; 16];
+    values.extend([0.25, 0.5, 0., 0.25]);
+    let result = pair_values(
+        &p,
+        &values,
+        [[0.25, 0.5, 0., 1.], [0.5, 0.25, 1., 0.5], [0.; 4]],
+    );
+    assert_eq!(
+        result,
+        ([0.125, 0.125, 0.75, 0.25], [0.625, 1., 0.0625, 0.5])
+    );
+    let second =
+        "#version 330 core\nlayout(location=0,index=1) out vec4 b;void main(){b=vec4(0.25);}";
+    let p = pair(VS2, second);
+    assert_eq!(p.indexed_targets().collect::<Vec<_>>(), [(0, 1, "b")]);
+    assert_eq!(
+        pair_values(&p, &[], UNDEFINED),
+        ([0., 0., 0., 1.], [0.25; 4])
+    );
+}
+
+#[test]
+fn index_validation_and_dual_source_target_limit() {
+    let vs = compile_shader(Stage::Vertex, VS2).unwrap();
+    for layout in [
+        "index=1",
+        "index=1,index=1,location=0",
+        "location=0,index=2",
+        "location=0,index=4294967295",
+        "location=0,index=-1",
+        "location=0,location=0",
+        "location=0,",
+    ] {
+        let source =
+            format!("#version 330 core\nlayout({layout}) out vec4 a;void main(){{a=vec4(0.0);}}");
+        assert!(
+            compile_shader(Stage::Fragment, &source).is_err(),
+            "{layout}"
+        );
+    }
+    for (stage, text) in [
+        (
+            Stage::Vertex,
+            VS2.replace("location=0", "location=0,index=1"),
+        ),
+        (
+            Stage::Fragment,
+            FS.replace("location = 0", "location=0,index=1"),
+        ),
+        (
+            Stage::Fragment,
+            FS.replace("location = 0", "location=0,index=0"),
+        ),
+    ] {
+        assert!(compile_shader(stage, &text).is_err());
+    }
+    for first in [
+        "layout(location=1)",
+        "layout(location=0,index=1)",
+        "layout(location=1,index=1)",
+    ] {
+        let source = format!(
+            "#version 330 core\n{first} out vec4 a;layout(location=0,index=1) out vec4 b;void main(){{a=vec4(1.0);b=vec4(0.0);}}"
+        );
+        let fs = compile_shader(Stage::Fragment, &source).unwrap();
+        assert!(link(&vs, &fs).is_err(), "{first}");
+    }
+}
+
+#[test]
+fn blend_return_offsets_point_to_the_next_live_clause_in_the_combined_program() {
+    let p = pair(
+        VS2,
+        "#version 330 core
+        layout(location=7) out vec4 last;
+        layout(location=2) out vec4 mid;
+        layout(location=0) out vec4 first;
+        void main(){first=vec4(1.0);mid=vec4(0.25);last=vec4(0.5);}",
+    );
+    let base = p.fragment_entry();
+    let mut seen = Vec::new();
+    for (i, clause) in p.code()[base..].as_chunks::<16>().0.iter().enumerate() {
+        let word = u128::from_le_bytes(*clause);
+        let msg = (word >> (83 + 35)) & 31;
+        if msg != 9 {
+            continue;
+        }
+        let slot = ((word >> 8) & 255) as usize - 8;
+        let end = (word >> (83 + 11)) & 7 == 0;
+        let next = if end { 0 } else { base + (i + 1) * 16 };
+        assert_eq!(p.blend_return(slot), next);
+        assert_eq!(p.blend_return_offset(slot), next.saturating_sub(base));
+        if next != 0 {
+            assert!(next.is_multiple_of(16));
+            assert!(next > base && next + 16 <= p.code().len() - 112);
+            assert_ne!(p.code()[next..next + 16], [0; 16]);
+        }
+        seen.push((slot, end));
+    }
+    assert_eq!(seen, [(0, false), (2, false), (7, true)]);
+    for index in [1, 3, 4, 5, 6, 7, 8, usize::MAX] {
+        assert_eq!(p.blend_return(index), 0);
+    }
+}

@@ -12,6 +12,7 @@ pub(super) enum Builtin {
 pub(super) struct Output<'a> {
     pub name: Option<&'a str>,
     location: Option<u8>,
+    index: u8,
     line: usize,
     pub value: Option<Value>,
 }
@@ -27,6 +28,7 @@ impl<'a> Outputs<'a> {
         &mut self,
         name: Option<&'a str>,
         location: Option<u8>,
+        index: u8,
         line: usize,
         value: Option<Value>,
     ) -> Result<()> {
@@ -39,20 +41,27 @@ impl<'a> Outputs<'a> {
         self.entries.push(Output {
             name,
             location,
+            index,
             line,
             value,
         });
         Ok(())
     }
 
-    pub fn declare(&mut self, decl: Decl<'a>, location: Option<u32>) -> Result<()> {
+    pub fn declare(&mut self, decl: Decl<'a>, location: Option<u32>, index: u8) -> Result<()> {
         if decl.width != 4 || location.is_some_and(|i| i >= 8) {
             return Err(error(
                 decl.line,
                 "expected vec4 fragment output at location 0..7",
             ));
         }
-        self.add(Some(decl.name), location.map(|i| i as u8), decl.line, None)
+        self.add(
+            Some(decl.name),
+            location.map(|i| i as u8),
+            index,
+            decl.line,
+            None,
+        )
     }
 
     pub fn assign(&mut self, name: &str, value: Value, line: usize) -> Result<()> {
@@ -92,7 +101,7 @@ impl<'a> Outputs<'a> {
             return Err(error(line, "repeated fragment output assignment"));
         }
         self.builtin = Some(kind);
-        self.add(None, Some(slot), line, Some(value))
+        self.add(None, Some(slot), 0, line, Some(value))
     }
 
     /// GLSL ES 3.00 through 3.20 require every fragment location in
@@ -118,7 +127,7 @@ impl<'a> Outputs<'a> {
         self.entries.iter().filter_map(|d| d.value)
     }
 
-    pub fn resolve(&self, bindings: &[(&str, u32)]) -> Result<Slots> {
+    pub fn resolve(&self, binding: impl Fn(&str) -> Option<(u32, u32)>) -> Result<Slots> {
         let mut slots = Slots::default();
         let mut automatic = [false; 8];
         // Reserve every statically assigned location, including explicit
@@ -127,18 +136,21 @@ impl<'a> Outputs<'a> {
             if output.value.is_none() {
                 continue;
             }
-            let binding = output.location.map(u32::from).or_else(|| {
-                let name = output.name?;
-                bindings
-                    .iter()
-                    .rev()
-                    .find_map(|&(n, slot)| (n == name).then_some(slot))
-            });
-            if let Some(location) = binding {
-                let place = slots
-                    .0
-                    .get_mut(location as usize)
-                    .ok_or(error(output.line, "output location out of range"))?;
+            let requested = output
+                .location
+                .map(|loc| (u32::from(loc), u32::from(output.index)))
+                .or_else(|| output.name.and_then(&binding));
+            if let Some((location, index)) = requested {
+                let place = match (index, location) {
+                    (0, 0..=7) => &mut slots.primary[location as usize],
+                    (1, 0) => &mut slots.secondary,
+                    _ => {
+                        return Err(error(
+                            output.line,
+                            "fragment location or blend source index out of range",
+                        ));
+                    }
+                };
                 if place.replace(i).is_some() {
                     return Err(error(output.line, "conflicting fragment output locations"));
                 }
@@ -149,12 +161,20 @@ impl<'a> Outputs<'a> {
         for (i, needed) in automatic.into_iter().enumerate() {
             if needed {
                 let slot = slots
-                    .0
+                    .primary
                     .iter_mut()
                     .find(|v| v.is_none())
                     .ok_or(error(1, "fragment output limit is eight"))?;
                 *slot = Some(i);
             }
+        }
+        if let Some(i) = slots.secondary
+            && slots.primary[1..].iter().any(Option::is_some)
+        {
+            return Err(error(
+                self.entries[i].line,
+                "dual-source blending is limited to color target zero",
+            ));
         }
         if slots.mask() == 0 {
             return Err(error(1, "missing fragment output"));
@@ -164,15 +184,21 @@ impl<'a> Outputs<'a> {
 }
 
 #[derive(Default, Copy, Clone)]
-pub(super) struct Slots(pub [Option<usize>; 8]);
+pub(super) struct Slots {
+    pub primary: [Option<usize>; 8],
+    pub secondary: Option<usize>,
+}
 impl Slots {
     pub fn iter(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
-        self.0
+        self.primary
             .iter()
             .enumerate()
             .filter_map(|(location, i)| i.map(|i| (location as u8, i)))
     }
     pub fn mask(&self) -> u8 {
-        self.iter().fold(0, |mask, (slot, _)| mask | (1 << slot))
+        self.iter()
+            .fold(u8::from(self.secondary.is_some()), |mask, (slot, _)| {
+                mask | (1 << slot)
+            })
     }
 }
