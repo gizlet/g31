@@ -91,11 +91,14 @@ glslang -g0 -V --target-env vulkan1.2 --source-entrypoint main -e draw -o vulkan
 glslang -g0 -V --target-env vulkan1.2 --source-entrypoint main -e paint -o vulkan-named.frag.spv vulkan-named.frag
 spirv-val --target-env vulkan1.2 vulkan-named.vert.spv
 spirv-val --target-env vulkan1.2 vulkan-named.frag.spv
+spirv-as --target-env vulkan1.0 -o vulkan-position.spv vulkan-position.spvasm
+spirv-val --target-env vulkan1.0 vulkan-position.spv
 ```
 
 The first pair retains debug names that differ across the location 0
 interface. The second pair strips names and uses homogeneous W of 2
 with a constant color. The third pair uses named entries, vector shuffles,
-component loads and fused arithmetic. Host tests decode the emitted
+component loads and fused arithmetic. The standalone assembly fixture
+declares BuiltIn Position without a block. Host tests decode the emitted
 instructions with positive viewport height. Vulkan depth is Z/W and
 the shader preserves Y. The tests check numeric stage values only.

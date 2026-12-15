@@ -1,0 +1,25 @@
+; Standalone BuiltIn Position, without a gl_PerVertex interface block.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %entry "position" %point %position
+OpDecorate %point Location 0
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%signature = OpTypeFunction %void
+%float = OpTypeFloat 32
+%xy = OpTypeVector %float 2
+%xyzw = OpTypeVector %float 4
+%input = OpTypePointer Input %xy
+%output = OpTypePointer Output %xyzw
+%point = OpVariable %input Input
+%position = OpVariable %output Output
+%zero = OpConstantNull %float
+%one = OpConstant %float 1
+%entry = OpFunction %void None %signature
+%block = OpLabel
+%p = OpLoad %xy %point
+%copy = OpCopyObject %xy %p
+%result = OpCompositeConstruct %xyzw %copy %zero %one
+OpStore %position %result
+OpReturn
+OpFunctionEnd
