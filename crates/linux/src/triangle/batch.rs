@@ -726,6 +726,7 @@ mod tests {
             mapping: mapping(6),
             size: [64; 2],
             levels: 1,
+            clamped: false,
             sampler: crate::Sampler::NEAREST,
             plane: Some(Plane {
                 depth_pair: true,

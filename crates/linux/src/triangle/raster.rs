@@ -96,6 +96,8 @@ pub(super) struct TextureInfo {
     pub mapping: Mapping,
     pub size: [u32; 2],
     pub levels: u8,
+    /// The client explicitly limited its accessible mip range.
+    pub clamped: bool,
     pub sampler: Sampler,
     pub plane: Option<Plane>,
 }
@@ -137,6 +139,7 @@ impl TextureInfo {
             mapping,
             size: [8, 8],
             levels: 1,
+            clamped: false,
             sampler: Sampler::NEAREST,
             plane: None,
         }
@@ -144,7 +147,7 @@ impl TextureInfo {
     pub fn descriptor(self) -> io::Result<[u8; TEXTURE_BYTES]> {
         let gpu = self.mapping.gpu_va;
         let count = usize::from(self.levels);
-        let allocation = chain_size(self.size, count, self.sampler)?;
+        let allocation = chain_size(self.size, count, self.sampler, self.clamped)?;
         if self.mapping.size < TEXTURE_BYTES as u64 || self.plane.is_some() && count != 1 {
             return Err(invalid(
                 "expected one external level and a complete descriptor",
@@ -221,12 +224,12 @@ pub(super) fn level_layout([w, h]: [u32; 2], i: usize) -> io::Result<(u32, u32)>
     Ok((pitch, pitch * height))
 }
 
-fn chain_size(size: [u32; 2], count: usize, sampler: Sampler) -> io::Result<u32> {
+fn chain_size(size: [u32; 2], count: usize, sampler: Sampler, clamped: bool) -> io::Result<u32> {
     if size.contains(&0) || size.iter().any(|&n| n > 16384) {
         return Err(invalid("invalid mip base"));
     }
     let max = size[0].max(size[1]).ilog2() as usize + 1;
-    if count == 0 || count > max || (sampler.mip.is_some() && count != max) {
+    if count == 0 || count > max || (!clamped && sampler.mip.is_some() && count != max) {
         return Err(invalid("incomplete or excess mip levels"));
     }
     let mut total = sampled::PIXELS as u32;
@@ -238,8 +241,13 @@ fn chain_size(size: [u32; 2], count: usize, sampler: Sampler) -> io::Result<u32>
     Ok(total)
 }
 
-fn validate_upload(size: [u32; 2], levels: &[(&[u8], usize)], sampler: Sampler) -> io::Result<u32> {
-    let bytes = chain_size(size, levels.len(), sampler)?;
+fn validate_upload(
+    size: [u32; 2],
+    levels: &[(&[u8], usize)],
+    sampler: Sampler,
+    clamped: bool,
+) -> io::Result<u32> {
+    let bytes = chain_size(size, levels.len(), sampler, clamped)?;
     for (i, &(src, pitch)) in levels.iter().enumerate() {
         let width = (size[0] >> i).max(1) as usize * 4;
         let height = (size[1] >> i).max(1) as usize;
@@ -258,7 +266,7 @@ fn upload_image(info: TextureInfo, levels: &[(&[u8], usize)]) -> io::Result<Vec<
     if info.plane.is_some() || levels.len() != usize::from(info.levels) {
         return Err(invalid("mip layout mismatch"));
     }
-    let size = validate_upload(info.size, levels, info.sampler)?;
+    let size = validate_upload(info.size, levels, info.sampler, info.clamped)?;
     let descriptor = info.descriptor()?;
     let mut data = Vec::new();
     data.try_reserve_exact(size as usize)
@@ -309,7 +317,30 @@ impl Device {
         levels: &[&[u8]],
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        chain_size(size, levels.len(), sampler)?;
+        self.upload_tight(size, levels, sampler, false)
+    }
+
+    /// Upload exactly the level range selected by GL_TEXTURE_MAX_LEVEL or
+    /// the last immutable level. The caller must verify that every required
+    /// level through that limit is defined and pass it without gaps. Both
+    /// texture and sampler LOD bounds are limited to the last supplied mip.
+    pub fn upload_levels_clamped(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+    ) -> io::Result<SampledImage> {
+        self.upload_tight(size, levels, sampler, true)
+    }
+
+    fn upload_tight(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+        clamped: bool,
+    ) -> io::Result<SampledImage> {
+        chain_size(size, levels.len(), sampler, clamped)?;
         let mut pitched = [(&[][..], 0usize); MAX_MIPS];
         for (i, src) in levels.iter().enumerate() {
             let width = (size[0] >> i).max(1) as usize * 4;
@@ -319,7 +350,7 @@ impl Device {
             }
             pitched[i] = (*src, width);
         }
-        self.upload_pitched_levels(size, &pitched[..levels.len()], sampler)
+        self.upload_pitched(size, &pitched[..levels.len()], sampler, clamped)
     }
 
     /// Each tuple is a source byte slice and its row pitch in bytes. Only
@@ -330,12 +361,23 @@ impl Device {
         levels: &[(&[u8], usize)],
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        let bytes = validate_upload(size, levels, sampler)?;
+        self.upload_pitched(size, levels, sampler, false)
+    }
+
+    fn upload_pitched(
+        &self,
+        size: [u32; 2],
+        levels: &[(&[u8], usize)],
+        sampler: Sampler,
+        clamped: bool,
+    ) -> io::Result<SampledImage> {
+        let bytes = validate_upload(size, levels, sampler, clamped)?;
         let buffer = self.allocate(bytes, MemoryKind::Data)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
             levels: levels.len() as u8,
+            clamped,
             sampler,
             plane: None,
         };
@@ -396,6 +438,7 @@ impl Device {
             mapping: buffer.mapping(),
             size,
             levels: 1,
+            clamped: false,
             sampler,
             plane: Some(plane),
         };
@@ -420,6 +463,7 @@ impl Device {
             mapping: buffer.mapping(),
             size,
             levels: 1,
+            clamped: false,
             sampler: Sampler::NEAREST,
             plane: Some(Plane {
                 depth_pair: true,
@@ -465,6 +509,55 @@ mod tests {
     }
 
     #[test]
+    fn limited_chain_never_addresses_a_level_above_the_supplied_maximum() {
+        let sampler = Sampler {
+            mip: Some(Filter::Linear),
+            ..clamp(true)
+        };
+        let mut info = TextureInfo {
+            mapping: BO,
+            size: [13, 9],
+            sampler,
+            levels: 2,
+            clamped: true,
+            plane: None,
+        };
+        let src = [(&[0xa7; 13 * 9 * 4][..], 52), (&[0xce; 6 * 4 * 4][..], 24)];
+        let image = upload_image(info, &src).unwrap();
+        // Level 0 starts at 320, level 1 at 896. Each uses a separate
+        // 64-byte pitch, with exactly 9 and 4 stored rows respectively.
+        assert_eq!(image.len(), 320 + 64 * (9 + 4));
+        assert_eq!(read(&image, 64), BO.gpu_va as u32 + 320);
+        assert_eq!(read(&image, 80), BO.gpu_va as u32 + 896);
+        assert!(image[96..TEXTURE_BYTES].iter().all(|&b| b == 0));
+        assert_eq!(read(&image, 8) >> 16, 1);
+        assert_eq!(read(&image, 12), 1 << 24);
+        assert_eq!(read(&image, 36), 1 << 24);
+        assert_eq!(read(&image, 32) >> 30, 3);
+        assert!(image[896..920].iter().all(|&b| b == 0xce));
+        assert!(upload_image(info, &src[..1]).is_err());
+        assert!(upload_image(info, &[src[0], (&[0; 95], 24)]).is_err());
+        info.clamped = false;
+        assert!(upload_image(info, &src).is_err());
+        info.clamped = true;
+        info.levels = 1;
+        let single = upload_image(info, &src[..1]).unwrap();
+        assert_eq!(read(&single, 8) >> 16, 0);
+        assert_eq!(read(&single, 12) | read(&single, 36), 0);
+        assert!(single[80..TEXTURE_BYTES].iter().all(|&b| b == 0));
+        for count in 0..=MAX_MIPS + 1 {
+            assert_eq!(
+                chain_size([13, 9], count, sampler, true).is_ok(),
+                (1..=4).contains(&count)
+            );
+            assert_eq!(
+                chain_size([13, 9], count, sampler, false).is_ok(),
+                count == 4
+            );
+        }
+    }
+
+    #[test]
     fn non_power_of_two_trilinear_levels_have_independent_pitches() {
         let sampler = Sampler {
             mip: Some(Filter::Linear),
@@ -474,6 +567,7 @@ mod tests {
             mapping: BO,
             size: [5, 3],
             levels: 3,
+            clamped: false,
             sampler,
             plane: None,
         };
@@ -499,11 +593,11 @@ mod tests {
         assert_eq!(&image[512..520], middle.as_slice());
         assert_eq!(&image[576..580], tail.as_slice());
         for count in [0, 1, 2, 4, 15, usize::MAX] {
-            assert!(chain_size(info.size, count, sampler).is_err());
+            assert!(chain_size(info.size, count, sampler, false).is_err());
         }
-        assert!(chain_size([1, 1], 1, sampler).is_ok());
-        assert!(chain_size([16384, 1], 15, sampler).is_ok());
-        assert!(chain_size([0, 1], 1, sampler).is_err());
+        assert!(chain_size([1, 1], 1, sampler, false).is_ok());
+        assert!(chain_size([16384, 1], 15, sampler, false).is_ok());
+        assert!(chain_size([0, 1], 1, sampler, false).is_err());
         let mut nearest = info;
         nearest.sampler.mip = Some(Filter::Nearest);
         assert_eq!(read(&nearest.descriptor().unwrap(), 32) >> 30, 0);
@@ -527,6 +621,7 @@ mod tests {
                 mapping: BO,
                 size: [13, 7],
                 levels: 1,
+                clamped: false,
                 sampler,
                 plane: Some(Plane {
                     depth_pair: false,
@@ -553,6 +648,7 @@ mod tests {
             mapping: BO,
             size: [3, 2],
             levels: 1,
+            clamped: false,
             sampler: clamp(false),
             plane: None,
         };
