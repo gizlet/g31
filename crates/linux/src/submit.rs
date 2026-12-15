@@ -471,6 +471,10 @@ impl Pending {
         // write must remain invalid, even if its client fence was dropped.
         let leases = std::mem::take(&mut self.leases);
         leases.release(result == Status::Success && self.fence.status() == Status::Active);
+        // Drop this job's BO pins before publishing completion as well. A
+        // following draw may immediately need the same texture budget.
+        // Other active jobs retain their own Arc for any shared storage.
+        self.buffers.clear();
         self.fence.finish(result);
         true
     }
@@ -1130,14 +1134,15 @@ pub(crate) mod faults {
             for output in &job.buffers[1..] {
                 assert!(output.image_read().is_err());
             }
+            let observed = job.buffers[1..].to_vec();
             assert!(input.advance_with(export, |_| Ok(outcome), ready));
             assert!(job.advance_with(export, |_| unreachable!(), ready));
             assert_eq!(observer.status(), outcome);
-            for output in &job.buffers[1..] {
+            for output in &observed {
                 assert_eq!(output.image_failed(), outcome != Status::Success);
                 assert_eq!(output.image_read().is_ok(), outcome == Status::Success);
             }
-            drop(job);
+            drop(observed);
             assert!(pinned.upgrade().is_none());
         }
     }
@@ -1155,15 +1160,38 @@ pub(crate) mod faults {
             assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
             assert!(lifetime.upgrade().is_some());
             assert!(dst.image_read().is_err());
-            assert!(job.buffers[1].begin_image_write(None).is_err());
+            let observed = job.buffers[1].clone();
+            assert!(observed.begin_image_write(None).is_err());
             assert!(job.advance_with(export, |_| Ok(result), ready));
             assert_eq!(job.fence.status(), result);
             assert_eq!(dst.image_read().is_ok(), result == Status::Success);
             assert_eq!(dst.image_failed(), result != Status::Success);
-            job.buffers[1].begin_image_write(None).unwrap().complete();
-            drop(job);
+            observed.begin_image_write(None).unwrap().complete();
+            drop(observed);
             assert!(lifetime.upgrade().is_none());
         }
+    }
+
+    #[test]
+    fn terminal_jobs_release_fallback_budget_before_the_next_draw() {
+        let d = fixture();
+        let budget = Arc::new(AtomicUsize::new(0));
+        let reserve = || crate::TextureCharge::reserve(&budget, 4096, 4096, 4096);
+        let mut vertex = pending(&d, vec![]);
+        vertex.buffers[0]
+            .charge_texture(&reserve().unwrap(), None)
+            .unwrap();
+        let mut fragment = pending(&d, vec![vertex.fence.clone()]);
+        fragment.buffers.push(vertex.buffers[0].clone());
+        assert!(!fragment.advance_with(export, |_| Ok(Status::Success), ready));
+        assert!(reserve().is_err());
+        assert!(vertex.advance_with(export, |_| Ok(Status::Success), ready));
+        assert!(reserve().is_err());
+        assert!(fragment.advance_with(export, |_| unreachable!(), ready));
+        assert_eq!(fragment.fence.status(), Status::Success);
+        // Both job records are still alive in the observer's collection.
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+        assert!(reserve().is_ok());
     }
 
     #[test]
@@ -1293,10 +1321,11 @@ pub(crate) mod faults {
             assert!(reservation.is_none());
             assert!(ImageUse::Target(&mut reservation).reserve().is_err());
             assert!(!fs.advance_with(export, |_| Ok(Status::Success), ready));
-            assert!(vt.buffers[0].begin_image_write(None).is_err());
+            let vertices = vt.buffers[0].clone();
+            assert!(vertices.begin_image_write(None).is_err());
             assert!(target.image_read().is_err());
             assert!(vt.advance_with(export, |_| Ok(result), ready));
-            vt.buffers[0].begin_image_write(None).unwrap().complete();
+            vertices.begin_image_write(None).unwrap().complete();
             assert!(target.image_read().is_err());
             assert!(fs.advance_with(export, |_| unreachable!(), ready));
             assert_eq!(fs.fence.status(), result);
