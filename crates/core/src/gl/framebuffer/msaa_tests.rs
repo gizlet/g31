@@ -189,6 +189,11 @@ fn requested_minimum_rounds_to_four_and_invalid_storage_is_transactional() {
             }
             (gl.storage)(RBO, format, 16, 16);
             assert_eq!(gl.rb(RB_SAMPLES), Ok(0));
+            (gl.multi)(RBO, 4, RGBA8, 16384, 16384);
+            gl.expect(OUT_OF_MEMORY);
+            assert_eq!(gl.rb(RB_SAMPLES), Ok(0));
+            assert_eq!(gl.rb(0x8d42), Ok(16));
+            assert_eq!(gl.rb(0x8d44), Ok(format));
         }
         (gl.multi)(FBO, 2, RGBA8, 16, 16);
         gl.expect(INVALID_ENUM);

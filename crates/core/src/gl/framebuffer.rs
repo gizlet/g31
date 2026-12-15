@@ -593,14 +593,27 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             });
         }
         let (name, buf) = c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?;
+        let size = [w as u32, h as u32];
+        let samples = if requested == 0 { 0 } else { 4 };
+        // Reject a 4 GiB span before replacing the previous definition.
+        // The kernel's BO size field and all sample-plane offsets are u32.
+        let pitch = (size[0] * 4).next_multiple_of(64);
+        pitch
+            .checked_mul(size[1])
+            .and_then(|n| n.checked_mul(samples.max(1)))
+            .ok_or(OUT_OF_MEMORY)?;
+        let plane = match &c.frames.device {
+            Some(d) if !size.contains(&0) => Some(Plane::storage(d, size, samples)?),
+            _ => None,
+        };
         *lock(buf) = Renderbuffer {
             name: *name,
             // GL asks for a minimum count. Four is the first supported
             // nonzero count for these formats. The actual count is queried.
-            samples: if requested == 0 { 0 } else { 4 },
-            size: [w as u32, h as u32],
+            samples,
+            size,
             format,
-            plane: None,
+            plane,
         };
         Ok(())
     })
