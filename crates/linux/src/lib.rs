@@ -12,6 +12,7 @@ mod tiled;
 mod timing;
 mod triangle;
 mod uapi;
+mod visibility;
 pub use address::MAX_ADDRESS_BUFFERS;
 pub use blit::BufferTransfer;
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};

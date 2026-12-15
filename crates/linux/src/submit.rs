@@ -208,18 +208,63 @@ struct Permit(Arc<AtomicUsize>);
 
 impl Permit {
     fn take(count: &Arc<AtomicUsize>) -> io::Result<Self> {
+        let [permit] = Self::take_many(count)?;
+        Ok(permit)
+    }
+
+    fn take_many<const N: usize>(count: &Arc<AtomicUsize>) -> io::Result<[Self; N]> {
         count
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-                (n < MAX_PENDING).then_some(n + 1)
+                n.checked_add(N).filter(|total| *total <= MAX_PENDING)
             })
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        Ok(Self(count.clone()))
+        Ok(std::array::from_fn(|_| Self(count.clone())))
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Resources that can be acquired before an ioctl. Each job owns its
+/// capacity permit, binary syncobj and a spare descriptor for fence export.
+pub(super) struct Reservation {
+    permit: Permit,
+    fence: Fence,
+    spare: OwnedFd,
+}
+
+impl Reservation {
+    fn one(device: &Device, permit: Permit) -> io::Result<Self> {
+        Ok(Self {
+            permit,
+            fence: Fence::create(device, false)?,
+            spare: device.0.fd.as_fd().try_clone_to_owned()?,
+        })
+    }
+
+    fn pair(
+        count: &Arc<AtomicUsize>,
+        mut prepare: impl FnMut(Permit) -> io::Result<Self>,
+    ) -> io::Result<[Self; 2]> {
+        let [head, tail] = Permit::take_many(count)?;
+        Ok([prepare(head)?, prepare(tail)?])
+    }
+
+    fn pending(self, deps: Vec<Fence>, buffers: Vec<Buffer>) -> (Pending, OwnedFd) {
+        let pending = Pending {
+            _permit: self.permit,
+            fence: self.fence,
+            deps,
+            buffers,
+            leases: Leases::default(),
+            file: None,
+            observed: Status::Active,
+            export_attempts: 0,
+        };
+        (pending, self.spare)
     }
 }
 
@@ -293,6 +338,7 @@ pub(super) enum ImageUse<'a> {
     },
     Target(&'a mut Option<Arc<RenderWrite>>),
     Geometry(Arc<RenderWrite>),
+    Visibility(Arc<RenderWrite>, crate::visibility::Phase),
     Snapshot(&'a Buffer, Option<Arc<RenderWrite>>),
 }
 
@@ -322,6 +368,9 @@ struct Leases {
     write: Option<crate::ImageWrite>,
     target: Option<Arc<RenderWrite>>,
     _pin: Option<Arc<RenderWrite>>,
+    // A visibility prefix actually writes the target. Its first accepted
+    // submit must invalidate the data even if its successor is rejected.
+    visibility: Option<(Arc<RenderWrite>, crate::visibility::Phase)>,
     writes: Vec<crate::ImageWrite>,
 }
 
@@ -370,6 +419,7 @@ impl ImageUse<'_> {
                 }
             }
             Self::Geometry(pin) => leases._pin = Some(pin),
+            Self::Visibility(writer, phase) => leases.visibility = Some((writer, phase)),
             Self::Target(reservation) => {
                 let target = reservation
                     .take()
@@ -389,6 +439,18 @@ impl ImageUse<'_> {
 }
 
 impl Leases {
+    // Only called after the kernel accepts the job, before the observer
+    // can publish completion or quarantine an unobservable submission.
+    fn accepted(&mut self) {
+        if let Some((writer, phase)) = self.visibility.take() {
+            writer.failed.store(true, Ordering::Release);
+            match phase {
+                crate::visibility::Phase::First => self._pin = Some(writer),
+                crate::visibility::Phase::Final => self.target = Some(writer),
+            }
+        }
+    }
+
     fn release(self, valid: bool) {
         if valid && let Some(target) = &self.target {
             target.failed.store(false, Ordering::Release);
@@ -741,6 +803,24 @@ impl Device {
         stage: Stage,
         usage: ImageUse<'_>,
     ) -> io::Result<Fence> {
+        self.submit_reserved(chain, bos, inputs, stage, usage, None)
+    }
+
+    pub(super) fn reserve_visibility(&self) -> io::Result<[Reservation; 2]> {
+        Reservation::pair(&self.progress()?.count, |permit| {
+            Reservation::one(self, permit)
+        })
+    }
+
+    pub(super) fn submit_reserved(
+        &self,
+        chain: &CheckedChain<'_>,
+        bos: &[&Buffer],
+        inputs: &[&Fence],
+        stage: Stage,
+        usage: ImageUse<'_>,
+        reservation: Option<Reservation>,
+    ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -756,20 +836,21 @@ impl Device {
         )?;
         let (in_syncs, deps) = dependencies(self.id(), inputs)?;
         let progress = self.progress()?;
-        let permit = Permit::take(&progress.count)?;
-        let fence = Fence::create(self, false)?;
-        // Reserve one descriptor before publishing a job to the kernel.
-        let reserve = self.0.fd.as_fd().try_clone_to_owned()?;
-        let mut pending = Pending {
-            _permit: permit,
-            fence: fence.clone(),
-            deps,
-            buffers,
-            leases: Leases::default(),
-            file: None,
-            observed: Status::Active,
-            export_attempts: 0,
+        let reservation = match reservation {
+            Some(r)
+                if Arc::ptr_eq(&r.permit.0, &progress.count)
+                    && Arc::ptr_eq(&r.fence.0.render, &self.0) =>
+            {
+                r
+            }
+            Some(_) => return Err(invalid("foreign submit reservation")),
+            None if matches!(usage, ImageUse::Visibility(..)) => {
+                return Err(invalid("missing visibility reservation"));
+            }
+            None => Reservation::one(self, Permit::take(&progress.count)?)?,
         };
+        let (mut pending, spare) = reservation.pending(deps, buffers);
+        let fence = pending.fence.clone();
         let mut req = drm::Submit {
             jc: chain.jc(),
             in_syncs: if in_syncs.is_empty() {
@@ -804,12 +885,14 @@ impl Device {
         pending.leases = usage.reserve()?;
         memory::memory_barrier();
         if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
-            // The ioctl did not accept a job. No write can be pending.
+            // Cancel only this ioctl's reservations. A visibility write
+            // accepted by an earlier job retains its unpublished state.
             std::mem::take(&mut pending.leases).release(true);
             return Err(error);
         }
+        pending.leases.accepted();
         drop(locks);
-        drop(reserve);
+        drop(spare);
         pending.file = fence.export().ok();
         progress.enqueue(pending)?;
         Ok(fence)
@@ -955,6 +1038,8 @@ mod tests {
 pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
+
+    mod visibility_pair;
 
     // Real reference counting and file lifetimes, but no GPU. The inert file
     // is one end of an unconnected pair, never a DRM device.
