@@ -1,0 +1,298 @@
+//! A non-indexed triangle list sourced from one live RG32F vertex BO.
+//! Each JS1 record points at its own three strided elements. JS0 only
+//! consumes the GPU-produced positions and interpolators.
+use super::{Buffer, Device, Fence, GEOMETRY_BYTES, Mapping, Program, Triangle, invalid, ptr};
+use crate::{
+    BatchDraw, ColorAttachment, ColorLoad, ImageWrite, MAX_BATCH_DRAWS, RasterDraw, RenderOp,
+};
+use std::io;
+
+#[derive(Clone, Copy)]
+pub struct VertexBatch<'a> {
+    pub program: &'a Program,
+    pub buffer: &'a Buffer,
+    pub offset: u64,
+    pub stride: u32,
+    pub count: u32,
+}
+
+pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
+    if p.position_components() != 2
+        || p.attribute_locations() != [Some(0), None, None]
+        || p.uniform_words() != 0
+        || p.sampler().is_some()
+        || p.clip_distance_mask() != 0
+        || p.restores_depth()
+        || p.interpolator_count() > 1
+        || p.color_attribute().is_some()
+        || p.uv_attribute().is_some()
+    {
+        return Err(invalid(
+            "expected a vec2 vertex program without external state",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Stream {
+    mapping: Mapping,
+    offset: u64,
+    stride: u32,
+    first: usize,
+    triangles: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Fetch {
+    pub mapping: Mapping,
+    pub start: u64,
+    pub size: u64,
+    stride: u32,
+    skip: u32,
+}
+
+impl Stream {
+    pub fn new(
+        mapping: Mapping,
+        target: Mapping,
+        offset: u64,
+        stride: u32,
+        count: u32,
+        keep: bool,
+    ) -> io::Result<Self> {
+        let first = if keep { 2 } else { 0 };
+        if mapping.file != target.file
+            || mapping.handle == target.handle
+            || !mapping.gpu_va.is_multiple_of(64)
+            || !offset.is_multiple_of(4)
+            || !stride.is_multiple_of(4)
+            || stride > 2048
+            || count == 0
+            || !count.is_multiple_of(3)
+            || count as usize / 3 > MAX_BATCH_DRAWS - first
+        {
+            return Err(invalid("invalid external vertex binding"));
+        }
+        let len = u64::from(count - 1) * u64::from(stride) + 8;
+        if offset.checked_add(len).is_none_or(|end| end > mapping.size)
+            || mapping
+                .gpu_va
+                .checked_add(mapping.size)
+                .is_none_or(|end| end > 1 << 32)
+        {
+            return Err(invalid("external vertex range outside BO"));
+        }
+        Ok(Self {
+            mapping,
+            offset,
+            stride,
+            first,
+            triangles: count as usize / 3,
+        })
+    }
+
+    pub fn fetch(self, i: usize) -> Option<Fetch> {
+        let index = i.checked_sub(self.first)?;
+        if index >= self.triangles {
+            return None;
+        }
+        let offset = self.offset + 3 * index as u64 * u64::from(self.stride);
+        let start = offset & !63;
+        let skip = (offset - start) as u32;
+        let size = u64::from(skip) + 2 * u64::from(self.stride) + 8;
+        Some(Fetch {
+            mapping: self.mapping,
+            start,
+            size,
+            stride: self.stride,
+            skip,
+        })
+    }
+
+    pub fn covers(self, records: usize) -> bool {
+        self.first + self.triangles == records
+    }
+}
+
+impl Fetch {
+    // V7: buffer 0, enable byte offset, RG32F with RGB1 component
+    // order (the absent B lane reads zero). Buffer type 1D.
+    const ATTR: u64 = (175 << 22) | (16 << 10) | (1 << 9);
+    pub fn encode(self, g: &mut [u8; GEOMETRY_BYTES]) {
+        let base = self.mapping.gpu_va + self.start;
+        g[768..776].copy_from_slice(&(base | 1).to_le_bytes());
+        g[776..780].copy_from_slice(&self.stride.to_le_bytes());
+        g[780..784].copy_from_slice(&(self.size as u32).to_le_bytes());
+        g[832..840].copy_from_slice(&(Self::ATTR | u64::from(self.skip) << 32).to_le_bytes());
+        // Drop unused local XY records. No client pointer or host vertex
+        // copy survives in this job's immutable geometry image.
+        g[960..1008].fill(0);
+    }
+    pub fn validate(self, g: &[u8; GEOMETRY_BYTES]) -> io::Result<()> {
+        if (ptr(g, 456) >> 32) & 0xffff != 1
+            || ptr(g, 768) & 63 != 1
+            || ptr(g, 776) != (self.size << 32 | u64::from(self.stride))
+            || g[784..800].iter().any(|&v| v != 0)
+            || ptr(g, 832) != (Self::ATTR | u64::from(self.skip) << 32)
+        {
+            return Err(invalid("invalid external vertex descriptor"));
+        }
+        Ok(())
+    }
+}
+
+// Hold the destination exclusively from before an optional Keep copy until
+// JS0 retires. Pre-submit errors leave it unchanged. A successful enqueue
+// transfers the guard to the kernel submission's retirement record.
+pub(super) struct External<'a> {
+    pub input: Option<(&'a Buffer, Stream)>,
+    pub writer: Option<ImageWrite>,
+}
+
+impl Drop for External<'_> {
+    fn drop(&mut self) {
+        if let Some(write) = self.writer.take() {
+            write.complete();
+        }
+    }
+}
+
+impl Device {
+    /// Execute one linear color pass using a GPU-resident vertex array.
+    /// Missing clear means preserve color. A pass without vertices must
+    /// explicitly clear. The returned fence covers both JM slots.
+    pub fn render_vertices_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        vertices: Option<VertexBatch<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        dst.validate(self, offset)?;
+        if !dst.buffer.transfer_data() || vertices.is_none() && clear.is_none() {
+            return Err(invalid("invalid linear graphics pass"));
+        }
+        let mut draws = Vec::new();
+        let input = if let Some(v) = vertices {
+            validate_shader(v.program)?;
+            if !v.buffer.transfer_data() {
+                return Err(invalid("ineligible vertex BO"));
+            }
+            let stream = Stream::new(
+                v.buffer.mapping(),
+                dst.buffer.mapping(),
+                v.offset,
+                v.stride,
+                v.count,
+                clear.is_none(),
+            )?;
+            draws
+                .try_reserve_exact(stream.triangles)
+                .map_err(io::Error::other)?;
+            draws.resize(
+                stream.triangles,
+                RenderOp::Draw(RasterDraw {
+                    draw: BatchDraw {
+                        program: v.program,
+                        uniforms: &[],
+                        triangle: Triangle {
+                            size: dst.size,
+                            stride: dst.stride,
+                            // Only the frame dimensions are used. The JS1
+                            // attribute pointer is supplied by stream.fetch.
+                            points: [[0.; 2]; 3],
+                            color: [0; 4],
+                            clear: [0; 4],
+                        },
+                    },
+                    texture: None,
+                    state: Default::default(),
+                }),
+            );
+            Some((v.buffer, stream))
+        } else {
+            None
+        };
+        let load = clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
+        let pass = External {
+            input,
+            writer: Some(dst.buffer.begin_image_write(None)?),
+        };
+        self.render_pass_inner(dst, offset, load, &draws, None, inputs, Some(pass))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn mapping(handle: u32) -> Mapping {
+        Mapping {
+            file: 1,
+            generation: 1,
+            handle,
+            reservation: handle.into(),
+            gpu_va: u64::from(handle + 1) << 24,
+            size: 168,
+            bda: false,
+        }
+    }
+
+    #[test]
+    fn exact_last_vec2_and_full_stride_ranges() {
+        let v = mapping(1);
+        let t = mapping(2);
+        let p = Stream::new(v, t, 60, 20, 6, true).unwrap();
+        assert!(p.fetch(0).is_none() && p.fetch(1).is_none() && p.fetch(4).is_none());
+        assert!(p.covers(4) && !p.covers(3) && !p.covers(5));
+        let a = p.fetch(2).unwrap();
+        let b = p.fetch(3).unwrap();
+        assert_eq!((a.start, a.skip, a.size), (0, 60, 108));
+        assert_eq!((b.start, b.skip, b.size), (64, 56, 104));
+        let big = Mapping { size: 8 << 20, ..v };
+        for (keep, count) in [(false, 3072), (true, 3066)] {
+            let p = Stream::new(big, t, 0, 2048, count, keep).unwrap();
+            assert_eq!(p.fetch(1023).unwrap().size, 4104);
+            assert!(Stream::new(big, t, 0, 2048, count + 3, keep).is_err());
+        }
+        let repeated = Stream::new(v, t, 160, 0, 3072, false).unwrap();
+        for i in [0, 23, 1023] {
+            let f = repeated.fetch(i).unwrap();
+            assert_eq!((f.start, f.skip, f.size), (128, 32, 40));
+        }
+    }
+
+    #[test]
+    fn reject_aliases_foreign_and_truncated_vertex_spans() {
+        let v = mapping(1);
+        let t = mapping(2);
+        for bad in [
+            t,
+            Mapping { file: 2, ..v },
+            Mapping { size: 167, ..v },
+            Mapping {
+                gpu_va: u64::MAX - 63,
+                ..v
+            },
+            Mapping {
+                gpu_va: v.gpu_va + 4,
+                ..v
+            },
+        ] {
+            assert!(Stream::new(bad, t, 60, 20, 6, false).is_err());
+        }
+        for (offset, stride, count) in [
+            (0, 8, 0),
+            (0, 8, 4),
+            (0, 8, 3075),
+            (2, 8, 3),
+            (0, 7, 3),
+            (0, 2052, 3),
+            (u64::MAX - 3, 0, 3),
+            (0, 8, u32::MAX),
+        ] {
+            assert!(Stream::new(v, t, offset, stride, count, false).is_err());
+        }
+    }
+}

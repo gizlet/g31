@@ -2,11 +2,13 @@
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
+use super::vertices::{External, Stream};
 use super::{
     Addresses, Buffer, CLEAR_BYTES, Device, Fence, GEOMETRY_BYTES, HEAP_BYTES, Mapping, MemoryKind,
     Program, Record, ShaderStage, Stage, Triangle, batch_graph, input, invalid, triangle,
 };
 use crate::RasterState;
+use crate::submit::ImageUse;
 use g31_execution::{AddressSpace, Chain};
 use std::io;
 use triangle::StoreOrder;
@@ -28,6 +30,7 @@ struct Plan<'a> {
     textures: Vec<Option<TextureInfo>>,
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
+    stream: Option<Stream>,
 }
 
 struct Packet {
@@ -113,10 +116,16 @@ impl<'a> Plan<'a> {
             textures,
             states,
             depth: None,
+            stream: None,
         })
     }
 
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
+        if self.stream.is_some_and(|s| !s.covers(self.draws.len())) {
+            return Err(invalid(
+                "direct vertex count does not cover all draw records",
+            ));
+        }
         let addresses = Addresses {
             target: addresses
                 .target
@@ -182,6 +191,9 @@ impl<'a> Plan<'a> {
                     self.depth.is_some(),
                 )
                 .map_err(io::Error::other)?;
+            if let Some(fetch) = self.stream.and_then(|s| s.fetch(i)) {
+                fetch.encode(&mut instance.geometry);
+            }
             if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
                 let depth_pair = info.plane.is_some_and(|p| p.depth_pair);
@@ -239,6 +251,7 @@ impl<'a> Plan<'a> {
                 code_bytes: program.code().len() as u64,
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
+                fetch: self.stream.and_then(|s| s.fetch(i)),
             });
         }
         batch_graph(
@@ -294,7 +307,7 @@ impl Device {
         plan.order = order;
         plan.textures
             .fill(texture.map(|t| TextureInfo::probe(t.mapping())));
-        self.execute(&plan, dst, inputs, texture.as_slice(), None)
+        self.execute(&plan, dst, inputs, texture.as_slice(), None, None)
     }
 
     /// Execute mixed textured and solid triangles in order. One full color
@@ -320,9 +333,13 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<super::Submitted> {
-        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs)
+        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs, None)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The direct vertex BO must accompany its reserved target through both JM slots"
+    )]
     pub(super) fn submit_raster_at(
         &self,
         draws: &[RasterDraw<'_>],
@@ -331,6 +348,7 @@ impl Device {
         bgra: bool,
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
+        external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid render pass size"));
@@ -344,6 +362,9 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.stream = external
+            .as_ref()
+            .and_then(|p| p.input.map(|(_, stream)| stream));
         plan.output_offset = offset;
         if bgra {
             plan.order = StoreOrder::Bgra;
@@ -374,7 +395,14 @@ impl Device {
                 }
             }
         }
-        self.execute(&plan, dst, inputs, &textures, depth.map(|v| v.buffer))
+        self.execute(
+            &plan,
+            dst,
+            inputs,
+            &textures,
+            depth.map(|v| v.buffer),
+            external,
+        )
     }
 
     fn execute(
@@ -384,6 +412,7 @@ impl Device {
         inputs: &[&Fence],
         textures: &[&Buffer],
         depth: Option<&Buffer>,
+        mut external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
         if dst.is_heap()
             || dst.file_id() != self.id()
@@ -421,11 +450,21 @@ impl Device {
             .map_err(io::Error::other)?;
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
-        let js1 = all.len();
+        let ready = if let Some((src, _)) = external.as_ref().and_then(|p| p.input) {
+            all.push(src);
+            let fence =
+                self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, ImageUse::Vertex(src))?;
+            all.pop();
+            fence
+        } else {
+            self.submit(&vt, &all, inputs, Stage::VertexTiler)?
+        };
         all.extend([&fragment, dst]);
         all.extend(depth);
-        let ready = self.submit(&vt, &all[..js1], inputs, Stage::VertexTiler)?;
-        let finish = self.submit(&fs, &all, &[&ready], Stage::Fragment)?;
+        let usage = external
+            .as_mut()
+            .map_or(ImageUse::None, |p| ImageUse::Target(&mut p.writer));
+        let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
         Ok(super::Submitted {
             geometry,
             fragment,
@@ -1270,6 +1309,118 @@ mod tests {
             },
         ] {
             plan.states[2] = bad;
+            assert!(plan.encode(BASE, 0x809).is_err());
+        }
+    }
+
+    #[test]
+    fn spirv_fetches_from_external_bo_only_on_js1() {
+        use g31_compiler::graphics::link_spirv;
+        let words = |bytes: &[u8]| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| u32::from_le_bytes(*b))
+                .collect::<Vec<_>>()
+        };
+        let vs = words(include_bytes!(
+            "../../../compiler/tests/shaders/vulkan-named.vert.spv"
+        ));
+        let fs = words(include_bytes!(
+            "../../../compiler/tests/shaders/vulkan-named.frag.spv"
+        ));
+        let p = link_spirv(&vs, "draw", &fs, "paint").unwrap();
+        let copy = crate::triangle::sampled::program().unwrap();
+        let mut maps = map();
+        maps[0].size = 16384;
+        maps[2].size = 16384;
+        maps[4].size += 128;
+        let source = Mapping {
+            handle: 6,
+            gpu_va: 0x07000000,
+            generation: 6,
+            reservation: 6,
+            size: 168,
+            ..maps[0]
+        };
+        let texture = TextureInfo::probe(Mapping {
+            handle: 7,
+            gpu_va: 0x08000000,
+            generation: 7,
+            reservation: 7,
+            ..maps[0]
+        });
+        for keep in [true, false] {
+            let mut draws = vec![];
+            if keep {
+                draws.extend(crate::triangle::sampled::quad(&copy));
+            }
+            let first = draws.len();
+            draws.extend(
+                [BatchDraw {
+                    triangle: INPUT,
+                    program: &p,
+                    uniforms: &[],
+                }; 2],
+            );
+            let mut plan = Plan::new(&draws).unwrap();
+            plan.order = StoreOrder::Bgra;
+            plan.output_offset = 128;
+            plan.textures[..first].fill(Some(texture));
+            plan.stream = Some(Stream::new(source, maps[4], 60, 20, 6, keep).unwrap());
+            let mut packet = plan.encode(BASE, 0x809).unwrap();
+            let (s, js1, js0) = plan.graph(&packet, maps).unwrap();
+            let vt = s.check(&js1).unwrap();
+            let frag = s.check(&js0).unwrap();
+            assert_eq!(
+                vt.handles(),
+                if keep {
+                    &[1, 3, 4, 6, 7][..]
+                } else {
+                    &[1, 3, 4, 6]
+                }
+            );
+            assert_eq!(
+                frag.handles(),
+                if keep {
+                    &[1, 2, 3, 4, 5, 7][..]
+                } else {
+                    &[1, 2, 3, 4, 5]
+                }
+            );
+            assert_eq!(ptr(&packet.fragment, 224), BASE.target + 128);
+            for (i, prefix) in packet.draws.iter().take(first).enumerate() {
+                assert_eq!(
+                    ptr(prefix, 768),
+                    BASE.geometry + (i * GEOMETRY_BYTES + 961) as u64
+                );
+            }
+            for (k, (base, skip, size)) in [(0x07000001, 60, 108), (0x07000041, 56, 104)]
+                .into_iter()
+                .enumerate()
+            {
+                let g = &packet.draws[first + k];
+                assert_eq!(ptr(g, 768), base);
+                assert_eq!(ptr(g, 776), size << 32 | 20);
+                assert_eq!(ptr(g, 832), skip << 32 | 0x2bc04200);
+                assert_eq!(ptr(g, 456) >> 32, 0x20001);
+                assert!(g[960..1008].iter().all(|&v| v == 0));
+                let tiler = JobHeader::decode(&g[192..]).unwrap();
+                let v = (first + k) as u16 * 2;
+                assert_eq!(tiler.dependencies, [v + 1, v]);
+            }
+            for at in [136, 460, 768, 776, 780, 784, 799, 832, 836] {
+                packet.draws[first + 1][at] ^= 64;
+                assert!(
+                    !plan
+                        .graph(&packet, maps)
+                        .is_ok_and(|(s, v, f)| s.check(&v).is_ok() && s.check(&f).is_ok()),
+                    "field {at}"
+                );
+                packet.draws[first + 1][at] ^= 64;
+            }
+            plan.stream = Some(Stream::new(source, maps[4], 60, 20, 3, keep).unwrap());
             assert!(plan.encode(BASE, 0x809).is_err());
         }
     }

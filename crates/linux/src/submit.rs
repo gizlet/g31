@@ -223,12 +223,55 @@ impl Drop for Permit {
     }
 }
 
+pub(super) enum ImageUse<'a> {
+    None,
+    Transfer(&'a Buffer, Option<&'a Buffer>),
+    Vertex(&'a Buffer),
+    Target(&'a mut Option<crate::ImageWrite>),
+}
+
+#[derive(Default)]
+struct Leases {
+    _read: Option<crate::ImageRead>,
+    write: Option<crate::ImageWrite>,
+}
+
+impl ImageUse<'_> {
+    fn reserve(self) -> io::Result<Leases> {
+        let mut leases = Leases::default();
+        match self {
+            Self::None => (),
+            Self::Vertex(src) => leases._read = Some(src.image_read()?),
+            Self::Transfer(dst, src) => {
+                leases._read = src.map(Buffer::image_read).transpose()?;
+                leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::Target(reservation) => {
+                leases.write = Some(
+                    reservation
+                        .take()
+                        .ok_or(invalid("missing image reservation"))?,
+                );
+            }
+        }
+        Ok(leases)
+    }
+}
+
+impl Leases {
+    fn release(self, valid: bool) {
+        if valid && let Some(write) = self.write {
+            write.complete();
+        }
+    }
+}
+
 struct Pending {
     _permit: Permit,
     fence: Fence,
     deps: Vec<Fence>,
     buffers: Vec<Buffer>,
-    transfer: Option<(crate::ImageWrite, Option<crate::ImageRead>)>,
+    leases: Leases,
     file: Option<OwnedFd>,
     observed: Status,
     export_attempts: u8,
@@ -291,15 +334,11 @@ impl Pending {
         if result == Status::Active {
             return false;
         }
-        // Release each transfer's image leases before waking the client.
+        // Release each job's image leases before waking the client.
         // The next queue item may immediately reuse either BO. A failed
         // write must remain invalid, even if its client fence was dropped.
-        if let Some((write, _read)) = self.transfer.take()
-            && result == Status::Success
-            && self.fence.status() == Status::Active
-        {
-            write.complete();
-        }
+        let leases = std::mem::take(&mut self.leases);
+        leases.release(result == Status::Success && self.fence.status() == Status::Active);
         self.fence.finish(result);
         true
     }
@@ -510,7 +549,7 @@ impl Device {
             fence: fence.clone(),
             deps: vec![],
             buffers: vec![],
-            transfer: None,
+            leases: Leases::default(),
             file: Some(fd.try_clone_to_owned()?),
             observed: Status::Active,
             export_attempts: 0,
@@ -528,7 +567,7 @@ impl Device {
         inputs: &[&Fence],
         stage: Stage,
     ) -> io::Result<Fence> {
-        self.submit_inner(chain, bos, inputs, stage, None)
+        self.submit_inner(chain, bos, inputs, stage, ImageUse::None)
     }
 
     pub(super) fn submit_transfer(
@@ -548,17 +587,17 @@ impl Device {
             &bos[..3 + usize::from(src.is_some())],
             inputs,
             Stage::VertexTiler,
-            Some((dst, src)),
+            ImageUse::Transfer(dst, src),
         )
     }
 
-    fn submit_inner(
+    pub(super) fn submit_inner(
         &self,
         chain: &CheckedChain<'_>,
         bos: &[&Buffer],
         inputs: &[&Fence],
         stage: Stage,
-        transfer: Option<(&Buffer, Option<&Buffer>)>,
+        usage: ImageUse<'_>,
     ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
@@ -593,7 +632,7 @@ impl Device {
             fence: fence.clone(),
             deps: inputs.iter().map(|d| (*d).clone()).collect(),
             buffers,
-            transfer: None,
+            leases: Leases::default(),
             file: None,
             observed: Status::Active,
             export_attempts: 0,
@@ -629,16 +668,11 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        if let Some((dst, src)) = transfer {
-            let read = src.map(Buffer::image_read).transpose()?;
-            pending.transfer = Some((dst.begin_image_write(None)?, read));
-        }
+        pending.leases = usage.reserve()?;
         memory::memory_barrier();
         if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
             // The ioctl did not accept a job. No write can be pending.
-            if let Some((write, _read)) = pending.transfer.take() {
-                write.complete();
-            }
+            std::mem::take(&mut pending.leases).release(true);
             return Err(error);
         }
         drop(locks);
@@ -801,7 +835,7 @@ mod faults {
             fence,
             deps,
             buffers: vec![Buffer::retirement_fixture(device)],
-            transfer: None,
+            leases: Leases::default(),
             file: None,
             observed: Status::Active,
             export_attempts: 0,
@@ -837,10 +871,7 @@ mod faults {
             let dst = job.buffers[0].clone();
             let upload = Buffer::retirement_fixture(&d);
             let lifetime = Arc::downgrade(&upload.0);
-            job.transfer = Some((
-                dst.begin_image_write(None).unwrap(),
-                Some(upload.image_read().unwrap()),
-            ));
+            job.leases = ImageUse::Transfer(&dst, Some(&upload)).reserve().unwrap();
             job.buffers.push(upload);
             assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
             assert!(lifetime.upgrade().is_some());
@@ -861,13 +892,37 @@ mod faults {
         let d = fixture();
         let mut job = pending(&d, vec![]);
         let dst = job.buffers[0].clone();
-        job.transfer = Some((dst.begin_image_write(None).unwrap(), None));
+        job.leases = ImageUse::Transfer(&dst, None).reserve().unwrap();
         d.0.lost.store(true, Ordering::Release);
         assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
         assert_eq!(job.fence.status(), Status::Failed(libc::ENODEV));
         assert!(dst.image_read().is_err());
         assert!(job.advance_with(export, |_| Ok(Status::Success), ready));
         assert!(dst.image_failed());
+    }
+
+    #[test]
+    fn vertex_storage_and_color_publish_on_independent_job_retirement() {
+        for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
+            let d = fixture();
+            let mut vt = pending(&d, vec![]);
+            let mut fs = pending(&d, vec![vt.fence.clone()]);
+            let target = fs.buffers[0].clone();
+            let mut reservation = Some(target.begin_image_write(None).unwrap());
+            vt.leases = ImageUse::Vertex(&vt.buffers[0]).reserve().unwrap();
+            fs.leases = ImageUse::Target(&mut reservation).reserve().unwrap();
+            assert!(reservation.is_none());
+            assert!(ImageUse::Target(&mut reservation).reserve().is_err());
+            assert!(!fs.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(vt.buffers[0].begin_image_write(None).is_err());
+            assert!(target.image_read().is_err());
+            assert!(vt.advance_with(export, |_| Ok(result), ready));
+            vt.buffers[0].begin_image_write(None).unwrap().complete();
+            assert!(target.image_read().is_err());
+            assert!(fs.advance_with(export, |_| unreachable!(), ready));
+            assert_eq!(fs.fence.status(), result);
+            assert_eq!(target.image_failed(), result != Status::Success);
+        }
     }
 
     #[test]

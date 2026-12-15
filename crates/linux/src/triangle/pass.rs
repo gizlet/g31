@@ -66,7 +66,7 @@ fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
 }
 
 impl ColorAttachment<'_> {
-    fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
+    pub(super) fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
         if self.buffer.file_id() != device.id()
             || self.buffer.is_heap()
             || !offset.is_multiple_of(64)
@@ -254,6 +254,23 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_inner(dst, offset, load, ops, depth, inputs, None)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "A direct GPU vertex stream adds a write reservation to the existing render pass"
+    )]
+    pub(super) fn render_pass_inner(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        external: Option<super::vertices::External<'_>>,
+    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
@@ -269,7 +286,7 @@ impl Device {
             ColorLoad::Clear(c) => c,
             _ => [0; 4],
         };
-        if count == 0 && depth.is_none() && offset == 0 {
+        if count == 0 && depth.is_none() && offset == 0 && external.is_none() {
             let mut bytes = initial;
             if dst.bgra {
                 bytes.swap(0, 2);
@@ -377,7 +394,8 @@ impl Device {
             }
         }
         if draws.is_empty() {
-            // Depth-only initialization still needs a complete frame shape.
+            // Depth initialization and reserved clear-only submissions need
+            // a full frame. Only the native attachment clear writes color.
             draws.extend(quad(
                 dst,
                 initial,
@@ -390,8 +408,16 @@ impl Device {
                 },
             ));
         }
-        self.submit_raster_at(&draws, dst.buffer, offset, dst.bgra, depth, dependencies)
-            .map(|batch| batch.finish)
+        self.submit_raster_at(
+            &draws,
+            dst.buffer,
+            offset,
+            dst.bgra,
+            depth,
+            dependencies,
+            external,
+        )
+        .map(|batch| batch.finish)
     }
 }
 

@@ -7,6 +7,7 @@ mod mixed;
 pub(super) mod pass;
 pub(super) mod raster;
 mod sampled;
+pub(super) mod vertices;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
     CLEAR_BYTES, JobHeader, JobType,
@@ -41,6 +42,7 @@ fn graph(
         code_offset: 0,
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
+        fetch: None,
     };
     batch_graph(mappings, &[data], &image.fragment, 0, output_bytes, None)
 }
@@ -51,6 +53,7 @@ struct Record<'a> {
     code_offset: u64,
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
+    fetch: Option<vertices::Fetch>,
 }
 
 /// Validate all indirect fetches against the linked shader, independent
@@ -227,7 +230,21 @@ fn batch_graph(
             800
         };
         let table_range = geo(table as u64, 16 * (streams + 2) as u64);
-        let (input_table, vertices, attribute_count) = vertex_layout(g, program)?;
+        let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.fetch {
+            if [a, b, c, d, e].contains(&fetch.mapping.bo())
+                || depth.is_some()
+                || record.texture.is_some()
+            {
+                return Err(invalid("external vertex storage overlaps draw resources"));
+            }
+            vertices::validate_shader(program.ok_or(invalid("missing external vertex program"))?)?;
+            fetch.validate(g)?;
+            let bo = space.insert(fetch.mapping).map_err(io::Error::other)?;
+            (832, Address::new(bo, fetch.start, fetch.size), 1)
+        } else {
+            let (table, at, count) = vertex_layout(g, program)?;
+            (table, geo(at, 48 * count), count)
+        };
         let push = |linked: usize, old: u64| {
             if program.is_some() {
                 geo(linked as u64, 256)
@@ -338,11 +355,7 @@ fn batch_graph(
         {
             return Err(invalid("invalid position or varying buffer table"));
         }
-        first.reference(
-            geo(768, 32),
-            geo(vertices, 48 * attribute_count),
-            ptr(g, 768) & !63,
-        );
+        first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
         first.reference(table_range, positions, ptr(g, table) & !63);
         if has_fs_data {
             first.reference(tiler, fs_push, ptr(g, 368));

@@ -23,6 +23,7 @@ pub use triangle::input::{
 };
 pub use triangle::pass::{ColorAttachment, ColorLoad, RectClear, RenderOp};
 pub use triangle::raster::{DepthStencil, RasterDraw, SampledImage};
+pub use triangle::vertices::VertexBatch;
 
 use std::{
     fs::File,
