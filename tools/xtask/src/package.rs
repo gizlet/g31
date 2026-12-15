@@ -364,6 +364,7 @@ pub fn gles_reference() -> Result<()> {
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wpedantic",
             "-Idist/sdk/include",
             "-Ldist/sdk/lib",
         ])

@@ -46,6 +46,53 @@ fn new_edge_connects_exit_to_entry_and_empty_slots_are_far_culled() {
     }
 }
 #[test]
+fn all_six_canonical_planes_generate_their_complete_boundary_in_both_windings() {
+    // Match the positions of the public 64x64 GL program. In particular
+    // these expectations do not depend on llvmpipe generating a cut edge.
+    for face in 0..6 {
+        let sign = if face % 2 == 0 { -1. } else { 1. };
+        let (a, b, c) = match face / 2 {
+            0 => (
+                [0., -0.734375, 0., 1.],
+                [0., 0.765625, 0., 1.],
+                [sign * 2., 0.015625, 0., 1.],
+            ),
+            1 => (
+                [-0.734375, 0., 0., 1.],
+                [0.765625, 0., 0., 1.],
+                [0.015625, sign * 2., 0., 1.],
+            ),
+            _ => (
+                [-0.734375, -0.734375, 0., 1.],
+                [0.765625, -0.734375, 0., 1.],
+                [0.015625, 0.765625, sign * 2., 1.],
+            ),
+        };
+        for [a, b] in [[a, b], [b, a]] {
+            let midpoint = |p: P| -> P { std::array::from_fn(|i| (p[i] + c[i]) * 0.5) };
+            let (exit, entry) = (midpoint(b), midpoint(a));
+            let edges = run(false, [a, b, c], Params::default());
+            let points = run(true, [a, b, c], Params::default());
+            assert_eq!(edges[0], [a, b]);
+            assert_eq!(edges[1], [b, exit]);
+            assert_eq!(edges[2], [entry, a]);
+            for (i, edge) in edges.iter().enumerate().skip(3) {
+                assert_eq!(
+                    *edge,
+                    if i == 3 + face {
+                        [exit, entry]
+                    } else {
+                        [DEAD; 2]
+                    }
+                );
+            }
+            for (point, edge) in points.iter().zip(&edges) {
+                assert_eq!(point, &[edge[0]]);
+            }
+        }
+    }
+}
+#[test]
 fn shared_diagonal_does_not_add_an_edge_or_a_point_after_clipping() {
     for points in [false, true] {
         let params = Params {

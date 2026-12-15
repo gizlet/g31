@@ -315,6 +315,9 @@ points, shared edges, culling, primitive IDs, depth, query counts and
 guarded feedback bytes. In reference mode the test logs when llvmpipe
 omits an entire edge introduced by a canonical plane. Partial omissions
 and missing user-plane edges fail. The board path requires every edge.
+The [decoded program tests](../crates/compiler/tests/boundary.rs) also
+require the correct endpoints and direction on all six canonical planes
+for both windings.
 An [independent double-precision clipper](../crates/compiler/tests/polygon_oracle.rs)
 checks the decoded v7 instructions. Device execution, sample coverage
 and precision remain unverified.

@@ -259,7 +259,7 @@ static void clip(const struct scene *s, bool active)
  * boundary. This llvmpipe build can omit the new canonical-plane line as
  * a unit. Require all original edges and all user cut edges in both modes,
  * and never accept a partial or discolored line. The board must show all
- * four canonical boundaries too. */
+ * six canonical boundaries too. */
 static bool boundary(const struct scene *s, Image image, const char *plane, int x, int y,
                      int dx, int dy, int n)
 {
@@ -270,6 +270,8 @@ static bool boundary(const struct scene *s, Image image, const char *plane, int 
         TEST(pixel(image, u, v, want));
         if (dy) {
             TEST(pixel(image, u < SIDE/2 ? 0 : SIDE-1, v, want));
+        } else if (v == 1 || v == SIDE-2) {
+            TEST(pixel(image, u, v == 1 ? 0 : SIDE-1, want));
         } else {
             TEST(pixel(image, u, v-1, want));
             TEST(pixel(image, u, v+1, want));
@@ -294,7 +296,7 @@ static bool clipping(const struct scene *s)
         /* Each case removes the red provoking corner. Clipping creates
          * a horizontal edge at y=32.5 between x=20.5 and x=44.5. */
         glClear(GL_COLOR_BUFFER_BIT);
-        TEST(draw(s, v, 3, 5.f));
+        TEST(draw(s, (const Corner *)v, 3, 5.f));
         TEST(read_image(image));
         TEST(boundary(s, image, k == 2 ? NULL : k ? "far" : "near", 25, 32, 1, 0, 15));
         TEST(pixel(image, 16, 24, RED));
@@ -325,6 +327,24 @@ static bool clipping(const struct scene *s)
         for (int y = 26; y <= 38; ++y) {
             TEST(pixel(image, right ? 55 : 8, y, BLUE));
         }
+    }
+    /* Rotate the same geometry to exercise top and bottom clipping.
+     * Keep the unused user plane strictly positive for the top case. */
+    glUniform1f(s->limit, 3.f);
+    for (int top = 0; top <= 1; ++top) {
+        const Corner v[] = {
+            {-0.734375f,0.f,0.f,0.f}, {0.765625f,0.f,0.f,0.f},
+            {0.015625f,top ? 2.f : -2.f,0.f,1.f}
+        };
+        glClear(GL_COLOR_BUFFER_BIT);
+        TEST(draw(s, v, 3, 5.f));
+        TEST(read_image(image));
+        TEST(boundary(s, image, top ? "top" : "bottom", 26, top ? 62 : 1, 1, 0, 13));
+        TEST(pixel(image, 32, 32, RED));
+        TEST(pixel(image, 14, top ? 48 : 16, RED));
+        TEST(pixel(image, 50, top ? 48 : 16, RED));
+        for (int x = 26; x <= 38; ++x)
+            TEST(pixel(image, x, top ? 55 : 8, BLUE));
     }
     glLineWidth(3.f);
     clip(s, true);
@@ -501,7 +521,7 @@ static bool primitive_ids(struct scene *s)
             Image image;
             TEST(mode(modes[i]));
             glClear(GL_COLOR_BUFFER_BIT);
-            TEST(draw(s, v, 6, 5.f));
+            TEST(draw(s, (const Corner *)v, 6, 5.f));
             TEST(read_image(image));
             for (int id = 0; id < 2; ++id) {
                 enum color want = id ? RED : cull_first ? BLUE : GREEN;
