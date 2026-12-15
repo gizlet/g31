@@ -87,10 +87,37 @@ replacement, border channel defaults, forced filter selection on a
 one-level black and white image, sRGB decoding and alpha. Core tests use the application's
 shader sources to check linking and recording without a render file.
 Hardware filtering and render-to-texture results still need a board.
-Current limits include one sampled 2D input per shader, one color target,
-8-bit color readback and no multisampling. sRGB texture uploads do not
+Current limits include one sampled 2D input per shader, one color target
+and 8-bit color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
+
+## Multisample framebuffers
+
+RGBA8, depth24 and packed depth24/stencil8 renderbuffers support a
+four-sample storage mode. A positive minimum of up to four selects four
+samples. Ordinary storage reports zero. Color and depth/stencil sample
+counts must agree. A draw captures its sample mask and coverage settings.
+Masked clears and fullscreen restoration use their own state.
+
+The [four-sample pass](../crates/linux/src/triangle/pass/msaa.rs) stores
+four separate planes at a spacing of pitch times height. To resume a pass,
+the GPU snapshots each retained attachment and redraws one masked sample
+at a time. The [GL blit path](../crates/core/src/gl/framebuffer/blit.rs)
+can resolve the full color image to another allocation. A scissored
+resolve uses a private single-sample image, then writes only the surviving
+rectangle. Depth and stencil copies preserve the other channels of the
+packed storage. A depth or stencil reduction selects sample zero. EGL and
+GLX pin the default surfaces for the duration of each blit.
+
+The [PASS-03 application](../crates/egl/tests/msaa.c) resolves a sloped
+edge and a masked patch, continues drawing with retained depth and
+stencil, and resolves to a second texture with a protected border. It
+checks that the first result is unchanged and samples the results in
+order with blending. The software reference and host descriptor checks
+cannot establish correct hardware sample positions, coverage, depth
+restoration or throughput. Multisample texture objects, per-sample
+shading, multiple draw buffers and alpha-to-one remain unsupported.
 
 ## GLES compute
 

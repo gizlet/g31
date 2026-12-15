@@ -134,7 +134,7 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
-      - name: Check GL and GLES samplers, pixel packing and compute on llvmpipe
+      - name: Check GL and GLES sampling, pixel transfers, multisample resolves and compute on llvmpipe
         run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx
