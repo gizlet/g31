@@ -44,6 +44,16 @@ pub const COMPUTE_UNIFORMS: u64 = 1 << 25;
 pub const COMPUTE_ADDRESS: u64 = 1 << 26;
 pub const COMPUTE_VISIBILITY: u64 = 1 << 27;
 pub const COMPUTE_SUBGROUP: u64 = 1 << 28;
+pub const COMPUTE_BALLOT: u64 = 1 << 29;
+pub const BALLOT_FEATURES: u64 = SUBGROUP_FEATURES | COMPUTE_BALLOT;
+/// Per-program feature requirements, independent of the ABI negotiation bits.
+pub const BALLOT_DYNAMIC: u32 = 1;
+pub const BALLOT_EXTENDED: u32 = 2;
+pub const BALLOT_INT8: u32 = 4;
+pub const BALLOT_INT16: u32 = 8;
+pub const BALLOT_FLOAT16: u32 = 16;
+pub const BALLOT_INT64: u32 = 32;
+pub const BALLOT_MAINTENANCE4: u32 = 64;
 pub const SUBGROUP_FEATURES: u64 = VISIBILITY_FEATURES | COMPUTE_SUBGROUP;
 pub const SUBGROUP_SIZE: u32 = 4;
 pub const SUBGROUP_STRIDE: u64 = 32;
@@ -385,7 +395,58 @@ pub struct ComputeSubgroup {
     pub submit_subgroup: unsafe extern "C" fn(Handle, Handle, Handle, u64, u32, u64) -> Handle,
 }
 
+/// Verified layout of a broadcast program. Stride includes guard words
+/// that the shader must leave untouched. The caller enables all requirements
+/// on its logical device before using the returned executable.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BallotInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+    pub stride: u32,
+    pub push_bytes: u32,
+    pub requires: u32,
+    /// Bit i is set when push word i is statically read.
+    pub push_mask: u32,
+    /// Every member in the declared block, including dead members.
+    pub declared_push_mask: u32,
+}
+
+#[repr(C)]
+pub struct ComputeBallot {
+    pub base: ComputeSubgroup,
+    pub compile_ballot: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut BallotInfo,
+    ) -> Handle,
+    pub destroy_ballot: unsafe extern "C" fn(Handle),
+    pub submit_ballot:
+        unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The root advertises this extension only for a complete, immutable
+    /// table whose lifetime covers the root. Negotiate before extending.
+    pub unsafe fn compute_ballot(&self) -> Option<&ComputeBallot> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, BALLOT_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeBallot>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The feature bits must describe a stable repr(C) table for the
     /// lifetime of this API. Do not inspect the tail before negotiation.
@@ -608,6 +669,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
         assert_eq!(size_of::<ComputeAddress>(), 128);
+        assert_eq!(size_of::<BallotInfo>(), 32);
+        assert_eq!(std::mem::offset_of!(BallotInfo, declared_push_mask), 28);
+        assert_eq!(std::mem::offset_of!(BallotInfo, push_mask), 24);
+        assert_eq!(size_of::<ComputeBallot>(), 200);
+        assert_eq!(std::mem::offset_of!(ComputeBallot, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeBallot, compile_ballot), 176);
+        assert_eq!(std::mem::offset_of!(ComputeBallot, destroy_ballot), 184);
+        assert_eq!(std::mem::offset_of!(ComputeBallot, submit_ballot), 192);
         assert_eq!(size_of::<SubgroupInfo>(), 12);
         assert_eq!(size_of::<ComputeSubgroup>(), 176);
         assert_eq!(std::mem::offset_of!(ComputeSubgroup, base), 0);
