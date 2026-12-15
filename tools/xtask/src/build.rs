@@ -184,6 +184,7 @@ fn cargo(target: &Path) -> Result<Command> {
     Ok(c)
 }
 pub fn build(target: &Path) -> Result<PathBuf> {
+    let source = crate::package::source_id()?;
     fs::create_dir_all(target)?;
     let target = target.canonicalize()?;
     let staged = target.join("g31");
@@ -203,6 +204,7 @@ pub fn build(target: &Path) -> Result<PathBuf> {
     }
     run(&mut c)?;
     let mut table = serde_json::Map::new();
+    table.insert("source".into(), json!(source));
     for (name, soname, exports) in LIBS {
         let dst = staged.join(soname);
         if name != "core" {
@@ -226,6 +228,10 @@ pub fn build(target: &Path) -> Result<PathBuf> {
             .arg("-l:libg31_core.so.1"))?;
         run(Command::new(path).env("LD_LIBRARY_PATH", &staged))?;
     }
+    ensure!(
+        source == crate::package::source_id()?,
+        "driver sources changed during build"
+    );
     fs::write(commit, serde_json::to_vec_pretty(&table)?)?;
     Ok(staged)
 }

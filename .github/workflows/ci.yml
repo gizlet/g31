@@ -64,9 +64,9 @@ jobs:
         run: |
           test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = aarch64
-          if ! command -v cc || ! command -v xz || ! command -v objcopy; then
+          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! dpkg-query -W libvulkan1; then
             sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends build-essential xz-utils
+            sudo apt-get install -y --no-install-recommends build-essential xz-utils libvulkan1
           fi
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -74,6 +74,23 @@ jobs:
           components: clippy,rustfmt
       - run: cargo fetch --locked
       - run: cargo xtask verify
+      - name: Compare two clean driver and package builds
+        run: cargo xtask reproduce
+      - name: Exercise the Linux Vulkan loader against staged files
+        env:
+          VK_DRIVER_FILES: ${{ github.workspace }}/dist/runtime/share/vulkan/icd.d/g31_icd.json
+          LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
+          VK_LOADER_LAYERS_DISABLE: '~implicit~'
+        run: cargo test --offline --locked -p g31-vulkan -- --ignored
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: g31-arm64-development
+          path: |
+            dist/*.tar
+            dist/graphics.json
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
 
   finish:
     needs: [start, package]
