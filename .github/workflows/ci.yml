@@ -83,6 +83,7 @@ jobs:
           packages=(gcc libc6-dev binutils xz-utils pkg-config libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth)
           if [ "$GITHUB_JOB" = package ]; then
             packages+=(mesa-vulkan-drivers vulkan-validationlayers libxcb-present0 libxcb-dri3-0 libxshmfence1 libwayland-client0)
+            packages+=(libegl-mesa0 libgl1-mesa-dri libgbm-dev libgles2)
           fi
           if ! command -v cc || ! command -v xz || ! command -v objcopy || ! command -v pkg-config || ! dpkg-query -W "${packages[@]}"; then
             sudo apt-get -o Acquire::Retries=3 update -q
@@ -103,6 +104,8 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
+      - name: Check GLES storage and indirect compute on CPU with llvmpipe
+        run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx
       - name: Check application event ownership during Present

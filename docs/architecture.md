@@ -13,7 +13,7 @@ library frees a handle. See [C ABI](../abi/include/g31_core.h) and
 | g31-weston-aarch64.tar | GLX vendor for the same build and notices |
 | g31-sdk-aarch64.tar | Public Linux C headers, GNU ld inputs, pkg-config metadata, application examples and separate driver ABI checks |
 | g31-symbols-aarch64.tar | Separate debug files indexed by GNU build ID |
-| g31-fixtures-aarch64.tar | The standalone board probe, loader probe sources and notices |
+| g31-fixtures-aarch64.tar | The standalone board probe, loader and compute probe sources, test shaders and notices |
 
 Use the SHA-256 of graphics.json to select one generation. The manifest
 names each archive and its members. The SDK's private check.c and g31
@@ -25,8 +25,8 @@ Implementation and test modules serve different parts of the pipeline.
 1. [Compiler](../crates/compiler/src/lib.rs) parses a limited set of GLSL ES,
    desktop GLSL and SPIR-V. Typed SSA is lowered to Bifrost instructions.
    Unsupported types, register pressure and incompatible stages produce
-   diagnostics. Only the scalar compute and simple linked graphics subsets
-   have host fixtures.
+   diagnostics. Host fixtures cover scalar and indexed compute kernels
+   and a subset of linked graphics programs.
 2. [Execution](../crates/execution/src/lib.rs) models versioned updates,
    per-submission bindings, ordering, timelines, binary synchronization and
    in-flight resource ownership. Each [job chain](../crates/execution/src/chain.rs)
@@ -46,6 +46,38 @@ Implementation and test modules serve different parts of the pipeline.
    SPIR-V modules are lowered directly to graphics SSA and Bifrost clauses.
    Normal enumeration exposes no physical devices. The opt-in diagnostic
    device reports API version zero.
+
+## GLES compute
+
+The [compute linker](../crates/core/src/gl/compute.rs) accepts a single
+GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
+explicit location gaps. One std430 output block can select one of eight
+binding points. Its member holds a single 32-bit float or uint, or a
+trailing array of those scalars indexed by `gl_GlobalInvocationID.x`.
+The indexed path supports 1–64 invocations per group and up to 65,535
+groups along X. Y and Z must both be one for nonempty work. The scalar
+path writes one word. Arbitrary indexing, storage reads, shader images,
+shared memory and shader-side barriers remain unsupported.
+
+Direct and indirect dispatch share range and mapping checks. Each job
+owns its GPU output until completion. The [buffer store](../crates/core/src/gl/vertex/storage.rs)
+tracks written intervals across sharing, rebinding and deletion. A CPU
+read, indirect command or vertex read waits for earlier writes covering
+the requested bytes. EGL drains preceding work before publishing a fence
+or completing a client wait. The private `G31_GL_COMPUTE` feature guards
+the appended GL completion callback. Older GL table prefixes keep their
+offsets. No change to advertised API versions follows from this feature.
+
+The [application test](../crates/egl/tests/compute.c) uses public EGL and
+GLES calls to query the linked resources, dispatch three and five groups,
+then check all 824 output words and 198 neighboring guard words. The
+software run logs Mesa's block size and stage-reference flags separately.
+It accepts 16-byte padded blocks and a missing compute flag for anonymous
+blocks only on the reference driver. The diagnostic G31 path expects a
+four-byte minimum block and active compute references. It requires an
+explicit render node, the packaged vendor manifest and diagnostic mode.
+No board runs as part of the CPU check. A separate ABI test rejects a
+nonempty submission on a G31 context without a render file.
 
 ## Integration status
 

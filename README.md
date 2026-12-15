@@ -51,6 +51,7 @@ and compares the complete checksum list before retaining the artifacts.
 ```console
 cargo xtask probe-sdk
 cargo xtask probe-egl
+cargo xtask probe-gles-reference
 cargo xtask probe-glx
 VK_DRIVER_FILES="$PWD/dist/runtime/share/vulkan/icd.d/g31_icd.json" \
   LD_LIBRARY_PATH="$PWD/dist/runtime/lib" VK_LOADER_LAYERS_DISABLE='~implicit~' \
@@ -61,6 +62,13 @@ The EGL test checks client dispatch and actual library paths. GLX uses
 two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
+
+The [GLES compute probe](docs/architecture.md#gles-compute) builds an
+application from the staged fixtures and SDK. It exercises the three
+packaged shaders on Mesa llvmpipe through system GLVND, using Mesa EGL,
+its software DRI driver and the system GBM library. The ARM64 build job
+runs this check. Set `G31_TEST_GLES_REFERENCE=1` to include it in local
+`cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 loads the driver through a test recorder and checks the same draw workload

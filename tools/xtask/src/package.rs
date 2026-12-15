@@ -188,6 +188,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
     sdk::install(root)?;
     for (source, name) in [
         ("crates/egl/tests/board.c", "egl-board.c"),
+        ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -195,6 +196,13 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("abi/egl_loader.c", "egl-loader.c"),
     ] {
         put(root, &format!("fixtures/src/{name}"), fs::read(source)?)?;
+    }
+    for input in COMPUTE_INPUTS {
+        put(
+            root,
+            &format!("fixtures/src/{input}"),
+            fs::read(format!("crates/compiler/tests/shaders/{input}"))?,
+        )?;
     }
     let parts = ["runtime", "weston", "sdk", "fixtures", "symbols"];
     let mut manifest = BTreeMap::new();
@@ -314,6 +322,48 @@ fn matches_existing(out: &Path) -> Result<bool> {
     Ok(LIBS
         .iter()
         .all(|(_, soname, _)| libraries.contains_key(*soname)))
+}
+
+const COMPUTE_INPUTS: [&str; 3] = [
+    "indexed-es.comp",
+    "indexed-fma-es.comp",
+    "indexed-local-es.comp",
+];
+
+/// Build from the actual development package. Keep the system software
+/// vendor separate from the staged libraries and from any device evidence.
+pub fn gles_reference() -> Result<()> {
+    ensure!(build::native(), "the GLES reference requires Linux AArch64");
+    crate::verdict::verify_package(Path::new("dist/graphics.json"))?;
+    let inputs = Path::new("dist/fixtures/src").canonicalize()?;
+    let dir = Path::new("target/gles-reference");
+    fs::create_dir_all(dir)?;
+    let app = dir.join("compute");
+    run(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Idist/sdk/include",
+            "-Ldist/sdk/lib",
+        ])
+        .arg(inputs.join("egl-compute.c"))
+        .args(["-lEGL", "-lGLESv2", "-lgbm", "-o"])
+        .arg(&app))?;
+    run(Command::new("timeout")
+        .arg("60")
+        .arg(app)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .env_remove("G31_DIAGNOSTIC")
+        .env("GALLIUM_DRIVER", "llvmpipe")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .env("EGL_PLATFORM", "surfaceless")
+        .env("LP_NUM_THREADS", "2")
+        .env("MESA_SHADER_CACHE_DISABLE", "true")
+        .arg("--reference")
+        .args(COMPUTE_INPUTS.map(|s| inputs.join(s))))
 }
 
 /// Verify both levels of the manifest using only the shipped tar archives.
