@@ -23,6 +23,8 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) memory_model: bool,
+    pub(super) device_scope: bool,
     pub(super) address: bool,
     pub(super) inline: bool,
     pub(super) inline_update: bool,
@@ -42,6 +44,8 @@ pub(super) struct Enabled {
 impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
+            "vulkanMemoryModel" => Some(&mut self.memory_model),
+            "vulkanMemoryModelDeviceScope" => Some(&mut self.device_scope),
             "bufferDeviceAddress" => Some(&mut self.address),
             "inlineUniformBlock" => Some(&mut self.inline),
             "descriptorBindingInlineUniformBlockUpdateAfterBind" => Some(&mut self.inline_update),
@@ -224,6 +228,8 @@ mod tests {
                     data.payload[i] = vk::TRUE;
                     let mut expected = Enabled::default();
                     match *field {
+                        "vulkanMemoryModel" => expected.memory_model = true,
+                        "vulkanMemoryModelDeviceScope" => expected.device_scope = true,
                         "bufferDeviceAddress" => expected.address = true,
                         "inlineUniformBlock" => expected.inline = true,
                         "descriptorBindingInlineUniformBlockUpdateAfterBind" => {

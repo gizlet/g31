@@ -183,6 +183,28 @@ impl Drop for Work<'_> {
 }
 
 pub(super) fn exercise(d: &ash::Device, coherent: u32, recorder: bool) {
+    run(
+        d,
+        coherent,
+        recorder,
+        [DIRECT_SHADER, PUBLISH_SHADER, INDIRECT_SHADER],
+    );
+}
+
+pub(super) fn vulkan(d: &ash::Device, coherent: u32, recorder: bool) {
+    run(
+        d,
+        coherent,
+        recorder,
+        [
+            include_bytes!("../../../../compiler/tests/shaders/address-vmm-direct.spv"),
+            include_bytes!("../../../../compiler/tests/shaders/address-vmm-publish.spv"),
+            include_bytes!("../../../../compiler/tests/shaders/address-vmm-indirect.spv"),
+        ],
+    );
+}
+
+fn run(d: &ash::Device, coherent: u32, recorder: bool, shaders: [&[u8]; 3]) {
     let mut memory = Memory::new(d, coherent);
     let src = memory.add(1024, 256, true, None);
     let dst = memory.add(1024, 512, true, None);
@@ -195,9 +217,9 @@ pub(super) fn exercise(d: &ash::Device, coherent: u32, recorder: bool) {
     let pointers = [memory.address(src, 12), memory.address(dst, 28)];
     let pointer_table = memory.address(table, 40);
     let mut work = Work::new(d);
-    let direct = work.pipeline(DIRECT_SHADER, 24);
-    let publish = work.pipeline(PUBLISH_SHADER, 24);
-    let indirect = work.pipeline(INDIRECT_SHADER, 16);
+    let direct = work.pipeline(shaders[0], 24);
+    let publish = work.pipeline(shaders[1], 24);
+    let indirect = work.pipeline(shaders[2], 16);
     let mut expected = memory.initial(src);
     memory.write(&expected);
     work.begin();

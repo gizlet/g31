@@ -30,6 +30,7 @@ enum { G31_GRAPHICS_SAMPLED = 8388608 };
 enum { G31_GRAPHICS_REVISION = 16777216 };
 enum { G31_COMPUTE_UNIFORMS = 33554432 };
 enum { G31_COMPUTE_ADDRESS = 67108864 };
+enum { G31_COMPUTE_VISIBILITY = 134217728 };
 enum { G31_ADDRESS_PUBLISH = 1, G31_ADDRESS_DIRECT = 2, G31_ADDRESS_INDIRECT = 3 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
@@ -103,6 +104,22 @@ struct g31_compute_address {
     void (*destroy_address)(void *kernel);
     void *(*submit_address)(void *device, void *kernel, const uint8_t *push,
                             size_t bytes, uint32_t groups, void *const *bos, size_t count);
+};
+struct g31_visibility_info {
+    uint32_t set, binding, local_x, producer, device_scope;
+};
+/* Requires G31_COMPUTE_VISIBILITY and all preceding compute capabilities.
+ * A program handle is valid only for these callbacks. The writable buffer
+ * contains 16 bytes per global X lane. The producer takes 3 little-endian
+ * uint32_t values. The consumer takes no push bytes. */
+struct g31_compute_visibility {
+    struct g31_compute_address base;
+    void *(*compile_visibility)(const uint32_t *spirv, size_t words, const char *entry,
+                                const uint32_t *specs, size_t pairs, struct g31_visibility_info *info);
+    void (*destroy_visibility)(void *program);
+    void *(*submit_visibility)(void *device, void *program, const uint8_t *push,
+                               size_t bytes, void *bo, uint64_t offset,
+                               uint32_t groups, uint64_t range);
 };
 struct g31_pixel_request {
     int32_t rect[4];

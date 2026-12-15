@@ -42,6 +42,8 @@ pub const GRAPHICS_REVISION: u64 = 1 << 24;
 /// The compute subtable carries the uniform reflection and BO read tail.
 pub const COMPUTE_UNIFORMS: u64 = 1 << 25;
 pub const COMPUTE_ADDRESS: u64 = 1 << 26;
+pub const COMPUTE_VISIBILITY: u64 = 1 << 27;
+pub const VISIBILITY_FEATURES: u64 = ADDRESS_FEATURES | COMPUTE_VISIBILITY;
 pub const ADDRESS_FEATURES: u64 = COMPUTE | COMPUTE_1D | COMPUTE_UNIFORMS | COMPUTE_ADDRESS;
 pub const ADDRESS_PUBLISH: u32 = 1;
 pub const ADDRESS_DIRECT: u32 = 2;
@@ -328,7 +330,49 @@ pub struct ComputeAddress {
     pub submit_address:
         unsafe extern "C" fn(Handle, Handle, *const u8, usize, u32, *const Handle, usize) -> Handle,
 }
+/// Reflected contract for a pair of ordered device jobs. These tokens
+/// are separate from both scalar and physical-storage executables.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VisibilityInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+    pub producer: u32,
+    pub device_scope: u32,
+}
+#[repr(C)]
+pub struct ComputeVisibility {
+    pub base: ComputeAddress,
+    pub compile_visibility: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut VisibilityInfo,
+    ) -> Handle,
+    pub destroy_visibility: unsafe extern "C" fn(Handle),
+    pub submit_visibility:
+        unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
+}
 impl Api {
+    /// # Safety
+    /// The root table must honor its feature mask and return a stable
+    /// address for the extended compute table throughout its lifetime.
+    pub unsafe fn compute_visibility(&self) -> Option<&ComputeVisibility> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, VISIBILITY_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeVisibility>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
     /// # Safety
     /// The provider guarantees the negotiated prefix and immutable tail
     /// live as long as this API. No extended reference precedes negotiation.
@@ -519,6 +563,21 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
         assert_eq!(size_of::<ComputeAddress>(), 128);
+        assert_eq!(size_of::<VisibilityInfo>(), 20);
+        assert_eq!(size_of::<ComputeVisibility>(), 152);
+        assert_eq!(std::mem::offset_of!(ComputeVisibility, base), 0);
+        assert_eq!(
+            std::mem::offset_of!(ComputeVisibility, compile_visibility),
+            128
+        );
+        assert_eq!(
+            std::mem::offset_of!(ComputeVisibility, destroy_visibility),
+            136
+        );
+        assert_eq!(
+            std::mem::offset_of!(ComputeVisibility, submit_visibility),
+            144
+        );
         assert_eq!(size_of::<AddressInfo>(), 12);
         assert_eq!(std::mem::offset_of!(ComputeAddress, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeAddress, buffer_address), 96);

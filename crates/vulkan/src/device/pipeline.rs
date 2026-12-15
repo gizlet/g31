@@ -11,6 +11,8 @@ pub(super) mod creation;
 mod indexed;
 mod interface;
 mod uniforms;
+#[cfg(test)]
+mod visibility_tests;
 pub(super) use interface::needs_maintenance4;
 
 pub(super) const MAX_PUSH: usize = 62 * 4;
@@ -77,7 +79,14 @@ impl Kernel {
     fn required(&self, x: u32) -> std::result::Result<u64, Error> {
         match (self.indexed, x) {
             (false, 1) => Ok(4),
-            (true, 1..=65535) => Ok(u64::from(x) * u64::from(self.local_x) * 4),
+            (true, 1..=65535) => {
+                let stride = if matches!(self.program.profile, cache::Profile::Visibility(_)) {
+                    16
+                } else {
+                    4
+                };
+                Ok(u64::from(x) * u64::from(self.local_x) * stride)
+            }
             _ => Err(Error::InvalidRange),
         }
     }
@@ -207,7 +216,19 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if self.kernel.indexed {
+            if matches!(self.kernel.program.profile, cache::Profile::Visibility(_)) {
+                let ops = render.api.compute_visibility().ok_or(Error::DeviceLost)?;
+                (ops.submit_visibility)(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if self.kernel.indexed {
                 (self.kernel.ops.submit_1d)(
                     render.device,
                     self.kernel.program.raw,
@@ -373,11 +394,45 @@ unsafe fn compile(
         &specs,
     )?;
     let program = request.executable(key)?;
-    if let Some(info) = program.address {
+    if let cache::Profile::Address(info) = program.profile {
         let space = request.logical.addresses.as_ref().ok_or(UNSUPPORTED)?;
         return Ok(Pipeline::Address(address::Kernel::new(
             space, program, info, layout,
         )?));
+    }
+    if let cache::Profile::Visibility(info) = program.profile {
+        if request.logical.memory_model.is_none()
+            || info.device_scope != 0 && !request.logical.device_scope
+        {
+            return Err(UNSUPPORTED);
+        }
+        let set = info.set as usize;
+        let bytes = match info.producer {
+            0 => 0,
+            1 => 12,
+            _ => return Err(INVALID),
+        };
+        if !(1..=64).contains(&info.local_x)
+            || info.device_scope > 1
+            || layout.push < bytes
+            || layout
+                .sets
+                .get(set)
+                .is_none_or(|s| s.sampled || s.binding != Some(info.binding))
+        {
+            return Err(INVALID);
+        }
+        return Ok(Pipeline::Compute(Arc::new(Kernel {
+            program,
+            ops,
+            layout,
+            set,
+            bytes,
+            uniforms: Vec::new(),
+            buffer_words: 0,
+            local_x: info.local_x,
+            indexed: true,
+        })));
     }
     let raw = program.raw;
     let mut kernel = Kernel {

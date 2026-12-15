@@ -46,8 +46,14 @@ pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
     digest.finalize()[..16].try_into().unwrap()
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Profile {
+    Standard,
+    Address(g31_abi::AddressInfo),
+    Visibility(g31_abi::VisibilityInfo),
+}
 pub(super) struct Executable {
-    pub(super) address: Option<g31_abi::AddressInfo>,
+    pub(super) profile: Profile,
     pub(super) raw: Token,
     destroy: unsafe extern "C" fn(Token),
 }
@@ -68,12 +74,16 @@ struct Compiler {
     compute: &'static g31_abi::Compute,
     graphics: Option<&'static g31_abi::Graphics>,
     address: Option<&'static g31_abi::ComputeAddress>,
+    memory_model: Option<&'static g31_abi::ComputeVisibility>,
+    device_scope: bool,
     maintenance4: bool,
 }
 impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            memory_model: d.memory_model,
+            device_scope: d.device_scope,
             address: d.addresses.as_ref().map(|a| a.ops),
             graphics: d
                 .queue
@@ -88,6 +98,7 @@ impl Compiler {
 
 #[derive(PartialEq, Eq)]
 struct Stage {
+    requirements: Requirements,
     words: Vec<u32>,
     name: CString,
 }
@@ -103,6 +114,7 @@ impl Stage {
         data.try_reserve_exact(words.len()).map_err(|_| OOM)?;
         data.extend_from_slice(words);
         Ok(Self {
+            requirements: Requirements::parse(words),
             words: data,
             name: entry.to_owned(),
         })
@@ -110,35 +122,53 @@ impl Stage {
     fn bytes(&self) -> usize {
         self.words.len() * 4 + self.name.as_bytes().len() + 8
     }
-    fn physical(&self) -> bool {
-        // SPIR-V OpMemoryModel PhysicalStorageBuffer64. The compiler
-        // independently checks capabilities, memory model and data flow.
-        let mut rest = &self.words[5..];
-        while let Some(&tag) = rest.first() {
-            let n = (tag >> 16) as usize;
-            if n == 0 || n > rest.len() {
-                return false;
-            }
-            if tag & 0xffff == 14 {
-                return n == 3 && rest[1] == 5348;
-            }
-            rest = &rest[n..];
-        }
-        false
-    }
-    fn local_size_id(&self) -> bool {
-        let mut rest = &self.words[5..];
-        while let Some((&tag, args)) = rest.split_first() {
-            let n = (tag >> 16) as usize;
-            if n == 0 || n > rest.len() {
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Requirements {
+    physical: bool,
+    vulkan: bool,
+    device: bool,
+    local_size_id: bool,
+    atomic_add: bool,
+}
+
+impl Requirements {
+    fn parse(words: &[u32]) -> Self {
+        // Only classify features here. The compiler independently checks
+        // every type, memory operation, scope, instruction and operand.
+        let mut req = Requirements::default();
+        let mut code = &words[5..];
+        while let Some(&word) = code.first() {
+            let n = (word >> 16) as usize;
+            if n == 0 || n > code.len() {
                 break;
             }
-            if (tag & 0xffff) == 331 && n >= 3 && args[1] == 38 {
-                return true;
+            match (word & 0xffff, &code[1..n]) {
+                (17, [5345]) => req.vulkan = true,
+                (17, [5346]) => {
+                    req.vulkan = true;
+                    req.device = true;
+                }
+                (14, [address, model]) => {
+                    req.physical = *address == 5348;
+                    req.vulkan |= *model == 3;
+                }
+                (331, [_, 38, ..]) => req.local_size_id = true,
+                (234, _) => req.atomic_add = true, // OpAtomicIAdd
+                (54, _) if !req.vulkan || req.physical => break,
+                _ => (),
             }
-            rest = &rest[n..];
+            code = &code[n..];
         }
-        false
+        req
+    }
+
+    fn supported(&self, device: Compiler) -> bool {
+        (device.maintenance4 || !self.local_size_id)
+            && (device.address.is_some() || !self.physical)
+            && (device.memory_model.is_some() || !self.vulkan)
+            && (device.device_scope || !self.device)
     }
 }
 
@@ -179,12 +209,11 @@ impl Key {
     }
     fn supported(&self, device: Compiler) -> bool {
         match &*self.0 {
-            Input::Compute(s, _) => {
-                (device.maintenance4 || !s.local_size_id())
-                    && (device.address.is_some() || !s.physical())
-            }
+            Input::Compute(s, _) => s.requirements.supported(device),
             Input::Graphics(v, f) => {
-                device.maintenance4 || !pipeline::needs_maintenance4(&v.words, &f.words)
+                v.requirements.supported(device)
+                    && f.requirements.supported(device)
+                    && (device.maintenance4 || !pipeline::needs_maintenance4(&v.words, &f.words))
             }
         }
     }
@@ -193,7 +222,32 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
-                Input::Compute(s, specs) if s.physical() => {
+                Input::Compute(s, specs)
+                    if s.requirements.vulkan
+                        && !s.requirements.physical
+                        && s.requirements.atomic_add =>
+                {
+                    let ops = device.memory_model.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::VisibilityInfo::default();
+                    let raw = (ops.compile_visibility)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    let result = Executable {
+                        profile: Profile::Visibility(info),
+                        raw,
+                        destroy: ops.destroy_visibility,
+                    };
+                    if info.device_scope != 0 && !device.device_scope {
+                        return Err(UNSUPPORTED);
+                    }
+                    result
+                }
+                Input::Compute(s, specs) if s.requirements.physical => {
                     let ops = device.address.ok_or(UNSUPPORTED)?;
                     let mut info = g31_abi::AddressInfo::default();
                     let raw = (ops.compile_address)(
@@ -205,7 +259,7 @@ impl Key {
                         &mut info,
                     );
                     Executable {
-                        address: Some(info),
+                        profile: Profile::Address(info),
                         raw,
                         destroy: ops.destroy_address,
                     }
@@ -213,7 +267,7 @@ impl Key {
                 Input::Compute(s, specs) => {
                     let ops = device.compute;
                     Executable {
-                        address: None,
+                        profile: Profile::Standard,
                         raw: (ops.compile)(
                             s.words.as_ptr(),
                             s.words.len(),
@@ -227,7 +281,7 @@ impl Key {
                 Input::Graphics(v, f) => {
                     let ops = device.graphics.ok_or(UNSUPPORTED)?;
                     Executable {
-                        address: None,
+                        profile: Profile::Standard,
                         raw: (ops.compile)(
                             v.words.as_ptr(),
                             v.words.len(),

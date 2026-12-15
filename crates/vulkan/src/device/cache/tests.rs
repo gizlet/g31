@@ -189,7 +189,7 @@ fn merges_pin_programs_and_reject_foreign_sources_before_mutation() {
 fn fake() -> Arc<Executable> {
     unsafe extern "C" fn release(_: Token) {}
     Arc::new(Executable {
-        address: None,
+        profile: Profile::Standard,
         raw: ptr::dangling_mut(),
         destroy: release,
     })
@@ -242,6 +242,100 @@ fn prewarmed_inputs_cannot_bypass_device_enablement() {
         assert_eq!(d.get_pipeline_cache_data(c).unwrap().len(), blob::HEADER);
         d.destroy_pipeline_cache(c, None);
         d.destroy_device(None);
+    }
+}
+
+#[test]
+fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
+    macro_rules! spv {
+        ($module:literal) => {
+            include_bytes!(concat!(
+                "../../../../compiler/tests/shaders/",
+                $module,
+                ".spv"
+            ))
+        };
+    }
+    // SAFETY: the real core's immutable compiler tables outlive every program.
+    let compiler = unsafe {
+        let api = g31_abi::resolve(
+            g31_core::g31_get_api_v1,
+            g31_abi::VISIBILITY_FEATURES | g31_abi::GRAPHICS_TABLE_FEATURES,
+        )
+        .unwrap();
+        Compiler {
+            compute: &*(api.compute)(),
+            graphics: Some(&*(api.graphics)()),
+            address: api.compute_address(),
+            memory_model: api.compute_visibility(),
+            device_scope: false,
+            maintenance4: true,
+        }
+    };
+    let disabled = Compiler {
+        memory_model: None,
+        ..compiler
+    };
+    let without_address = Compiler {
+        address: None,
+        ..compiler
+    };
+    let vertex = words(spv!("vmm-vulkan.vert"));
+    let fragment = words(spv!("vmm-vulkan.frag"));
+    let graphics = |v: &[u32], f: &[u32]| Key::graphics(v, c"main", f, c"main").unwrap();
+    let standard = [
+        key(spv!("vmm-indexed")),
+        key(spv!("vmm-uniform")),
+        key(spv!("vmm-mad")),
+        graphics(&vertex, &fragment),
+        graphics(&words(spv!("vulkan.vert")), &fragment),
+        graphics(&vertex, &words(spv!("vulkan.frag"))),
+        graphics(
+            &words(spv!("vmm-sampled.vert")),
+            &words(spv!("vmm-sampled.frag")),
+        ),
+    ];
+    // Declaring DeviceScope requires enablement even if the entry
+    // contains no atomic. Check the vertex and fragment stages in isolation.
+    let scoped = |mut w: Vec<u32>| {
+        w.splice(5..5, [2 << 16 | 17, 5346]);
+        w
+    };
+    let full = Compiler {
+        device_scope: true,
+        ..compiler
+    };
+    for k in [
+        Key::compute(&scoped(words(spv!("vmm-mad"))), c"main", &[]).unwrap(),
+        graphics(&scoped(vertex.clone()), &fragment),
+        graphics(&vertex, &scoped(fragment.clone())),
+    ] {
+        assert!(!k.supported(compiler) && k.supported(full));
+        assert!(matches!(k.build(full).unwrap().profile, Profile::Standard));
+    }
+    let physical = [
+        key(spv!("address-vmm-publish")),
+        key(spv!("address-vmm-direct")),
+        key(spv!("address-vmm-indirect")),
+    ];
+    let mut entries = Entries::default();
+    for k in standard.iter().chain(&physical) {
+        assert!(!k.supported(disabled) && k.supported(compiler));
+        let program = k.build(compiler).unwrap();
+        assert_eq!(k.supported(without_address), standard.contains(k));
+        assert!(
+            matches!(program.profile, Profile::Standard) && standard.contains(k)
+                || matches!(program.profile, Profile::Address(_)) && physical.contains(k)
+        );
+        entries.insert(k.clone(), program).unwrap();
+    }
+    let bytes = entries.write(0x7003, 0, blob::MAX).unwrap();
+    let parsed = blob::parse(0x7003, 0, &bytes).unwrap();
+    assert_eq!(parsed.len(), standard.len() + physical.len());
+    for k in parsed {
+        assert!(!k.supported(disabled) && k.supported(compiler));
+        assert!(standard.contains(&k) || physical.contains(&k));
+        assert_eq!(k.supported(without_address), standard.contains(&k));
     }
 }
 

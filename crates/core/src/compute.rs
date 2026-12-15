@@ -9,26 +9,32 @@ use std::{
 };
 
 mod address;
-static TABLE: g31_abi::ComputeAddress = g31_abi::ComputeAddress {
-    buffer_address: address::buffer_address,
-    compile_address: address::compile,
-    destroy_address: address::destroy,
-    submit_address: address::submit,
-    base: ComputeUniforms {
-        base: Compute {
-            compile,
-            reflect,
-            destroy,
-            submit,
-            map,
-            unmap,
-            gpu_id,
-            grid,
-            submit_1d,
-            read_dispatch,
+mod visibility;
+static TABLE: g31_abi::ComputeVisibility = g31_abi::ComputeVisibility {
+    compile_visibility: visibility::compile,
+    destroy_visibility: visibility::destroy,
+    submit_visibility: visibility::submit,
+    base: g31_abi::ComputeAddress {
+        buffer_address: address::buffer_address,
+        compile_address: address::compile,
+        destroy_address: address::destroy,
+        submit_address: address::submit,
+        base: ComputeUniforms {
+            base: Compute {
+                compile,
+                reflect,
+                destroy,
+                submit,
+                map,
+                unmap,
+                gpu_id,
+                grid,
+                submit_1d,
+                read_dispatch,
+            },
+            uniforms,
+            read_uniform,
         },
-        uniforms,
-        read_uniform,
     },
 };
 pub extern "C" fn table() -> *const Compute {

@@ -79,7 +79,11 @@ impl<'a> Reader<'a> {
         let entry = self.take(size)?;
         std::str::from_utf8(entry).ok()?;
         let name = CString::new(entry).ok()?;
-        Some(Stage { words, name })
+        Some(Stage {
+            requirements: Requirements::parse(&words),
+            words,
+            name,
+        })
     }
     fn key(&mut self) -> Option<Key> {
         let program = match self.take(1)?[0] {

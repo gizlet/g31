@@ -204,6 +204,8 @@ struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
     addresses: Option<Arc<address::Space>>,
+    memory_model: Option<&'static g31_abi::ComputeVisibility>,
+    device_scope: bool,
     inline: bool,
     inline_update: bool,
     uniform_update: bool,
@@ -298,6 +300,8 @@ impl Logical {
             sampled,
             private: private::State::default(),
             addresses: None,
+            memory_model: None,
+            device_scope: false,
             inline: false,
             inline_update: false,
             uniform_update: false,
@@ -402,6 +406,16 @@ pub(super) unsafe extern "system" fn open(
         if enabled.address {
             logical.addresses = Some(address::Space::new(&physical.render)?);
         }
+        if enabled.memory_model {
+            logical.memory_model = Some(
+                physical
+                    .render
+                    .api
+                    .compute_visibility()
+                    .ok_or(UNSUPPORTED)?,
+            );
+        }
+        logical.device_scope = enabled.device_scope;
         logical.private = private::State::new(enabled.private_data, info)?;
         logical.inline = enabled.inline;
         logical.inline_update = enabled.inline_update;

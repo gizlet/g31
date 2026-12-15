@@ -142,14 +142,22 @@ fn expected(kind: u32, addresses: &[u64], data: &[u32], n: usize) -> Call {
         owners: (0..n).collect(),
     }
 }
-pub(super) fn exercise(d: &ash::Device) {
-    let trace = |f: fn(&ash::Device, u32, bool)| {
-        *TRACE.lock().unwrap() = Some(Trace::default());
-        f(d, 1, true);
-        TRACE.lock().unwrap().take().unwrap()
-    };
+fn trace(d: &ash::Device, f: fn(&ash::Device, u32, bool)) -> Trace {
+    *TRACE.lock().unwrap() = Some(Trace::default());
+    f(d, 1, true);
+    TRACE.lock().unwrap().take().unwrap()
+}
+
+pub(super) fn pointers(d: &ash::Device, model: bool) {
     let (src, dst, table) = (base(0) + 268, base(1) + 540, base(2) + 808);
-    let normal = trace(address::exercise);
+    let normal = trace(
+        d,
+        if model {
+            address::vulkan
+        } else {
+            address::exercise
+        },
+    );
     assert_eq!(normal.allocations.len(), 4);
     assert_eq!(
         normal.calls,
@@ -160,15 +168,26 @@ pub(super) fn exercise(d: &ash::Device) {
         ]
     );
     assert_eq!(normal.read_count, 0);
-    eprintln!("loader address closure verified for 2 direct, 3 publish and 4 indirect allocations");
-    let shared = trace(address::shared);
+    if model {
+        eprintln!("loader Vulkan memory model and physical pointers verified");
+    } else {
+        eprintln!(
+            "loader address closure verified for 2 direct, 3 publish and 4 indirect allocations"
+        );
+    }
+}
+pub(super) fn exercise(d: &ash::Device) {
+    pointers(d, false);
+    let src = base(0) + 268;
+    let dst = base(1) + 540;
+    let shared = trace(d, address::shared);
     assert_eq!(shared.read_count, 1);
     assert_eq!(
         shared.calls,
         [expected(ADDRESS_DIRECT, &[src, base(0) + 1052], &DIRECT, 1)]
     );
     transfer::discard_checked();
-    let alias = trace(address::aliases);
+    let alias = trace(d, address::aliases);
     assert_eq!(
         alias.calls,
         [expected(ADDRESS_DIRECT, &[src, dst], &DIRECT, 2)]

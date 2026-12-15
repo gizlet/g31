@@ -169,6 +169,8 @@ fn device(enabled: bool, trace: Trace) -> ash::Device {
         create: make,
         destroy: destroy_bo,
         compute: table,
+        // This fixture deliberately implements only the address prefix.
+        header: g31_abi::Header::new(core().header.features & !g31_abi::COMPUTE_VISIBILITY),
         close,
         fence_status: poll,
         fence_destroy: release,

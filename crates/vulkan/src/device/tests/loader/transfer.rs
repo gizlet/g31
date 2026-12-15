@@ -36,6 +36,7 @@ pub(super) unsafe extern "C" fn capture(
         if !data.is_null() || !fits(src, start) {
             return ptr::null_mut();
         }
+        super::ordering::copied(src, dst, start, offset, bytes);
         Call::Copy(start, offset, bytes, src == dst)
     } else if !data.is_null() {
         // SAFETY: submission owns this bounded inline block for this call.

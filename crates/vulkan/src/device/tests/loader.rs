@@ -18,6 +18,7 @@ type Dispatch = (u64, u32, u64, [u8; 8], u32);
 static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod graphics;
+mod ordering;
 mod pointers;
 mod transfer;
 mod uniforms;
@@ -119,7 +120,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::ADDRESS_FEATURES) }.unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::VISIBILITY_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -139,29 +140,34 @@ unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u
     true
 }
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<g31_abi::ComputeAddress> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeVisibility> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        g31_abi::ComputeAddress {
-            buffer_address: pointers::va,
-            compile_address: pointers::compile,
-            destroy_address: pointers::destroy,
-            submit_address: pointers::submit,
-            base: ComputeUniforms {
-                uniforms: ext.uniforms,
-                read_uniform,
-                base: Compute {
-                    compile: api.compile,
-                    reflect: api.reflect,
-                    destroy: api.destroy,
-                    submit,
-                    map,
-                    unmap,
-                    gpu_id: api.gpu_id,
-                    grid: api.grid,
-                    submit_1d,
-                    read_dispatch,
+        g31_abi::ComputeVisibility {
+            compile_visibility: ordering::compile,
+            destroy_visibility: ordering::destroy,
+            submit_visibility: ordering::submit,
+            base: g31_abi::ComputeAddress {
+                buffer_address: pointers::va,
+                compile_address: pointers::compile,
+                destroy_address: pointers::destroy,
+                submit_address: pointers::submit,
+                base: ComputeUniforms {
+                    uniforms: ext.uniforms,
+                    read_uniform,
+                    base: Compute {
+                        compile: api.compile,
+                        reflect: api.reflect,
+                        destroy: api.destroy,
+                        submit,
+                        map,
+                        unmap,
+                        gpu_id: api.gpu_id,
+                        grid: api.grid,
+                        submit_1d,
+                        read_dispatch,
+                    },
                 },
             },
         }
@@ -325,6 +331,23 @@ fn loader_vk04_submit() {
         assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
+        assert_eq!(f12.vulkan_memory_model, 1);
+        assert_eq!(f12.vulkan_memory_model_device_scope, 1);
+        assert_eq!(f12.vulkan_memory_model_availability_visibility_chains, 0);
+        let mut model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+            .vulkan_memory_model_availability_visibility_chains(true);
+        get_features2(
+            physical,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut model),
+        );
+        assert_eq!(
+            (
+                model.vulkan_memory_model,
+                model.vulkan_memory_model_device_scope,
+                model.vulkan_memory_model_availability_visibility_chains
+            ),
+            (1, 1, 0)
+        );
         assert_eq!(f12.buffer_device_address, 1);
         assert_eq!(f12.buffer_device_address_capture_replay, 0);
         assert_eq!(f12.buffer_device_address_multi_device, 0);
@@ -578,6 +601,51 @@ fn loader_vk04_submit() {
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
         assert_eq!(props.pipeline_cache_uuid, cache::uuid(0, 0));
+        let mut transitive = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+            .vulkan_memory_model(true)
+            .vulkan_memory_model_device_scope(true)
+            .vulkan_memory_model_availability_visibility_chains(true);
+        let request = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut transitive);
+        assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
+        assert_eq!(bad, vk::Device::null());
+        for scope in [false, true] {
+            for sync2 in [false, true] {
+                let mut model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default()
+                    .vulkan_memory_model(true)
+                    .vulkan_memory_model_device_scope(scope);
+                let mut promoted = vk::PhysicalDeviceVulkan12Features::default()
+                    .buffer_device_address(!scope)
+                    .vulkan_memory_model(true)
+                    .vulkan_memory_model_device_scope(scope);
+                let mut sync =
+                    vk::PhysicalDeviceSynchronization2Features::default().synchronization2(sync2);
+                let info = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .push_next(&mut sync);
+                let info = if sync2 {
+                    info.push_next(&mut promoted)
+                } else {
+                    info.push_next(&mut model)
+                };
+                let mut handle = vk::Device::null();
+                assert_eq!(
+                    open(physical, &info, ptr::null(), &mut handle),
+                    vk::Result::SUCCESS
+                );
+                let d = ash::Device::load_with(
+                    |n| gpa(handle, n.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+                    handle,
+                );
+                ordering::exercise(&d, scope, sync2);
+                if sync2 && !scope {
+                    pointers::pointers(&d, true);
+                }
+                d.destroy_device(None);
+                assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+            }
+        }
         let mut addr =
             vk::PhysicalDeviceBufferDeviceAddressFeatures::default().buffer_device_address(true);
         let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);

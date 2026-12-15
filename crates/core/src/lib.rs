@@ -30,6 +30,7 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE_1D
             | g31_abi::COMPUTE_UNIFORMS
             | g31_abi::COMPUTE_ADDRESS
+            | g31_abi::COMPUTE_VISIBILITY
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE

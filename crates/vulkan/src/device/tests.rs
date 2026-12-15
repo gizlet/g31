@@ -21,6 +21,8 @@ mod transfer_board;
 mod uniform;
 #[cfg(target_os = "linux")]
 mod uniform_reference;
+#[cfg(target_os = "linux")]
+mod visibility;
 
 thread_local! {
     static LOADER: std::cell::Cell<Option<vk::PFN_vkGetDeviceProcAddr>> = const {std::cell::Cell::new(None)};
