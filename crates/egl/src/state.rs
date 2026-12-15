@@ -266,10 +266,33 @@ impl Drop for Shader {
     }
 }
 impl Context {
+    // EGL can retain a logical owner after GLX replaced the core binding
+    // on this thread. Never apply that EGL owner's surface or errors to it.
+    fn stale(&self) -> bool {
+        self.shader.as_ref().is_some_and(|shader| {
+            // SAFETY: this context owns the shader token for the check.
+            !unsafe { (shader.table.is_current)(shader.handle) }
+        })
+    }
+    pub(super) fn gl(&self) -> Option<&'static g31_abi::GlApi> {
+        self.shader.as_ref().map(|shader| shader.table)
+    }
+
     pub(super) fn lose(&mut self) {
         self.lost = true;
         self.markers.settle(Err(CONTEXT_LOST));
         self.dependencies.clear();
+    }
+    fn framebuffer_result(&mut self, code: i32) -> Result<()> {
+        match code {
+            0 => Ok(()),
+            -1 => {
+                self.lose();
+                Err(CONTEXT_LOST)
+            }
+            g31_abi::NO_MEMORY => Err(BAD_ALLOC),
+            _ => Err(BAD_SURFACE),
+        }
     }
     pub fn new(
         client: u32,
@@ -321,13 +344,11 @@ pub fn bound(display: P) -> Result<Arc<Mutex<Context>>> {
             .filter(|b| b.display == display as usize)
             .ok_or(BAD_MATCH)?;
         let guard = lock(&current.context);
+        if guard.shader.is_none() || guard.stale() {
+            return Err(BAD_MATCH);
+        }
         if guard.lost {
             return Err(CONTEXT_LOST);
-        }
-        let shader = guard.shader.as_ref().ok_or(BAD_MATCH)?;
-        // SAFETY: the context owns this handle under its lock.
-        if !unsafe { (shader.table.is_current)(shader.handle) } {
-            return Err(BAD_MATCH);
         }
         Ok(current.context.clone())
     })
@@ -337,14 +358,11 @@ pub fn before_gpu() -> Result<()> {
         let Some(c) = slot else { return Ok(()) };
         let waits = {
             let mut context = lock(&c.context);
+            if context.stale() {
+                return Ok(());
+            }
             if context.lost {
                 return Err(CONTEXT_LOST);
-            }
-            if let Some(shader)=&context.shader &&
-                // SAFETY: skip a newer GLX binding on the same thread.
-                !unsafe{(shader.table.is_current)(shader.handle)}
-            {
-                return Ok(());
             }
             std::mem::take(&mut context.dependencies)
         };
@@ -372,15 +390,13 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
         let Some(current) = slot else { return };
         let table = {
             let context = lock(&current.context);
-            let Some(shader) = &context.shader else {
-                return;
-            };
-            // SAFETY: the EGL context keeps this token live. A newer
-            // GLX binding on this thread must not inherit these commands.
-            if !unsafe { (shader.table.is_current)(shader.handle) } {
+            if context.stale() {
                 return;
             }
-            shader.table
+            let Some(table) = context.gl() else {
+                return;
+            };
+            table
         };
         if let Err(e) = request.validate() {
             return (table.record_error)(e);
@@ -435,9 +451,7 @@ fn submit(wait: bool) -> Result<()> {
         let Some(s) = &context.shader else {
             return Ok(());
         };
-        // SAFETY: the binding keeps this exact token alive. Avoid flushing a
-        // newer GLX binding into an earlier EGL draw surface.
-        if !unsafe { (s.table.is_current)(s.handle) } {
+        if context.stale() {
             return Ok(());
         }
         // Compute dispatches submit immediately. Drain them before a render
@@ -450,14 +464,7 @@ fn submit(wait: bool) -> Result<()> {
         }
         let fbo = frames(s.table);
         if (fbo.bound)(false) {
-            match (fbo.flush)() {
-                0 => (),
-                -1 => {
-                    context.lose();
-                    return Err(CONTEXT_LOST);
-                }
-                _ => return Err(BAD_SURFACE),
-            }
+            context.framebuffer_result((fbo.flush)())?;
         } else if let Some(target) = &current.draw {
             if let Err(e) = lock(target).flush(s.table) {
                 if e == CONTEXT_LOST {
@@ -578,6 +585,7 @@ pub fn swap(handle: P, s: P) -> Result<()> {
         c.as_ref().is_some_and(|c| {
             c.display == handle as usize
                 && c.draw.as_ref().is_some_and(|d| Arc::ptr_eq(d, &surface))
+                && !lock(&c.context).stale()
         })
     });
     if !current {
@@ -593,8 +601,12 @@ pub fn current<T>(
 ) -> T {
     CURRENT.with_borrow(|b| {
         let Some(c) = b.as_ref() else { return default };
+        let mut context = lock(&c.context);
+        if context.stale() {
+            return default;
+        }
         let surface = if read { &c.read } else { &c.draw };
-        f(&mut lock(&c.context), surface.as_deref())
+        f(&mut context, surface.as_deref())
     })
 }
 
@@ -745,6 +757,106 @@ mod tests {
             lock(&context).lose();
             blit(0, 0, 16, 16, 0, 0, 16, 16, 0x4000, 0x2600);
             assert_eq!(error(), 0x507);
+            unbind();
+        }
+    }
+
+    #[test]
+    fn framebuffer_errors_preserve_out_of_memory_and_sticky_loss() {
+        let mut c = Context::default();
+        for (code, egl, gl) in [
+            (g31_abi::NO_MEMORY, BAD_ALLOC, 0x505),
+            (g31_abi::INVALID_LAYOUT, BAD_SURFACE, 0x502),
+            (g31_abi::BUSY, BAD_SURFACE, 0x502),
+            (-1, CONTEXT_LOST, 0x507),
+        ] {
+            assert_eq!(c.framebuffer_result(code), Err(egl));
+            assert_eq!(gl_error(egl), gl);
+            assert_eq!(c.lost, egl == CONTEXT_LOST);
+        }
+    }
+
+    #[test]
+    fn stale_egl_wrappers_leave_the_new_core_binding_and_both_error_slots_untouched() {
+        use std::ffi::CStr;
+        // SAFETY: no display or GPU is opened. Keep each token alive while
+        // using its actual core table and the corresponding EGL wrappers.
+        unsafe {
+            let api = g31_abi::resolve(g31_core::g31_get_api_v1, CAP).unwrap();
+            let table = &*(api.gl)();
+            let handle = (table.create)(0x30a0, null_mut());
+            assert!(!handle.is_null() && (table.bind)(handle));
+            let old = Arc::new(Mutex::new(Context {
+                shader: Some(Shader { table, handle }),
+                client: 0x30a0,
+                color: [3, 5, 7, 9],
+                ..Default::default()
+            }));
+            CURRENT.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Current {
+                    display: 0,
+                    context: old.clone(),
+                    draw: None,
+                    read: None,
+                });
+            });
+            let proc = |name: &CStr| {
+                let p = super::super::gl::proc(name);
+                assert!(!p.is_null(), "missing EGL wrapper {name:?}");
+                p
+            };
+            let core = |name: &CStr| {
+                let p = (table.get_proc)(name.as_ptr());
+                assert!(!p.is_null(), "missing core entry point {name:?}");
+                p
+            };
+            let color = std::mem::transmute::<Proc, extern "C" fn(f32, f32, f32, f32)>(proc(
+                c"glClearColor",
+            ));
+            let clear = std::mem::transmute::<Proc, extern "C" fn(u32)>(proc(c"glClear"));
+            let bind =
+                std::mem::transmute::<Proc, extern "C" fn(u32, u32)>(proc(c"glBindFramebuffer"));
+            let read = std::mem::transmute::<
+                Proc,
+                unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, P),
+            >(proc(c"glReadPixels"));
+            let compute = std::mem::transmute::<Proc, extern "C" fn(u32, u32, u32)>(proc(
+                c"glDispatchCompute",
+            ));
+            let finish = std::mem::transmute::<Proc, extern "C" fn()>(proc(c"glFinish"));
+            let error = std::mem::transmute::<Proc, extern "C" fn() -> u32>(core(c"glGetError"));
+            let generate = std::mem::transmute::<Proc, unsafe extern "C" fn(i32, *mut u32)>(core(
+                c"glGenFramebuffers",
+            ));
+            let newer = (table.create)(0x30a2, null_mut());
+            assert!(!newer.is_null() && (table.bind)(newer));
+            let mut fbo = 0;
+            generate(1, &mut fbo);
+            assert_ne!(fbo, 0);
+            let mut pixel = [0x5au8; 4];
+            color(1., 0., 1., 1.);
+            bind(0x8d40, fbo);
+            clear(0x4000);
+            read(0, 0, 1, 1, 0x1908, 0x1401, pixel.as_mut_ptr().cast());
+            compute(1, 1, 1);
+            finish();
+            assert_eq!(error(), 0);
+            assert!(!(table.pending)());
+            assert!(!(frames(table).bound)(false));
+            assert_eq!(pixel, [0x5a; 4]);
+            assert_eq!(lock(&old).color, [3, 5, 7, 9]);
+            assert_eq!(lock(&old).error, 0);
+            lock(&old).lose();
+            assert!(matches!(bound(null_mut()), Err(BAD_MATCH)));
+            bind(0x8d40, fbo);
+            finish();
+            assert_eq!(error(), 0);
+            assert!((table.bind)(handle));
+            (table.destroy)(newer);
+            bind(0x8d40, 0);
+            assert_eq!(error(), 0x507);
+            assert_eq!(error(), 0);
             unbind();
         }
     }

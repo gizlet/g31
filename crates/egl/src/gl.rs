@@ -12,8 +12,8 @@ const COLOR: u32 = 0x4000;
 const DEPTH: u32 = 0x100;
 const STENCIL: u32 = 0x400;
 fn record(c: &mut state::Context, e: u32) {
-    if let Ok(api) = state::dispatch() {
-        (api.record_error)(e);
+    if let Some(gl) = c.gl() {
+        return (gl.record_error)(e);
     }
     if c.error == 0 {
         c.error = e
@@ -26,14 +26,14 @@ extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
     current(false, (), |c, _| c.color = color([r, g, b, a]))
 }
 extern "C" fn clear(mask: u32) {
-    if state::before_gpu().is_err() {
-        return current(false, (), |c, _| record(c, 0x507));
+    if let Err(e) = state::before_gpu() {
+        return current(false, (), |c, _| record(c, state::gl_error(e)));
     }
     current(false, (), |c, draw| {
         if mask & !(COLOR | DEPTH | STENCIL) != 0 {
             return record(c, INVALID_VALUE);
         }
-        let Ok(table) = state::dispatch() else {
+        let Some(table) = c.gl() else {
             return record(c, INVALID_OPERATION);
         };
         if draw.is_none() && !(state::frames(table).bound)(false) {
@@ -73,11 +73,8 @@ unsafe extern "C" fn read_bounded(
     unsafe { read(request, Some(capacity)) }
 }
 unsafe fn read(request: g31_abi::pixel::Request, capacity: Option<i32>) {
-    let Some(es) = current(true, None, |c, _| Some(c.client == 0x30a0)) else {
+    let Some((es, gl)) = current(true, None, |c, _| Some((c.client == 0x30a0, c.gl()?))) else {
         return;
-    };
-    let Ok(gl) = state::dispatch() else {
-        return current(false, (), |c, _| record(c, INVALID_OPERATION));
     };
     let [x, y, w, h] = request.rect;
     if w < 0 || h < 0 || capacity.is_some_and(|n| n < 0) {
@@ -115,16 +112,7 @@ extern "C" fn error() -> u32 {
 }
 fn submitted(result: state::Result<()>) -> bool {
     if let Err(e) = result {
-        current(false, (), |c, _| {
-            record(
-                c,
-                if e == CONTEXT_LOST {
-                    0x507
-                } else {
-                    INVALID_OPERATION
-                },
-            )
-        });
+        current(false, (), |c, _| record(c, state::gl_error(e)));
         return false;
     }
     true
@@ -138,7 +126,7 @@ extern "C" fn finish() {
 // Drain a recorded graphics pass and imported wait dependencies before
 // submitting compute. Back-to-back dispatches retain the core's GPU fences.
 fn compute(name: &CStr) -> Option<Proc> {
-    let api = state::dispatch().ok()?;
+    let api = current(false, None, |c, _| c.gl())?;
     if !submitted(state::flush_current()) {
         return None;
     }
@@ -185,11 +173,9 @@ extern "C" fn blit_framebuffer(
     state::blit(request);
 }
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
-    if let Ok(api) = state::dispatch() {
-        if state::flush_current().is_err() {
-            (api.record_error)(INVALID_OPERATION);
-            return;
-        }
+    if let Some(api) = current(false, None, |c, _| c.gl())
+        && submitted(state::flush_current())
+    {
         (state::frames(api).bind)(target, name);
     }
 }
@@ -222,6 +208,30 @@ pub(super) fn proc(name: &CStr) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vendor_resolves_the_mrt_app_without_a_current_context() {
+        // GLVND can return a trampoline even when the vendor is missing
+        // the target. Check the vendor lookup for every GL call as well.
+        let mut calls = std::collections::BTreeSet::new();
+        for prefix in include_str!("../tests/mrt.c").split('(') {
+            let name = prefix
+                .trim_end()
+                .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .next()
+                .unwrap();
+            if name.starts_with("gl") && name.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
+            {
+                calls.insert(name);
+            }
+        }
+        assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
+        for name in calls {
+            let symbol = std::ffi::CString::new(name).unwrap();
+            assert!(!proc(&symbol).is_null(), "missing {name}");
+        }
+    }
+
     #[test]
     fn clamping_and_rounding() {
         assert_eq!(color([-4., 0.5, 1., f32::INFINITY]), [0, 128, 255, 255]);
