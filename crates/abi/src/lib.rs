@@ -21,8 +21,33 @@ pub const COMPUTE: u64 = 2048;
 pub const FRAMEBUFFER: u64 = 4096;
 pub const SURFACE_DEPTH: u64 = 8192;
 pub const LEGACY_STATE: u64 = 16384;
-/// Private context selector for pre-3.2 desktop semantics. Do not pass to EGL.
+/// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
+
+/// Select state after validating the requested API, version, profile and flags.
+/// A plain 3.1 request (including Xwayland's first attempt) uses Core state.
+/// Profile masks have no effect before 3.2. This does not advertise a version.
+pub fn context_selector(client: u32, major: u32, minor: u32) -> u32 {
+    if client == 0x30a2 && (major, minor) <= (3, 0) {
+        DESKTOP_COMPAT
+    } else {
+        client
+    }
+}
+
+#[test]
+fn desktop_state_selection_preserves_es_and_xwayland_fallback() {
+    for version in [(1, 0), (2, 1), (3, 0)] {
+        assert_eq!(
+            context_selector(0x30a2, version.0, version.1),
+            DESKTOP_COMPAT
+        );
+    }
+    for minor in 1..=3 {
+        assert_eq!(context_selector(0x30a2, 3, minor), 0x30a2);
+    }
+    assert_eq!(context_selector(0x30a0, 2, 0), 0x30a0);
+}
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;

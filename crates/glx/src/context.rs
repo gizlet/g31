@@ -176,7 +176,7 @@ fn create(
     // SAFETY: the screen requires SHADER_OBJECTS. All shared handles are
     // obtained from this same screen and remain live until creation returns.
     let api = unsafe { (render.api.gl)().as_ref() }?;
-    let legacy = match &request {
+    let (major, minor) = match &request {
         Create::Attributes(attrs) => {
             let mut version = (1, 0);
             for &[k, v] in *attrs {
@@ -186,15 +186,11 @@ fn create(
                     _ => {}
                 }
             }
-            version < (3, 2)
+            version
         }
-        _ => true,
+        _ => (1, 0),
     };
-    let selector = if legacy {
-        g31_abi::DESKTOP_COMPAT
-    } else {
-        0x30a2
-    };
+    let selector = g31_abi::context_selector(0x30a2, major, minor);
     let handle = unsafe { (api.create)(selector, share) };
     if handle.is_null() {
         return None;

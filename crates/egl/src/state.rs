@@ -279,12 +279,8 @@ impl Context {
             .as_ref()
             .and_then(|s| s.shader.as_ref())
             .map_or(null_mut(), |s| s.handle);
+        let selector = g31_abi::context_selector(client, major as u32, minor as u32);
         // SAFETY: display and optional share token stay borrowed through create.
-        let selector = if client == 0x30a2 && (major, minor) < (3, 2) {
-            g31_abi::DESKTOP_COMPAT
-        } else {
-            client
-        };
         let handle = unsafe { (table.create)(selector, other) };
         if handle.is_null() {
             return Err(BAD_ALLOC);
