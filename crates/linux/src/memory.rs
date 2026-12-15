@@ -394,7 +394,9 @@ impl Buffer {
         let direction = if write { DMA_BUF_WRITE } else { DMA_BUF_READ };
         if let Some(file) = &self.0.dma_buf {
             dma_sync(file, direction)?;
-        } else if !write {
+        } else {
+            // A partial native WB store can refill a stale cache line containing
+            // GPU-written neighboring bytes. Invalidate before both directions.
             self.sync_native(offset as u32, len as u32, true)?;
         }
         memory_barrier();

@@ -8,6 +8,9 @@ use g31_bifrost::{
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{io, time::Duration};
 
+pub(super) fn fresh(header: JobHeader) -> bool {
+    header.exception_status == 0 && header.first_incomplete_task == 0 && header.fault_pointer == 0
+}
 fn address_graph(
     job: Mapping,
     dst: Mapping,
@@ -22,7 +25,7 @@ fn address_graph(
     match stage {
         Stage::VertexTiler => {
             let desc = WriteJob::decode(encoded).map_err(io::Error::other)?;
-            if desc.header.exception_status != 0 {
+            if !fresh(desc.header) {
                 return Err(invalid("a job header must be fresh"));
             }
             let out = Address::new(out_bo, 0, desc.value.byte_len());
@@ -32,7 +35,7 @@ fn address_graph(
         }
         Stage::Fragment => {
             let desc = ClearRgba8::decode(job.gpu_va, encoded).map_err(io::Error::other)?;
-            if desc.header.exception_status != 0 {
+            if !fresh(desc.header) {
                 return Err(invalid("a job header must be fresh"));
             }
             let framebuffer = Address::new(root_bo, 64, 192);
@@ -47,7 +50,7 @@ fn address_graph(
     Ok((space, chain))
 }
 
-fn completed(job: &Buffer) -> io::Result<()> {
+pub(super) fn completed(job: &Buffer) -> io::Result<()> {
     let mut header = [0; 32];
     job.read(0, &mut header)?;
     let status = JobHeader::decode(&header)
@@ -124,10 +127,12 @@ impl Device {
         self.issue(&job, &dst, &encoded, Stage::VertexTiler, &[])?
             .wait(timeout)?;
         completed(&job)?;
+        // A CPU store in the same cache line must preserve GPU output.
+        dst.write(8, &[0x3c])?;
         let mut result = [0; 64];
         dst.read(0, &mut result)?;
         let observed = u64::from_le_bytes(*result.first_chunk().unwrap());
-        if observed != MAGIC || result[8..] != [0x55; 56] {
+        if observed != MAGIC || result[8] != 0x3c || result[9..] != [0x55; 55] {
             return Err(io::Error::other(format!(
                 "G31 WRITE_VALUE readback failed at {observed:#x}"
             )));
