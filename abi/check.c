@@ -35,6 +35,8 @@ _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
 _Static_assert(sizeof(struct g31_surface_registry) == 104, "surface callbacks");
 _Static_assert(sizeof(struct g31_surface_image) == 32, "surface lease");
 
+static int feedback(const struct g31_gl_api *gl, uint32_t program);
+
 /* Exercise the actual packaged callbacks without creating a physical device. */
 static int shaders(const struct g31_gl_api *gl) {
     void *ctx = gl->create(0x30a0, NULL);
@@ -73,6 +75,8 @@ static int shaders(const struct g31_gl_api *gl) {
     query(p,0x8b82,&success);
     if (success!=1 || uniform(p,"gain")!=0 || uniform(p,"absent")!=-1) return 7;
     use(p);
+    int result=feedback(gl,p);
+    if (result) return result;
     del_program(p);
     use(0);
     /* Compute reflection and validation use the very same resident DSO.
@@ -158,6 +162,67 @@ static int legacy(const struct g31_gl_api *gl) {
 #define LOAD(ret, name, ...) \
     ret (*name)(__VA_ARGS__) = gl->get_proc(#name); \
     if (!name) return 21
+
+/* Capacity is four bytes short of one whole clip-space triangle. The draw
+ * still generates one primitive. A writable full triangle must reach the
+ * missing-render-device boundary, without advancing either count. */
+static int feedback(const struct g31_gl_api *gl, uint32_t program) {
+    typedef uint32_t U;
+    enum { BUFFER=0x8c8e, DISCARD=0x8c89, GENERATED=0x8c87, WRITTEN=0x8c88 };
+    LOAD(U, glGetError, void);
+    LOAD(void, glTransformFeedbackVaryings, U, int, const char *const *, U);
+    LOAD(void, glLinkProgram, U);
+    LOAD(void, glGetProgramiv, U, U, int *);
+    LOAD(void, glGenBuffers, int, U *);
+    LOAD(void, glBindBuffer, U, U);
+    LOAD(void, glBufferData, U, intptr_t, const void *, U);
+    LOAD(void, glBindBufferRange, U, U, U, intptr_t, intptr_t);
+    LOAD(void, glGenQueries, int, U *);
+    LOAD(void, glBeginQuery, U, U);
+    LOAD(void, glEndQuery, U);
+    LOAD(void, glGetQueryObjectuiv, U, U, U *);
+    LOAD(void, glBeginTransformFeedback, U);
+    LOAD(void, glEndTransformFeedback, void);
+    LOAD(void, glEnable, U);
+    LOAD(void, glDisable, U);
+    LOAD(void, glDrawArrays, U, int, int);
+    LOAD(void *, glMapBufferRange, U, intptr_t, intptr_t, U);
+    LOAD(uint8_t, glUnmapBuffer, U);
+    const char *name="gl_Position";
+    glTransformFeedbackVaryings(program,1,&name,0x8c8c);
+    glLinkProgram(program);
+    int n=0;
+    glGetProgramiv(program,0x8c83,&n);
+    if (glGetError() || n!=1) return 96;
+    U b=0, q[2]={0};
+    uint8_t guard[80];
+    memset(guard,0xa5,sizeof guard);
+    glGenBuffers(1,&b);
+    glBindBuffer(BUFFER,b);
+    glBufferData(BUFFER,sizeof guard,guard,0x88e8);
+    glGenQueries(2,q);
+    glEnable(DISCARD);
+    glBeginQuery(GENERATED,q[0]);
+    glBeginQuery(WRITTEN,q[1]);
+    for (int full=0;full<2;full++) {
+        glBindBufferRange(BUFFER,0,b,12,44+4*full);
+        glBeginTransformFeedback(4);
+        if (glGetError()) return 97;
+        glDrawArrays(4,0,3);
+        if (glGetError()!=(full ? 0x502u : 0u)) return 98;
+        glEndTransformFeedback();
+    }
+    glEndQuery(WRITTEN);
+    glEndQuery(GENERATED);
+    U counts[2]={~0u,~0u};
+    glGetQueryObjectuiv(q[0],0x8866,counts);
+    glGetQueryObjectuiv(q[1],0x8866,counts+1);
+    if (glGetError() || counts[0]!=1 || counts[1] || gl->pending()) return 99;
+    void *data=glMapBufferRange(BUFFER,0,sizeof guard,1);
+    if (!data || memcmp(data,guard,sizeof guard) || !glUnmapBuffer(BUFFER)) return 100;
+    glDisable(DISCARD);
+    return glGetError() ? 101 : 0;
+}
 
 /* Read two padded, top-down BGRA rows through the vendor callback. The
  * destination is a PBO using a different pitch and component order. */

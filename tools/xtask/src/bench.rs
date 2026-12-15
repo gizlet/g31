@@ -1,4 +1,5 @@
 //! Host microbenchmarks measure CPU work only. They never write board evidence.
+mod feedback;
 use crate::build::file_hash;
 use anyhow::{Context, Result, ensure};
 use g31_bifrost::{
@@ -215,7 +216,7 @@ pub fn host() -> Result<()> {
         "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "debug":cfg!(debug_assertions),"source_sha256":crate::package::source_id()?,
         "plan":file_hash("profiles/bench.toml")?,"uploads":rows,"compiler":compile_case()?,
-        "advanced_blends":advanced_blends(128)?});
+        "advanced_blends":advanced_blends(128)?,"feedback":feedback::measure(128)?});
     fs::create_dir_all("runs/host")?;
     let output = format!(
         "runs/host/bench-{}.json",

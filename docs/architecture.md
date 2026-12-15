@@ -210,6 +210,46 @@ llvmpipe reference uses double-precision straight colors. Separate
 Bifrost clauses, including per-sample selection. Neither checks Mali
 rounding in silicon or the cost of splitting a frame on the target.
 
+## Transform feedback and primitive queries
+
+The [linker](../crates/compiler/src/glsl/graphics/emit/feedback.rs) retains
+selected vertex results even if the fragment shader does not consume them.
+It builds a vertex program that exports the requested float vectors in
+binding order. `gl_Position` is captured in homogeneous clip coordinates
+before division, viewport conversion or clipping. Desktop GL can link a
+vertex-only capture program. A non-separable ES program includes a fragment
+stage even when rasterizer discard skips fragment execution.
+
+The [GL recorder](../crates/core/src/gl/vertex/feedback.rs) expands strips,
+fans, loops and instances into complete primitives. Indexed restarts split
+the stream before adding the base vertex. The shortest bound range limits
+every output. Once a primitive no longer fits, none of its vertices are
+written. The [two counters](../crates/core/src/gl/vertex/query.rs) distinguish
+primitives generated and primitives successfully captured. They saturate
+at 32 bits and exclude driver-generated clears, restores and blits.
+ES objects retain their append cursor and executable while paused.
+Pause, resume and named feedback objects are unavailable on desktop 3.3
+without the corresponding extension.
+
+The [native path](../crates/linux/src/feedback.rs) issues linked JS1
+vertex jobs for up to 196,608 expanded vertices per call. One fence covers
+all streams. Private output buffers remain pinned until GPU completion.
+Mapping or reading the affected GL range waits for preceding writes and
+preserves untouched bytes. With rasterization enabled the current
+side-effect-free vertex stage runs a capture variant and a raster variant
+from the same attribute snapshot. The draw is counted once. This approach
+does not cover stages with storage side effects, geometry or tessellation.
+Point and line capture currently requires rasterizer discard.
+
+The [public program](../crates/egl/tests/feedback.c) checks interleaved and
+four-stream layouts, indexed restart, instancing, short ranges, ES object
+switches and simultaneous triangle rendering. A separate
+[host decoder](../crates/compiler/tests/feedback_application.rs) evaluates
+its emitted instructions against the corresponding v7 job descriptors and
+compares the complete guarded byte arrays. llvmpipe validates the public
+workload independently. GPU writeback, fence timing and board performance
+remain unqualified.
+
 ## GLES compute
 
 The [compute linker](../crates/core/src/gl/compute.rs) accepts a single
