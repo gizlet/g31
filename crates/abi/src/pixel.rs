@@ -76,6 +76,42 @@ fn channels(format: u32, ty: u32, es: bool) -> Result<&'static [usize]> {
     }
 }
 
+/// A texture read of normalized components converted by the caller.
+/// Each field is measured in bytes except the ordered channel indices.
+pub struct NormalizedRows {
+    pub channels: &'static [usize],
+    pub scalar: usize,
+    pub stride: usize,
+    pub start: usize,
+    pub required: usize,
+}
+/// Compute a complete destination span before exposing a PBO or client
+/// pointer. Framebuffer reads retain their own stricter type checks.
+pub fn normalized_rows(pack: Pack, request: Request) -> Result<NormalizedRows> {
+    let scalar = match request.ty {
+        0x1400 | 0x1401 => 1,
+        0x1402 | 0x1403 | 0x140b => 2,
+        0x1404..=0x1406 => 4,
+        _ => return Err(OP),
+    };
+    let layout = Layout::with_bytes(
+        pack,
+        Request {
+            ty: 0x1401,
+            ..request
+        },
+        false,
+        scalar,
+    )?;
+    Ok(NormalizedRows {
+        channels: layout.channels,
+        scalar,
+        stride: layout.stride,
+        start: layout.start,
+        required: layout.required,
+    })
+}
+
 struct Layout {
     channels: &'static [usize],
     stride: usize,
@@ -85,6 +121,9 @@ struct Layout {
 
 impl Layout {
     fn new(pack: Pack, request: Request, es: bool) -> Result<Self> {
+        Self::with_bytes(pack, request, es, 1)
+    }
+    fn with_bytes(pack: Pack, request: Request, es: bool, scalar: usize) -> Result<Self> {
         let [_, _, width, height] = request.rect;
         if width < 0
             || height < 0
@@ -110,7 +149,7 @@ impl Layout {
         } else {
             pack.row_length as usize
         };
-        let pixel = channels.len();
+        let pixel = channels.len() * scalar;
         let stride = row
             .checked_mul(pixel)
             .and_then(|n| n.checked_next_multiple_of(pack.alignment as usize))

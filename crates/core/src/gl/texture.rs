@@ -1,6 +1,10 @@
 //! Per-share-group texture names and per-context units. A recording pins the
 //! selected image and sampler together. A subsequent upload may mutate a
 //! unique CPU store, but never an in-flight or externally owned generation.
+mod blocks;
+pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
+    blocks::formats(client)
+}
 mod parameter;
 pub(super) mod readback;
 mod sampler;
@@ -60,6 +64,9 @@ impl Pixels {
             .checked_mul(size[1] as usize)
             .and_then(|v| v.checked_mul(4))
             .ok_or(OUT_OF_MEMORY)?;
+        Self::allocate(budget, len)
+    }
+    fn allocate(budget: &Arc<AtomicUsize>, len: usize) -> Result<Self> {
         budget
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(len).filter(|n| *n <= MAX_STORAGE)
@@ -83,6 +90,7 @@ impl Drop for Pixels {
     }
 }
 enum Source {
+    Blocks(Pixels),
     Owned(Pixels),
     External(Arc<Image>),
     Rendered(Plane),
@@ -92,7 +100,7 @@ impl Source {
         match self {
             Self::Rendered(p) => Some(&p.buffer),
             Self::External(img) => Some(&img.planes[0].buffer),
-            Self::Owned(_) => None,
+            Self::Owned(_) | Self::Blocks(_) => None,
         }
     }
 }
@@ -111,14 +119,20 @@ impl Level {
             gpu: Mutex::default(),
         }
     }
+    fn block(&self) -> Option<blocks::Spec> {
+        blocks::spec(self.internal)
+    }
     fn channels(&self) -> u32 {
-        components(self.internal)
+        self.block()
+            .map_or_else(|| components(self.internal), |spec| spec.channels())
     }
     fn srgb(&self) -> bool {
-        matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
+        matches!(self.internal, SRGB8 | SRGB8_ALPHA8) || self.block().is_some_and(|info| info.srgb)
     }
     fn renderable(&self) -> bool {
-        !self.srgb() && (self.channels() == 4 || matches!(self.source, Source::External(_)))
+        self.block().is_none()
+            && !self.srgb()
+            && (self.channels() == 4 || matches!(self.source, Source::External(_)))
     }
 }
 fn components(format: u32) -> u32 {
@@ -155,6 +169,7 @@ struct Mips {
 pub(super) struct Prepared {
     pub(super) image: SampledImage,
     _read: Option<g31_linux::ImageRead>,
+    _charge: Option<Arc<blocks::gpu::Charge>>,
 }
 impl Sample {
     pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
@@ -166,108 +181,167 @@ impl Sample {
             .buffer()
             .map(|b| b.image_read())
             .transpose()?;
+        let view = self.descriptor(device)?;
         Ok(Prepared {
-            image: self.descriptor(device)?,
+            image: view.image,
             _read: pin,
+            _charge: view.charge,
         })
     }
 
-    fn descriptor(&self, device: &Device) -> std::io::Result<SampledImage> {
+    fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        let (cache, levels) = match &self.chain {
+            Some(mips) => (&mips.gpu, mips.levels.as_slice()),
+            None => (&self.level.gpu, std::slice::from_ref(&self.level)),
+        };
+        let format = self
+            .level
+            .block()
+            .map(|spec| {
+                let caps = device.info().block_support(spec.format, spec.srgb);
+                blocks::gpu::select(spec, self.sampler, caps)
+            })
+            .transpose()?;
+        let page = device.info().page_size;
+        // The recording already owns its levels. Only this generation's
+        // descriptor cache is locked here. No texture name or shared GL
+        // object lock survives into upload or the subsequent fence wait.
+        lock(cache).resolve(
+            (device.id(), format),
+            page,
+            self.sampler,
+            self.params,
+            || {
+                if let Some(format) = format {
+                    return blocks::gpu::upload(levels, format, page, |src, charge| {
+                        device
+                            .upload_levels_with_format(
+                                self.level.size,
+                                src,
+                                self.sampler,
+                                self.params,
+                                format,
+                                self.level.srgb(),
+                            )?
+                            .with_texture_charge(charge)
+                    });
+                }
+                Ok(blocks::gpu::View {
+                    image: self.uncompressed(device, levels)?,
+                    charge: None,
+                })
+            },
+            |image, charge| {
+                let view = device.resample(image, self.sampler, self.params)?;
+                match charge {
+                    Some(token) => view.with_texture_charge(token),
+                    None => Ok(view),
+                }
+            },
+        )
+    }
+
+    fn uncompressed(
+        &self,
+        device: &Device,
+        levels: &[Arc<Level>],
+    ) -> std::io::Result<SampledImage> {
         let level = &self.level;
-        if let Some(mips) = &self.chain {
-            return lock(&mips.gpu).resolve(device, self, || {
+        let view = match &level.source {
+            Source::Owned(_) => {
                 let mut src = [&[][..]; 15];
-                for (dst, level) in src.iter_mut().zip(&mips.levels) {
-                    let Source::Owned(data) = &level.source else {
+                for (dst, mip) in src.iter_mut().zip(levels) {
+                    let Source::Owned(data) = &mip.source else {
                         return Err(std::io::ErrorKind::Unsupported.into());
                     };
                     *dst = &data.bytes;
                 }
-                device.upload_levels_with_encoding(
+                return device.upload_levels_with_encoding(
                     level.size,
-                    &src[..mips.levels.len()],
+                    &src[..levels.len()],
                     self.sampler,
                     self.params,
                     level.srgb(),
-                )
-            });
-        }
-        lock(&level.gpu).resolve(device, self, || {
-            let view = match &level.source {
-                Source::Owned(pixels) => {
-                    return device.upload_levels_with_encoding(
-                        level.size,
-                        &[&pixels.bytes],
-                        self.sampler,
-                        self.params,
-                        level.srgb(),
-                    );
-                }
-                Source::Rendered(p) => device.sample_linear_with_sampler(
+                );
+            }
+            Source::Rendered(p) => device.sample_linear_with_sampler(
+                &p.buffer,
+                p.offset,
+                level.size,
+                p.stride,
+                p.format,
+                self.sampler,
+            )?,
+            Source::External(image) => {
+                let p = &image.planes[0];
+                device.sample_linear_with_sampler(
                     &p.buffer,
                     p.offset,
                     level.size,
                     p.stride,
-                    p.format,
+                    image.format,
                     self.sampler,
-                )?,
-                Source::External(image) => {
-                    let p = &image.planes[0];
-                    device.sample_linear_with_sampler(
-                        &p.buffer,
-                        p.offset,
-                        level.size,
-                        p.stride,
-                        image.format,
-                        self.sampler,
-                    )?
-                }
-            };
-            if self.params == SamplerParams::default() {
-                Ok(view)
-            } else {
-                device.resample(&view, self.sampler, self.params)
+                )?
             }
-        })
+            Source::Blocks(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        if self.params == SamplerParams::default() {
+            Ok(view)
+        } else {
+            device.resample(&view, self.sampler, self.params)
+        }
     }
 }
 
 // A level or chain keeps two immutable sampler views. Alternating samplers
 // on the same pixels reuses both descriptors and their common backing BO.
-#[derive(Default)]
-struct Cache {
-    device: Option<u64>,
-    views: [Option<(Sampler, SamplerParams, SampledImage)>; 2],
+struct Cache<T = SampledImage> {
+    key: Option<(u64, Option<g31_linux::TextureFormat>)>,
+    views: [Option<(Sampler, SamplerParams, blocks::gpu::View<T>)>; 2],
 }
-impl Cache {
+impl<T> Default for Cache<T> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            views: [None, None],
+        }
+    }
+}
+impl<T: Clone> Cache<T> {
     fn resolve(
         &mut self,
-        device: &Device,
-        sample: &Sample,
-        upload: impl FnOnce() -> std::io::Result<SampledImage>,
-    ) -> std::io::Result<SampledImage> {
-        if self.device != Some(device.id()) {
+        key: (u64, Option<g31_linux::TextureFormat>),
+        page: u32,
+        sampler: Sampler,
+        params: SamplerParams,
+        upload: impl FnOnce() -> std::io::Result<blocks::gpu::View<T>>,
+        rebind: impl FnOnce(&T, Option<&Arc<blocks::gpu::Charge>>) -> std::io::Result<T>,
+    ) -> std::io::Result<blocks::gpu::View<T>> {
+        if self.key != Some(key) {
             *self = Self {
-                device: Some(device.id()),
+                key: Some(key),
                 ..Self::default()
             };
         }
-        let image = match self.views.iter().position(|slot| {
+        if let Some(i) = self.views.iter().position(|slot| {
             slot.as_ref()
-                .is_some_and(|(s, p, _)| *s == sample.sampler && *p == sample.params)
+                .is_some_and(|(s, p, _)| *s == sampler && *p == params)
         }) {
-            Some(i) => {
-                self.views.swap(0, i);
-                return Ok(self.views[0].as_ref().unwrap().2.clone());
-            }
-            None => match &self.views[0] {
-                Some((_, _, v)) => device.resample(v, sample.sampler, sample.params)?,
-                None => upload()?,
-            },
+            self.views.swap(0, i);
+            return Ok(self.views[0].as_ref().unwrap().2.clone());
+        }
+        // Return the least recently used descriptor's page before asking
+        // for a new one. Outstanding Prepared copies retain their own pin.
+        if key.1.is_some() {
+            self.views[1] = None;
+        }
+        let view = match &self.views[0] {
+            Some((_, _, v)) => v.rebind(page, rebind)?,
+            None => upload()?,
         };
         self.views[1] = self.views[0].take();
-        self.views[0] = Some((sample.sampler, sample.params, image.clone()));
-        Ok(image)
+        self.views[0] = Some((sampler, params, view.clone()));
+        Ok(view)
     }
 }
 #[derive(Default)]
@@ -329,7 +403,7 @@ impl Texture {
     }
     fn materialize(&self, image: &Arc<Level>) -> Result<Arc<Level>> {
         let plane = match &image.source {
-            Source::Owned(_) => return Ok(image.clone()),
+            Source::Owned(_) | Source::Blocks(_) => return Ok(image.clone()),
             Source::Rendered(plane) => plane.clone(),
             Source::External(external) => Plane::imported(external)?,
         };
@@ -397,13 +471,14 @@ impl Texture {
                 if level.size != mip_extent(base.size, i)
                     || level.channels() != base.channels()
                     || level.srgb() != base.srgb()
+                    || level.block() != base.block()
                 {
                     return Ok(None);
                 }
                 levels.push(level.clone());
             }
             for level in &mut levels {
-                if !matches!(level.source, Source::Owned(_)) {
+                if !matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
                     *level = self.materialize(level)?;
                 }
             }
@@ -458,6 +533,7 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         return Err(INVALID_OPERATION);
     }
     match &old.source {
+        Source::Blocks(_) => Err(INVALID_OPERATION),
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
@@ -888,7 +964,9 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if c.textures.ids[c.textures.active] == 0 || lock(&slot).immutable {
             return Err(INVALID_OPERATION);
         }
-        if !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8) {
+        let compressed = blocks::supported(c.client, format);
+        if compressed.is_none() && !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8)
+        {
             return Err(INVALID_ENUM);
         }
         let size = extent(w, h)?;
@@ -913,8 +991,12 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         };
         for i in 0..levels {
             let shape = mip_extent(size, i as usize);
-            let store = blank(&budget, shape, format)?;
-            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, Source::Owned(store))));
+            let source = if let Some(spec) = compressed {
+                Source::Blocks(Pixels::allocate(&budget, spec.bytes(shape)?)?)
+            } else {
+                Source::Owned(blank(&budget, shape, format)?)
+            };
+            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, source)));
         }
         *tex = next;
         Ok(())
@@ -1024,6 +1106,9 @@ extern "C" fn generate_mipmap(target: u32) {
         let mut tex = lock(c.textures.active(target)?);
         let (first, last) = tex.window();
         let base = tex.at(first).ok_or(INVALID_OPERATION)?;
+        if base.block().is_some() && c.client == Client::Es {
+            return Err(INVALID_OPERATION);
+        }
         let max = levels_for(base.size)
             .saturating_sub(1)
             .min(last.saturating_sub(first));
@@ -1036,7 +1121,11 @@ extern "C" fn generate_mipmap(target: u32) {
             if tex.immutable && slot.is_none() {
                 break;
             }
-            previous = shrink(&previous)?;
+            previous = if previous.block().is_some() {
+                blocks::rgtc::mip(&previous)?
+            } else {
+                shrink(&previous)?
+            };
             *slot = Some(previous.clone());
         }
         tex.higher = levels;
@@ -1053,6 +1142,9 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glBindTexture" => bind as _,
         b"glPixelStorei" => pixel_store as _,
         b"glGetTexImage" => readback::get_image as _,
+        b"glCompressedTexImage2D" | b"glCompressedTexImage2DARB" => blocks::image as _,
+        b"glCompressedTexSubImage2D" | b"glCompressedTexSubImage2DARB" => blocks::sub as _,
+        b"glGetCompressedTexImage" | b"glGetCompressedTexImageARB" => blocks::readback as _,
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
         b"glTexStorage2D" => storage as _,

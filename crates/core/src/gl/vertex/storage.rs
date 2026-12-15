@@ -388,7 +388,7 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        if super::super::raster::primitive::values(c, name, |i, v| {
+        if super::super::dispatch::values(c, name, |i, v| {
             // SAFETY: only a documented range query emits the second value.
             unsafe { out.add(i).write_unaligned(v.round() as i64) }
         })? {
@@ -421,7 +421,7 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
             return Err(INVALID_VALUE);
         }
         if index.is_none()
-            && super::super::raster::primitive::values(c, name, |i, v| {
+            && super::super::dispatch::values(c, name, |i, v| {
                 // SAFETY: same scalar or two-component GLboolean contract.
                 unsafe { out.add(i).write(u8::from(v != 0.)) }
             })?

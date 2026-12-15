@@ -647,6 +647,54 @@ static int samplers(const struct g31_gl_api *gl, uint32_t client) {
     return result;
 }
 
+/* Packaged callbacks must preserve compressed bytes even if the device
+ * would need to materialize another format on first sample. */
+static int blocks(const struct g31_gl_api *gl, uint32_t client) {
+    typedef uint32_t U;
+    LOAD(U,glGetError,void);
+    LOAD(void,glGetIntegerv,U,int *);
+    LOAD(void,glGetTexLevelParameteriv,U,int,U,int *);
+    LOAD(void,glCompressedTexImage2D,U,int,U,int,int,int,int,const void *);
+    LOAD(void,glCompressedTexSubImage2D,U,int,int,int,int,int,U,int,const void *);
+    LOAD(void,glGetCompressedTexImage,U,int,void *);
+    void *c=gl->create(client,NULL);
+    if (!c || !gl->bind(c)) return 125;
+    int es=client==0x30a0;
+    int count=0, formats[40]={-2};
+    glGetIntegerv(0x86a2,&count);
+    if (count!=(es?38:4)) return 126;
+    formats[count+1]=-3;
+    glGetIntegerv(0x86a3,formats+1);
+    if (glGetError() || formats[0]!=-2 || formats[count+1]!=-3) return 127;
+    for (int i=0;i<(es?2:1);i++) {
+        const U target=0x0de1, format=es ? (i?0x93b0:0x9276) : 0x8dbc;
+        int span=i?16:8;
+        unsigned char raw[32], last[16], output[34];
+        for (int j=0;j<32;j++) raw[j]=(unsigned char)(9*j+7);
+        memset(last,89,sizeof(last));
+        glCompressedTexImage2D(target,0,format,5,3,0,2*span,raw);
+        glCompressedTexSubImage2D(target,0,4,0,1,3,format,span,last);
+        int compressed=0, id=0;
+        glGetTexLevelParameteriv(target,0,0x86a1,&compressed);
+        glGetTexLevelParameteriv(target,0,0x1003,&id);
+        if (glGetError() || !compressed || id!=(int)format) return 128;
+        glCompressedTexSubImage2D(target,0,1,0,4,3,format,span,last);
+        if (glGetError()!=0x502) return 129;
+        if (!es) {
+            int length=0;
+            glGetTexLevelParameteriv(target,0,0x86a0,&length);
+            memset(output,0xa5,sizeof(output));
+            glGetCompressedTexImage(target,0,output+1);
+            if (glGetError() || length!=2*span ||
+                memcmp(raw,output+1,span) || memcmp(last,output+1+span,span) ||
+                output[0]!=0xa5 || output[1+length]!=0xa5) return 130;
+        }
+    }
+    if (!gl->unbind(c)) return 131;
+    gl->destroy(c);
+    return 0;
+}
+
 /* Record an indexed textured quad through the same public command names
  * used by a GLES application. Pending work stops at the actual DRM boundary.
  * The sources are arguments so an external compatibility check can also run
@@ -808,6 +856,12 @@ int main(void) {
     result = color_slots(api->gl(), 0x30a2);
     if (result) return result;
     result = advanced(api->gl());
+    if (result) return result;
+    result = blocks(api->gl(), 0x30a0);
+    if (result) return result;
+    result = blocks(api->gl(), 0x30a2);
+    if (result) return result;
+    result = blocks(api->gl(), G31_DESKTOP_COMPAT);
     if (result) return result;
     result = samplers(api->gl(), 0x30a0);
     if (result) return result;

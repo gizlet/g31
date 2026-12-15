@@ -657,6 +657,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     }
     Ok(match name {
         0x821d => 1,
+        0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
         0x88fc if c.client == Client::Desktop && !c.compatibility => 1,
@@ -722,13 +723,27 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         })?,
     })
 }
+/// Keep list-valued queries consistent for integer, float and boolean
+/// destinations. All supported compressed-format tokens fit exactly in f32.
+pub(super) fn values(c: &Binding, name: u32, mut put: impl FnMut(usize, f32)) -> Result<bool> {
+    if name == 0x86a3 {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        for (i, token) in super::texture::compressed_formats(c.client).enumerate() {
+            put(i, token as f32);
+        }
+        return Ok(true);
+    }
+    super::raster::primitive::values(c, name, put)
+}
 unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
     current(|c| {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        if super::raster::primitive::values(c, name, |i, value| {
-            // SAFETY: only a documented range query emits the second integer.
+        if values(c, name, |i, value| {
+            // SAFETY: GL supplies the destination size for this name.
             unsafe { out.add(i).write_unaligned(value.round() as i32) }
         })? {
             return Ok(());

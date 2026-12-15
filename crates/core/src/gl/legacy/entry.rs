@@ -160,7 +160,7 @@ fn query(name: u32, double: bool, mut write: impl FnMut(usize, f64)) {
         if !c.compatibility && matches!(name, 0x0ba6..=0x0ba8 | 0x0b00 | 0x0b02 | 0x0b03) {
             return Err(INVALID_OPERATION);
         }
-        if super::super::raster::primitive::values(c, name, |i, v| write(i, v.into()))? {
+        if super::super::dispatch::values(c, name, |i, v| write(i, v.into()))? {
             return Ok(());
         }
         let state = &c.legacy;

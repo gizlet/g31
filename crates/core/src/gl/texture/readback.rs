@@ -1,6 +1,7 @@
 //! Desktop glGetTexImage selects an absolute image level independently of
 //! the sampler and its base/max window. Read sRGB values in storage space.
 use super::*;
+mod compressed;
 use g31_abi::pixel::{Request, Source as Layout};
 
 pub(super) unsafe extern "C" fn get_image(
@@ -24,15 +25,22 @@ pub(super) unsafe extern "C" fn get_image(
         // Pin the exact image generation and release the texture lock before
         // acquiring any pack buffer or waiting for a producer.
         let level = lock(texture).at(index as usize).cloned();
-        let size = level.as_ref().map_or([0, 0], |l| l.size);
+        // GetCompressedTexImage returns the original bytes. This call
+        // requests normalized channels and obeys the ordinary pack state.
+        let level = level.as_deref();
+        let size = level.map_or([0, 0], |l| l.size);
         let request = Request {
             rect: [0, 0, size[0] as i32, size[1] as i32],
             format,
             ty,
             data,
         };
+        if let Some(image) = level.filter(|l| l.block().is_some()) {
+            // SAFETY: the caller owns the requested client or buffer span.
+            return unsafe { compressed::read(c, request, image) };
+        }
         // SAFETY: the caller owns the requested client or buffer span.
-        unsafe { read_level(c, request, level.as_deref()) }
+        unsafe { read_level(c, request, level) }
     })
 }
 

@@ -6,6 +6,7 @@ use super::*;
 
 pub(in crate::gl) struct Upload(Command);
 enum Command {
+    Blocks(blocks::Patch, Pixels),
     Define {
         i: i32,
         image: Arc<Level>,
@@ -15,19 +16,30 @@ enum Command {
         at: [u32; 2],
         size: [u32; 2],
         data: Pixels,
+        signed: bool,
     },
 }
 
 impl Upload {
+    pub(super) fn define(i: i32, image: Arc<Level>) -> Self {
+        Self(Command::Define { i, image })
+    }
+    pub(super) fn compressed(patch: blocks::Patch, data: Pixels) -> Self {
+        Self(Command::Blocks(patch, data))
+    }
     pub fn byte_len(&self) -> usize {
         match &self.0 {
-            Command::Define { image, .. } => image.size[0] as usize * image.size[1] as usize * 4,
-            Command::Patch { data, .. } => data.bytes.len(),
+            Command::Define { image, .. } => match &image.source {
+                Source::Owned(p) | Source::Blocks(p) => p.bytes.len(),
+                _ => 0,
+            },
+            Command::Patch { data, .. } | Command::Blocks(_, data) => data.bytes.len(),
         }
     }
     pub fn apply(&self, c: &mut Binding) -> Result<()> {
         let slot = c.textures.active(TARGET)?.clone();
         match &self.0 {
+            Command::Blocks(patch, data) => patch.apply(c, &data.bytes),
             Command::Define { i, image } => {
                 if lock(&slot).immutable {
                     return Err(INVALID_OPERATION);
@@ -41,17 +53,23 @@ impl Upload {
                 tex.chain = None;
                 Ok(())
             }
-            Command::Patch { i, at, size, data } => {
+            Command::Patch {
+                i,
+                at,
+                size,
+                data,
+                signed,
+            } => {
                 let rows = Unpack::default().rows(*size, RGBA, U8)?;
-                patch(c, *i, *at, *size, rows, Input::Saved(&data.bytes))
+                patch(c, *i, *at, *size, rows, Input::Saved(&data.bytes, *signed))
             }
         }
     }
 }
 
 enum Input<'a> {
-    Client(*const c_void),
-    Saved(&'a [u8]),
+    Client(*const c_void, bool),
+    Saved(&'a [u8], bool),
 }
 impl Input<'_> {
     fn access<T>(
@@ -61,8 +79,8 @@ impl Input<'_> {
         f: impl FnOnce(*const c_void) -> Result<T>,
     ) -> Result<T> {
         match self {
-            Self::Client(src) => vertex::unpack(c, src.expose_provenance(), bytes, f),
-            Self::Saved(data) if bytes <= data.len() => f(data.as_ptr().cast()),
+            Self::Client(src, _) => vertex::unpack(c, src.expose_provenance(), bytes, f),
+            Self::Saved(data, _) if bytes <= data.len() => f(data.as_ptr().cast()),
             _ => Err(INVALID_OPERATION),
         }
     }
@@ -87,13 +105,15 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_VALUE);
         }
         let internal = internal as u32;
-        let accepted = matches!(
-            (internal, format),
-            (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
-                | (RGB | RGB8 | SRGB8, RGB)
-                | (RED | R8, RED)
-                | (RG | RG8, RG)
-        );
+        let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
+        let accepted = rgtc.is_some()
+            || matches!(
+                (internal, format),
+                (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
+                    | (RGB | RGB8 | SRGB8, RGB)
+                    | (RED | R8, RED)
+                    | (RG | RG8, RG)
+            );
         if !accepted
             && !(c.client == Client::Desktop
                 && matches!(
@@ -104,7 +124,11 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_OPERATION);
         }
         let size = extent(w, h)?;
-        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let signed = rgtc.is_some() && ty == 0x1400;
+        let rows = c
+            .textures
+            .unpack
+            .rows(size, format, if signed { U8 } else { ty })?;
         let budget = lock(&c.objects).textures.budget.clone();
         let record = legacy::recording_upload(c);
         if !record && lock(slot).immutable {
@@ -128,9 +152,22 @@ pub(super) unsafe extern "C" fn image(
             }
             Ok(())
         })?;
+        let source = if let Some(spec) = rgtc {
+            Source::Blocks(
+                blocks::rgtc::encode(&mut bytes, spec, size, signed).map_err(|code| {
+                    if code == OUT_OF_MEMORY {
+                        legacy::upload_oom(c)
+                    } else {
+                        code
+                    }
+                })?,
+            )
+        } else {
+            Source::Owned(bytes)
+        };
         let upload = Upload(Command::Define {
             i: level,
-            image: Arc::new(Level::new(size, internal, Source::Owned(bytes))),
+            image: Arc::new(Level::new(size, internal, source)),
         });
         if record {
             legacy::upload(c, Arc::new(upload))
@@ -159,7 +196,11 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
-        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let signed = ty == 0x1400 && c.client == Client::Desktop;
+        let rows = c
+            .textures
+            .unpack
+            .rows(size, format, if signed { U8 } else { ty })?;
         c.textures.active(target)?;
         if legacy::recording_upload(c) {
             let budget = lock(&c.objects).textures.budget.clone();
@@ -182,10 +223,11 @@ pub(super) unsafe extern "C" fn sub(
                     at,
                     size,
                     data,
+                    signed,
                 })),
             );
         }
-        patch(c, level, at, size, rows, Input::Client(src))
+        patch(c, level, at, size, rows, Input::Client(src, signed))
     })
 }
 
@@ -203,6 +245,28 @@ fn patch(
     let mut tex = lock(&slot);
     tex.chain = None;
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
+    let signed = match input {
+        Input::Saved(_, s) | Input::Client(_, s) => s,
+    };
+    if old.block().is_some() {
+        if c.client != Client::Desktop {
+            return Err(INVALID_OPERATION);
+        }
+        blocks::rgtc::validate(old.size, at, size)?;
+        let mut data = Pixels::new(&budget, size)?;
+        input.access(c, rows.span, |src| {
+            if src.is_null() && !size.contains(&0) {
+                return Err(INVALID_VALUE);
+            }
+            // SAFETY: the captured source or checked unpack span is live.
+            unsafe { rows.copy(src, size, &mut data.bytes, [0; 2], size[0], 4) };
+            Ok(())
+        })?;
+        return blocks::rgtc::update(old, at, size, data, signed);
+    }
+    if signed {
+        return Err(INVALID_ENUM);
+    }
     let full = old.size;
     if (0..2).any(|i| at[i].checked_add(size[i]).is_none_or(|end| end > full[i])) {
         return Err(INVALID_VALUE);

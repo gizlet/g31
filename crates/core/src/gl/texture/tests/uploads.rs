@@ -28,6 +28,8 @@ macro_rules! entry {
         }
     }};
 }
+#[path = "compressed.rs"]
+mod compressed;
 fn expect(code: u32) {
     assert_eq!(entry!(c"glGetError", extern "C" fn() -> u32)(), code);
 }
