@@ -27,3 +27,15 @@ spirv-val --target-env opengl4.5 additive-es.spv
 glslang -g0 -G -o fused-es.spv fused-es.comp
 spirv-val --target-env opengl4.5 fused-es.spv
 ```
+
+The graphics pairs are GLSL ES 3.00 with a smooth color varying and
+desktop GLSL 3.30 Core with a uniform color. Check the reference compiler
+and linker independently with the same glslang version.
+
+```console
+glslang -l gradient.vert gradient.frag
+glslang -l flat.vert flat.frag
+```
+
+The host tests inspect the emitted instructions and evaluate their ALU
+results. Rendering and interpolation still require a physical G31 device.

@@ -4,6 +4,8 @@
 use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, reserve};
 use std::fmt;
 
+pub mod graphics;
+
 const MAX_SOURCE: usize = 128 * 1024;
 const MAX_TOKENS: usize = 16 * 1024;
 const MAX_DEPTH: usize = 64;

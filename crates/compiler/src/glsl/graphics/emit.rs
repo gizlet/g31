@@ -1,0 +1,362 @@
+//! Per-component liveness and input/output staging for linked shader pairs.
+use super::{Result, Shader, Stage, Value, error, reserve};
+use crate::Expr;
+use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Uniform {
+    pub name: String,
+    pub components: u8,
+    /// Uniform offset in the caller's packed f32 input slice.
+    pub word: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Push {
+    Uniform(u8),
+    Literal(u32),
+    Viewport(u8),
+}
+
+#[derive(Debug)]
+pub struct Program {
+    code: Vec<u8>,
+    fragment_entry: usize,
+    uniforms: Vec<Uniform>,
+    words: usize,
+    vertex_push: Vec<Push>,
+    fragment_push: Vec<Push>,
+    attribute: String,
+    target: Option<String>,
+    varying: Option<String>,
+}
+
+impl Program {
+    /// Both stages, each with its own prefetch window. VS starts at 0.
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+    pub fn fragment_entry(&self) -> usize {
+        self.fragment_entry
+    }
+    pub fn uniforms(&self) -> &[Uniform] {
+        &self.uniforms
+    }
+    pub fn uniform_words(&self) -> usize {
+        self.words
+    }
+    pub fn attribute(&self) -> &str {
+        &self.attribute
+    }
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+    /// If present, store to VS varying index 1 and load from FS varying
+    /// index 0, both referencing one packed RGBA32F buffer (stride 16).
+    pub fn varying(&self) -> Option<&str> {
+        self.varying.as_deref()
+    }
+
+    /// Return stage-local push words, padded to complete FAU register
+    /// pairs. Do not reuse the corresponding allocations across live draws.
+    pub fn push(&self, stage: Stage, viewport: [u32; 2], values: &[f32]) -> Result<Vec<u32>> {
+        if values.len() != self.words {
+            return Err(error(1, "uniform data size mismatch"));
+        }
+        if viewport.iter().any(|n| !(1..=65536).contains(n)) {
+            return Err(error(1, "invalid viewport"));
+        }
+        let slots = match stage {
+            Stage::Vertex => &self.vertex_push,
+            Stage::Fragment => &self.fragment_push,
+        };
+        let mut data = reserve(slots.len() + 1).map_err(|_| error(1, "out of memory"))?;
+        for s in slots {
+            data.push(match *s {
+                Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::Literal(bits) => bits,
+                Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
+            });
+        }
+        if data.len() % 2 != 0 {
+            data.push(0);
+        }
+        Ok(data)
+    }
+}
+
+fn owned(name: &str) -> Result<String> {
+    let mut s = String::new();
+    s.try_reserve_exact(name.len())
+        .map_err(|_| error(1, "out of memory"))?;
+    s.push_str(name);
+    Ok(s)
+}
+
+struct Emitter<'a> {
+    shader: &'a Shader<'a>,
+    instructions: Vec<Op>,
+    slots: Vec<Push>,
+    assigned: Vec<u8>,
+    refs: Vec<u16>,
+}
+
+impl Emitter<'_> {
+    fn emit(&mut self, op: Op) -> Result<()> {
+        if self.instructions.len() >= 4096 {
+            return Err(error(1, "shader clause limit"));
+        }
+        self.instructions.push(op);
+        Ok(())
+    }
+
+    fn scalar(&mut self, root: usize, target: u8) -> Result<()> {
+        let source = self.shader;
+        let refs = &mut self.refs;
+        refs.fill(0);
+        refs[root] = 1;
+        for i in (0..=root).rev() {
+            if refs[i] > 0 {
+                for s in source.nodes[i].sources() {
+                    refs[s] += 1;
+                }
+            }
+        }
+        // Staging vector r0..3 and attribute r8..11 remain pinned.
+        let mut free = 0xf0f0u16;
+        for i in 0..=root {
+            if self.refs[i] == 0 {
+                continue;
+            }
+            let line = source.lines[i];
+            let e = source.nodes[i];
+            if let Expr::Input(_, slot @ 0..4) = e {
+                self.assigned[i] = 8 + slot;
+                if i == root {
+                    self.emit(Op::Move {
+                        dst: target,
+                        src: 8 + slot,
+                    })?;
+                }
+                continue;
+            }
+            let dst = if i == root {
+                target
+            } else {
+                if free == 0 {
+                    return Err(error(
+                        line,
+                        "register pressure exceeds scalar graphics limit",
+                    ));
+                }
+                let temp = free.trailing_zeros() as u8;
+                free &= !(1 << temp);
+                temp
+            };
+            let r = |node: usize| self.assigned[node];
+            let op = match e {
+                Expr::Input(_, slot) => Op::Push {
+                    dst,
+                    word: slot - 4 + if source.stage == Stage::Vertex { 6 } else { 0 },
+                },
+                Expr::Literal(_, bits) => {
+                    let literal = Push::Literal(bits);
+                    let slot = if let Some(n) = self.slots.iter().position(|x| *x == literal) {
+                        n
+                    } else {
+                        if self.slots.len() == 64 {
+                            return Err(error(line, "push constant limit"));
+                        }
+                        self.slots.push(literal);
+                        self.slots.len() - 1
+                    };
+                    Op::Push {
+                        dst,
+                        word: slot as u8,
+                    }
+                }
+                Expr::FAdd(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::FAdd(r(x), r(y)),
+                },
+                Expr::FSub(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::FSub(r(x), r(y)),
+                },
+                Expr::FMul(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::FMul(r(x), r(y)),
+                },
+                Expr::Fma(x, y, z) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Fma(r(x), r(y), r(z)),
+                },
+                _ => return Err(error(line, "invalid graphics instruction type")),
+            };
+            self.emit(op)?;
+            self.assigned[i] = dst;
+            for s in e.sources() {
+                self.refs[s] -= 1;
+                let reg = self.assigned[s];
+                if self.refs[s] == 0 && !(8..12).contains(&reg) {
+                    free |= 1 << reg;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pack_vector(&mut self, value: Value) -> Result<()> {
+        for i in 0..4 {
+            if i < value.len {
+                self.scalar(value.idx[i], i as u8)?;
+            } else {
+                self.emit(Op::Move {
+                    dst: i as u8,
+                    src: 0,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage(&mut self, write_varying: bool) -> Result<()> {
+        match self.shader.stage {
+            Stage::Vertex => {
+                self.emit(Op::Attribute)?;
+                if write_varying {
+                    self.pack_vector(
+                        self.shader
+                            .varying
+                            .ok_or(error(1, "missing vertex varying"))?,
+                    )?;
+                    self.emit(Op::VaryingAddress(1))?;
+                    self.emit(Op::StoreVarying)?;
+                }
+                self.pack_vector(self.shader.main)?;
+                for axis in 0..3 {
+                    self.emit(Op::Viewport(axis))?;
+                }
+                self.emit(Op::VaryingAddress(0))?;
+                self.emit(Op::StoreVarying)?;
+            }
+            Stage::Fragment => {
+                if self.shader.input.is_some() {
+                    self.emit(Op::Interpolate)?;
+                }
+                self.pack_vector(self.shader.main)?;
+                self.emit(Op::AlphaTest)?;
+                self.emit(Op::Blend)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build(
+    shader: &Shader<'_>,
+    uniforms: &mut Vec<Uniform>,
+    words: &mut usize,
+    varying: bool,
+    code: &mut Vec<u8>,
+) -> Result<Vec<Push>> {
+    let oom = |_| error(1, "out of memory");
+    let mut slots = reserve(64).map_err(oom)?;
+    if shader.stage == Stage::Vertex {
+        for axis in 0..2 {
+            slots.extend([Push::Viewport(axis); 2]);
+        }
+        slots.extend([Push::Literal(0.5f32.to_bits()); 2]);
+    }
+    for u in &shader.uniforms {
+        let start = if let Some(old) = uniforms.iter().find(|old| old.name == u.name) {
+            if usize::from(old.components) != u.width {
+                return Err(error(u.line, "uniform type differs between stages"));
+            }
+            old.word
+        } else {
+            if *words + u.width > 112 {
+                return Err(error(u.line, "linked uniform limit"));
+            }
+            let word = *words as u8;
+            uniforms.push(Uniform {
+                name: owned(u.name)?,
+                components: u.width as u8,
+                word,
+            });
+            *words += u.width;
+            word
+        };
+        slots.extend((0..u.width as u8).map(|i| Push::Uniform(start + i)));
+    }
+    let mut emitter = Emitter {
+        shader,
+        slots,
+        instructions: reserve(4096).map_err(oom)?,
+        assigned: reserve(shader.nodes.len()).map_err(oom)?,
+        refs: reserve(shader.nodes.len()).map_err(oom)?,
+    };
+    emitter.assigned.resize(shader.nodes.len(), 0);
+    emitter.refs.resize(shader.nodes.len(), 0);
+    emitter.stage(varying)?;
+    let ops = &emitter.instructions;
+    code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
+        .map_err(|_| error(1, "code allocation failed"))?;
+    for (i, op) in ops.iter().enumerate() {
+        let bytes = op
+            .encode(ops.get(i + 1).copied())
+            .map_err(|_| error(1, "graphics encoding failed"))?;
+        code.extend_from_slice(&bytes);
+    }
+    code.resize(code.len() + PREFETCH_PADDING, 0);
+    Ok(emitter.slots)
+}
+
+pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
+    if (vertex.stage, fragment.stage) != (Stage::Vertex, Stage::Fragment) {
+        return Err(error(1, "expected vertex and fragment stages"));
+    }
+    if vertex.language != fragment.language {
+        return Err(error(1, "language version mismatch"));
+    }
+    let varying = if let Some(input) = fragment.input {
+        let output = vertex
+            .output
+            .ok_or(error(input.line, "fragment input has no producer"))?;
+        if input.width != output.width || input.name != output.name {
+            return Err(error(input.line, "varying interface mismatch"));
+        }
+        Some(owned(input.name)?)
+    } else {
+        None
+    };
+    let mut code = Vec::new();
+    let mut words = 0;
+    let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
+    let vertex_push = build(
+        vertex,
+        &mut uniforms,
+        &mut words,
+        varying.is_some(),
+        &mut code,
+    )?;
+    let fragment_entry = code.len();
+    let fragment_push = build(
+        fragment,
+        &mut uniforms,
+        &mut words,
+        varying.is_some(),
+        &mut code,
+    )?;
+    Ok(Program {
+        code,
+        fragment_entry,
+        uniforms,
+        words,
+        vertex_push,
+        fragment_push,
+        attribute: owned(vertex.input.ok_or(error(1, "missing position"))?.name)?,
+        target: fragment.output.map(|d| owned(d.name)).transpose()?,
+        varying,
+    })
+}

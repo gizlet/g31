@@ -3,6 +3,7 @@
 //! Floating-point and integer source types are never implicitly converted.
 #![forbid(unsafe_code)]
 pub mod glsl;
+pub use glsl::graphics;
 pub mod spirv;
 
 pub use g31_bifrost::COMPUTE_BYTES;

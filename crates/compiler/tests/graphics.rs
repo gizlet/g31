@@ -1,0 +1,227 @@
+use g31_compiler::graphics::{Language, Program, Stage, compile_shader, link};
+
+const VS: &str = include_str!("shaders/gradient.vert");
+const FS: &str = include_str!("shaders/gradient.frag");
+const DVS: &str = include_str!("shaders/flat.vert");
+const DFS: &str = include_str!("shaders/flat.frag");
+
+fn pair(v: &str, f: &str) -> Program {
+    let vertex = compile_shader(Stage::Vertex, v).unwrap();
+    let fragment = compile_shader(Stage::Fragment, f).unwrap();
+    link(&vertex, &fragment).unwrap()
+}
+
+// Interpret the actual graphics clauses using an independent split into
+// four physical dwords. Emulate only the scalar ALU. I/O messages capture
+// their staging vector, without pretending to rasterize or interpolate.
+fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
+    let mut r = [f32::NAN; 16];
+    let mut addr = None;
+    let mut output = [None; 2];
+    let mut next = None;
+    for (i, clause) in code.as_chunks::<16>().0.iter().enumerate() {
+        let [a, b, c, d] = std::array::from_fn(|n| {
+            u32::from_le_bytes(clause[n * 4..n * 4 + 4].try_into().unwrap())
+        });
+        assert_eq!(a & 0xf8, 0x48);
+        let fma = (b >> 11) | ((c & 3) << 21);
+        let add = (c >> 2) & 0x1ffff | (a & 7) << 17;
+        let msg = (d >> 22) & 31;
+        if let Some(expected) = next {
+            assert_eq!(msg, expected);
+        }
+        next = Some(d >> 27);
+        let sr = (d >> 5) & 63;
+        match add {
+            0x43808 | 0x50304 => {
+                assert_eq!(i, 0);
+                assert_eq!(sr, 8);
+                assert_eq!(msg, if add == 0x43808 { 2 } else { 1 });
+                r[8..12].copy_from_slice(&input);
+            }
+            0xc0808 | 0xc0848 => {
+                assert_eq!((msg, sr), (2, 4));
+                addr = Some(((add >> 6) & 1) as usize);
+            }
+            0xc9e88 => {
+                assert_eq!((msg, sr), (6, 0));
+                output[addr.take().unwrap()] = Some(r[..4].try_into().unwrap());
+            }
+            0xc8f41 => assert_eq!((msg, sr), (13, 60)),
+            0xca960 => {
+                assert_eq!((msg, sr), (9, 0));
+                output[0] = Some(r[..4].try_into().unwrap());
+            }
+            0x3d964 => {
+                assert_eq!(msg, 0);
+                let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
+                let get = |sel: u32| match sel & 7 {
+                    n @ 0..=2 => r[ports[n as usize] as usize],
+                    3 => 0.0,
+                    n @ (4 | 5) => {
+                        f32::from_bits(push[((a >> 8) & 127) as usize * 2 + (n & 1) as usize])
+                    }
+                    _ => panic!("unexpected selector"),
+                };
+                let x = get(fma);
+                let v = if fma & !7 == 0x701968 {
+                    x
+                } else {
+                    let y = get(fma >> 3);
+                    match fma & !63 {
+                        0x2c0000 => x + y,
+                        0x2c0100 => x - y,
+                        _ => {
+                            assert_eq!(fma & !0x401ff, 0);
+                            let z = get(fma >> 6);
+                            x.mul_add(y, if fma & 0x40000 != 0 { -z } else { z })
+                        }
+                    }
+                };
+                r[((a >> 16) & 63) as usize] = v;
+            }
+            _ => panic!("unknown opcode {add:x}"),
+        }
+        if ((c >> 30) | ((d & 1) << 2)) == 0 {
+            assert_eq!(&code[(i + 1) * 16..], &[0; 112]);
+            return output;
+        }
+    }
+    panic!("missing termination")
+}
+
+#[test]
+fn es_link_executes_stage_expressions() {
+    let p = pair(VS, FS);
+    assert_eq!(
+        (p.attribute(), p.varying(), p.target()),
+        ("position", Some("tint"), Some("color"))
+    );
+    assert_eq!(p.uniform_words(), 6);
+    assert_eq!(p.uniforms()[1].name, "gain");
+    assert_eq!(p.uniforms()[1].word, 2);
+    let args = [0.5, 1., 1., 0.5, 0.5, 1.];
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let values = model(
+        vertex,
+        &p.push(Stage::Vertex, [64, 32], &args).unwrap(),
+        [0.5, -0.5, 0., 1.],
+    );
+    assert_eq!(values[0], Some([40., 8., 0.5, 1.]));
+    assert_eq!(values[1], Some([0.75, 0.25, 0.25, 1.]));
+    let result = model(
+        fragment,
+        &p.push(Stage::Fragment, [64, 32], &args).unwrap(),
+        values[1].unwrap(),
+    );
+    assert_eq!(result, [Some([0.25, 0.125, 0.375, 1.]), None]);
+}
+
+#[test]
+fn desktop_typed_reflection_and_new_draw_push_data() {
+    let p = pair(DVS, DFS);
+    assert_eq!(
+        (p.attribute(), p.varying(), p.target()),
+        ("pos", None, Some("target"))
+    );
+    let args = [0.25, -0.25, 1., 0.5, 0.25, 1.];
+    let (vs, fs) = p.code().split_at(p.fragment_entry());
+    let input = [0.5, -0.5, 0., 1.];
+    assert_eq!(
+        model(vs, &p.push(Stage::Vertex, [32, 64], &args).unwrap(), input)[0],
+        Some([28., 8., 0.5, 1.])
+    );
+    assert_eq!(
+        model(
+            fs,
+            &p.push(Stage::Fragment, [32, 64], &args).unwrap(),
+            input
+        )[0],
+        Some([0.5, 0.25, 0.125, 1.])
+    );
+    assert_eq!(
+        model(
+            fs,
+            &p.push(Stage::Fragment, [32, 64], &[0.; 6]).unwrap(),
+            input
+        )[0],
+        Some([0.; 4])
+    );
+    assert!(p.push(Stage::Vertex, [0, 64], &args).is_err());
+    assert!(p.push(Stage::Vertex, [32, 64], &[]).is_err());
+}
+
+#[test]
+fn legacy_language_contracts() {
+    for version in [100, 110, 120] {
+        let vertex = format!(
+            "#version {version}\nattribute vec2 p; varying vec4 v; void main(void){{v=vec4(1.0);gl_Position=vec4(p,0.0,1.0);}}"
+        );
+        let precision = if version == 100 {
+            "precision highp float;"
+        } else {
+            ""
+        };
+        let fragment = format!(
+            "#version {version}\n{precision} varying vec4 v;void main(){{gl_FragColor=v;}}"
+        );
+        let p = pair(&vertex, &fragment);
+        assert_eq!(p.target(), None);
+        assert_eq!(p.varying(), Some("v"));
+    }
+    for version in [130, 140, 150, 330] {
+        let vertex = DVS
+            .replace("330 core", &version.to_string())
+            .replace("layout(location=0) ", "");
+        let frag = DFS.replace("330 core", &version.to_string());
+        assert_eq!(
+            compile_shader(Stage::Vertex, &vertex).unwrap().language(),
+            Language::Desktop(version)
+        );
+        assert_eq!(pair(&vertex, &frag).target(), Some("target"));
+    }
+}
+
+#[test]
+fn link_checks_language_varying_and_shared_uniforms() {
+    let vs = compile_shader(Stage::Vertex, VS).unwrap();
+    for bad in [
+        FS.replace("tint", "other"),
+        FS.replace("300 es", "320 es"),
+        FS.replace("gain", "scale"),
+    ] {
+        let fs = compile_shader(Stage::Fragment, &bad).unwrap();
+        assert!(link(&vs, &fs).is_err());
+    }
+    let fs = compile_shader(Stage::Fragment, FS).unwrap();
+    assert!(link(&fs, &vs).is_err());
+    let shared = FS
+        .replace("uniform vec4 gain;", "uniform vec2 scale;")
+        .replace("tint.bgra * gain", "tint.bgra * scale.x");
+    assert_eq!(pair(VS, &shared).uniform_words(), 2);
+}
+
+#[test]
+fn diagnostic_lines_and_graphics_input_limits() {
+    for (before, after, line) in [
+        ("location = 0", "location = 2", 2),
+        ("out vec4 tint", "out vec2 tint", 7),
+        ("position * scale", "position * other", 6),
+        ("position * scale", "position.zw", 6),
+        ("1.0);", "0.0);", 6),
+        ("scale;", "position;", 3),
+        ("position * scale", "position.xg", 6),
+        ("position * scale", "position * vec3(2.0)", 6),
+    ] {
+        let bad = VS.replace(before, after);
+        let err = compile_shader(Stage::Vertex, &bad).unwrap_err();
+        assert_eq!(err.line, line, "{before} -> {after}: {err}");
+    }
+    assert!(compile_shader(Stage::Vertex, &DVS.replace("330 core", "140")).is_err());
+    assert!(compile_shader(Stage::Fragment, &FS.replace("precision highp float;", "")).is_err());
+    for (stage, src) in [(Stage::Vertex, VS), (Stage::Fragment, DFS)] {
+        for (i, _) in src.trim_end().char_indices() {
+            assert!(compile_shader(stage, &src[..i]).is_err());
+        }
+    }
+}

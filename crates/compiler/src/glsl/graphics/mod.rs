@@ -1,0 +1,466 @@
+//! Floating-point, nonindexed, single-target shader pairs. The vertex
+//! input is a vec2 position. Optional smooth interpolation uses one
+//! varying, packed to an f32 vec4. W must be statically +1. Unsupported
+//! constructs produce source-line diagnostics before a job is assembled.
+mod emit;
+pub use emit::{Program, Uniform, link};
+
+use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
+use crate::{Expr, Type};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Es(u16),
+    Desktop(u16),
+}
+
+impl Language {
+    fn modern(self) -> bool {
+        matches!(self, Self::Es(300..) | Self::Desktop(130..))
+    }
+    fn locations(self) -> bool {
+        matches!(self, Self::Es(300..) | Self::Desktop(330))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Value {
+    idx: [usize; 4],
+    len: usize,
+}
+
+impl Value {
+    fn single(i: usize) -> Self {
+        Self {
+            idx: [i; 4],
+            len: 1,
+        }
+    }
+    fn component(self, lane: usize) -> usize {
+        self.idx[if self.len == 1 { 0 } else { lane }]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Decl<'a> {
+    name: &'a str,
+    width: usize,
+    line: usize,
+}
+
+#[derive(Debug)]
+pub struct Shader<'a> {
+    stage: Stage,
+    language: Language,
+    uniforms: Vec<Decl<'a>>,
+    input: Option<Decl<'a>>,
+    output: Option<Decl<'a>>,
+    nodes: Vec<Expr>,
+    lines: Vec<usize>,
+    main: Value,
+    varying: Option<Value>,
+}
+
+impl Shader<'_> {
+    pub fn language(&self) -> Language {
+        self.language
+    }
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+}
+
+fn width(s: &str) -> Option<usize> {
+    match s {
+        "float" => Some(1),
+        "vec2" => Some(2),
+        "vec3" => Some(3),
+        "vec4" => Some(4),
+        _ => None,
+    }
+}
+
+struct Reader<'a> {
+    p: Parser<'a>,
+    stage: Stage,
+    language: Language,
+    default_precision: bool,
+    names: Vec<(&'a str, Value)>,
+    uniforms: Vec<Decl<'a>>,
+    input: Option<Decl<'a>>,
+    output: Option<Decl<'a>>,
+    uniform_words: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn declaration(&mut self, location: Option<u32>) -> Result<()> {
+        let storage = self.p.take()?;
+        let line = storage.line;
+        let modern = self.language.modern();
+        let vertex = self.stage == Stage::Vertex;
+        let (input, output) = match storage.text {
+            "attribute" if !modern && vertex => (true, false),
+            "varying" if !modern => (!vertex, vertex),
+            "in" if modern => (true, false),
+            "out" if modern => (false, true),
+            "uniform" => (false, false),
+            _ => return Err(error(line, "invalid storage qualifier for this language")),
+        };
+        if let Some(slot) = location
+            && (slot != 0 || !self.language.locations() || !(vertex && input || !vertex && output))
+        {
+            return Err(error(
+                line,
+                "only attribute or fragment output location 0 is supported",
+            ));
+        }
+        let decl = self.typed_name()?;
+        self.p.expect(";")?;
+        if input {
+            if (vertex && decl.width != 2) || self.input.replace(decl).is_some() {
+                return Err(error(
+                    line,
+                    "expected a single vec2 position or fragment varying",
+                ));
+            }
+            self.leaf(decl, 0)?;
+        } else if output {
+            if (!vertex && decl.width != 4) || self.output.replace(decl).is_some() {
+                return Err(error(line, "expected one varying or vec4 target"));
+            }
+        } else {
+            if self.uniform_words + decl.width > 56 {
+                return Err(error(line, "uniform word limit"));
+            }
+            self.leaf(decl, self.uniform_words + 4)?;
+            self.uniforms.push(decl);
+            self.uniform_words += decl.width;
+        }
+        Ok(())
+    }
+
+    fn leaf(&mut self, d: Decl<'a>, first: usize) -> Result<()> {
+        let mut v = Value {
+            idx: [0; 4],
+            len: d.width,
+        };
+        for lane in 0..v.len {
+            v.idx[lane] = self
+                .p
+                .push(Expr::Input(Type::F32, (first + lane) as u8), d.line)?;
+        }
+        self.names.push((d.name, v));
+        Ok(())
+    }
+
+    fn typed_name(&mut self) -> Result<Decl<'a>> {
+        let line = self.p.current().line;
+        if !self.p.eat("highp") && !self.default_precision {
+            return Err(error(line, "expected explicit highp precision"));
+        }
+        let ty = self.p.take()?;
+        let width =
+            width(ty.text).ok_or(error(line, "expected a floating-point scalar or vector"))?;
+        let name = self.p.name()?;
+        if self.names.len() >= 256
+            || self.names.iter().any(|(s, _)| *s == name)
+            || self.output.is_some_and(|o| o.name == name)
+        {
+            return Err(error(line, "duplicate or excessive declarations"));
+        }
+        Ok(Decl { name, width, line })
+    }
+
+    fn expr(&mut self, minimum: u8, depth: usize) -> Result<Value> {
+        if depth >= MAX_DEPTH {
+            return Err(error(self.p.current().line, "expression nesting limit"));
+        }
+        let t = self.p.take()?;
+        let mut lhs = match t.text {
+            "(" => {
+                let v = self.expr(0, depth + 1)?;
+                self.p.expect(")")?;
+                v
+            }
+            "-" => {
+                let v = self.expr(3, depth + 1)?;
+                let mut result = v;
+                let minus_one = self
+                    .p
+                    .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
+                for i in 0..v.len {
+                    result.idx[i] = match self.p.nodes[v.idx[i]] {
+                        Expr::Literal(Type::F32, bits) => self
+                            .p
+                            .push(Expr::Literal(Type::F32, bits ^ 0x80000000), t.line)?,
+                        _ => self.p.push(Expr::FMul(v.idx[i], minus_one), t.line)?,
+                    };
+                }
+                result
+            }
+            ty if width(ty).is_some() => self.constructor(width(ty).unwrap(), depth, t.line)?,
+            "fma" if self.language == Language::Es(320) => {
+                self.p.expect("(")?;
+                let x = self.expr(0, depth + 1)?;
+                self.p.expect(",")?;
+                let y = self.expr(0, depth + 1)?;
+                self.p.expect(",")?;
+                let z = self.expr(0, depth + 1)?;
+                self.p.expect(")")?;
+                if x.len != y.len || y.len != z.len {
+                    return Err(error(t.line, "fma argument widths differ"));
+                }
+                let mut result = x;
+                for i in 0..x.len {
+                    result.idx[i] = self
+                        .p
+                        .push(Expr::Fma(x.idx[i], y.idx[i], z.idx[i]), t.line)?;
+                }
+                result
+            }
+            s if s.contains('.') && s != "." => {
+                let value: f32 = s
+                    .parse()
+                    .map_err(|_| error(t.line, "invalid float literal"))?;
+                if !value.is_finite() {
+                    return Err(error(t.line, "float out of range"));
+                }
+                Value::single(
+                    self.p
+                        .push(Expr::Literal(Type::F32, value.to_bits()), t.line)?,
+                )
+            }
+            name => self
+                .names
+                .iter()
+                .find_map(|&(s, v)| (name == s).then_some(v))
+                .ok_or(error(
+                    t.line,
+                    "undeclared variable or unsupported expression",
+                ))?,
+        };
+        while self.p.eat(".") {
+            let sw = self.p.take()?;
+            let alphabet = ["xyzw", "rgba", "stpq"]
+                .into_iter()
+                .find(|set| sw.text.chars().all(|c| set.contains(c)));
+            let alphabet = alphabet.ok_or(error(sw.line, "invalid swizzle"))?;
+            if sw.text.len() > 4 || lhs.len == 1 {
+                return Err(error(sw.line, "invalid swizzle size"));
+            }
+            let before = lhs;
+            lhs.len = sw.text.len();
+            for (i, c) in sw.text.chars().enumerate() {
+                let lane = alphabet.find(c).unwrap();
+                if lane >= before.len {
+                    return Err(error(sw.line, "swizzle out of range"));
+                }
+                lhs.idx[i] = before.idx[lane];
+            }
+        }
+        loop {
+            let op = self.p.current();
+            let precedence = match op.text {
+                "+" | "-" => 1,
+                "*" => 2,
+                _ => break,
+            };
+            if precedence < minimum {
+                break;
+            }
+            self.p.take()?;
+            let rhs = self.expr(precedence + 1, depth + 1)?;
+            if lhs.len != rhs.len && lhs.len != 1 && rhs.len != 1 {
+                return Err(error(op.line, "incompatible vector widths"));
+            }
+            let left = lhs;
+            lhs.len = left.len.max(rhs.len);
+            for i in 0..lhs.len {
+                let (a, b) = (left.component(i), rhs.component(i));
+                let n = match op.text {
+                    "+" => Expr::FAdd(a, b),
+                    "-" => Expr::FSub(a, b),
+                    _ => Expr::FMul(a, b),
+                };
+                lhs.idx[i] = self.p.push(n, op.line)?;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn constructor(&mut self, n: usize, depth: usize, line: usize) -> Result<Value> {
+        self.p.expect("(")?;
+        let mut v = Value {
+            idx: [0; 4],
+            len: 0,
+        };
+        loop {
+            if v.len == n {
+                return Err(error(line, "extra constructor argument"));
+            }
+            let arg = self.expr(0, depth + 1)?;
+            let count = arg.len.min(n - v.len);
+            v.idx[v.len..v.len + count].copy_from_slice(&arg.idx[..count]);
+            v.len += count;
+            if !self.p.eat(",") {
+                break;
+            }
+        }
+        self.p.expect(")")?;
+        if v.len == 1 {
+            v.idx = [v.idx[0]; 4];
+            v.len = n;
+        }
+        if v.len != n {
+            return Err(error(line, "not enough constructor components"));
+        }
+        Ok(v)
+    }
+
+    fn parse(mut self) -> Result<Shader<'a>> {
+        while self.p.current().text != "void" {
+            if self.p.eat("precision") {
+                if matches!(self.language, Language::Desktop(110 | 120)) {
+                    return Err(error(self.p.current().line, "precision not supported"));
+                }
+                self.p.expect("highp")?;
+                self.p.expect("float")?;
+                self.p.expect(";")?;
+                self.default_precision = true;
+                continue;
+            }
+            let location = if self.p.eat("layout") {
+                self.p.expect("(")?;
+                self.p.expect("location")?;
+                self.p.expect("=")?;
+                let n = self.p.decimal()?;
+                self.p.expect(")")?;
+                Some(n)
+            } else {
+                None
+            };
+            self.declaration(location)?;
+        }
+        self.p.expect("void")?;
+        self.p.expect("main")?;
+        self.p.expect("(")?;
+        self.p.eat("void");
+        self.p.expect(")")?;
+        self.p.expect("{")?;
+        let mut main = None;
+        let mut varying = None;
+        while !self.p.eat("}") {
+            let t = self.p.current();
+            if t.text == "highp" || width(t.text).is_some() {
+                let d = self.typed_name()?;
+                self.p.expect("=")?;
+                let value = self.expr(0, 0)?;
+                if value.len != d.width {
+                    return Err(error(t.line, "local variable type mismatch"));
+                }
+                self.names.push((d.name, value));
+            } else {
+                let target = self.p.take()?;
+                self.p.expect("=")?;
+                let value = self.expr(0, 0)?;
+                let declared = self.output.filter(|d| d.name == target.text);
+                let (slot, expected) = match self.stage {
+                    Stage::Vertex if target.text == "gl_Position" => (&mut main, 4),
+                    Stage::Vertex if declared.is_some() => (&mut varying, declared.unwrap().width),
+                    Stage::Fragment
+                        if declared.is_some()
+                            || (!self.language.modern() && target.text == "gl_FragColor") =>
+                    {
+                        (&mut main, 4)
+                    }
+                    _ => return Err(error(t.line, "assignment to undeclared shader output")),
+                };
+                if value.len != expected || slot.replace(value).is_some() {
+                    return Err(error(t.line, "invalid or repeated output assignment"));
+                }
+            }
+            self.p.expect(";")?;
+        }
+        let tail = self.p.current();
+        if !tail.text.is_empty() {
+            return Err(error(tail.line, "extra tokens after main"));
+        }
+        let main = main.ok_or(error(tail.line, "missing shader output"))?;
+        if self.stage == Stage::Vertex {
+            if self.input.is_none() {
+                return Err(error(tail.line, "missing vec2 position attribute"));
+            }
+            if self.output.is_some() && varying.is_none() {
+                return Err(error(tail.line, "missing varying assignment"));
+            }
+            if self.p.nodes[main.idx[3]] != Expr::Literal(Type::F32, 1f32.to_bits()) {
+                return Err(error(
+                    self.p.lines[main.idx[3]],
+                    "position W must be a constant one",
+                ));
+            }
+        }
+        Ok(Shader {
+            stage: self.stage,
+            language: self.language,
+            uniforms: self.uniforms,
+            input: self.input,
+            output: self.output,
+            nodes: self.p.nodes,
+            lines: self.p.lines,
+            main,
+            varying,
+        })
+    }
+}
+
+pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
+    let mut p = Parser {
+        tokens: lex(source)?,
+        at: 0,
+        version: 0,
+        names: Vec::new(),
+        nodes: reserve(MAX_NODES).map_err(|_| error(1, "out of memory"))?,
+        lines: reserve(MAX_NODES).map_err(|_| error(1, "out of memory"))?,
+    };
+    let first = p.current().line;
+    p.expect("#")?;
+    p.expect("version")?;
+    let version = p.decimal()?;
+    let language = match version {
+        100 => Language::Es(100),
+        300 | 310 | 320 => {
+            p.expect("es")?;
+            Language::Es(version as u16)
+        }
+        110 | 120 | 130 | 140 | 150 | 330 => {
+            if version >= 150 {
+                p.eat("core");
+            }
+            Language::Desktop(version as u16)
+        }
+        _ => return Err(error(first, "unsupported graphics language version")),
+    };
+    if p.tokens[p.at - 1].line != first || p.current().line == first {
+        return Err(error(first, "malformed version directive"));
+    }
+    let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
+    Reader {
+        p,
+        stage,
+        language,
+        default_precision,
+        names: reserve(256).map_err(|_| error(1, "out of memory"))?,
+        uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
+        input: None,
+        output: None,
+        uniform_words: 0,
+    }
+    .parse()
+}

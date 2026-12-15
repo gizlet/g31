@@ -222,3 +222,132 @@ pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
     emit(blend, FMA_NOP, 0xca960, BLEND << 35);
     b
 }
+
+/// Scalar graphics clauses. r8..11 hold the attribute or interpolated
+/// varying. r0..3 are the staging vector for both ST_CVT and BLEND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsOp {
+    Attribute,
+    Interpolate,
+    Move { dst: u8, src: u8 },
+    Push { dst: u8, word: u8 },
+    Arithmetic { dst: u8, op: Alu },
+    Viewport(u8),
+    VaryingAddress(u8),
+    StoreVarying,
+    AlphaTest,
+    Blend,
+}
+
+impl GraphicsOp {
+    fn message(self) -> u128 {
+        match self {
+            Self::Attribute | Self::VaryingAddress(_) => 2,
+            Self::Interpolate => 1,
+            Self::StoreVarying => 6,
+            Self::AlphaTest => 13,
+            Self::Blend => 9,
+            _ => 0,
+        }
+    }
+
+    /// A linear one-tuple clause. Every message executes on scoreboard
+    /// slot 0. Conservatively serialize all messages and include the
+    /// dedicated depth and color waits before coverage and output.
+    pub fn encode(self, next: Option<Self>) -> Result<[u8; 16], Error> {
+        use GraphicsOp::*;
+        let mut header = self.message() << 35;
+        if let Some(n) = next {
+            header |= (3 << 11) | (1 << 16) | (n.message() << 40);
+            if self.message() != 0 {
+                header |= 1 << 24;
+            }
+            if self == StoreVarying {
+                header |= 1 << 17;
+            }
+            match n {
+                AlphaTest => header |= 1 << 30,
+                Blend => header |= 3 << 30,
+                _ => {}
+            }
+        } else if !matches!(self, StoreVarying | Blend) {
+            return Err(Error::InvalidJob);
+        }
+        let ids = (2 << 20) | (1 << 25) | (8 << 31);
+        Ok(match self {
+            Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),
+            // Center-sampled, vec4 f32, LD_VAR_IMM index 0. The offset
+            // operand is unused for center mode. Supply FAU zero.
+            Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),
+            Move { dst, src } => {
+                let (regs, sel) = ports(dst, &[src], false)?;
+                clause(regs, 0x701968 | sel, ADD_NOP, header)
+            }
+            Push { dst, word } => {
+                if word >= 64 {
+                    return Err(Error::InvalidUniform);
+                }
+                let (regs, _) = ports(dst, &[], false)?;
+                clause(
+                    regs | u128::from(0x80 + word / 2),
+                    0x70196c | u32::from(word & 1),
+                    ADD_NOP,
+                    header,
+                )
+            }
+            Arithmetic { dst, op } => {
+                if matches!(op, Alu::Uniform(_)) {
+                    return Err(Error::InvalidUniform);
+                }
+                let bits = u128::from_le_bytes(alu(dst, op, false)?);
+                ((bits & ((1 << 83) - 1)) | (header << 83)).to_le_bytes()
+            }
+            Viewport(axis) => {
+                if axis >= 3 {
+                    return Err(Error::InvalidRegister);
+                }
+                let (regs, _) = ports(axis, &[axis], false)?;
+                clause(regs | u128::from(0x80 + axis), 0x160, ADD_NOP, header)
+            }
+            VaryingAddress(index) => {
+                if index >= 16 || next != Some(StoreVarying) {
+                    return Err(Error::InvalidJob);
+                }
+                clause(
+                    ids,
+                    FMA_NOP,
+                    0xc0808 | (u32::from(index) << 6),
+                    header | (4 << 18),
+                )
+            }
+            StoreVarying => clause(
+                (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31),
+                FMA_NOP,
+                0xc9e88,
+                header,
+            ),
+            AlphaTest => {
+                if next != Some(Blend) {
+                    return Err(Error::InvalidJob);
+                }
+                clause(
+                    5 | (60 << 8) | (60 << 14) | (3 << 20) | (60 << 25) | (13 << 31),
+                    FMA_NOP,
+                    0xc8f41,
+                    header | (60 << 18),
+                )
+            }
+            Blend => {
+                if next.is_some() {
+                    return Err(Error::InvalidJob);
+                }
+                clause(
+                    8 | (48 << 8) | (48 << 14) | (28 << 20) | (53 << 25),
+                    FMA_NOP,
+                    0xca960,
+                    header,
+                )
+            }
+        })
+    }
+}
