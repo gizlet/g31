@@ -7,6 +7,7 @@ mod feedback;
 pub mod kms;
 mod memory;
 mod probe;
+mod records;
 mod submit;
 mod tiled;
 mod timing;

@@ -1239,6 +1239,61 @@ pub(crate) mod faults {
     }
 
     #[test]
+    fn subgroup_dispatch_keeps_a_single_output_write_and_releases_its_only_permit() {
+        for terminal in [
+            None,
+            Some(Status::Success),
+            Some(Status::Failed(libc::ECANCELED)),
+            Some(Status::Unknown),
+        ] {
+            let d = fixture();
+            let (service, _) = manual_service(&d);
+            let held: Vec<_> = (1..MAX_PENDING)
+                .map(|_| Permit::take(&service.count).unwrap())
+                .collect();
+            let dst = Buffer::retirement_fixture_at(&d, 8);
+            let ticket = Reservation {
+                permit: Permit::take(&service.count).unwrap(),
+                fence: test_fence(&d, Status::Active),
+                spare: d.0.fd.as_fd().try_clone_to_owned().unwrap(),
+            };
+            let controls = [
+                Buffer::retirement_fixture_at(&d, 10),
+                Buffer::retirement_fixture_at(&d, 11),
+            ];
+            let pins = controls.each_ref().map(|bo| Arc::downgrade(&bo.0));
+            let mut buffers = Vec::from(controls);
+            buffers.push(dst.clone());
+            let (mut job, spare) = ticket.pending(vec![], buffers);
+            job.leases = ImageUse::Transfer(&dst, None).reserve().unwrap();
+            assert_eq!(service.count.load(Ordering::Acquire), MAX_PENDING);
+            if let Some(outcome) = terminal {
+                job.leases.accepted();
+                drop(spare);
+                assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
+                if outcome == Status::Unknown {
+                    assert!(!job.advance_with(export, |_| Ok(Status::Unknown), |_| false));
+                }
+                assert!(pins.iter().all(|p| p.strong_count() == 1));
+                assert!(dst.image_read().is_err());
+                assert!(job.advance_with(export, |_| Ok(outcome), ready));
+                assert_eq!(job.fence.status(), outcome);
+            } else {
+                std::mem::take(&mut job.leases).release(true);
+            }
+            drop(job);
+            assert!(pins.iter().all(|p| p.strong_count() == 0));
+            assert_eq!(service.count.load(Ordering::Acquire), MAX_PENDING - 1);
+            assert_eq!(
+                dst.image_read().is_ok(),
+                matches!(terminal, None | Some(Status::Success))
+            );
+            drop(held);
+            assert_eq!(service.count.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn transfer_retirement_owns_storage_and_publishes_before_fence_success() {
         for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
             let d = fixture();

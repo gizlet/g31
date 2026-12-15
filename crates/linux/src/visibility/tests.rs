@@ -1,5 +1,7 @@
 use super::*;
 use crate::submit::faults;
+use g31_bifrost::{COMPUTE_BYTES, isa::PREFETCH_PADDING};
+use g31_execution::Mapping;
 
 fn mapping(n: u32) -> Mapping {
     Mapping {
@@ -19,11 +21,7 @@ fn each_typed_step_has_a_separate_root_shader_and_exact_ssbo_tail() {
     assert_eq!(steps(false), [Step::Acquire, Step::Observe]);
     for (groups, local) in [(1, 1), (13, 7), (65535, 64)] {
         let grid = Dispatch1D::new(groups, local).unwrap();
-        let launch = Launch {
-            grid,
-            offset: 12,
-            params: [0xdead_beef, 0x7654_3210, u32::MAX],
-        };
+        let params = [0xdead_beef, 0x7654_3210, u32::MAX];
         let size = 12 + u64::from(groups) * u64::from(local) * 16;
         let dst = Mapping {
             gpu_va: (1 << 32) - size,
@@ -31,16 +29,21 @@ fn each_typed_step_has_a_separate_root_shader_and_exact_ssbo_tail() {
             bda: true,
             ..mapping(1)
         };
-        let base = dst.gpu_va + launch.offset;
+        let base = dst.gpu_va + 12;
         for step in steps(true).into_iter().chain(steps(false)) {
+            let launch = Launch {
+                grid,
+                offset: 12,
+                program: Program::Visibility(step, params),
+            };
             let h = 10 + 2 * step as u32;
             let job = mapping(h);
             let code = mapping(h + 1);
             let image = step
-                .job(job.gpu_va, code.gpu_va, grid, base, launch.params)
+                .job(job.gpu_va, code.gpu_va, grid, base, params)
                 .unwrap();
             let shader = step.code();
-            let (mut space, chain) = launch.graph(step, job, code, dst, &shader, &image).unwrap();
+            let (mut space, chain) = launch.graph(job, code, dst, &shader, &image).unwrap();
             assert!(!chain.uses_bda);
             // An address-enabled allocation does not make the operation a
             // physical-pointer dispatch, or import unrelated allocations.
@@ -58,7 +61,7 @@ fn each_typed_step_has_a_separate_root_shader_and_exact_ssbo_tail() {
             assert_eq!(&image[320..328], &base.to_le_bytes());
             assert_eq!(
                 &image[328..340],
-                launch.params.map(u32::to_le_bytes).as_flattened()
+                params.map(u32::to_le_bytes).as_flattened()
             );
             space.remove(dst.bo()).unwrap();
             space
@@ -71,7 +74,6 @@ fn each_typed_step_has_a_separate_root_shader_and_exact_ssbo_tail() {
             assert!(
                 launch
                     .graph(
-                        step,
                         job,
                         code,
                         Mapping {
@@ -92,19 +94,19 @@ fn swapped_steps_code_damage_and_malformed_commands_fail_closed() {
     let (job, code, dst) = (mapping(2), mapping(3), mapping(4));
     let grid = Dispatch1D::new(29, 5).unwrap();
     let params = [1, 2, 0];
-    let launch = Launch {
-        grid,
-        params,
-        offset: 8,
-    };
     for step in steps(false).into_iter().chain(steps(true)) {
+        let launch = Launch {
+            grid,
+            offset: 8,
+            program: Program::Visibility(step, params),
+        };
         let shader = step.code();
         let image = step
             .job(job.gpu_va, code.gpu_va, grid, dst.gpu_va + 8, params)
             .unwrap();
         let valid = |a, b, c, program: &[u8], descriptor: &[u8; COMPUTE_BYTES]| {
             launch
-                .graph(step, a, b, c, program, descriptor)
+                .graph(a, b, c, program, descriptor)
                 .is_ok_and(|(space, chain)| space.check(&chain).is_ok())
         };
         assert!(valid(job, code, dst, &shader, &image));
