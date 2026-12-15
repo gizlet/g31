@@ -92,11 +92,39 @@ impl Level {
 }
 pub(super) struct Sample {
     level: Arc<Level>,
+    chain: Option<Arc<Mips>>,
     sampler: Sampler,
+}
+struct Mips {
+    levels: Vec<Arc<Level>>,
+    gpu: Mutex<Option<(u64, Sampler, SampledImage)>>,
 }
 impl Sample {
     pub(super) fn prepare(&self, device: &Device) -> std::io::Result<SampledImage> {
         let level = &self.level;
+        if let Some(mips) = &self.chain {
+            let mut gpu = lock(&mips.gpu);
+            if let Some((id, params, image)) = &*gpu
+                && *id == device.id()
+                && *params == self.sampler
+            {
+                return Ok(image.clone());
+            }
+            let mut src = [&[][..]; 15];
+            for (dst, level) in src.iter_mut().zip(&mips.levels) {
+                let Source::Owned(data) = &level.source else {
+                    return Err(std::io::ErrorKind::Unsupported.into());
+                };
+                *dst = &data.bytes;
+            }
+            let image = device.upload_levels_clamped(
+                level.size,
+                &src[..mips.levels.len()],
+                self.sampler,
+            )?;
+            *gpu = Some((device.id(), self.sampler, image.clone()));
+            return Ok(image);
+        }
         let mut cache = lock(&level.gpu);
         if let Some((id, params, image)) = &*cache
             && *id == device.id()
@@ -182,17 +210,13 @@ impl Params {
             _ => return Err(INVALID_ENUM),
         })
     }
-    fn sampler(self, level: &Level, immutable: bool) -> Result<Sampler> {
-        if self.min >= 0x2700 && self.max_level > 0 && !immutable && level.size != [1, 1] {
-            // Do not reinterpret an incomplete mip chain as a complete base level.
-            return Err(INVALID_OPERATION);
-        }
+    fn sampler(self, mip: bool) -> Sampler {
         let wrap = |v| match v {
             CLAMP => Wrap::Clamp,
             MIRRORED => Wrap::Mirrored,
             _ => Wrap::Repeat,
         };
-        Ok(Sampler {
+        Sampler {
             min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
                 Filter::Nearest
             } else {
@@ -204,15 +228,86 @@ impl Params {
                 Filter::Nearest
             },
             wrap: [wrap(self.s), wrap(self.t)],
-            mip: None,
-        })
+            mip: if mip {
+                Some(if self.min >= 0x2702 {
+                    Filter::Linear
+                } else {
+                    Filter::Nearest
+                })
+            } else {
+                None
+            },
+        }
     }
 }
 #[derive(Default)]
 pub(super) struct Texture {
     params: Params,
     level: Option<Arc<Level>>,
+    higher: [Option<Arc<Level>>; 14],
+    chain: Option<Arc<Mips>>,
     immutable: bool,
+}
+fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
+    base.map(|n| (n >> index).max(1))
+}
+fn levels_for(size: [u32; 2]) -> usize {
+    size[0]
+        .max(size[1])
+        .checked_ilog2()
+        .map_or(0, |n| n as usize + 1)
+}
+impl Texture {
+    fn at_mut(&mut self, index: i32) -> Result<&mut Option<Arc<Level>>> {
+        if index == 0 {
+            return Ok(&mut self.level);
+        }
+        self.higher
+            .get_mut(index.wrapping_sub(1) as usize)
+            .ok_or(INVALID_VALUE)
+    }
+    fn snapshot(&mut self) -> Result<Sample> {
+        let base = self.level.as_ref().ok_or(INVALID_OPERATION)?;
+        if base.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        let mut n = levels_for(base.size).min(self.params.max_level as usize + 1);
+        if self.immutable {
+            n = n.min(1 + self.higher.iter().take_while(|l| l.is_some()).count());
+        }
+        let mip = self.params.min >= 0x2700 && n > 1;
+        if mip
+            && self
+                .chain
+                .as_ref()
+                .is_none_or(|chain| chain.levels.len() != n)
+        {
+            let mut levels = Vec::new();
+            levels.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+            for i in 0..n {
+                let level = if i == 0 {
+                    base
+                } else {
+                    self.higher[i - 1].as_ref().ok_or(INVALID_OPERATION)?
+                };
+                if level.size != mip_extent(base.size, i)
+                    || !matches!(level.source, Source::Owned(_))
+                {
+                    return Err(INVALID_OPERATION);
+                }
+                levels.push(level.clone());
+            }
+            self.chain = Some(Arc::new(Mips {
+                levels,
+                gpu: Mutex::new(None),
+            }));
+        }
+        Ok(Sample {
+            level: base.clone(),
+            chain: if mip { self.chain.clone() } else { None },
+            sampler: self.params.sampler(mip),
+        })
+    }
 }
 pub(super) type Slot = Arc<Mutex<Texture>>;
 pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
@@ -234,6 +329,7 @@ pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
                     .map_err(|_| INVALID_OPERATION)?;
             }
             tex.level = Some(Arc::new(Level::new(size, Source::Rendered(plane.clone()))));
+            tex.chain = None;
             Ok(plane)
         }
     }
@@ -401,15 +497,7 @@ impl Units {
         if !(0..UNITS as i32).contains(&index) {
             return Err(INVALID_OPERATION);
         }
-        let tex = lock(self.unit(index as usize));
-        let level = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
-        if level.size.contains(&0) {
-            return Err(INVALID_OPERATION);
-        }
-        Ok(Sample {
-            level: level.clone(),
-            sampler: tex.params.sampler(level, tex.immutable)?,
-        })
+        lock(self.unit(index as usize)).snapshot()
     }
 }
 unsafe extern "C" fn generate(n: i32, out: *mut u32) {
@@ -536,7 +624,7 @@ unsafe extern "C" fn image(
     }
     current(|c| {
         let slot = c.textures.active(target)?;
-        if level != 0 || border != 0 {
+        if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
         if !matches!(
@@ -562,7 +650,8 @@ unsafe extern "C" fn image(
                 rows.copy(src, size, &mut bytes.bytes, [0; 2], size[0]);
             }
         }
-        texture.level = Some(Arc::new(Level::new(size, Source::Owned(bytes))));
+        *texture.at_mut(level)? = Some(Arc::new(Level::new(size, Source::Owned(bytes))));
+        texture.chain = None;
         Ok(())
     })
 }
@@ -581,7 +670,7 @@ unsafe extern "C" fn sub(
         return;
     }
     current(|c| {
-        if level != 0 || x < 0 || y < 0 {
+        if !(0..=14).contains(&level) || x < 0 || y < 0 {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
@@ -589,7 +678,8 @@ unsafe extern "C" fn sub(
         let rows = c.textures.unpack.rows(size, format, ty)?;
         let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(c.textures.active(target)?);
-        let old = tex.level.as_mut().ok_or(INVALID_OPERATION)?;
+        tex.chain = None;
+        let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
         let full = old.size;
         if (0..2).any(|i| at[i].checked_add(size[i]).is_none_or(|end| end > full[i])) {
             return Err(INVALID_VALUE);
@@ -600,10 +690,45 @@ unsafe extern "C" fn sub(
         if src.is_null() {
             return Err(INVALID_VALUE);
         }
-        if let Source::Rendered(p) = &old.source {
+        if let Source::Rendered(existing) = &old.source {
             let mut data = Pixels::new(&budget, size)?;
             // SAFETY: validated rectangle and client rows, copied before any writes.
             unsafe { rows.copy(src, size, &mut data.bytes, [0; 2], size[0]) }
+            // A draw on the default surface may sample this level even
+            // after unbinding the FBO that produced it. Preserve that BO.
+            let forked = Arc::strong_count(old) > 1;
+            let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+            let p = if forked {
+                let replacement = Plane::allocate(device, full)?;
+                if size != full {
+                    let src = existing.local(device)?;
+                    let target = g31_linux::ColorAttachment {
+                        buffer: &replacement.buffer,
+                        size: full,
+                        stride: replacement.stride,
+                        bgra: false,
+                    };
+                    let prior = g31_linux::ColorAttachment {
+                        buffer: &src.buffer,
+                        size: full,
+                        stride: src.stride,
+                        bgra: src.bgra(),
+                    };
+                    device
+                        .render_pass(
+                            target,
+                            g31_linux::ColorLoad::FromAt(prior, src.offset),
+                            &[],
+                            None,
+                            &[],
+                        )
+                        .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
+                        .map_err(|_| INVALID_OPERATION)?;
+                }
+                replacement
+            } else {
+                existing.local(device)?
+            };
             for (i, bytes) in data.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
                 let offset = u64::from(p.offset)
                     + (i as u64 + u64::from(at[1])) * u64::from(p.stride)
@@ -611,6 +736,9 @@ unsafe extern "C" fn sub(
                 p.buffer
                     .write(offset, bytes)
                     .map_err(|_| INVALID_OPERATION)?;
+            }
+            if forked {
+                *old = Arc::new(Level::new(full, Source::Rendered(p)));
             }
             return Ok(());
         }
@@ -641,21 +769,33 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         return;
     }
     current(|c| {
-        if levels != 1 || format != RGBA8 {
-            return Err(INVALID_OPERATION);
+        if format != RGBA8 {
+            return Err(INVALID_ENUM);
         }
         let size = extent(w, h)?;
-        if size.contains(&0) {
+        if size.contains(&0) || levels < 1 {
             return Err(INVALID_VALUE);
         }
+        if levels as usize > levels_for(size) {
+            return Err(INVALID_OPERATION);
+        }
+        let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(c.textures.active(target)?);
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
-        let budget = lock(&c.objects).textures.budget.clone();
-        let store = Pixels::new(&budget, size)?;
-        tex.level = Some(Arc::new(Level::new(size, Source::Owned(store))));
-        tex.immutable = true;
+        // Commit the immutable store only after every allocation succeeded.
+        let mut next = Texture {
+            params: tex.params,
+            immutable: true,
+            ..Default::default()
+        };
+        for i in 0..levels {
+            let shape = mip_extent(size, i as usize);
+            let store = Pixels::new(&budget, shape)?;
+            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, Source::Owned(store))));
+        }
+        *tex = next;
         Ok(())
     })
 }
@@ -681,10 +821,73 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
+        tex.chain = None;
+        tex.higher.fill(None);
         tex.level = Some(Arc::new(Level::new(
             [img.width, img.height],
             Source::External(img),
         )));
+        Ok(())
+    })
+}
+// Build mip levels from an application upload in its original linear color
+// space. Each destination texel covers a rational rectangle of source
+// texels. Exact area weights include the trailing row and column of NPOT
+// levels, and exactly one rounding step is used for each channel.
+fn shrink(source: &Level) -> Result<Arc<Level>> {
+    let Source::Owned(pixels) = &source.source else {
+        return Err(INVALID_OPERATION);
+    };
+    if source.size.contains(&0) {
+        return Err(INVALID_OPERATION);
+    }
+    let next = mip_extent(source.size, 1);
+    let mut dst = Pixels::new(&pixels.budget, next)?;
+    let [w, h] = source.size.map(|v| v as usize);
+    let [nw, nh] = next.map(|v| v as usize);
+    let total = (w * h) as u64;
+    for y in 0..nh {
+        for x in 0..nw {
+            let (x0, y0) = (x * w, y * h);
+            let (x1, y1) = (x0 + w, y0 + h);
+            let mut sum = [0u64; 4];
+            for py in y0 / nh..y1.div_ceil(nh) {
+                let wy = y1.min((py + 1) * nh) - y0.max(py * nh);
+                for px in x0 / nw..x1.div_ceil(nw) {
+                    let wx = x1.min((px + 1) * nw) - x0.max(px * nw);
+                    let at = (py * w + px) * 4;
+                    for (channel, v) in sum.iter_mut().enumerate() {
+                        *v += u64::from(pixels.bytes[at + channel]) * (wy * wx) as u64;
+                    }
+                }
+            }
+            let at = 4 * (y * nw + x);
+            dst.bytes[at..at + 4].copy_from_slice(&sum.map(|v| ((v + total / 2) / total) as u8));
+        }
+    }
+    Ok(Arc::new(Level::new(next, Source::Owned(dst))))
+}
+extern "C" fn generate_mipmap(target: u32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        let mut tex = lock(c.textures.active(target)?);
+        let base = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
+        let max = levels_for(base.size)
+            .saturating_sub(1)
+            .min(tex.params.max_level as usize);
+        let mut previous = base.clone();
+        let mut levels = tex.higher.clone();
+        for slot in levels.iter_mut().take(max) {
+            if tex.immutable && slot.is_none() {
+                break;
+            }
+            previous = shrink(&previous)?;
+            *slot = Some(previous.clone());
+        }
+        tex.higher = levels;
+        tex.chain = None;
         Ok(())
     })
 }
@@ -702,6 +905,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
         b"glTexStorage2D" => storage as _,
+        b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
         _ => null(),
     }
@@ -712,6 +916,74 @@ mod tests {
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;
+    #[test]
+    fn odd_pyramid_and_mutation_keep_exact_per_draw_levels() {
+        let _ctx = Session::open();
+        let mut bitmap = [0u8; 5 * 3 * 4];
+        for (i, pixel) in bitmap.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *pixel = [
+                if i % 5 == 4 { 255 } else { 0 },
+                if i / 5 == 2 { 255 } else { 0 },
+                0,
+                255,
+            ];
+        }
+        // SAFETY: exactly three tight rows.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA8 as i32,
+                5,
+                3,
+                0,
+                RGBA,
+                U8,
+                bitmap.as_ptr().cast(),
+            );
+        }
+        generate_mipmap(TARGET);
+        let a = checked_capture();
+        let pyramid = &a.chain.as_ref().unwrap().levels;
+        assert_eq!(
+            pyramid.iter().map(|p| p.size).collect::<Vec<_>>(),
+            [[5, 3], [2, 1], [1, 1]]
+        );
+        let Source::Owned(last) = &pyramid[2].source else {
+            unreachable!()
+        };
+        assert_eq!(last.bytes, [51, 85, 0, 255]);
+        let patch = [99u8; 4];
+        // SAFETY: one RGBA8 pixel.
+        unsafe {
+            sub(TARGET, 2, 0, 0, 1, 1, RGBA, U8, patch.as_ptr().cast());
+        }
+        let b = checked_capture();
+        let next = &b.chain.as_ref().unwrap().levels;
+        assert!(Arc::ptr_eq(&pyramid[0], &next[0]) && Arc::ptr_eq(&pyramid[1], &next[1]));
+        assert!(!Arc::ptr_eq(&pyramid[2], &next[2]));
+        assert_eq!(last.bytes, [51, 85, 0, 255]);
+        param(TARGET, MAX_LEVEL, 1);
+        assert_eq!(checked_capture().chain.unwrap().levels.len(), 2);
+        param(TARGET, MAX_LEVEL, 0);
+        assert!(checked_capture().chain.is_none());
+    }
+    #[test]
+    fn immutable_mip_range_ends_at_allocated_level() {
+        let _ctx = Session::open();
+        storage(TARGET, 3, RGBA8, 32, 16);
+        let sample = checked_capture();
+        assert_eq!(sample.chain.unwrap().levels.len(), 3);
+        assert_eq!(sample.sampler.mip, Some(Filter::Linear));
+        let fresh = checked_capture();
+        let before = fresh.chain.unwrap();
+        // SAFETY: level three is unallocated and must not consume the pointer.
+        unsafe { sub(TARGET, 3, 0, 0, 1, 1, RGBA, U8, null()) };
+        assert!(Arc::ptr_eq(
+            &before.levels[2],
+            &checked_capture().chain.unwrap().levels[2]
+        ));
+    }
     struct Session(g31_abi::Handle);
     impl Session {
         fn open() -> Self {

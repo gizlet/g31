@@ -66,7 +66,37 @@ impl Shader {
 }
 struct Executable {
     program: Arc<Program>,
+    // A variant belongs to the last successful link, not to the current
+    // attachment list. Shader objects can be deleted immediately after link.
+    sources: [Arc<str>; 2],
+    variants: Mutex<Vec<(u8, Arc<Program>)>>,
     values: Mutex<Values>,
+}
+impl Executable {
+    fn variant(&self, mask: u8) -> Result<Arc<Program>> {
+        if mask == 0 {
+            return Ok(self.program.clone());
+        }
+        let mut v = lock(&self.variants);
+        if let Some((_, program)) = v.iter().find(|(m, _)| *m == mask) {
+            return Ok(program.clone());
+        }
+        let vs = compile_stage(Stage::Vertex, &self.sources[0]).map_err(|_| INVALID_OPERATION)?;
+        let fs = compile_stage(Stage::Fragment, &self.sources[1]).map_err(|_| INVALID_OPERATION)?;
+        let compiled =
+            graphics::link_with_clip_distances(&vs, &fs, mask).map_err(|_| INVALID_OPERATION)?;
+        if compiled.uniforms() != self.program.uniforms() {
+            return Err(INVALID_OPERATION);
+        }
+        let compiled = Arc::new(compiled);
+        // Bound cached code independently of the number of outstanding draws.
+        if v.len() == 16 {
+            v.remove(0);
+        }
+        v.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        v.push((mask, compiled.clone()));
+        Ok(compiled)
+    }
 }
 struct Values {
     numeric: Vec<f32>,
@@ -220,7 +250,7 @@ impl Objects {
             }
         }
     }
-    fn link_stages(&self, p: u32) -> std::result::Result<Program, String> {
+    fn link_stages(&self, p: u32) -> std::result::Result<(Program, [Arc<str>; 2]), String> {
         let ids = &self.programs[&p].attached;
         if ids.len() != 2 {
             return Err("expected one vertex and one fragment shader".into());
@@ -233,11 +263,17 @@ impl Objects {
                 .ok_or_else(|| format!("missing {stage:?} shader"))?;
             let source = shader
                 .compiled
-                .as_deref()
+                .as_ref()
                 .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
-            compile_stage(stage, source).map_err(|d| d.to_string())
+            compile_stage(stage, source)
+                .map(|s| (s, source.clone()))
+                .map_err(|d| d.to_string())
         };
-        graphics::link(&stage(Stage::Vertex)?, &stage(Stage::Fragment)?).map_err(|d| d.to_string())
+        let (vertex, a) = stage(Stage::Vertex)?;
+        let (fragment, b) = stage(Stage::Fragment)?;
+        graphics::link(&vertex, &fragment)
+            .map(|program| (program, [a, b]))
+            .map_err(|d| d.to_string())
     }
 }
 pub type Group = Arc<Mutex<Objects>>;
@@ -246,6 +282,7 @@ pub struct Binding {
     pub(super) textures: super::texture::Units,
     pub(super) frames: super::framebuffer::Bindings,
     pub(super) raster: super::raster::State,
+    pub(super) clip_mask: u8,
     pub objects: Group,
     pub client: Client,
     bound: Option<(u32, Arc<Executable>)>,
@@ -262,6 +299,7 @@ impl Binding {
             textures: Default::default(),
             frames: Default::default(),
             raster: Default::default(),
+            clip_mask: 0,
             client,
             objects,
             bound: None,
@@ -276,7 +314,7 @@ impl Binding {
         let result = table.link_stages(name);
         let link = table.programs.get_mut(&name).unwrap();
         match result {
-            Ok(program) => {
+            Ok((program, sources)) => {
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(program.uniform_words())
@@ -284,6 +322,8 @@ impl Binding {
                 values.resize(program.uniform_words(), 0.);
                 let binary = Arc::new(Executable {
                     program: Arc::new(program),
+                    sources,
+                    variants: Mutex::default(),
                     values: Mutex::new(Values {
                         numeric: values,
                         sampler: 0,
@@ -352,6 +392,7 @@ impl Binding {
     }
     pub fn record(&self) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let program = bin.variant(self.clip_mask)?;
         let src = lock(&bin.values);
         let mut values = Vec::new();
         values
@@ -364,7 +405,7 @@ impl Binding {
             .map(|_| self.textures.capture(src.sampler))
             .transpose()?;
         Ok(Recorded {
-            program: bin.program.clone(),
+            program,
             values,
             texture,
         })
@@ -381,6 +422,48 @@ impl Drop for Binding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipping_uses_the_installed_program_not_newly_attached_sources() {
+        let mut gl = Binding::new(Client::Desktop, Group::default());
+        let mut t = lock(&gl.objects);
+        let p = t.new_program().unwrap();
+        for (stage, text) in [
+            (
+                Stage::Vertex,
+                include_str!("../../../compiler/tests/shaders/clip.vert"),
+            ),
+            (
+                Stage::Fragment,
+                include_str!("../../../compiler/tests/shaders/clip.frag"),
+            ),
+        ] {
+            let id = t.new_shader(stage).unwrap();
+            let shader = t.shader_mut(id).unwrap();
+            shader.source = Arc::from(text);
+            shader.compile(Client::Desktop);
+            t.attach(p, id, Client::Desktop).unwrap();
+            t.delete_shader(id).unwrap();
+        }
+        drop(t);
+        gl.link(p).unwrap();
+        gl.use_program(p).unwrap();
+        let ordinary = gl.record().unwrap();
+        let mut t = lock(&gl.objects);
+        for id in t.program(p).unwrap().shaders().to_vec() {
+            t.detach(p, id).unwrap();
+        }
+        drop(t);
+        gl.clip_mask = 0x81;
+        let clipped = gl.record().unwrap();
+        assert_eq!(clipped.program.clip_distance_mask(), 0x81);
+        assert_eq!(ordinary.program.clip_distance_mask(), 0);
+        assert!(Arc::ptr_eq(&gl.record().unwrap().program, &clipped.program));
+        gl.clip_mask = 0;
+        assert!(Arc::ptr_eq(
+            &gl.record().unwrap().program,
+            &ordinary.program
+        ));
+    }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
 

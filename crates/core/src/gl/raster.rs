@@ -173,20 +173,33 @@ impl State {
             && (mask & 0x400 == 0 || self.stencil_test.write_mask == 0xff)
     }
 }
+fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
+    if (0x3000..0x3008).contains(&cap) {
+        if c.client != Client::Desktop {
+            return Err(INVALID_ENUM);
+        }
+        let mask = 1u8 << (cap - 0x3000);
+        match update {
+            Some(true) => c.clip_mask |= mask,
+            Some(false) => c.clip_mask &= !mask,
+            None => {}
+        }
+        return Ok(c.clip_mask & mask != 0);
+    }
+    let flag = c.raster.flag(cap)?;
+    if let Some(v) = update {
+        *flag = v
+    }
+    Ok(*flag)
+}
 extern "C" fn enable(cap: u32) {
-    current(|c| {
-        *c.raster.flag(cap)? = true;
-        Ok(())
-    })
+    current(|c| capability(c, cap, Some(true)).map(|_| ()))
 }
 extern "C" fn disable(cap: u32) {
-    current(|c| {
-        *c.raster.flag(cap)? = false;
-        Ok(())
-    })
+    current(|c| capability(c, cap, Some(false)).map(|_| ()))
 }
 extern "C" fn is_enabled(cap: u32) -> u8 {
-    current(|c| Ok((*c.raster.flag(cap)?).into()))
+    current(|c| capability(c, cap, None).map(u8::from))
 }
 extern "C" fn viewport(x: i32, y: i32, w: i32, h: i32) {
     current(|c| {
