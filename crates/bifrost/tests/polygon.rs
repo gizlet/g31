@@ -5,6 +5,8 @@ mod counter;
 mod decode;
 #[path = "polygon/gather.rs"]
 mod gather;
+#[path = "polygon/grouped.rs"]
+mod grouped;
 use g31_bifrost::{
     Error,
     polygon::{Builder, Launch},

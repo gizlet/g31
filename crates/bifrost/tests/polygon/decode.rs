@@ -55,7 +55,8 @@ fn decode(k: &Kernel, push: &[u8]) -> Vec<Tuple> {
         let end = at == words.len();
         assert_eq!(b(94, 3), if end { 0 } else { 3 });
         assert_eq!(b(99, 1), u32::from(!end));
-        assert_eq!(b(100, 1), u32::from(msg == 6 && !end));
+        let staging_read = msg == 6 || msg == 7 && b(43, 23) & !511 == 0x2f4400;
+        assert_eq!(b(100, 1), u32::from(staging_read && !end));
         assert_eq!(b(107, 8), u32::from(msg != 0 && !end));
         assert_eq!(b(115, 3), 0);
         let (mut a, mut c, mut mode) = (b(28, 5), b(33, 6), b(39, 4));
@@ -112,16 +113,33 @@ impl Lane<'_> {
         let op = t.fma;
         let add = t.add;
         if t.msg == 7 {
-            // ATOM_C1.i32.ainc and ATOM_CX in one tuple. Decode and
-            // resolve the paired operands independently of the job.
-            assert_eq!((t.mode, t.stage), (8, 0));
-            assert_eq!((op & !63, add & !511), (0x2f5e00, 0xd7400));
-            assert_eq!((op & 63, add & 63, (add >> 6) & 7), (44, 44, 5));
+            // Check both pipes' addresses and the data source shared
+            // between ATOM_C and ATOM_CX. AINC has no source payload.
+            assert_eq!(
+                (t.mode, op & 63, add & !511, add & 63),
+                (8, 44, 0xd7400, 44)
+            );
             for half in [op, add] {
                 let address = u64::from(src(half)) | u64::from(src(half >> 3)) << 32;
                 assert_eq!(address, COUNTER);
             }
-            *self.counter = self.counter.wrapping_add(1);
+            let increment = match op & !511 {
+                0x2f5e00 => {
+                    assert_eq!(((op >> 6) & 7, (add >> 6) & 7, t.stage), (0, 5, 0));
+                    1
+                }
+                0x2f4400 => {
+                    assert_eq!(((op >> 6) & 7, (add >> 6) & 7), (0, 0));
+                    assert_eq!((t.reads[0], t.stage), (2, 2));
+                    let payload = src(add >> 6);
+                    assert!(payload <= 1);
+                    // Treat the entire staging pair as clobbered.
+                    self.r[t.stage..t.stage + 2].fill(None);
+                    payload
+                }
+                _ => panic!("unknown atomic {op:#x}"),
+            };
+            *self.counter = self.counter.wrapping_add(increment);
             return;
         }
         if t.msg != 0 {
@@ -168,6 +186,7 @@ impl Lane<'_> {
             assert_eq!(t.mode, 13);
             match add & !7 {
                 0x3cbc8 => (src(add) as f32).to_bits(),
+                0x3ec28 => f(add).floor().to_bits(),
                 0x3c9b8 => {
                     // The shader must clamp first. Don't let a saturating
                     // host float cast mask invalid F32_TO_U32.rtz inputs.
@@ -190,6 +209,7 @@ impl Lane<'_> {
                 _ if op & !7 == 0x701968 => src(op),
                 _ if op & !63 == 0x73c0c0 => src(op).checked_mul(src(op >> 3)).unwrap(),
                 _ if op & !511 == 0x319000 => (src(op) << src(op >> 6)) & src(op >> 3),
+                _ if op & !511 == 0x307000 => (src(op) >> (src(op >> 6) & 31)) | src(op >> 3),
                 _ if op & !0x3fff == 0x2e0000 => {
                     let (x, y) = (f(op), f(op >> 3));
                     let pick = match (op >> 12) & 3 {
@@ -230,7 +250,12 @@ pub fn run_with_counter(
     let src = (kernel.input_stride() / 4) as usize;
     let dst = (kernel.output_stride() / 4) as usize;
     assert!(input.len().is_multiple_of(src));
-    let groups = u32::try_from(input.len() / src).unwrap();
+    let records = u32::try_from(input.len() / src).unwrap();
+    let groups = records.checked_mul(kernel.groups_per_record()).unwrap();
+    assert_eq!(
+        kernel.input_bytes(groups).unwrap() as usize,
+        input.len() * 4
+    );
     let scratch = kernel.tls_per_thread();
     let tls = if scratch == 0 { 0 } else { 0x8000_0000 };
     let job = kernel
@@ -269,7 +294,7 @@ pub fn run_with_counter(
     let pairs = ((word(240) >> 15) & 127) as usize;
     let mut count = params.len();
     if kernel.gathers_records() {
-        assert_eq!(word(336 + 4 * count), ((groups - 1) as f32).to_bits());
+        assert_eq!(word(336 + 4 * count), ((records - 1) as f32).to_bits());
         count += 1;
     }
     if kernel.gathers_words() {
@@ -289,6 +314,7 @@ pub fn run_with_counter(
     let mut out = vec![None; dst * (groups * local) as usize];
     for (global, chunk) in out.chunks_exact_mut(dst).enumerate() {
         let group = global / local as usize;
+        let record = group / kernel.groups_per_record() as usize;
         let indexed = kernel.gathers_records() || kernel.gathers_words();
         let mut lane = Lane {
             r: [None; 64],
@@ -296,14 +322,14 @@ pub fn run_with_counter(
             input: if indexed {
                 input
             } else {
-                &input[src * group..][..src]
+                &input[src * record..][..src]
             },
             output: chunk,
             counter,
             input_base: if indexed {
                 INPUT
             } else {
-                INPUT + (group * src * 4) as u64
+                INPUT + (record * src * 4) as u64
             },
             output_base: OUTPUT + (global * dst * 4) as u64,
         };

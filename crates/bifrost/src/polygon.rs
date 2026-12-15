@@ -40,6 +40,7 @@ enum Op {
     Min,
     Max,
     Rcp,
+    Floor,
     Fma,
     Gt,
     Ge,
@@ -47,6 +48,7 @@ enum Op {
     Store(u32),
     Store4(u32),
     AtomicIncrement,
+    AtomicIncrementIf,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Node {
@@ -58,7 +60,10 @@ impl Node {
         self.args.iter().copied().take_while(|&i| i != NONE)
     }
     fn side_effect(self) -> bool {
-        matches!(self.op, Op::Store(_) | Op::Store4(_) | Op::AtomicIncrement)
+        matches!(
+            self.op,
+            Op::Store(_) | Op::Store4(_) | Op::AtomicIncrement | Op::AtomicIncrementIf
+        )
     }
 }
 
@@ -126,11 +131,22 @@ pub struct Builder {
     input: u32,
     output: u32,
     local: u32,
+    groups_per_record: u32,
     graph: RefCell<Graph>,
 }
 
 impl Builder {
     pub fn new(input_stride: u32, output_stride: u32, local: u32) -> Result<Self, Error> {
+        Self::new_grouped(input_stride, output_stride, local, 1)
+    }
+    /// Consecutive runs of workgroups share one immutable input record.
+    /// Group and global IDs, as well as all output offsets, stay physical.
+    pub fn new_grouped(
+        input_stride: u32,
+        output_stride: u32,
+        local: u32,
+        groups_per_record: u32,
+    ) -> Result<Self, Error> {
         if [input_stride, output_stride]
             .iter()
             .any(|s| *s == 0 || !s.is_multiple_of(4))
@@ -138,7 +154,10 @@ impl Builder {
         {
             return Err(Error::InvalidStride);
         }
-        Dispatch1D::new(1, local)?;
+        Dispatch1D::new(groups_per_record, local)?;
+        if !groups_per_record.is_power_of_two() {
+            return Err(Error::InvalidExtent);
+        }
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let owner = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -148,6 +167,7 @@ impl Builder {
             input: input_stride,
             output: output_stride,
             local,
+            groups_per_record,
             graph: RefCell::default(),
         })
     }
@@ -181,7 +201,7 @@ impl Builder {
             Op::Uniform(i) => graph.push.users = graph.push.users.max(usize::from(i) + 1),
             Op::RecordAddress => graph.push.records = true,
             Op::WordAddress => graph.push.words = true,
-            Op::AtomicIncrement => graph.push.counter = true,
+            Op::AtomicIncrement | Op::AtomicIncrementIf => graph.push.counter = true,
             Op::Load(at) | Op::Quad(at, _) | Op::Gather(at) | Op::Store(at) | Op::Store4(at) => {
                 let vector = matches!(op, Op::Quad(..) | Op::Store4(_));
                 let width = if vector { 16 } else { 4 };
@@ -273,6 +293,9 @@ impl Builder {
     pub fn rcp(&self, x: Value) -> Value {
         self.value(Op::Rcp, &[x])
     }
+    pub fn floor(&self, x: Value) -> Value {
+        self.value(Op::Floor, &[x])
+    }
     pub fn fma(&self, x: Value, y: Value, z: Value) -> Value {
         self.value(Op::Fma, &[x, y, z])
     }
@@ -296,6 +319,11 @@ impl Builder {
     /// atomic message in program order, even when adjacent.
     pub fn atomic_increment(&self) {
         self.value(Op::AtomicIncrement, &[]);
+    }
+    /// Add one when the f32 mask is 1.0. Other masks (including NaN)
+    /// issue an atomic addition of zero to the same bound counter.
+    pub fn atomic_increment_if(&self, mask: Value) {
+        self.value(Op::AtomicIncrementIf, &[mask]);
     }
     pub fn finish(self) -> Result<Kernel, Error> {
         let graph = self.graph.into_inner();
@@ -326,13 +354,20 @@ impl Builder {
         if graph.push.count() > MAX_UNIFORMS {
             return Err(Error::InvalidUniform);
         }
-        let (code, tls) = emit::compile(&graph.nodes, self.input, self.output, graph.push)?;
+        let (code, tls) = emit::compile(
+            &graph.nodes,
+            self.input,
+            self.output,
+            self.groups_per_record,
+            graph.push,
+        )?;
         Ok(Kernel {
             code,
             tls,
             input: self.input,
             output: self.output,
             local: self.local,
+            groups_per_record: self.groups_per_record,
             push: graph.push,
             vector_input: graph.vector_input,
             vector_output: graph.vector_output,
@@ -347,6 +382,7 @@ pub struct Kernel {
     input: u32,
     output: u32,
     local: u32,
+    groups_per_record: u32,
     push: PushLayout,
     vector_input: bool,
     vector_output: bool,
@@ -369,6 +405,23 @@ impl Kernel {
     }
     pub fn input_stride(&self) -> u32 {
         self.input
+    }
+    pub fn groups_per_record(&self) -> u32 {
+        self.groups_per_record
+    }
+    /// Exact input extent for a complete set of physical workgroups.
+    pub fn input_bytes(&self, groups: u32) -> Result<u32, Error> {
+        Dispatch1D::new(groups, self.local)?;
+        if !groups.is_multiple_of(self.groups_per_record) {
+            return Err(Error::InvalidExtent);
+        }
+        let bytes = (groups / self.groups_per_record)
+            .checked_mul(self.input)
+            .ok_or(Error::InvalidExtent)?;
+        if self.gathers_words() && bytes / 4 > MAX_EXACT_INTEGER {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(bytes)
     }
     pub fn output_stride(&self) -> u32 {
         self.output
@@ -430,6 +483,7 @@ impl Kernel {
             threads_per_core,
         } = launch;
         let grid = Dispatch1D::new(groups, self.local)?;
+        let input_bytes = self.input_bytes(groups)?;
         if uniforms.len() != self.push.users || !uniforms.iter().all(|v| v.is_finite()) {
             return Err(Error::InvalidUniform);
         }
@@ -442,7 +496,7 @@ impl Kernel {
             (code, self.code.len() as u64, 16),
             (
                 input,
-                n * u64::from(self.input),
+                u64::from(input_bytes),
                 if self.vector_input { 16 } else { 4 },
             ),
             (
@@ -477,14 +531,11 @@ impl Kernel {
             data[i + 2] = v.to_bits();
         }
         if self.gathers_records() {
-            data[2 + self.push.users] = ((groups - 1) as f32).to_bits();
+            let records = groups / self.groups_per_record;
+            data[2 + self.push.users] = ((records - 1) as f32).to_bits();
         }
         if self.gathers_words() {
-            let total = n * u64::from(self.input / 4);
-            if total > u64::from(MAX_EXACT_INTEGER) {
-                return Err(Error::InvalidExtent);
-            }
-            data[2 + self.push.word_bound()] = ((total - 1) as f32).to_bits();
+            data[2 + self.push.word_bound()] = ((input_bytes / 4 - 1) as f32).to_bits();
         }
         if self.uses_counter() {
             let lo = self.push_words(); // +2 input words, -2 counter words

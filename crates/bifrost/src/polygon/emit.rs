@@ -218,6 +218,33 @@ impl Binary {
                 let (r, s) = full_ports(dst, &[x], true)?;
                 return self.push(&clause(r, FMA_NOP, 0x3cbc8 | s, NEXT));
             }
+            Op::Floor => {
+                // FROUND.f32.rtn, no widening or source modifiers.
+                let (r, s) = full_ports(dst, &[x], true)?;
+                return self.push(&clause(r, FMA_NOP, 0x3ec28 | s, NEXT));
+            }
+            Op::AtomicIncrementIf => {
+                // Compare the f32 mask with 1.0 (EC0 low), selecting
+                // integer 1 (EC0 high) or zero into scratch r2.
+                let (r, s) = full_ports(2, &[x], false)?;
+                self.push(&extended(
+                    r,
+                    0x2e0000 | s | (4 << 3) | (5 << 6) | (3 << 9),
+                    ADD_NOP,
+                    NEXT,
+                    (1 << 32) | u64::from(1f32.to_bits()),
+                ))?;
+                // The paired AADD and ATOM_CX read the same address
+                // and operand (port 0, r2). Reserve r2:r3 as the atomic
+                // staging pair and serialize before reusing the scratch.
+                let pair = 0x82 + self.layout.scalar_count().div_ceil(2);
+                return self.push(&clause(
+                    (32 << 25) | (2 << 20) | pair as u128,
+                    0x2f4400 | 4 | (5 << 3),
+                    0xd7400 | 4 | (5 << 3),
+                    NEXT | (ATOMIC << 35) | (1 << 24) | (2 << 18) | (1 << 17),
+                ));
+            }
             Op::AtomicIncrement => {
                 // The no-return AINC form has no staging operands. Both
                 // pipes take the same global address. ATOM_CX's unused
@@ -380,6 +407,7 @@ pub(super) fn compile(
     nodes: &[Node],
     input: u32,
     output: u32,
+    groups_per_record: u32,
     layout: PushLayout,
 ) -> Result<(Vec<u8>, u32), Error> {
     let mut alloc = Allocator {
@@ -415,7 +443,21 @@ pub(super) fn compile(
             }
         }
     }
-    alloc.binary.base(0, 57, input, 0x81)?;
+    let record = if groups_per_record == 1 {
+        57
+    } else {
+        // RSHIFT_OR.i32 r0, r57, #0, k.b0. Preserve r57 for group_x().
+        let (r, s) = full_ports(0, &[57], false)?;
+        alloc.binary.push(&extended(
+            r,
+            0x307000 | s | (3 << 3) | (4 << 6),
+            ADD_NOP,
+            NEXT,
+            u64::from(groups_per_record.ilog2()),
+        ))?;
+        0
+    };
+    alloc.binary.base(0, record, input, 0x81)?;
     alloc.binary.base(1, 60, output, 0x80)?;
     for (pc, node) in nodes.iter().enumerate() {
         if !node.side_effect() && (node.args[0] == NONE || alloc.places[pc].next == 0) {
