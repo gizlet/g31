@@ -1,0 +1,261 @@
+//! Exercise the real linked shaders, tiler chain, descriptor bytes and
+//! separate JS1/JS0 validation graphs. No DRM file or GPU is opened.
+use super::*;
+use crate::{
+    Sampler, SamplerParams,
+    triangle::{
+        pass::msaa::layer_state,
+        raster::{Plane, TextureSource},
+        sampled,
+    },
+};
+use g31_bifrost::texture::Format;
+
+const OFFSET: u32 = 192;
+const LAYER: u64 = 256 * 64;
+const SRC_OFFSET: u32 = 128;
+const SRC_STEP: u32 = 320 * 64;
+
+fn mapping(handle: u32, size: u64) -> Mapping {
+    Mapping {
+        handle,
+        generation: u64::from(handle),
+        reservation: u64::from(handle),
+        gpu_va: u64::from(handle + 1) << 24,
+        size,
+        ..map()[0]
+    }
+}
+fn view(i: usize, depth: bool) -> TextureInfo {
+    let index = i as u32;
+    TextureInfo {
+        mapping: mapping(10 + 4 * u32::from(depth) + index, 4096),
+        size: [64; 2],
+        levels: 1,
+        srgb: false,
+        clamped: false,
+        sampler: Sampler::NEAREST,
+        params: SamplerParams::default(),
+        source: TextureSource::Plane(Plane {
+            mapping: mapping(8 + u32::from(depth), u64::from(SRC_OFFSET + 4 * SRC_STEP)),
+            depth_pair: depth,
+            stride: 320,
+            offset: SRC_OFFSET + index * SRC_STEP,
+            format: if depth { Format::Rgba8 } else { Format::Bgra8 },
+        }),
+    }
+}
+fn mappings(planes: u32) -> [Mapping; 5] {
+    let mut m = map();
+    m[0].size = 64 << 10;
+    m[4].size = u64::from(OFFSET) + u64::from(planes) * LAYER;
+    m
+}
+fn valid(plan: &Plan<'_>, packet: &Packet, maps: [Mapping; 5]) -> bool {
+    plan.graph(packet, maps)
+        .is_ok_and(|(s, vt, fs)| s.check(&vt).is_ok() && s.check(&fs).is_ok())
+}
+fn word(dst: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(dst[at..at + 4].try_into().unwrap())
+}
+fn configure(plan: &mut Plan<'_>, depth: bool) {
+    let groups = if depth { 8 } else { 4 };
+    for i in 0..groups {
+        let zs = i >= 4;
+        let texture = view(i % 4, zs);
+        let bytes = texture.descriptor().unwrap();
+        let table = if zs { 96 } else { 64 };
+        let plane = texture.plane().unwrap();
+        assert_eq!(
+            ptr(&bytes, table),
+            plane.mapping.gpu_va + u64::from(plane.offset)
+        );
+        assert_eq!(word(&bytes, table + 8), 320);
+        for index in [2 * i, 2 * i + 1] {
+            plan.states[index] = layer_state(i % 4, zs);
+            plan.textures[index] = Some(texture);
+        }
+    }
+    plan.output_offset = OFFSET;
+}
+
+#[test]
+fn four_masked_views_feed_either_native_resolve_or_layered_store() {
+    let copy = sampled::program().unwrap();
+    let draws = sampled::quad(&copy).repeat(4);
+    let mut plan = Plan::new(&draws).unwrap();
+    configure(&mut plan, false);
+    for (mode, planes, store) in [(SampleMode::Layered4, 4, 3), (SampleMode::Resolve4, 1, 1)] {
+        plan.mode = mode;
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        let maps = mappings(planes);
+        let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+        assert_eq!(
+            space.check(&vt).unwrap().handles(),
+            &[1, 3, 4, 8, 10, 11, 12, 13]
+        );
+        assert_eq!(
+            space.check(&fs).unwrap().handles(),
+            &[1, 2, 3, 4, 5, 8, 10, 11, 12, 13]
+        );
+        assert_eq!(ptr(&image.fragment, 224), BASE.target + u64::from(OFFSET));
+        assert_eq!(ptr(&image.fragment, 232), LAYER << 32 | 256);
+        assert_eq!((word(&image.fragment, 196) >> 12) & 3, store);
+        assert_eq!(word(&image.fragment, 108) & 63, 0x12);
+        assert_eq!((word(&image.draws[0], triangle::CONTEXT + 8) >> 13) & 7, 2);
+        for (i, job) in image.draws.iter().enumerate() {
+            assert_eq!(word(job, 544) & 0x7ffff, 0x10000 | (1 << (i / 2)));
+            assert_eq!(ptr(job, 352), view(i / 2, false).mapping.gpu_va);
+            assert_eq!(ptr(job, 264), BASE.geometry + triangle::CONTEXT as u64);
+        }
+        let mut short = maps;
+        short[4].size -= 1;
+        assert!(!valid(&plan, &image, short));
+        if mode == SampleMode::Layered4 {
+            assert!(!valid(&plan, &image, mappings(1)));
+        }
+        for (at, bit) in [
+            (108, 1),
+            (110, 8),
+            (197, 0x10),
+            (224, 64),
+            (236, 64),
+            (256, 1),
+        ] {
+            image.fragment[at] ^= bit;
+            assert!(!valid(&plan, &image, maps), "fragment field {at}");
+            image.fragment[at] ^= bit;
+        }
+        for (draw, at, bit) in [
+            (0, triangle::CONTEXT + 9, 0x40),
+            (1, 544, 2),
+            (7, 550, 2),
+            (6, 352, 64),
+        ] {
+            image.draws[draw][at] ^= bit;
+            assert!(!valid(&plan, &image, maps), "draw {draw}, field {at}");
+            image.draws[draw][at] ^= bit;
+        }
+        assert!(valid(&plan, &image, maps));
+    }
+}
+
+#[test]
+fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
+    let program = crate::triangle::pass::clear_shader().unwrap();
+    let patch = crate::RectClear {
+        color_mask: 5,
+        scissor: Some([3, 7, 32, 11]),
+        depth: Some(0.25),
+        stencil: Some((0xab, 0xf0)),
+        ..Default::default()
+    };
+    let draws = sampled::quad(program)
+        .map(|d| BatchDraw {
+            uniforms: &[0., 1., 0.5, 0.5],
+            ..d
+        })
+        .repeat(2);
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mode = SampleMode::Layered4;
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(6, LAYER * 4),
+        stride: 256,
+        depth: 1.0,
+        stencil: 0,
+    });
+    plan.states[..2].fill(RasterState {
+        sample_mask: 2,
+        alpha_to_coverage: true,
+        ..Default::default()
+    });
+    plan.states[2..].fill(patch.state(true).unwrap());
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    assert!(valid(&plan, &image, mappings(4)));
+    for g in &image.draws[..2] {
+        assert_eq!(word(g, 544) & 0x7ffff, 0x10002);
+        assert_eq!((word(g, 548) >> 17) & 1, 1);
+    }
+    for g in &image.draws[2..] {
+        assert_eq!(word(g, 544) & 0x7ffff, 0x1ffff);
+        assert_eq!(word(g, 548), 0x1f0f0);
+        assert_eq!(word(g, 580) >> 28, 5);
+        assert_eq!(word(g, 728), 3 | (7 << 16));
+        assert_eq!(word(g, 732), 34 | (17 << 16));
+        assert_eq!(word(g, 720), 0.25f32.to_bits());
+        assert_eq!(word(g, 724), 0.25f32.to_bits());
+    }
+    image.draws[1][550] ^= 2;
+    assert!(!valid(&plan, &image, mappings(4)));
+}
+
+#[test]
+fn layered_d24s8_restore_and_color_survive_the_same_pass() {
+    let copy = sampled::program().unwrap();
+    let zs = g31_compiler::graphics::depth_restore().unwrap();
+    let mut draws = sampled::quad(&copy).repeat(4);
+    draws.extend(sampled::quad(&zs).repeat(4));
+    let mut plan = Plan::new(&draws).unwrap();
+    configure(&mut plan, true);
+    plan.mode = SampleMode::Layered4;
+    plan.order = StoreOrder::Bgra;
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(6, 384 * 64 * 4),
+        stride: 384,
+        depth: 0.5,
+        stencil: 19,
+    });
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    let maps = mappings(4);
+    let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+    assert_eq!(
+        space.check(&vt).unwrap().handles(),
+        &[1, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
+    assert_eq!(
+        space.check(&fs).unwrap().handles(),
+        &[1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
+    assert_eq!((word(&image.fragment, 204) >> 8) & 3, 3);
+    assert_eq!(ptr(&image.fragment, 216), ((384 * 64) << 32) | 384);
+    assert_eq!(ptr(&image.fragment, 296), LAYER << 32 | 256);
+    assert_eq!(word(&image.fragment, 260), 0x860ab299);
+    for (i, job) in image.draws[8..].iter().enumerate() {
+        assert_eq!(word(job, 544) & 0x7ffff, 0x10000 | (1 << (i / 2)));
+        assert_eq!(word(job, 520), 0x20001);
+        assert_eq!((word(job, 528) >> 21) & 0xf, 0xf);
+        assert_eq!(ptr(job, 352), view(i / 2, true).mapping.gpu_va);
+    }
+    for (at, bit) in [
+        (205, 1),
+        (208, 64),
+        (216, 64),
+        (220, 64),
+        (261, 0x20),
+        (300, 64),
+    ] {
+        image.fragment[at] ^= bit;
+        assert!(!valid(&plan, &image, maps), "fragment field {at}");
+        image.fragment[at] ^= bit;
+    }
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(!valid(&plan, &image, maps));
+    assert!(plan.encode(BASE, 0x809).is_err());
+    plan.depth.as_mut().unwrap().mapping.size += 1;
+    for mask in [0, 3, 16, 0xffff] {
+        plan.states[8].sample_mask = mask;
+        assert!(plan.encode(BASE, 0x809).is_err());
+    }
+    plan.states[8] = layer_state(0, true);
+    let mut changed = view(3, true);
+    let TextureSource::Plane(ref mut last) = changed.source else {
+        unreachable!()
+    };
+    last.mapping.size -= 1;
+    plan.textures[15] = Some(changed);
+    assert!(!valid(&plan, &image, maps));
+    plan.textures[15] = Some(view(3, true));
+    assert!(valid(&plan, &image, maps));
+    plan.depth.as_mut().unwrap().mapping = maps[4];
+    assert!(!valid(&plan, &image, maps));
+}

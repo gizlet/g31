@@ -2,6 +2,7 @@
 //! implemented by drawing a sampled full-screen quad before user geometry.
 //! A same-image load snapshots through a separate GPU BO first, so no pass
 //! ever samples its own writeback target.
+pub(super) mod msaa;
 mod probe;
 mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
@@ -9,6 +10,7 @@ use crate::{
     BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
     SampledImage, Sampler, StencilOp, StencilTest, Triangle,
 };
+use g31_bifrost::triangle::SampleMode;
 use std::{io, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug)]
@@ -104,7 +106,7 @@ impl ColorAttachment<'_> {
 }
 
 impl RectClear {
-    fn state(self, zs: bool) -> io::Result<RasterState> {
+    pub(super) fn state(self, zs: bool) -> io::Result<RasterState> {
         if self.color_mask > 15
             || self.scissor.is_some_and(|r| r[2] < 0 || r[3] < 0)
             || self.depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
@@ -136,7 +138,7 @@ impl RectClear {
     }
 }
 
-fn clear_shader() -> io::Result<&'static Program> {
+pub(super) fn clear_shader() -> io::Result<&'static Program> {
     static CLEAR: OnceLock<Program> = OnceLock::new();
     if let Some(p) = CLEAR.get() {
         return Ok(p);
@@ -158,6 +160,15 @@ fn copy_shader() -> io::Result<&'static Program> {
     }
     let program = super::sampled::program()?;
     Ok(COPY.get_or_init(|| program))
+}
+
+fn restore_shader() -> io::Result<&'static Program> {
+    static RESTORE: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_restore().map_err(io::Error::other)?;
+    Ok(RESTORE.get_or_init(|| program))
 }
 
 fn quad<'a>(
@@ -254,7 +265,16 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.render_pass_inner(dst, offset, load, ops, depth, inputs, None)
+        self.render_pass_inner(
+            dst,
+            offset,
+            load,
+            ops,
+            depth,
+            inputs,
+            None,
+            SampleMode::Single,
+        )
     }
 
     #[allow(
@@ -270,6 +290,7 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
         external: Option<super::vertices::External<'_>>,
+        mode: SampleMode,
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if let Some(d) = depth
@@ -286,7 +307,12 @@ impl Device {
             ColorLoad::Clear(c) => c,
             _ => [0; 4],
         };
-        if count == 0 && depth.is_none() && offset == 0 && external.is_none() {
+        if count == 0
+            && depth.is_none()
+            && offset == 0
+            && external.is_none()
+            && mode == SampleMode::Single
+        {
             let mut bytes = initial;
             if dst.bgra {
                 bytes.swap(0, 2);
@@ -416,6 +442,7 @@ impl Device {
             depth,
             dependencies,
             external,
+            mode,
         )
         .map(|batch| batch.finish)
     }
@@ -439,7 +466,6 @@ impl Device {
         depth: DepthStencil<'_>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        static RESTORE: OnceLock<Program> = OnceLock::new();
         dst.validate(self, offset)?;
         let raw = ColorAttachment {
             buffer: depth.buffer,
@@ -455,12 +481,7 @@ impl Device {
                 "overlapping depth or insufficient restore job space",
             ));
         }
-        let shader = if let Some(p) = RESTORE.get() {
-            p
-        } else {
-            let program = g31_compiler::graphics::depth_restore().map_err(io::Error::other)?;
-            RESTORE.get_or_init(|| program)
-        };
+        let shader = restore_shader()?;
         let (buffer, stride) = self.allocate_color(dst.size)?;
         let scratch = ColorAttachment {
             buffer: &buffer,
@@ -468,7 +489,7 @@ impl Device {
             stride,
             bgra: false,
         };
-        let snapshot = self.depth_pair(&buffer, dst.size, stride)?;
+        let snapshot = self.depth_pair(&buffer, 0, dst.size, stride)?;
         let mut restored = Vec::new();
         restored
             .try_reserve_exact(ops.len() + 2)

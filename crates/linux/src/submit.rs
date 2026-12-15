@@ -864,6 +864,52 @@ mod faults {
     }
 
     #[test]
+    fn four_sample_pass_rejects_short_foreign_aliased_and_failed_storage_before_submit() {
+        use crate::{ColorAttachment, ColorLoad, DepthStencil};
+        let device = fixture();
+        let other = fixture();
+        let bo = Buffer::retirement_fixture(&device);
+        let target = ColorAttachment {
+            buffer: &bo,
+            size: [16, 16],
+            stride: 64,
+            bgra: false,
+        };
+        let zs = DepthStencil {
+            buffer: &bo,
+            stride: 64,
+            clear_depth: 1.,
+            clear_stencil: 0,
+        };
+        let reject = |device: &Device, at, depth| {
+            let failure = device.render_pass_streamed_msaa4(
+                target,
+                at,
+                ColorLoad::Keep,
+                &[],
+                depth,
+                false,
+                &[],
+            );
+            assert!(matches!(failure,Err(e) if e.kind()==io::ErrorKind::InvalidInput));
+        };
+        reject(&device, 64, None);
+        reject(&device, u64::MAX, None);
+        reject(&other, 0, None);
+        reject(&device, 0, Some(zs));
+        for result in [
+            device.resolve_msaa4(target, 0, target, 0, &[]),
+            device.copy_msaa4(target, 0, target, 0, &[]),
+        ] {
+            assert!(matches!(result,Err(e) if e.kind()==io::ErrorKind::InvalidInput));
+        }
+        assert!(!bo.image_failed());
+        drop(bo.begin_image_write(None).unwrap());
+        reject(&device, 0, None);
+        assert!(device.0.progress.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn transfer_retirement_owns_storage_and_publishes_before_fence_success() {
         for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
             let d = fixture();

@@ -1,13 +1,14 @@
 //! Split only between operations. The caller retains the original command
 //! slice, while all temporary command copies are bounded by one JM batch.
 use super::{
-    ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS, RenderOp, invalid,
+    ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS, RenderOp, SampleMode,
+    invalid,
 };
 use std::{io, time::Duration};
 
 // A continuation can need a color copy, a depth restore and a whole
 // two-triangle clear. It must always be able to make forward progress.
-const _: () = assert!(MAX_BATCH_DRAWS >= 6);
+const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 + 4 + 1));
 
 #[derive(Clone, Copy)]
 struct Pass {
@@ -15,6 +16,7 @@ struct Pass {
     stride: u32,
     depth: bool,
     restore: bool,
+    mode: SampleMode,
 }
 
 impl Pass {
@@ -64,8 +66,14 @@ impl Pass {
             } else {
                 self.restore
             };
-            let seed = !matches!(load, ColorLoad::Clear(_));
-            let mut draws = 2 * (usize::from(seed) + usize::from(restore));
+            // Keep loads each sample with a distinct mask. An initial
+            // single-sample import can cover the entire pixel in one quad.
+            let seeds = match load {
+                ColorLoad::Clear(_) => 0,
+                ColorLoad::Keep => self.mode.color_planes() as usize,
+                ColorLoad::From(_) | ColorLoad::FromAt(..) => 1,
+            };
+            let mut draws = 2 * (seeds + usize::from(restore) * self.mode.samples() as usize);
             let mut end = 0;
             for op in ops {
                 draws += op.triangles(self.depth)?;
@@ -95,7 +103,7 @@ impl Pass {
     }
 }
 
-fn attachment_offset(offset: u64) -> io::Result<u32> {
+pub(super) fn attachment_offset(offset: u64) -> io::Result<u32> {
     u32::try_from(offset)
         .ok()
         .filter(|n| n.is_multiple_of(64))
@@ -132,6 +140,7 @@ impl Device {
             stride: dst.stride,
             depth: depth.is_some(),
             restore,
+            mode: SampleMode::Single,
         };
         pass.run(
             load,
@@ -145,6 +154,44 @@ impl Device {
                 } else {
                     self.render_pass_at(dst, offset, load, batch, depth, deps)
                 }
+            },
+        )
+    }
+
+    /// Render into four consecutive linear color and optional D24S8 planes.
+    /// One plane occupies stride × height bytes. Keep and restore preserve
+    /// the four individual samples. From/FromAt seed all samples from one
+    /// single-sample image. Depth storage starts at offset zero.
+    ///
+    /// As with render_pass_streamed, retain exclusive access to the outputs
+    /// through the final fence. A partial submission cannot be replayed.
+    #[allow(clippy::too_many_arguments, reason = "Matches render_pass_streamed")]
+    pub fn render_pass_streamed_msaa4(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        let offset = attachment_offset(offset)?;
+        super::msaa::validate(self, dst, offset, load, ops, depth)?;
+        Pass {
+            size: dst.size,
+            stride: dst.stride,
+            depth: depth.is_some(),
+            restore,
+            mode: SampleMode::Layered4,
+        }
+        .run(
+            load,
+            ops,
+            inputs,
+            |prev| prev.wait(Duration::from_secs(5)),
+            |load, batch, keep_zs, deps| {
+                super::msaa::submit(self, dst, offset, load, batch, depth, keep_zs, deps)
             },
         )
     }
@@ -164,6 +211,7 @@ mod tests {
         stride: INPUT.stride,
         depth: true,
         restore: true,
+        mode: SampleMode::Single,
     };
     const PLAIN: Pass = Pass {
         depth: false,
@@ -218,7 +266,9 @@ mod tests {
                     assert_eq!(waited.get(), counts.len());
                     let seed = !matches!(next, ColorLoad::Clear(_));
                     let draws = super::super::pass_count(batch, seed, pass.depth)?;
-                    assert!(draws + 2 * usize::from(zs) <= MAX_BATCH_DRAWS);
+                    let color_extra = usize::from(seed) * (pass.mode.color_planes() as usize - 1);
+                    let depth_extra = usize::from(zs) * pass.mode.samples() as usize;
+                    assert!(draws + 2 * (color_extra + depth_extra) <= MAX_BATCH_DRAWS);
                     counts.push(batch.len());
                     Ok(counts.len())
                 },
@@ -260,6 +310,53 @@ mod tests {
         // An empty stream still has the initial load or clear to execute.
         assert_eq!(trace(PLAIN, CLEAR, &[]), [0]);
         assert_eq!(trace(ZS, ColorLoad::Keep, &[]), [0]);
+    }
+
+    #[test]
+    fn four_sample_continuations_reserve_all_eight_restore_quads() {
+        let p = gradient().unwrap();
+        let d = draw(&p);
+        let ops = vec![d; 2049];
+        let layered = Pass {
+            mode: SampleMode::Layered4,
+            ..ZS
+        };
+        assert_eq!(trace(layered, ColorLoad::Keep, &ops), [1008, 1008, 33]);
+        assert_eq!(trace(layered, CLEAR, &ops), [1016, 1008, 25]);
+        assert_eq!(
+            trace(
+                Pass {
+                    restore: false,
+                    ..layered
+                },
+                CLEAR,
+                &ops
+            ),
+            [1024, 1008, 17]
+        );
+        assert_eq!(
+            trace(
+                Pass {
+                    mode: SampleMode::Layered4,
+                    ..PLAIN
+                },
+                CLEAR,
+                &ops
+            ),
+            [1024, 1016, 9]
+        );
+        let mut mixed = vec![d; 1007];
+        mixed.extend([
+            RenderOp::Clear(RectClear {
+                scissor: Some([1, 1, 17, 21]),
+                color_mask: 5,
+                depth: Some(0.25),
+                stencil: Some((19, 0xf0)),
+                ..Default::default()
+            }),
+            d,
+        ]);
+        assert_eq!(trace(layered, ColorLoad::Keep, &mixed), [1007, 2]);
     }
 
     #[test]

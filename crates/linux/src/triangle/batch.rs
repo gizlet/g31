@@ -11,7 +11,7 @@ use crate::RasterState;
 use crate::submit::ImageUse;
 use g31_execution::{AddressSpace, Chain};
 use std::io;
-use triangle::StoreOrder;
+use triangle::{SampleMode, StoreOrder};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BatchDraw<'a> {
@@ -27,6 +27,7 @@ struct Plan<'a> {
     output_bytes: u64,
     output_offset: u32,
     order: StoreOrder,
+    mode: SampleMode,
     textures: Vec<Option<TextureInfo>>,
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
@@ -113,6 +114,7 @@ impl<'a> Plan<'a> {
             code,
             offsets,
             order: StoreOrder::Rgba,
+            mode: SampleMode::Single,
             textures,
             states,
             depth: None,
@@ -157,7 +159,7 @@ impl<'a> Plan<'a> {
                 .ok_or(invalid("job address overflow"))?;
             let mut instance = item
                 .triangle
-                .encode_linked_with_order(
+                .encode_linked_with_samples(
                     Addresses {
                         code,
                         geometry,
@@ -173,6 +175,7 @@ impl<'a> Plan<'a> {
                             && program.clip_distance_mask() == 0,
                     },
                     self.order,
+                    self.mode,
                 )
                 .map_err(io::Error::other)?;
             if item.program.clip_distance_mask() != 0 {
@@ -197,9 +200,20 @@ impl<'a> Plan<'a> {
             if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
                 let depth_pair = info.plane().is_some_and(|p| p.depth_pair);
+                let restore = RasterState {
+                    sample_mask: if self.mode == SampleMode::Layered4 {
+                        state.sample_mask
+                    } else {
+                        u16::MAX
+                    },
+                    ..RasterState::depth_restore()
+                };
                 if depth_pair != item.program.restores_depth()
                     || depth_pair
-                        && (self.depth.is_none() || self.states[i] != RasterState::depth_restore())
+                        && (self.depth.is_none()
+                            || state != restore
+                            || self.mode == SampleMode::Layered4
+                                && !matches!(state.sample_mask, 1 | 2 | 4 | 8))
                 {
                     return Err(invalid("mismatched depth-restore program, views or tests"));
                 }
@@ -220,7 +234,13 @@ impl<'a> Plan<'a> {
             }
             if i == 0 {
                 if let Some(depth) = self.depth {
-                    depth.frame(item.triangle, self.order, addresses, &mut fragment)?;
+                    depth.frame(
+                        item.triangle,
+                        self.order,
+                        self.mode,
+                        addresses,
+                        &mut fragment,
+                    )?;
                 } else {
                     fragment[..CLEAR_BYTES].copy_from_slice(&instance.fragment);
                 }
@@ -244,6 +264,9 @@ impl<'a> Plan<'a> {
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
         for (i, geometry) in image.draws.iter().enumerate() {
+            self.states[i]
+                .validate_samples(geometry, self.mode)
+                .map_err(io::Error::other)?;
             let program = self.draws[i].program;
             records.push(Record {
                 geometry,
@@ -261,6 +284,7 @@ impl<'a> Plan<'a> {
             self.output_offset,
             self.output_bytes,
             self.depth,
+            self.mode,
         )
     }
     fn fragment_bytes(&self) -> usize {
@@ -333,7 +357,7 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<super::Submitted> {
-        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs, None)
+        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs, None, SampleMode::Single)
     }
 
     #[allow(
@@ -349,6 +373,7 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
         external: Option<External<'_>>,
+        mode: SampleMode,
     ) -> io::Result<super::Submitted> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid render pass size"));
@@ -362,6 +387,7 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.mode = mode;
         plan.stream = external
             .as_ref()
             .and_then(|p| p.input.map(|(_, stream)| stream));
@@ -405,11 +431,15 @@ impl Device {
         depth: Option<&Buffer>,
         mut external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
+        let span = plan
+            .output_bytes
+            .checked_mul(u64::from(plan.mode.color_planes()))
+            .ok_or(invalid("color storage size overflow"))?;
         if dst.is_heap()
             || dst.file_id() != self.id()
             || !plan.output_offset.is_multiple_of(64)
             || u64::from(plan.output_offset)
-                .checked_add(plan.output_bytes)
+                .checked_add(span)
                 .is_none_or(|end| end > dst.size())
         {
             return Err(invalid("invalid triangle destination"));
@@ -566,6 +596,7 @@ fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod msaa;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;
     const BASE: Addresses = Addresses {

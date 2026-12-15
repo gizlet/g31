@@ -220,7 +220,16 @@ impl Device {
             input,
             writer: Some(dst.buffer.begin_image_write(None)?),
         };
-        self.render_pass_inner(dst, offset, load, &draws, None, inputs, Some(pass))
+        self.render_pass_inner(
+            dst,
+            offset,
+            load,
+            &draws,
+            None,
+            inputs,
+            Some(pass),
+            super::SampleMode::Single,
+        )
     }
 }
 

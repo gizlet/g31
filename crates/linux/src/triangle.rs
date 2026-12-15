@@ -12,7 +12,9 @@ use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
     CLEAR_BYTES, JobHeader, JobType,
     isa::{FRAGMENT_ENTRY, GRAPHICS_CODE_BYTES},
-    triangle::{self, Addresses, GEOMETRY_BYTES, HEAP_BYTES, POSITIONS, TILER_JOB, Triangle},
+    triangle::{
+        self, Addresses, GEOMETRY_BYTES, HEAP_BYTES, POSITIONS, SampleMode, TILER_JOB, Triangle,
+    },
 };
 use g31_compiler::graphics::{Program, Stage as ShaderStage, compile_shader, link};
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
@@ -44,7 +46,15 @@ fn graph(
         texture: None,
         fetch: None,
     };
-    batch_graph(mappings, &[data], &image.fragment, 0, output_bytes, None)
+    batch_graph(
+        mappings,
+        &[data],
+        &image.fragment,
+        0,
+        output_bytes,
+        None,
+        SampleMode::Single,
+    )
 }
 
 struct Record<'a> {
@@ -110,6 +120,7 @@ fn batch_graph(
     output_offset: u32,
     output_bytes: u64,
     depth: Option<raster::DepthInfo>,
+    mode: SampleMode,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -145,6 +156,22 @@ fn batch_graph(
     let width = u64::from(u16::from_le_bytes([f[96], f[97]])) + 1;
     let height = u64::from(u16::from_le_bytes([f[98], f[99]])) + 1;
     let pitch = ptr(f, 232 + extra) & 0xffff_ffff;
+    // Independently check JS0 writeback mode and sample locations. Frame
+    // stride always describes one layer, even when the BO must hold four.
+    let samples = mode.samples();
+    let writeback = match mode {
+        SampleMode::Single => 0,
+        SampleMode::Layered4 => 3,
+        SampleMode::Resolve4 => 1,
+    };
+    let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+    if word(108) & 0x0038_003f != (samples as u32).ilog2() | samples.pattern() << 3
+        || word(192 + extra) != 1 << 26
+        || word(196 + extra) & 0xffff != (writeback << 12) | 0x8299
+        || f[256 + extra..] != samples.locations()
+    {
+        return Err(invalid("inconsistent sample pattern or color writeback"));
+    }
     if !output_offset.is_multiple_of(64)
         || !pitch.is_multiple_of(64)
         || pitch < width * 4
@@ -155,7 +182,11 @@ fn batch_graph(
     }
     second.reference(
         fb,
-        Address::new(e, u64::from(output_offset), output_bytes),
+        Address::new(
+            e,
+            u64::from(output_offset),
+            output_bytes * u64::from(mode.color_planes()),
+        ),
         ptr(f, 224 + extra),
     );
     if let Some(z) = depth {
@@ -164,12 +195,19 @@ fn batch_graph(
         }
         let bo = space.insert(z.mapping).map_err(io::Error::other)?;
         let size = height * u64::from(z.stride);
-        if ptr(f, 216) != ((size << 32) | u64::from(z.stride)) || size > u64::from(u32::MAX) {
+        let layers = if samples == crate::Samples::One { 0 } else { 3 };
+        if word(204) != (1 << 10) | (layers << 8) | (2 << 4) | 5
+            || !z.stride.is_multiple_of(64)
+            || u64::from(z.stride) < width * 4
+            || ptr(f, 216) != ((size << 32) | u64::from(z.stride))
+            || size > u64::from(u32::MAX)
+        {
             return Err(invalid("D24S8 descriptor stride mismatch"));
         }
-        second.reference(fb, Address::new(bo, 0, size), ptr(f, 208));
+        second.reference(fb, Address::new(bo, 0, size * samples as u64), ptr(f, 208));
     }
     let base = records[0].geometry;
+    mode.validate_geometry(base).map_err(io::Error::other)?;
     let heap_top = heap
         .gpu_va
         .checked_add(u64::from(HEAP_BYTES))

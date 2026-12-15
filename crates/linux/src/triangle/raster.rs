@@ -2,10 +2,10 @@
 //! generation for updates. Both JS1 and JS0 retain the sampled storage.
 use super::{Buffer, Device, Mapping, MemoryKind, Triangle, batch::BatchDraw, invalid, sampled};
 use g31_bifrost::{
-    ClearPass, Color, Depth, Layout, Samples, Surface, Target,
+    ClearPass, Color, Depth, Layout, Surface, Target,
     raster::RasterState,
     texture::{Filter, Format, MAX_MIPS, Sampler, SamplerParams, TEXTURE_BYTES, Texture2D},
-    triangle::{CONTEXT, StoreOrder},
+    triangle::{CONTEXT, SampleMode, StoreOrder},
 };
 use std::io;
 
@@ -58,20 +58,23 @@ impl DepthInfo {
         self,
         draw: Triangle,
         order: StoreOrder,
+        mode: SampleMode,
         a: g31_bifrost::triangle::Addresses,
         out: &mut [u8],
     ) -> io::Result<()> {
         let color = Target {
             surface: Surface {
                 gpu: a.target,
-                bytes: u64::from(draw.stride) * u64::from(draw.size[1]),
+                bytes: u64::from(draw.stride)
+                    * u64::from(draw.size[1])
+                    * u64::from(mode.color_planes()),
                 layout: Layout::Linear { pitch: draw.stride },
             },
             clear: match order {
                 StoreOrder::Rgba => Color::Rgba8(draw.clear),
                 StoreOrder::Bgra => Color::Bgra8(draw.clear),
             },
-            resolve: false,
+            resolve: mode.resolve(),
         };
         let depth = Surface {
             gpu: self.mapping.gpu_va,
@@ -80,16 +83,15 @@ impl DepthInfo {
         };
         let n = ClearPass {
             extent: draw.size,
-            samples: Samples::One,
+            samples: mode.samples(),
             colors: &[color],
             depth: Some((depth, Depth::D24S8(self.depth, self.stencil))),
         }
-        .encode(a.fragment, out)
+        .encode_for_tiler(a.fragment, a.geometry + CONTEXT as u64, out)
         .map_err(io::Error::other)?;
         if n != 576 {
             return Err(invalid("bad D24S8 frame length"));
         }
-        out[120..128].copy_from_slice(&(a.geometry + CONTEXT as u64).to_le_bytes());
         Ok(())
     }
 }
@@ -625,10 +627,11 @@ impl Device {
     pub(super) fn depth_pair(
         &self,
         bo: &Buffer,
+        offset: u32,
         size: [u32; 2],
         stride: u32,
     ) -> io::Result<SampledImage> {
-        if bo.file_id() != self.id() || bo.is_heap() {
+        if bo.file_id() != self.id() || !bo.transfer_data() {
             return Err(invalid("foreign depth snapshot"));
         }
         let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
@@ -643,7 +646,7 @@ impl Device {
             source: TextureSource::Plane(Plane {
                 depth_pair: true,
                 mapping: bo.mapping(),
-                offset: 0,
+                offset,
                 stride,
                 format: Format::Rgba8,
             }),

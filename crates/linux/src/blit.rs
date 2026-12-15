@@ -8,6 +8,11 @@ use g31_bifrost::{
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::io;
 
+enum Access {
+    Transfer,
+    RenderSnapshot,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum BufferTransfer<'a> {
     Copy { buffer: &'a Buffer, offset: u64 },
@@ -170,6 +175,43 @@ impl Device {
         bytes: u64,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
+        self.blit(source, dst, offset, bytes, deps, Access::Transfer)
+    }
+
+    /// The render pass owns the source exclusively from load to final
+    /// writeback. Copy its exact bytes into a private BO, including the
+    /// packed depth/stencil bits. JS1 retains both BOs through retirement.
+    pub(super) fn snapshot_writeback(
+        &self,
+        buffer: &Buffer,
+        offset: u32,
+        bytes: u32,
+        deps: &[&Fence],
+    ) -> io::Result<(Buffer, Fence)> {
+        let target = self.allocate(bytes, MemoryKind::Data)?;
+        let copied = self.blit(
+            BufferTransfer::Copy {
+                buffer,
+                offset: u64::from(offset),
+            },
+            &target,
+            0,
+            u64::from(bytes),
+            deps,
+            Access::RenderSnapshot,
+        )?;
+        Ok((target, copied))
+    }
+
+    fn blit(
+        &self,
+        source: BufferTransfer<'_>,
+        dst: &Buffer,
+        offset: u64,
+        bytes: u64,
+        deps: &[&Fence],
+        access: Access,
+    ) -> io::Result<Fence> {
         if dst.file_id() != self.id() || !dst.transfer_data() {
             return Err(invalid("invalid buffer transfer destination"));
         }
@@ -210,7 +252,21 @@ impl Device {
         code.write(0, &plan.work.code())?;
         job.write(0, image.as_flattened())?;
         let source = src.map(|(b, _)| b).filter(|b| b.handle() != dst.handle());
-        self.submit_transfer(&checked, &job, &code, dst, source, deps)
+        match access {
+            Access::Transfer => self.submit_transfer(&checked, &job, &code, dst, source, deps),
+            Access::RenderSnapshot => {
+                // The source already belongs to this render pass, so taking a
+                // new image_read here would conflict with its own writer.
+                let src = source.ok_or(invalid("missing render snapshot source"))?;
+                self.submit_inner(
+                    &checked,
+                    &[&job, &code, dst, src],
+                    deps,
+                    crate::Stage::VertexTiler,
+                    crate::submit::ImageUse::Transfer(dst, None),
+                )
+            }
+        }
     }
 }
 
