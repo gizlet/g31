@@ -196,12 +196,17 @@ fn batch_graph(
                 return Err(invalid("invalid texture binding"));
             }
             let bo = space.insert(m).map_err(io::Error::other)?;
-            if ptr(g, 520) as u32 != 0x10001 {
+            let paired = info.plane.is_some_and(|p| p.depth_pair);
+            if program.is_some_and(Program::restores_depth) != paired
+                || paired && depth.is_none()
+                || ptr(g, 520) as u32 != if paired { 0x20001 } else { 0x10001 }
+            {
                 return Err(invalid("missing texture and sampler counts"));
             }
-            let texture = Address::new(bo, 0, 32);
-            let sampler = Address::new(bo, 32, 32);
-            let level = Address::new(bo, 64, 16 * u64::from(info.levels));
+            let table_size = if paired { 64 } else { 32 };
+            let texture = Address::new(bo, 0, table_size);
+            let sampler = Address::new(bo, table_size, 32);
+            let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
             let bytes = info.descriptor()?;
             let (source, offset) = if let Some(plane) = info.plane {
                 let source = plane.mapping.bo();
@@ -223,6 +228,9 @@ fn batch_graph(
             second.indirect(arena, sampler);
             for chain in [&mut first, &mut second] {
                 chain.reference(texture, level, ptr(&bytes, 16));
+                if paired {
+                    chain.reference(texture, level, ptr(&bytes, 48));
+                }
                 let mut base = offset;
                 for mip in 0..usize::from(info.levels) {
                     let size = if let Some(plane) = info.plane {
@@ -231,7 +239,11 @@ fn batch_graph(
                         u64::from(raster::level_layout(info.size, mip)?.1)
                     };
                     let pixels = Address::new(source, base, size);
-                    chain.reference(level, pixels, ptr(&bytes, 64 + 16 * mip));
+                    chain.reference(
+                        level,
+                        pixels,
+                        ptr(&bytes, table_size as usize + 32 + 16 * mip),
+                    );
                     base += size;
                 }
             }

@@ -246,6 +246,12 @@ pub enum GraphicsOp {
     Interpolate,
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
+    /// Read the second view of the same D24S8 surface into r4..7.
+    SampleDepth,
+    /// Round the rescaled 8-bit stencil value in r6 into r5.
+    StencilInteger,
+    /// Export depth r4 and stencil r5 using r60 coverage.
+    EmitDepthStencil,
     Move {
         dst: u8,
         src: u8,
@@ -270,7 +276,8 @@ impl GraphicsOp {
         match self {
             Self::Attribute | Self::VaryingAddress(_) => 2,
             Self::Interpolate => 1,
-            Self::Sample2D => 3,
+            Self::Sample2D | Self::SampleDepth => 3,
+            Self::EmitDepthStencil => 12,
             Self::StoreVarying => 6,
             Self::AlphaTest => 13,
             Self::Blend => 9,
@@ -297,7 +304,7 @@ impl GraphicsOp {
                 Blend => header |= 3 << 30,
                 _ => {}
             }
-        } else if !matches!(self, StoreVarying | Blend) {
+        } else if !matches!(self, StoreVarying | Blend | EmitDepthStencil) {
             return Err(Error::InvalidJob);
         }
         let ids = (2 << 20) | (1 << 25) | (8 << 31);
@@ -307,6 +314,16 @@ impl GraphicsOp {
             // operand is unused for center mode. Supply FAU zero.
             Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),
             Sample2D => clause((8 << 20) | (9 << 25) | (8 << 31), FMA_NOP, 0x58008, header),
+            SampleDepth => clause(
+                (8 << 20) | (9 << 25) | (8 << 31),
+                FMA_NOP,
+                0x5a048,
+                header | (4 << 18),
+            ),
+            StencilInteger => {
+                let (regs, src) = ports(5, &[6], true)?;
+                clause(regs, FMA_NOP, 0x3c988 | src, header)
+            }
             Move { dst, src } => {
                 let (regs, sel) = ports(dst, &[src], false)?;
                 clause(regs, 0x701968 | sel, ADD_NOP, header)
@@ -355,7 +372,7 @@ impl GraphicsOp {
                 header,
             ),
             AlphaTest => {
-                if next != Some(Blend) {
+                if !matches!(next, Some(Blend | EmitDepthStencil)) {
                     return Err(Error::InvalidJob);
                 }
                 clause(
@@ -374,6 +391,19 @@ impl GraphicsOp {
                     FMA_NOP,
                     0xca960,
                     header,
+                )
+            }
+            EmitDepthStencil => {
+                if next.is_some() {
+                    return Err(Error::InvalidJob);
+                }
+                // Slot 2 is a third read, the result coverage uses the
+                // staging port. Both depth and stencil output bits are set.
+                clause(
+                    (60 << 8) | (60 << 14) | (4 << 20) | (5 << 25) | (12 << 31),
+                    FMA_NOP,
+                    0xd7e88,
+                    header | (60 << 18),
                 )
             }
         })

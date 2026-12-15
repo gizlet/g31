@@ -155,16 +155,27 @@ impl<'a> Plan<'a> {
                 .map_err(io::Error::other)?;
             if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
+                let depth_pair = info.plane.is_some_and(|p| p.depth_pair);
+                if depth_pair != item.program.restores_depth()
+                    || depth_pair
+                        && (self.depth.is_none() || self.states[i] != RasterState::depth_restore())
+                {
+                    return Err(invalid("mismatched depth-restore program, views or tests"));
+                }
+                if depth_pair {
+                    RasterState::apply_depth_restore(&mut instance.geometry);
+                }
                 if item.program.sampler().is_none() {
                     return Err(invalid("unexpected texture binding"));
                 }
                 instance.geometry[352..360].copy_from_slice(&texture.gpu_va.to_le_bytes());
                 let sampler = texture
                     .gpu_va
-                    .checked_add(32)
+                    .checked_add(if depth_pair { 64 } else { 32 })
                     .ok_or(invalid("sampler pointer overflow"))?;
                 instance.geometry[360..368].copy_from_slice(&sampler.to_le_bytes());
-                instance.geometry[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
+                let count = if depth_pair { 0x20001u32 } else { 0x10001u32 };
+                instance.geometry[520..524].copy_from_slice(&count.to_le_bytes());
             }
             if i == 0 {
                 if let Some(depth) = self.depth {
@@ -646,6 +657,68 @@ mod tests {
     }
 
     #[test]
+    fn depth_restore_checks_second_texture_header_and_shared_surface() {
+        use crate::triangle::raster::Plane;
+        let program = g31_compiler::graphics::depth_restore().unwrap();
+        let draws = crate::triangle::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let mapping = |n: u32| Mapping {
+            handle: n,
+            generation: n as u64,
+            reservation: n as u64,
+            size: 16384,
+            gpu_va: u64::from(n + 1) << 24,
+            ..map()[0]
+        };
+        let texture = TextureInfo {
+            mapping: mapping(6),
+            size: [64; 2],
+            levels: 1,
+            sampler: crate::Sampler::NEAREST,
+            plane: Some(Plane {
+                depth_pair: true,
+                mapping: mapping(7),
+                offset: 0,
+                stride: 256,
+                format: g31_bifrost::texture::Format::Rgba8,
+            }),
+        };
+        let bytes = texture.descriptor().unwrap();
+        assert_eq!(ptr(&bytes, 0) as u32, 0x2ec0_0022);
+        assert_eq!(ptr(&bytes, 32) as u32, 0x1340_0022);
+        assert_eq!(ptr(&bytes, 16), mapping(6).gpu_va + 96);
+        assert_eq!(ptr(&bytes, 48), ptr(&bytes, 16));
+        assert_eq!(ptr(&bytes, 96), mapping(7).gpu_va);
+        plan.textures.fill(Some(texture));
+        plan.states.fill(RasterState::depth_restore());
+        assert!(plan.encode(BASE, 0x809).is_err());
+        plan.depth = Some(DepthInfo {
+            mapping: mapping(8),
+            stride: 256,
+            depth: 1.,
+            stencil: 0,
+        });
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        let (space, first, second) = plan.graph(&image, map()).unwrap();
+        assert_eq!(space.check(&first).unwrap().handles(), &[1, 3, 4, 6, 7]);
+        assert_eq!(
+            space.check(&second).unwrap().handles(),
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        for field in [352, 360, 520] {
+            image.draws[0][field] ^= 32;
+            assert!(
+                !plan
+                    .graph(&image, map())
+                    .is_ok_and(|(s, a, b)| s.check(&a).is_ok() && s.check(&b).is_ok())
+            );
+            image.draws[0][field] ^= 32;
+        }
+        plan.depth.as_mut().unwrap().mapping = mapping(7);
+        assert!(plan.graph(&image, map()).is_err());
+    }
+
+    #[test]
     fn direct_view_retains_separate_descriptor_and_plane_on_both_slots() {
         use crate::triangle::raster::Plane;
         let program = crate::triangle::sampled::program().unwrap();
@@ -669,6 +742,7 @@ mod tests {
         };
         let mut info = TextureInfo::probe(table);
         info.plane = Some(Plane {
+            depth_pair: false,
             mapping: pixels,
             offset: 128,
             stride: 128,

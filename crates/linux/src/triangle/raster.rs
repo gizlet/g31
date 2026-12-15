@@ -102,6 +102,7 @@ pub(super) struct TextureInfo {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plane {
+    pub depth_pair: bool,
     pub mapping: Mapping,
     pub offset: u32,
     pub stride: u32,
@@ -190,6 +191,13 @@ impl TextureInfo {
             }
             Format::Rgba8
         };
+        if self.plane.is_some_and(|p| p.depth_pair) {
+            if self.sampler != Sampler::NEAREST || format != Format::Rgba8 {
+                return Err(invalid("invalid D24S8 view"));
+            }
+            return g31_bifrost::texture::depth_stencil_views(gpu, self.size, surfaces[0])
+                .map_err(io::Error::other);
+        }
         Texture2D {
             size: self.size,
             format,
@@ -377,6 +385,7 @@ impl Device {
             self.import(fd.as_fd())?
         };
         let plane = Plane {
+            depth_pair: false,
             mapping: local.mapping(),
             offset,
             stride,
@@ -394,6 +403,36 @@ impl Device {
         Ok(SampledImage {
             buffer,
             source: Some(local),
+            info,
+        })
+    }
+    pub(super) fn depth_pair(
+        &self,
+        bo: &Buffer,
+        size: [u32; 2],
+        stride: u32,
+    ) -> io::Result<SampledImage> {
+        if bo.file_id() != self.id() || bo.is_heap() {
+            return Err(invalid("foreign depth snapshot"));
+        }
+        let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
+        let info = TextureInfo {
+            mapping: buffer.mapping(),
+            size,
+            levels: 1,
+            sampler: Sampler::NEAREST,
+            plane: Some(Plane {
+                depth_pair: true,
+                mapping: bo.mapping(),
+                offset: 0,
+                stride,
+                format: Format::Rgba8,
+            }),
+        };
+        buffer.write(0, &info.descriptor()?)?;
+        Ok(SampledImage {
+            buffer,
+            source: Some(bo.clone()),
             info,
         })
     }
@@ -490,6 +529,7 @@ mod tests {
                 levels: 1,
                 sampler,
                 plane: Some(Plane {
+                    depth_pair: false,
                     mapping: SRC,
                     offset: 192,
                     stride: 128,
@@ -525,6 +565,7 @@ mod tests {
         assert!(upload_image(info, &[(&data[..23], 12)]).is_err());
         for (offset, stride) in [(1, 64), (0, 12), (4032, 64), (0, u32::MAX)] {
             info.plane = Some(Plane {
+                depth_pair: false,
                 mapping: SRC,
                 offset,
                 stride,

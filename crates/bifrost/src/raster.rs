@@ -127,6 +127,37 @@ impl Default for RasterState {
 }
 
 impl RasterState {
+    /// A depth/stencil restore must export shader values after the
+    /// fragment invocation, regardless of fixed-function early test state.
+    pub fn depth_restore() -> Self {
+        Self {
+            color_mask: 0,
+            depth: Some(DepthTest {
+                compare: Compare::Always,
+                write: true,
+            }),
+            stencil: Some(StencilTest {
+                compare: Compare::Always,
+                reference: 0,
+                compare_mask: 255,
+                write_mask: 255,
+                fail: StencilOp::Replace,
+                depth_fail: StencilOp::Replace,
+                pass: StencilOp::Replace,
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn apply_depth_restore(b: &mut [u8; GEOMETRY_BYTES]) {
+        // Select depth and stencil emitted by the shader. Z/S updates
+        // and pixel kill are both forced late, with no forward pixel kill.
+        word(
+            b,
+            528,
+            (3 << 8) | (2 << 12) | (3 << 21) | (3 << 23) | (1 << 28),
+        );
+    }
     /// Patch a fresh linked draw before job chaining. The framebuffer
     /// carries depth and stencil together when either test is enabled.
     pub fn apply(

@@ -137,12 +137,12 @@ impl Device {
             Some(attachment),
             &[&first],
         )?;
-        let end = self.render_pass_at(
+        let end = self.render_pass_keep_depth(
             dst,
             PREFIX_B,
             ColorLoad::Keep,
             &[RenderOp::Clear(mask(EDGE, 4, [-2, -1, 5, 5]))],
-            None,
+            attachment,
             &[&second],
         )?;
         end.wait(timeout)?;
@@ -162,6 +162,61 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_zs_shader_decodes_both_views_before_export() {
+        let program = g31_compiler::graphics::depth_restore().unwrap();
+        assert!(program.restores_depth());
+        assert_eq!(program.target(), None);
+        assert_eq!(
+            program.push(ShaderStage::Fragment, [37, 23], &[]).unwrap(),
+            [255f32.to_bits(), 0]
+        );
+        let fs = &program.code()[program.fragment_entry()..];
+        let words = |i: usize| -> [u32; 4] {
+            std::array::from_fn(|n| {
+                let at = 16 * i + 4 * n;
+                u32::from_le_bytes(fs[at..at + 4].try_into().unwrap())
+            })
+        };
+        for (i, opcode, sr, message, next, wait) in [
+            (0, 0x50304, 8, 1, 3, 1),
+            (1, 0x58008, 0, 3, 3, 1),
+            (2, 0x5a048, 4, 3, 0, 1),
+            (3, 0x3d964, 0, 0, 0, 0),
+            (4, 0x3d964, 0, 0, 0, 0),
+            (5, 0x3c988, 0, 0, 13, 64),
+            (6, 0xc8f41, 60, 13, 12, 1),
+            (7, 0xd7e88, 60, 12, 0, 0),
+        ] {
+            let [a, _, c, d] = words(i);
+            assert_eq!((a & 7) << 17 | (c >> 2) & 0x1ffff, opcode);
+            assert_eq!(
+                ((d >> 5) & 63, (d >> 22) & 31, d >> 27, (d >> 11) & 255),
+                (sr, message, next, wait)
+            );
+        }
+        assert!(fs[128..].iter().all(|x| *x == 0));
+        for stencil in 0..=255 {
+            assert_eq!(
+                ((stencil as f32 / 255.) * 255.).round_ties_even() as u32,
+                stencil
+            );
+        }
+        let mut b = [0; g31_bifrost::triangle::GEOMETRY_BYTES];
+        RasterState::depth_restore()
+            .apply(&mut b, [37, 23], true)
+            .unwrap();
+        RasterState::apply_depth_restore(&mut b);
+        assert_eq!(
+            u32::from_le_bytes(b[528..532].try_into().unwrap()),
+            0x11e0_2300
+        );
+        assert_eq!(
+            u32::from_le_bytes(b[544..548].try_into().unwrap()),
+            0x0f00_ffff
+        );
+    }
+
     #[test]
     fn adjacent_subresources_are_guarded_on_both_sides() {
         for offset in [PREFIX_A, PREFIX_B] {

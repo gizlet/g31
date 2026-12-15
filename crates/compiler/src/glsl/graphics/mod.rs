@@ -3,7 +3,7 @@
 //! varying, packed to an f32 vec4. Matrices are column-major. Unsupported
 //! constructs produce source-line diagnostics before a job is assembled.
 mod emit;
-pub use emit::{Program, Uniform, link};
+pub use emit::{Program, Uniform, depth_restore, link};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};

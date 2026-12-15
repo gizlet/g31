@@ -129,3 +129,26 @@ impl Texture2D<'_> {
         Ok(image)
     }
 }
+
+/// Two 2D texture headers, one sampler and a single shared surface entry.
+/// The shader reads stencil as RGBA8.a and depth as Z24X8.r. These paired
+/// descriptors must point to a different allocation than the ZS target.
+pub fn depth_stencil_views(
+    gpu: u64,
+    size: [u32; 2],
+    snapshot: Surface,
+) -> Result<[u8; TEXTURE_BYTES], Error> {
+    let mut out = Texture2D {
+        size,
+        format: Format::Rgba8,
+        srgb: false,
+        mips: &[snapshot],
+    }
+    .encode(gpu, Sampler::NEAREST)?;
+    out.copy_within(32..80, 64);
+    double(&mut out, 16, gpu + 96);
+    out.copy_within(0..32, 32);
+    // Z24X8_UNORM, default channel order, 2D. Only R is consumed.
+    word(&mut out, 32, 0x22 | (77 << 22));
+    Ok(out)
+}

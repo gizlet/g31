@@ -383,3 +383,77 @@ impl Device {
             .map(|batch| batch.finish)
     }
 }
+
+impl Device {
+    /// Continue a pass with the previous packed D24S8 plane. The caller
+    /// must supply the previous writer as a fence or have waited for it.
+    /// Color is controlled independently by load. Old Z and S override
+    /// DepthStencil's initial values. Use RectClear for selective updates.
+    ///
+    /// A native fullscreen copy preserves the raw four bytes of each pixel
+    /// away from the active writeback. A late ZS_EMIT shader restores both
+    /// channels before any caller draw, without a CPU map or shadow image.
+    pub fn render_pass_keep_depth(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: DepthStencil<'_>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        static RESTORE: OnceLock<Program> = OnceLock::new();
+        dst.validate(self, offset)?;
+        let raw = ColorAttachment {
+            buffer: depth.buffer,
+            size: dst.size,
+            stride: depth.stride,
+            bgra: false,
+        };
+        raw.validate(self, 0)?;
+        if dst.buffer.handle() == raw.buffer.handle()
+            || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)? > MAX_BATCH_DRAWS - 2
+        {
+            return Err(invalid(
+                "overlapping depth or insufficient restore job space",
+            ));
+        }
+        let shader = if let Some(p) = RESTORE.get() {
+            p
+        } else {
+            let program = g31_compiler::graphics::depth_restore().map_err(io::Error::other)?;
+            RESTORE.get_or_init(|| program)
+        };
+        let (buffer, stride) = self.allocate_color(dst.size)?;
+        let scratch = ColorAttachment {
+            buffer: &buffer,
+            size: dst.size,
+            stride,
+            bgra: false,
+        };
+        let snapshot = self.depth_pair(&buffer, dst.size, stride)?;
+        let mut restored = Vec::new();
+        restored
+            .try_reserve_exact(ops.len() + 2)
+            .map_err(io::Error::other)?;
+        restored.extend(
+            quad(
+                dst,
+                [0; 4],
+                shader,
+                &[],
+                Some(&snapshot),
+                RasterState::depth_restore(),
+            )
+            .map(RenderOp::Draw),
+        );
+        restored.extend_from_slice(ops);
+        let copied = self.render_pass(scratch, ColorLoad::From(raw), &[], None, inputs)?;
+        let initialized = DepthStencil {
+            clear_depth: 1.,
+            clear_stencil: 0,
+            ..depth
+        };
+        self.render_pass_at(dst, offset, load, &restored, Some(initialized), &[&copied])
+    }
+}

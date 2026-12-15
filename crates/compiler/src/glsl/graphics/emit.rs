@@ -35,6 +35,7 @@ pub struct Program {
     varying: Option<String>,
     sampler: Option<String>,
     uv: Option<String>,
+    depth_restore: bool,
 }
 
 impl Program {
@@ -72,6 +73,9 @@ impl Program {
     }
     pub fn uv_attribute(&self) -> Option<&str> {
         self.uv.as_deref()
+    }
+    pub fn restores_depth(&self) -> bool {
+        self.depth_restore
     }
 
     /// Return stage-local push words, padded to complete FAU register
@@ -471,6 +475,7 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
     )?;
     Ok(Program {
         code,
+        depth_restore: false,
         fragment_entry,
         uniforms,
         words,
@@ -487,4 +492,50 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         sampler: fragment.sampler.map(owned).transpose()?,
         varying,
     })
+}
+
+/// Driver-internal D24S8 restore program. The two sampled views alias
+/// a separate immutable snapshot. The RGBA8 view provides the stencil
+/// byte through A, the Z24X8 view returns normalized depth directly.
+/// This shader exports only depth and stencil. It cannot write color.
+pub fn depth_restore() -> Result<Program> {
+    let vs = super::compile_shader(
+        Stage::Vertex,
+        include_str!("../../../tests/shaders/sampled.vert"),
+    )?;
+    let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
+    let mut program = link(&vs, &fs)?;
+    program.code.truncate(program.fragment_entry);
+    let instructions = [
+        Op::Interpolate,
+        Op::Sample2D,
+        Op::SampleDepth,
+        Op::Push { dst: 5, word: 0 },
+        Op::Arithmetic {
+            dst: 6,
+            op: Alu::FMul(3, 5),
+        },
+        Op::StencilInteger,
+        Op::AlphaTest,
+        Op::EmitDepthStencil,
+    ];
+    program
+        .code
+        .try_reserve_exact(instructions.len() * 16 + PREFETCH_PADDING)
+        .map_err(|_| error(1, "out of memory"))?;
+    for (i, op) in instructions.iter().enumerate() {
+        program.code.extend_from_slice(
+            &op.encode(instructions.get(i + 1).copied())
+                .map_err(|_| error(1, "invalid depth restore clause"))?,
+        );
+    }
+    program
+        .code
+        .resize(program.code.len() + PREFETCH_PADDING, 0);
+    program
+        .fragment_push
+        .push(Push::Literal(255.0f32.to_bits()));
+    program.target = None;
+    program.depth_restore = true;
+    Ok(program)
 }
