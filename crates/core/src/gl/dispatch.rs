@@ -191,7 +191,13 @@ extern "C" fn detach(p: u32, s: u32) {
 }
 extern "C" fn compile(s: u32) {
     current(|c| {
-        lock(&c.objects).shader_mut(s)?.compile(c.client);
+        let mut objects = lock(&c.objects);
+        let shader = objects.shader_mut(s)?;
+        if c.compatibility {
+            shader.compile_profile(c.client, true)
+        } else {
+            shader.compile(c.client)
+        }
         Ok(())
     })
 }
@@ -496,6 +502,10 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let t = lock(&c.objects);
         let link = t.program(p)?;
+        if name.starts_with(b"gl_") {
+            link.binary()?;
+            return Ok(None);
+        }
         if uniform {
             Ok(interface::uniforms(link.binary()?)
                 .find(|v| v.name.as_bytes() == name)
@@ -672,6 +682,65 @@ mod tests {
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn a_shared_ftransform_reads_the_drawing_context_and_hides_builtin_locations() {
+        let vs = include_str!("../../../compiler/tests/shaders/compat.vert");
+        let fs = include_str!("../../../compiler/tests/shaders/compat.frag");
+        // SAFETY: the context handles are live throughout all command calls.
+        unsafe {
+            let a = create(g31_abi::DESKTOP_COMPAT, null_mut());
+            let b = create(g31_abi::DESKTOP_COMPAT, a);
+            let core = create(0x30a2, a);
+            assert!(bind(a));
+            let p = attached(vs, fs);
+            link(p);
+            use_program(p);
+            let translate: extern "C" fn(f32, f32, f32) =
+                std::mem::transmute(get_proc(c"glTranslatef".as_ptr()));
+            assert_eq!(attrib_location(p, c"gl_Vertex".as_ptr()), -1);
+            assert_eq!(
+                uniform_location(p, c"gl_ModelViewProjectionMatrix".as_ptr()),
+                -1
+            );
+            let tint = uniform_location(p, c"tint".as_ptr());
+            assert!(tint >= 0);
+            uniform4f(tint, 1., 0.25, 0.5, 1.);
+            assert_eq!(get_error(), 0);
+            let old = current(|c| c.record().map(Some)).unwrap();
+            assert_eq!(old.locations[0], 0);
+            assert_eq!(old.program.position_components(), 4);
+            let uniforms = old.program.uniforms();
+            let slot = uniforms
+                .iter()
+                .position(|u| u.name == "gl_ModelViewProjectionMatrix")
+                .unwrap();
+            let from = uniforms[slot].word as usize;
+            assert_eq!(old.values[from + 12], 0.);
+            matrix4(slot as i32, 1, 0, [0.; 16].as_ptr());
+            assert_eq!(get_error(), INVALID_OPERATION);
+            translate(2., -3., 4.);
+            let moved = current(|c| c.record().map(Some)).unwrap();
+            assert_eq!(&moved.values[from + 12..from + 16], &[2., -3., 4., 1.]);
+            assert_eq!(old.values[from + 12], 0.);
+            assert!(Arc::ptr_eq(&old.program, &moved.program));
+            assert!(bind(b));
+            use_program(p);
+            let peer = current(|c| c.record().map(Some)).unwrap();
+            assert_eq!(old.values, peer.values);
+            assert!(bind(core));
+            use_program(p);
+            assert_eq!(get_error(), INVALID_OPERATION);
+            let forbidden = attached(vs, fs);
+            link(forbidden);
+            let mut linked = 1;
+            program_iv(forbidden, 0x8b82, &mut linked);
+            assert_eq!((linked, get_error()), (0, 0));
+            unbind(core);
+            destroy(core);
+            destroy(b);
+            destroy(a);
+        }
+    }
     #[test]
     fn shared_program_installs_frozen_attribute_maps_per_context() {
         // SAFETY: both sessions own live handles, names are NUL terminated.

@@ -172,6 +172,9 @@ impl Default for State {
 }
 
 impl State {
+    pub(super) fn model_view_projection(&self) -> [f32; 16] {
+        self.matrices.mvp()
+    }
     pub fn in_begin(&self) -> bool {
         self.primitive.is_some() || self.compiler.as_ref().is_some_and(|list| list.inside)
     }

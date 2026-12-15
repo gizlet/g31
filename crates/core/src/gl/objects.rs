@@ -23,8 +23,12 @@ pub enum Client {
 fn compile_stage(
     stage: Stage,
     source: &str,
+    compatibility: bool,
 ) -> std::result::Result<graphics::Shader<'_>, g31_compiler::glsl::Diagnostic> {
     graphics::compile_shader(stage, source).or_else(|initial| match stage {
+        Stage::Vertex if compatibility => {
+            graphics::compile_uv_vertex(source).or_else(|_| graphics::compile_compat_vertex(source))
+        }
         Stage::Vertex => graphics::compile_uv_vertex(source).map_err(|_| initial),
         Stage::Fragment if source.contains("sampler2D") => {
             graphics::compile_sampled_fragment(source)
@@ -46,9 +50,16 @@ impl Shader {
         self.compiled.is_some()
     }
     pub fn compile(&mut self, client: Client) {
+        self.compile_profile(client, false);
+    }
+    pub(super) fn compile_profile(&mut self, client: Client, compatibility: bool) {
         self.compiled = None;
         self.log.clear();
-        match compile_stage(self.stage, &self.source) {
+        match compile_stage(
+            self.stage,
+            &self.source,
+            compatibility && client == Client::Desktop,
+        ) {
             Ok(shader)
                 if matches!(
                     (client, shader.language()),
@@ -66,6 +77,8 @@ impl Shader {
 }
 struct Executable {
     program: Arc<Program>,
+    builtin_mvp: Option<usize>,
+    needs_compatibility: bool,
     locations: [u8; 3],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -82,8 +95,10 @@ impl Executable {
         if let Some((_, program)) = v.iter().find(|(m, _)| *m == mask) {
             return Ok(program.clone());
         }
-        let vs = compile_stage(Stage::Vertex, &self.sources[0]).map_err(|_| INVALID_OPERATION)?;
-        let fs = compile_stage(Stage::Fragment, &self.sources[1]).map_err(|_| INVALID_OPERATION)?;
+        let vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
+            .map_err(|_| INVALID_OPERATION)?;
+        let fs = compile_stage(Stage::Fragment, &self.sources[1], false)
+            .map_err(|_| INVALID_OPERATION)?;
         let compiled =
             graphics::link_with_clip_distances(&vs, &fs, mask).map_err(|_| INVALID_OPERATION)?;
         if compiled.uniforms() != self.program.uniforms() {
@@ -139,6 +154,9 @@ impl Link {
             return Ok(UniformValue::Sampler(values.sampler));
         }
         let u = bin.program.uniforms().get(index).ok_or(INVALID_OPERATION)?;
+        if u.name.starts_with("gl_") {
+            return Err(INVALID_OPERATION);
+        }
         let (start, count) = (u.word as usize, u.components as usize);
         let mut out = [0.; 16];
         out[..count].copy_from_slice(&values.numeric[start..start + count]);
@@ -309,7 +327,11 @@ impl Objects {
             }
         }
     }
-    fn link_stages(&self, p: u32) -> std::result::Result<(Program, [Arc<str>; 2]), String> {
+    fn link_stages(
+        &self,
+        p: u32,
+        compatibility: bool,
+    ) -> std::result::Result<(Program, [Arc<str>; 2]), String> {
         let ids = &self.programs[&p].attached;
         if ids.len() != 2 {
             return Err("expected one vertex and one fragment shader".into());
@@ -324,7 +346,7 @@ impl Objects {
                 .compiled
                 .as_ref()
                 .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
-            compile_stage(stage, source)
+            compile_stage(stage, source, compatibility)
                 .map(|s| (s, source.clone()))
                 .map_err(|d| d.to_string())
         };
@@ -375,10 +397,12 @@ impl Binding {
     pub fn link(&mut self, name: u32) -> Result<()> {
         let mut table = lock(&self.objects);
         table.program(name)?;
-        let result = table.link_stages(name).and_then(|(program, sources)| {
-            let locations = table.programs[&name].bindings.resolve(&program)?;
-            Ok((program, sources, locations))
-        });
+        let result = table
+            .link_stages(name, self.compatibility)
+            .and_then(|(program, sources)| {
+                let locations = table.programs[&name].bindings.resolve(&program)?;
+                Ok((program, sources, locations))
+            });
         let link = table.programs.get_mut(&name).unwrap();
         link.validated = false;
         match result {
@@ -388,7 +412,16 @@ impl Binding {
                     .try_reserve_exact(program.uniform_words())
                     .map_err(|_| OUT_OF_MEMORY)?;
                 values.resize(program.uniform_words(), 0.);
+                let builtin_mvp = program
+                    .uniforms()
+                    .iter()
+                    .find(|u| u.name == graphics::COMPAT_MVP)
+                    .map(|u| usize::from(u.word));
+                let needs_compatibility = builtin_mvp.is_some()
+                    || program.active_attribute() == Some(graphics::COMPAT_VERTEX);
                 let binary = Arc::new(Executable {
+                    builtin_mvp,
+                    needs_compatibility,
                     program: Arc::new(program),
                     locations,
                     sources,
@@ -422,6 +455,9 @@ impl Binding {
                 .as_ref()
                 .ok_or(INVALID_OPERATION)?
                 .clone();
+            if binary.needs_compatibility && !self.compatibility {
+                return Err(INVALID_OPERATION);
+            }
             table.programs.get_mut(&p).unwrap().installed += 1;
             Some((p, binary))
         };
@@ -441,7 +477,7 @@ impl Binding {
             .uniforms()
             .get(location as usize)
             .ok_or(INVALID_OPERATION)?;
-        if values.len() != usize::from(u.components) {
+        if u.name.starts_with("gl_") || values.len() != usize::from(u.components) {
             return Err(INVALID_OPERATION);
         }
         let start = usize::from(u.word);
@@ -468,6 +504,14 @@ impl Binding {
             .try_reserve_exact(src.numeric.len())
             .map_err(|_| OUT_OF_MEMORY)?;
         values.extend_from_slice(&src.numeric);
+        if let Some(word) = bin.builtin_mvp {
+            // Fixed-function matrices are per-context. Save the current
+            // value in this packet without mutating shared program uniforms.
+            values
+                .get_mut(word..word + 16)
+                .ok_or(INVALID_OPERATION)?
+                .copy_from_slice(&self.legacy.model_view_projection());
+        }
         let texture = bin
             .program
             .sampler()
