@@ -1,7 +1,9 @@
 //! Run from the repository root via cargo xtask.
+mod accept;
 mod bench;
 mod build;
 mod package;
+mod preflight;
 mod registry;
 mod replay;
 mod stats;
@@ -127,11 +129,28 @@ fn dispatch(args: &[String]) -> Result<()> {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    if let [cmd, opt, path] = args.as_slice()
-        && cmd == "analyze"
-        && opt == "--input"
-    {
-        let report = stats::evaluate(path.as_ref())
+    let report = match args.as_slice() {
+        [cmd, opt, path] if cmd == "analyze" && opt == "--input" => {
+            Some(stats::evaluate(path.as_ref()))
+        }
+        [cmd, opt, profile] if cmd == "probe" && opt == "--profile" => {
+            Some(preflight::inspect(profile))
+        }
+        [cmd, opt, plan] if cmd == "accept" && opt == "--plan" && plan == "profiles/p0.toml" => {
+            Some(accept::assess(cmd))
+        }
+        [cmd, opt, profile, kind, what]
+            if opt == "--profile"
+                && profile == "all"
+                && ((cmd == "test" && kind == "--suite" && what == "required")
+                    || (cmd == "bench" && kind == "--plan" && what == "profiles/bench.toml")) =>
+        {
+            Some(accept::assess(cmd))
+        }
+        _ => None,
+    };
+    if let Some(report) = report {
+        let report = report
             .unwrap_or_else(|e| json!({"status":"incomplete","exit":2,"error":format!("{e:#}")}));
         println!("{report}");
         return ExitCode::from(match report["exit"].as_u64() {

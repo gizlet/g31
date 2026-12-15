@@ -44,6 +44,7 @@ pub fn source_id() -> Result<String> {
         "tools",
         "packaging",
         "registry",
+        "tests",
     ] {
         let p = Path::new(name);
         ensure!(
