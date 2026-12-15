@@ -20,6 +20,19 @@ pub enum Client {
     Desktop,
 }
 
+fn compile_stage(
+    stage: Stage,
+    source: &str,
+) -> std::result::Result<graphics::Shader<'_>, g31_compiler::glsl::Diagnostic> {
+    graphics::compile_shader(stage, source).or_else(|initial| match stage {
+        Stage::Vertex => graphics::compile_uv_vertex(source).map_err(|_| initial),
+        Stage::Fragment if source.contains("sampler2D") => {
+            graphics::compile_sampled_fragment(source)
+        }
+        Stage::Fragment => Err(initial),
+    })
+}
+
 pub struct Shader {
     pub stage: Stage,
     pub source: Arc<str>,
@@ -35,7 +48,7 @@ impl Shader {
     pub fn compile(&mut self, client: Client) {
         self.compiled = None;
         self.log.clear();
-        match graphics::compile_shader(self.stage, &self.source) {
+        match compile_stage(self.stage, &self.source) {
             Ok(shader)
                 if matches!(
                     (client, shader.language()),
@@ -53,7 +66,11 @@ impl Shader {
 }
 struct Executable {
     program: Arc<Program>,
-    values: Mutex<Vec<f32>>,
+    values: Mutex<Values>,
+}
+struct Values {
+    numeric: Vec<f32>,
+    sampler: i32,
 }
 #[derive(Default)]
 pub struct Link {
@@ -78,6 +95,7 @@ impl Link {
 #[derive(Default)]
 pub struct Objects {
     pub(super) buffers: super::vertex::Names,
+    pub(super) textures: super::texture::Names,
     last: u32,
     shaders: HashMap<u32, Shader>,
     programs: HashMap<u32, Link>,
@@ -216,7 +234,7 @@ impl Objects {
                 .compiled
                 .as_deref()
                 .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
-            graphics::compile_shader(stage, source).map_err(|d| d.to_string())
+            compile_stage(stage, source).map_err(|d| d.to_string())
         };
         graphics::link(&stage(Stage::Vertex)?, &stage(Stage::Fragment)?).map_err(|d| d.to_string())
     }
@@ -224,6 +242,8 @@ impl Objects {
 pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
     pub(super) inputs: super::vertex::Inputs,
+    pub(super) textures: super::texture::Units,
+    pub(super) raster: super::raster::State,
     pub objects: Group,
     pub client: Client,
     bound: Option<(u32, Arc<Executable>)>,
@@ -231,11 +251,14 @@ pub struct Binding {
 pub struct Recorded {
     pub program: Arc<Program>,
     pub values: Vec<f32>,
+    pub(super) texture: Option<super::texture::Sample>,
 }
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
         Self {
             inputs: Default::default(),
+            textures: Default::default(),
+            raster: Default::default(),
             client,
             objects,
             bound: None,
@@ -258,7 +281,10 @@ impl Binding {
                 values.resize(program.uniform_words(), 0.);
                 let binary = Arc::new(Executable {
                     program: Arc::new(program),
-                    values: Mutex::new(values),
+                    values: Mutex::new(Values {
+                        numeric: values,
+                        sampler: 0,
+                    }),
                 });
                 link.log.clear();
                 link.executable = Some(binary.clone());
@@ -307,7 +333,18 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         let start = usize::from(u.word);
-        lock(&bin.values)[start..start + values.len()].copy_from_slice(values);
+        lock(&bin.values).numeric[start..start + values.len()].copy_from_slice(values);
+        Ok(())
+    }
+    pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        if location == -1 {
+            return Ok(());
+        }
+        if bin.program.sampler().is_none() || location != bin.program.uniforms().len() as i32 {
+            return Err(INVALID_OPERATION);
+        }
+        lock(&bin.values).sampler = value;
         Ok(())
     }
     pub fn record(&self) -> Result<Recorded> {
@@ -315,12 +352,18 @@ impl Binding {
         let src = lock(&bin.values);
         let mut values = Vec::new();
         values
-            .try_reserve_exact(src.len())
+            .try_reserve_exact(src.numeric.len())
             .map_err(|_| OUT_OF_MEMORY)?;
-        values.extend_from_slice(&src);
+        values.extend_from_slice(&src.numeric);
+        let texture = bin
+            .program
+            .sampler()
+            .map(|_| self.textures.capture(src.sampler))
+            .transpose()?;
         Ok(Recorded {
             program: bin.program.clone(),
             values,
+            texture,
         })
     }
 }

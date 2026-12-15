@@ -37,6 +37,8 @@ static TABLE: GlApi = GlApi {
     pending: super::vertex::pending,
     flush: super::vertex::flush,
     is_current,
+    configure: super::vertex::configure,
+    clear_mask: super::vertex::clear_mask,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
@@ -264,11 +266,13 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
                 0x8b82 => program.linked().into(),
                 0x8b84 => len(&program.log),
                 0x8b85 => program.shaders().len() as i32,
-                0x8b86 => program.binary().map_or(0, |p| p.uniforms().len() as i32),
-                0x8b89 => program
-                    .binary()
-                    .is_ok_and(|p| p.active_attribute().is_some())
-                    .into(),
+                0x8b86 => program.binary().map_or(0, |p| {
+                    p.uniforms().len() as i32 + i32::from(p.sampler().is_some())
+                }),
+                0x8b89 => program.binary().map_or(0, |p| {
+                    i32::from(p.active_attribute().is_some())
+                        + i32::from(p.uv_attribute().is_some())
+                }),
                 _ => return Err(INVALID_ENUM),
             }
         };
@@ -329,11 +333,23 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                 .iter()
                 .position(|u| u.name.as_bytes() == name)
                 .map(|i| i as i32)
+                .or_else(|| {
+                    program
+                        .sampler()
+                        .is_some_and(|s| s.as_bytes() == name)
+                        .then_some(program.uniforms().len() as i32)
+                })
         } else {
             program
                 .active_attribute()
                 .is_some_and(|s| s.as_bytes() == name)
                 .then_some(0)
+                .or_else(|| {
+                    program
+                        .uv_attribute()
+                        .is_some_and(|s| s.as_bytes() == name)
+                        .then_some(1)
+                })
         })
     })
     .unwrap_or(-1)
@@ -343,6 +359,25 @@ unsafe extern "C" fn uniform_location(p: u32, name: *const c_char) -> i32 {
 }
 unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
+}
+extern "C" fn uniform1i(location: i32, unit: i32) {
+    current(|c| c.sampler(location, unit))
+}
+unsafe extern "C" fn uniform1iv(location: i32, count: i32, unit: *const i32) {
+    if count < 0 {
+        return record_error(INVALID_VALUE);
+    }
+    if count == 0 || location == -1 {
+        return;
+    }
+    if count != 1 {
+        return record_error(INVALID_OPERATION);
+    }
+    if unit.is_null() {
+        return record_error(INVALID_VALUE);
+    }
+    // SAFETY: positive count and non-null caller-owned pointer to one GLint.
+    uniform1i(location, unsafe { unit.read_unaligned() })
 }
 unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
     current(|ctx| {
@@ -370,16 +405,36 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         ctx.uniform(location, &value)
     })
 }
+extern "C" fn get_string(name: u32) -> *const u8 {
+    current(|_| match name {
+        0x1f00 => Ok(c"Gizlet".as_ptr().cast()),
+        0x1f01 => Ok(c"Mali-G31 (Gizlet G31)".as_ptr().cast()),
+        // No version claim can be inferred from the loader interface.
+        0x1f03 => Ok(c"".as_ptr().cast()),
+        0x1f02 | 0x8b8c => Err(INVALID_OPERATION),
+        _ => Err(INVALID_ENUM),
+    })
+}
 unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if name.is_null() {
         return null();
     }
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let texture = super::texture::lookup(name);
+    if !texture.is_null() {
+        return texture;
+    }
+    let raster = super::raster::lookup(name);
+    if !raster.is_null() {
+        return raster;
+    }
     macro_rules! commands{
         ($($gl:literal=>$f:ident),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>super::vertex::lookup(name)}}
     }
     commands! {
+        b"glGetString"=>get_string,
+        b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
         b"glUniformMatrix4fv"=>matrix4,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,
         b"glIsShader"=>is_shader,b"glIsProgram"=>is_program,b"glDeleteShader"=>delete_shader,b"glDeleteProgram"=>delete_program,

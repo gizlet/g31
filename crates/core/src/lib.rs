@@ -22,7 +22,8 @@ static TABLE: Api = Api {
             | g31_abi::SHADER_OBJECTS
             | g31_abi::CONDITIONAL_BIND
             | g31_abi::LINEAR_DRAWS
-            | g31_abi::INTEROP,
+            | g31_abi::INTEROP
+            | g31_abi::RASTER,
     ),
     open,
     close,

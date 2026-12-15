@@ -105,11 +105,17 @@ pub(super) struct Inputs {
     array: Option<Store>,
     element: Option<Store>,
     attribute: Attribute,
+    uv: Attribute,
     clear: Option<u32>,
+    zs: bool,
+    depth: f32,
+    stencil: u8,
     pending: Vec<Packet>,
 }
 struct Packet {
     state: Recorded,
+    raster: super::raster::State,
+    uv: Option<Vec<[[f32; 2]; 3]>>,
     vertices: Vec<[[f32; 2]; 3]>,
 }
 impl Inputs {
@@ -125,6 +131,7 @@ impl Inputs {
             &mut self.array,
             &mut self.element,
             &mut self.attribute.buffer,
+            &mut self.uv.buffer,
         ] {
             if slot.as_ref().is_some_and(|b| Arc::ptr_eq(b, store)) {
                 *slot = None
@@ -137,7 +144,15 @@ impl Inputs {
         count: usize,
         index: Option<(usize, usize)>,
     ) -> Result<Vec<[[f32; 2]; 3]>> {
-        let v = &self.attribute;
+        self.gather(&self.attribute, first, count, index)
+    }
+    fn gather(
+        &self,
+        v: &Attribute,
+        first: usize,
+        count: usize,
+        index: Option<(usize, usize)>,
+    ) -> Result<Vec<[[f32; 2]; 3]>> {
         if !v.enabled {
             return Err(INVALID_OPERATION);
         }
@@ -151,9 +166,9 @@ impl Inputs {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| OUT_OF_MEMORY)?;
             bytes.extend_from_slice(lock(indices).data.get(at..end).ok_or(INVALID_OPERATION)?);
-            g31_linux::indexed_positions(&lock(store).data, v.offset, v.stride, &bytes, width, 0)
+            g31_linux::indexed_pairs(&lock(store).data, v.offset, v.stride, &bytes, width, 0)
         } else {
-            g31_linux::vertex_positions(&lock(store).data, v.offset, v.stride, first, count)
+            g31_linux::vertex_pairs(&lock(store).data, v.offset, v.stride, first, count)
         }
         .map_err(|_| INVALID_OPERATION)
     }
@@ -249,14 +264,18 @@ unsafe extern "C" fn attribute(
     pointer: *const c_void,
 ) {
     current(|c| {
-        if index != 0 || size != 2 || stride < 0 {
+        if index > 1 || size != 2 || stride < 0 {
             return Err(INVALID_VALUE);
         }
         if ty != 0x1406 {
             return Err(INVALID_ENUM);
         }
         let buffer = c.inputs.array.clone().ok_or(INVALID_OPERATION)?;
-        let attr = &mut c.inputs.attribute;
+        let attr = if index == 0 {
+            &mut c.inputs.attribute
+        } else {
+            &mut c.inputs.uv
+        };
         attr.buffer = Some(buffer);
         attr.offset = pointer as usize;
         attr.stride = stride as usize;
@@ -265,10 +284,14 @@ unsafe extern "C" fn attribute(
 }
 fn enable(index: u32, value: bool) {
     current(|c| {
-        if index != 0 {
+        if index > 1 {
             return Err(INVALID_VALUE);
         }
-        c.inputs.attribute.enabled = value;
+        if index == 0 {
+            c.inputs.attribute.enabled = value;
+        } else {
+            c.inputs.uv.enabled = value;
+        }
         Ok(())
     })
 }
@@ -298,9 +321,29 @@ fn draw(mode: u32, first: i32, count: i32, index: Option<(usize, usize)>) {
             return Err(OUT_OF_MEMORY);
         }
         let state = c.record()?;
-        let vertices = c.inputs.capture(first as usize, count, index)?;
+        let vertices = if state.program.active_attribute().is_some() {
+            c.inputs.capture(first as usize, count, index)?
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(count / 3).map_err(|_| OUT_OF_MEMORY)?;
+            v.resize(count / 3, [[0.; 2]; 3]);
+            v
+        };
+        let uv = if state.program.uv_attribute().is_some() {
+            Some(
+                c.inputs
+                    .gather(&c.inputs.uv, first as usize, count, index)?,
+            )
+        } else {
+            None
+        };
         c.inputs.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-        c.inputs.pending.push(Packet { state, vertices });
+        c.inputs.pending.push(Packet {
+            state,
+            vertices,
+            uv,
+            raster: c.raster,
+        });
         Ok(())
     })
 }
@@ -325,6 +368,48 @@ pub(super) extern "C" fn begin(color: u32) {
         c.inputs.pending.clear();
         c.inputs.clear = Some(color);
         Ok(())
+    })
+}
+pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
+    current(|c| {
+        if !c.inputs.pending.is_empty() {
+            return Err(INVALID_OPERATION);
+        }
+        c.raster.initialize(w, h);
+        c.inputs.zs = depth_stencil;
+        c.inputs.depth = 1.;
+        c.inputs.stencil = 0;
+        Ok(())
+    })
+}
+pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
+    current(|c| {
+        if mask & !(0x4000 | 0x100 | 0x400) != 0 {
+            return Ok(INVALID_VALUE);
+        }
+        if mask & 0x4000 != 0 && !c.raster.full_clear() {
+            return Ok(INVALID_OPERATION);
+        }
+        if c.inputs.zs {
+            if !c.inputs.pending.is_empty() && mask != 0x4500 {
+                return Ok(INVALID_OPERATION);
+            }
+            if !c.raster.valid_zs_clear(mask) {
+                return Ok(INVALID_OPERATION);
+            }
+            let (depth, stencil) = c.raster.ds_clear();
+            if mask & 0x100 != 0 {
+                c.inputs.depth = depth
+            }
+            if mask & 0x400 != 0 {
+                c.inputs.stencil = stencil
+            }
+        }
+        if mask & 0x4000 != 0 {
+            c.inputs.pending.clear();
+            c.inputs.clear = Some(color);
+        }
+        Ok(0)
     })
 }
 pub(super) extern "C" fn pending() -> bool {
@@ -378,6 +463,57 @@ pub(super) unsafe extern "C" fn flush(
     {
         return g31_abi::INVALID_LAYOUT;
     }
+    let mut images = Vec::new();
+    if images.try_reserve_exact(count).is_err() {
+        return g31_abi::NO_MEMORY;
+    }
+    let Some((depth, stencil, zs)) =
+        current(|c| Ok(Some((c.inputs.depth, c.inputs.stencil, c.inputs.zs))))
+    else {
+        return -1;
+    };
+    let pitch = (width * 4).next_multiple_of(64);
+    let storage = if zs {
+        let Ok(depth) = device.allocate(pitch * height, g31_linux::MemoryKind::Data) else {
+            return g31_abi::NO_MEMORY;
+        };
+        Some(depth)
+    } else {
+        None
+    };
+    let depth = storage.as_ref().map(|buffer| g31_linux::DepthStencil {
+        buffer,
+        stride: pitch,
+        clear_depth: depth,
+        clear_stencil: stencil,
+    });
+    // Keep queued work recoverable on resource preparation failures. A
+    // submitted command is consumed only once, even on an unknown result.
+    let prepared = current(|c| {
+        for packet in &c.inputs.pending {
+            let sample = match packet
+                .state
+                .texture
+                .as_ref()
+                .map(|s| s.prepare(device))
+                .transpose()
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    return Ok(Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
+                        g31_abi::NO_MEMORY
+                    } else {
+                        g31_abi::INVALID_LAYOUT
+                    }));
+                }
+            };
+            images.push(sample);
+        }
+        Ok(Some(0))
+    });
+    if prepared != Some(0) {
+        return prepared.unwrap_or(-1);
+    }
     let Some((clear, commands)) = current(|c| {
         Ok(c.inputs
             .clear
@@ -386,26 +522,30 @@ pub(super) unsafe extern "C" fn flush(
     }) else {
         return -1;
     };
-    for packet in &commands {
-        for points in &packet.vertices {
-            draws.push(g31_linux::BatchDraw {
-                program: &packet.state.program,
-                uniforms: &packet.state.values,
-                triangle: g31_linux::Triangle {
-                    size: [width, height],
-                    stride,
-                    points: *points,
-                    clear: clear.to_le_bytes(),
-                    color: [0; 4],
+    for (packet, image) in commands.iter().zip(&images) {
+        let Ok(mut state) = packet.raster.resolve(height, true, zs) else {
+            return g31_abi::INVALID_LAYOUT;
+        };
+        for (i, points) in packet.vertices.iter().enumerate() {
+            state.uv = packet.uv.as_ref().map(|v| v[i]);
+            draws.push(g31_linux::RasterDraw {
+                state,
+                texture: image.as_ref(),
+                draw: g31_linux::BatchDraw {
+                    program: &packet.state.program,
+                    uniforms: &packet.state.values,
+                    triangle: g31_linux::Triangle {
+                        size: [width, height],
+                        stride,
+                        points: *points,
+                        clear: clear.to_le_bytes(),
+                        color: [0; 4],
+                    },
                 },
             });
         }
     }
-    let submitted = if bgra {
-        device.draw_program_batch_bgra(&draws, dst, &[])
-    } else {
-        device.draw_program_batch(&draws, dst, &[])
-    };
+    let submitted = device.draw_raster_batch(&draws, dst, bgra, depth, &[]);
     if submitted
         .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
         .is_ok()

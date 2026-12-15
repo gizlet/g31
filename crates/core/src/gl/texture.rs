@@ -1,0 +1,811 @@
+//! Per-share-group texture names and per-context units. A recording pins the
+//! selected image and sampler together. A subsequent upload may mutate a
+//! unique CPU store, but never an in-flight or externally owned generation.
+use super::{dispatch::current, objects::*};
+use crate::interop::{self, Image};
+use g31_linux::{Device, Filter, SampledImage, Sampler, Wrap};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    ptr::null,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+const INVALID_ENUM: u32 = 0x500;
+const TARGET: u32 = 0x0de1;
+const UNIT0: u32 = 0x84c0;
+const UNITS: usize = 32;
+const RGBA: u32 = 0x1908;
+const RGBA8: u32 = 0x8058;
+const RGB: u32 = 0x1907;
+const BGRA: u32 = 0x80e1;
+const RED: u32 = 0x1903;
+const RG: u32 = 0x8227;
+const U8: u32 = 0x1401;
+const MAX_STORAGE: usize = 96 << 20;
+const NEAREST: i32 = 0x2600;
+const LINEAR: i32 = 0x2601;
+const REPEAT: i32 = 0x2901;
+const CLAMP: i32 = 0x812f;
+const MIRRORED: i32 = 0x8370;
+const MAG_FILTER: u32 = 0x2800;
+const MIN_FILTER: u32 = 0x2801;
+const WRAP_S: u32 = 0x2802;
+const WRAP_T: u32 = 0x2803;
+const MAX_LEVEL: u32 = 0x813d;
+const BASE_LEVEL: u32 = 0x813c;
+
+struct Pixels {
+    budget: Arc<AtomicUsize>,
+    bytes: Vec<u8>,
+}
+impl Pixels {
+    fn new(budget: &Arc<AtomicUsize>, size: [u32; 2]) -> Result<Self> {
+        let len = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(OUT_OF_MEMORY)?;
+        budget
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(len).filter(|n| *n <= MAX_STORAGE)
+            })
+            .map_err(|_| OUT_OF_MEMORY)?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_err() {
+            budget.fetch_sub(len, Ordering::AcqRel);
+            return Err(OUT_OF_MEMORY);
+        }
+        bytes.resize(len, 0);
+        Ok(Self {
+            budget: budget.clone(),
+            bytes,
+        })
+    }
+}
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.bytes.len(), Ordering::AcqRel);
+    }
+}
+enum Source {
+    Owned(Pixels),
+    External(Arc<Image>),
+}
+struct Level {
+    size: [u32; 2],
+    source: Source,
+    gpu: Mutex<Option<(u64, Sampler, SampledImage)>>,
+}
+impl Level {
+    fn new(size: [u32; 2], source: Source) -> Self {
+        Self {
+            size,
+            source,
+            gpu: Mutex::new(None),
+        }
+    }
+}
+pub(super) struct Sample {
+    level: Arc<Level>,
+    sampler: Sampler,
+}
+impl Sample {
+    pub(super) fn prepare(&self, device: &Device) -> std::io::Result<SampledImage> {
+        let level = &self.level;
+        let mut cache = lock(&level.gpu);
+        if let Some((id, params, image)) = &*cache
+            && *id == device.id()
+            && *params == self.sampler
+        {
+            return Ok(image.clone());
+        }
+        let result = match &level.source {
+            Source::Owned(pixels) => {
+                device.upload_rgba8_with_sampler(level.size, &pixels.bytes, self.sampler)?
+            }
+            Source::External(image) => {
+                let p = &image.planes[0];
+                device.sample_linear_with_sampler(
+                    &p.buffer,
+                    p.offset,
+                    level.size,
+                    p.stride,
+                    image.format,
+                    self.sampler,
+                )?
+            }
+        };
+        *cache = Some((device.id(), self.sampler, result.clone()));
+        Ok(result)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Params {
+    min: i32,
+    mag: i32,
+    s: i32,
+    t: i32,
+    max_level: i32,
+}
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            min: 0x2702,
+            mag: LINEAR,
+            s: REPEAT,
+            t: REPEAT,
+            max_level: 1000,
+        }
+    }
+}
+impl Params {
+    fn set(&mut self, p: u32, v: i32) -> Result<()> {
+        match p {
+            MIN_FILTER if matches!(v, NEAREST | LINEAR | 0x2700..=0x2703) => self.min = v,
+            MAG_FILTER if matches!(v, NEAREST | LINEAR) => self.mag = v,
+            WRAP_S | WRAP_T if matches!(v, REPEAT | CLAMP | MIRRORED) => {
+                if p == WRAP_S {
+                    self.s = v
+                } else {
+                    self.t = v
+                }
+            }
+            BASE_LEVEL if v == 0 => {}
+            MAX_LEVEL if v >= 0 => self.max_level = v,
+            BASE_LEVEL | MAX_LEVEL => return Err(INVALID_VALUE),
+            _ => return Err(INVALID_ENUM),
+        }
+        Ok(())
+    }
+    fn get(self, p: u32) -> Result<i32> {
+        Ok(match p {
+            MIN_FILTER => self.min,
+            MAG_FILTER => self.mag,
+            WRAP_S => self.s,
+            WRAP_T => self.t,
+            MAX_LEVEL => self.max_level,
+            BASE_LEVEL => 0,
+            _ => return Err(INVALID_ENUM),
+        })
+    }
+    fn sampler(self, level: &Level, immutable: bool) -> Result<Sampler> {
+        if self.min >= 0x2700 && self.max_level > 0 && !immutable && level.size != [1, 1] {
+            // Do not reinterpret an incomplete mip chain as a complete base level.
+            return Err(INVALID_OPERATION);
+        }
+        let wrap = |v| match v {
+            CLAMP => Wrap::Clamp,
+            MIRRORED => Wrap::Mirrored,
+            _ => Wrap::Repeat,
+        };
+        Ok(Sampler {
+            min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
+                Filter::Nearest
+            } else {
+                Filter::Linear
+            },
+            mag: if self.mag == LINEAR {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            },
+            wrap: [wrap(self.s), wrap(self.t)],
+            mip: None,
+        })
+    }
+}
+#[derive(Default)]
+struct Texture {
+    params: Params,
+    level: Option<Arc<Level>>,
+    immutable: bool,
+}
+type Slot = Arc<Mutex<Texture>>;
+#[derive(Default)]
+pub(super) struct Names {
+    names: HashMap<u32, Option<Slot>>,
+    last: u32,
+    budget: Arc<AtomicUsize>,
+}
+impl Names {
+    fn generate(&mut self, n: usize) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.names.len().saturating_add(n) > 65536 {
+            return Err(OUT_OF_MEMORY);
+        }
+        self.names.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+        let first = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
+        self.last = self.last.checked_add(n as u32).ok_or(OUT_OF_MEMORY)?;
+        for id in first..=self.last {
+            self.names.insert(id, None);
+        }
+        Ok(first)
+    }
+    fn acquire(&mut self, key: u32) -> Result<Slot> {
+        let slot = self.names.get_mut(&key).ok_or(INVALID_OPERATION)?;
+        Ok(slot.get_or_insert_with(Slot::default).clone())
+    }
+}
+#[derive(Clone, Copy)]
+struct Unpack {
+    alignment: usize,
+    row_length: usize,
+    skip_pixels: usize,
+    skip_rows: usize,
+}
+impl Default for Unpack {
+    fn default() -> Self {
+        Self {
+            alignment: 4,
+            row_length: 0,
+            skip_pixels: 0,
+            skip_rows: 0,
+        }
+    }
+}
+struct Rows {
+    start: usize,
+    pitch: usize,
+    row_bytes: usize,
+    format: u32,
+}
+impl Unpack {
+    fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        if ty != U8 {
+            return Err(INVALID_ENUM);
+        }
+        let bpp = match format {
+            RGBA | BGRA => 4,
+            RGB => 3,
+            RED => 1,
+            RG => 2,
+            _ => return Err(INVALID_ENUM),
+        };
+        let [w, h] = size.map(|n| n as usize);
+        let width = if self.row_length == 0 {
+            w
+        } else {
+            self.row_length
+        };
+        let pitch = width
+            .checked_mul(bpp)
+            .and_then(|v| v.checked_next_multiple_of(self.alignment))
+            .ok_or(INVALID_VALUE)?;
+        let start = self
+            .skip_rows
+            .checked_mul(pitch)
+            .and_then(|v| v.checked_add(self.skip_pixels.checked_mul(bpp)?))
+            .ok_or(INVALID_VALUE)?;
+        let row_bytes = w.checked_mul(bpp).ok_or(INVALID_VALUE)?;
+        start
+            .checked_add(
+                pitch
+                    .checked_mul(h.saturating_sub(1))
+                    .ok_or(INVALID_VALUE)?,
+            )
+            .and_then(|v| v.checked_add(row_bytes))
+            .filter(|v| *v <= isize::MAX as usize)
+            .ok_or(INVALID_VALUE)?;
+        Ok(Rows {
+            start,
+            pitch,
+            row_bytes,
+            format,
+        })
+    }
+}
+impl Rows {
+    /// SAFETY: the caller provides the required source bytes in the unpack
+    /// layout, excluding padding beyond the last active row.
+    unsafe fn copy(
+        &self,
+        base: *const c_void,
+        size: [u32; 2],
+        dst: &mut [u8],
+        at: [u32; 2],
+        dst_width: u32,
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        let w = size[0] as usize;
+        for y in 0..size[1] as usize {
+            let from = self.start + y * self.pitch;
+            let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+            let output = &mut dst[offset..offset + 4 * w];
+            // SAFETY: checked end arithmetic, caller guarantees active rows.
+            let row =
+                unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
+            if self.format == RGBA {
+                output.copy_from_slice(row);
+                continue;
+            }
+            for (p, rgba) in row
+                .chunks_exact(self.row_bytes / w)
+                .zip(output.as_chunks_mut::<4>().0)
+            {
+                *rgba = match self.format {
+                    RGB => [p[0], p[1], p[2], 255],
+                    BGRA => [p[2], p[1], p[0], p[3]],
+                    RED => [p[0], 0, 0, 255],
+                    _ => [p[0], p[1], 0, 255],
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Units {
+    active: usize,
+    default_texture: Slot,
+    textures: [Option<Slot>; UNITS],
+    unpack: Unpack,
+}
+impl Units {
+    fn unit(&self, i: usize) -> &Slot {
+        self.textures[i].as_ref().unwrap_or(&self.default_texture)
+    }
+    fn active(&self, target: u32) -> Result<&Slot> {
+        if target != TARGET {
+            return Err(INVALID_ENUM);
+        }
+        Ok(self.unit(self.active))
+    }
+    pub(super) fn capture(&self, index: i32) -> Result<Sample> {
+        if !(0..UNITS as i32).contains(&index) {
+            return Err(INVALID_OPERATION);
+        }
+        let tex = lock(self.unit(index as usize));
+        let level = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
+        if level.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(Sample {
+            level: level.clone(),
+            sampler: tex.params.sampler(level, tex.immutable)?,
+        })
+    }
+}
+unsafe extern "C" fn generate(n: i32, out: *mut u32) {
+    current(|c| {
+        if n < 0 || (n > 0 && out.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let first = lock(&c.objects).textures.generate(n as usize)?;
+        // SAFETY: caller supplied space for n texture names.
+        for i in 0..n {
+            unsafe { out.add(i as usize).write(first + i as u32) }
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
+    current(|c| {
+        if n < 0 || (n > 0 && ptr.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let mut objects = lock(&c.objects);
+        for i in 0..n as usize {
+            // SAFETY: caller supplies n readable names.
+            let key = unsafe { ptr.add(i).read() };
+            if let Some(Some(tex)) = objects.textures.names.remove(&key) {
+                for slot in &mut c.textures.textures {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+extern "C" fn is_texture(id: u32) -> u8 {
+    current(|c| {
+        Ok(lock(&c.objects)
+            .textures
+            .names
+            .get(&id)
+            .is_some_and(Option::is_some) as u8)
+    })
+}
+extern "C" fn bind(target: u32, id: u32) {
+    current(|c| {
+        if target != TARGET {
+            return Err(INVALID_ENUM);
+        }
+        let tex = if id == 0 {
+            None
+        } else {
+            Some(lock(&c.objects).textures.acquire(id)?)
+        };
+        c.textures.textures[c.textures.active] = tex;
+        Ok(())
+    })
+}
+extern "C" fn active(unit: u32) {
+    current(|c| {
+        let id = unit.wrapping_sub(UNIT0) as usize;
+        if id >= UNITS {
+            return Err(INVALID_ENUM);
+        }
+        c.textures.active = id;
+        Ok(())
+    })
+}
+extern "C" fn pixel_store(name: u32, value: i32) {
+    current(|c| {
+        let n = usize::try_from(value).map_err(|_| INVALID_VALUE)?;
+        let unpack = &mut c.textures.unpack;
+        match name {
+            0x0cf5 if matches!(n, 1 | 2 | 4 | 8) => unpack.alignment = n,
+            0x0cf5 => return Err(INVALID_VALUE),
+            0x0cf2 => unpack.row_length = n,
+            0x0cf3 => unpack.skip_rows = n,
+            0x0cf4 => unpack.skip_pixels = n,
+            _ => return Err(INVALID_ENUM),
+        }
+        Ok(())
+    })
+}
+extern "C" fn param(target: u32, p: u32, v: i32) {
+    current(|c| lock(c.textures.active(target)?).params.set(p, v))
+}
+extern "C" fn paramf(target: u32, p: u32, v: f32) {
+    param(target, p, v.round() as i32)
+}
+unsafe extern "C" fn get_param(target: u32, p: u32, out: *mut i32) {
+    current(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let v = lock(c.textures.active(target)?).params.get(p)?;
+        // SAFETY: only scalar pnames are accepted.
+        unsafe { out.write(v) }
+        Ok(())
+    })
+}
+fn extent(width: i32, height: i32) -> Result<[u32; 2]> {
+    if !(0..=16384).contains(&width) || !(0..=16384).contains(&height) {
+        return Err(INVALID_VALUE);
+    }
+    Ok([width as u32, height as u32])
+}
+unsafe extern "C" fn image(
+    target: u32,
+    level: i32,
+    internal: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        let slot = c.textures.active(target)?;
+        if level != 0 || border != 0 {
+            return Err(INVALID_VALUE);
+        }
+        if !matches!(
+            (internal as u32, format),
+            (RGBA | RGBA8, RGBA | BGRA)
+                | (RGB | 0x8051, RGB)
+                | (RED | 0x8229, RED)
+                | (RG | 0x822b, RG)
+        ) {
+            return Err(INVALID_OPERATION);
+        }
+        let size = extent(w, h)?;
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let budget = lock(&c.objects).textures.budget.clone();
+        let mut texture = lock(slot);
+        if texture.immutable {
+            return Err(INVALID_OPERATION);
+        }
+        let mut bytes = Pixels::new(&budget, size)?;
+        if !src.is_null() {
+            // SAFETY: glTexImage2D owns no caller memory after this call.
+            unsafe {
+                rows.copy(src, size, &mut bytes.bytes, [0; 2], size[0]);
+            }
+        }
+        texture.level = Some(Arc::new(Level::new(size, Source::Owned(bytes))));
+        Ok(())
+    })
+}
+unsafe extern "C" fn sub(
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if level != 0 || x < 0 || y < 0 {
+            return Err(INVALID_VALUE);
+        }
+        let size = extent(w, h)?;
+        let at = [x as u32, y as u32];
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let mut tex = lock(c.textures.active(target)?);
+        let old = tex.level.as_mut().ok_or(INVALID_OPERATION)?;
+        let full = old.size;
+        if (0..2).any(|i| at[i].checked_add(size[i]).is_none_or(|end| end > full[i])) {
+            return Err(INVALID_VALUE);
+        }
+        if size.contains(&0) {
+            return Ok(());
+        }
+        if src.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let Source::Owned(store) = &old.source else {
+            return Err(INVALID_OPERATION);
+        };
+        if Arc::strong_count(old) > 1 {
+            let mut replacement = Pixels::new(&store.budget, full)?;
+            if size != full {
+                replacement.bytes.copy_from_slice(&store.bytes);
+            }
+            *old = Arc::new(Level::new(full, Source::Owned(replacement)));
+        }
+        let unique = Arc::get_mut(old).ok_or(INVALID_OPERATION)?;
+        *lock(&unique.gpu) = None;
+        let Source::Owned(store) = &mut unique.source else {
+            return Err(INVALID_OPERATION);
+        };
+        // SAFETY: the destination rectangle is inside the allocation and the source uses the checked unpack layout.
+        unsafe {
+            rows.copy(src, size, &mut store.bytes, at, full[0]);
+        }
+        Ok(())
+    })
+}
+extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
+    current(|c| {
+        if levels != 1 || format != RGBA8 {
+            return Err(INVALID_OPERATION);
+        }
+        let size = extent(w, h)?;
+        if size.contains(&0) {
+            return Err(INVALID_VALUE);
+        }
+        let budget = lock(&c.objects).textures.budget.clone();
+        let mut tex = lock(c.textures.active(target)?);
+        if tex.immutable {
+            return Err(INVALID_OPERATION);
+        }
+        let store = Pixels::new(&budget, size)?;
+        tex.level = Some(Arc::new(Level::new(size, Source::Owned(store))));
+        tex.immutable = true;
+        Ok(())
+    })
+}
+extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
+    current(|c| {
+        let slot = c.textures.active(target)?;
+        let img = interop::image(key).ok_or(INVALID_VALUE)?;
+        if img.planes.len() != 1
+            || !matches!(
+                &img.format.to_le_bytes(),
+                b"AR24" | b"AB24" | b"XR24" | b"XB24"
+            )
+            || img.planes[0].modifier != 0
+            || !img.planes[0].offset.is_multiple_of(64)
+            || !img.planes[0].stride.is_multiple_of(64)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let mut tex = lock(slot);
+        if tex.immutable {
+            return Err(INVALID_OPERATION);
+        }
+        tex.level = Some(Arc::new(Level::new(
+            [img.width, img.height],
+            Source::External(img),
+        )));
+        Ok(())
+    })
+}
+pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    match name {
+        b"glGenTextures" => generate as _,
+        b"glDeleteTextures" => delete as _,
+        b"glIsTexture" => is_texture as _,
+        b"glActiveTexture" => active as _,
+        b"glBindTexture" => bind as _,
+        b"glPixelStorei" => pixel_store as _,
+        b"glTexParameteri" => param as _,
+        b"glTexParameterf" => paramf as _,
+        b"glGetTexParameteriv" => get_param as _,
+        b"glTexImage2D" => image as _,
+        b"glTexSubImage2D" => sub as _,
+        b"glTexStorage2D" => storage as _,
+        b"glEGLImageTargetTexture2DOES" => image_target as _,
+        _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dispatch::table;
+    use super::*;
+    use std::ptr::null_mut;
+    struct Session(g31_abi::Handle);
+    impl Session {
+        fn open() -> Self {
+            // SAFETY: use the process-lifetime core shader table and own the returned handle.
+            unsafe {
+                let gl = &*table();
+                let ctx = (gl.create)(0x30a0, null_mut());
+                assert!(!ctx.is_null() && (gl.bind)(ctx));
+                Self(ctx)
+            }
+        }
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // SAFETY: last client of the test binding.
+            unsafe {
+                let gl = &*table();
+                (gl.unbind)(self.0);
+                (gl.destroy)(self.0);
+            }
+        }
+    }
+    fn checked_capture() -> Sample {
+        current(|c| Ok(Some(c.textures.capture(0)?))).expect("valid sample")
+    }
+    fn rgba(sample: &Sample) -> &[u8] {
+        match &sample.level.source {
+            Source::Owned(p) => &p.bytes,
+            _ => panic!("unexpected dma-buf"),
+        }
+    }
+    #[test]
+    fn stride_skips_and_tight_final_row_are_preserved() {
+        let _session = Session::open();
+        let mut id = 0;
+        // SAFETY: checked calls consume the input synchronously; no DRM node is opened.
+        unsafe { generate(1, &mut id) }
+        assert_ne!(id, 0);
+        assert_eq!(is_texture(id), 0);
+        bind(TARGET, id);
+        assert_eq!(is_texture(id), 1);
+        param(TARGET, MIN_FILTER, NEAREST);
+        pixel_store(0x0cf2, 3);
+        pixel_store(0x0cf3, 1);
+        pixel_store(0x0cf4, 1);
+        let mut input = [0x7bu8; 33];
+        input[15..21].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        input[27..33].copy_from_slice(&[7, 8, 9, 10, 11, 12]);
+        // SAFETY: each of the requested RGB rows has 6 readable bytes.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                2,
+                2,
+                0,
+                RGB,
+                U8,
+                input.as_ptr().cast(),
+            )
+        }
+        input.fill(0);
+        let old = checked_capture();
+        assert_eq!(
+            rgba(&old),
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+        pixel_store(0x0cf2, 0);
+        pixel_store(0x0cf3, 0);
+        pixel_store(0x0cf4, 0);
+        param(TARGET, WRAP_S, CLAMP);
+        // SAFETY: update one pixel of a still-referenced texture.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                1,
+                0,
+                1,
+                1,
+                BGRA,
+                U8,
+                [33u8, 22, 11, 255].as_ptr().cast(),
+            )
+        }
+        let next = checked_capture();
+        assert_ne!(old.sampler, next.sampler);
+        assert!(!Arc::ptr_eq(&old.level, &next.level));
+        assert_eq!(&rgba(&old)[4..8], [4, 5, 6, 255]);
+        assert_eq!(&rgba(&next)[4..8], [11, 22, 33, 255]);
+        assert_eq!(&rgba(&old)[8..], &rgba(&next)[8..]);
+        // SAFETY: returned name remains valid through deletion.
+        unsafe { delete(1, &id) }
+        assert_eq!(is_texture(id), 0);
+        assert_eq!(rgba(&old)[0], 1);
+        let budget = current(|c| Ok(Some(lock(&c.objects).textures.budget.clone()))).unwrap();
+        assert_eq!(budget.load(Ordering::Acquire), 32);
+        drop((old, next));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn immutable_storage_and_rejected_uploads_leave_previous_image() {
+        let _session = Session::open();
+        storage(TARGET, 1, RGBA8, 2, 2);
+        let old = checked_capture();
+        // SAFETY: a null pointer is valid for storage allocation. All invalid ranges
+        // must be rejected before any source access.
+        unsafe {
+            image(TARGET, 0, RGBA as i32, 4, 4, 0, RGBA, U8, null());
+            sub(TARGET, 0, 2, 1, 1, 1, RGBA, U8, null());
+        }
+        image_target(TARGET, std::ptr::dangling_mut::<u8>().cast());
+        let next = checked_capture();
+        assert!(Arc::ptr_eq(&old.level, &next.level));
+        assert_eq!(rgba(&next), [0u8; 16]);
+        let huge = Unpack {
+            alignment: 8,
+            row_length: i32::MAX as usize,
+            skip_rows: i32::MAX as usize,
+            skip_pixels: 0,
+        };
+        assert!(huge.rows([3, 2], RGBA, U8).is_err());
+        assert!(Pixels::new(&Arc::default(), [16384, 16384]).is_err());
+    }
+
+    #[test]
+    fn independent_unit_and_sampler_state() {
+        let _session = Session::open();
+        let mut ids = [0; 2];
+        // SAFETY: caller supplies the two writable names.
+        unsafe { generate(2, ids.as_mut_ptr()) }
+        for (index, id) in ids.iter().enumerate() {
+            active(UNIT0 + index as u32);
+            bind(TARGET, *id);
+            let src = [index as u8, 2, 3, 4];
+            // SAFETY: valid RGBA8 input.
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    RGBA as i32,
+                    1,
+                    1,
+                    0,
+                    RGBA,
+                    U8,
+                    src.as_ptr().cast(),
+                )
+            }
+        }
+        active(UNIT0 + 32); // invalid, must not change unit 1
+        param(TARGET, MAG_FILTER, NEAREST);
+        current(|c| {
+            let a = c.textures.capture(0)?;
+            let b = c.textures.capture(1)?;
+            assert_eq!(rgba(&a)[0], 0);
+            assert_eq!(rgba(&b)[0], 1);
+            assert_eq!(a.sampler.mag, Filter::Linear);
+            assert_eq!(b.sampler.mag, Filter::Nearest);
+            assert!(c.textures.capture(-1).is_err());
+            assert!(c.textures.capture(32).is_err());
+            Ok(())
+        });
+    }
+}

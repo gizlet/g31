@@ -16,6 +16,7 @@ pub const SHADER_OBJECTS: u64 = 64;
 pub const CONDITIONAL_BIND: u64 = 128;
 pub const LINEAR_DRAWS: u64 = 256;
 pub const INTEROP: u64 = 512;
+pub const RASTER: u64 = 1024;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -62,6 +63,8 @@ pub struct GlApi {
     pub pending: extern "C" fn() -> bool,
     pub flush: unsafe extern "C" fn(Handle, Handle, u32, u32, u32, u32) -> i32,
     pub is_current: unsafe extern "C" fn(Handle) -> bool,
+    pub configure: extern "C" fn(u32, u32, bool),
+    pub clear_mask: extern "C" fn(u32, u32) -> u32,
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -150,7 +153,7 @@ mod tests {
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);
-        assert_eq!(size_of::<GlApi>(), 80);
+        assert_eq!(size_of::<GlApi>(), 96);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         for args in [

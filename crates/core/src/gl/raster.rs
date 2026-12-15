@@ -1,0 +1,334 @@
+//! State is captured at draw time. Only the final target extent and orientation
+//! are needed to convert GL's lower-left rectangles to storage coordinates.
+use super::{dispatch::current, objects::*};
+use g31_linux::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};
+use std::{ffi::c_void, ptr::null};
+
+const INVALID_ENUM: u32 = 0x500;
+const BLEND: u32 = 0x0be2;
+const SCISSOR: u32 = 0x0c11;
+const DEPTH: u32 = 0x0b71;
+const STENCIL: u32 = 0x0b90;
+const SRC_ALPHA: u32 = 0x302;
+const INV_ALPHA: u32 = 0x303;
+
+#[derive(Clone, Copy)]
+pub(super) struct State {
+    viewport: Option<[i32; 4]>,
+    clip: Option<[i32; 4]>,
+    scissor: bool,
+    blend: bool,
+    factors: [u32; 4],
+    color: u8,
+    depth: bool,
+    depth_test: DepthTest,
+    range: [f32; 2],
+    clear_depth: f32,
+    stencil: bool,
+    stencil_test: StencilTest,
+    clear_stencil: u8,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            viewport: None,
+            clip: None,
+            scissor: false,
+            blend: false,
+            factors: [1, 0, 1, 0],
+            color: 15,
+            depth: false,
+            depth_test: DepthTest {
+                compare: Compare::Less,
+                write: true,
+            },
+            range: [0., 1.],
+            clear_depth: 1.,
+            stencil: false,
+            stencil_test: StencilTest {
+                compare: Compare::Always,
+                reference: 0,
+                compare_mask: 255,
+                write_mask: 255,
+                fail: StencilOp::Keep,
+                depth_fail: StencilOp::Keep,
+                pass: StencilOp::Keep,
+            },
+            clear_stencil: 0,
+        }
+    }
+}
+fn factors(v: [u32; 4]) -> Result<BlendMode> {
+    Ok(match v {
+        [1, 0, 1, 0] => BlendMode::Replace,
+        [SRC_ALPHA, INV_ALPHA, SRC_ALPHA, INV_ALPHA] => BlendMode::SrcAlpha,
+        [SRC_ALPHA, INV_ALPHA, 1, INV_ALPHA] => BlendMode::SrcOver,
+        [1, INV_ALPHA, 1, INV_ALPHA] => BlendMode::Premultiplied,
+        [1, 1, 1, 1] => BlendMode::Additive,
+        [SRC_ALPHA, 1, SRC_ALPHA, 1] => BlendMode::AdditiveAlpha,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+fn compare(x: u32) -> Result<Compare> {
+    let values = [
+        Compare::Never,
+        Compare::Less,
+        Compare::Equal,
+        Compare::LessEqual,
+        Compare::Greater,
+        Compare::NotEqual,
+        Compare::GreaterEqual,
+        Compare::Always,
+    ];
+    values
+        .get(x.wrapping_sub(0x200) as usize)
+        .copied()
+        .ok_or(INVALID_ENUM)
+}
+fn stencil_op(x: u32) -> Result<StencilOp> {
+    Ok(match x {
+        0x1e00 => StencilOp::Keep,
+        0x1e01 => StencilOp::Replace,
+        0 => StencilOp::Zero,
+        0x150a => StencilOp::Invert,
+        0x8507 => StencilOp::IncrementWrap,
+        0x8508 => StencilOp::DecrementWrap,
+        0x1e02 => StencilOp::IncrementClamp,
+        0x1e03 => StencilOp::DecrementClamp,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+impl State {
+    fn flag(&mut self, cap: u32) -> Result<&mut bool> {
+        match cap {
+            BLEND => Ok(&mut self.blend),
+            SCISSOR => Ok(&mut self.scissor),
+            DEPTH => Ok(&mut self.depth),
+            STENCIL => Ok(&mut self.stencil),
+            _ => Err(INVALID_ENUM),
+        }
+    }
+    pub(super) fn resolve(&self, height: u32, flip_y: bool, ds: bool) -> Result<RasterState> {
+        let convert = |mut r: [i32; 4]| {
+            if flip_y {
+                r[1] = (i64::from(height) - i64::from(r[1]) - i64::from(r[3]))
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            }
+            r
+        };
+        Ok(RasterState {
+            viewport: self.viewport.map(convert),
+            scissor: if self.scissor {
+                self.clip.map(convert)
+            } else {
+                None
+            },
+            blend: if self.blend {
+                factors(self.factors)?
+            } else {
+                BlendMode::Replace
+            },
+            color_mask: self.color,
+            depth_range: self.range,
+            depth: (ds && self.depth).then_some(self.depth_test),
+            stencil: (ds && self.stencil).then_some(self.stencil_test),
+            uv: None,
+            flip_y,
+        })
+    }
+    pub(super) fn full_clear(&self) -> bool {
+        self.color == 15 && !(self.scissor && self.clip.is_some())
+    }
+    pub(super) fn initialize(&mut self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            let rect = [0, 0, w as i32, h as i32];
+            self.viewport.get_or_insert(rect);
+            self.clip.get_or_insert(rect);
+        }
+    }
+    pub(super) fn ds_clear(self) -> (f32, u8) {
+        (self.clear_depth, self.clear_stencil)
+    }
+    pub(super) fn valid_zs_clear(self, mask: u32) -> bool {
+        !self.scissor
+            && (mask & 0x100 == 0 || self.depth_test.write)
+            && (mask & 0x400 == 0 || self.stencil_test.write_mask == 0xff)
+    }
+}
+extern "C" fn enable(cap: u32) {
+    current(|c| {
+        *c.raster.flag(cap)? = true;
+        Ok(())
+    })
+}
+extern "C" fn disable(cap: u32) {
+    current(|c| {
+        *c.raster.flag(cap)? = false;
+        Ok(())
+    })
+}
+extern "C" fn is_enabled(cap: u32) -> u8 {
+    current(|c| Ok((*c.raster.flag(cap)?).into()))
+}
+extern "C" fn viewport(x: i32, y: i32, w: i32, h: i32) {
+    current(|c| {
+        if w < 0 || h < 0 {
+            return Err(INVALID_VALUE);
+        }
+        c.raster.viewport = Some([x, y, w.min(16384), h.min(16384)]);
+        Ok(())
+    })
+}
+extern "C" fn scissor(x: i32, y: i32, w: i32, h: i32) {
+    current(|c| {
+        if w < 0 || h < 0 {
+            return Err(INVALID_VALUE);
+        }
+        c.raster.clip = Some([x, y, w, h]);
+        Ok(())
+    })
+}
+extern "C" fn blend_func(src: u32, dst: u32) {
+    blend_separate(src, dst, src, dst)
+}
+extern "C" fn blend_separate(src: u32, dst: u32, a: u32, b: u32) {
+    current(|c| {
+        let v = [src, dst, a, b];
+        factors(v)?;
+        c.raster.factors = v;
+        Ok(())
+    })
+}
+extern "C" fn equation(mode: u32) {
+    equation_separate(mode, mode)
+}
+extern "C" fn equation_separate(rgb: u32, alpha: u32) {
+    current(|_| {
+        if rgb == 0x8006 && alpha == 0x8006 {
+            Ok(())
+        } else {
+            Err(INVALID_ENUM)
+        }
+    })
+}
+extern "C" fn color_mask(r: u8, g: u8, b: u8, a: u8) {
+    current(|c| {
+        c.raster.color = u8::from(r != 0)
+            | u8::from(g != 0) << 1
+            | u8::from(b != 0) << 2
+            | u8::from(a != 0) << 3;
+        Ok(())
+    })
+}
+extern "C" fn depth_func(f: u32) {
+    current(|c| {
+        c.raster.depth_test.compare = compare(f)?;
+        Ok(())
+    })
+}
+extern "C" fn depth_mask(on: u8) {
+    current(|c| {
+        c.raster.depth_test.write = on != 0;
+        Ok(())
+    })
+}
+extern "C" fn depth_range(a: f64, b: f64) {
+    depth_range_f(a as f32, b as f32)
+}
+extern "C" fn depth_range_f(a: f32, b: f32) {
+    current(|c| {
+        c.raster.range = [a.clamp(0., 1.), b.clamp(0., 1.)];
+        Ok(())
+    })
+}
+extern "C" fn clear_depth(v: f64) {
+    clear_depth_f(v as f32)
+}
+extern "C" fn clear_depth_f(v: f32) {
+    current(|c| {
+        c.raster.clear_depth = v.clamp(0., 1.);
+        Ok(())
+    })
+}
+extern "C" fn clear_stencil(v: i32) {
+    current(|c| {
+        c.raster.clear_stencil = v as u8;
+        Ok(())
+    })
+}
+extern "C" fn stencil_func(f: u32, reference: i32, mask: u32) {
+    current(|c| {
+        let v = &mut c.raster.stencil_test;
+        v.compare = compare(f)?;
+        v.reference = reference.clamp(0, 255) as u8;
+        v.compare_mask = mask as u8;
+        Ok(())
+    })
+}
+extern "C" fn stencil_mask(mask: u32) {
+    current(|c| {
+        c.raster.stencil_test.write_mask = mask as u8;
+        Ok(())
+    })
+}
+extern "C" fn stencil_ops(fail: u32, zfail: u32, pass: u32) {
+    current(|c| {
+        let ops = [stencil_op(fail)?, stencil_op(zfail)?, stencil_op(pass)?];
+        let v = &mut c.raster.stencil_test;
+        [v.fail, v.depth_fail, v.pass] = ops;
+        Ok(())
+    })
+}
+pub(super) fn lookup(n: &[u8]) -> *const c_void {
+    match n {
+        b"glEnable" => enable as _,
+        b"glDisable" => disable as _,
+        b"glIsEnabled" => is_enabled as _,
+        b"glScissor" => scissor as _,
+        b"glViewport" => viewport as _,
+        b"glBlendFunc" => blend_func as _,
+        b"glBlendFuncSeparate" => blend_separate as _,
+        b"glBlendEquation" => equation as _,
+        b"glBlendEquationSeparate" => equation_separate as _,
+        b"glColorMask" => color_mask as _,
+        b"glDepthFunc" => depth_func as _,
+        b"glDepthMask" => depth_mask as _,
+        b"glDepthRange" => depth_range as _,
+        b"glDepthRangef" => depth_range_f as _,
+        b"glClearDepth" => clear_depth as _,
+        b"glClearDepthf" => clear_depth_f as _,
+        b"glClearStencil" => clear_stencil as _,
+        b"glStencilFunc" => stencil_func as _,
+        b"glStencilMask" => stencil_mask as _,
+        b"glStencilOp" => stencil_ops as _,
+        _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transform_rects_and_disable_absent_attachments() {
+        let state = State {
+            viewport: Some([4, 11, 20, 30]),
+            clip: Some([-1, -2, 10, 4]),
+            scissor: true,
+            depth: true,
+            stencil: true,
+            blend: true,
+            factors: [SRC_ALPHA, INV_ALPHA, 1, INV_ALPHA],
+            ..State::default()
+        };
+        let native = state.resolve(64, true, false).unwrap();
+        assert_eq!(native.viewport, Some([4, 23, 20, 30]));
+        assert_eq!(native.scissor, Some([-1, 62, 10, 4]));
+        assert!(native.flip_y && native.depth.is_none() && native.stencil.is_none());
+        assert_eq!(native.blend, BlendMode::SrcOver);
+        let fbo = state.resolve(64, false, true).unwrap();
+        assert_eq!(fbo.viewport, state.viewport);
+        assert_eq!(fbo.scissor, state.clip);
+        assert_eq!(fbo.depth.unwrap().compare, Compare::Less);
+        assert_eq!(fbo.stencil.unwrap().fail, StencilOp::Keep);
+    }
+}

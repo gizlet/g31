@@ -13,6 +13,7 @@ enum { G31_BUSY = -2, G31_NO_MEMORY = -3, G31_INVALID_LAYOUT = -4 };
 enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4, G31_SURFACES = 8, G31_ASYNC_CLEAR = 16, G31_DEVICE_PINS = 32 };
 enum { G31_SHADER_OBJECTS = 64, G31_CONDITIONAL_BIND = 128, G31_LINEAR_DRAWS = 256 };
 enum { G31_INTEROP = 512 };
+enum { G31_RASTER = 1024 };
 struct g31_gl_api {
     void *(*create)(uint32_t client,void *share);
     void (*destroy)(void *context);
@@ -24,6 +25,8 @@ struct g31_gl_api {
     bool (*pending)(void);
     int (*flush)(void *render, void *storage, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
     bool (*is_current)(void *expected);
+    void (*configure)(uint32_t width, uint32_t height, bool depth_stencil);
+    uint32_t (*clear_mask)(uint32_t mask, uint32_t rgba);
 };
 struct g31_api_v1 {
     struct g31_header header;
