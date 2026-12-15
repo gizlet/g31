@@ -160,7 +160,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
-      - name: Check Vulkan dispatch, transfers, 54 sampled formats, blits and resolves at the core ABI boundary
+      - name: Check Vulkan memory queries, private data, cache recovery, dispatch, 54 sampled formats, blits and resolves
         run: cargo xtask probe-vk-commands
       - name: Exercise Vulkan swapchain ownership and private X11 events
         run: cargo xtask probe-wsi
@@ -171,7 +171,7 @@ jobs:
           else
             echo "::notice::Wayland protocol tests require libwayland-client 1.23 or newer"
           fi
-      - name: Validate Vulkan compute, sampling, blits, drawing and XCB presentation on Lavapipe
+      - name: Validate Vulkan specialized compute, cached draws, sampling, blits and XCB presentation on Lavapipe
         run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity

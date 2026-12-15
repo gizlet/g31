@@ -87,6 +87,70 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
+## Pipeline caches and Vulkan 1.3 object features
+
+The [shared workload](../crates/vulkan/src/device/tests/promotion.rs)
+runs through the system loader and independently on Lavapipe. The device
+reports the following features through the aggregate Vulkan 1.3 structure
+and their individual feature structures. Device creation records the
+requested subset.
+
+| Feature | Behavior checked |
+| --- | --- |
+| `maintenance4` | Pre-creation buffer and image requirements agree with ordinary queries, including dedicated allocation hints. Sparse image queries return zero entries. The tests release the original pipeline layout, specialize `LocalSizeId` to 1, 7 and 13, and use a vec4 vertex output with a vec3 fragment input in both render modes. |
+| `privateData` | Two independent slots hold 64-bit values for a device, queue, buffer, image and pipeline cache. Values start at zero. Object destruction, implicit pool release and slot destruction remove the appropriate data before address reuse. |
+| `pipelineCreationCacheControl` | Compute and graphics batches support fail-on-compile-required and early return. Empty caches, hits, merge, partial output, import, feedback and lifetimes are checked. Both the cached draw and the cached compute dispatch run after destroying the cache. |
+
+Memory requirement queries use the same validation and layout calculations
+as resource creation. The new query commands work independently of shader
+feature enablement. Within the supported shader subset, enabling maintenance4
+also allows missing push words and matching a wider floating-point vector
+output to a narrower input at location zero.
+
+### Program reuse
+
+The [cache](../crates/vulkan/src/device/cache.rs) stores immutable compiled
+programs. The key contains the complete per-stage SPIR-V, stage identity,
+entry names and sorted specialization values. The compiler operates only
+on these inputs. Pipeline creation rechecks resource layouts, reflected
+bindings and fixed state on every request. Cache hits produce independent
+pipeline handles. The reported creation feedback measures whole-pipeline
+time. Per-stage feedback stays invalid.
+
+Each cache holds up to 128 programs and 8 MiB of encoded inputs. A pending
+compilation uses its own synchronization cell. Other keys can proceed in
+parallel. A fail-on-compile-required request returns immediately on a miss.
+Applications can merge caches on the same logical device or export a
+version-one Vulkan header and complete records. A short output can be
+imported again. The cache UUID includes the GPU product, revision, build
+target, compiler sources and format version. The private graphics table
+requires `G31_GRAPHICS_REVISION` before reading the new revision callback.
+
+### Disk warmup
+
+With an existing private, absolute `XDG_CACHE_HOME`, a diagnostic device
+can prewarm its internal cache for pipelines created without a Vulkan
+cache handle. The [file layer](../crates/vulkan/src/device/cache/disk.rs)
+separates applications using executable path, user and group, Vulkan
+application and engine metadata, and available Flatpak or Steam IDs.
+It keeps four generations per application under `g31-vulkan`. Shutdown
+writes a temporary file, synchronizes it and atomically replaces the old
+generation. Missing directories, read-only storage, write contention
+and write failures still allow in-memory compilation.
+
+Both disk warmup and application imports validate the header, lengths,
+SHA-256 and record structure. They recompile the retained inputs using
+the current feature gates. External bytes never become GPU instructions
+directly. A single background worker handles internal warmup and stops
+at device destruction. Only an application cache hit sets the Vulkan
+application-cache feedback bit.
+
+`cargo xtask probe-vk-commands` also launches seven isolated processes.
+They check cold creation, application and revision separation, warm
+lookup, damaged input, recovery and memory-only use. Logged preload
+times include opening storage and joining the warmup worker for the
+test. They are host observations and cannot establish a frame-time gain.
+
 ## Sampled images and blits
 
 The [SPIR-V linker](../crates/compiler/src/glsl/graphics/spirv.rs) accepts

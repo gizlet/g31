@@ -36,6 +36,12 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
+    let promoted = fixture(
+        "device::tests::promotion::software_promoted_reference",
+        false,
+        Some(&manifest),
+    )?;
+    promoted_workload(&promoted, "software")?;
     let diagnostics = fixture(
         "device::tests::draw::reference::software_draw_reference",
         false,
@@ -167,6 +173,7 @@ fn fixture(test: &str, xvfb: bool, reference: Option<&Path>) -> Result<String> {
         ])
         .env_remove("G31_REFERENCE_CHILD")
         .env_remove("G31_WSI_TEST_CHILD")
+        .env_remove("G31_VK_CACHE_CHECK_CHILD")
         .env_remove("G31_DIAGNOSTIC")
         .env_remove("G31_RENDER_NODE")
         .env_remove("DISPLAY")
@@ -235,12 +242,38 @@ pub fn wayland_wire() -> Result<()> {
     Ok(())
 }
 
+fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
+    for event in [
+        "private data slots and maintenance4 resource requirements verified",
+        "dynamic=false, cached vec4 to vec3 pipeline draw verified",
+        "dynamic=true, cached vec4 to vec3 pipeline draw verified",
+        "LocalSizeId=1 dispatch and pipeline cache verified",
+        "LocalSizeId=7 dispatch and pipeline cache verified",
+        "LocalSizeId=13 dispatch and pipeline cache verified",
+        "graphics and compute cache round trips verified",
+    ] {
+        let expected = format!("{implementation} {event}");
+        ensure!(
+            proof.lines().any(|line| line == expected),
+            "missing workload observation {expected}"
+        );
+    }
+    Ok(())
+}
+
 pub fn vk_commands() -> Result<()> {
     ensure!(
         build::native(),
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    promoted_workload(&proof, "loader")?;
+    let cache = fixture(
+        "device::cache::implicit::tests::cross_process_warmup",
+        false,
+        None,
+    )?;
+    ensure!(cache.contains("cross-process cache, application isolation, revision, corruption and memory fallback verified"),"missing pipeline cache recovery checks");
     for signal in [
         "loader dynamic=false, sampled views, transfers and blits verified for 54 formats",
         "loader dynamic=true, sampled views, transfers and blits verified for 54 formats",

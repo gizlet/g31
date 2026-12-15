@@ -90,6 +90,8 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+It also exercises [pipeline caches, private data and maintenance4](docs/vulkan.md#pipeline-caches-and-vulkan-13-object-features),
+including isolated processes for warmup and recovery.
 The [sampled-image workload](docs/vulkan.md#sampled-images-and-blits) checks
 54 source formats at the core boundary. A separate Lavapipe run with the
 Khronos validation layer compares pixels and raw blocks for the formats
