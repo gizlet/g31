@@ -4,7 +4,7 @@
 mod compile;
 use super::*;
 use crate::queue::Render;
-use g31_abi::{Graphics, GraphicsDraw, Handle as Token};
+use g31_abi::{Graphics, GraphicsDraw, GraphicsTarget, Handle as Token};
 use g31_execution::{Access, Mode, Stage};
 use std::sync::Weak;
 
@@ -14,7 +14,7 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
         g31_abi::MAJOR,
         g31_abi::MINOR,
         g31_abi::API_BYTES,
-        g31_abi::GRAPHICS,
+        g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4,
     ) {
         return None;
     }
@@ -27,6 +27,9 @@ pub(super) struct Pipeline {
     abi: &'static Graphics,
     raw: Token,
     format: vk::Format,
+    samples: vk::SampleCountFlags,
+    mask: u32,
+    alpha_to_coverage: bool,
     dynamic: bool,
     stride: u32,
     offset: u32,
@@ -74,11 +77,13 @@ struct Vertices<M, P> {
 }
 pub(crate) struct Recorded {
     target: rendering::Target,
+    resolve_src: Option<rendering::Target>,
     clear: Option<u32>,
     vertices: Option<Vertices<Weak<memory::Backing>, Weak<Pipeline>>>,
 }
 pub(crate) struct Invocation {
     target: Arc<image::Binding>,
+    resolve_src: Option<Arc<image::Binding>>,
     clear: Option<u32>,
     vertices: Option<Vertices<Arc<memory::Allocation>, Arc<Pipeline>>>,
 }
@@ -86,12 +91,42 @@ impl Recorded {
     pub(super) fn finish(scope: &rendering::Scope) -> Self {
         Self {
             target: scope.capture(),
+            resolve_src: None,
             clear: scope.clear,
+            vertices: None,
+        }
+    }
+    pub(super) fn resolve_color(source: rendering::Target, target: rendering::Target) -> Self {
+        Self {
+            target,
+            resolve_src: Some(source),
+            clear: None,
             vertices: None,
         }
     }
     pub(crate) fn resolve(&self) -> std::result::Result<Option<Invocation>, Error> {
         let target = self.target.resolve()?;
+        if let Some(source) = &self.resolve_src {
+            let read = source.resolve()?;
+            let a = read.range();
+            let b = target.range();
+            if read.samples != vk::SampleCountFlags::TYPE_4
+                || target.samples != vk::SampleCountFlags::TYPE_1
+                || read.format != target.format
+                || read.size != target.size
+                || Arc::ptr_eq(&read.backing.memory, &target.backing.memory)
+                    && a.start < b.end
+                    && b.start < a.end
+            {
+                return Err(Error::InvalidRange);
+            }
+            return Ok(Some(Invocation {
+                target,
+                resolve_src: Some(read),
+                clear: None,
+                vertices: None,
+            }));
+        }
         let vertices = match &self.vertices {
             Some(v) => {
                 let binding = v
@@ -116,6 +151,7 @@ impl Recorded {
         };
         Ok(Some(Invocation {
             target,
+            resolve_src: None,
             vertices,
             clear: self.clear,
         }))
@@ -130,7 +166,12 @@ impl Invocation {
                 .as_ref()
                 .is_some_and(|r| Arc::ptr_eq(r, render))
         };
-        same(&self.target.backing.memory) && self.vertices.as_ref().is_none_or(|v| same(&v.buffer))
+        same(&self.target.backing.memory)
+            && self.vertices.as_ref().is_none_or(|v| same(&v.buffer))
+            && self
+                .resolve_src
+                .as_ref()
+                .is_none_or(|r| same(&r.backing.memory))
     }
     pub(crate) fn accesses(&self) -> (Option<Access>, Access) {
         let access = |memory: &Arc<memory::Allocation>, bytes, stage, mode| {
@@ -145,19 +186,26 @@ impl Invocation {
                 owner: Some(0),
             }
         };
-        let src = self.vertices.as_ref().map(|v| {
-            let end = v.offset + u64::from(v.count - 1) * u64::from(v.pipeline.stride) + 8;
-            access(&v.buffer, v.offset..end, Stage::Vertex, Mode::Read)
-        });
+        let src = self
+            .vertices
+            .as_ref()
+            .map(|v| {
+                let end = v.offset + u64::from(v.count - 1) * u64::from(v.pipeline.stride) + 8;
+                access(&v.buffer, v.offset..end, Stage::Vertex, Mode::Read)
+            })
+            .or_else(|| {
+                self.resolve_src
+                    .as_ref()
+                    .map(|r| access(&r.backing.memory, r.range(), Stage::ColorOutput, Mode::Read))
+            });
         let b = &self.target.backing;
-        let end = b.offset + self.target.stride * u64::from(self.target.size[1]);
         (
             src,
             access(
                 &b.memory,
-                b.offset..end,
+                self.target.range(),
                 Stage::ColorOutput,
-                if self.clear.is_some() {
+                if self.clear.is_some() || self.resolve_src.is_some() {
                     Mode::Write
                 } else {
                     Mode::ReadWrite
@@ -177,6 +225,24 @@ impl Invocation {
             return Err(Error::ForeignFile);
         }
         let ops = table(device).ok_or(Error::DeviceLost)?;
+        if let Some(source) = &self.resolve_src {
+            let desc = |i: &image::Binding| GraphicsTarget {
+                target: i.backing.memory.bo,
+                target_offset: i.backing.offset,
+                row_pitch: i.stride as u32,
+                width: i.size[0],
+                height: i.size[1],
+                bgra: u32::from(i.format == vk::Format::B8G8R8A8_UNORM),
+            };
+            // SAFETY: both checked image bindings are held from submission
+            // through the final fence. The temporary records are copied now.
+            let fence = unsafe { (ops.resolve4)(device.device, &desc(source), &desc(image)) };
+            return if fence.is_null() {
+                Err(Error::DeviceLost)
+            } else {
+                Ok((device.api, fence))
+            };
+        }
         let clear = self.clear.map(u32::to_le_bytes);
         let mut info = GraphicsDraw {
             vertices: ptr::null_mut(),
@@ -201,7 +267,16 @@ impl Invocation {
         }
         // SAFETY: handles and immutable program stay live through retirement.
         // The optional clear array is borrowed only for this call.
-        let fence = unsafe { (ops.submit)(device.device, program, &info) };
+        let fence = unsafe {
+            if image.samples == vk::SampleCountFlags::TYPE_4 {
+                let (mask, alpha) = self.vertices.as_ref().map_or((15, 0), |v| {
+                    (v.pipeline.mask, u32::from(v.pipeline.alpha_to_coverage))
+                });
+                (ops.submit4)(device.device, program, &info, mask, alpha)
+            } else {
+                (ops.submit)(device.device, program, &info)
+            }
+        };
         if fence.is_null() {
             return Err(Error::DeviceLost);
         }
@@ -298,7 +373,10 @@ unsafe extern "system" fn draw(
         command::record_graphics(cmd, |stream, state, scope| {
             let scope = scope.ok_or(INVALID)?;
             let p = state.pipeline.upgrade().ok_or(INVALID)?;
-            if p.dynamic != scope.dynamic || p.format != scope.target.format {
+            if p.dynamic != scope.dynamic
+                || p.format != scope.target.format
+                || p.samples != scope.target.samples
+            {
                 return Err(INVALID);
             }
             if p.viewport.or(state.viewport) != Some(scope.target.size)
@@ -319,15 +397,19 @@ unsafe extern "system" fn draw(
             if !at.is_multiple_of(4) || at + u64::from(count - 1) * stride + 8 > input.end {
                 return Err(INVALID);
             }
-            // Reserve two internal triangles to restore the previous attachment
-            // whenever another draw or batch follows. Never reapply a load clear.
-            const PER_BATCH: u32 = 3 * 1022;
-            if count.div_ceil(PER_BATCH) as usize > queue::MAX_OPS {
+            // The simple vertex shader has no side effects. If no sample is
+            // writable the load clear still belongs to the scope's next draw.
+            if p.mask == 0 {
+                return Ok(());
+            }
+            // Each preserved sample needs two internal restore triangles.
+            let per_batch = 3 * (1024 - 2 * p.samples.as_raw());
+            if count.div_ceil(per_batch) as usize > queue::MAX_OPS {
                 return Err(OOM);
             }
             let mut left = count;
             while left > 0 {
-                let n = left.min(PER_BATCH);
+                let n = left.min(per_batch);
                 let vertices = Vertices {
                     buffer: input.binding.clone(),
                     pipeline: state.pipeline.clone(),
@@ -337,6 +419,7 @@ unsafe extern "system" fn draw(
                 stream
                     .graphics(Recorded {
                         target: scope.capture(),
+                        resolve_src: None,
                         clear: scope.clear.take(),
                         vertices: Some(vertices),
                     })

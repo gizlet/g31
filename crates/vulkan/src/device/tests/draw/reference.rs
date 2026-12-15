@@ -151,34 +151,70 @@ pub(in crate::device::tests) fn reference(
 #[test]
 #[ignore = "explicit Lavapipe ICD and Khronos validation layer, no board or qualification"]
 fn software_draw_reference() {
-    reference(
+    graphics_reference(
         "device::tests::draw::reference::software_draw_reference",
-        &[],
-        |_, instance, p, name| unsafe {
-            let heaps = instance.get_physical_device_memory_properties(p);
-            let flags =
-                vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
-            let coherent = heaps.memory_types[..heaps.memory_type_count as usize]
-                .iter()
-                .enumerate()
-                .filter(|(_, ty)| ty.property_flags.contains(flags))
-                .fold(0u32, |mask, (i, _)| mask | (1 << i));
-            assert_ne!(coherent, 0);
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-            for dynamic in [false, true] {
-                let mut flags = vk::PhysicalDeviceVulkan13Features::default()
-                    .dynamic_rendering(dynamic)
-                    .synchronization2(true);
-                let info = vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .push_next(&mut flags);
-                let d = instance.create_device(p, &info, None).unwrap();
+        false,
+    )
+}
+
+#[test]
+#[ignore = "explicit Lavapipe ICD and Khronos validation layer, no board or qualification"]
+fn software_msaa_reference() {
+    graphics_reference(
+        "device::tests::draw::reference::software_msaa_reference",
+        true,
+    )
+}
+
+fn graphics_reference(test: &str, multi: bool) {
+    reference(test, &[], |_, instance, p, name| unsafe {
+        let heaps = instance.get_physical_device_memory_properties(p);
+        let flags = vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        let coherent = heaps.memory_types[..heaps.memory_type_count as usize]
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| ty.property_flags.contains(flags))
+            .fold(0u32, |mask, (i, _)| mask | (1 << i));
+        assert_ne!(coherent, 0);
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
+        for dynamic in [false, true] {
+            let mut flags = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(dynamic)
+                .synchronization2(true);
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .push_next(&mut flags);
+            let d = instance.create_device(p, &info, None).unwrap();
+            if multi {
+                let limits = instance.get_physical_device_properties(p).limits;
+                assert_eq!(limits.standard_sample_locations, vk::TRUE);
+                for (format, label) in [
+                    (vk::Format::R8G8B8A8_UNORM, "RGBA8"),
+                    (vk::Format::B8G8R8A8_UNORM, "BGRA8"),
+                ] {
+                    let props = instance
+                        .get_physical_device_image_format_properties(
+                            p,
+                            format,
+                            vk::ImageType::TYPE_2D,
+                            vk::ImageTiling::OPTIMAL,
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                            vk::ImageCreateFlags::empty(),
+                        )
+                        .unwrap();
+                    assert!(props.sample_counts.contains(vk::SampleCountFlags::TYPE_4));
+                    msaa::exercise(&d, dynamic, format, true, coherent);
+                    eprintln!(
+                        "software reference {name}, dynamic={dynamic}, format={label}, 4x mask and resolve checks passed"
+                    );
+                }
+            } else {
                 exercise(&d, dynamic, true, coherent);
-                d.destroy_device(None);
                 eprintln!(
                     "software reference {name}, dynamic={dynamic}, draw and pixel checks passed"
                 );
             }
-        },
-    );
+            d.destroy_device(None);
+        }
+    });
 }

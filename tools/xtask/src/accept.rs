@@ -49,6 +49,21 @@ pub fn reference() -> Result<()> {
                 .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
         "Vulkan validation and pixel checks did not finish in both rendering modes"
     );
+    let msaa = fixture(
+        "device::tests::draw::reference::software_msaa_reference",
+        false,
+        Some(&manifest),
+    )?;
+    for dynamic in [false, true] {
+        for format in ["RGBA8", "BGRA8"] {
+            let proof =
+                format!("dynamic={dynamic}, format={format}, 4x mask and resolve checks passed");
+            ensure!(
+                msaa.lines().any(|line| line.ends_with(&proof)),
+                "missing multisample reference for {format}, dynamic={dynamic}"
+            );
+        }
+    }
     let dispatches = fixture(
         "device::tests::indexed::software_indexed_reference",
         false,

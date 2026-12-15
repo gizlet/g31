@@ -1,5 +1,6 @@
 //! One workload for the loader recorder, independent software reference
 //! and explicitly selected board. The recorder never produces pixels.
+pub(super) mod msaa;
 #[cfg(target_os = "linux")]
 pub(super) mod reference;
 use super::*;
@@ -28,6 +29,10 @@ fn expected(x: usize, y: usize, bgra: bool) -> [u8; 4] {
     if v <= 2 || (u - 4) * 11 <= 12 * (v - 2) || (28 - u) * 11 <= 12 * (v - 2) {
         return [0, 255, 0, 255];
     }
+    tint(u, v, bgra)
+}
+
+fn tint(u: i32, v: i32, bgra: bool) -> [u8; 4] {
     // The fragment inputs are normalized x/y, a constant quarter and one.
     let mut texel = [
         ((u * 255 + 16) / 32) as u8,
@@ -64,6 +69,7 @@ unsafe fn load_pipeline(
     d: &ash::Device,
     pass: vk::RenderPass,
     format: vk::Format,
+    coverage: Option<(u32, bool)>,
     inspect: impl FnOnce(&vk::GraphicsPipelineCreateInfo<'_>),
 ) -> (vk::PipelineLayout, vk::Pipeline) {
     // SAFETY: all host descriptor arrays and SPIR-V words stay live through
@@ -109,8 +115,16 @@ unsafe fn load_pipeline(
             .viewports(&viewports)
             .scissors(&scissors);
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default()
+        let mut samples = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let words;
+        if let Some((mask, alpha)) = coverage {
+            words = [mask];
+            samples = samples
+                .rasterization_samples(vk::SampleCountFlags::TYPE_4)
+                .sample_mask(&words)
+                .alpha_to_coverage_enable(alpha);
+        }
         let write = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&write);
@@ -181,6 +195,7 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
             &d,
             vk::RenderPass::null(),
             vk::Format::R8G8B8A8_UNORM,
+            None,
             |pipe| {
                 let reject = |p: vk::GraphicsPipelineCreateInfo<'_>| {
                     let (handles, _) = d
@@ -230,6 +245,69 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
 }
 
 #[cfg(target_os = "linux")]
+fn allocation(
+    need: vk::MemoryRequirements,
+    min: u64,
+    tail: u64,
+    types: u32,
+) -> (u64, u64, vk::MemoryAllocateInfo<'static>) {
+    let offset = min.next_multiple_of(need.alignment);
+    let size = offset
+        .checked_add(need.size)
+        .unwrap()
+        .checked_add(tail)
+        .unwrap();
+    let candidates = need.memory_type_bits & types;
+    assert_ne!(candidates, 0);
+    (
+        offset,
+        size,
+        vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(candidates.trailing_zeros()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn vertex_buffer(d: &ash::Device, coherent: u32) -> (vk::Buffer, vk::DeviceMemory) {
+    // SAFETY: the binding includes the complete allocation requirement and
+    // the mapped host-coherent store remains accessible through unmap.
+    unsafe {
+        let vertices = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(96)
+                    .usage(vk::BufferUsageFlags::VERTEX_BUFFER),
+                None,
+            )
+            .unwrap();
+        let (vertex_base, vertex_total, allocate) =
+            allocation(d.get_buffer_memory_requirements(vertices), 32, 0, coherent);
+        let mem = d.allocate_memory(&allocate, None).unwrap();
+        d.bind_buffer_memory(vertices, mem, vertex_base).unwrap();
+        let mut data = [f32::NAN; 24];
+        // Aligned BO base + bind offset 8 + firstVertex 1 * 12 + attr 4.
+        for (i, xy) in [[-0.75, -0.75], [0.75, -0.75], [0., 0.625]]
+            .iter()
+            .enumerate()
+        {
+            data[6 + i * 3..8 + i * 3].copy_from_slice(xy);
+        }
+        let bytes = d
+            .map_memory(mem, 0, vertex_total, vk::MemoryMapFlags::empty())
+            .unwrap()
+            .cast::<u8>();
+        ptr::copy_nonoverlapping(
+            data.as_ptr().cast::<u8>(),
+            bytes.add(vertex_base as usize),
+            size_of_val(&data),
+        );
+        d.unmap_memory(mem);
+        (vertices, mem)
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent: u32) {
     let format = if dynamic {
         vk::Format::B8G8R8A8_UNORM
@@ -267,20 +345,8 @@ pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent:
                 None,
             )
             .unwrap();
-        let allocation = |need: vk::MemoryRequirements, min: u64| {
-            let offset = min.next_multiple_of(need.alignment);
-            let size = offset.checked_add(need.size).unwrap();
-            let candidates = need.memory_type_bits & coherent;
-            assert_ne!(candidates, 0);
-            (
-                offset,
-                size,
-                vk::MemoryAllocateInfo::default()
-                    .allocation_size(size)
-                    .memory_type_index(candidates.trailing_zeros()),
-            )
-        };
-        let (base, total, allocate) = allocation(d.get_image_memory_requirements(image), 64);
+        let (base, total, allocate) =
+            allocation(d.get_image_memory_requirements(image), 64, 0, coherent);
         let storage = d.allocate_memory(&allocate, None).unwrap();
         d.bind_image_memory(image, storage, base).unwrap();
         let sub = d.get_image_subresource_layout(
@@ -332,33 +398,8 @@ pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent:
                 )
                 .unwrap();
         }
-        let (layout, pipeline) = load_pipeline(d, pass, format, |_| {});
-        let vertices = d
-            .create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(96)
-                    .usage(vk::BufferUsageFlags::VERTEX_BUFFER),
-                None,
-            )
-            .unwrap();
-        let (vertex_base, vertex_total, allocate) =
-            allocation(d.get_buffer_memory_requirements(vertices), 32);
-        let mem = d.allocate_memory(&allocate, None).unwrap();
-        d.bind_buffer_memory(vertices, mem, vertex_base).unwrap();
-        let floats = d
-            .map_memory(mem, 0, vertex_total, vk::MemoryMapFlags::empty())
-            .unwrap()
-            .cast::<f32>();
-        let data = std::slice::from_raw_parts_mut(floats.add(vertex_base as usize / 4), 24);
-        data.fill(f32::NAN);
-        // Aligned BO base + bind offset 8 + firstVertex 1 * 12 + attr 4.
-        for (i, xy) in [[-0.75, -0.75], [0.75, -0.75], [0., 0.625]]
-            .iter()
-            .enumerate()
-        {
-            data[6 + i * 3..8 + i * 3].copy_from_slice(xy);
-        }
-        d.unmap_memory(mem);
+        let (layout, pipeline) = load_pipeline(d, pass, format, None, |_| {});
+        let (vertices, mem) = vertex_buffer(d, coherent);
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .unwrap();
         let barrier = |old, new, src, dst, read, write| {

@@ -125,14 +125,26 @@ unsafe fn compile(
             info.p_multisample_state,
             PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
         );
-        if samples.rasterization_samples != vk::SampleCountFlags::TYPE_1
-            || samples.sample_shading_enable != 0
-            || samples.alpha_to_coverage_enable != 0
+        let count = samples.rasterization_samples;
+        if !matches!(
+            count,
+            vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+        ) || samples.sample_shading_enable != 0
+            || samples.alpha_to_coverage_enable > 1
+            || (count == vk::SampleCountFlags::TYPE_1 && samples.alpha_to_coverage_enable != 0)
             || samples.alpha_to_one_enable != 0
-            || !samples.p_sample_mask.is_null() && items(samples.p_sample_mask, 1)?[0] & 1 == 0
         {
             return Err(UNSUPPORTED);
         }
+        if !dynamic && rendering::pass_samples(device, info.render_pass)? != count {
+            return Err(INVALID);
+        }
+        let mask = if samples.p_sample_mask.is_null() {
+            u32::MAX
+        } else {
+            items(samples.p_sample_mask, 1)?[0]
+        };
+        let mask = mask & ((1 << count.as_raw()) - 1);
         // No depth/stencil attachment is permitted by either target path.
         // Vulkan ignores pDepthStencilState and pTessellationState here.
         let blend = state!(
@@ -205,6 +217,9 @@ unsafe fn compile(
             abi,
             raw,
             format,
+            samples: count,
+            mask,
+            alpha_to_coverage: samples.alpha_to_coverage_enable != 0,
             dynamic,
             stride: b.stride,
             offset: a.offset,

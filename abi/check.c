@@ -4,7 +4,10 @@ _Static_assert(sizeof(struct g31_header) == 16, "g31_header size");
 _Static_assert(_Alignof(struct g31_header) == 8, "g31_header alignment");
 _Static_assert(sizeof(struct g31_api_v1) == 160, "g31_api_v1 size");
 _Static_assert(offsetof(struct g31_api_v1,graphics) == 152, "graphics extension");
-_Static_assert(sizeof(struct g31_graphics) == 24, "graphics callbacks");
+_Static_assert(offsetof(struct g31_graphics,submit4)==24,"graphics prefix");
+_Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
+_Static_assert(sizeof(struct g31_graphics)==40,"graphics callbacks");
+_Static_assert(sizeof(struct g31_graphics_target)==32 && offsetof(struct g31_graphics_target,row_pitch)==16,"resolve target");
 _Static_assert(sizeof(struct g31_graphics_draw) == 64, "graphics draw");
 _Static_assert(offsetof(struct g31_graphics_draw,target) == 24, "target BO");
 _Static_assert(offsetof(struct g31_graphics_draw,clear) == 56, "clear RGBA");
@@ -471,14 +474,15 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
     if (g31_get_api_v1(1,0,152,G31_BUFFER_TRANSFER) != h || !api->graphics()) return 12;
     const struct g31_graphics *graphics=api->graphics();
     if (graphics->compile(NULL,0,"main",NULL,0,"main") ||
-        graphics->submit(NULL,NULL,NULL)) return 13;
+        graphics->submit(NULL,NULL,NULL) || graphics->submit4(NULL,NULL,NULL,15,0)
+        || graphics->resolve4(NULL,NULL,NULL)) return 13;
     graphics->destroy(NULL);
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;

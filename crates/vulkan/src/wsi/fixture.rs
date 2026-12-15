@@ -145,16 +145,41 @@ pub(crate) fn render() -> Option<Arc<Render>> {
         let engine = unsafe { &*token.cast::<Arc<Engine>>() };
         i32::from(!engine.0.lock().unwrap().rendering)
     }
+    // This fixture only models a single-sample presentable image. Never
+    // send its recorder tokens through a real core GPU callback.
+    unsafe extern "C" fn no_draw4(
+        _: Handle,
+        _: Handle,
+        _: *const g31_abi::GraphicsDraw,
+        _: u32,
+        _: u32,
+    ) -> Handle {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn no_resolve4(
+        _: Handle,
+        _: *const g31_abi::GraphicsTarget,
+        _: *const g31_abi::GraphicsTarget,
+    ) -> Handle {
+        std::ptr::null_mut()
+    }
     extern "C" fn graphics() -> *const Graphics {
         static DISPATCH: std::sync::OnceLock<Graphics> = std::sync::OnceLock::new();
         DISPATCH.get_or_init(|| {
-            let table =
-                unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS) }.unwrap();
+            let table = unsafe {
+                g31_abi::resolve(
+                    g31_core::g31_get_api_v1,
+                    g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4,
+                )
+            }
+            .unwrap();
             let original = unsafe { &*(table.graphics)() };
             Graphics {
                 compile: original.compile,
                 destroy: original.destroy,
                 submit: capture,
+                submit4: no_draw4,
+                resolve4: no_resolve4,
             }
         })
     }

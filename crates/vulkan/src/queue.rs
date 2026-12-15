@@ -565,6 +565,25 @@ pub(crate) fn host_fixture() -> Queue {
 }
 
 #[cfg(test)]
+pub(crate) fn inspect_graphics(
+    buffer: &Arc<Buffer>,
+) -> Result<Vec<crate::device::graphics::Invocation>> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    // Resolve the real weak references and layout transitions in order,
+    // without publishing layouts or admitting work to a device.
+    batch.collect(buffer)?;
+    batch
+        .work
+        .into_iter()
+        .map(|work| match work {
+            Work::Graphics(draw) => Ok(draw),
+            _ => Err(Error::InvalidSync),
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::device::Invocation>> {
     let _lock = buffer.domain.lock().unwrap();
     let mut batch = Batch::default();

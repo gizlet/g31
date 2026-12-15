@@ -24,6 +24,7 @@ enum { G31_GL_COMPUTE = 131072 };
 enum { G31_COMPUTE_1D = 262144 };
 enum { G31_GL_PIXEL_TRANSFER = 524288 };
 enum { G31_GL_FRAME_BLIT = 1048576 };
+enum { G31_GRAPHICS_MSAA4 = 2097152 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -113,11 +114,23 @@ struct g31_graphics_draw {
     uint32_t row_pitch, width, height, bgra;
     const uint8_t *clear;
 };
+struct g31_graphics_target {
+    void *target;
+    uint64_t target_offset;
+    uint32_t row_pitch, width, height, bgra;
+};
 struct g31_graphics {
     void *(*compile)(const uint32_t *vs, size_t vwords, const char *ventry,
                      const uint32_t *fs, size_t fwords, const char *fentry);
     void (*destroy)(void *pipeline);
     void *(*submit)(void *device, void *pipeline, const struct g31_graphics_draw *draw);
+    /* Requires G31_GRAPHICS_MSAA4. The render target uses four sample
+     * planes spaced by row_pitch * height bytes. Resolve writes one plane.
+     * Borrowed descriptors and handles must stay valid through return. */
+    void *(*submit4)(void *device, void *pipeline, const struct g31_graphics_draw *draw,
+                     uint32_t sample_mask, uint32_t alpha_to_coverage);
+    void *(*resolve4)(void *device, const struct g31_graphics_target *src,
+                      const struct g31_graphics_target *dst);
 };
 struct g31_api_v1 {
     struct g31_header header;

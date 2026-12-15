@@ -1,15 +1,18 @@
-//! Normalize the two core render-pass APIs to one color attachment.
+//! Normalize both render-pass APIs to one color attachment and an optional
+//! single-sample resolve. Attachment numbers need not follow subpass order.
 //! External dependencies are ordered by the single serial submission queue.
 use super::*;
 
 pub(in crate::device) struct Pass {
     pub(super) device: vk::Device,
-    pub(super) format: F,
-    initial: L,
+    pub(super) color: Attachment,
+    resolve: Option<Attachment>,
+}
+pub(super) struct Attachment {
+    index: usize,
+    pub(super) description: vk::AttachmentDescription,
     active: L,
-    final_layout: L,
     usage: U,
-    load: Load,
 }
 impl Object for vk::RenderPass {
     type Data = Arc<Pass>;
@@ -27,14 +30,16 @@ fn layout_usage(layout: L, sync2: bool) -> Result<U> {
     }
 }
 
-impl Pass {
+impl Attachment {
     fn new(
-        d: vk::Device,
         sync2: bool,
-        a: vk::AttachmentDescription,
-        active: L,
-    ) -> Result<Arc<Self>> {
-        if !a.flags.is_empty() || a.samples != vk::SampleCountFlags::TYPE_1 {
+        descriptions: &[vk::AttachmentDescription],
+        reference: vk::AttachmentReference,
+    ) -> Result<Self> {
+        let index = reference.attachment as usize;
+        let a = *descriptions.get(index).ok_or(INVALID)?;
+        let active = reference.layout;
+        if !a.flags.is_empty() || !matches!(a.samples, Samples::TYPE_1 | Samples::TYPE_4) {
             return Err(UNSUPPORTED);
         }
         color_format(a.format)?;
@@ -46,27 +51,90 @@ impl Pass {
             L::UNDEFINED | L::PREINITIALIZED => (),
             other => usage |= layout_usage(other, sync2)?,
         }
-        Ok(Arc::new(Self {
-            device: d,
-            format: a.format,
-            initial: a.initial_layout,
+        Ok(Self {
+            index,
+            description: a,
             active,
-            final_layout: a.final_layout,
             usage,
-            load: a.load_op,
-        }))
+        })
     }
 
-    pub(super) fn check(&self, d: vk::Device, target: &image::Binding) -> Result {
+    fn binding(&self, fb: &Framebuffer) -> Result<Arc<image::Binding>> {
+        let view = fb
+            .views
+            .get(self.index)
+            .and_then(Weak::upgrade)
+            .ok_or(INVALID)?;
+        let target = view.binding(fb.device)?;
+        let a = self.description;
         if target.acquired.is_none()
-            && (self.initial == L::PRESENT_SRC_KHR || self.final_layout == L::PRESENT_SRC_KHR)
+            && (a.initial_layout == L::PRESENT_SRC_KHR || a.final_layout == L::PRESENT_SRC_KHR)
         {
             return Err(INVALID);
         }
-        if self.device != d || self.format != target.format || !target.usage.contains(self.usage) {
+        if a.format != target.format
+            || a.samples != target.samples
+            || !target.usage.contains(self.usage)
+        {
             return Err(INVALID);
         }
-        Ok(())
+        Ok(target)
+    }
+
+    fn initial(&self) -> Option<L> {
+        let layout = self.description.initial_layout;
+        (layout != L::UNDEFINED).then_some(layout)
+    }
+}
+
+impl Pass {
+    fn new(
+        d: vk::Device,
+        sync2: bool,
+        descriptions: &[vk::AttachmentDescription],
+        color: vk::AttachmentReference,
+        resolve: Option<vk::AttachmentReference>,
+    ) -> Result<Arc<Self>> {
+        let color = Attachment::new(sync2, descriptions, color)?;
+        let resolve = resolve
+            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
+            .map(|r| Attachment::new(sync2, descriptions, r))
+            .transpose()?;
+        if let Some(r) = &resolve
+            && (color.index == r.index
+                || color.description.samples != Samples::TYPE_4
+                || r.description.samples != Samples::TYPE_1
+                || color.description.format != r.description.format)
+        {
+            return Err(INVALID);
+        }
+        if descriptions.len() != 1 + usize::from(resolve.is_some()) {
+            return Err(UNSUPPORTED);
+        }
+        Ok(Arc::new(Self {
+            device: d,
+            color,
+            resolve,
+        }))
+    }
+
+    pub(super) fn attachments(
+        &self,
+        d: vk::Device,
+        fb: &Framebuffer,
+    ) -> Result<(Arc<image::Binding>, Option<Arc<image::Binding>>)> {
+        if self.device != d
+            || fb.device != d
+            || fb.views.len() != 1 + usize::from(self.resolve.is_some())
+        {
+            return Err(INVALID);
+        }
+        let color = self.color.binding(fb)?;
+        let resolve = self.resolve.as_ref().map(|r| r.binding(fb)).transpose()?;
+        if let Some(dst) = &resolve {
+            resolve_pair(&color, dst)?;
+        }
+        Ok((color, resolve))
     }
 }
 
@@ -127,7 +195,7 @@ pub(super) unsafe extern "system" fn create1(
         }
         if !info.p_next.is_null()
             || !info.flags.is_empty()
-            || info.attachment_count != 1
+            || !(1..=2).contains(&info.attachment_count)
             || info.subpass_count != 1
         {
             return Err(UNSUPPORTED);
@@ -144,28 +212,39 @@ pub(super) unsafe extern "system" fn create1(
             s.color_attachment_count,
             s.preserve_attachment_count,
         )?;
-        for opt in [s.p_depth_stencil_attachment, s.p_resolve_attachments] {
-            if !opt.is_null() && items(opt, 1)?[0].attachment != vk::ATTACHMENT_UNUSED {
-                return Err(UNSUPPORTED);
-            }
+        if !s.p_depth_stencil_attachment.is_null()
+            && items(s.p_depth_stencil_attachment, 1)?[0].attachment != vk::ATTACHMENT_UNUSED
+        {
+            return Err(UNSUPPORTED);
         }
         let color = items(s.p_color_attachments, 1)?[0];
-        if color.attachment != 0 {
-            return Err(INVALID);
-        }
-        let pass = Pass::new(d, sync2, items(info.p_attachments, 1)?[0], color.layout)?;
+        let resolve = if s.p_resolve_attachments.is_null() {
+            None
+        } else {
+            Some(items(s.p_resolve_attachments, 1)?[0])
+        };
+        let pass = Pass::new(
+            d,
+            sync2,
+            items(info.p_attachments, info.attachment_count)?,
+            color,
+            resolve,
+        )?;
         create(out, alloc, pass)
     })
 }
 
-fn reference(r: &vk::AttachmentReference2<'_>) -> Result {
+fn reference(r: &vk::AttachmentReference2<'_>) -> Result<vk::AttachmentReference> {
     if r.s_type != vk::StructureType::ATTACHMENT_REFERENCE_2 {
         return Err(INVALID);
     }
     if !r.p_next.is_null() {
         return Err(UNSUPPORTED);
     }
-    Ok(())
+    Ok(vk::AttachmentReference {
+        attachment: r.attachment,
+        layout: r.layout,
+    })
 }
 
 pub(super) unsafe extern "system" fn create2(
@@ -182,7 +261,7 @@ pub(super) unsafe extern "system" fn create2(
         }
         if !info.p_next.is_null()
             || !info.flags.is_empty()
-            || info.attachment_count != 1
+            || !(1..=2).contains(&info.attachment_count)
             || info.subpass_count != 1
             || info.correlated_view_mask_count != 0
         {
@@ -223,39 +302,52 @@ pub(super) unsafe extern "system" fn create2(
             s.color_attachment_count,
             s.preserve_attachment_count,
         )?;
-        for opt in [s.p_depth_stencil_attachment, s.p_resolve_attachments] {
-            if !opt.is_null() {
-                let other = &items(opt, 1)?[0];
-                reference(other)?;
-                if other.attachment != vk::ATTACHMENT_UNUSED {
-                    return Err(UNSUPPORTED);
-                }
-            }
-        }
-        let color = &items(s.p_color_attachments, 1)?[0];
-        reference(color)?;
-        if color.attachment != 0 {
-            return Err(INVALID);
-        }
-        let a = &items(info.p_attachments, 1)?[0];
-        if a.s_type != vk::StructureType::ATTACHMENT_DESCRIPTION_2 {
-            return Err(INVALID);
-        }
-        if !a.p_next.is_null() {
+        if !s.p_depth_stencil_attachment.is_null()
+            && reference(&items(s.p_depth_stencil_attachment, 1)?[0])?.attachment
+                != vk::ATTACHMENT_UNUSED
+        {
             return Err(UNSUPPORTED);
         }
-        let attachment = vk::AttachmentDescription {
-            flags: a.flags,
-            format: a.format,
-            samples: a.samples,
-            load_op: a.load_op,
-            store_op: a.store_op,
-            stencil_load_op: a.stencil_load_op,
-            stencil_store_op: a.stencil_store_op,
-            initial_layout: a.initial_layout,
-            final_layout: a.final_layout,
+        let color = reference(&items(s.p_color_attachments, 1)?[0])?;
+        let resolve = if s.p_resolve_attachments.is_null() {
+            None
+        } else {
+            Some(reference(&items(s.p_resolve_attachments, 1)?[0])?)
         };
-        create(out, alloc, Pass::new(d, sync2, attachment, color.layout)?)
+        let mut descriptions = [vk::AttachmentDescription::default(); 2];
+        for (slot, a) in descriptions
+            .iter_mut()
+            .zip(items(info.p_attachments, info.attachment_count)?)
+        {
+            if a.s_type != vk::StructureType::ATTACHMENT_DESCRIPTION_2 {
+                return Err(INVALID);
+            }
+            if !a.p_next.is_null() {
+                return Err(UNSUPPORTED);
+            }
+            *slot = vk::AttachmentDescription {
+                flags: a.flags,
+                format: a.format,
+                samples: a.samples,
+                load_op: a.load_op,
+                store_op: a.store_op,
+                stencil_load_op: a.stencil_load_op,
+                stencil_store_op: a.stencil_store_op,
+                initial_layout: a.initial_layout,
+                final_layout: a.final_layout,
+            };
+        }
+        create(
+            out,
+            alloc,
+            Pass::new(
+                d,
+                sync2,
+                &descriptions[..info.attachment_count as usize],
+                color,
+                resolve,
+            )?,
+        )
     })
 }
 
@@ -290,18 +382,30 @@ pub(super) unsafe fn scope(
     }
     let pass = unsafe { info.render_pass.get()? };
     let fb = unsafe { info.framebuffer.get()? };
-    if fb.device != d || fb.format != pass.format {
-        return Err(INVALID);
-    }
-    let view = fb.view.upgrade().ok_or(INVALID)?;
-    let target = view.binding(d)?;
-    pass.check(d, &target)?;
+    let (target, destination) = pass.attachments(d, fb)?;
     full_area(info.render_area, &target)?;
-    let clear = if pass.load == Load::CLEAR {
-        if info.clear_value_count == 0 {
+    let values = unsafe { items(info.p_clear_values, info.clear_value_count)? };
+    let references = |a: &Attachment| Target {
+        view: fb.views[a.index].clone(),
+        traditional: Some((Arc::downgrade(pass), Arc::downgrade(fb))),
+    };
+    let color = &pass.color;
+    let clear = initial_color(color.description.load_op, || {
+        values.get(color.index).copied().ok_or(INVALID)
+    })?;
+    let resolve = if let Some(r) = &pass.resolve {
+        // Resolve writes the entire destination. There is no earlier
+        // consumer, but CLEAR still requires a slot at this attachment index.
+        if r.description.load_op == Load::CLEAR && r.index >= values.len() {
             return Err(INVALID);
         }
-        Some(clear_word(unsafe { items(info.p_clear_values, 1)?[0] })?)
+        Some(Resolve {
+            image: destination.ok_or(INVALID)?,
+            references: references(r),
+            initial: r.initial(),
+            active: r.active,
+            final_layout: Some(r.description.final_layout),
+        })
     } else {
         None
     };
@@ -309,13 +413,11 @@ pub(super) unsafe fn scope(
         target,
         clear,
         dynamic: false,
-        initial: (pass.initial != L::UNDEFINED).then_some(pass.initial),
-        active: pass.active,
-        final_layout: Some(pass.final_layout),
-        references: Target {
-            view: fb.view.clone(),
-            traditional: Some((Arc::downgrade(pass), Arc::downgrade(fb))),
-        },
+        initial: color.initial(),
+        active: color.active,
+        final_layout: Some(color.description.final_layout),
+        references: references(color),
+        resolve,
     })
 }
 

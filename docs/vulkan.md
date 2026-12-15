@@ -79,12 +79,37 @@ reader still requires synchronization and completion.
   RGBA8 UNORM and BGRA8 UNORM can be color attachments. RGBA8 UINT and
   SINT are transfer formats. Layout tracking assumes exclusive ownership.
 * **Graphics** accepts triangle lists with one strided RG32F vertex input,
-  full viewport and scissor, a single unblended color output and one sample.
+  full viewport and scissor, a single unblended color output and one or four samples.
   The current SPIR-V subset supports a single basic block, no shader
   resources and an optional smooth color varying. Both render-pass forms
   and dynamic rendering share the JS1 vertex fetch and JS0 color path.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
+
+## Four-sample color
+
+The diagnostic device accepts optimal RGBA8 and BGRA8 UNORM color
+attachments at one or four samples. Linear transfer and presentation
+images stay single-sampled. Image requirements include the complete
+padded storage of all four planes. Optimal tiling exposes no subresource
+row layout to the application.
+
+Render pass versions one and two and dynamic rendering can average four
+samples into an independent, same-format single-sample image. Layout
+transitions and recorded references cover both attachments. The resolve
+follows the last draw or deferred load clear and precedes final layout
+transitions. A later draw restores the previous samples individually.
+The vertex path records the sample mask and supports alpha-to-coverage at
+four samples. The private `G31_GRAPHICS_MSAA4` capability guards the two
+appended GPU callbacks.
+
+The [reference workload](../crates/vulkan/src/device/tests/draw/msaa.rs)
+renders to the same four-sample image twice, resolving into two distinct
+targets. Lavapipe and the validation layer check both rendering styles,
+both channel orders, pixel coverage, alpha, unchanged padding and the
+contents of the first resolve after the second. A separate loader
+recorder checks the G31 draw arguments and command order. Native G31
+sample coverage and timing remain unverified.
 
 ## Indexed compute
 

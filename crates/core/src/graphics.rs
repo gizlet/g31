@@ -1,6 +1,6 @@
 //! Diagnostic Vulkan graphics. Compiled programs stay in this DSO. Only
 //! immutable command fields and live buffer tokens cross the private ABI.
-use g31_abi::{Graphics, GraphicsDraw, Handle, allocate, release};
+use g31_abi::{Graphics, GraphicsDraw, GraphicsTarget, Handle, allocate, release};
 use g31_compiler::graphics::{Program, link_spirv};
 use g31_linux::{Buffer, ColorAttachment, Device, VertexBatch};
 use std::{
@@ -12,6 +12,8 @@ static TABLE: Graphics = Graphics {
     compile,
     destroy,
     submit,
+    submit4,
+    resolve4,
 };
 pub extern "C" fn table() -> *const Graphics {
     &TABLE
@@ -59,18 +61,37 @@ unsafe extern "C" fn destroy(pipeline: Handle) {
     unsafe { release(pipeline.cast::<Program>()) }
 }
 
-fn valid(draw: &GraphicsDraw, pipeline: bool) -> bool {
-    if draw.target.is_null()
-        || draw.bgra > 1
-        || !draw.target_offset.is_multiple_of(64)
-        || draw.target_offset > u64::from(u32::MAX)
-        || !(1..=16384).contains(&draw.width)
-        || !(1..=16384).contains(&draw.height)
-        || !draw.row_pitch.is_multiple_of(64)
-        || draw.row_pitch < draw.width * 4
-        || draw.target_offset + u64::from(draw.row_pitch) * u64::from(draw.height)
-            > u64::from(u32::MAX)
+fn end(target: &GraphicsTarget, layers: u32) -> Option<u64> {
+    if target.target.is_null()
+        || target.bgra > 1
+        || !target.target_offset.is_multiple_of(64)
+        || !(1..=16384).contains(&target.width)
+        || !(1..=16384).contains(&target.height)
+        || !target.row_pitch.is_multiple_of(64)
+        || target.row_pitch < target.width * 4
     {
+        return None;
+    }
+    let bytes = target
+        .row_pitch
+        .checked_mul(target.height)?
+        .checked_mul(layers)?;
+    target
+        .target_offset
+        .checked_add(u64::from(bytes))
+        .filter(|n| *n <= u64::from(u32::MAX))
+}
+
+fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
+    let target = GraphicsTarget {
+        target: draw.target,
+        target_offset: draw.target_offset,
+        row_pitch: draw.row_pitch,
+        width: draw.width,
+        height: draw.height,
+        bgra: draw.bgra,
+    };
+    if end(&target, layers).is_none() {
         return false;
     }
     if !pipeline {
@@ -80,7 +101,11 @@ fn valid(draw: &GraphicsDraw, pipeline: bool) -> bool {
             && draw.vertex_stride == 0
             && draw.vertex_offset == 0;
     }
-    let seed = if draw.clear.is_null() { 2 } else { 0 };
+    let seed = if draw.clear.is_null() {
+        2 * layers as usize
+    } else {
+        0
+    };
     !draw.vertices.is_null()
         && draw.vertices != draw.target
         && draw.vertex_count > 0
@@ -96,13 +121,55 @@ fn valid(draw: &GraphicsDraw, pipeline: bool) -> bool {
 }
 
 unsafe extern "C" fn submit(device: Handle, pipeline: Handle, draw: *const GraphicsDraw) -> Handle {
-    if device.is_null() || draw.is_null() || !draw.is_aligned() {
+    // SAFETY: forward the borrowed record and tokens unchanged.
+    unsafe { draw_pass(device, pipeline, draw, None) }
+}
+
+unsafe extern "C" fn submit4(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    sample_mask: u32,
+    alpha_to_coverage: u32,
+) -> Handle {
+    if alpha_to_coverage > 1 {
+        return null_mut();
+    }
+    // SAFETY: same token lifetime as the single-sample command.
+    unsafe {
+        draw_pass(
+            device,
+            pipeline,
+            draw,
+            Some(((sample_mask & 15) as u16, alpha_to_coverage != 0)),
+        )
+    }
+}
+
+unsafe fn draw_pass(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    coverage: Option<(u16, bool)>,
+) -> Handle {
+    if device.is_null()
+        || !device.cast::<Device>().is_aligned()
+        || draw.is_null()
+        || !draw.is_aligned()
+    {
         return null_mut();
     }
     // SAFETY: the caller holds the input record and all opaque core
     // handles through return. The queue owns the fence after acceptance.
     let draw = unsafe { &*draw };
-    if !valid(draw, !pipeline.is_null()) {
+    if !valid(
+        draw,
+        !pipeline.is_null(),
+        if coverage.is_some() { 4 } else { 1 },
+    ) || !draw.target.cast::<Buffer>().is_aligned()
+        || !draw.vertices.cast::<Buffer>().is_aligned()
+        || !pipeline.cast::<Program>().is_aligned()
+    {
         return null_mut();
     }
     let device = unsafe { &*device.cast::<Device>() };
@@ -125,8 +192,67 @@ unsafe extern "C" fn submit(device: Handle, pipeline: Handle, draw: *const Graph
     };
     // SAFETY: clear is NULL or points at four borrowed color bytes.
     let color = unsafe { draw.clear.cast::<[u8; 4]>().as_ref() }.copied();
+    crate::fence::issue(|| match coverage {
+        Some((mask, alpha)) => device.render_vertices_msaa4_at(
+            dst,
+            draw.target_offset as u32,
+            color,
+            vertices,
+            mask,
+            alpha,
+            &[],
+        ),
+        None => device.render_vertices_at(dst, draw.target_offset as u32, color, vertices, &[]),
+    })
+}
+
+fn compatible(src: &GraphicsTarget, dst: &GraphicsTarget) -> bool {
+    let (Some(a), Some(b)) = (end(src, 4), end(dst, 1)) else {
+        return false;
+    };
+    src.width == dst.width
+        && src.height == dst.height
+        && src.bgra == dst.bgra
+        && (src.target != dst.target || a <= dst.target_offset || b <= src.target_offset)
+}
+
+unsafe extern "C" fn resolve4(
+    device: Handle,
+    src: *const GraphicsTarget,
+    dst: *const GraphicsTarget,
+) -> Handle {
+    if device.is_null()
+        || !device.cast::<Device>().is_aligned()
+        || src.is_null()
+        || dst.is_null()
+        || !src.is_aligned()
+        || !dst.is_aligned()
+    {
+        return null_mut();
+    }
+    // SAFETY: the ICD retains the requests and core tokens through return.
+    let (src, dst) = unsafe { (&*src, &*dst) };
+    if !compatible(src, dst)
+        || !src.target.cast::<Buffer>().is_aligned()
+        || !dst.target.cast::<Buffer>().is_aligned()
+    {
+        return null_mut();
+    }
+    let device = unsafe { &*device.cast::<Device>() };
+    let target = |t: &GraphicsTarget| ColorAttachment {
+        buffer: unsafe { &*t.target.cast::<Buffer>() },
+        size: [t.width, t.height],
+        stride: t.row_pitch,
+        bgra: t.bgra != 0,
+    };
     crate::fence::issue(|| {
-        device.render_vertices_at(dst, draw.target_offset as u32, color, vertices, &[])
+        device.resolve_msaa4_owned(
+            target(src),
+            src.target_offset,
+            target(dst),
+            dst.target_offset,
+            &[],
+        )
     })
 }
 
@@ -199,7 +325,109 @@ mod tests {
     }
 
     #[test]
+    fn four_sample_limits_apply_to_all_layers_and_only_draws_consume_vertex_slots() {
+        let color = [5, 16, 28, 128];
+        let mut draw = GraphicsDraw {
+            target: ptr::dangling_mut::<u64>().cast(),
+            target_offset: 128,
+            row_pitch: 128,
+            width: 19,
+            height: 11,
+            bgra: 1,
+            clear: color.as_ptr(),
+            vertices: null_mut(),
+            vertex_offset: 0,
+            vertex_stride: 0,
+            vertex_count: 0,
+        };
+        assert!(valid(&draw, false, 4));
+        draw.vertices = ptr::dangling_mut::<u32>().cast();
+        draw.vertex_stride = 8;
+        draw.vertex_count = 3072;
+        assert!(valid(&draw, true, 4));
+        draw.clear = ptr::null();
+        assert!(!valid(&draw, true, 4));
+        draw.vertex_count = 3051;
+        assert!(!valid(&draw, true, 4));
+        assert!(valid(&draw, true, 1));
+        draw.vertex_count = 3048;
+        assert!(valid(&draw, true, 4));
+        draw.target_offset = (1 << 32) - 128 * 11;
+        assert!(!valid(&draw, true, 4));
+        draw.target_offset = (1 << 32) - 128 * 11 - 64;
+        assert!(valid(&draw, true, 1));
+        assert!(!valid(&draw, true, 4));
+        // SAFETY: malformed flags or null input are rejected before reading handles.
+        unsafe {
+            assert!((TABLE.submit4)(null_mut(), null_mut(), ptr::null(), 0, 0).is_null());
+            assert!((TABLE.submit4)(null_mut(), null_mut(), &draw, 5, 2).is_null());
+        }
+    }
+
+    #[test]
+    fn resolve_requires_matching_format_and_disjoint_full_layer_ranges() {
+        let src = GraphicsTarget {
+            target: ptr::dangling_mut::<u64>().cast(),
+            target_offset: 1024,
+            row_pitch: 64,
+            width: 16,
+            height: 16,
+            bgra: 0,
+        };
+        let dst = GraphicsTarget {
+            target_offset: 5120,
+            ..src
+        };
+        assert!(compatible(&src, &dst));
+        assert!(compatible(
+            &src,
+            &GraphicsTarget {
+                target_offset: 0,
+                ..dst
+            }
+        ));
+        assert!(compatible(
+            &src,
+            &GraphicsTarget {
+                target: ptr::dangling_mut::<u32>().cast(),
+                target_offset: 1024,
+                ..dst
+            }
+        ));
+        for bad in [
+            GraphicsTarget {
+                target_offset: 64,
+                ..dst
+            },
+            GraphicsTarget {
+                target_offset: 5120 - 64,
+                ..dst
+            },
+            GraphicsTarget { bgra: 1, ..dst },
+            GraphicsTarget { width: 15, ..dst },
+            GraphicsTarget { height: 15, ..dst },
+            GraphicsTarget {
+                row_pitch: 63,
+                ..dst
+            },
+            GraphicsTarget {
+                target_offset: u64::MAX - 63,
+                ..dst
+            },
+            GraphicsTarget {
+                target: null_mut(),
+                ..dst
+            },
+        ] {
+            assert!(!compatible(&src, &bad));
+        }
+        // SAFETY: a null device never dereferences the image tokens.
+        assert!(unsafe { (TABLE.resolve4)(null_mut(), &src, &dst) }.is_null());
+    }
+
+    #[test]
     fn clear_only_and_vertex_passes_have_distinct_contracts() {
+        let valid = |draw: &GraphicsDraw, pipeline| valid(draw, pipeline, 1);
         // Only test record shapes. These pointer tokens never enter submit.
         let color = [13, 61, 4, 255];
         let clear = GraphicsDraw {

@@ -1,6 +1,8 @@
 //! Linear transfer images use the same BO allocations as buffers. Row pitch
 //! and binding alignment are explicit. A subresource offset is relative to
 //! the start of the image, never the start of its DeviceMemory.
+//! Optimal color attachments are opaque to the application. Each 4x
+//! image reserves four full, independently padded G31 sample planes.
 use super::{
     memory::{Allocation, Backing},
     *,
@@ -26,6 +28,7 @@ pub(crate) fn formats(format: F) -> vk::FormatProperties {
     }
     if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
         result.linear_tiling_features |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        result.optimal_tiling_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
     }
     if format == F::R32G32_SFLOAT {
         result.buffer_features = vk::FormatFeatureFlags::VERTEX_BUFFER;
@@ -41,7 +44,12 @@ pub(crate) fn properties(
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
 ) -> Result<vk::ImageFormatProperties> {
-    let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
+    let optimal = tiling == vk::ImageTiling::OPTIMAL;
+    let mut supported = if optimal {
+        Usage::TRANSIENT_ATTACHMENT
+    } else {
+        Usage::TRANSFER_SRC | Usage::TRANSFER_DST
+    };
     if formats(format)
         .linear_tiling_features
         .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
@@ -50,7 +58,8 @@ pub(crate) fn properties(
     }
     if !FORMATS.contains(&format)
         || ty != vk::ImageType::TYPE_2D
-        || tiling != vk::ImageTiling::LINEAR
+        || !(tiling == vk::ImageTiling::LINEAR
+            || optimal && usage.contains(Usage::COLOR_ATTACHMENT))
         || !flags.is_empty()
         || usage.is_empty()
         || !supported.contains(usage)
@@ -68,12 +77,17 @@ pub(crate) fn properties(
         },
         max_mip_levels: 1,
         max_array_layers: 1,
-        sample_counts: vk::SampleCountFlags::TYPE_1,
+        sample_counts: if optimal && max_size >= 4 * ALIGNMENT {
+            vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+        } else {
+            vk::SampleCountFlags::TYPE_1
+        },
         max_resource_size: max_size,
     })
 }
 
 pub(crate) struct Binding {
+    pub(crate) samples: vk::SampleCountFlags,
     pub(crate) acquired: Option<std::sync::atomic::AtomicBool>,
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
@@ -82,8 +96,18 @@ pub(crate) struct Binding {
     pub(crate) stride: u64,
     pub(crate) format: F,
 }
+impl Binding {
+    pub(crate) fn range(&self) -> std::ops::Range<u64> {
+        let start = self.backing.offset;
+        // creation and binding proved that the entire padded data store fits
+        let bytes = self.stride * u64::from(self.size[1]) * u64::from(self.samples.as_raw());
+        start..start + bytes
+    }
+}
 
 pub(super) struct Image {
+    samples: vk::SampleCountFlags,
+    tiling: vk::ImageTiling,
     device: vk::Device,
     format: F,
     usage: Usage,
@@ -107,6 +131,8 @@ impl Image {
         allocation: Arc<Allocation>,
     ) -> Result<(Self, Arc<Binding>)> {
         let image = Self {
+            samples: vk::SampleCountFlags::TYPE_1,
+            tiling: vk::ImageTiling::LINEAR,
             device,
             format: frame.format,
             usage,
@@ -117,6 +143,7 @@ impl Image {
             bound: OnceLock::new(),
         };
         let binding = Arc::new(Binding {
+            samples: image.samples,
             acquired: Some(std::sync::atomic::AtomicBool::new(false)),
             usage,
             format: frame.format,
@@ -154,6 +181,7 @@ impl Image {
             return Err(INVALID);
         }
         Ok(Arc::new(Binding {
+            samples: self.samples,
             acquired: None,
             usage: self.usage,
             backing: Backing::bind(device, memory, offset, self.requirements())?,
@@ -188,7 +216,10 @@ unsafe extern "system" fn create_image(
             )
             || info.mip_levels != 1
             || info.array_layers != 1
-            || info.samples != vk::SampleCountFlags::TYPE_1
+            || !matches!(
+                info.samples,
+                vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+            )
         {
             return Err(UNSUPPORTED);
         }
@@ -201,6 +232,16 @@ unsafe extern "system" fn create_image(
                 g31_abi::BUFFER_TRANSFER,
             )
         }) {
+            return Err(BAD_FORMAT);
+        }
+        if info.tiling == vk::ImageTiling::OPTIMAL
+            && (info.initial_layout != Layout::UNDEFINED
+                || d.queue
+                    .backend
+                    .render
+                    .as_ref()
+                    .is_some_and(|r| graphics::table(r).is_none()))
+        {
             return Err(BAD_FORMAT);
         }
         let limits = properties(
@@ -216,14 +257,15 @@ unsafe extern "system" fn create_image(
             height,
             depth,
         } = info.extent;
-        if depth != 1
+        if !limits.sample_counts.contains(info.samples)
+            || depth != 1
             || !(1..=limits.max_extent.width).contains(&width)
             || !(1..=limits.max_extent.height).contains(&height)
         {
             return Err(BAD_FORMAT);
         }
         let stride = (u64::from(width) * 4).next_multiple_of(ALIGNMENT);
-        let bytes = stride * u64::from(height);
+        let bytes = stride * u64::from(height) * u64::from(info.samples.as_raw());
         if bytes > limits.max_resource_size {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
@@ -231,6 +273,8 @@ unsafe extern "system" fn create_image(
             out,
             alloc,
             Image {
+                samples: info.samples,
+                tiling: info.tiling,
                 device,
                 format: info.format,
                 usage: info.usage,
@@ -342,6 +386,7 @@ unsafe extern "system" fn layout(
         }
         if let (Some(sub), Ok(image)) = (sub.as_ref(), image.get())
             && image.device == device
+            && image.tiling == vk::ImageTiling::LINEAR
             && sub.aspect_mask == vk::ImageAspectFlags::COLOR
             && sub.array_layer == 0
             && sub.mip_level == 0
@@ -425,16 +470,17 @@ mod tests {
             for format in FORMATS {
                 let desc = info().format(format).initial_layout(Layout::PREINITIALIZED);
                 let supported = formats(format);
-                assert!(
-                    supported.buffer_features.is_empty()
-                        && supported.optimal_tiling_features.is_empty()
-                );
+                assert!(supported.buffer_features.is_empty());
                 let mut flags =
                     vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
                 if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
                     flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
                 }
                 assert!(supported.linear_tiling_features == flags);
+                assert!(
+                    supported.optimal_tiling_features
+                        == flags & vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                );
                 let limits = properties(
                     format,
                     desc.image_type,
@@ -513,6 +559,64 @@ mod tests {
                 api.destroy_image(image, None);
                 assert!(weak.upgrade().is_none());
                 api.free_memory(memory, None);
+            }
+            api.destroy_device(None);
+        }
+    }
+
+    #[test]
+    fn optimal_color_reserves_every_padded_plane_and_rejects_linear_queries() {
+        let api = device(4096);
+        let optimal = info()
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(Usage::COLOR_ATTACHMENT)
+            .samples(vk::SampleCountFlags::TYPE_4);
+        // SAFETY: the host fixture supplies every handle, without a device file.
+        unsafe {
+            for format in [F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM] {
+                for count in [vk::SampleCountFlags::TYPE_1, vk::SampleCountFlags::TYPE_4] {
+                    let desc = optimal.format(format).samples(count);
+                    let image = api.create_image(&desc, None).unwrap();
+                    let req = api.get_image_memory_requirements(image);
+                    let bytes = 128 * 3 * u64::from(count.as_raw());
+                    assert_eq!((req.size, req.alignment), (bytes, 64));
+                    let sub =
+                        vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
+                    let mut sentinel = vk::SubresourceLayout::default().row_pitch(0xa5a5);
+                    layout(api.handle(), image, &sub, &mut sentinel);
+                    assert_eq!(sentinel.row_pitch, 0xa5a5);
+                    let too_short = memory::fixture(bytes + 63);
+                    assert!(api.bind_image_memory(image, too_short, 64).is_err());
+                    api.free_memory(too_short, None);
+                    let exact = memory::fixture(bytes + 64);
+                    api.bind_image_memory(image, exact, 64).unwrap();
+                    let object = image.get().unwrap();
+                    let backing = object
+                        .binding(api.handle(), Usage::COLOR_ATTACHMENT)
+                        .unwrap();
+                    assert_eq!(backing.range(), 64..64 + bytes);
+                    assert!(backing.samples == count);
+                    assert!(object.binding(api.handle(), Usage::TRANSFER_SRC).is_err());
+                    api.destroy_image(image, None);
+                    api.free_memory(exact, None);
+                }
+            }
+            for unsupported in [
+                optimal.tiling(vk::ImageTiling::LINEAR),
+                optimal.samples(vk::SampleCountFlags::TYPE_2),
+                optimal.samples(vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4),
+                optimal.samples(vk::SampleCountFlags::TYPE_8),
+                optimal.format(F::R8G8B8A8_UINT),
+                optimal.initial_layout(Layout::PREINITIALIZED),
+                optimal.usage(Usage::TRANSIENT_ATTACHMENT),
+                optimal.usage(Usage::STORAGE | Usage::COLOR_ATTACHMENT),
+                optimal.extent(vk::Extent3D {
+                    width: 17,
+                    height: 9,
+                    depth: 1,
+                }),
+            ] {
+                assert!(api.create_image(&unsupported, None).is_err());
             }
             api.destroy_device(None);
         }

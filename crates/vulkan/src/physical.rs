@@ -249,7 +249,10 @@ unsafe extern "system" fn properties(
         l.max_viewports = 1;
         l.max_viewport_dimensions = [l.max_image_dimension2_d; 2];
         l.viewport_bounds_range = [0., l.max_image_dimension2_d as f32];
-        l.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
+        l.framebuffer_color_sample_counts =
+            vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
+        l.standard_sample_locations = vk::TRUE;
+        l.max_sample_mask_words = 1;
     }
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
@@ -267,6 +270,7 @@ unsafe extern "system" fn format_properties(
             let mut v = super::device::image::formats(format);
             if !dev.graphics() {
                 v.linear_tiling_features &= !vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                v.optimal_tiling_features = vk::FormatFeatureFlags::empty();
                 v.buffer_features = vk::FormatFeatureFlags::empty();
             }
             v

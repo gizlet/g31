@@ -320,7 +320,14 @@ fn loader_vk04_submit() {
             c"vkGetPhysicalDeviceFormatProperties2",
             PFN_vkGetPhysicalDeviceFormatProperties2
         )(physical, vk::Format::R8G8B8A8_UNORM, &mut format);
-        assert!(format.format_properties.optimal_tiling_features.is_empty());
+        assert!(
+            format.format_properties.optimal_tiling_features
+                == vk::FormatFeatureFlags::COLOR_ATTACHMENT
+        );
+        assert!(
+            props.limits.framebuffer_color_sample_counts
+                == vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+        );
         assert!(
             format.format_properties.linear_tiling_features.contains(
                 vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST
@@ -332,6 +339,28 @@ fn loader_vk04_submit() {
                 .contains(vk::FormatFeatureFlags2::TRANSFER_DST)
         );
         assert!(props3.buffer_features.is_empty());
+        assert!(props3.optimal_tiling_features == vk::FormatFeatureFlags2::COLOR_ATTACHMENT);
+        let inspect = symbol!(
+            c"vkGetPhysicalDeviceImageFormatProperties2",
+            PFN_vkGetPhysicalDeviceImageFormatProperties2
+        );
+        for (tiling, expected) in [
+            (
+                vk::ImageTiling::OPTIMAL,
+                vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4,
+            ),
+            (vk::ImageTiling::LINEAR, vk::SampleCountFlags::TYPE_1),
+        ] {
+            let input = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(vk::Format::B8G8R8A8_UNORM)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(tiling)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+            let mut out = vk::ImageFormatProperties2::default();
+            assert_eq!(inspect(physical, &input, &mut out), vk::Result::SUCCESS);
+            assert!(out.image_format_properties.sample_counts == expected);
+            assert_eq!(out.image_format_properties.max_mip_levels, 1);
+        }
         let bad_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(vk::Format::R8G8B8A8_UNORM)
             .ty(vk::ImageType::TYPE_2D)

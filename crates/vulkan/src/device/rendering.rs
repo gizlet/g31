@@ -1,11 +1,11 @@
-//! A single full-size, single-sample UNORM target on the diagnostic queue.
+//! One full-size UNORM color target, optionally resolved from four samples.
 //! Render-pass objects and dynamic rendering share the same layout and load
 //! contract. A recorded command pins its image only at queue admission.
 use super::*;
 use std::sync::Weak;
 use vk::{
     AttachmentLoadOp as Load, AttachmentStoreOp as Store, Format as F, ImageLayout as L,
-    ImageUsageFlags as U,
+    ImageUsageFlags as U, SampleCountFlags as Samples,
 };
 
 mod pass;
@@ -29,8 +29,48 @@ fn attachment_layout(layout: L, sync2: bool) -> Result {
 }
 
 fn load_store(load: Load, store: Store) -> Result {
-    if !matches!(load, Load::CLEAR | Load::LOAD) || store != Store::STORE {
+    // STORE_OP_DONT_CARE permits retaining the contents. Keep every sample
+    // until after the resolve, even if the application discards the source.
+    if !matches!(load, Load::CLEAR | Load::LOAD | Load::DONT_CARE)
+        || !matches!(store, Store::STORE | Store::DONT_CARE)
+    {
         return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+fn initial_color(
+    load: Load,
+    value: impl FnOnce() -> Result<vk::ClearValue>,
+) -> Result<Option<u32>> {
+    match load {
+        Load::LOAD => Ok(None),
+        Load::CLEAR => Ok(Some(clear_word(value()?)?)),
+        // Full-surface passes may discard every old texel. A deterministic
+        // clear avoids reading uninitialized samples in a partial draw.
+        Load::DONT_CARE => Ok(Some(0)),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+fn resolve_pair(src: &image::Binding, dst: &image::Binding) -> Result {
+    if src.samples != Samples::TYPE_4
+        || dst.samples != Samples::TYPE_1
+        || src.format != dst.format
+        || src.size != dst.size
+        || !src.usage.contains(U::COLOR_ATTACHMENT)
+        || !dst.usage.contains(U::COLOR_ATTACHMENT)
+    {
+        return Err(INVALID);
+    }
+    // Distinct VkImages can still address overlapping suballocations.
+    // Check the last sample and all row padding, in allocation coordinates.
+    if Arc::ptr_eq(&src.backing.memory, &dst.backing.memory) {
+        let a = src.range();
+        let b = dst.range();
+        if a.start < b.end && b.start < a.end {
+            return Err(INVALID);
+        }
     }
     Ok(())
 }
@@ -141,8 +181,8 @@ unsafe extern "system" fn create_view(
 
 pub(super) struct Framebuffer {
     device: vk::Device,
-    format: F,
-    view: Weak<View>,
+    // Indexed by VkAttachmentReference::attachment, independent of role.
+    views: Vec<Weak<View>>,
 }
 impl Object for vk::Framebuffer {
     type Data = Arc<Framebuffer>;
@@ -162,29 +202,27 @@ unsafe extern "system" fn create_framebuffer(
         }
         if !info.flags.is_empty()
             || !info.p_next.is_null()
-            || info.attachment_count != 1
+            || !(1..=2).contains(&info.attachment_count)
             || info.layers != 1
         {
             return Err(UNSUPPORTED);
         }
         let pass = info.render_pass.get()?;
-        let view = items(info.p_attachments, 1)?[0].get()?;
-        let target = view.binding(d)?;
-        pass.check(d, &target)?;
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(info.attachment_count as usize)
+            .map_err(|_| OOM)?;
+        for view in items(info.p_attachments, info.attachment_count)? {
+            views.push(Arc::downgrade(view.get()?));
+        }
+        let fb = Framebuffer { device: d, views };
+        let (target, _) = pass.attachments(d, &fb)?;
         if [info.width, info.height] != target.size {
             return Err(UNSUPPORTED);
         }
         // The compatible render pass supplied at begin need not be the
         // original object used to create this framebuffer.
-        create(
-            out,
-            alloc,
-            Arc::new(Framebuffer {
-                device: d,
-                format: target.format,
-                view: Arc::downgrade(view),
-            }),
-        )
+        create(out, alloc, Arc::new(fb))
     })
 }
 
@@ -193,7 +231,15 @@ pub(super) unsafe fn pass_format(d: vk::Device, pass: vk::RenderPass) -> Result<
     if pass.device != d {
         return Err(INVALID);
     }
-    Ok(pass.format)
+    Ok(pass.color.description.format)
+}
+
+pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result<Samples> {
+    let pass = unsafe { pass.get()? };
+    if pass.device != d {
+        return Err(INVALID);
+    }
+    Ok(pass.color.description.samples)
 }
 
 #[derive(Clone)]
@@ -221,6 +267,15 @@ pub(super) struct Scope {
     initial: Option<L>,
     active: L,
     references: Target,
+    resolve: Option<Resolve>,
+}
+
+struct Resolve {
+    image: Arc<image::Binding>,
+    references: Target,
+    initial: Option<L>,
+    active: L,
+    final_layout: Option<L>,
 }
 
 impl Scope {
@@ -234,9 +289,28 @@ impl Scope {
                 self.initial,
                 (!self.dynamic).then_some(self.active),
             )
-            .map_err(error)
+            .map_err(error)?;
+        if let Some(r) = &self.resolve {
+            stream
+                .image_layout(&r.image, r.initial, (!self.dynamic).then_some(r.active))
+                .map_err(error)?;
+        }
+        Ok(())
     }
     pub fn end(&self, stream: &queue::Buffer) -> Result {
+        if let Some(r) = &self.resolve {
+            // command::end_render already emitted finish(), including the
+            // deferred load-op clear of an otherwise empty render pass.
+            stream
+                .graphics(graphics::Recorded::resolve_color(
+                    self.capture(),
+                    r.references.clone(),
+                ))
+                .map_err(error)?;
+            stream
+                .image_layout(&r.image, Some(r.active), r.final_layout)
+                .map_err(error)?;
+        }
         stream
             .image_layout(&self.target, Some(self.active), self.final_layout)
             .map_err(error)
@@ -281,7 +355,7 @@ unsafe fn dynamic_scope(
     if a.s_type != vk::StructureType::RENDERING_ATTACHMENT_INFO {
         return Err(INVALID);
     }
-    if !a.p_next.is_null() || !a.resolve_mode.is_empty() {
+    if !a.p_next.is_null() {
         return Err(UNSUPPORTED);
     }
     attachment_layout(a.image_layout, device.synchronization2)?;
@@ -289,9 +363,31 @@ unsafe fn dynamic_scope(
     let view = unsafe { a.image_view.get()? };
     let target = view.binding(cmd.device)?;
     full_area(info.render_area, &target)?;
-    let clear = (a.load_op == Load::CLEAR)
-        .then(|| clear_word(a.clear_value))
-        .transpose()?;
+    if !matches!(target.samples, Samples::TYPE_1 | Samples::TYPE_4) {
+        return Err(UNSUPPORTED);
+    }
+    let resolve = match a.resolve_mode {
+        // The resolve view and layout are ignored for NONE.
+        vk::ResolveModeFlags::NONE => None,
+        vk::ResolveModeFlags::AVERAGE => {
+            attachment_layout(a.resolve_image_layout, device.synchronization2)?;
+            let view = unsafe { a.resolve_image_view.get()? };
+            let image = view.binding(cmd.device)?;
+            resolve_pair(&target, &image)?;
+            Some(Resolve {
+                image,
+                references: Target {
+                    view: Arc::downgrade(view),
+                    traditional: None,
+                },
+                initial: Some(a.resolve_image_layout),
+                active: a.resolve_image_layout,
+                final_layout: None,
+            })
+        }
+        _ => return Err(UNSUPPORTED),
+    };
+    let clear = initial_color(a.load_op, || Ok(a.clear_value))?;
     Ok(Scope {
         target,
         clear,
@@ -303,6 +399,7 @@ unsafe fn dynamic_scope(
             view: Arc::downgrade(view),
             traditional: None,
         },
+        resolve,
     })
 }
 

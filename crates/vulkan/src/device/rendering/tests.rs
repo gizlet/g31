@@ -1,6 +1,7 @@
 //! No render device. Exercise the public handle and command APIs, and
 //! inspect captured state without ever sending a graphics job to hardware.
 use super::*;
+mod msaa;
 
 const SIZE: vk::Extent2D = vk::Extent2D {
     width: 17,
@@ -289,8 +290,8 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_reject_partial_areas() {
             assert!(scope.capture().resolve().is_ok() && dynamic.capture().resolve().is_ok());
             for invalid in [
                 app.dynamic().image_layout(L::TRANSFER_SRC_OPTIMAL),
-                app.dynamic().load_op(Load::DONT_CARE),
-                app.dynamic().store_op(Store::DONT_CARE),
+                app.dynamic().load_op(Load::from_raw(-1)),
+                app.dynamic().store_op(Store::from_raw(-1)),
                 app.dynamic().resolve_mode(vk::ResolveModeFlags::AVERAGE),
             ] {
                 let colors = [invalid];
@@ -460,7 +461,7 @@ fn feature_flags_pairing_and_ended_object_lifetimes_are_enforced() {
         assert!(
             create_pass(
                 api,
-                attachment(RGBA).samples(vk::SampleCountFlags::TYPE_4),
+                attachment(RGBA).samples(vk::SampleCountFlags::TYPE_2),
                 L::GENERAL
             )
             .is_err()

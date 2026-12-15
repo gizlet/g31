@@ -32,6 +32,8 @@ pub const COMPUTE_1D: u64 = 1 << 18;
 /// Appends synchronous packed framebuffer readback to the GL table.
 pub const GL_PIXEL_TRANSFER: u64 = 1 << 19;
 pub const GL_FRAME_BLIT: u64 = 1 << 20;
+/// The graphics table has the four-sample draw and resolve tail.
+pub const GRAPHICS_MSAA4: u64 = 1 << 21;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -118,8 +120,21 @@ pub struct Graphics {
     ) -> Handle,
     pub destroy: unsafe extern "C" fn(Handle),
     pub submit: unsafe extern "C" fn(Handle, Handle, *const GraphicsDraw) -> Handle,
+    pub submit4: unsafe extern "C" fn(Handle, Handle, *const GraphicsDraw, u32, u32) -> Handle,
+    pub resolve4:
+        unsafe extern "C" fn(Handle, *const GraphicsTarget, *const GraphicsTarget) -> Handle,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsTarget {
+    pub target: Handle,
+    pub target_offset: u64,
+    pub row_pitch: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: u32,
+}
 /// All offsets and strides are in bytes. The optional clear value is a
 /// borrowed, logical RGBA8 value. NULL requests a load of the previous color.
 #[repr(C)]
@@ -284,7 +299,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Api, transfer_buffer), 144);
         assert_eq!(std::mem::offset_of!(Api, graphics), 152);
         assert_eq!(API_BYTES, 160);
-        assert_eq!(size_of::<Graphics>(), 24);
+        assert_eq!(std::mem::offset_of!(Graphics, submit4), 24);
+        assert_eq!(std::mem::offset_of!(Graphics, resolve4), 32);
+        assert_eq!(size_of::<Graphics>(), 40);
+        assert_eq!(size_of::<GraphicsTarget>(), 32);
+        assert_eq!(std::mem::offset_of!(GraphicsTarget, row_pitch), 16);
         assert_eq!(size_of::<GraphicsDraw>(), 64);
         assert_eq!(std::mem::offset_of!(GraphicsDraw, target), 24);
         assert_eq!(std::mem::offset_of!(GraphicsDraw, clear), 56);
