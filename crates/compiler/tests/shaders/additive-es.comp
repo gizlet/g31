@@ -1,0 +1,12 @@
+#version 310 es
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(location = 0) uniform highp uint a;
+layout(location = 1) uniform highp uint b;
+layout(location = 2) uniform highp uint c;
+layout(std430, binding = 0) writeonly buffer Result {
+    highp uint word;
+} result;
+void main() {
+    highp uint product = a * b;
+    result.word = product + c;
+}

@@ -394,3 +394,97 @@ fn every_spirv_truncation_and_extreme_word_is_bounded() {
         }
     }
 }
+
+const ADDITIVE_ES: &str = include_str!("shaders/additive-es.comp");
+const FUSED_ES: &str = include_str!("shaders/fused-es.comp");
+
+#[test]
+fn es_compute_reflection_and_wire_result() {
+    use glsl::compile_compute;
+    let additive = compile_compute(ADDITIVE_ES).unwrap();
+    assert_eq!(
+        (
+            additive.version,
+            additive.block,
+            additive.member,
+            additive.binding
+        ),
+        (310, "Result", "word", 0)
+    );
+    assert_eq!(additive.uniforms.len(), 3);
+    assert_eq!(
+        additive.uniforms[2],
+        glsl::Uniform {
+            name: "c",
+            location: 2,
+            ty: U32
+        }
+    );
+    assert_eq!(run(&additive.kernel, &[91, 37, 12]), 3379);
+    assert_eq!(additive.kernel.code(), probe_kernel().unwrap().code());
+    let es = compile_compute(FUSED_ES).unwrap();
+    let vk = spirv::compile_spirv(FUSED, "main", &[]).unwrap();
+    assert_eq!(
+        (es.version, es.block, es.member, es.binding),
+        (320, "Output", "value", 1)
+    );
+    assert_eq!(es.kernel.code(), vk.kernel.code());
+    assert_eq!(
+        run(&es.kernel, &[1.5f32, -2.0, 4.0].map(f32::to_bits)),
+        1.0f32.to_bits()
+    );
+}
+
+#[test]
+fn es_literals_precedence_comments_and_rounding() {
+    let expression = |source: &str| {
+        let s = ADDITIVE_ES.replace("product + c", source);
+        let program = glsl::compile_compute(&s).unwrap();
+        run(&program.kernel, &[11, 3, 2])
+    };
+    assert_eq!(expression("a - b - c"), 6);
+    assert_eq!(expression("a - b * c + 15u"), 20);
+    assert_eq!(expression("(a - b) * /* comment */ c + 15u"), 31);
+    assert_eq!(expression("product // next\n + c - 40u"), u32::MAX - 4);
+    let negative = FUSED_ES.replace("fma(x, y, z)", "x * -0.0");
+    assert_eq!(
+        run(
+            &glsl::compile_compute(&negative).unwrap().kernel,
+            &[1f32.to_bits()]
+        ),
+        (-0.0f32).to_bits()
+    );
+}
+
+#[test]
+fn es_rejects_invalid_layout_precision_and_syntax() {
+    use glsl::compile_compute;
+    for (before, after, line) in [
+        ("310", "300", 1),
+        ("local_size_y = 1", "local_size_y = 4", 2),
+        ("uniform highp", "uniform mediump", 3),
+        ("location = 1", "location = 0", 4),
+        ("binding = 0", "binding = 0, packed", 6),
+        ("highp uint word", "highp float word", 11),
+        ("a * b", "a * mystery", 10),
+        ("product + c", "product + 1.5", 11),
+        ("product + c", "product + 040u", 11),
+        ("product + c", "product + 4294967296u", 11),
+        ("product + c", "product + /*", 11),
+        ("result.word", "result.other", 11),
+        ("product + c", "product ++ c", 11),
+        ("product + c", "product + c; result.word = 0u", 11),
+    ] {
+        let err = compile_compute(&ADDITIVE_ES.replace(before, after)).unwrap_err();
+        assert_eq!(err.line, line, "{before} -> {after}: {err}");
+    }
+    assert!(compile_compute(&FUSED_ES.replace("320", "310")).is_err());
+    for input in [ADDITIVE_ES, FUSED_ES] {
+        for (i, _) in input.trim_end().char_indices() {
+            assert!(compile_compute(&input[..i]).is_err());
+        }
+    }
+    let deep = format!("{}c{}", "(".repeat(65), ")".repeat(65));
+    assert!(compile_compute(&ADDITIVE_ES.replace("product + c", &deep)).is_err());
+    assert!(compile_compute(&" ".repeat(128 * 1024 + 1)).is_err());
+}

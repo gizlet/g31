@@ -16,3 +16,14 @@ The first module exercises SPIR-V 1.3, wrapping unsigned arithmetic
 and SpecId 3. The second uses SPIR-V 1.6, entry-point interface IDs
 and GLSL.std.450 Fma. Both write a single word to set 0, binding 0.
 Tests mutate the modules in memory and never submit malformed data.
+
+The `-es.comp` fixtures use the OpenGL ES dialect with explicit uniform
+locations. These sources were also independently checked by glslang and
+the SPIR-V validator. The OpenGL binaries are transient reference output.
+
+```console
+glslang -g0 -G -o additive-es.spv additive-es.comp
+spirv-val --target-env opengl4.5 additive-es.spv
+glslang -g0 -G -o fused-es.spv fused-es.comp
+spirv-val --target-env opengl4.5 fused-es.spv
+```
