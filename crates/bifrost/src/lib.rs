@@ -6,7 +6,9 @@
 use std::fmt;
 
 mod decode;
+mod tile;
 pub use decode::{ClearRgba8, WriteJob};
+pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -200,8 +202,8 @@ pub fn encode_clear_rgba8(
     double(fbd, 16, job_gpu + 256);
     word(fbd, 32, x | y << 16);
     word(fbd, 40, x | y << 16);
-    // 1 KiB color tile, 256 pixels, tie-break -180 IN / 0 OUT, 1 sample.
-    word(fbd, 44, (1 << 24) | (8 << 9) | (2 << 6));
+    let layout = TileLayout::select(&[4], Samples::One)?;
+    word(fbd, 44, layout.fb_word(1, Samples::One));
     word(fbd, 48, 1 << 16); // D24 internal, depth and stencil writes disabled.
     // No draws, so no tiler context or frame shaders.
 
@@ -216,8 +218,6 @@ pub fn encode_clear_rgba8(
     for lane in rt[48..].as_chunks_mut::<4>().0 {
         lane.copy_from_slice(&rgba);
     }
-    // The single sample and the reference origin at index 32 are centered.
-    word(&mut bytes, 256, 0x0080_0080);
-    word(&mut bytes, 384, 0x0080_0080);
+    bytes[256..].copy_from_slice(&Samples::One.locations());
     Ok(bytes)
 }
