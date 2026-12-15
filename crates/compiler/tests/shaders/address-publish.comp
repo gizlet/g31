@@ -1,0 +1,25 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source {
+    uint value[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Destination {
+    uint value[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Table {
+    layout(offset = 0) Source src;
+    layout(offset = 8) Destination dst;
+};
+
+layout(local_size_x = 1) in;
+layout(push_constant, std430) uniform Params {
+    layout(offset = 0) Table table;
+    layout(offset = 8) Source src;
+    layout(offset = 16) Destination dst;
+} p;
+
+void main() {
+    p.table.src = p.src;
+    p.table.dst = p.dst;
+}

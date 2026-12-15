@@ -2,6 +2,7 @@
 //! evaluates one expression and stores one 32-bit word per invocation.
 //! Floating-point and integer source types are never implicitly converted.
 #![forbid(unsafe_code)]
+pub mod address;
 pub mod geometry;
 pub mod glsl;
 pub mod polygon;

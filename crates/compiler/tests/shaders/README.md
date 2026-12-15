@@ -190,6 +190,41 @@ spirv-val --target-env vulkan1.2 uniform-vk-mixed.spv
 spirv-val --target-env vulkan1.2 uniform-vk-float.spv
 ```
 
+## Vulkan buffer device addresses
+
+These compute shaders use `GL_EXT_buffer_reference` with the
+`PhysicalStorageBuffer64 GLSL450` memory model. The source and destination
+arrays carry 4-byte aligned uint elements. The pointer table carries two
+8-byte aligned addresses. The publish shader writes both addresses in a
+single invocation. The direct and indirect shaders store one wrapping
+multiply-add per global X invocation, using addresses from the push
+constants and the GPU-written table respectively.
+
+| Shader | Push offsets in bytes | Local size |
+| --- | --- | --- |
+| `address-publish` | table 0, source 8, destination 16 | 1 × 1 × 1 |
+| `address-direct` | source 0, destination 8, factor 16, bias 20 | 7 × 1 × 1 |
+| `address-indirect` | table 0, factor 8, bias 12 | 7 × 1 × 1 |
+
+Use glslang 16.7.0 and SPIRV-Tools 1.4.363.0 from this directory.
+The `-raw` variants retain debug names, local variables and redundant
+push reads. Both variants target SPIR-V 1.5.
+
+```console
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-publish.spv address-publish.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-direct.spv address-direct.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-indirect.spv address-indirect.comp
+glslang -V --target-env vulkan1.2 -o address-publish-raw.spv address-publish.comp
+glslang -V --target-env vulkan1.2 -o address-direct-raw.spv address-direct.comp
+glslang -V --target-env vulkan1.2 -o address-indirect-raw.spv address-indirect.comp
+spirv-val --target-env vulkan1.2 address-publish.spv
+spirv-val --target-env vulkan1.2 address-direct.spv
+spirv-val --target-env vulkan1.2 address-indirect.spv
+spirv-val --target-env vulkan1.2 address-publish-raw.spv
+spirv-val --target-env vulkan1.2 address-direct-raw.spv
+spirv-val --target-env vulkan1.2 address-indirect-raw.spv
+```
+
 ## Indexed GLSL ES compute
 
 These std430 shaders store exactly one 32-bit word at each global X
