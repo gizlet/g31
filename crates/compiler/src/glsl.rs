@@ -113,7 +113,7 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             } else if b.get(end) == Some(&b'u') {
                 end += 1;
             }
-        } else if !b"#(){}=,;+*-.".contains(&c) || b.starts_with(b"--") || b.starts_with(b"++") {
+        } else if !b"#(){}[]=,;+*-.".contains(&c) || b.starts_with(b"--") || b.starts_with(b"++") {
             return Err(error(line, "unsupported token"));
         }
         if end > 128 {

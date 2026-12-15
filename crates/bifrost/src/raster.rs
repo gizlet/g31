@@ -6,6 +6,9 @@ use crate::{
     triangle::{GEOMETRY_BYTES, VS_PUSH},
     word,
 };
+// In addition to primitive-level trivial reject, partially crossing
+// triangles require per-fragment near/far discard. Fix both depth ranges.
+pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
@@ -224,7 +227,7 @@ impl RasterState {
         word(
             b,
             544,
-            0xffff | (test.compare as u32) << 24 | u32::from(test.write) << 27,
+            CLIP_DEPTH | 0xffff | (test.compare as u32) << 24 | u32::from(test.write) << 27,
         );
         if let Some(s) = self.stencil {
             word(b, 548, (u32::from(s.write_mask) * 0x101) | (1 << 16));

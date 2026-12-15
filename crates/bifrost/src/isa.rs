@@ -244,6 +244,9 @@ pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
 pub enum GraphicsOp {
     Attribute,
     Interpolate,
+    /// A smooth vec4 of clip distances read before regular varyings.
+    InterpolateClip(u8),
+    DiscardNegative(u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
     /// Read the second view of the same D24S8 surface into r4..7.
@@ -275,7 +278,7 @@ impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
             Self::Attribute | Self::VaryingAddress(_) => 2,
-            Self::Interpolate => 1,
+            Self::Interpolate | Self::InterpolateClip(_) => 1,
             Self::Sample2D | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
             Self::StoreVarying => 6,
@@ -313,6 +316,30 @@ impl GraphicsOp {
             // Center-sampled, vec4 f32, LD_VAR_IMM index 0. The offset
             // operand is unused for center mode. Supply FAU zero.
             Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),
+            InterpolateClip(slot) => {
+                if slot >= 3 {
+                    return Err(Error::InvalidTarget);
+                }
+                clause(
+                    34 << 25,
+                    FMA_NOP,
+                    0x50304 | u32::from(slot) << 3,
+                    header | (8 << 18),
+                )
+            }
+            DiscardNegative(lane) => {
+                if lane >= 4 {
+                    return Err(Error::InvalidRegister);
+                }
+                // DISCARD.f32 LT, no widening, src0 = r8+lane, src1 = FAU zero.
+                // This tuple has no logical message but must be isolated.
+                clause(
+                    (32 << 25) | (u128::from(8 + lane) << 20),
+                    FMA_NOP,
+                    0xc8ca0,
+                    header,
+                )
+            }
             Sample2D => clause((8 << 20) | (9 << 25) | (8 << 31), FMA_NOP, 0x58008, header),
             SampleDepth => clause(
                 (8 << 20) | (9 << 25) | (8 << 31),

@@ -213,7 +213,7 @@ mod tests {
         );
         assert_eq!(
             u32::from_le_bytes(b[544..548].try_into().unwrap()),
-            0x0f00_ffff
+            0x3f18_ffff
         );
     }
 

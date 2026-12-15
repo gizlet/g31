@@ -1,6 +1,7 @@
 //! A linked vertex/tiler submission and a separate dependent fragment
 //! submission. A draw instance owns all writable state including its heap.
 pub(super) mod batch;
+mod clip;
 pub(super) mod input;
 mod mixed;
 pub(super) mod pass;
@@ -163,13 +164,22 @@ fn batch_graph(
                 if at == 0 { entry } else { code_bytes - entry },
             )
         };
-        let smooth = program.is_some_and(|p| p.varying().is_some());
-        let table = if smooth {
+        let streams = program.map_or(0, Program::interpolator_count);
+        let smooth = streams > 0;
+        if streams > 3
+            || (ptr(g, 456) >> 48) as usize != streams + 1
+            || (ptr(g, 520) >> 48) as usize != streams
+        {
+            return Err(invalid("shader varying interface mismatch"));
+        }
+        let table = if program.is_some_and(|p| p.clip_distance_mask() != 0) {
+            triangle::CLIP_BUFFERS
+        } else if smooth {
             triangle::VARYING_BUFFERS
         } else {
             800
         };
-        let table_range = geo(table as u64, if smooth { 48 } else { 32 });
+        let table_range = geo(table as u64, 16 * (streams + 2) as u64);
         let push = |linked: usize, old: u64| {
             if program.is_some() {
                 geo(linked as u64, 256)
@@ -266,7 +276,7 @@ fn batch_graph(
             (128, geo(768, 32)),
             (136, geo(832, 8)),
             (144, table_range),
-            (152, geo(840, if smooth { 16 } else { 8 })),
+            (152, geo(840, 8 * (streams + 1) as u64)),
             (176, storage),
         ] {
             first.reference(vertex, target, ptr(g, field));
@@ -298,18 +308,24 @@ fn batch_graph(
             second.indirect(arena, fs_push);
         }
         if smooth {
-            let data = geo(triangle::VARYING_DATA as u64, 48);
-            let attribute = geo(848, 8);
-            let va = ptr(g, table + 16);
-            if va & 63 != 1 {
-                return Err(invalid("invalid smooth varying buffer type"));
-            }
+            let attribute = geo(848, 8 * streams as u64);
             first.reference(tiler, table_range, ptr(g, 400));
             first.reference(tiler, attribute, ptr(g, 408));
-            first.reference(table_range, data, va & !63);
             second.indirect(arena, table_range);
             second.indirect(arena, attribute);
-            second.reference(table_range, data, va & !63);
+            for index in 0..streams {
+                let data = geo((triangle::VARYING_DATA + 64 * index) as u64, 48);
+                let offset = table + 16 * (index + 1);
+                let va = ptr(g, offset);
+                if va & 63 != 1
+                    || ptr(g, offset + 8) != (48 << 32 | 16)
+                    || ptr(g, 848 + 8 * index) != ((191 << 22) | (index + 1) as u64)
+                {
+                    return Err(invalid("invalid interpolation stream"));
+                }
+                first.reference(table_range, data, va & !63);
+                second.reference(table_range, data, va & !63);
+            }
             second.reference(table_range, positions, ptr(g, table) & !63);
         } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
             return Err(invalid("unexpected fragment varying pointer"));
@@ -364,7 +380,7 @@ impl Device {
             target: dst.gpu_va(),
         };
         let fixed;
-        let image = if let Some((program, values)) = linked {
+        let mut image = if let Some((program, values)) = linked {
             let vs = program
                 .push(ShaderStage::Vertex, draw.size, values)
                 .map_err(io::Error::other)?;
@@ -394,6 +410,13 @@ impl Device {
                 code: fixed.as_slice(),
             }
         };
+        if let Some((p, _)) = linked
+            && p.clip_distance_mask() != 0
+        {
+            image
+                .bind_clip_streams(addresses.geometry, p.interpolator_count())
+                .map_err(io::Error::other)?;
+        }
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let (space, first, second) = graph(mappings, &image, output_bytes, linked.map(|x| x.0))?;
         let vt = space.check(&first).map_err(io::Error::other)?;

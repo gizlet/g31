@@ -36,6 +36,7 @@ pub struct Program {
     sampler: Option<String>,
     uv: Option<String>,
     depth_restore: bool,
+    clip_mask: u8,
 }
 
 impl Program {
@@ -76,6 +77,12 @@ impl Program {
     }
     pub fn restores_depth(&self) -> bool {
         self.depth_restore
+    }
+    pub fn clip_distance_mask(&self) -> u8 {
+        self.clip_mask
+    }
+    pub fn interpolator_count(&self) -> usize {
+        usize::from(self.varying.is_some()) + (self.clip_mask.count_ones() as usize).div_ceil(4)
     }
 
     /// Return stage-local push words, padded to complete FAU register
@@ -249,7 +256,7 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn stage(&mut self, write_varying: bool) -> Result<()> {
+    fn stage(&mut self, write_varying: bool, clip: u8) -> Result<()> {
         match self.shader.stage {
             Stage::Vertex => {
                 if live_inputs(self.shader, write_varying) & 15 != 0 {
@@ -263,6 +270,28 @@ impl Emitter<'_> {
                     )?;
                     self.emit(Op::VaryingAddress(1))?;
                     self.emit(Op::StoreVarying)?;
+                }
+                // Densely pack only enabled distances. A full precision
+                // varying stores four distances in ascending plane order.
+                let mut slot = 1 + u8::from(write_varying);
+                let mut group = Value {
+                    idx: [0; 16],
+                    len: 0,
+                };
+                for plane in 0..8 {
+                    if clip & (1 << plane) == 0 {
+                        continue;
+                    }
+                    group.idx[group.len] =
+                        self.shader.clip[plane].ok_or(error(1, "missing clip output"))?;
+                    group.len += 1;
+                    if group.len == 4 || plane == 7 - clip.leading_zeros() as usize {
+                        self.pack_vector(group)?;
+                        self.emit(Op::VaryingAddress(slot))?;
+                        self.emit(Op::StoreVarying)?;
+                        group.len = 0;
+                        slot += 1;
+                    }
                 }
                 self.pack_vector(self.shader.main)?;
                 if self.shader.nodes[self.shader.main.idx[3]]
@@ -299,6 +328,16 @@ impl Emitter<'_> {
                 self.emit(Op::StoreVarying)?;
             }
             Stage::Fragment => {
+                let mut count = clip.count_ones() as u8;
+                let mut slot = u8::from(write_varying);
+                while count > 0 {
+                    self.emit(Op::InterpolateClip(slot))?;
+                    for lane in 0..count.min(4) {
+                        self.emit(Op::DiscardNegative(lane))?;
+                    }
+                    count = count.saturating_sub(4);
+                    slot += 1;
+                }
                 if write_varying {
                     self.emit(Op::Interpolate)?;
                 }
@@ -325,6 +364,11 @@ impl Emitter<'_> {
 
 fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
     let mut live = [false; super::MAX_NODES];
+    // Plane enables may change between draws. Keep one uniform layout
+    // across enabled masks even when a uniform is used by clips only.
+    for &root in shader.clip.iter().flatten() {
+        live[root] = true;
+    }
     for root in [
         Some(shader.main),
         shader.varying.filter(|_| include_varying),
@@ -356,6 +400,7 @@ fn build(
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
     varying: bool,
+    clip: u8,
     code: &mut Vec<u8>,
 ) -> Result<Vec<Push>> {
     let oom = |_| error(1, "out of memory");
@@ -410,7 +455,7 @@ fn build(
     };
     emitter.assigned.resize(shader.nodes.len(), 0);
     emitter.refs.resize(shader.nodes.len(), 0);
-    emitter.stage(varying)?;
+    emitter.stage(varying, clip)?;
     let ops = &emitter.instructions;
     code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
@@ -425,11 +470,24 @@ fn build(
 }
 
 pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
+    link_with_clip_distances(vertex, fragment, 0)
+}
+
+/// Build a draw variant. The mask is the GL_CLIP_DISTANCEi enable state,
+/// independent of which expressions the vertex shader declares.
+pub fn link_with_clip_distances(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+) -> Result<Program> {
     if (vertex.stage, fragment.stage) != (Stage::Vertex, Stage::Fragment) {
         return Err(error(1, "expected vertex and fragment stages"));
     }
     if vertex.language != fragment.language {
         return Err(error(1, "language version mismatch"));
+    }
+    if mask & !vertex.clip_outputs() != 0 {
+        return Err(error(1, "enabled clip distance has no vertex output"));
     }
     for declared in &vertex.uniforms {
         if Some(declared.name) == fragment.sampler {
@@ -463,6 +521,7 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         &mut uniforms,
         &mut words,
         varying.is_some(),
+        mask,
         &mut code,
     )?;
     let fragment_entry = code.len();
@@ -471,11 +530,13 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         &mut uniforms,
         &mut words,
         varying.is_some(),
+        mask,
         &mut code,
     )?;
     Ok(Program {
         code,
         depth_restore: false,
+        clip_mask: mask,
         fragment_entry,
         uniforms,
         words,

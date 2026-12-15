@@ -143,6 +143,11 @@ impl<'a> Plan<'a> {
                     self.order,
                 )
                 .map_err(io::Error::other)?;
+            if item.program.clip_distance_mask() != 0 {
+                instance
+                    .bind_clip_streams(geometry, item.program.interpolator_count())
+                    .map_err(io::Error::other)?;
+            }
             if item.program.uv_attribute().is_some() != self.states[i].uv.is_some() {
                 return Err(invalid("UV binding and shader do not match"));
             }
@@ -579,6 +584,53 @@ mod tests {
             assert!(check_overlap(bgra.as_flattened(), reverse, StoreOrder::Bgra).is_err());
             image[9 * 64 + 9] = INPUT.clear;
             assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
+        }
+    }
+
+    #[test]
+    fn clip_stream_coverage_is_validated_in_both_jobs() {
+        use g31_compiler::graphics::{compile_shader, link_with_clip_distances};
+        let vs = compile_shader(
+            ShaderStage::Vertex,
+            include_str!("../../../compiler/tests/shaders/clip.vert"),
+        )
+        .unwrap();
+        let fs = compile_shader(
+            ShaderStage::Fragment,
+            include_str!("../../../compiler/tests/shaders/clip.frag"),
+        )
+        .unwrap();
+        let program = link_with_clip_distances(&vs, &fs, 255).unwrap();
+        let draws = [BatchDraw {
+            program: &program,
+            triangle: INPUT,
+            uniforms: &[0., 0.],
+        }];
+        let plan = Plan::new(&draws).unwrap();
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        let valid = |image: &Packet| {
+            plan.graph(image, map())
+                .is_ok_and(|(s, v, f)| s.check(&v).is_ok() && s.check(&f).is_ok())
+        };
+        assert!(valid(&image));
+        let g = &image.draws[0];
+        assert_eq!(ptr(g, 456) >> 48, 4);
+        assert_eq!(ptr(g, 520) >> 48, 3);
+        assert_eq!(ptr(g, 528) as u32, 0x01e12200);
+        assert_eq!(ptr(g, 544) as u32, 0x3718ffff);
+        assert_eq!(ptr(g, 144), BASE.geometry + triangle::CLIP_BUFFERS as u64);
+        for i in 0..3 {
+            assert_eq!(
+                ptr(g, triangle::CLIP_BUFFERS + 16 * (i + 1)),
+                BASE.geometry + (triangle::VARYING_DATA + i * 64) as u64 + 1
+            );
+        }
+        for at in [
+            144, 400, 408, 462, 526, 848, 856, 864, 2128, 2136, 2144, 2152, 2160, 2168,
+        ] {
+            image.draws[0][at] ^= 64;
+            assert!(!valid(&image), "attribute or address {at}");
+            image.draws[0][at] ^= 64;
         }
     }
 

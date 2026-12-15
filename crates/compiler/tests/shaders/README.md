@@ -65,3 +65,10 @@ glslang -l ui-depth.vert sampled.frag
 glslang -l textured-v1.vert textured-v1.frag
 glslang -l textured-desktop.vert textured-desktop.frag
 ```
+
+The desktop `clip.vert` and `clip.frag` pair declares eight clip distances
+with two nonconstant outputs. Run `glslang -l clip.vert clip.frag` for an
+independent link check. At runtime the selected plane mask controls which
+distance lanes reach the fragment shader. Shader variants retain the same
+uniform layout. The triangle probe also covers intersections with both
+fixed depth planes, an entirely negative W and a mixture of W signs.

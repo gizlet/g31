@@ -15,9 +15,15 @@ fn pair(v: &str, f: &str) -> Program {
 // four physical dwords. Emulate only the scalar ALU. I/O messages capture
 // their staging vector, without pretending to rasterize or interpolate.
 fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
+    let [a, b, _, _] = model_all(code, push, [input, [f32::NAN; 4], [f32::NAN; 4]]);
+    [a, b]
+}
+
+fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 4]>; 4] {
     let mut r = [f32::NAN; 16];
     let mut addr = None;
-    let mut output = [None; 2];
+    let mut output = [None; 4];
+    let mut discarded = false;
     let mut next = None;
     for (i, clause) in code.as_chunks::<16>().0.iter().enumerate() {
         let [a, b, c, d] = std::array::from_fn(|n| {
@@ -33,11 +39,21 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
         next = Some(d >> 27);
         let sr = (d >> 5) & 63;
         match add {
-            0x43808 | 0x50304 => {
-                assert_eq!(i, 0);
+            0x43808 | 0x50304 | 0x5030c | 0x50314 => {
                 assert_eq!(sr, 8);
                 assert_eq!(msg, if add == 0x43808 { 2 } else { 1 });
-                r[8..12].copy_from_slice(&input);
+                let slot = if add == 0x43808 {
+                    0
+                } else {
+                    ((add >> 3) & 31) as usize
+                };
+                r[8..12].copy_from_slice(&inputs[slot]);
+            }
+            0xc8ca0 => {
+                assert_eq!(msg, 0);
+                let r0 = ((a >> 28) | (b & 1) << 4) as usize;
+                assert_eq!(a >> 8 & 255, 0);
+                discarded |= r[r0] < 0.0;
             }
             0x58008 => {
                 assert_eq!((msg, sr), (3, 0));
@@ -46,9 +62,9 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
                 let sampled = [r[8], r[9], 0.75, 0.5];
                 r[..4].copy_from_slice(&sampled);
             }
-            0xc0808 | 0xc0848 => {
+            0xc0808 | 0xc0848 | 0xc0888 | 0xc08c8 => {
                 assert_eq!((msg, sr), (2, 4));
-                addr = Some(((add >> 6) & 1) as usize);
+                addr = Some(((add >> 6) & 3) as usize);
             }
             0xc9e88 => {
                 assert_eq!((msg, sr), (6, 0));
@@ -57,7 +73,9 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
             0xc8f41 => assert_eq!((msg, sr), (13, 60)),
             0xca960 => {
                 assert_eq!((msg, sr), (9, 0));
-                output[0] = Some(r[..4].try_into().unwrap());
+                if !discarded {
+                    output[0] = Some(r[..4].try_into().unwrap());
+                }
             }
             opcode if opcode & !7 == 0x66000 || matches!(opcode & !63, 0 | 0x10000) => {
                 assert_eq!(fma, 0x701963);
@@ -464,5 +482,58 @@ fn sampled_es100_and_desktop330_preserve_tint_product() {
             .replace("texture(", "textureX(")
             .replace("texture2D(", "texture2DX(");
         assert!(compile_sampled_fragment(&unknown).is_err());
+    }
+}
+
+#[test]
+fn enabled_clip_masks_pack_only_their_selected_scalar_distances() {
+    use g31_compiler::graphics::link_with_clip_distances;
+    let vs = compile_shader(Stage::Vertex, include_str!("shaders/clip.vert")).unwrap();
+    let fs = compile_shader(Stage::Fragment, include_str!("shaders/clip.frag")).unwrap();
+    assert_eq!(vs.clip_outputs(), 255);
+    let base = link(&vs, &fs).unwrap();
+    assert_eq!(base.clip_distance_mask(), 0);
+    for mask in [0u8, 1, 128, 129, 255] {
+        let p = link_with_clip_distances(&vs, &fs, mask).unwrap();
+        assert_eq!(p.uniforms(), base.uniforms());
+        assert_eq!(
+            p.interpolator_count(),
+            1 + (mask.count_ones() as usize).div_ceil(4)
+        );
+        let (v, f) = p.code().split_at(p.fragment_entry());
+        let vs_push = p.push(Stage::Vertex, [64, 64], &[0.125, 0.25]).unwrap();
+        let fs_push = p.push(Stage::Fragment, [64, 64], &[0.125, 0.25]).unwrap();
+        for [x, y] in [[-1.0, -0.5], [0.5, 0.5], [0.125, 0.25], [0.375, 0.125]] {
+            let out = model_all(v, &vs_push, [[x, y, 0., 1.]; 3]);
+            let mut expected = [1.; 8];
+            expected[0] = x - 0.125;
+            expected[7] = 0.25 - y;
+            let input = std::array::from_fn(|j| out[1 + j].unwrap_or([f32::NAN; 4]));
+            for (lane, n) in (0..8).filter(|n| mask & (1 << n) != 0).enumerate() {
+                assert_eq!(input[1 + lane / 4][lane % 4], expected[n]);
+            }
+            let pixel = model_all(f, &fs_push, input)[0];
+            let inside = (mask & 1 == 0 || x >= 0.125) && (mask & 128 == 0 || y <= 0.25);
+            assert_eq!(pixel, inside.then_some([1., 0., 0., 1.]));
+        }
+    }
+}
+
+#[test]
+fn invalid_clip_outputs_and_unavailable_masks_fail_closed() {
+    use g31_compiler::graphics::link_with_clip_distances;
+    let vs = compile_shader(Stage::Vertex, DVS).unwrap();
+    let fs = compile_shader(Stage::Fragment, DFS).unwrap();
+    assert!(link_with_clip_distances(&vs, &fs, 1).is_err());
+    let src = include_str!("shaders/clip.vert");
+    for shader in [
+        src.replace("[8];", "[7];"),
+        src.replace("[0] =", "[8] ="),
+        src.replace("[1] =", "[0] ="),
+        src.replace("position.x - clip.x", "position"),
+        src.replace("330 core", "300 es"),
+        src.replace("[1] =", "[idx] ="),
+    ] {
+        assert!(compile_shader(Stage::Vertex, &shader).is_err());
     }
 }

@@ -16,7 +16,8 @@ pub enum StoreOrder {
 /// Geometry image layout. Vertex and tiler headers, then aligned descriptors
 /// and the per-draw input/output area. The trailing tiler allocation includes
 /// the heap descriptor at CONTEXT + 192.
-pub const GEOMETRY_BYTES: usize = 1984;
+pub const CLIP_BUFFERS: usize = 2112;
+pub const GEOMETRY_BYTES: usize = 2240;
 pub const VS_PUSH: usize = 1344;
 pub const FS_PUSH: usize = 1600;
 pub const VARYING_BUFFERS: usize = 1856;
@@ -51,6 +52,44 @@ pub struct Jobs<C = [u8; isa::GRAPHICS_CODE_BYTES]> {
     pub geometry: [u8; GEOMETRY_BYTES],
     pub fragment: [u8; CLEAR_BYTES],
     pub code: C,
+}
+
+impl<C> Jobs<C> {
+    /// Up to two additional f32 vec4 streams carry eight user clip
+    /// distances. Vertex slot 0 remains the mandatory SNAP4 position.
+    /// The fragment table starts at vertex slot 1.
+    pub fn bind_clip_streams(&mut self, gpu: u64, streams: usize) -> Result<(), Error> {
+        if !(1..=3).contains(&streams) {
+            return Err(Error::InvalidTarget);
+        }
+        end(gpu, GEOMETRY_BYTES as u64, 64)?;
+        let b = &mut self.geometry;
+        let addr = |at: usize| gpu + at as u64;
+        word(b, VS + 12, 1 | ((streams as u32 + 1) << 16));
+        word(b, FS + 12, (streams as u32) << 16);
+        // Discards affect coverage. Force late Z/S writes so clipped
+        // samples cannot update depth, stencil or occlusion state.
+        word(
+            b,
+            FS + 16,
+            (2 << 8) | (2 << 12) | (1 << 16) | (3 << 21) | (3 << 23),
+        );
+        double(b, 144, addr(CLIP_BUFFERS));
+        double(b, 400, addr(CLIP_BUFFERS));
+        double(b, 408, addr(OUTPUT + 8));
+        b[CLIP_BUFFERS..].fill(0);
+        b.copy_within(OUTPUT_BUFFER..OUTPUT_BUFFER + 16, CLIP_BUFFERS);
+        for i in 0..streams {
+            let slot = i + 1;
+            let base = CLIP_BUFFERS + slot * 16;
+            word(b, OUTPUT + 8 * slot, (191 << 22) | slot as u32);
+            word(b, OUTPUT + 8 * slot + 4, 0);
+            double(b, base, addr(VARYING_DATA + 64 * i) | 1);
+            word(b, base + 8, 16);
+            word(b, base + 12, 48);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,7 +230,7 @@ impl Triangle {
         word(b, VS + 48, (3 << 13) | (2 << 15)); // vertex/instance ID and two uniform pairs
         double(b, FS, a.code + isa::FRAGMENT_ENTRY as u64);
         word(b, FS + 16, (2 << 8) | (2 << 12)); // fixed depth source and split register file
-        word(b, FS + 32, (7 << 24) | 0xffff); // depth ALWAYS, all samples
+        word(b, FS + 32, crate::raster::CLIP_DEPTH | (7 << 24) | 0xffff);
         word(b, FS + 48, (1 << 7) | (2 << 15)); // coverage and two uniform pairs
         // Replace all channels: source + source * zero. Fixed opaque
         // conversion of four f32 channels into RGBA8 tile-buffer format.

@@ -64,7 +64,7 @@ fn vertex_input_position_and_tiler_descriptors() {
         (496, 0x16000),
         (512, 0x04000100),
         (528, 0x2200),
-        (544, 0x0700ffff),
+        (544, 0x3718ffff),
         (560, 0x10080),
         (576, 0xa00),
         (580, 0xf0122122),

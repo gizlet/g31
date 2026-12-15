@@ -57,7 +57,7 @@ fn compare_stencil_operations_and_masks() {
         ..Default::default()
     };
     let b = state(s);
-    assert_eq!(wd(&b, 544), 0x0b00_ffff);
+    assert_eq!(wd(&b, 544), 0x3b18_ffff);
     assert_eq!(wd(&b, 548), 0x0001_e0e0);
     for face in [552, 556] {
         assert_eq!(wd(&b, face), 0x0312_3305);

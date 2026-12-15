@@ -3,7 +3,7 @@
 //! varying, packed to an f32 vec4. Matrices are column-major. Unsupported
 //! constructs produce source-line diagnostics before a job is assembled.
 mod emit;
-pub use emit::{Program, Uniform, depth_restore, link};
+pub use emit::{Program, Uniform, depth_restore, link, link_with_clip_distances};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
@@ -67,6 +67,7 @@ pub struct Shader<'a> {
     varying: Option<Value>,
     sampler: Option<&'a str>,
     uv: Option<Decl<'a>>,
+    clip: [Option<usize>; 8],
 }
 
 impl Shader<'_> {
@@ -75,6 +76,12 @@ impl Shader<'_> {
     }
     pub fn stage(&self) -> Stage {
         self.stage
+    }
+    pub fn clip_outputs(&self) -> u8 {
+        self.clip
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, id)| mask | (u8::from(id.is_some()) << i))
     }
 }
 
@@ -384,7 +391,30 @@ impl<'a> Reader<'a> {
     }
 
     fn parse(mut self) -> Result<Shader<'a>> {
+        let clip_supported =
+            self.stage == Stage::Vertex && matches!(self.language, Language::Desktop(130..));
+        let mut bound = None;
+        let mut clip = [None; 8];
         while self.p.current().text != "void" {
+            let ahead = &self.p.tokens[self.p.at..];
+            if clip_supported
+                && ahead.len() >= 3
+                && ahead[0].text == "out"
+                && ahead[1].text == "float"
+                && ahead[2].text == "gl_ClipDistance"
+            {
+                let line = ahead[0].line;
+                for t in ["out", "float", "gl_ClipDistance", "["] {
+                    self.p.expect(t)?;
+                }
+                let n = self.p.decimal()?;
+                if !(1..=8).contains(&n) || bound.replace(n).is_some() {
+                    return Err(error(line, "invalid clip distance array"));
+                }
+                self.p.expect("]")?;
+                self.p.expect(";")?;
+                continue;
+            }
             if self.p.eat("precision") {
                 if matches!(self.language, Language::Desktop(110 | 120)) {
                     return Err(error(self.p.current().line, "precision not supported"));
@@ -417,7 +447,29 @@ impl<'a> Reader<'a> {
         let mut varying = None;
         while !self.p.eat("}") {
             let t = self.p.current();
-            if t.text == "highp" || t.text == "mat4" || width(t.text).is_some() {
+            if t.text == "gl_ClipDistance" {
+                if !clip_supported {
+                    return Err(error(
+                        t.line,
+                        "clip distance not supported for this language or stage",
+                    ));
+                }
+                self.p.take()?;
+                self.p.expect("[")?;
+                let index = self.p.decimal()?;
+                if index >= bound.unwrap_or(8) {
+                    return Err(error(t.line, "clip distance index out of range"));
+                }
+                self.p.expect("]")?;
+                self.p.expect("=")?;
+                let value = self.expr(0, 0)?;
+                if value.len != 1 || clip[index as usize].replace(value.idx[0]).is_some() {
+                    return Err(error(
+                        t.line,
+                        "expected one scalar assignment to clip distance",
+                    ));
+                }
+            } else if t.text == "highp" || t.text == "mat4" || width(t.text).is_some() {
                 let d = self.typed_name()?;
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
@@ -472,6 +524,7 @@ impl<'a> Reader<'a> {
             varying,
             sampler: None,
             uv: self.uv,
+            clip,
         })
     }
 }
@@ -682,5 +735,6 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
         varying: None,
         sampler: Some(sampler),
         uv: None,
+        clip: [None; 8],
     })
 }
