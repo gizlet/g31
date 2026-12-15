@@ -344,8 +344,12 @@ pub enum GraphicsOp {
     /// Fetch four f32 lanes from a vertex attribute into r8..11.
     AttributeAt(u8),
     Interpolate,
+    /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
+    PointCoord,
     /// An indexed smooth vec4, including color or user clip distances.
     InterpolateClip(u8),
+    /// Load a four-lane f32 varying from the primitive's provoking vertex.
+    InterpolateFlat(u8),
     DiscardNegative(u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
@@ -385,7 +389,10 @@ impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
             Self::Attribute | Self::AttributeAt(_) | Self::VaryingAddress(_) => 2,
-            Self::Interpolate | Self::InterpolateClip(_) => 1,
+            Self::Interpolate
+            | Self::InterpolateClip(_)
+            | Self::InterpolateFlat(_)
+            | Self::PointCoord => 1,
             Self::Sample2D | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) => 6,
@@ -415,7 +422,9 @@ impl GraphicsOp {
                     | Move { .. }
                     | Arithmetic { .. }
                     | Interpolate
+                    | PointCoord
                     | InterpolateClip(_)
+                    | InterpolateFlat(_)
                     | Sample2D
             )
         );
@@ -458,6 +467,21 @@ impl GraphicsOp {
             // Center-sampled, vec4 f32, LD_VAR_IMM index 0. The offset
             // operand is unused for center mode. Supply FAU zero.
             Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),
+            // Special varying zero, f32 vec2, center with clobber update.
+            PointCoord => clause(34 << 25, FMA_NOP, 0x528a4, header | (8 << 18)),
+            InterpolateFlat(slot) => {
+                if slot >= 3 {
+                    return Err(Error::InvalidTarget);
+                }
+                // LD_VAR_FLAT_IMM has no offset operand. Function NONE
+                // is encoded as three in the low bits of the opcode.
+                clause(
+                    34 << 25,
+                    FMA_NOP,
+                    0x53b03 | u32::from(slot) << 3,
+                    header | (8 << 18),
+                )
+            }
             InterpolateClip(slot) => {
                 if slot >= 3 {
                     return Err(Error::InvalidTarget);

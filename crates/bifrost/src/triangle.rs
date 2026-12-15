@@ -74,6 +74,9 @@ const _: () = assert!(
 pub const VS_PUSH: usize = 1344;
 pub const FS_PUSH: usize = 1600;
 pub const VARYING_BUFFERS: usize = 1856;
+/// With a VS point size output, the buffer table is always at
+/// CLIP_BUFFERS. Reuse its former 64-byte slot for the R16F values.
+pub const POINT_SIZE: usize = VARYING_BUFFERS;
 pub const VARYING_DATA: usize = 1920;
 pub const TILER_JOB: usize = 192;
 pub const POSITIONS: usize = 1024;
@@ -111,6 +114,55 @@ pub struct Jobs<C = [u8; isa::GRAPHICS_CODE_BYTES]> {
 }
 
 impl<C> Jobs<C> {
+    /// Append a VS-only R16F output after position and the ordinary
+    /// interpolants. Reserve it even when the current topology ignores
+    /// point size. The fragment attribute count stays unchanged.
+    pub fn bind_point_size(&mut self, gpu: u64) -> Result<(), Error> {
+        end(gpu, GEOMETRY_BYTES as u64, 64)?;
+        let b = &mut self.geometry;
+        let addr = |offset: usize| gpu + offset as u64;
+        let streams = usize::from(u16::from_le_bytes([b[526], b[527]]));
+        let slot = streams + 1;
+        if streams > 3 || usize::from(u16::from_le_bytes([b[462], b[463]])) != slot {
+            return Err(Error::InvalidTarget);
+        }
+        // The last attributes overlap part of the fixed shader's legacy
+        // viewport words. Only a linked VS with its own push bank is safe.
+        if b[112..120] != addr(VS_PUSH).to_le_bytes()
+            || b[120..128] != addr(VS).to_le_bytes()
+            || b[152..160] != addr(OUTPUT).to_le_bytes()
+        {
+            return Err(Error::InvalidAddress);
+        }
+        let old = u64::from_le_bytes(b[144..152].try_into().unwrap());
+        let source = if streams == 0 && old == addr(OUTPUT_BUFFER) {
+            OUTPUT_BUFFER
+        } else if (1..=2).contains(&streams) && old == addr(VARYING_BUFFERS) {
+            VARYING_BUFFERS
+        } else if streams != 0 && old == addr(CLIP_BUFFERS) {
+            CLIP_BUFFERS
+        } else {
+            return Err(Error::InvalidAddress);
+        };
+        if streams != 0 && b[400..408] != old.to_le_bytes() {
+            return Err(Error::InvalidAddress);
+        }
+        b.copy_within(source..source + slot * 16, CLIP_BUFFERS);
+        b[POINT_SIZE..VARYING_DATA].fill(0);
+        let output = CLIP_BUFFERS + 16 * slot;
+        b[output..output + 32].fill(0);
+        double(b, output, addr(POINT_SIZE) | 1);
+        word(b, output + 8, 2);
+        word(b, output + 12, 6);
+        double(b, OUTPUT + 8 * slot, (199 << 22) | slot as u64);
+        b[462..464].copy_from_slice(&((slot + 1) as u16).to_le_bytes());
+        double(b, 144, addr(CLIP_BUFFERS));
+        if streams != 0 {
+            double(b, 400, addr(CLIP_BUFFERS));
+        }
+        Ok(())
+    }
+
     /// Ordinary smooth vertex outputs (UV and optionally RGBA). Unlike
     /// clip distances they do not introduce a fragment discard.
     pub fn bind_smooth_streams(&mut self, gpu: u64, streams: usize) -> Result<(), Error> {

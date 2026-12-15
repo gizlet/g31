@@ -1,7 +1,8 @@
-//! V7 raster state for one opaque or blended triangle. Vertex transforms
+//! V7 raster state for one point, line or triangle. Vertex transforms
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
 use crate::blend::{Advanced, Arithmetic, BlendLink, Links, LogicOp};
+mod primitive;
 use crate::{
     Error, MAX_COLORS, double, end,
     triangle::{
@@ -13,6 +14,33 @@ use crate::{
 // In addition to primitive-level trivial reject, partially crossing
 // triangles require per-fragment near/far discard. Fix both depth ranges.
 pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);
+
+pub const MAX_POINT_SIZE: f32 = 4094.;
+pub const MAX_LINE_WIDTH: f32 = 4095.;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Primitive {
+    Points = 1,
+    Lines = 2,
+    #[default]
+    Triangles = 8,
+}
+impl Primitive {
+    pub const fn vertices(self) -> usize {
+        match self {
+            Self::Points => 1,
+            Self::Lines => 2,
+            Self::Triangles => 3,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DepthBias {
+    pub factor: f32,
+    pub units: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlendMode {
@@ -241,6 +269,16 @@ impl StencilTest {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RasterState {
+    pub primitive: Primitive,
+    /// Fixed point size or line width in pixels.
+    pub primitive_size: f32,
+    /// Select the VS size array for points. The VS may also write an
+    /// unused size on other draws, which still need the backing storage.
+    pub programmable_point_size: bool,
+    /// GL-space point sprite origin before the framebuffer Y transform.
+    pub point_coord_lower_left: bool,
+    pub first_provoking: bool,
+    pub depth_bias: Option<DepthBias>,
     /// Window-space [x,y,width,height], with increasing y in storage order.
     pub viewport: Option<[i32; 4]>,
     /// Negate the viewport Y scale for top-origin presentation surfaces.
@@ -274,6 +312,12 @@ pub struct RasterState {
 impl Default for RasterState {
     fn default() -> Self {
         Self {
+            primitive: Primitive::Triangles,
+            primitive_size: 1.,
+            programmable_point_size: false,
+            point_coord_lower_left: false,
+            first_provoking: false,
+            depth_bias: None,
             viewport: None,
             flip_y: false,
             front_ccw: false,
@@ -456,6 +500,7 @@ impl RasterState {
     /// Streamed submissions can check all draws before publishing a prefix.
     /// Attribute validity is checked separately by validate_vertex_inputs.
     pub fn validate_raster(&self, size: [u32; 2], has_zs: bool) -> Result<(), Error> {
+        self.check_primitive()?;
         if size.iter().any(|x| !(1..=65536).contains(x))
             || self.depth_range.iter().any(|x| !(0.0..=1.0).contains(x))
             || self
@@ -545,9 +590,6 @@ impl RasterState {
             2 => true,
             _ => return Err(Error::InvalidSamples),
         };
-        let full = [0, 0, size[0] as i32, size[1] as i32];
-        let vp = self.viewport.unwrap_or(full);
-        let sc = self.scissor.unwrap_or(full);
         if let Some(z) = self.position_z {
             bind_vertex_inputs(
                 b,
@@ -562,45 +604,6 @@ impl RasterState {
                 word(b, 972 + 16 * i, v.to_bits());
             }
         }
-        let mut lo = 0u32;
-        let mut hi = 0u32;
-        let mut culled = false;
-        for i in 0..2 {
-            let min = vp[i].max(sc[i]).max(0);
-            let max = vp[i]
-                .saturating_add(vp[i + 2])
-                .min(sc[i].saturating_add(sc[i + 2]))
-                .min(full[i + 2]);
-            if min >= max {
-                culled = true;
-            } else {
-                lo |= (min as u32) << (i * 16);
-                hi |= ((max - 1) as u32) << (i * 16);
-            }
-            let scale = vp[i + 2] as f32 * 0.5;
-            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
-            word(b, VS_PUSH + i * 8, signed_scale.to_bits());
-            word(b, VS_PUSH + i * 8 + 4, (vp[i] as f32 + scale).to_bits());
-        }
-        // Tiler DRAW flags, including the descriptor's existing draw mode.
-        // An empty scissor must suppress both faces, even when GL culling
-        // is disabled. Never encode a wrapped zero-width scissor.
-        b[320] = (b[320] & !0xe0)
-            | (u8::from(self.front_ccw) << 5)
-            | (u8::from(self.cull_front || culled) << 6)
-            | (u8::from(self.cull_back || culled) << 7);
-        if culled {
-            lo = 0;
-            hi = 0;
-        }
-        word(b, 728, lo);
-        word(b, 732, hi);
-        let [near, far] = self.depth_range;
-        word(b, VS_PUSH + 16, ((far - near) * 0.5).to_bits());
-        word(b, VS_PUSH + 20, ((near + far) * 0.5).to_bits());
-        word(b, 720, near.min(far).to_bits());
-        word(b, 724, near.max(far).to_bits());
-
         let test = self.depth.unwrap_or(DepthTest {
             compare: Compare::Always,
             write: false,
@@ -631,6 +634,6 @@ impl RasterState {
             let properties = u32::from_le_bytes(b[528..532].try_into().unwrap());
             word(b, 528, (properties & !(0x3f << 19)) | (0xf << 21));
         }
-        Ok(())
+        self.patch_primitive(b, size, four && self.multisample)
     }
 }
