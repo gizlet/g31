@@ -64,7 +64,15 @@ pub(super) unsafe fn offsets(n: i32, format: u32, src: *const c_void) -> Result<
             0x1402 => i16::from_ne_bytes(element.try_into().unwrap()) as u32,
             0x1403 => u16::from_ne_bytes(element.try_into().unwrap()) as u32,
             0x1404 | 0x1405 => u32::from_ne_bytes(element.try_into().unwrap()),
-            0x1406 => f32::from_ne_bytes(element.try_into().unwrap()).trunc() as i64 as u32,
+            0x1406 => {
+                // OpenGL 3.0 §5.4 rounds toward negative infinity. Reduce
+                // before the cast to avoid saturating a large signed offset.
+                let v = f32::from_ne_bytes(element.try_into().unwrap());
+                if !v.is_finite() {
+                    return Err(INVALID_VALUE);
+                }
+                f64::from(v).floor().rem_euclid(4294967296.0) as u32
+            }
             _ => element.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)),
         };
         result.push(offset);
@@ -72,9 +80,17 @@ pub(super) unsafe fn offsets(n: i32, format: u32, src: *const c_void) -> Result<
     Ok(result.into())
 }
 unsafe extern "C" fn call_lists(n: i32, format: u32, src: *const c_void) {
-    emit(match unsafe { offsets(n, format, src) } {
-        Ok(names) => Op::Calls(names),
-        Err(e) => Op::Invalid(e),
+    current(|c| {
+        // Reject an unsupported profile before touching the client array.
+        if !c.compatibility {
+            return Err(INVALID_OPERATION);
+        }
+        let op = match unsafe { offsets(n, format, src) } {
+            Ok(names) if names.is_empty() => return Ok(()),
+            Ok(names) => Op::Calls(names),
+            Err(e) => Op::Invalid(e),
+        };
+        issue(c, op, super::super::legacy_draw::submit)
     })
 }
 

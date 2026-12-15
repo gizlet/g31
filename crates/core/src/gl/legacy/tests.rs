@@ -208,7 +208,7 @@ fn gl_call_lists_signed_packed_and_float_offsets_are_copied() {
         let floats = [-2.9f32, 3.99];
         assert_eq!(
             &*entry::offsets(2, 0x1406, floats.as_ptr().cast()).unwrap(),
-            [(-2i32) as u32, 3]
+            [(-3i32) as u32, 3]
         );
         assert!(entry::offsets(0, 0x1401, ptr::null()).unwrap().is_empty());
         assert_eq!(entry::offsets(1, 0x140a, ptr), Err(INVALID_ENUM));
@@ -507,4 +507,147 @@ fn gl11_list_rebinds_nonzero_texture_unit_and_rejects_a_second_stage() {
         assert!((table.unbind)(ctx));
         (table.destroy)(ctx);
     }
+}
+
+#[test]
+fn call_lists_typed_arrays_apply_unsigned_wrap_and_floor_negative_floats() {
+    // Use the real ABI, with an unaligned buffer starting one byte after
+    // the declared array. Each case resolves to list seven.
+    let table = unsafe { &*super::super::dispatch::table() };
+    unsafe {
+        let ctx = (table.create)(g31_abi::DESKTOP_COMPAT, ptr::null_mut());
+        assert!((table.bind)(ctx));
+        let calls: unsafe extern "C" fn(i32, u32, *const c_void) =
+            std::mem::transmute((table.get_proc)(c"glCallLists".as_ptr()));
+        let base: extern "C" fn(u32) =
+            std::mem::transmute((table.get_proc)(c"glListBase".as_ptr()));
+        let error: extern "C" fn() -> u32 =
+            std::mem::transmute((table.get_proc)(c"glGetError".as_ptr()));
+        let get: unsafe extern "C" fn(u32, *mut i32) =
+            std::mem::transmute((table.get_proc)(c"glGetIntegerv".as_ptr()));
+        current(|c| {
+            start(c, 7, COMPILE);
+            run(c, Op::Base(55));
+            finish(c);
+            Ok(())
+        });
+        for (kind, initial, bytes) in [
+            (0x1400, 9, (-2i8).to_ne_bytes().to_vec()),
+            (0x1401, u32::MAX, vec![8]),
+            (0x1402, 9, (-2i16).to_ne_bytes().to_vec()),
+            (
+                0x1403,
+                8u32.wrapping_sub(1 << 16),
+                u16::MAX.to_ne_bytes().to_vec(),
+            ),
+            (0x1404, 9, (-2i32).to_ne_bytes().to_vec()),
+            (0x1405, 8, u32::MAX.to_ne_bytes().to_vec()),
+            (0x1406, 10, (-2.1f32).to_ne_bytes().to_vec()),
+            (0x1407, 7u32.wrapping_sub(0x1289), vec![0x12, 0x89]),
+            (0x1408, 7u32.wrapping_sub(0x011234), vec![1, 0x12, 0x34]),
+            (
+                0x1409,
+                7u32.wrapping_sub(0xf1234567),
+                vec![0xf1, 0x23, 0x45, 0x67],
+            ),
+        ] {
+            base(initial);
+            let mut unaligned = [0u8; 5];
+            unaligned[1..=bytes.len()].copy_from_slice(&bytes);
+            calls(1, kind, unaligned.as_ptr().add(1).cast());
+            let mut selected = -1;
+            get(0x0b32, &mut selected);
+            assert_eq!(selected, 55, "array type {kind:#x}");
+            assert_eq!(error(), 0);
+        }
+        calls(0, 0x1406, ptr::null());
+        assert_eq!(error(), 0);
+        calls(-1, 0x1406, ptr::null());
+        assert_eq!(error(), INVALID_VALUE);
+        calls(1, 0x140a, ptr::null());
+        assert_eq!(error(), INVALID_ENUM);
+        calls(1, 0x1401, ptr::null());
+        assert_eq!(error(), INVALID_VALUE);
+        calls(1, 0x1406, ptr::from_ref(&f32::NAN).cast());
+        assert_eq!(error(), INVALID_VALUE);
+        calls(i32::MAX, 0x1405, ptr::from_ref(&0u32).cast());
+        assert_eq!(error(), OUT_OF_MEMORY);
+        let call: extern "C" fn(u32) =
+            std::mem::transmute((table.get_proc)(c"glCallList".as_ptr()));
+        call(0);
+        assert_eq!(error(), INVALID_VALUE);
+        assert!((table.unbind)(ctx));
+        (table.destroy)(ctx);
+    }
+}
+
+#[test]
+fn each_call_lists_resolves_one_base_then_replays_live_children() {
+    let mut c = context(Group::default());
+    for (id, delta) in [(101, 1.), (102, 2.), (202, 20.), (301, 3.), (302, 4.)] {
+        start(&mut c, id, COMPILE);
+        matrix(&mut c, M::Translation(delta, 0., 0.));
+        if id == 101 {
+            run(&mut c, Op::Base(200));
+        }
+        finish(&mut c);
+    }
+    run(&mut c, Op::Base(100));
+    start(&mut c, 1, COMPILE_AND_EXECUTE);
+    let mut raw = [1u8, 2];
+    let offsets = unsafe { entry::offsets(2, 0x1401, raw.as_ptr().cast()) }.unwrap();
+    run(&mut c, Op::Calls(offsets));
+    raw.fill(0);
+    finish(&mut c);
+    assert_eq!(c.legacy.matrices.mvp()[12], 3.);
+    assert_eq!(c.legacy.base, 200);
+    assert_eq!(
+        lock(&c.objects).lists.names[&1].as_ref().unwrap().ops.len(),
+        1
+    );
+    // Replaying glCallList(1) ignores base. Its saved glCallLists sees 200.
+    run(&mut c, Op::Call(1));
+    assert_eq!(c.legacy.matrices.mvp()[12], 23.);
+    start(&mut c, 2, COMPILE);
+    run(&mut c, Op::Base(300));
+    run(&mut c, Op::Call(1));
+    finish(&mut c);
+    assert_eq!(c.legacy.base, 200);
+    run(&mut c, Op::Call(2));
+    assert_eq!(c.legacy.matrices.mvp()[12], 30.);
+    lock(&c.objects).lists.delete(301, 1).unwrap();
+    start(&mut c, 302, COMPILE);
+    matrix(&mut c, M::Translation(-5., 0., 0.));
+    finish(&mut c);
+    run(&mut c, Op::Call(2));
+    assert_eq!(c.legacy.matrices.mvp()[12], 25.);
+}
+
+#[test]
+fn list_array_inside_begin_and_invalid_offset_do_not_lose_vertices() {
+    let mut c = context(Group::default());
+    for id in 10..13 {
+        start(&mut c, id, COMPILE);
+        run(&mut c, Op::Vertex([id as f32, 0., 0., 1.]));
+        finish(&mut c);
+    }
+    run(&mut c, Op::Base(10));
+    run(&mut c, Op::Begin(4));
+    assert_eq!(
+        issue(&mut c, Op::Base(123), capture),
+        Err(INVALID_OPERATION)
+    );
+    run(&mut c, Op::Calls(Arc::from([0, 99, 1, 2])));
+    run(&mut c, Op::End);
+    DRAWS.with_borrow_mut(|log| {
+        let draw = log.pop().unwrap();
+        assert_eq!(
+            draw.vertices
+                .iter()
+                .map(|v| v.position[0])
+                .collect::<Vec<_>>(),
+            [10., 11., 12.]
+        );
+    });
+    assert_eq!(c.legacy.base, 10);
 }

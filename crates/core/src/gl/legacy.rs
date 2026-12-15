@@ -423,18 +423,24 @@ impl Execution {
             },
             Op::Vertex(p) => c.legacy.append(*p),
             Op::End => end(c, self.draw),
+            Op::Invalid(e) => Err(*e),
+            Op::Call(0) => Err(INVALID_VALUE),
             Op::Call(name) => {
                 self.call(c, *name, depth);
                 Ok(())
             }
             Op::Calls(names) => {
+                // Resolve the base once per execution, not at compilation.
+                // A nested ListBase affects future calls, not the rest of
+                // this one array. Each list body is looked up by name.
+                let base = c.legacy.base;
                 for &offset in names.iter() {
                     if self.left == 0 {
                         self.error.get_or_insert(OUT_OF_MEMORY);
                         break;
                     }
                     self.left -= 1;
-                    self.call(c, c.legacy.base.wrapping_add(offset), depth);
+                    self.call(c, base.wrapping_add(offset), depth);
                 }
                 Ok(())
             }
@@ -461,7 +467,6 @@ impl Execution {
             Op::ActiveTexture(unit) => texture::select(c, *unit),
             Op::TextureParameter(target, p, v) => texture::parameter(c, *target, *p, *v),
             Op::BindTexture(name) => texture::bind_name(c, *name),
-            Op::Invalid(e) => Err(*e),
         };
         if let Err(e) = result {
             self.error.get_or_insert(e);
@@ -479,7 +484,10 @@ fn issue(c: &mut Binding, command: Op, draw: Draw) -> Result<()> {
             Op::End => builder.inside = false,
             _ => (),
         }
-        if builder.failed || builder.body.push(&command).is_err() {
+        if builder.failed
+            || matches!(command, Op::Invalid(OUT_OF_MEMORY))
+            || builder.body.push(&command).is_err()
+        {
             builder.failed = true;
             // An interrupted COMPILE_AND_EXECUTE sequence must not leave
             // the executing context permanently inside a primitive.
