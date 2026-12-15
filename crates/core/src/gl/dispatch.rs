@@ -1,4 +1,5 @@
 //! API-facing shader and program operations shared by EGL and GLX.
+mod arb;
 use super::{interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
 use g31_compiler::graphics::Stage;
@@ -197,6 +198,37 @@ extern "C" fn compile(s: u32) {
 extern "C" fn link(p: u32) {
     current(|c| c.link(p))
 }
+extern "C" fn validate(p: u32) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        lock(&c.objects).validate(p)
+    })
+}
+unsafe extern "C" fn attached_shaders(p: u32, capacity: i32, count: *mut i32, objects: *mut u32) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if capacity < 0 || (capacity > 0 && objects.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let table = lock(&c.objects);
+        let shaders = table.program(p)?.shaders();
+        let n = shaders.len().min(capacity as usize);
+        // SAFETY: caller has space for capacity names and optional count.
+        unsafe {
+            for (i, id) in shaders.iter().take(n).enumerate() {
+                objects.add(i).write_unaligned(*id);
+            }
+            if !count.is_null() {
+                count.write_unaligned(n as i32)
+            }
+        }
+        Ok(())
+    })
+}
 extern "C" fn use_program(p: u32) {
     current(|c| c.use_program(p))
 }
@@ -278,51 +310,58 @@ unsafe extern "C" fn source(
         Ok(())
     })
 }
+fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32> {
+    let len = |s: &str| if s.is_empty() { 0 } else { s.len() as i32 + 1 };
+    let value = if is_shader {
+        let shader = t.shader(name)?;
+        match pname {
+            0x8b4f => {
+                if shader.stage == Stage::Vertex {
+                    0x8b31
+                } else {
+                    0x8b30
+                }
+            }
+            0x8b80 => shader.deleted.into(),
+            0x8b81 => shader.compiled().into(),
+            0x8b84 => len(&shader.log),
+            0x8b88 => len(&shader.source),
+            _ => return Err(INVALID_ENUM),
+        }
+    } else {
+        let program = t.program(name)?;
+        match pname {
+            0x8b80 => program.deleted.into(),
+            0x8b82 => program.linked().into(),
+            0x8b83 => program.validated.into(),
+            0x8b84 => len(&program.log),
+            0x8b85 => program.shaders().len() as i32,
+            0x8b86 => program.binary().map_or(0, |p| {
+                p.uniforms().len() as i32 + i32::from(p.sampler().is_some())
+            }),
+            0x8b87 => program
+                .binary()
+                .map_or(0, |p| interface::max_name(interface::uniforms(p))),
+            0x8b89 => program
+                .binary()
+                .map_or(0, |p| interface::attributes(p).count() as i32),
+            0x8b8a => program
+                .binary()
+                .map_or(0, |p| interface::max_name(interface::attributes(p))),
+            _ => return Err(INVALID_ENUM),
+        }
+    };
+    Ok(value)
+}
 fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
     if out.is_null() {
         return Err(INVALID_VALUE);
     }
     current(|c| {
-        let t = lock(&c.objects);
-        let len = |s: &str| if s.is_empty() { 0 } else { s.len() as i32 + 1 };
-        let value = if is_shader {
-            let shader = t.shader(name)?;
-            match pname {
-                0x8b4f => {
-                    if shader.stage == Stage::Vertex {
-                        0x8b31
-                    } else {
-                        0x8b30
-                    }
-                }
-                0x8b80 => shader.deleted.into(),
-                0x8b81 => shader.compiled().into(),
-                0x8b84 => len(&shader.log),
-                0x8b88 => len(&shader.source),
-                _ => return Err(INVALID_ENUM),
-            }
-        } else {
-            let program = t.program(name)?;
-            match pname {
-                0x8b80 => program.deleted.into(),
-                0x8b82 => program.linked().into(),
-                0x8b84 => len(&program.log),
-                0x8b85 => program.shaders().len() as i32,
-                0x8b86 => program.binary().map_or(0, |p| {
-                    p.uniforms().len() as i32 + i32::from(p.sampler().is_some())
-                }),
-                0x8b87 => program
-                    .binary()
-                    .map_or(0, |p| interface::max_name(interface::uniforms(p))),
-                0x8b89 => program
-                    .binary()
-                    .map_or(0, |p| interface::attributes(p).count() as i32),
-                0x8b8a => program
-                    .binary()
-                    .map_or(0, |p| interface::max_name(interface::attributes(p))),
-                _ => return Err(INVALID_ENUM),
-            }
-        };
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let value = parameter(&lock(&c.objects), name, pname, is_shader)?;
         // SAFETY: these pnames always specify a single GLint result.
         unsafe { out.write(value) };
         Ok(())
@@ -571,6 +610,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     }
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let arb = arb::lookup(name);
+    if !arb.is_null() {
+        return arb;
+    }
     let legacy = super::legacy::lookup(name);
     if !legacy.is_null() {
         return legacy;
@@ -591,6 +634,7 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
         ($($gl:literal=>$f:expr),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>super::vertex::lookup(name)}}
     }
     commands! {
+        b"glValidateProgram"=>validate, b"glGetAttachedShaders"=>attached_shaders,
         b"glBindAttribLocation"=>bind_attribute,
         b"glGetActiveUniform"=>active::<true>, b"glGetActiveAttrib"=>active::<false>,
         b"glGetUniformfv"=>get_uniform::<false>,b"glGetUniformiv"=>get_uniform::<true>,

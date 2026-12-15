@@ -109,6 +109,7 @@ pub struct Link {
     // A binding request affects future links only. Installed programs and
     // their pending draws retain the resolved slots of their own generation.
     bindings: super::interface::Bindings,
+    pub(super) validated: bool,
     installed: usize,
     pub deleted: bool,
     pub log: String,
@@ -221,6 +222,27 @@ impl Objects {
             .unwrap()
             .bindings
             .bind(index, name)
+    }
+    pub(super) fn validate(&mut self, name: u32) -> Result<()> {
+        self.program(name)?;
+        let p = self.programs.get_mut(&name).unwrap();
+        // The current executable subset has at most one 2D sampler. No
+        // distinct sampler types can alias, but the selected unit must exist.
+        p.validated = false;
+        p.log.clear();
+        if let Some(bin) = &p.executable {
+            if bin.program.sampler().is_some()
+                && (lock(&bin.values).sampler as usize) >= super::texture::UNITS
+            {
+                p.log
+                    .push_str("sampler refers to an unavailable texture unit");
+            } else {
+                p.validated = true;
+            }
+        } else {
+            p.log.push_str("program has no linked executable");
+        }
+        Ok(())
     }
     pub fn attach(&mut self, p: u32, s: u32, client: Client) -> Result<()> {
         let attached = &self.program(p)?.attached;
@@ -358,6 +380,7 @@ impl Binding {
             Ok((program, sources, locations))
         });
         let link = table.programs.get_mut(&name).unwrap();
+        link.validated = false;
         match result {
             Ok((program, sources, locations)) => {
                 let mut values = Vec::new();
