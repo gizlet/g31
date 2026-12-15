@@ -24,6 +24,7 @@ fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
         report["linked_triangle_pixels"] = json!(device.probe_program(timeout)?);
         report["overlap_pixels"] = json!(device.probe_overlap(timeout)?);
         report["textured_pixels"] = json!(device.probe_texture(timeout)?);
+        report["raster_pixels"] = json!(device.probe_raster(timeout)?);
         let clock = device.probe_clock(timeout)?;
         report["timestamp"] = json!({"frequency_hz":clock.frequency_hz,"empty_ticks":clock.empty_ticks,
             "fragment_ticks":clock.fragment_ticks,"empty_ns":clock.empty_ns,

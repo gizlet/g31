@@ -96,6 +96,9 @@ pub(super) struct Storage {
     flags: u32,
     dma_buf: Option<File>,
     map: Mutex<Option<Mapping>>,
+    // A distinct VMA for a client using persistent WC host memory. Dropping
+    // this mapping never revokes an internal transfer's pointer.
+    client_map: Mutex<Option<Mapping>>,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -105,6 +108,10 @@ fn close(fd: &File, handle: u32) {
 impl Drop for Storage {
     fn drop(&mut self) {
         self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        self.client_map
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let mut table = self
             .device
             .buffers
@@ -229,6 +236,7 @@ impl Device {
             va: a.va,
             dma_buf: a.dma_buf,
             map: Mutex::new(None),
+            client_map: Mutex::new(None),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -241,8 +249,8 @@ pub(super) struct Mapping {
     size: usize,
 }
 
-// SAFETY: This is an owned, shared OS mapping, only accessed under Storage.map.
-// No references into the mapping escape the lock.
+// SAFETY: the mapping owner is protected by its Storage mutex. Client access
+// is explicitly synchronized by the FFI caller. No Rust slices escape.
 unsafe impl Send for Mapping {}
 
 impl Drop for Mapping {
@@ -310,6 +318,7 @@ impl Buffer {
             flags: NOEXEC,
             dma_buf: None,
             map: Mutex::new(None),
+            client_map: Mutex::new(None),
         }))
     }
     pub fn handle(&self) -> u32 {
@@ -335,6 +344,48 @@ impl Buffer {
     }
     pub fn is_write_back(&self) -> bool {
         self.0.flags & WB != 0 && !self.is_heap()
+    }
+
+    /// Expose only native data memory. The explicit mapping API never
+    /// bypasses dma-buf acquire/release or native WB maintenance.
+    ///
+    /// # Safety
+    /// The caller keeps this BO alive, synchronizes host and device writes,
+    /// and stops all pointer use before unmap_client or final release.
+    pub unsafe fn map_client(&self, offset: u64, bytes: usize) -> io::Result<*mut u8> {
+        if self.0.flags != NOEXEC
+            || self.is_imported()
+            || bytes == 0
+            || offset
+                .checked_add(bytes as u64)
+                .is_none_or(|end| end > self.size())
+        {
+            return Err(invalid("invalid native WC map range"));
+        }
+        let mut guard = self
+            .0
+            .client_map
+            .lock()
+            .map_err(|_| io::Error::other("client map poisoned"))?;
+        if guard.is_some() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        let mapping = Mapping::new(&self.0)?;
+        // SAFETY: the whole requested byte range lies inside this mapping.
+        let ptr = unsafe { mapping.ptr.as_ptr().add(offset as usize) };
+        *guard = Some(mapping);
+        memory_barrier();
+        Ok(ptr)
+    }
+    /// # Safety
+    /// No pointer from map_client may be used concurrently or afterwards.
+    pub unsafe fn unmap_client(&self) {
+        memory_barrier();
+        self.0
+            .client_map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {

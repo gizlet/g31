@@ -2,7 +2,9 @@
 #include <string.h>
 _Static_assert(sizeof(struct g31_header) == 16, "g31_header size");
 _Static_assert(_Alignof(struct g31_header) == 8, "g31_header alignment");
-_Static_assert(sizeof(struct g31_api_v1) == 136, "g31_api_v1 size");
+_Static_assert(sizeof(struct g31_api_v1) == 144, "g31_api_v1 size");
+_Static_assert(sizeof(struct g31_compute) == 56, "compute callbacks");
+_Static_assert(offsetof(struct g31_api_v1,compute) == 136, "compute table");
 _Static_assert(offsetof(struct g31_api_v1,interop) == 128, "interop offset");
 _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
 _Static_assert(sizeof(struct g31_image_desc) == 128, "image description");
@@ -64,6 +66,9 @@ int main(void) {
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
+    if (!api->compute() || api->compute()->gpu_id(NULL) ||
+        api->compute()->compile(NULL,0,"main",NULL,0) ||
+        api->compute()->map(NULL,0,1) || api->compute()->submit(NULL,NULL,NULL,0,NULL,0)) return 10;
     struct g31_image_desc desc = {0};
     if (api->interop()->describe_image(NULL,&desc) || api->interop()->render_fd(NULL) >= 0) return 9;
     if (api->open(-1) || api->create(NULL,1) || api->export_fd(NULL) >= 0) return 2;

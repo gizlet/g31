@@ -17,6 +17,7 @@ pub const CONDITIONAL_BIND: u64 = 128;
 pub const LINEAR_DRAWS: u64 = 256;
 pub const INTEROP: u64 = 512;
 pub const RASTER: u64 = 1024;
+pub const COMPUTE: u64 = 2048;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -49,6 +50,23 @@ pub struct Api {
     pub fence_destroy: unsafe extern "C" fn(Handle),
     pub gl: extern "C" fn() -> *const GlApi,
     pub interop: extern "C" fn() -> *const interop::Interop,
+    pub compute: extern "C" fn() -> *const Compute,
+}
+#[repr(C)]
+pub struct Compute {
+    pub compile: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+    ) -> Handle,
+    pub reflect: unsafe extern "C" fn(Handle, *mut u32, *mut u32, *mut u32) -> bool,
+    pub destroy: unsafe extern "C" fn(Handle),
+    pub submit: unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64) -> Handle,
+    pub map: unsafe extern "C" fn(Handle, u64, usize) -> *mut u8,
+    pub unmap: unsafe extern "C" fn(Handle),
+    pub gpu_id: unsafe extern "C" fn(Handle) -> u32,
 }
 
 #[repr(C)]
@@ -149,7 +167,8 @@ mod tests {
     fn prefix_and_compatibility() {
         assert_eq!(size_of::<Header>(), 16);
         assert_eq!(std::mem::offset_of!(Api, open), 16);
-        assert_eq!(API_BYTES, 136);
+        assert_eq!(API_BYTES, 144);
+        assert_eq!(size_of::<Compute>(), 56);
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);

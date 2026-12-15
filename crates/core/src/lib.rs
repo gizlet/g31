@@ -1,5 +1,6 @@
 //! Single owner of DRM objects. All pointers crossing this boundary are opaque.
 //! Callers must keep a handle alive until the last invocation using it returns.
+mod compute;
 mod fence;
 pub mod gl;
 pub mod interop;
@@ -23,7 +24,8 @@ static TABLE: Api = Api {
             | g31_abi::CONDITIONAL_BIND
             | g31_abi::LINEAR_DRAWS
             | g31_abi::INTEROP
-            | g31_abi::RASTER,
+            | g31_abi::RASTER
+            | g31_abi::COMPUTE,
     ),
     open,
     close,
@@ -40,6 +42,7 @@ static TABLE: Api = Api {
     fence_destroy: fence::fence_destroy,
     gl: gl::table,
     interop: interop::table,
+    compute: compute::table,
 };
 
 #[unsafe(no_mangle)]

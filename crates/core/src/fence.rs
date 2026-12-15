@@ -25,13 +25,17 @@ pub(crate) unsafe extern "C" fn clear_async(
     if buffer.file_id() != device.id() || u64::from(stride) * u64::from(height) > buffer.size() {
         return null_mut();
     }
+    issue(|| device.clear_rgba8(buffer, [width, height], stride, rgba.to_le_bytes(), &[]))
+}
+
+pub(crate) fn issue(start: impl FnOnce() -> std::io::Result<Fence>) -> Handle {
     // Reserve before issuing work. A host allocation failure cannot turn an
     // accepted GPU submission into an unobservable result.
     let slot = allocate(Slot::None);
     if slot.is_null() {
         return null_mut();
     }
-    match device.clear_rgba8(buffer, [width, height], stride, rgba.to_le_bytes(), &[]) {
+    match start() {
         Ok(fence) => {
             // SAFETY: exclusive initialized slot, published only below.
             unsafe { *slot = Some(fence) };

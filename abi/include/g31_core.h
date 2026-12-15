@@ -14,6 +14,18 @@ enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4, G31_SURFACES = 8, G31
 enum { G31_SHADER_OBJECTS = 64, G31_CONDITIONAL_BIND = 128, G31_LINEAR_DRAWS = 256 };
 enum { G31_INTEROP = 512 };
 enum { G31_RASTER = 1024 };
+enum { G31_COMPUTE = 2048 };
+struct g31_compute {
+    void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,
+                     const uint32_t *specialization, size_t pair_count);
+    bool (*reflect)(void *kernel, uint32_t *set, uint32_t *binding, uint32_t *push_bytes);
+    void (*destroy)(void *kernel);
+    void *(*submit)(void *device, void *kernel, const uint8_t *push, size_t push_bytes,
+                    void *destination, uint64_t offset);
+    uint8_t *(*map)(void *bo, uint64_t offset, size_t bytes);
+    void (*unmap)(void *bo);
+    uint32_t (*gpu_id)(void *device);
+};
 struct g31_gl_api {
     void *(*create)(uint32_t client,void *share);
     void (*destroy)(void *context);
@@ -45,6 +57,7 @@ struct g31_api_v1 {
     void (*fence_destroy)(void *fence);
     const struct g31_gl_api *(*gl)(void);
     const struct g31_interop *(*interop)(void);
+    const struct g31_compute *(*compute)(void);
 };
 const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
 #ifdef __cplusplus
