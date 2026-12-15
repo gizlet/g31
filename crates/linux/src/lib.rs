@@ -19,7 +19,9 @@ pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
     RasterState, StencilOp, StencilTest,
 };
-pub use g31_bifrost::texture::{Filter, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap};
+pub use g31_bifrost::texture::{
+    BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,
+};
 pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind};
 pub use submit::{Fence, Stage, Status};
@@ -32,7 +34,7 @@ pub use triangle::input::{
 pub use triangle::mrt::{MrtColor, MrtOp};
 pub use triangle::pass::{ColorAttachment, ColorLoad, RectClear, RenderOp, ResolveRegion};
 pub use triangle::polygon::Expanded;
-pub use triangle::raster::{DepthStencil, RasterDraw, SampledImage};
+pub use triangle::raster::{BlockSupport, DepthStencil, RasterDraw, SampledImage, texture_bytes};
 pub use triangle::vertices::VertexBatch;
 
 use std::{

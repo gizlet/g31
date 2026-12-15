@@ -8,6 +8,8 @@ use g31_bifrost::{
     triangle::{CONTEXT, SampleMode, StoreOrder},
 };
 use std::io;
+mod upload;
+pub use upload::{BlockSupport, texture_bytes};
 
 #[derive(Clone, Debug)]
 pub struct SampledImage {
@@ -30,7 +32,17 @@ impl SampledImage {
     }
 
     pub(super) fn validate(&self, device: &Device) -> io::Result<()> {
-        if !self.buffer.transfer_data() || self.source.as_ref().is_some_and(|b| !b.transfer_data())
+        upload::available(
+            device.info(),
+            self.info.format(),
+            self.info.srgb,
+            self.info.sampler,
+        )?;
+        if !self.buffer.transfer_data()
+            || self
+                .source
+                .as_ref()
+                .is_some_and(|b| !b.transfer_data() || b.shares_image(&self.buffer))
         {
             return Err(invalid("invalid or failed sampled storage"));
         }
@@ -135,10 +147,10 @@ pub(super) struct TextureInfo {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TextureSource {
-    /// Packed RGBA8 levels following this descriptor, starting at PIXELS.
-    Inline,
-    /// Packed RGBA8 levels in the original upload, never an intermediate view.
-    Levels(Mapping),
+    /// Packed levels following this descriptor, starting at PIXELS.
+    Inline(Format),
+    /// Levels in the original upload, never an intermediate view.
+    Levels(Mapping, Format),
     Plane(Plane),
 }
 
@@ -183,7 +195,7 @@ impl TextureInfo {
             srgb: false,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
-            source: TextureSource::Inline,
+            source: TextureSource::Inline(Format::Rgba8),
         }
     }
 
@@ -193,12 +205,18 @@ impl TextureInfo {
             _ => None,
         }
     }
+    pub fn format(self) -> Format {
+        match self.source {
+            TextureSource::Inline(format) | TextureSource::Levels(_, format) => format,
+            TextureSource::Plane(p) => p.format,
+        }
+    }
 
     pub fn separate_storage(self) -> Option<Mapping> {
         match self.source {
             TextureSource::Plane(p) => Some(p.mapping),
-            TextureSource::Levels(m) => Some(m),
-            TextureSource::Inline => None,
+            TextureSource::Levels(m, _) => Some(m),
+            TextureSource::Inline(_) => None,
         }
     }
 
@@ -220,7 +238,7 @@ impl TextureInfo {
 
     pub fn rebound(self, mapping: Mapping, sampler: Sampler, params: SamplerParams) -> Self {
         let source = match self.source {
-            TextureSource::Inline => TextureSource::Levels(self.mapping),
+            TextureSource::Inline(format) => TextureSource::Levels(self.mapping, format),
             source => source,
         };
         Self {
@@ -232,11 +250,34 @@ impl TextureInfo {
         }
     }
 
+    /// Interpret the two v7 surface words without trusting the encoded
+    /// length, pitch or ASTC tag. Only the untagged pointer enters the BO
+    /// graph. Both JS1 and JS0 must retain the complete padded level.
+    pub fn mip_span(self, mip: usize, tagged: u64, strides: u64) -> io::Result<(u64, u64)> {
+        if mip >= usize::from(self.levels) || tagged & 63 != self.format().surface_tag() {
+            return Err(invalid("invalid texture mip or compression tag"));
+        }
+        let (pitch, bytes) = if let Some(p) = self.plane() {
+            (p.stride, u64::from(p.stride) * u64::from(self.size[1]))
+        } else {
+            let level = upload::layout(self.size, mip, self.format())?;
+            (level.pitch, u64::from(level.bytes))
+        };
+        if strides as u32 != pitch || strides >> 32 != bytes {
+            return Err(invalid("texture surface row or layer stride mismatch"));
+        }
+        Ok((tagged & !63, bytes))
+    }
+
     pub fn descriptor(self) -> io::Result<[u8; TEXTURE_BYTES]> {
+        self.descriptor_with_features([0; 4])
+    }
+    pub fn descriptor_with_features(self, features: [u64; 4]) -> io::Result<[u8; TEXTURE_BYTES]> {
         self.check_owner(self.mapping.file, self.mapping, self.separate_storage())?;
         let gpu = self.mapping.gpu_va;
         let count = usize::from(self.levels);
-        let allocation = chain_size(self.size, count, self.sampler, self.clamped)?;
+        let format = self.format();
+        let allocation = upload::chain_size(self.size, count, self.sampler, self.clamped, format)?;
         if self.mapping.size < TEXTURE_BYTES as u64 || self.plane().is_some() && count != 1 {
             return Err(invalid(
                 "expected one external level and a complete descriptor",
@@ -247,9 +288,14 @@ impl TextureInfo {
             bytes: 0,
             layout: Layout::Linear { pitch: 0 },
         }; MAX_MIPS];
-        let format = if let Some(plane) = self.plane() {
-            if self.srgb {
-                return Err(invalid("sRGB decoding requires an owned color upload"));
+        if let Some(plane) = self.plane() {
+            if self.srgb
+                || !matches!(
+                    format,
+                    Format::Rgba8 | Format::Bgra8 | Format::Rgbx8 | Format::Bgrx8
+                )
+            {
+                return Err(invalid("external image must be a linear 8-bit color plane"));
             }
             let offset = u64::from(plane.offset);
             surfaces[0] = Surface {
@@ -267,7 +313,6 @@ impl TextureInfo {
                     pitch: plane.stride,
                 },
             };
-            plane.format
         } else {
             let upload = self.separate_storage().unwrap_or(self.mapping);
             if upload.size < u64::from(allocation) {
@@ -275,7 +320,11 @@ impl TextureInfo {
             }
             let mut offset = sampled::PIXELS as u64;
             for (i, s) in surfaces[..count].iter_mut().enumerate() {
-                let (pitch, length) = level_layout(self.size, i)?;
+                let upload::Level {
+                    pitch,
+                    bytes: length,
+                    ..
+                } = upload::layout(self.size, i, format)?;
                 *s = Surface {
                     gpu: upload
                         .gpu_va
@@ -286,8 +335,7 @@ impl TextureInfo {
                 };
                 offset += u64::from(length);
             }
-            Format::Rgba8
-        };
+        }
         if self.plane().is_some_and(|p| p.depth_pair) {
             if self.sampler != Sampler::NEAREST
                 || self.params != SamplerParams::default()
@@ -304,84 +352,23 @@ impl TextureInfo {
             srgb: self.srgb,
             mips: &surfaces[..count],
         }
-        .encode_with_params(gpu, self.sampler, self.params)
+        .encode_with_features(gpu, self.sampler, self.params, features)
         .map_err(io::Error::other)
     }
 }
 
-pub(super) fn level_layout([w, h]: [u32; 2], i: usize) -> io::Result<(u32, u32)> {
-    if i >= MAX_MIPS {
-        return Err(invalid("invalid mip level"));
-    }
-    let [width, height] = [(w >> i).max(1), (h >> i).max(1)];
-    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
-        return Err(invalid("invalid texture extent"));
-    }
-    let pitch = (width * 4).next_multiple_of(64);
-    Ok((pitch, pitch * height))
-}
-
+#[cfg(test)]
 fn chain_size(size: [u32; 2], count: usize, sampler: Sampler, clamped: bool) -> io::Result<u32> {
-    if size.contains(&0) || size.iter().any(|&n| n > 16384) {
-        return Err(invalid("invalid mip base"));
-    }
-    let max = size[0].max(size[1]).ilog2() as usize + 1;
-    if count == 0 || count > max || (!clamped && sampler.mip.is_some() && count != max) {
-        return Err(invalid("incomplete or excess mip levels"));
-    }
-    let mut total = sampled::PIXELS as u32;
-    for i in 0..count {
-        total = total
-            .checked_add(level_layout(size, i)?.1)
-            .ok_or(invalid("mip storage overflow"))?;
-    }
-    Ok(total)
+    upload::chain_size(size, count, sampler, clamped, Format::Rgba8)
 }
-
-fn validate_upload(
-    size: [u32; 2],
-    levels: &[(&[u8], usize)],
-    sampler: Sampler,
-    clamped: bool,
-) -> io::Result<u32> {
-    let bytes = chain_size(size, levels.len(), sampler, clamped)?;
-    for (i, &(src, pitch)) in levels.iter().enumerate() {
-        let width = (size[0] >> i).max(1) as usize * 4;
-        let height = (size[1] >> i).max(1) as usize;
-        let end = pitch
-            .checked_mul(height - 1)
-            .and_then(|n| n.checked_add(width))
-            .ok_or(invalid("source mip pitch overflow"))?;
-        if pitch < width || src.len() < end {
-            return Err(invalid("source mip overrun"));
-        }
-    }
-    Ok(bytes)
-}
-
+#[cfg(test)]
 fn upload_image(info: TextureInfo, levels: &[(&[u8], usize)]) -> io::Result<Vec<u8>> {
     if info.separate_storage().is_some() || levels.len() != usize::from(info.levels) {
         return Err(invalid("mip layout mismatch"));
     }
-    let size = validate_upload(info.size, levels, info.sampler, info.clamped)?;
-    let descriptor = info.descriptor()?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(size as usize)
-        .map_err(io::Error::other)?;
-    data.resize(size as usize, 0);
-    data[..TEXTURE_BYTES].copy_from_slice(&descriptor);
-    let mut at = sampled::PIXELS;
-    for (i, &(src, pitch)) in levels.iter().enumerate() {
-        let (row, len) = level_layout(info.size, i)?;
-        let width = (info.size[0] >> i).max(1) as usize * 4;
-        for (y, dst) in data[at..at + len as usize]
-            .chunks_exact_mut(row as usize)
-            .enumerate()
-        {
-            dst[..width].copy_from_slice(&src[y * pitch..y * pitch + width]);
-        }
-        at += len as usize;
-    }
+    let plan = upload::Upload::new(info.size, levels, info.format(), info.sampler, info.clamped)?;
+    let mut data = vec![0; plan.bytes as usize];
+    plan.write(&mut data, &info.descriptor()?);
     Ok(data)
 }
 
@@ -420,7 +407,7 @@ impl Device {
             sampler,
             SamplerParams::default(),
             false,
-            false,
+            (Format::Rgba8, false),
         )
     }
 
@@ -459,7 +446,7 @@ impl Device {
         params: SamplerParams,
         srgb: bool,
     ) -> io::Result<SampledImage> {
-        self.upload_tight(size, levels, sampler, params, true, srgb)
+        self.upload_levels_with_format(size, levels, sampler, params, Format::Rgba8, srgb)
     }
 
     fn upload_tight(
@@ -469,25 +456,16 @@ impl Device {
         sampler: Sampler,
         params: SamplerParams,
         clamped: bool,
-        srgb: bool,
+        encoding: (Format, bool),
     ) -> io::Result<SampledImage> {
-        chain_size(size, levels.len(), sampler, clamped)?;
-        let mut pitched = [(&[][..], 0usize); MAX_MIPS];
-        for (i, src) in levels.iter().enumerate() {
-            let width = (size[0] >> i).max(1) as usize * 4;
-            let height = (size[1] >> i).max(1) as usize;
-            if src.len() != width * height {
-                return Err(invalid("expected tight mip data"));
-            }
-            pitched[i] = (*src, width);
-        }
+        let pitched = upload::tight(size, levels, encoding.0)?;
         self.upload_pitched(
             size,
             &pitched[..levels.len()],
             sampler,
             params,
             clamped,
-            srgb,
+            encoding,
         )
     }
 
@@ -505,7 +483,7 @@ impl Device {
             sampler,
             SamplerParams::default(),
             false,
-            false,
+            (Format::Rgba8, false),
         )
     }
 
@@ -516,13 +494,14 @@ impl Device {
         sampler: Sampler,
         params: SamplerParams,
         clamped: bool,
-        srgb: bool,
+        (format, srgb): (Format, bool),
     ) -> io::Result<SampledImage> {
+        upload::available(self.info(), format, srgb, sampler)?;
         params
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
-        let bytes = validate_upload(size, levels, sampler, clamped)?;
-        let buffer = self.allocate(bytes, MemoryKind::Data)?;
+        let plan = upload::Upload::new(size, levels, format, sampler, clamped)?;
+        let mut buffer = self.allocate(plan.bytes, MemoryKind::Data)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
@@ -531,9 +510,10 @@ impl Device {
             srgb,
             sampler,
             params,
-            source: TextureSource::Inline,
+            source: TextureSource::Inline(format),
         };
-        buffer.write(0, &upload_image(info, levels)?)?;
+        let descriptor = info.descriptor_with_features(self.info().texture_features)?;
+        buffer.initialize_texture(plan.bytes, |out| plan.write(out, &descriptor))?;
         Ok(SampledImage {
             buffer,
             source: None,
@@ -557,17 +537,28 @@ impl Device {
             return Err(invalid("depth restore requires its fixed sampler"));
         }
         if sampler == old.sampler && params == old.params {
+            old.descriptor_with_features(self.info().texture_features)?;
             return Ok(image.clone());
         }
         params
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
-        chain_size(old.size, usize::from(old.levels), sampler, old.clamped)?;
+        upload::available(self.info(), old.format(), old.srgb, sampler)?;
+        upload::chain_size(
+            old.size,
+            usize::from(old.levels),
+            sampler,
+            old.clamped,
+            old.format(),
+        )?;
         let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
         let info = old.rebound(buffer.mapping(), sampler, params);
         let source = image.source.as_ref().unwrap_or(&image.buffer).clone();
         info.check_owner(self.id(), buffer.mapping(), Some(source.mapping()))?;
-        buffer.write(0, &info.descriptor()?)?;
+        buffer.write(
+            0,
+            &info.descriptor_with_features(self.info().texture_features)?,
+        )?;
         Ok(SampledImage {
             buffer,
             source: Some(source),
@@ -851,7 +842,7 @@ mod tests {
         );
         assert!(
             TextureInfo {
-                source: TextureSource::Levels(Mapping { size: 1151, ..SRC }),
+                source: TextureSource::Levels(Mapping { size: 1151, ..SRC }, Format::Rgba8),
                 ..view
             }
             .descriptor()
@@ -916,7 +907,7 @@ mod tests {
             clamped: true,
             srgb: false,
             params: SamplerParams::default(),
-            source: TextureSource::Inline,
+            source: TextureSource::Inline(Format::Rgba8),
         };
         let src = [(&[0xa7; 13 * 9 * 4][..], 52), (&[0xce; 6 * 4 * 4][..], 24)];
         let image = upload_image(info, &src).unwrap();
@@ -967,7 +958,7 @@ mod tests {
             srgb: false,
             sampler,
             params: SamplerParams::default(),
-            source: TextureSource::Inline,
+            source: TextureSource::Inline(Format::Rgba8),
         };
         let base: [u8; 68] = std::array::from_fn(|i| i as u8);
         let middle = [0xa9; 8];
@@ -1074,7 +1065,7 @@ mod tests {
             srgb: false,
             sampler: clamp(false),
             params: SamplerParams::default(),
-            source: TextureSource::Inline,
+            source: TextureSource::Inline(Format::Rgba8),
         };
         let data: [u8; 24] = std::array::from_fn(|i| i as u8);
         let b = upload_image(info, &[(&data, 12)]).unwrap();
@@ -1093,7 +1084,7 @@ mod tests {
             });
             assert!(info.descriptor().is_err());
         }
-        info.source = TextureSource::Inline;
+        info.source = TextureSource::Inline(Format::Rgba8);
         info.sampler.mip = Some(Filter::Linear);
         assert!(info.descriptor().is_err());
     }

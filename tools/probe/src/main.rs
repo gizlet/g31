@@ -1,19 +1,27 @@
 //! Opt-in hardware probe. Never fall back to software devices.
-use g31_linux::{Device, MemoryKind};
+mod formats;
+
+use g31_linux::{Device, DeviceInfo, MemoryKind};
 use serde_json::{Value, json};
 use std::{env, fs, io, path::Path, process::ExitCode, time::Duration};
 
-fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
-    let device = Device::open(node)?;
-    let d = device.info();
-    let mut report = json!({
-        "node":node,"kernel":fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
+fn metadata(node: &Path, kernel: &str, d: &DeviceInfo) -> Value {
+    json!({
+        "node":node,"kernel":kernel.trim(),
         "gpu_id":d.gpu_id,"revision":d.gpu_revision,"shader_present":d.shader_present,
         "js_present":d.js_present,"tiler_features":d.tiler_features,"max_threads":d.max_threads,
         "thread_tls_alloc":d.thread_tls_alloc,"drm":d.drm_version,
         "timestamp_frequency":d.timestamp_frequency,"coherent":d.coherent,
         "syncobj":d.syncobj,"timeline":d.timeline,
-    });
+        "texture_features":d.texture_features,
+        "native_block_formats":formats::native(d),
+    })
+}
+
+fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
+    let device = Device::open(node)?;
+    let d = device.info();
+    let mut report = metadata(node, &fs::read_to_string("/proc/sys/kernel/osrelease")?, d);
     if submit {
         let timeout = Duration::from_secs(5);
         report["js1_u64"] = json!(device.probe_write_value(timeout)?);

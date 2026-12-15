@@ -67,6 +67,7 @@ fn graph(
         None,
         SampleMode::Single,
         None,
+        [0; 4],
     )
 }
 
@@ -139,6 +140,7 @@ fn batch_graph(
     depth: Option<raster::DepthInfo>,
     mode: SampleMode,
     mrt: Option<&mrt::Frame>,
+    texture_features: [u64; 4],
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -478,7 +480,7 @@ fn batch_graph(
             let texture = Address::new(bo, 0, table_size);
             let sampler = Address::new(bo, table_size, 32);
             let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
-            let bytes = info.descriptor()?;
+            let bytes = info.descriptor_with_features(texture_features)?;
             let source = if let Some(mapping) = info.separate_storage() {
                 let source = mapping.bo();
                 if [a, b, c, d, bo].contains(&source)
@@ -505,17 +507,10 @@ fn batch_graph(
                 }
                 let mut base = offset;
                 for mip in 0..usize::from(info.levels) {
-                    let size = if let Some(plane) = info.plane() {
-                        u64::from(plane.stride) * u64::from(info.size[1])
-                    } else {
-                        u64::from(raster::level_layout(info.size, mip)?.1)
-                    };
+                    let at = table_size as usize + 32 + 16 * mip;
+                    let (va, size) = info.mip_span(mip, ptr(&bytes, at), ptr(&bytes, at + 8))?;
                     let pixels = Address::new(source, base, size);
-                    chain.reference(
-                        level,
-                        pixels,
-                        ptr(&bytes, table_size as usize + 32 + 16 * mip),
-                    );
+                    chain.reference(level, pixels, va);
                     base += size;
                 }
             }

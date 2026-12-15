@@ -1,20 +1,14 @@
 //! Bifrost texture + sampler descriptors for normalized 2D sampling.
 //! The surface array follows the two 32-byte descriptors, with one
 //! 16-byte pointer/stride entry for each mip. Keep each mip BO resident.
-use crate::{Error, Surface, double, end, word};
+mod format;
+use crate::{Error, Layout, Surface, double, end, word};
+pub use format::{BlockFormat, Format};
 
 pub const MAX_MIPS: usize = 15;
 pub const TEXTURE_BYTES: usize = 64 + MAX_MIPS * 16;
 /// Supported sampler bias, applied in both directions before LOD selection.
 pub const MAX_LOD_BIAS: f32 = 16.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Rgba8,
-    Bgra8,
-    Rgbx8,
-    Bgrx8,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -123,6 +117,25 @@ pub struct Texture2D<'a> {
 }
 
 impl Texture2D<'_> {
+    /// Recheck the full immutable record against a particular device and
+    /// image. This also verifies ASTC pointer tags and inactive mip slots.
+    pub fn validate_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        image: &[u8],
+    ) -> Result<(), Error> {
+        if image.len() < TEXTURE_BYTES {
+            return Err(Error::Truncated);
+        }
+        if image != self.encode_with_features(gpu, sampler, params, features)? {
+            return Err(Error::InvalidSampler);
+        }
+        Ok(())
+    }
+
     /// gpu points to the texture header. Bind gpu+32 as the sampler table.
     /// The hardware interprets each level independently at its own pitch.
     pub fn encode(&self, gpu: u64, sampler: Sampler) -> Result<[u8; TEXTURE_BYTES], Error> {
@@ -135,6 +148,18 @@ impl Texture2D<'_> {
         sampler: Sampler,
         params: SamplerParams,
     ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_with_features(gpu, sampler, params, [0; 4])
+    }
+
+    /// Compressed sampling requires the actual render device's texture
+    /// feature registers. Uncompressed views use the same layout as before.
+    pub fn encode_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
         params.validate()?;
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
         let [w, h] = self.size;
@@ -145,19 +170,27 @@ impl Texture2D<'_> {
             return Err(Error::InvalidTarget);
         }
         let mut image = [0; TEXTURE_BYTES];
-        let order = match self.format {
-            Format::Rgba8 => 0,
-            Format::Bgra8 => 4,
-            Format::Rgbx8 => 16,
-            Format::Bgrx8 => 20,
-        };
-        let format = order | (187 << 12) | (u32::from(self.srgb) << 20);
+        let format = self.format.pixel_format(self.srgb, features)?;
+        let [bw, bh] = self.format.dimensions();
+        let tag = self.format.surface_tag();
         word(&mut image, 0, 2 | (2 << 4) | (format << 10));
         word(&mut image, 4, (w - 1) | ((h - 1) << 16));
         let max_level = self.mips.len() as u32 - 1;
         let mut layout = 0;
         for (i, level) in self.mips.iter().enumerate() {
-            let (block, row, step) = level.layout.checked((w >> i).max(1), (h >> i).max(1), 4)?;
+            // Minify in texels, then round up to complete compression blocks.
+            // Layout::UTiled represents 16x16 texel tiles. Native compressed
+            // U-tiling uses 4x4 blocks, so only linear uploads are accepted.
+            if matches!(self.format, Format::Block(_))
+                && !matches!(level.layout, Layout::Linear { .. })
+            {
+                return Err(Error::InvalidTarget);
+            }
+            let (block, row, step) = level.layout.checked(
+                (w >> i).max(1).div_ceil(bw),
+                (h >> i).max(1).div_ceil(bh),
+                self.format.block_bytes(),
+            )?;
             if i > 0 && block != layout {
                 return Err(Error::InvalidTarget);
             }
@@ -175,7 +208,7 @@ impl Texture2D<'_> {
                 return Err(Error::Overlap);
             }
             let at = 64 + 16 * i;
-            double(&mut image, at, level.gpu);
+            double(&mut image, at, level.gpu | tag);
             word(&mut image, at + 8, row);
             word(&mut image, at + 12, step);
         }
@@ -200,7 +233,11 @@ impl Texture2D<'_> {
             // in the format and an identity post-swizzle. The sampler takes
             // logical channels, even when the pixel bytes are stored BGRA.
             for (i, channel) in params.border.into_iter().enumerate() {
-                word(&mut image, 48 + 4 * i, channel.clamp(0.0, 1.0).to_bits());
+                word(
+                    &mut image,
+                    48 + 4 * i,
+                    self.format.border(channel).to_bits(),
+                );
             }
         }
         Ok(image)

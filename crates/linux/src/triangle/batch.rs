@@ -33,6 +33,7 @@ struct Plan<'a> {
     order: StoreOrder,
     mode: SampleMode,
     textures: Vec<Option<TextureInfo>>,
+    texture_features: [u64; 4],
     sampled_planes: Vec<&'a Buffer>,
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
@@ -167,6 +168,7 @@ impl<'a> Plan<'a> {
             order: StoreOrder::Rgba,
             mode: SampleMode::Single,
             textures,
+            texture_features: [0; 4],
             sampled_planes: Vec::new(),
             states,
             depth: None,
@@ -453,6 +455,7 @@ impl<'a> Plan<'a> {
             self.depth,
             self.mode,
             self.mrt.map(|m| &m.frame),
+            self.texture_features,
         )
     }
     fn fragment_bytes(&self) -> usize {
@@ -568,6 +571,7 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.texture_features = self.info().texture_features;
         plan.mode = mode;
         plan.mrt = mrt;
         plan.stream = external
@@ -823,6 +827,7 @@ fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u
 mod tests {
     use super::*;
     mod blend;
+    mod blocks;
     mod msaa;
     mod outputs;
     mod polygon;
@@ -1144,7 +1149,7 @@ mod tests {
             },
         ] {
             plan.textures[1] = Some(TextureInfo {
-                source: TextureSource::Levels(source),
+                source: TextureSource::Levels(source, crate::TextureFormat::Rgba8),
                 ..second
             });
             assert!(plan.graph(&image, map()).is_err());

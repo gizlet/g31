@@ -450,6 +450,32 @@ impl Buffer {
         })
     }
 
+    /// Pack a fresh, private texture directly into the new GEM allocation.
+    /// One transfer covers the descriptors, row padding and every mip.
+    pub(super) fn initialize_texture(
+        &mut self,
+        len: u32,
+        encode: impl FnOnce(&mut [u8]),
+    ) -> io::Result<()> {
+        if !self.transfer_data()
+            || self.is_imported()
+            || Arc::strong_count(&self.0) != 1
+            || self
+                .0
+                .client_map
+                .lock()
+                .map_err(|_| io::Error::other("client mapping poisoned"))?
+                .is_some()
+        {
+            return Err(invalid("expected private texture allocation"));
+        }
+        self.access(0, len as usize, true, |ptr| {
+            // SAFETY: access bounds and exclusively locks the mapped range.
+            // The fresh native data BO has not escaped to any client.
+            encode(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
+        })
+    }
+
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         self.access(offset, dst.len(), false, |ptr| {
             // SAFETY: dst is uniquely borrowed and source is within the mapping.
