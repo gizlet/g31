@@ -767,3 +767,57 @@ fn precision_guard_accepts_only_balanced_non_nested_directives_preserving_lines(
         );
     }
 }
+
+#[test]
+fn vec3_position_alone_uses_attribute_zero_without_varying_exports() {
+    let source = include_str!("shaders/position3.vert");
+    let fs = include_str!("shaders/position3.frag");
+    let p = pair(source, fs);
+    let fragment = compile_shader(Stage::Fragment, fs).unwrap();
+    let opt = link(&compile_uv_vertex(source).unwrap(), &fragment).unwrap();
+    assert_eq!(p.code(), opt.code());
+    assert_eq!(p.active_attribute(), Some("position"));
+    assert_eq!(p.position_components(), 3);
+    assert_eq!(p.attribute_locations(), [None; 3]);
+    assert_eq!((p.uv_attribute(), p.color_attribute()), (None, None));
+    assert_eq!((p.varying(), p.interpolator_count()), (None, 0));
+    assert_eq!(p.uniform_words(), 20);
+    let mut values = M.to_vec();
+    values.extend([0.5, 0.25, 0.125, 1.]);
+    let push = p.push(Stage::Vertex, [128, 64], &values).unwrap();
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let v = model_all(
+        vertex,
+        &push,
+        [[0.5, -0.25, -0.75, f32::NAN], [f32::NAN; 4], [f32::NAN; 4]],
+    );
+    assert_eq!(v, [Some([88., 38., 0.4375, 0.5]), None, None, None]);
+    let f = model_all(
+        fragment,
+        &p.push(Stage::Fragment, [128, 64], &values).unwrap(),
+        [[f32::NAN; 4]; 3],
+    );
+    assert_eq!(f[0], Some([0.5, 0.25, 0.125, 1.]));
+    let relocated = source.replace("in vec3", "layout(location=15) in highp vec3");
+    let moved = pair(&relocated, fs);
+    assert_eq!(moved.attribute_locations(), [Some(15), None, None]);
+    assert_eq!(moved.code(), p.code());
+    let inactive = pair(
+        &source.replace("mvp * vec4(position, 1.0)", "vec4(1.0)"),
+        fs,
+    );
+    assert_eq!(inactive.active_attribute(), None);
+    for other in ["in vec2 uv;", "in vec4 ink;", "in vec3 p;"] {
+        let partial = source.replace("uniform mat4", &format!("{other}\nuniform mat4"));
+        assert!(compile_shader(Stage::Vertex, &partial).is_err());
+        assert!(compile_uv_vertex(&partial).is_err());
+    }
+    let es100 = source
+        .replace("300 es", "100")
+        .replace("in vec3", "precision mediump float; attribute vec3");
+    let legacy = fs
+        .replace("300 es", "100")
+        .replace("out vec4 color;", "")
+        .replace("color =", "gl_FragColor =");
+    assert_eq!(pair(&es100, &legacy).code(), p.code());
+}

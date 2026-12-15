@@ -101,6 +101,7 @@ fn width(s: &str) -> Option<usize> {
 enum Profile {
     Plain,
     PackedUv,
+    Position3,
     SeparateAttributes,
     Sampled,
 }
@@ -150,7 +151,7 @@ impl<'a> Reader<'a> {
             && (!self.language.locations()
                 || !(vertex && input || !vertex && output)
                 || slot >= 16
-                || (slot != 0 && !uv && !separate))
+                || (slot != 0 && !uv && !separate && self.profile != Profile::Position3))
         {
             return Err(error(line, "unsupported shader location"));
         }
@@ -206,7 +207,12 @@ impl<'a> Reader<'a> {
                 self.locations[usize::from(uv)] = location.map(|n| n as u8);
             }
             let dest = if uv { &mut self.uv } else { &mut self.input };
-            if (vertex && decl.width != 2) || dest.replace(decl).is_some() {
+            let dimension = if self.profile == Profile::Position3 {
+                3
+            } else {
+                2
+            };
+            if (vertex && decl.width != dimension) || dest.replace(decl).is_some() {
                 return Err(error(line, "unexpected input type or duplicate input"));
             }
             self.leaf(decl, if uv { 2 } else { 0 })?;
@@ -641,7 +647,7 @@ impl<'a> Reader<'a> {
         let main = main.ok_or(error(tail.line, "missing shader output"))?;
         if self.stage == Stage::Vertex {
             if self.input.is_none() {
-                return Err(error(tail.line, "missing vec2 position attribute"));
+                return Err(error(tail.line, "missing vertex position attribute"));
             }
             if (separate && forwarded != [true; 2])
                 || (!separate && self.output.is_some() && varying.is_none())
@@ -716,8 +722,8 @@ pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
     compile_inputs(stage, source, Profile::Plain)
 }
 
-/// Packed vec2 position / vec2 UV, or independent vec3 position, vec2
-/// UV and vec4 color. Explicit GL locations are reflected separately.
+/// Packed vec2 position / vec2 UV, or vec3 position with optional
+/// independent UV and color. GL locations are reflected separately.
 pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
     compile_inputs(Stage::Vertex, source, Profile::PackedUv)
 }
@@ -734,16 +740,23 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
     if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
         select_precision(&mut p)?;
     }
-    if profile == Profile::PackedUv {
+    if stage == Stage::Vertex {
         let storage = if language.modern() { "in" } else { "attribute" };
         let mut declarations = p.tokens[p.at..].iter().take_while(|t| t.text != "void");
+        let mut inputs = 0;
+        let mut position3 = false;
         while let Some(t) = declarations.next() {
             if t.text == storage {
+                inputs += 1;
                 let ty = declarations.find(|t| !matches!(t.text, "highp" | "mediump" | "lowp"));
-                if ty.is_some_and(|ty| ty.text == "vec3") {
-                    profile = Profile::SeparateAttributes;
-                    break;
-                }
+                position3 |= ty.is_some_and(|ty| ty.text == "vec3");
+            }
+        }
+        if position3 {
+            if inputs == 1 {
+                profile = Profile::Position3;
+            } else if profile == Profile::PackedUv {
+                profile = Profile::SeparateAttributes;
             }
         }
     }
