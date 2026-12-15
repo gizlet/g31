@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x = 7) in;
+layout(std140, set = 0, binding = 3) uniform Scale {
+    uint scale;
+    uint extra;
+    uint unused[4];
+} params;
+layout(std430, set = 0, binding = 0) writeonly buffer Result {
+    uint value[];
+} result;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    result.value[x] = x * params.scale + params.extra;
+}

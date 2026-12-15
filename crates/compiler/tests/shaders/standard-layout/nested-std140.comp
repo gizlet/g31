@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 7) in;
+struct Pair { uint scale; uint extra; };
+struct Branch { uint head; Pair values; uint tail; };
+layout(std140, set = 0, binding = 3) uniform Scale {
+    uint prefix;
+    Branch branch;
+    uint suffix;
+} params;
+layout(std430, set = 0, binding = 0) writeonly buffer Result {
+    uint value[];
+} result;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    result.value[x] = x * params.branch.values.scale + params.branch.values.extra;
+}

@@ -6,8 +6,10 @@
 use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, compile_indexed, reserve};
 use std::fmt;
 mod annotations;
+mod layout;
 pub(crate) mod structured;
 use annotations::Offsets;
+use layout::Layout as BlockLayout;
 
 pub(crate) const MAX_WORDS: usize = MAX_NODES * 8;
 const INPUT: u32 = 1;
@@ -96,6 +98,8 @@ pub struct Module {
     pub push_bytes: u32,
     /// Additional packed words following the full declared push range.
     pub uniforms: Vec<UniformWord>,
+    /// True if any declared uniform block requires uniformBufferStandardLayout.
+    pub standard_layout: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,9 +112,11 @@ enum Kind<'a> {
     Label,
     SignedIndex,
     Scalar(Type),
-    Vector3(u32),
+    Vector(u32, u32),
+    Array(u32, u32, BlockLayout),
     RuntimeArray(u32),
-    Struct(&'a [u32]),
+    // The sole runtime array of a storage descriptor has no fixed size.
+    Struct(&'a [u32], Option<BlockLayout>),
     Pointer(u32, u32),
     Variable(u32, u32),
     Constant {
@@ -139,7 +145,7 @@ struct Decorations {
     block: bool,
     buffer_block: bool,
     global_id: bool,
-    array_stride: bool,
+    array_stride: Option<u32>,
     non_readable: bool,
     spec_id: Option<u32>,
     set: Option<u32>,
@@ -165,8 +171,8 @@ impl Id<'_> {
         }
         d.named = false;
         match self.kind {
-            Kind::Struct(fields) => {
-                if d.block == d.buffer_block
+            Kind::Struct(fields, layout) => {
+                if !d.block && !d.buffer_block && (d.unreadable_member || layout.is_none())
                     || d.members != fields.len()
                     || d.named_members > fields.len()
                 {
@@ -180,8 +186,9 @@ impl Id<'_> {
             }
             Kind::Variable(INPUT, _) if d.global_id => d.global_id = false,
             Kind::Variable(INPUT, _) => return false,
-            Kind::RuntimeArray(_) if d.array_stride => d.array_stride = false,
+            Kind::RuntimeArray(_) if d.array_stride == Some(4) => d.array_stride = None,
             Kind::RuntimeArray(_) => return false,
+            Kind::Array(..) => d.array_stride = None,
             Kind::Variable(STORAGE | UNIFORM, _) | Kind::UniformBlock(_) => {
                 if d.set.take().is_none() || d.binding.take().is_none() {
                     return false;
@@ -250,7 +257,11 @@ fn decorate(ids: &mut [Id<'_>], offsets: &mut Offsets, op: u16, args: &[u32]) ->
         (71, [1, n]) if d.spec_id.is_none() => d.spec_id = Some(*n),
         (71, [2]) if !d.block && !d.buffer_block => d.block = true,
         (71, [3]) if !d.block && !d.buffer_block => d.buffer_block = true,
-        (71, [6, 4]) if !d.array_stride => d.array_stride = true,
+        (71, [6, stride])
+            if d.array_stride.is_none() && *stride > 0 && stride.is_multiple_of(4) =>
+        {
+            d.array_stride = Some(*stride)
+        }
         (71, [11, 28]) if !d.global_id => d.global_id = true,
         (71, [11, 25]) if !d.workgroup_size => d.workgroup_size = true,
         (71, [25]) if !d.non_readable => d.non_readable = true,
@@ -329,6 +340,7 @@ struct Parser<'a> {
     indexed: bool,
     push_bytes: u32,
     offsets: Offsets,
+    standard_layout: bool,
     uniforms: Vec<UniformWord>,
     output: Option<usize>,
 }
@@ -442,7 +454,7 @@ impl<'a> Parser<'a> {
                         Value { ty: field, node }
                     }
                     Variable(INPUT, vector) if vector == *ty => {
-                        let Vector3(element) = id(&self.ids, vector)? else {
+                        let Vector(element, 3) = id(&self.ids, vector)? else {
                             return None;
                         };
                         InvocationVector(element)
@@ -532,41 +544,62 @@ impl<'a> Parser<'a> {
         .then_some(())
     }
 
+    fn uniform_access(
+        &self,
+        mut ty: u32,
+        mut word: UniformWord,
+        indices: &[u32],
+    ) -> Option<(u32, u32, Kind<'a>)> {
+        for &index in indices {
+            let n = self.member_index(index)? as u32;
+            let (field, delta) = match id(&self.ids, ty)? {
+                Kind::Struct(fields, Some(_)) => {
+                    (*fields.get(n as usize)?, self.offsets.get(ty, n as usize)?)
+                }
+                Kind::Array(t, len, _) if n < len => {
+                    let stride = self.ids.get(ty as usize)?.decorations.array_stride?;
+                    (t, stride.checked_mul(n)?)
+                }
+                Kind::Vector(t, width) if n < width => (t, 4 * n),
+                _ => return None,
+            };
+            word.offset = word.offset.checked_add(delta)?;
+            ty = field;
+        }
+        Some((UNIFORM, ty, Kind::UniformField(ty, word)))
+    }
+
     fn access(&self, ptr: u32, base: u32, indices: &[u32]) -> Option<Kind<'a>> {
         use Kind::*;
         let (class, pointee, access) = match (id(&self.ids, base)?, indices) {
             (Variable(INPUT, vector), [index]) if self.member_index(*index)? == 0 => {
-                let Vector3(t) = id(&self.ids, vector)? else {
+                let Vector(t, 3) = id(&self.ids, vector)? else {
                     return None;
                 };
                 (INPUT, t, GlobalXPointer(t))
             }
             (Variable(PUSH, block), [index]) => {
-                let Struct(fields) = id(&self.ids, block)? else {
+                let Struct(fields, _) = id(&self.ids, block)? else {
                     return None;
                 };
                 let i = self.member_index(*index)?;
                 let field = *fields.get(i)?;
                 (PUSH, field, PushField(field, i as u8))
             }
-            (UniformBlock(block), [index]) => {
-                let Struct(fields) = id(&self.ids, block)? else {
-                    return None;
-                };
-                let i = self.member_index(*index)?;
-                let field = *fields.get(i)?;
+            (UniformBlock(block), [_, ..]) => {
                 let d = self.ids.get(base as usize)?.decorations;
                 let word = UniformWord {
                     set: d.set?,
                     binding: d.binding?,
-                    offset: self.offsets.get(block, i)?,
+                    offset: 0,
                 };
-                (UNIFORM, field, UniformField(field, word))
+                self.uniform_access(block, word, indices)?
             }
+            (UniformField(field, word), [_, ..]) => self.uniform_access(field, word, indices)?,
             (Variable(class @ (UNIFORM | STORAGE), block), [member, tail @ ..])
                 if self.member_index(*member)? == 0 =>
             {
-                let Struct([field]) = id(&self.ids, block)? else {
+                let Struct([field], _) = id(&self.ids, block)? else {
                     return None;
                 };
                 match (id(&self.ids, *field)?, tail) {
@@ -596,32 +629,39 @@ impl<'a> Parser<'a> {
             (21, [n, 32, 0]) => (*n, Scalar(Type::U32)),
             (21, [n, 32, 1]) => (*n, SignedIndex),
             (22, [n, 32]) => (*n, Scalar(Type::F32)),
-            (23, [n, t, 3]) if id(table, *t)? == Scalar(Type::U32) => (*n, Vector3(*t)),
+            (23, [n, t, width @ 2..=4]) if matches!(id(table, *t)?, Scalar(_)) => {
+                (*n, Vector(*t, *width))
+            }
+            (28, [n, t, length]) => {
+                let len = self.member_index(*length)? as u32;
+                let stride = table.get(*n as usize)?.decorations.array_stride?;
+                let layout = BlockLayout::array(table, *t, len, stride)?;
+                (*n, Array(*t, len, layout))
+            }
             (29, [n, t]) if matches!(id(table, *t)?, Scalar(_)) => (*n, RuntimeArray(*t)),
             (30, [n, field]) if matches!(id(table, *field)?, RuntimeArray(_)) => {
-                (*n, Struct(&args[1..]))
+                (*n, Struct(&args[1..], None))
             }
-            (30, [n, fields @ ..])
-                if !fields.is_empty()
-                    && fields.len() <= MAX_NODES
-                    && fields
-                        .iter()
-                        .all(|&f| matches!(id(table, f), Some(Scalar(_)))) =>
-            {
-                (*n, Struct(fields))
+            (30, [n, fields @ ..]) if (1..=MAX_NODES).contains(&fields.len()) => {
+                let layout = BlockLayout::record(table, &self.offsets, *n, fields)?;
+                (*n, Struct(fields, Some(layout)))
             }
             (32, [n, class, p]) => {
                 let ty = id(table, *p)?;
                 let valid = match *class {
-                    INPUT => matches!(ty, Vector3(_) | Scalar(Type::U32)),
+                    INPUT => match ty {
+                        Vector(t, 3) => id(table, t)? == Scalar(Type::U32),
+                        Scalar(Type::U32) => true,
+                        _ => false,
+                    },
                     FUNCTION => matches!(ty, Scalar(_)),
-                    PUSH => matches!(ty, Struct(_) | Scalar(_)),
+                    PUSH => matches!(ty, Struct(..) | Scalar(_)),
                     UNIFORM => {
-                        matches!(ty, Struct(_) | Scalar(_))
+                        matches!(ty, Struct(..) | Scalar(_) | Array(..) | Vector(..))
                             || (self.version <= 0x10300 && matches!(ty, RuntimeArray(_)))
                     }
                     STORAGE if self.version >= 0x10300 => {
-                        matches!(ty, Struct(_) | Scalar(_) | RuntimeArray(_))
+                        matches!(ty, Struct(..) | Scalar(_) | RuntimeArray(_))
                     }
                     _ => false,
                 };
@@ -656,9 +696,12 @@ impl<'a> Parser<'a> {
                 )
             }
             (44 | 51, [ty, n, x, y, z]) => {
-                let Vector3(t) = id(table, *ty)? else {
+                let Vector(t, 3) = id(table, *ty)? else {
                     return None;
                 };
+                if id(table, t)? != Scalar(Type::U32) {
+                    return None;
+                }
                 let mut shape = [0; 3];
                 for (dst, &v) in shape.iter_mut().zip([x, y, z]) {
                     let Constant {
@@ -683,29 +726,28 @@ impl<'a> Parser<'a> {
                 }
                 let decorations = table.get(block as usize)?.decorations;
                 let slot = match (c, id(table, block)?) {
-                    (INPUT, Vector3(_)) => 2,
-                    (STORAGE | UNIFORM, Struct([field]))
+                    (INPUT, Vector(_, 3)) => 2,
+                    (STORAGE | UNIFORM, Struct([field], _))
                         if (c == STORAGE && decorations.block)
                             || (c == UNIFORM
                                 && self.version <= 0x10300
                                 && decorations.buffer_block) =>
                     {
-                        if self.offsets.get(block, 0)? != 0 {
+                        if self.offsets.get(block, 0)? != 0
+                            || !matches!(id(table, *field)?, Scalar(_) | RuntimeArray(_))
+                        {
                             return None;
                         }
                         self.indexed = matches!(id(table, *field)?, RuntimeArray(_));
                         0
                     }
-                    (UNIFORM, Struct(fields))
-                        if decorations.block
-                            && !decorations.unreadable_member
-                            && fields
-                                .iter()
-                                .all(|&f| matches!(id(table, f), Some(Scalar(_)))) =>
+                    (UNIFORM, Struct(_, Some(layout)))
+                        if decorations.block && !decorations.unreadable_member =>
                     {
+                        self.standard_layout |= layout.requires_standard()?;
                         return define(&mut self.ids, *n, UniformBlock(block));
                     }
-                    (PUSH, Struct(fields))
+                    (PUSH, Struct(fields, _))
                         if decorations.block
                             && !decorations.unreadable_member
                             && fields.len() <= usize::from(crate::isa::MAX_INPUT_WORDS)
@@ -798,6 +840,7 @@ pub fn compile_spirv(
         push_bytes: 0,
         uniforms: Vec::new(),
         offsets: Offsets::default(),
+        standard_layout: false,
         output: None,
     };
     let mut word = 5;
@@ -884,6 +927,7 @@ pub fn compile_spirv(
     };
     Ok(Module {
         uniforms: parser.uniforms,
+        standard_layout: parser.standard_layout,
         kernel: lower(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
         set: d.set.ok_or(Layout)?,
         binding: d.binding.ok_or(Layout)?,

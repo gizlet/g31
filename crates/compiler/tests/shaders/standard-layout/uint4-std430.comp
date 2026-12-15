@@ -1,0 +1,13 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 7) in;
+layout(std430, set = 0, binding = 3) uniform Scale {
+    uint lane[4];
+} params;
+layout(std430, set = 0, binding = 0) writeonly buffer Result {
+    uint value[];
+} result;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    result.value[x] = x * params.lane[1] + params.lane[3];
+}

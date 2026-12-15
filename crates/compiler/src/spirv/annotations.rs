@@ -17,8 +17,8 @@ impl Offsets {
     }
 
     pub fn finish(&mut self) -> Option<()> {
-        // Every supported member occupies one naturally aligned word
-        // (or is the sole runtime array in an output block).
+        // Reject duplicate offsets first. Full interval and padding checks
+        // run once the member types have been declared.
         self.0
             .sort_unstable_by_key(|&(block, _, offset)| (block, offset));
         if self
