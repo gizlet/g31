@@ -9,7 +9,10 @@ use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr::NonNull,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 const NOEXEC: u32 = 1;
@@ -85,6 +88,73 @@ fn validate_va(va: u64, size: u32, flags: u32, page: u32) -> io::Result<()> {
 
 pub(super) type Registry = Mutex<HashMap<u32, Weak<Storage>>>;
 
+/// A single page-rounded texture or sampler-view allocation. Tokens hold
+/// only the byte counter and, for a rebound view, the original texel token.
+/// They cannot keep a buffer, renderer or caller callback alive.
+#[derive(Debug)]
+pub struct TextureCharge {
+    budget: Arc<AtomicUsize>,
+    limit: usize,
+    bytes: u32,
+    page: u32,
+    backing: Option<Arc<Self>>,
+    attached: AtomicBool,
+}
+impl TextureCharge {
+    pub fn reserve(
+        budget: &Arc<AtomicUsize>,
+        limit: usize,
+        bytes: u32,
+        page: u32,
+    ) -> io::Result<Arc<Self>> {
+        Self::new(budget, limit, bytes, page, None)
+    }
+    pub fn descriptor(self: &Arc<Self>, page: u32) -> io::Result<Arc<Self>> {
+        if self.page != page {
+            return Err(invalid("sampler view changed page size"));
+        }
+        let root = self.backing.as_ref().unwrap_or(self);
+        Self::new(
+            &root.budget,
+            root.limit,
+            g31_bifrost::texture::TEXTURE_BYTES as u32,
+            page,
+            Some(root.clone()),
+        )
+    }
+    fn new(
+        budget: &Arc<AtomicUsize>,
+        limit: usize,
+        bytes: u32,
+        page: u32,
+        backing: Option<Arc<Self>>,
+    ) -> io::Result<Arc<Self>> {
+        if page < 4096 {
+            return Err(invalid("invalid texture allocation page size"));
+        }
+        let (bytes, _) = MemoryKind::Data.layout(bytes, page)?;
+        budget
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(bytes as usize)
+                    .filter(|&amount| amount <= limit)
+            })
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Ok(Arc::new(Self {
+            budget: budget.clone(),
+            limit,
+            bytes,
+            page,
+            backing,
+            attached: AtomicBool::new(false),
+        }))
+    }
+}
+impl Drop for TextureCharge {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.bytes as usize, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer(pub(super) Arc<Storage>);
 
@@ -102,6 +172,9 @@ pub(super) struct Storage {
     // A distinct VMA for a client using persistent WC host memory. Dropping
     // this mapping never revokes an internal transfer's pointer.
     client_map: Mutex<Option<Mapping>>,
+    // The final owner may be an accepted/unknown GPU job. Storage::drop
+    // closes GEM before Rust drops this field. Buffer clones stay one Arc.
+    texture_charge: OnceLock<Arc<TextureCharge>>,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -250,6 +323,7 @@ impl Device {
             dma_buf: a.dma_buf,
             map: Mutex::new(None),
             client_map: Mutex::new(None),
+            texture_charge: OnceLock::new(),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -337,6 +411,7 @@ impl Buffer {
             dma_buf: None,
             map: Mutex::new(None),
             client_map: Mutex::new(None),
+            texture_charge: OnceLock::new(),
         }))
     }
     pub fn handle(&self) -> u32 {
@@ -362,6 +437,40 @@ impl Buffer {
     }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
+    }
+    pub(super) fn charge_texture(
+        &mut self,
+        token: &Arc<TextureCharge>,
+        source: Option<&Buffer>,
+    ) -> io::Result<()> {
+        let owned = match (source, token.backing.as_ref()) {
+            (None, None) => true,
+            (Some(src), Some(root)) => src
+                .0
+                .texture_charge
+                .get()
+                .is_some_and(|p| Arc::ptr_eq(p, root)),
+            _ => false,
+        };
+        if !owned
+            || self.0.device.info.page_size != token.page
+            || self.0.size != token.bytes
+            || !self.transfer_data()
+            || self.is_imported()
+            || Arc::strong_count(&self.0) != 1
+            || self.0.texture_charge.get().is_some()
+        {
+            return Err(invalid(
+                "texture budget does not match the private allocation",
+            ));
+        }
+        if token.attached.swap(true, Ordering::AcqRel) {
+            return Err(invalid("texture budget token already in use"));
+        }
+        self.0
+            .texture_charge
+            .set(token.clone())
+            .map_err(|_| invalid("texture already accounted"))
     }
     pub fn is_write_back(&self) -> bool {
         self.0.flags & WB != 0 && !self.is_heap()

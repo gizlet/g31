@@ -23,6 +23,23 @@ pub struct SampledImage {
 }
 
 impl SampledImage {
+    /// Bind a reservation exactly once to the freshly allocated descriptor
+    /// BO. A rebound sampler's source already owns the texel reservation.
+    pub fn with_texture_charge(
+        mut self,
+        charge: &std::sync::Arc<crate::TextureCharge>,
+    ) -> io::Result<Self> {
+        if self.attachment_load || self.info.plane().is_some() {
+            return Err(invalid("attachment views do not own texture storage"));
+        }
+        self.info.check_owner(
+            self.buffer.file_id(),
+            self.buffer.mapping(),
+            self.source.as_ref().map(Buffer::mapping),
+        )?;
+        self.buffer.charge_texture(charge, self.source.as_ref())?;
+        Ok(self)
+    }
     pub(super) fn sampled_plane(&self) -> Option<&Buffer> {
         if self.attachment_load || self.info.plane().is_none() {
             None

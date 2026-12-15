@@ -23,7 +23,7 @@ pub use g31_bifrost::texture::{
     BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,
 };
 pub use g31_bifrost::triangle::Triangle;
-pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind};
+pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
 pub use triangle::batch::BatchDraw;
