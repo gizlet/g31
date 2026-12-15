@@ -434,6 +434,13 @@ pub(in crate::gl) fn dispatch(
         return Err(CONTEXT_LOST);
     }
     let capacity = bytes.data.len();
+    // A predecessor may belong to another context. A failed import must
+    // also poison this context, even when the failed write leaves the store.
+    let observe = |&error: &u32| {
+        if error == CONTEXT_LOST {
+            buffers.failed.store(true, Ordering::Release);
+        }
+    };
     if bytes.writes.len() >= MAX_PENDING
         || bytes
             .writes
@@ -442,7 +449,7 @@ pub(in crate::gl) fn dispatch(
     {
         // Sync objects are file-local. A new device cannot import an
         // internal dependency by reusing the old numeric sync handle.
-        bytes.sync_range(0..capacity)?;
+        bytes.sync_range(0..capacity).inspect_err(observe)?;
     }
     bytes.writes.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
     buffers.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
@@ -450,7 +457,7 @@ pub(in crate::gl) fn dispatch(
     let charge = match Charge::reserve(&bytes.gpu_budget, size) {
         Ok(charge) => charge,
         Err(_) => {
-            bytes.sync_range(0..capacity)?;
+            bytes.sync_range(0..capacity).inspect_err(observe)?;
             buffers.poll(true)?;
             Charge::reserve(&bytes.gpu_budget, size)?
         }

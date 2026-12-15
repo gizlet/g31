@@ -336,6 +336,12 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
     // SAFETY: GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS is one integer.
     unsafe { (gl.integer)(0x90eb, &mut invocations) };
     assert_eq!(invocations, 64);
+    for limit in [0x8263, 0x8266] {
+        // SAFETY: each component limit writes a single GLint.
+        unsafe { (gl.integer)(limit, &mut invocations) };
+        gl.expect(0);
+        assert_eq!(invocations, 62);
+    }
     for [x, y, z] in [[0, 1, 1], [65535, 0, 1], [1, 1, 0], [0; 3]] {
         (gl.direct)(x, y, z);
         gl.expect(0);

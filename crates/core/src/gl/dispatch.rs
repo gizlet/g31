@@ -619,7 +619,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8b8d => c.current() as i32,
         0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
-        0x8263 if c.client == Client::Es => 62,
+        0x8263 | 0x8266 if c.client == Client::Es => 62,
         0x8262 | 0x8264 | 0x8265 | 0x91bb..=0x91bd if c.client == Client::Es => 0,
         0x0b44..=0x0b46 => c.raster.integer(name)?,
         0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
