@@ -159,6 +159,7 @@ unsafe fn create<H: Object>(out: *mut H, alloc: Alloc<'_>, value: H::Data) -> Re
     if out.is_null() {
         return Err(INVALID);
     }
+    unsafe { out.write(H::from_raw(0)) };
     let a = unsafe { Allocator::copy(alloc)? };
     let object = H::new_handle(value, a, vk::SystemAllocationScope::OBJECT)?;
     unsafe { out.write(object) };
@@ -184,6 +185,7 @@ struct Queue {
     magic: std::cell::UnsafeCell<usize>,
     backend: queue::Queue,
     tail: Mutex<Option<Ticket>>,
+    health: g31_execution::Point,
 }
 impl Queue {
     unsafe fn get<'a>(raw: vk::Queue) -> Result<&'a Queue> {
@@ -191,7 +193,22 @@ impl Queue {
         unsafe { ptr.as_ref() }.ok_or(INVALID)
     }
 
+    // A permanently satisfied point samples the same stop state and lock
+    // as timeline waits, without reserving work. A fence may have no ticket
+    // at all if admission failed after a prefix of a multi-submit.
+    fn check_live(&self) -> Result {
+        self.backend
+            .sync()
+            .wait(
+                std::slice::from_ref(&self.health),
+                g31_execution::WaitMode::All,
+                std::time::Duration::ZERO,
+            )
+            .map_err(|_| LOST)
+    }
+
     fn idle(&self) -> Result {
+        self.check_live()?;
         let tail = self.tail.lock().unwrap().clone();
         if let Some(ticket) = tail {
             ticket.wait(std::time::Duration::MAX).map_err(error)?;
@@ -211,6 +228,7 @@ impl Logical {
             compute,
             queue: Queue {
                 magic: std::cell::UnsafeCell::new(LOADER_MAGIC),
+                health: backend.sync().timeline(0).at(0),
                 backend,
                 tail: Mutex::new(None),
             },
@@ -368,3 +386,5 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
             .or_else(|| sync::lookup(command)),
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::loader::fixture;

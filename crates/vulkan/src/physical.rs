@@ -22,6 +22,15 @@ fn valid_node(path: &str) -> bool {
 }
 
 pub(super) fn discover() -> Option<Physical> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(render) = crate::device::fixture() {
+        return Some(Physical {
+            dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
+            render,
+            gpu_id: 0,
+            heap_size: 4096,
+        });
+    }
     if cfg!(test) {
         return None;
     }
@@ -188,6 +197,15 @@ unsafe extern "system" fn properties(
         .zip(b"Mali-G31 (Gizlet diagnostic compute)")
     {
         *slot = *b as c_char;
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if device.gpu_id == 0 {
+        out.device_name.fill(0);
+        for (slot, byte) in out.device_name.iter_mut().zip(b"Host dispatch recorder") {
+            *slot = *byte as c_char;
+        }
+        out.vendor_id = 0;
+        out.device_type = vk::PhysicalDeviceType::CPU;
     }
     let l = &mut out.limits;
     l.max_compute_work_group_count = [1; 3];

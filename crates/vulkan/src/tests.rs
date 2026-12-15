@@ -130,7 +130,7 @@ unsafe extern "system" fn allocate(
     unsafe { alloc(Layout::new::<Instance>()).cast() }
 }
 
-unsafe extern "system" fn reallocate(
+pub(crate) unsafe extern "system" fn reallocate(
     _: *mut c_void,
     _: *mut c_void,
     _: usize,

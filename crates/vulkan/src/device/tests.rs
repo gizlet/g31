@@ -1,6 +1,11 @@
 //! Invoke the actual PFN signatures. This private recorder fixture has no
-//! render device and no GPU fallback. Only zero-work submits can succeed.
+//! render device. The opt-in Linux loader test records dispatches without
+//! executing a shader or writing an output word.
 use super::*;
+
+thread_local! {
+    static LOADER: std::cell::Cell<Option<vk::PFN_vkGetDeviceProcAddr>> = const {std::cell::Cell::new(None)};
+}
 
 fn host() -> vk::Device {
     let api = unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE) }.unwrap();
@@ -18,7 +23,8 @@ fn host() -> vk::Device {
 // catches accidentally unregistered commands in release builds.
 macro_rules! call {
     ($d:expr,$name:literal,$ty:ident $(,$arg:expr)* $(,)?) => {{
-        let p=proc_addr($d,$name.as_ptr()).unwrap();
+        let resolve=LOADER.get().unwrap_or(proc_addr);
+        let p=resolve($d,$name.as_ptr()).expect(stringify!($ty));
         let f=std::mem::transmute::<unsafe extern "system" fn(),vk::$ty>(p);
         f($($arg),*)
     }};
@@ -167,7 +173,8 @@ fn c_abi_compute_late_updates_and_dynamic_offsets() {
     }
 }
 
-fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
+pub(crate) fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
+    let submitting = hardware || LOADER.get().is_some();
     let alloc = ptr::null();
     let mut pipeline = vk::Pipeline::null();
     let mut layout = vk::PipelineLayout::null();
@@ -176,7 +183,7 @@ fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
     let mut descriptor_pool = vk::DescriptorPool::null();
     let mut set = vk::DescriptorSet::null();
     let mut buffer = vk::Buffer::null();
-    let memory = if hardware {
+    let memory = if submitting {
         let info = vk::MemoryAllocateInfo::default()
             .allocation_size(256)
             .memory_type_index(0);
@@ -388,7 +395,7 @@ fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             ),
             vk::Result::SUCCESS
         );
-        if !hardware {
+        if !submitting {
             assert_ne!(
                 call!(
                     d,
@@ -540,12 +547,7 @@ fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
         if !dynamic {
             write(20);
         }
-        let stream = &cmd.get().unwrap().stream;
-        let first = queue::inspect_dispatches(stream).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].push, [91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0]);
-        assert_eq!(first[0].offset(), if dynamic { 44 } else { 52 });
-        if hardware {
+        if submitting {
             let mut q = vk::Queue::null();
             call!(
                 d,
@@ -606,11 +608,18 @@ fn compute_case(d: vk::Device, dynamic: bool, hardware: bool) {
             );
             let mut expected = [0x3c; 256];
             let offset = if dynamic { 44 } else { 52 };
-            expected[offset..offset + 4].copy_from_slice(&(91u32 * 37 + 12 - 13).to_le_bytes());
+            if hardware {
+                expected[offset..offset + 4].copy_from_slice(&(91u32 * 37 + 12 - 13).to_le_bytes());
+            }
             assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), 256), expected);
             call!(d, c"vkUnmapMemory", PFN_vkUnmapMemory, d, memory);
             call!(d, c"vkDestroyFence", PFN_vkDestroyFence, d, fence, alloc);
         } else {
+            let stream = &cmd.get().unwrap().stream;
+            let first = queue::inspect_dispatches(stream).unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].push, [91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0]);
+            assert_eq!(first[0].offset(), if dynamic { 44 } else { 52 });
             write(28);
             if dynamic {
                 assert!(queue::inspect_dispatches(stream).is_err());
@@ -697,4 +706,337 @@ fn hardware_spirv_readback() {
         }
         compute_case(d, dynamic, true);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod loader;
+
+#[test]
+fn partial_admission_loses_device_and_wakes_an_unattached_fence() {
+    let d = host();
+    unsafe {
+        let mut q = vk::Queue::null();
+        call!(
+            d,
+            c"vkGetDeviceQueue",
+            PFN_vkGetDeviceQueue,
+            d,
+            0,
+            0,
+            &mut q
+        );
+        let mut typ =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let mut timeline = vk::Semaphore::null();
+        let semaphore = vk::SemaphoreCreateInfo::default().push_next(&mut typ);
+        assert_eq!(
+            call!(
+                d,
+                c"vkCreateSemaphore",
+                PFN_vkCreateSemaphore,
+                d,
+                &semaphore,
+                ptr::null(),
+                &mut timeline
+            ),
+            vk::Result::SUCCESS
+        );
+        let mut fence = vk::Fence::null();
+        assert_eq!(
+            call!(
+                d,
+                c"vkCreateFence",
+                PFN_vkCreateFence,
+                d,
+                &vk::FenceCreateInfo::default(),
+                ptr::null(),
+                &mut fence
+            ),
+            vk::Result::SUCCESS
+        );
+        let mut times = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&[1]);
+        let sems = [timeline];
+        let batches = [vk::SubmitInfo::default()
+            .wait_semaphores(&sems)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::COMPUTE_SHADER])
+            .push_next(&mut times); 9];
+        // The fixture has eight logical slots. All eight jobs depend on the
+        // same future host signal, so none can retire before the ninth fails.
+        assert_eq!(
+            call!(
+                d,
+                c"vkQueueSubmit",
+                PFN_vkQueueSubmit,
+                q,
+                batches.len() as u32,
+                batches.as_ptr(),
+                fence
+            ),
+            LOST
+        );
+        assert_eq!(
+            call!(d, c"vkGetFenceStatus", PFN_vkGetFenceStatus, d, fence),
+            LOST
+        );
+        assert_eq!(
+            call!(
+                d,
+                c"vkWaitForFences",
+                PFN_vkWaitForFences,
+                d,
+                1,
+                &fence,
+                1,
+                10_000_000
+            ),
+            LOST
+        );
+        assert_eq!(call!(d, c"vkDeviceWaitIdle", PFN_vkDeviceWaitIdle, d), LOST);
+        let mut stale = 44;
+        assert_eq!(
+            call!(
+                d,
+                c"vkGetSemaphoreCounterValue",
+                PFN_vkGetSemaphoreCounterValue,
+                d,
+                timeline,
+                &mut stale
+            ),
+            LOST
+        );
+        assert_eq!(stale, 44);
+        call!(
+            d,
+            c"vkDestroyFence",
+            PFN_vkDestroyFence,
+            d,
+            fence,
+            ptr::null()
+        );
+        call!(
+            d,
+            c"vkDestroySemaphore",
+            PFN_vkDestroySemaphore,
+            d,
+            timeline,
+            ptr::null()
+        );
+        call!(d, c"vkDestroyDevice", PFN_vkDestroyDevice, d, ptr::null());
+    }
+}
+
+#[test]
+fn failed_pool_allocations_release_only_the_new_children_on_the_calling_thread() {
+    use std::{
+        alloc::{Layout, alloc, dealloc},
+        collections::BTreeMap,
+        thread,
+    };
+    struct Trace {
+        thread: thread::ThreadId,
+        fail_at: usize,
+        calls: usize,
+        invalid: bool,
+        live: BTreeMap<usize, Layout>,
+    }
+    unsafe extern "system" fn allocate(
+        user: *mut c_void,
+        size: usize,
+        alignment: usize,
+        scope: vk::SystemAllocationScope,
+    ) -> *mut c_void {
+        let trace = unsafe { &mut *user.cast::<Trace>() };
+        trace.invalid |=
+            trace.thread != thread::current().id() || scope != vk::SystemAllocationScope::OBJECT;
+        trace.calls += 1;
+        if trace.calls == trace.fail_at {
+            return ptr::null_mut();
+        }
+        let Ok(layout) = Layout::from_size_align(size, alignment) else {
+            return ptr::null_mut();
+        };
+        let data = unsafe { alloc(layout) };
+        if !data.is_null() {
+            trace.live.insert(data as usize, layout);
+        }
+        data.cast()
+    }
+    unsafe extern "system" fn free(user: *mut c_void, data: *mut c_void) {
+        let trace = unsafe { &mut *user.cast::<Trace>() };
+        trace.invalid |= trace.thread != thread::current().id();
+        if let Some(layout) = trace.live.remove(&(data as usize)) {
+            unsafe { dealloc(data.cast(), layout) };
+        } else {
+            trace.invalid = true;
+        }
+    }
+    let mut trace = Trace {
+        thread: thread::current().id(),
+        fail_at: 4,
+        calls: 0,
+        invalid: false,
+        live: BTreeMap::new(),
+    };
+    let callback = vk::AllocationCallbacks::default()
+        .user_data(ptr::from_mut(&mut trace).cast())
+        .pfn_allocation(Some(allocate))
+        .pfn_free(Some(free))
+        .pfn_reallocation(Some(crate::tests::reallocate));
+    let d = host();
+    unsafe {
+        let mut pool = vk::CommandPool::null();
+        assert_eq!(
+            call!(
+                d,
+                c"vkCreateCommandPool",
+                PFN_vkCreateCommandPool,
+                d,
+                &vk::CommandPoolCreateInfo::default(),
+                &callback,
+                &mut pool
+            ),
+            vk::Result::SUCCESS
+        );
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .command_buffer_count(1);
+        let mut original = vk::CommandBuffer::null();
+        assert_eq!(
+            call!(
+                d,
+                c"vkAllocateCommandBuffers",
+                PFN_vkAllocateCommandBuffers,
+                d,
+                &info,
+                &mut original
+            ),
+            vk::Result::SUCCESS
+        );
+        let mut handles = [original; 3];
+        let info = info.command_buffer_count(3);
+        assert_eq!(
+            call!(
+                d,
+                c"vkAllocateCommandBuffers",
+                PFN_vkAllocateCommandBuffers,
+                d,
+                &info,
+                handles.as_mut_ptr()
+            ),
+            OOM
+        );
+        assert_eq!(handles, [vk::CommandBuffer::null(); 3]);
+        assert_eq!(trace.live.len(), 2);
+        assert_eq!(
+            call!(
+                d,
+                c"vkBeginCommandBuffer",
+                PFN_vkBeginCommandBuffer,
+                original,
+                &vk::CommandBufferBeginInfo::default()
+            ),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(
+            call!(d, c"vkEndCommandBuffer", PFN_vkEndCommandBuffer, original),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(
+            call!(
+                d,
+                c"vkAllocateCommandBuffers",
+                PFN_vkAllocateCommandBuffers,
+                d,
+                &info,
+                handles.as_mut_ptr()
+            ),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(trace.live.len(), 5);
+        call!(
+            d,
+            c"vkDestroyCommandPool",
+            PFN_vkDestroyCommandPool,
+            d,
+            pool,
+            &callback
+        );
+        assert!(trace.live.is_empty());
+        let mut schema = vk::DescriptorSetLayout::null();
+        assert_eq!(
+            call!(
+                d,
+                c"vkCreateDescriptorSetLayout",
+                PFN_vkCreateDescriptorSetLayout,
+                d,
+                &vk::DescriptorSetLayoutCreateInfo::default(),
+                ptr::null(),
+                &mut schema
+            ),
+            vk::Result::SUCCESS
+        );
+        let mut descriptors = vk::DescriptorPool::null();
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(3);
+        assert_eq!(
+            call!(
+                d,
+                c"vkCreateDescriptorPool",
+                PFN_vkCreateDescriptorPool,
+                d,
+                &info,
+                &callback,
+                &mut descriptors
+            ),
+            vk::Result::SUCCESS
+        );
+        trace.fail_at = trace.calls + 2;
+        let schemas = [schema; 3];
+        let allocation = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptors)
+            .set_layouts(&schemas);
+        let mut sets = [vk::DescriptorSet::from_raw(1); 3];
+        assert_eq!(
+            call!(
+                d,
+                c"vkAllocateDescriptorSets",
+                PFN_vkAllocateDescriptorSets,
+                d,
+                &allocation,
+                sets.as_mut_ptr()
+            ),
+            OOM
+        );
+        assert_eq!(sets, [vk::DescriptorSet::null(); 3]);
+        assert_eq!(trace.live.len(), 1);
+        assert_eq!(
+            call!(
+                d,
+                c"vkAllocateDescriptorSets",
+                PFN_vkAllocateDescriptorSets,
+                d,
+                &allocation,
+                sets.as_mut_ptr()
+            ),
+            vk::Result::SUCCESS
+        );
+        assert_eq!(trace.live.len(), 4);
+        call!(
+            d,
+            c"vkDestroyDescriptorPool",
+            PFN_vkDestroyDescriptorPool,
+            d,
+            descriptors,
+            &callback
+        );
+        call!(
+            d,
+            c"vkDestroyDescriptorSetLayout",
+            PFN_vkDestroyDescriptorSetLayout,
+            d,
+            schema,
+            ptr::null()
+        );
+        call!(d, c"vkDestroyDevice", PFN_vkDestroyDevice, d, ptr::null());
+    }
+    assert!(trace.live.is_empty() && !trace.invalid);
 }

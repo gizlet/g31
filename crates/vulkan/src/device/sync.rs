@@ -42,8 +42,9 @@ unsafe extern "system" fn fence(
     })
 }
 
-unsafe extern "system" fn get_status(_: vk::Device, fence: vk::Fence) -> vk::Result {
+unsafe extern "system" fn get_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
     status(|| unsafe {
+        device.get()?.queue.check_live()?;
         if fence.get()?.lock().unwrap().done()? {
             Ok(())
         } else {
@@ -66,17 +67,19 @@ unsafe extern "system" fn reset(_: vk::Device, n: u32, fences: *const vk::Fence)
 }
 
 unsafe extern "system" fn wait(
-    _: vk::Device,
+    device: vk::Device,
     n: u32,
     fences: *const vk::Fence,
     all: vk::Bool32,
     ns: u64,
 ) -> vk::Result {
     status(|| unsafe {
+        let queue = &device.get()?.queue;
         let handles = items(fences, n)?;
         let start = Instant::now();
         let budget = Duration::from_nanos(ns);
         loop {
+            queue.check_live()?;
             let mut ready = 0;
             for handle in handles {
                 ready += usize::from(handle.get()?.lock().unwrap().done()?);
@@ -134,8 +137,13 @@ unsafe fn timeline(handle: vk::Semaphore) -> Result<Timeline> {
     Ok(t.clone())
 }
 
-unsafe extern "system" fn value(_: vk::Device, handle: vk::Semaphore, out: *mut u64) -> vk::Result {
+unsafe extern "system" fn value(
+    device: vk::Device,
+    handle: vk::Semaphore,
+    out: *mut u64,
+) -> vk::Result {
     status(|| unsafe {
+        device.get()?.queue.check_live()?;
         *out.as_mut().ok_or(INVALID)? = timeline(handle)?.value();
         Ok(())
     })
