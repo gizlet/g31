@@ -5,6 +5,7 @@ use std::{
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
+mod present;
 
 static ERRORS: AtomicUsize = AtomicUsize::new(0);
 
@@ -29,31 +30,52 @@ unsafe extern "system" fn diagnostic(
     vk::FALSE
 }
 
-#[test]
-#[ignore = "explicit Lavapipe ICD and Khronos validation layer, no board or qualification"]
-fn software_draw_reference() {
+fn reference(
+    test: &str,
+    extra: &[*const c_char],
+    run: impl FnOnce(&ash::Entry, &ash::Instance, vk::PhysicalDevice, &str),
+) {
     let path = std::env::var("G31_REFERENCE_LVP").expect("select a single Lavapipe ICD JSON");
-    assert!(Path::new(&path).is_absolute() && !path.contains(':'));
+    let manifest = Path::new(&path);
+    assert!(manifest.is_absolute() && manifest.is_file() && !path.contains(':'));
+    let json = std::fs::read_to_string(manifest).unwrap();
+    let mut keys = json.split("\"library_path\"");
+    keys.next();
+    let library = keys
+        .next()
+        .unwrap()
+        .trim_start()
+        .strip_prefix(':')
+        .unwrap()
+        .trim_start()
+        .strip_prefix('"')
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     assert!(
-        std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("libvulkan_lvp.so")
+        keys.next().is_none()
+            && Path::new(library).file_name() == Some(std::ffi::OsStr::new("libvulkan_lvp.so"))
     );
-    if std::env::var_os("G31_REFERENCE_CHILD").is_none() {
+    if std::env::var("G31_REFERENCE_CHILD").as_deref() != Ok(test) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "device::tests::draw::reference::software_draw_reference",
-                "--nocapture",
-            ])
-            .env("G31_REFERENCE_CHILD", "1")
+            .args(["--ignored", "--exact", test, "--nocapture"])
+            .env("G31_REFERENCE_CHILD", test)
             .env("VK_DRIVER_FILES", &path)
             .env("VK_ICD_FILENAMES", &path)
             .env_remove("G31_DIAGNOSTIC")
             .env_remove("G31_RENDER_NODE")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("XAUTHORITY", "/dev/null")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .env_remove("LD_PRELOAD")
             .env_remove("VK_ADD_DRIVER_FILES")
             .env_remove("VK_INSTANCE_LAYERS")
+            .env_remove("VK_LOADER_DRIVERS_SELECT")
+            .env_remove("VK_LOADER_DRIVERS_DISABLE")
+            .env_remove("VK_LOADER_LAYERS_ENABLE")
             .env("VK_LOADER_LAYERS_DISABLE", "~implicit~")
             .status()
             .unwrap();
@@ -61,6 +83,10 @@ fn software_draw_reference() {
         return;
     }
     assert_eq!(std::env::var("VK_DRIVER_FILES").unwrap(), path);
+    assert_eq!(std::env::var("VK_ICD_FILENAMES").unwrap(), path);
+    assert!(std::env::var_os("VK_ADD_DRIVER_FILES").is_none());
+    assert!(std::env::var_os("DISPLAY").is_none());
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
     unsafe extern "C" {
         fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
         fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -82,7 +108,8 @@ fn software_draw_reference() {
             .application_name(c"G31 optional CPU reference")
             .api_version(vk::API_VERSION_1_3);
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+        let mut extensions = vec![ash::ext::debug_utils::NAME.as_ptr()];
+        extensions.extend_from_slice(extra);
         let mut debug = vk::DebugUtilsMessengerCreateInfoEXT::default()
             .message_type(
                 vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
@@ -113,30 +140,45 @@ fn software_draw_reference() {
                 .queue_flags
                 .contains(vk::QueueFlags::GRAPHICS)
         );
-        let heaps = instance.get_physical_device_memory_properties(p);
-        let flags = vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
-        let coherent = heaps.memory_types[..heaps.memory_type_count as usize]
-            .iter()
-            .enumerate()
-            .filter(|(_, ty)| ty.property_flags.contains(flags))
-            .fold(0u32, |mask, (i, _)| mask | (1 << i));
-        assert_ne!(coherent, 0);
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-        for dynamic in [false, true] {
-            let mut flags = vk::PhysicalDeviceVulkan13Features::default()
-                .dynamic_rendering(dynamic)
-                .synchronization2(true);
-            let info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .push_next(&mut flags);
-            let d = instance.create_device(p, &info, None).unwrap();
-            exercise(&d, dynamic, true, coherent);
-            d.destroy_device(None);
-            eprintln!("software reference {name}, dynamic={dynamic}, draw and pixel checks passed");
-        }
+        run(&entry, &instance, p, &name);
         monitor.destroy_debug_utils_messenger(messenger, None);
         instance.destroy_instance(None);
         assert_eq!(dlclose(lib), 0);
         assert_eq!(ERRORS.load(Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+#[ignore = "explicit Lavapipe ICD and Khronos validation layer, no board or qualification"]
+fn software_draw_reference() {
+    reference(
+        "device::tests::draw::reference::software_draw_reference",
+        &[],
+        |_, instance, p, name| unsafe {
+            let heaps = instance.get_physical_device_memory_properties(p);
+            let flags =
+                vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
+            let coherent = heaps.memory_types[..heaps.memory_type_count as usize]
+                .iter()
+                .enumerate()
+                .filter(|(_, ty)| ty.property_flags.contains(flags))
+                .fold(0u32, |mask, (i, _)| mask | (1 << i));
+            assert_ne!(coherent, 0);
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
+            for dynamic in [false, true] {
+                let mut flags = vk::PhysicalDeviceVulkan13Features::default()
+                    .dynamic_rendering(dynamic)
+                    .synchronization2(true);
+                let info = vk::DeviceCreateInfo::default()
+                    .queue_create_infos(&queues)
+                    .push_next(&mut flags);
+                let d = instance.create_device(p, &info, None).unwrap();
+                exercise(&d, dynamic, true, coherent);
+                d.destroy_device(None);
+                eprintln!(
+                    "software reference {name}, dynamic={dynamic}, draw and pixel checks passed"
+                );
+            }
+        },
+    );
 }
