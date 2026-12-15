@@ -1,6 +1,8 @@
 //! Native GEM and PRIME buffer ownership. A handle names one object in one
 //! open DRM file. PRIME can return an existing handle without adding a ref.
+mod image;
 use super::{Device, Render, drm, invalid, next_id, unsupported};
+pub use image::{ImageRead, ImageWrite};
 use std::{
     collections::HashMap,
     fs::File,
@@ -88,6 +90,7 @@ pub struct Buffer(pub(super) Arc<Storage>);
 
 #[derive(Debug)]
 pub(super) struct Storage {
+    image: Arc<image::Access>,
     device: Arc<Render>,
     handle: u32,
     generation: u64,
@@ -172,10 +175,12 @@ impl Device {
         if let Some(entry) = table.get(&handle) {
             // The last strong ref might already be gone with Drop blocked
             // behind this lock. Never close a GEM handle owned by that Drop.
-            return entry
+            let buffer = entry
                 .upgrade()
                 .map(Buffer)
-                .ok_or(io::ErrorKind::WouldBlock.into());
+                .ok_or(io::ErrorKind::WouldBlock)?;
+            buffer.0.image.attach(&dma_buf)?;
+            return Ok(buffer);
         }
         let mut address = drm::MapBo {
             handle,
@@ -224,10 +229,15 @@ impl Device {
                 }
             }
             validate_va(a.va, a.size, flags, self.0.info.page_size)?;
-            Ok((next_id()?, flags))
+            let image = match &a.dma_buf {
+                Some(fd) => image::Access::import(fd)?,
+                None => Arc::default(),
+            };
+            Ok((next_id()?, flags, image))
         };
-        let (generation, flags) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
+        let (generation, flags, image) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
         let storage = Arc::new(Storage {
+            image,
             device: self.0.clone(),
             handle: a.handle,
             generation,
@@ -310,6 +320,7 @@ impl Buffer {
     #[cfg(test)]
     pub(super) fn retirement_fixture(device: &Device) -> Self {
         Self(Arc::new(Storage {
+            image: Arc::default(),
             device: device.0.clone(),
             handle: 1,
             generation: 1,
@@ -389,6 +400,7 @@ impl Buffer {
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {
+        let _read = self.image_read()?;
         if self.is_heap() {
             return Err(invalid("tiler heaps cannot be exported"));
         }
@@ -402,7 +414,9 @@ impl Buffer {
             return Err(io::Error::other("DRM PRIME failed to return an fd"));
         }
         // SAFETY: PRIME_HANDLE_TO_FD transferred a new fd on success.
-        Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
+        let file = unsafe { File::from_raw_fd(req.fd) };
+        self.0.image.attach(&file)?;
+        Ok(file.into())
     }
 
     pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, Option<Mapping>>> {
@@ -435,6 +449,7 @@ impl Buffer {
         write: bool,
         copy: impl FnOnce(*mut u8),
     ) -> io::Result<()> {
+        let _read = self.image_read()?;
         if self.is_heap()
             || offset
                 .checked_add(len as u64)
