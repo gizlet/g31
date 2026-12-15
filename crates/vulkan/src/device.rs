@@ -181,7 +181,7 @@ impl Object for vk::Device {
 
 #[repr(C)]
 struct Queue {
-    magic: usize,
+    magic: std::cell::UnsafeCell<usize>,
     backend: queue::Queue,
     tail: Mutex<Option<Ticket>>,
 }
@@ -210,7 +210,7 @@ impl Logical {
         Self {
             compute,
             queue: Queue {
-                magic: LOADER_MAGIC,
+                magic: std::cell::UnsafeCell::new(LOADER_MAGIC),
                 backend,
                 tail: Mutex::new(None),
             },

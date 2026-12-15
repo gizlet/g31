@@ -70,6 +70,14 @@ impl Recorded {
 }
 
 impl Invocation {
+    pub(crate) fn belongs_to(&self, render: &Arc<crate::queue::Render>) -> bool {
+        self.output
+            .memory
+            .render
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, render))
+    }
+
     pub(crate) fn start(
         &self,
     ) -> std::result::Result<(&'static g31_abi::Api, g31_abi::Handle), Error> {

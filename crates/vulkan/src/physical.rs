@@ -9,7 +9,7 @@ use std::{ffi::c_char, ptr};
 
 #[repr(C)]
 pub(super) struct Physical {
-    dispatch: usize,
+    dispatch: std::cell::UnsafeCell<usize>,
     pub render: Arc<Render>,
     gpu_id: u32,
     heap_size: u64,
@@ -22,8 +22,17 @@ fn valid_node(path: &str) -> bool {
 }
 
 pub(super) fn discover() -> Option<Physical> {
+    if cfg!(test) {
+        return None;
+    }
+    diagnostic()
+}
+
+// The ignored, explicitly opted-in board test calls this exact discovery
+// path directly. Ordinary tests always return from discover() above.
+pub(super) fn diagnostic() -> Option<Physical> {
     use std::{fs, os::fd::AsFd, os::unix::fs::FileTypeExt};
-    if !cfg!(all(target_os = "linux", target_arch = "aarch64", not(test)))
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64"))
         || std::env::var_os("G31_DIAGNOSTIC").as_deref() != Some(std::ffi::OsStr::new("1"))
     {
         return None;
@@ -58,7 +67,7 @@ pub(super) fn discover() -> Option<Physical> {
         return None;
     }
     Some(Physical {
-        dispatch: LOADER_MAGIC,
+        dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
         render,
         gpu_id,
         heap_size,

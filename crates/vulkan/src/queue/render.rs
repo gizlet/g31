@@ -152,6 +152,15 @@ pub(super) enum Work {
     Compute(crate::device::Invocation),
 }
 
+impl Work {
+    pub(super) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        match self {
+            Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
+            Self::Compute(invocation) => invocation.belongs_to(render),
+        }
+    }
+}
+
 struct Active {
     api: &'static Api,
     _work: Work,

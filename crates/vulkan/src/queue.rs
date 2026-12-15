@@ -1,5 +1,5 @@
-//! Internal Vulkan command-pool and queue lifecycle for transfer clears.
-//! Public device dispatch remains disabled until the full device is ready.
+//! Vulkan command-pool and queue lifecycle for transfer clears and compute.
+//! The diagnostic device shares the same ready queue and lifetime rules.
 //! A recording owns its image references, never application command pointers.
 
 mod render;
@@ -169,6 +169,11 @@ impl Queue {
                 return Err(Error::InvalidSync);
             }
             batch.collect(buffer)?;
+        }
+        if let Some(render) = &self.render
+            && batch.work.iter().any(|work| !work.belongs_to(render))
+        {
+            return Err(Error::ForeignFile);
         }
         let ticket = if batch.work.is_empty() {
             self.service.sync(submit)?
