@@ -414,11 +414,20 @@ impl Texture {
             }));
         }
         let chain = if mip { self.chain.clone() } else { None };
+        // Uploaded normalized formats share an RGBA8 backing. Apply the
+        // logical texture's missing components to the captured border only.
+        // One sampler can be used with several different base formats.
+        let mut params = sampling.params()?;
+        let components = base.channels() as usize;
+        if components < 4 {
+            params.border[components..3].fill(0.);
+            params.border[3] = 1.;
+        }
         Ok(Some(Sample {
             level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
             chain,
             sampler: sampling.sampler(mip),
-            params: sampling.params()?,
+            params,
         }))
     }
 }
@@ -697,6 +706,9 @@ impl Units {
 }
 unsafe extern "C" fn generate(n: i32, out: *mut u32) {
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         if n < 0 || (n > 0 && out.is_null()) {
             return Err(INVALID_VALUE);
         }
@@ -713,6 +725,9 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
         return;
     }
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         if n < 0 || (n > 0 && ptr.is_null()) {
             return Err(INVALID_VALUE);
         }
@@ -738,6 +753,9 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
 }
 extern "C" fn is_texture(id: u32) -> u8 {
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         Ok(lock(&c.objects)
             .textures
             .names
@@ -844,10 +862,14 @@ mod upload;
 pub(super) use upload::Upload;
 use upload::{image, sub};
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
-    if !synchronize() {
-        return;
-    }
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let slot = c.textures.active(target)?.clone();
+        if c.textures.ids[c.textures.active] == 0 || lock(&slot).immutable {
+            return Err(INVALID_OPERATION);
+        }
         if !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8) {
             return Err(INVALID_ENUM);
         }
@@ -858,8 +880,9 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if levels as usize > levels_for(size) {
             return Err(INVALID_OPERATION);
         }
+        super::framebuffer::before_update(c, &slot, 0)?;
         let budget = lock(&c.objects).textures.budget.clone();
-        let mut tex = lock(c.textures.active(target)?);
+        let mut tex = lock(&slot);
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
@@ -884,6 +907,9 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         return;
     }
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         let slot = c.textures.active(target)?;
         let img = interop::image(key).ok_or(INVALID_VALUE)?;
         if img.planes.len() != 1
@@ -974,6 +1000,9 @@ extern "C" fn generate_mipmap(target: u32) {
         return;
     }
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         let mut tex = lock(c.textures.active(target)?);
         let (first, last) = tex.window();
         let base = tex.at(first).ok_or(INVALID_OPERATION)?;
@@ -1078,6 +1107,7 @@ mod tests {
     #[test]
     fn immutable_mip_range_ends_at_allocated_level() {
         let _ctx = Session::open();
+        named_texture();
         storage(TARGET, 3, RGBA8, 32, 16);
         let sample = checked_capture();
         assert_eq!(sample.chain.unwrap().levels.len(), 3);
@@ -1092,6 +1122,16 @@ mod tests {
         ));
     }
     struct Session(g31_abi::Handle);
+    fn named_texture() -> u32 {
+        let mut id = 0;
+        // SAFETY: a single name is requested and writable.
+        unsafe {
+            generate(1, &mut id);
+        }
+        assert_ne!(id, 0);
+        bind(TARGET, id);
+        id
+    }
     impl Session {
         fn open() -> Self {
             // SAFETY: use the process-lifetime core shader table and own the returned handle.
@@ -1196,6 +1236,7 @@ mod tests {
     #[test]
     fn immutable_storage_and_rejected_uploads_leave_previous_image() {
         let _session = Session::open();
+        named_texture();
         storage(TARGET, 1, RGBA8, 2, 2);
         let old = checked_capture();
         // SAFETY: a null pointer is valid for storage allocation. All invalid ranges

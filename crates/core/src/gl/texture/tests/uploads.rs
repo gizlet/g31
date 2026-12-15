@@ -170,12 +170,32 @@ fn encoded_rgb_uses_linear_light_for_mipmaps_and_linear_alpha() {
     upload(0, 2, 1, RGBA8, &data);
     generate_mipmap(TARGET);
     assert_eq!(read(1, 1, 1), [128; 4]);
+    named_texture();
     storage(TARGET, 1, R8, 2, 1);
     // SAFETY: two input pixels, default unpack alignment.
     unsafe {
         sub(TARGET, 0, 0, 0, 2, 1, RGBA, U8, data.as_ptr().cast());
     }
     assert_eq!(read(0, 2, 1), [0, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+#[test]
+fn immutable_storage_rejects_texture_zero_and_preserves_its_existing_image() {
+    for client in [0x30a0, 0x30a2] {
+        let _ctx = if client == 0x30a0 {
+            Session::open()
+        } else {
+            core()
+        };
+        upload(0, 1, 1, RGBA8, &[90, 80, 70, 60]);
+        storage(TARGET, 1, RGBA8, 8, 8);
+        expect(INVALID_OPERATION);
+        assert_eq!(rgba(&checked_capture()), [90, 80, 70, 60]);
+        named_texture();
+        storage(TARGET, 1, RGBA8, 2, 2);
+        expect(0);
+        assert_eq!(checked_capture().level.size, [2, 2]);
+    }
 }
 
 #[test]

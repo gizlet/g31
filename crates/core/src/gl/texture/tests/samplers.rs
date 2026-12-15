@@ -316,6 +316,34 @@ fn border_queries_copy_four_components_and_preserve_raw_integer_bits() {
 }
 
 #[test]
+fn shared_border_is_expanded_for_each_logical_base_format() {
+    let _ctx = Session::open();
+    let gl = Gl::load();
+    let [s] = gl.names();
+    let color = [0.25f32, 0.5, 0.75, 0.125];
+    (gl.bind)(0, s);
+    (gl.set_i)(s, WRAP_S, BORDER);
+    // SAFETY: all color vectors hold exactly four elements.
+    unsafe { (gl.set_fv)(s, BORDER_COLOR, color.as_ptr().cast()) }
+    for (internal, format, want) in [
+        (R8, RED, [0.25, 0., 0., 1.]),
+        (RG8, RG, [0.25, 0.5, 0., 1.]),
+        (RGB8, RGB, [0.25, 0.5, 0.75, 1.]),
+        (SRGB8, RGB, [0.25, 0.5, 0.75, 1.]),
+        (RGBA8, RGBA, color),
+    ] {
+        let mut queried = [0f32; 4];
+        // SAFETY: a null upload defines storage without input pixels.
+        unsafe {
+            (gl.image)(TARGET, 0, internal as i32, 1, 1, 0, format, U8, null());
+            (gl.get_f)(s, BORDER_COLOR, queried.as_mut_ptr().cast());
+        }
+        assert_eq!(checked_capture().params.border, want);
+        assert_eq!(queried, color);
+        gl.expect(0);
+    }
+}
+#[test]
 fn incomplete_mip_sampler_is_black_until_the_missing_levels_exist() {
     let _session = Session::open();
     let gl = Gl::load();
