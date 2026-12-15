@@ -49,7 +49,68 @@ fn four_sample_reference_distinguishes_selected_samples_and_clear_pixels() {
     assert_ne!(resolved(5, 4, false, 5), resolved(5, 4, false, 10));
 }
 
+// Independent of the Vulkan structs and the driver's final ABI. Use
+// disjoint source and destination rectangles of different dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::device::tests) struct Region {
+    pub src: [u32; 2],
+    pub dst: [u32; 2],
+    pub extent: [u32; 2],
+}
+pub(in crate::device::tests) const REGIONS: [Region; 2] = [
+    Region {
+        src: [1, 1],
+        dst: [2, 3],
+        extent: [6, 3],
+    },
+    Region {
+        src: [8, 3],
+        dst: [12, 6],
+        extent: [7, 4],
+    },
+];
+const DEST: [usize; 2] = [23, 13];
+
+fn source_at(x: usize, y: usize) -> Option<(usize, usize)> {
+    REGIONS.iter().find_map(|r| {
+        let u = x.checked_sub(r.dst[0] as usize)?;
+        let v = y.checked_sub(r.dst[1] as usize)?;
+        (u < r.extent[0] as usize && v < r.extent[1] as usize)
+            .then_some((r.src[0] as usize + u, r.src[1] as usize + v))
+    })
+}
+
+#[test]
+fn resolve_rectangles_preserve_the_gap_and_exterior() {
+    let mut count = 0;
+    for y in 0..DEST[1] {
+        for x in 0..DEST[0] {
+            if let Some((sx, sy)) = source_at(x, y) {
+                assert!(sx < 16 && sy < 8);
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 46);
+    assert_eq!(source_at(2, 3), Some((1, 1)));
+    assert_eq!(source_at(7, 5), Some((6, 3)));
+    assert_eq!(source_at(12, 6), Some((8, 3)));
+    assert_eq!(source_at(18, 9), Some((14, 6)));
+    for (x, y) in [
+        (1, 3),
+        (2, 2),
+        (8, 4),
+        (7, 6),
+        (11, 6),
+        (12, 5),
+        (19, 9),
+        (18, 10),
+    ] {
+        assert_eq!(source_at(x, y), None);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod workload;
 #[cfg(target_os = "linux")]
-pub(in crate::device::tests) use workload::exercise;
+pub(in crate::device::tests) use workload::{Mode, exercise};

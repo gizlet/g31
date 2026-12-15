@@ -18,6 +18,7 @@ pub(super) fn queue_stages(stages: Stage) -> Result {
         | Stage::PRE_RASTERIZATION_SHADERS
         | Stage::ALL_TRANSFER
         | Stage::COPY
+        | Stage::RESOLVE
         | Stage::CLEAR
         | Stage::ALL_COMMANDS;
     if !supported.contains(stages) {
@@ -54,7 +55,7 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
             | Access::SHADER_STORAGE_READ
             | Access::SHADER_STORAGE_WRITE;
     }
-    if all || stage.intersects(Stage::ALL_TRANSFER | Stage::COPY) {
+    if all || stage.intersects(Stage::ALL_TRANSFER | Stage::COPY | Stage::RESOLVE) {
         valid |= Access::TRANSFER_READ | Access::TRANSFER_WRITE;
     }
     if stage.contains(Stage::CLEAR) {
@@ -165,5 +166,23 @@ pub(super) unsafe extern "system" fn record(
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolve_is_a_transfer_scope_and_does_not_enable_other_unimplemented_stages() {
+        let reads = Access::TRANSFER_READ;
+        let writes = Access::TRANSFER_WRITE;
+        for s in [Stage::RESOLVE, Stage::ALL_TRANSFER, Stage::ALL_COMMANDS] {
+            queue_stages(s).unwrap();
+            barrier_scope(s, reads | writes).unwrap();
+        }
+        assert!(barrier_scope(Stage::RESOLVE, Access::SHADER_READ).is_err());
+        assert!(barrier_scope(Stage::RESOLVE, Access::COLOR_ATTACHMENT_WRITE).is_err());
+        assert!(barrier_scope(Stage::CLEAR, reads).is_err());
+        assert!(barrier_scope(Stage::BLIT, reads | writes).is_err());
     }
 }

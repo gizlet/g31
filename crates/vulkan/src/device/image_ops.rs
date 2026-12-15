@@ -1,9 +1,14 @@
-//! Linear single-subresource image transfers. All API rectangles are reduced
-//! to checked BO spans during recording. Never keep a pointer to input
-//! structs, copy row padding or implement an image copy on the host.
+//! Single-subresource transfers. Four-sample images store four equally
+//! pitched planes. Resolve regions stay in texels and run as GPU jobs.
 use super::*;
+use g31_abi::GraphicsRegion;
 use image::Binding;
-use vk::{BufferUsageFlags as B, ImageLayout as L, ImageUsageFlags as U};
+use vk::{
+    BufferUsageFlags as B, ImageLayout as L, ImageUsageFlags as U, SampleCountFlags as Samples,
+};
+
+#[cfg(test)]
+mod tests;
 
 fn range(r: vk::ImageSubresourceRange) -> Result {
     if r.aspect_mask != vk::ImageAspectFlags::COLOR
@@ -57,21 +62,17 @@ pub(super) unsafe fn transition(
         .map_err(error)
 }
 
-fn require<'a>(
-    stream: &queue::Buffer,
-    d: vk::Device,
-    im: &'a image::Image,
-    layout: L,
-    access: U,
-) -> Result<&'a Arc<Binding>> {
+fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Arc<Binding>> {
     if layout != L::GENERAL && usage(layout)? != access {
         return Err(INVALID);
     }
-    let binding = im.binding(d, access)?;
+    im.binding(d, access)
+}
+
+fn expect_layout(stream: &queue::Buffer, binding: &Arc<Binding>, layout: L) -> Result {
     stream
         .image_layout(binding, Some(layout), None)
-        .map_err(error)?;
-    Ok(binding)
+        .map_err(error)
 }
 
 fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<u32> {
@@ -112,21 +113,19 @@ unsafe extern "system" fn clear(
             for r in items(ranges, n)? {
                 range(*r)?
             }
-            let dst = require(
-                stream,
-                cmd.get()?.device,
-                image.get()?,
-                layout,
-                U::TRANSFER_DST,
-            )?;
+            let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
             let word = color(dst.format, items(value, 1)?[0])?;
             let bytes = 4 * u64::from(dst.size[0]);
-            let height = u64::from(dst.size[1]);
+            let rows = u64::from(dst.size[1]) * u64::from(dst.samples.as_raw());
             let offset = dst.backing.offset;
-            if bytes == dst.stride {
-                return transfer::fill_span(stream, &dst.backing, offset, bytes * height, word);
+            if bytes != dst.stride && rows >= queue::MAX_OPS as u64 {
+                return Err(OOM);
             }
-            for y in 0..height {
+            expect_layout(stream, dst, layout)?;
+            if bytes == dst.stride {
+                return transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word);
+            }
+            for y in 0..rows {
                 transfer::fill_span(stream, &dst.backing, offset + y * dst.stride, bytes, word)?;
             }
             Ok(())
@@ -142,6 +141,14 @@ struct Plane {
 }
 
 impl Plane {
+    fn sample(self, image: &Binding, index: u32) -> Self {
+        // Image creation checked the padded span of every sample. Use
+        // the complete source/destination heights, not the copy extent.
+        Self {
+            start: self.start + u64::from(index) * u64::from(image.size[1]) * image.stride,
+            ..self
+        }
+    }
     fn image(
         i: &Binding,
         layers: vk::ImageSubresourceLayers,
@@ -239,7 +246,6 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
             }
             let d = cmd.get()?.device;
             let i = require(
-                stream,
                 d,
                 img.get()?,
                 layout,
@@ -249,6 +255,9 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     U::TRANSFER_SRC
                 },
             )?;
+            if i.samples != Samples::TYPE_1 {
+                return Err(INVALID);
+            }
             let buffer = b.get()?;
             let binding = buffer.backing(
                 d,
@@ -271,12 +280,50 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
             } else {
                 (&i.backing, binding)
             };
+            expect_layout(stream, i, layout)?;
             transfer::copy_spans(stream, src, dst, list)
         })
     }
 }
 
-unsafe fn image_copy(
+// Sweep the half-open destination rectangles. A source may be read more
+// than once, but no two writes may address the same texel in one command.
+// End events sort before start events at a shared edge.
+fn disjoint(regions: &[GraphicsRegion]) -> Result {
+    if regions.len() < 2 {
+        return Ok(());
+    }
+    let mut edges = Vec::new();
+    edges
+        .try_reserve_exact(2 * regions.len())
+        .map_err(|_| OOM)?;
+    for r in regions {
+        let [x, y] = r.dst;
+        let [w, h] = r.extent;
+        // Plane::image validated both endpoints before this step.
+        edges.push((y, true, x, x + w));
+        edges.push((y + h, false, x, x + w));
+    }
+    edges.sort_unstable();
+    let mut active = std::collections::BTreeMap::new();
+    for (_, start, left, right) in edges {
+        if start {
+            if active
+                .range(..right)
+                .next_back()
+                .is_some_and(|(_, &x)| x > left)
+            {
+                return Err(INVALID);
+            }
+            active.insert(left, right);
+        } else {
+            active.remove(&left);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn image_copy<const RESOLVE: bool>(
     cmd: vk::CommandBuffer,
     a: vk::Image,
     old: L,
@@ -290,16 +337,67 @@ unsafe fn image_copy(
                 return Err(INVALID);
             }
             let d = cmd.get()?.device;
-            let a = require(stream, d, a.get()?, old, U::TRANSFER_SRC)?;
-            let b = require(stream, d, b.get()?, new, U::TRANSFER_DST)?;
+            let a = require(d, a.get()?, old, U::TRANSFER_SRC)?;
+            let b = require(d, b.get()?, new, U::TRANSFER_DST)?;
+            if RESOLVE {
+                if a.samples != Samples::TYPE_4
+                    || b.samples != Samples::TYPE_1
+                    || a.format != b.format
+                    || !matches!(
+                        a.format,
+                        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                    )
+                {
+                    return Err(INVALID);
+                }
+                // The native path reduces all source samples, then copies
+                // only the requested bytes per row to the destination.
+                // Reject overlapping backing stores, including sample 3.
+                if Arc::ptr_eq(&a.backing.memory, &b.backing.memory)
+                    && a.range().start < b.range().end
+                    && b.range().start < a.range().end
+                {
+                    return Err(INVALID);
+                }
+            } else if a.samples != b.samples
+                || Arc::ptr_eq(a, b) && (old != L::GENERAL || new != L::GENERAL)
+            {
+                return Err(INVALID);
+            }
             let mut list = Vec::new();
+            let mut rects = Vec::new();
+            rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
             for region in regions {
                 let r = region?;
                 let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
                 let dst = Plane::image(b, r.dst_subresource, r.dst_offset, r.extent)?;
-                src.rows(dst, r.extent, &mut list)?;
+                rects.push(GraphicsRegion {
+                    src: [r.src_offset.x as u32, r.src_offset.y as u32],
+                    dst: [r.dst_offset.x as u32, r.dst_offset.y as u32],
+                    extent: [r.extent.width, r.extent.height],
+                });
+                if !RESOLVE {
+                    for sample in 0..a.samples.as_raw() {
+                        src.sample(a, sample)
+                            .rows(dst.sample(b, sample), r.extent, &mut list)?;
+                    }
+                }
             }
-            transfer::copy_spans(stream, &a.backing, &b.backing, list)
+            disjoint(&rects)?;
+            expect_layout(stream, a, old)?;
+            if !Arc::ptr_eq(a, b) {
+                expect_layout(stream, b, new)?;
+            }
+            if RESOLVE {
+                for r in rects {
+                    stream
+                        .graphics(graphics::Recorded::explicit_resolve(a, b, r))
+                        .map_err(error)?;
+                }
+                Ok(())
+            } else {
+                transfer::copy_spans(stream, &a.backing, &b.backing, list)
+            }
         })
     }
 }
@@ -352,7 +450,38 @@ unsafe extern "system" fn copy(
 ) {
     unsafe {
         if let Some(data) = input(cmd, p, n) {
-            image_copy(cmd, a, old, b, new, data.iter().copied().map(Ok))
+            image_copy::<false>(cmd, a, old, b, new, data.iter().copied().map(Ok))
+        }
+    }
+}
+unsafe extern "system" fn resolve(
+    cmd: vk::CommandBuffer,
+    a: vk::Image,
+    old: L,
+    b: vk::Image,
+    new: L,
+    n: u32,
+    p: *const vk::ImageResolve,
+) {
+    // SAFETY: only owned coordinates and subresource values escape the call.
+    unsafe {
+        if let Some(data) = input(cmd, p, n) {
+            image_copy::<true>(
+                cmd,
+                a,
+                old,
+                b,
+                new,
+                data.iter().map(|r| {
+                    Ok(vk::ImageCopy {
+                        src_subresource: r.src_subresource,
+                        src_offset: r.src_offset,
+                        dst_subresource: r.dst_subresource,
+                        dst_offset: r.dst_offset,
+                        extent: r.extent,
+                    })
+                }),
+            );
         }
     }
 }
@@ -429,7 +558,7 @@ unsafe extern "system" fn download2(
 unsafe extern "system" fn copy2(cmd: vk::CommandBuffer, p: *const vk::CopyImageInfo2<'_>) {
     unsafe {
         let (i, data) = info!(cmd, p, COPY_IMAGE_INFO_2);
-        image_copy(
+        image_copy::<false>(
             cmd,
             i.src_image,
             i.src_image_layout,
@@ -437,6 +566,32 @@ unsafe extern "system" fn copy2(cmd: vk::CommandBuffer, p: *const vk::CopyImageI
             i.dst_image_layout,
             data.iter().map(rect),
         )
+    }
+}
+unsafe extern "system" fn resolve2(cmd: vk::CommandBuffer, p: *const vk::ResolveImageInfo2<'_>) {
+    // SAFETY: validate the typed outer record and every region before
+    // emitting any operation from this call, including layout assertions.
+    unsafe {
+        let (i, data) = info!(cmd, p, RESOLVE_IMAGE_INFO_2);
+        image_copy::<true>(
+            cmd,
+            i.src_image,
+            i.src_image_layout,
+            i.dst_image,
+            i.dst_image_layout,
+            data.iter().map(|r| {
+                if r.s_type != vk::StructureType::IMAGE_RESOLVE_2 || !r.p_next.is_null() {
+                    return Err(INVALID);
+                }
+                Ok(vk::ImageCopy {
+                    src_subresource: r.src_subresource,
+                    src_offset: r.src_offset,
+                    dst_subresource: r.dst_subresource,
+                    dst_offset: r.dst_offset,
+                    extent: r.extent,
+                })
+            }),
+        );
     }
 }
 pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
@@ -448,6 +603,8 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdCopyBufferToImage2" => entry!(upload2, vk::PFN_vkCmdCopyBufferToImage2),
         b"vkCmdCopyImageToBuffer2" => entry!(download2, vk::PFN_vkCmdCopyImageToBuffer2),
         b"vkCmdCopyImage2" => entry!(copy2, vk::PFN_vkCmdCopyImage2),
+        b"vkCmdResolveImage" => entry!(resolve, vk::PFN_vkCmdResolveImage),
+        b"vkCmdResolveImage2" => entry!(resolve2, vk::PFN_vkCmdResolveImage2),
         _ => None,
     }
 }

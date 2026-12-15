@@ -314,7 +314,9 @@ unsafe extern "system" fn image_properties(
     let Some(device) = (unsafe { get(device) }).filter(|d| d.transfers()) else {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     };
-    if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !device.graphics() {
+    if (tiling == vk::ImageTiling::OPTIMAL || usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT))
+        && !device.graphics()
+    {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     }
     match super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())

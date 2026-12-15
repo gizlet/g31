@@ -7,7 +7,10 @@ use super::{
     memory::{Allocation, Backing},
     *,
 };
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use vk::{Format as F, ImageLayout as Layout, ImageUsageFlags as Usage};
 
 const ALIGNMENT: u64 = 64;
@@ -28,7 +31,7 @@ pub(crate) fn formats(format: F) -> vk::FormatProperties {
     }
     if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
         result.linear_tiling_features |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-        result.optimal_tiling_features = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        result.optimal_tiling_features = result.linear_tiling_features;
     }
     if format == F::R32G32_SFLOAT {
         result.buffer_features = vk::FormatFeatureFlags::VERTEX_BUFFER;
@@ -45,11 +48,11 @@ pub(crate) fn properties(
     max_bytes: u64,
 ) -> Result<vk::ImageFormatProperties> {
     let optimal = tiling == vk::ImageTiling::OPTIMAL;
-    let mut supported = if optimal {
-        Usage::TRANSIENT_ATTACHMENT
-    } else {
-        Usage::TRANSFER_SRC | Usage::TRANSFER_DST
-    };
+    let transfer = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
+    let mut supported = transfer;
+    if optimal {
+        supported |= Usage::TRANSIENT_ATTACHMENT;
+    }
     if formats(format)
         .linear_tiling_features
         .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
@@ -59,7 +62,9 @@ pub(crate) fn properties(
     if !FORMATS.contains(&format)
         || ty != vk::ImageType::TYPE_2D
         || !(tiling == vk::ImageTiling::LINEAR
-            || optimal && usage.contains(Usage::COLOR_ATTACHMENT))
+            || optimal && !formats(format).optimal_tiling_features.is_empty())
+        || usage.contains(Usage::TRANSIENT_ATTACHMENT)
+            && (!usage.contains(Usage::COLOR_ATTACHMENT) || usage.intersects(transfer))
         || !flags.is_empty()
         || usage.is_empty()
         || !supported.contains(usage)
@@ -87,6 +92,9 @@ pub(crate) fn properties(
 }
 
 pub(crate) struct Binding {
+    // A queued invocation can retain storage after image destruction.
+    // Existing work stays pinned, but its Arc is not a new live VkImage.
+    live: AtomicBool,
     pub(crate) samples: vk::SampleCountFlags,
     pub(crate) acquired: Option<std::sync::atomic::AtomicBool>,
     pub(crate) usage: Usage,
@@ -97,6 +105,9 @@ pub(crate) struct Binding {
     pub(crate) format: F,
 }
 impl Binding {
+    pub(crate) fn live(&self) -> bool {
+        self.live.load(Ordering::Acquire) && self.backing.memory.live()
+    }
     pub(crate) fn range(&self) -> std::ops::Range<u64> {
         let start = self.backing.offset;
         // creation and binding proved that the entire padded data store fits
@@ -121,6 +132,13 @@ pub(super) struct Image {
 impl Object for vk::Image {
     type Data = Image;
 }
+impl Drop for Image {
+    fn drop(&mut self) {
+        if let Some(binding) = self.bound.get() {
+            binding.live.store(false, Ordering::Release);
+        }
+    }
+}
 
 impl Image {
     pub(super) fn presentation(
@@ -143,6 +161,7 @@ impl Image {
             bound: OnceLock::new(),
         };
         let binding = Arc::new(Binding {
+            live: AtomicBool::new(true),
             samples: image.samples,
             acquired: Some(std::sync::atomic::AtomicBool::new(false)),
             usage,
@@ -157,7 +176,7 @@ impl Image {
     }
     pub(super) fn binding(&self, device: vk::Device, usage: Usage) -> Result<&Arc<Binding>> {
         let binding = self.bound.get().ok_or(INVALID)?;
-        if self.device != device || !self.usage.contains(usage) || !binding.backing.memory.live() {
+        if self.device != device || !self.usage.contains(usage) || !binding.live() {
             return Err(INVALID);
         }
         Ok(binding)
@@ -181,6 +200,7 @@ impl Image {
             return Err(INVALID);
         }
         Ok(Arc::new(Binding {
+            live: AtomicBool::new(true),
             samples: self.samples,
             acquired: None,
             usage: self.usage,
@@ -479,7 +499,11 @@ mod tests {
                 assert!(supported.linear_tiling_features == flags);
                 assert!(
                     supported.optimal_tiling_features
-                        == flags & vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        == if flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+                            flags
+                        } else {
+                            vk::FormatFeatureFlags::empty()
+                        }
                 );
                 let limits = properties(
                     format,
@@ -609,6 +633,9 @@ mod tests {
                 optimal.format(F::R8G8B8A8_UINT),
                 optimal.initial_layout(Layout::PREINITIALIZED),
                 optimal.usage(Usage::TRANSIENT_ATTACHMENT),
+                optimal.usage(
+                    Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT | Usage::TRANSFER_SRC,
+                ),
                 optimal.usage(Usage::STORAGE | Usage::COLOR_ATTACHMENT),
                 optimal.extent(vk::Extent3D {
                     width: 17,
@@ -692,7 +719,7 @@ mod tests {
             d.mip_levels(2),
             d.array_layers(2),
             d.samples(vk::SampleCountFlags::TYPE_2),
-            d.tiling(vk::ImageTiling::OPTIMAL),
+            d.tiling(vk::ImageTiling::OPTIMAL).format(F::R8G8B8A8_UINT),
             d.image_type(vk::ImageType::TYPE_3D),
             d.initial_layout(Layout::GENERAL),
             d.usage(Usage::empty()),

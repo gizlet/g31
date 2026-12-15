@@ -565,9 +565,7 @@ pub(crate) fn host_fixture() -> Queue {
 }
 
 #[cfg(test)]
-pub(crate) fn inspect_graphics(
-    buffer: &Arc<Buffer>,
-) -> Result<Vec<crate::device::graphics::Invocation>> {
+fn inspect_work<T>(buffer: &Arc<Buffer>, select: impl Fn(Work) -> Option<T>) -> Result<Vec<T>> {
     let _lock = buffer.domain.lock().unwrap();
     let mut batch = Batch::default();
     // Resolve the real weak references and layout transitions in order,
@@ -576,26 +574,32 @@ pub(crate) fn inspect_graphics(
     batch
         .work
         .into_iter()
-        .map(|work| match work {
-            Work::Graphics(draw) => Ok(draw),
-            _ => Err(Error::InvalidSync),
-        })
+        .map(|work| select(work).ok_or(Error::InvalidSync))
         .collect()
 }
 
 #[cfg(test)]
+pub(crate) fn inspect_graphics(
+    buffer: &Arc<Buffer>,
+) -> Result<Vec<crate::device::graphics::Invocation>> {
+    inspect_work(buffer, |work| match work {
+        Work::Graphics(draw) => Some(draw),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_transfers(buffer: &Arc<Buffer>) -> Result<Vec<transfer::Invocation>> {
+    inspect_work(buffer, |work| match work {
+        Work::Transfer(op) => Some(op),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::device::Invocation>> {
-    let _lock = buffer.domain.lock().unwrap();
-    let mut batch = Batch::default();
-    batch.collect(buffer)?;
-    batch
-        .work
-        .into_iter()
-        .map(|work| match work {
-            Work::Compute(cmd) => Ok(cmd),
-            Work::Clear(_) | Work::Transfer(_) | Work::Event(_) | Work::Graphics(_) => {
-                Err(Error::InvalidSync)
-            }
-        })
-        .collect()
+    inspect_work(buffer, |work| match work {
+        Work::Compute(cmd) => Some(cmd),
+        _ => None,
+    })
 }

@@ -25,6 +25,7 @@ enum { G31_COMPUTE_1D = 262144 };
 enum { G31_GL_PIXEL_TRANSFER = 524288 };
 enum { G31_GL_FRAME_BLIT = 1048576 };
 enum { G31_GRAPHICS_MSAA4 = 2097152 };
+enum { G31_GRAPHICS_RESOLVE_REGIONS = 4194304 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -119,6 +120,9 @@ struct g31_graphics_target {
     uint64_t target_offset;
     uint32_t row_pitch, width, height, bgra;
 };
+struct g31_graphics_region {
+    uint32_t src[2], dst[2], extent[2];
+};
 struct g31_graphics {
     void *(*compile)(const uint32_t *vs, size_t vwords, const char *ventry,
                      const uint32_t *fs, size_t fwords, const char *fentry);
@@ -131,6 +135,11 @@ struct g31_graphics {
                      uint32_t sample_mask, uint32_t alpha_to_coverage);
     void *(*resolve4)(void *device, const struct g31_graphics_target *src,
                       const struct g31_graphics_target *dst);
+    /* Requires G31_GRAPHICS_RESOLVE_REGIONS. Origins and extent in pixels.
+     * Both full target records and the region are borrowed through return. */
+    void *(*resolve_region4)(void *device, const struct g31_graphics_target *src,
+                            const struct g31_graphics_target *dst,
+                            const struct g31_graphics_region *region);
 };
 struct g31_api_v1 {
     struct g31_header header;

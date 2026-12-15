@@ -4,7 +4,7 @@
 mod compile;
 use super::*;
 use crate::queue::Render;
-use g31_abi::{Graphics, GraphicsDraw, GraphicsTarget, Handle as Token};
+use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle as Token};
 use g31_execution::{Access, Mode, Stage};
 use std::sync::Weak;
 
@@ -14,7 +14,7 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
         g31_abi::MAJOR,
         g31_abi::MINOR,
         g31_abi::API_BYTES,
-        g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4,
+        g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
     ) {
         return None;
     }
@@ -75,31 +75,105 @@ struct Vertices<M, P> {
     offset: u64,
     count: u32,
 }
+// Render-pass attachments depend on views, but explicit resolve commands
+// refer directly to images. Neither kind pins its allocation until admission.
+enum Reference {
+    Attachment(rendering::Target),
+    Image(Weak<image::Binding>),
+}
+impl Reference {
+    fn resolve(&self) -> std::result::Result<Arc<image::Binding>, Error> {
+        match self {
+            Self::Attachment(t) => t.resolve(),
+            Self::Image(i) => i.upgrade().filter(|b| b.live()).ok_or(Error::StaleObject),
+        }
+    }
+}
 pub(crate) struct Recorded {
-    target: rendering::Target,
-    resolve_src: Option<rendering::Target>,
+    target: Reference,
+    resolve_src: Option<Reference>,
+    region: Option<GraphicsRegion>,
     clear: Option<u32>,
     vertices: Option<Vertices<Weak<memory::Backing>, Weak<Pipeline>>>,
 }
 pub(crate) struct Invocation {
     target: Arc<image::Binding>,
     resolve_src: Option<Arc<image::Binding>>,
+    region: Option<GraphicsRegion>,
     clear: Option<u32>,
     vertices: Option<Vertices<Arc<memory::Allocation>, Arc<Pipeline>>>,
+}
+/// Check the same suballocation and format contract at recording and
+/// admission. A full resolve uses views. A transfer may use distinct
+/// image dimensions but has to fit at both independent origins.
+pub(super) fn resolve_fits(
+    read: &image::Binding,
+    target: &image::Binding,
+    region: Option<GraphicsRegion>,
+) -> bool {
+    use vk::{ImageUsageFlags as Usage, SampleCountFlags as Samples};
+    if read.samples != Samples::TYPE_4
+        || target.samples != Samples::TYPE_1
+        || read.format != target.format
+    {
+        return false;
+    }
+    if Arc::ptr_eq(&read.backing.memory, &target.backing.memory) {
+        let a = read.range();
+        let b = target.range();
+        if a.start < b.end && b.start < a.end {
+            return false;
+        }
+    }
+    match region {
+        None => {
+            read.size == target.size
+                && read.usage.contains(Usage::COLOR_ATTACHMENT)
+                && target.usage.contains(Usage::COLOR_ATTACHMENT)
+        }
+        Some(r) => {
+            read.usage.contains(Usage::TRANSFER_SRC)
+                && target.usage.contains(Usage::TRANSFER_DST)
+                && (0..2).all(|axis| {
+                    r.extent[axis] != 0
+                        && r.src[axis]
+                            .checked_add(r.extent[axis])
+                            .is_some_and(|end| end <= read.size[axis])
+                        && r.dst[axis]
+                            .checked_add(r.extent[axis])
+                            .is_some_and(|end| end <= target.size[axis])
+                })
+        }
+    }
 }
 impl Recorded {
     pub(super) fn finish(scope: &rendering::Scope) -> Self {
         Self {
-            target: scope.capture(),
+            target: Reference::Attachment(scope.capture()),
             resolve_src: None,
+            region: None,
             clear: scope.clear,
             vertices: None,
         }
     }
     pub(super) fn resolve_color(source: rendering::Target, target: rendering::Target) -> Self {
         Self {
-            target,
-            resolve_src: Some(source),
+            target: Reference::Attachment(target),
+            resolve_src: Some(Reference::Attachment(source)),
+            region: None,
+            clear: None,
+            vertices: None,
+        }
+    }
+    pub(super) fn explicit_resolve(
+        source: &Arc<image::Binding>,
+        target: &Arc<image::Binding>,
+        region: GraphicsRegion,
+    ) -> Self {
+        Self {
+            target: Reference::Image(Arc::downgrade(target)),
+            resolve_src: Some(Reference::Image(Arc::downgrade(source))),
+            region: Some(region),
             clear: None,
             vertices: None,
         }
@@ -108,21 +182,13 @@ impl Recorded {
         let target = self.target.resolve()?;
         if let Some(source) = &self.resolve_src {
             let read = source.resolve()?;
-            let a = read.range();
-            let b = target.range();
-            if read.samples != vk::SampleCountFlags::TYPE_4
-                || target.samples != vk::SampleCountFlags::TYPE_1
-                || read.format != target.format
-                || read.size != target.size
-                || Arc::ptr_eq(&read.backing.memory, &target.backing.memory)
-                    && a.start < b.end
-                    && b.start < a.end
-            {
+            if !resolve_fits(&read, &target, self.region) {
                 return Err(Error::InvalidRange);
             }
             return Ok(Some(Invocation {
                 target,
                 resolve_src: Some(read),
+                region: self.region,
                 clear: None,
                 vertices: None,
             }));
@@ -152,6 +218,7 @@ impl Recorded {
         Ok(Some(Invocation {
             target,
             resolve_src: None,
+            region: None,
             vertices,
             clear: self.clear,
         }))
@@ -186,6 +253,11 @@ impl Invocation {
                 owner: Some(0),
             }
         };
+        let stage = if self.region.is_some() {
+            Stage::Transfer
+        } else {
+            Stage::ColorOutput
+        };
         let src = self
             .vertices
             .as_ref()
@@ -196,15 +268,25 @@ impl Invocation {
             .or_else(|| {
                 self.resolve_src
                     .as_ref()
-                    .map(|r| access(&r.backing.memory, r.range(), Stage::ColorOutput, Mode::Read))
+                    .map(|r| access(&r.backing.memory, r.range(), stage, Mode::Read))
             });
         let b = &self.target.backing;
+        let written = match self.region {
+            Some(r) => {
+                let start =
+                    b.offset + u64::from(r.dst[1]) * self.target.stride + u64::from(r.dst[0]) * 4;
+                let len =
+                    u64::from(r.extent[1] - 1) * self.target.stride + u64::from(r.extent[0]) * 4;
+                start..start + len
+            }
+            None => self.target.range(),
+        };
         (
             src,
             access(
                 &b.memory,
-                self.target.range(),
-                Stage::ColorOutput,
+                written,
+                stage,
                 if self.clear.is_some() || self.resolve_src.is_some() {
                     Mode::Write
                 } else {
@@ -236,7 +318,12 @@ impl Invocation {
             };
             // SAFETY: both checked image bindings are held from submission
             // through the final fence. The temporary records are copied now.
-            let fence = unsafe { (ops.resolve4)(device.device, &desc(source), &desc(image)) };
+            let fence = unsafe {
+                match &self.region {
+                    Some(r) => (ops.resolve_region4)(device.device, &desc(source), &desc(image), r),
+                    None => (ops.resolve4)(device.device, &desc(source), &desc(image)),
+                }
+            };
             return if fence.is_null() {
                 Err(Error::DeviceLost)
             } else {
@@ -418,8 +505,9 @@ unsafe extern "system" fn draw(
                 };
                 stream
                     .graphics(Recorded {
-                        target: scope.capture(),
+                        target: Reference::Attachment(scope.capture()),
                         resolve_src: None,
+                        region: None,
                         clear: scope.clear.take(),
                         vertices: Some(vertices),
                     })

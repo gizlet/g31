@@ -54,25 +54,11 @@ fn initial_color(
 }
 
 fn resolve_pair(src: &image::Binding, dst: &image::Binding) -> Result {
-    if src.samples != Samples::TYPE_4
-        || dst.samples != Samples::TYPE_1
-        || src.format != dst.format
-        || src.size != dst.size
-        || !src.usage.contains(U::COLOR_ATTACHMENT)
-        || !dst.usage.contains(U::COLOR_ATTACHMENT)
-    {
-        return Err(INVALID);
+    if graphics::resolve_fits(src, dst, None) {
+        Ok(())
+    } else {
+        Err(INVALID)
     }
-    // Distinct VkImages can still address overlapping suballocations.
-    // Check the last sample and all row padding, in allocation coordinates.
-    if Arc::ptr_eq(&src.backing.memory, &dst.backing.memory) {
-        let a = src.range();
-        let b = dst.range();
-        if a.start < b.end && b.start < a.end {
-            return Err(INVALID);
-        }
-    }
-    Ok(())
 }
 
 fn clear_word(value: vk::ClearValue) -> Result<u32> {
@@ -120,10 +106,7 @@ impl View {
         if device != self.device {
             return Err(INVALID);
         }
-        self.image
-            .upgrade()
-            .filter(|i| i.backing.memory.live())
-            .ok_or(INVALID)
+        self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)
     }
 }
 

@@ -26,7 +26,7 @@ impl Transition {
     pub(super) fn resolve(&self) -> Result<Arc<Binding>> {
         self.image
             .upgrade()
-            .filter(|image| image.backing.memory.live())
+            .filter(|image| image.live())
             .ok_or(Error::StaleObject)
     }
 }

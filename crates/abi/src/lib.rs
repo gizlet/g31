@@ -34,6 +34,7 @@ pub const GL_PIXEL_TRANSFER: u64 = 1 << 19;
 pub const GL_FRAME_BLIT: u64 = 1 << 20;
 /// The graphics table has the four-sample draw and resolve tail.
 pub const GRAPHICS_MSAA4: u64 = 1 << 21;
+pub const GRAPHICS_RESOLVE_REGIONS: u64 = 1 << 22;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -123,6 +124,20 @@ pub struct Graphics {
     pub submit4: unsafe extern "C" fn(Handle, Handle, *const GraphicsDraw, u32, u32) -> Handle,
     pub resolve4:
         unsafe extern "C" fn(Handle, *const GraphicsTarget, *const GraphicsTarget) -> Handle,
+    pub resolve_region4: unsafe extern "C" fn(
+        Handle,
+        *const GraphicsTarget,
+        *const GraphicsTarget,
+        *const GraphicsRegion,
+    ) -> Handle,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsRegion {
+    pub src: [u32; 2],
+    pub dst: [u32; 2],
+    pub extent: [u32; 2],
 }
 
 #[repr(C)]
@@ -301,7 +316,9 @@ mod tests {
         assert_eq!(API_BYTES, 160);
         assert_eq!(std::mem::offset_of!(Graphics, submit4), 24);
         assert_eq!(std::mem::offset_of!(Graphics, resolve4), 32);
-        assert_eq!(size_of::<Graphics>(), 40);
+        assert_eq!(std::mem::offset_of!(Graphics, resolve_region4), 40);
+        assert_eq!(size_of::<Graphics>(), 48);
+        assert_eq!(size_of::<GraphicsRegion>(), 24);
         assert_eq!(size_of::<GraphicsTarget>(), 32);
         assert_eq!(std::mem::offset_of!(GraphicsTarget, row_pitch), 16);
         assert_eq!(size_of::<GraphicsDraw>(), 64);

@@ -1,7 +1,7 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
 use super::*;
-use g31_abi::{Graphics, GraphicsDraw, GraphicsTarget};
+use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 struct Image {
@@ -35,6 +35,7 @@ enum Event {
         coverage: Option<(u32, u32)>,
     },
     Resolve(Image, Image),
+    Region(Image, Image, GraphicsRegion),
 }
 static LOGGED: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
@@ -120,13 +121,37 @@ unsafe extern "C" fn resolve4(
     log(Event::Resolve(Image::capture(src), Image::capture(dst)))
 }
 
+unsafe extern "C" fn resolve_region4(
+    _: Token,
+    src: *const GraphicsTarget,
+    dst: *const GraphicsTarget,
+    region: *const GraphicsRegion,
+) -> Token {
+    // SAFETY: the invocation retains both images and a copied rectangle.
+    let (Some(src), Some(dst), Some(region)) =
+        (unsafe { src.as_ref() }, unsafe { dst.as_ref() }, unsafe {
+            region.as_ref()
+        })
+    else {
+        return ptr::null_mut();
+    };
+    if src.target.is_null() || dst.target.is_null() || src.target == dst.target {
+        return ptr::null_mut();
+    }
+    log(Event::Region(
+        Image::capture(src),
+        Image::capture(dst),
+        *region,
+    ))
+}
+
 pub(super) extern "C" fn table() -> *const Graphics {
     static GRAPHICS: OnceLock<Graphics> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
         g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4,
+            g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
         )
         .and_then(|root| (root.graphics)().as_ref())
     }) else {
@@ -138,6 +163,7 @@ pub(super) extern "C" fn table() -> *const Graphics {
         submit,
         submit4,
         resolve4,
+        resolve_region4,
     })
 }
 
@@ -174,6 +200,8 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         c"vkCmdEndRendering",
         c"vkCmdBeginRenderPass",
         c"vkCmdEndRenderPass",
+        c"vkCmdResolveImage",
+        c"vkCmdResolveImage2",
     ] {
         assert!(
             unsafe { gpa(device, name.as_ptr()) }.is_some(),
@@ -194,7 +222,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
     assert_eq!(got, [triangle(expected(dynamic, image.token, 64), None)]);
     use super::super::draw::msaa;
     for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
-        msaa::exercise(&api, dynamic, format, false, 1);
+        msaa::exercise(&api, dynamic, format, msaa::Mode::Attachment, false, 1);
         let bgra = format == vk::Format::B8G8R8A8_UNORM;
         let got = std::mem::take(&mut *LOGGED.lock().unwrap());
         let [_, Event::Resolve(src, first), _, Event::Resolve(_, second)] = got.as_slice() else {
@@ -211,7 +239,36 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
                 Event::Resolve(source, expected(bgra, second.token, 64)),
             ]
         );
+        msaa::exercise(&api, dynamic, format, msaa::Mode::Regions, false, 1);
+        let got = std::mem::take(&mut *LOGGED.lock().unwrap());
+        let [_, Event::Region(src, dst, _), _] = got.as_slice() else {
+            panic!("region resolve calls {got:?}");
+        };
+        let source = expected(bgra, src.token, 128);
+        let destination = Image {
+            pitch: 128,
+            extent: [23, 13],
+            ..expected(bgra, dst.token, 64)
+        };
+        let [a, b] = msaa::REGIONS.map(|r| {
+            Event::Region(
+                source,
+                destination,
+                GraphicsRegion {
+                    src: r.src,
+                    dst: r.dst,
+                    extent: r.extent,
+                },
+            )
+        });
+        assert_eq!(got, [triangle(source, Some(msaa::PASSES[0])), a, b]);
     }
     unsafe { api.destroy_device(None) };
     eprintln!("loader dynamic={dynamic}, 4x draw and resolve callbacks verified");
+    let command = if dynamic {
+        "vkCmdResolveImage2"
+    } else {
+        "vkCmdResolveImage"
+    };
+    eprintln!("loader command={command}, 4x region callbacks verified");
 }

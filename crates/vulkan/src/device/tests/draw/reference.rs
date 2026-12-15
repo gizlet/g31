@@ -153,7 +153,7 @@ pub(in crate::device::tests) fn reference(
 fn software_draw_reference() {
     graphics_reference(
         "device::tests::draw::reference::software_draw_reference",
-        false,
+        None,
     )
 }
 
@@ -162,11 +162,20 @@ fn software_draw_reference() {
 fn software_msaa_reference() {
     graphics_reference(
         "device::tests::draw::reference::software_msaa_reference",
-        true,
+        Some(msaa::Mode::Attachment),
     )
 }
 
-fn graphics_reference(test: &str, multi: bool) {
+#[test]
+#[ignore = "explicit Lavapipe ICD and Khronos validation layer, no board or qualification"]
+fn software_region_resolve_reference() {
+    graphics_reference(
+        "device::tests::draw::reference::software_region_resolve_reference",
+        Some(msaa::Mode::Regions),
+    )
+}
+
+fn graphics_reference(test: &str, mode: Option<msaa::Mode>) {
     reference(test, &[], |_, instance, p, name| unsafe {
         let heaps = instance.get_physical_device_memory_properties(p);
         let flags = vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
@@ -185,7 +194,7 @@ fn graphics_reference(test: &str, multi: bool) {
                 .queue_create_infos(&queues)
                 .push_next(&mut flags);
             let d = instance.create_device(p, &info, None).unwrap();
-            if multi {
+            if let Some(mode) = mode {
                 let limits = instance.get_physical_device_properties(p).limits;
                 assert_eq!(limits.standard_sample_locations, vk::TRUE);
                 for (format, label) in [
@@ -198,15 +207,26 @@ fn graphics_reference(test: &str, multi: bool) {
                             format,
                             vk::ImageType::TYPE_2D,
                             vk::ImageTiling::OPTIMAL,
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                            mode.source_usage(),
                             vk::ImageCreateFlags::empty(),
                         )
                         .unwrap();
                     assert!(props.sample_counts.contains(vk::SampleCountFlags::TYPE_4));
-                    msaa::exercise(&d, dynamic, format, true, coherent);
-                    eprintln!(
-                        "software reference {name}, dynamic={dynamic}, format={label}, 4x mask and resolve checks passed"
-                    );
+                    msaa::exercise(&d, dynamic, format, mode, true, coherent);
+                    if mode == msaa::Mode::Regions {
+                        let command = if dynamic {
+                            "vkCmdResolveImage2"
+                        } else {
+                            "vkCmdResolveImage"
+                        };
+                        eprintln!(
+                            "software reference {name}, command={command}, format={label}, 4x regions and guards verified"
+                        );
+                    } else {
+                        eprintln!(
+                            "software reference {name}, dynamic={dynamic}, format={label}, 4x mask and resolve checks passed"
+                        );
+                    }
                 }
             } else {
                 exercise(&d, dynamic, true, coherent);

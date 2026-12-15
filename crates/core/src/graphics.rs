@@ -1,8 +1,8 @@
 //! Diagnostic Vulkan graphics. Compiled programs stay in this DSO. Only
 //! immutable command fields and live buffer tokens cross the private ABI.
-use g31_abi::{Graphics, GraphicsDraw, GraphicsTarget, Handle, allocate, release};
+use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle, allocate, release};
 use g31_compiler::graphics::{Program, link_spirv};
-use g31_linux::{Buffer, ColorAttachment, Device, VertexBatch};
+use g31_linux::{Buffer, ColorAttachment, Device, ResolveRegion, VertexBatch};
 use std::{
     ffi::{CStr, c_char},
     ptr::null_mut,
@@ -14,6 +14,7 @@ static TABLE: Graphics = Graphics {
     submit,
     submit4,
     resolve4,
+    resolve_region4,
 };
 pub extern "C" fn table() -> *const Graphics {
     &TABLE
@@ -206,12 +207,13 @@ unsafe fn draw_pass(
     })
 }
 
-fn compatible(src: &GraphicsTarget, dst: &GraphicsTarget) -> bool {
+fn compatible(src: &GraphicsTarget, dst: &GraphicsTarget, region: Option<ResolveRegion>) -> bool {
     let (Some(a), Some(b)) = (end(src, 4), end(dst, 1)) else {
         return false;
     };
-    src.width == dst.width
-        && src.height == dst.height
+    let input = [src.width, src.height];
+    let output = [dst.width, dst.height];
+    region.map_or(input == output, |r| r.fits(input, output))
         && src.bgra == dst.bgra
         && (src.target != dst.target || a <= dst.target_offset || b <= src.target_offset)
 }
@@ -220,6 +222,45 @@ unsafe extern "C" fn resolve4(
     device: Handle,
     src: *const GraphicsTarget,
     dst: *const GraphicsTarget,
+) -> Handle {
+    // SAFETY: borrow the same target records and handles as the caller.
+    unsafe { resolve(device, src, dst, None) }
+}
+
+unsafe extern "C" fn resolve_region4(
+    device: Handle,
+    src: *const GraphicsTarget,
+    dst: *const GraphicsTarget,
+    region: *const GraphicsRegion,
+) -> Handle {
+    if region.is_null() || !region.is_aligned() {
+        return null_mut();
+    }
+    // SAFETY: the caller keeps all three descriptors alive through return.
+    let GraphicsRegion {
+        src: from,
+        dst: to,
+        extent,
+    } = unsafe { region.read() };
+    unsafe {
+        resolve(
+            device,
+            src,
+            dst,
+            Some(ResolveRegion {
+                src: from,
+                dst: to,
+                extent,
+            }),
+        )
+    }
+}
+
+unsafe fn resolve(
+    device: Handle,
+    src: *const GraphicsTarget,
+    dst: *const GraphicsTarget,
+    region: Option<ResolveRegion>,
 ) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
@@ -232,7 +273,7 @@ unsafe extern "C" fn resolve4(
     }
     // SAFETY: the ICD retains the requests and core tokens through return.
     let (src, dst) = unsafe { (&*src, &*dst) };
-    if !compatible(src, dst)
+    if !compatible(src, dst, region)
         || !src.target.cast::<Buffer>().is_aligned()
         || !dst.target.cast::<Buffer>().is_aligned()
     {
@@ -245,14 +286,22 @@ unsafe extern "C" fn resolve4(
         stride: t.row_pitch,
         bgra: t.bgra != 0,
     };
-    crate::fence::issue(|| {
-        device.resolve_msaa4_owned(
+    crate::fence::issue(|| match region {
+        Some(r) => device.resolve_msaa4_region_owned(
+            target(src),
+            src.target_offset,
+            target(dst),
+            dst.target_offset,
+            r,
+            &[],
+        ),
+        None => device.resolve_msaa4_owned(
             target(src),
             src.target_offset,
             target(dst),
             dst.target_offset,
             &[],
-        )
+        ),
     })
 }
 
@@ -280,7 +329,11 @@ mod tests {
         // SAFETY: use only the core's real static table. The two vectors
         // supply complete modules and all entry strings are NUL terminated.
         unsafe {
-            let api = g31_abi::resolve(crate::g31_get_api_v1, g31_abi::GRAPHICS).unwrap();
+            let api = g31_abi::resolve(
+                crate::g31_get_api_v1,
+                g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+            )
+            .unwrap();
             assert!(ptr::eq(
                 &api.header,
                 crate::g31_get_api_v1(1, 0, 152, g31_abi::BUFFER_TRANSFER)
@@ -365,7 +418,76 @@ mod tests {
     }
 
     #[test]
+    fn region_callbacks_accept_unequal_sizes_but_never_overlapping_or_outside_images() {
+        let src = GraphicsTarget {
+            target: ptr::dangling_mut::<u64>().cast(),
+            target_offset: 64,
+            width: 37,
+            height: 19,
+            row_pitch: 192,
+            bgra: 1,
+        };
+        let dst = GraphicsTarget {
+            target_offset: 64 + 4 * 192 * 19,
+            width: 23,
+            height: 25,
+            row_pitch: 128,
+            ..src
+        };
+        let region = ResolveRegion {
+            src: [17, 1],
+            dst: [3, 7],
+            extent: [20, 18],
+        };
+        assert!(!compatible(&src, &dst, None));
+        assert!(compatible(&src, &dst, Some(region)));
+        for bad in [
+            GraphicsTarget { bgra: 0, ..dst },
+            GraphicsTarget {
+                target_offset: dst.target_offset - 64,
+                ..dst
+            },
+            GraphicsTarget { width: 22, ..dst },
+            GraphicsTarget { height: 24, ..dst },
+        ] {
+            assert!(!compatible(&src, &bad, Some(region)));
+        }
+        for bad in [
+            ResolveRegion {
+                src: [18, 1],
+                ..region
+            },
+            ResolveRegion {
+                dst: [3, 8],
+                ..region
+            },
+            ResolveRegion {
+                extent: [0, 18],
+                ..region
+            },
+            ResolveRegion {
+                extent: [20, u32::MAX],
+                ..region
+            },
+        ] {
+            assert!(!compatible(&src, &dst, Some(bad)));
+        }
+        let rect = GraphicsRegion {
+            src: region.src,
+            dst: region.dst,
+            extent: region.extent,
+        };
+        // SAFETY: all three records are initialized. Null device and
+        // null region failures occur before borrowing the image tokens.
+        unsafe {
+            assert!((TABLE.resolve_region4)(null_mut(), &src, &dst, &rect).is_null());
+            assert!((TABLE.resolve_region4)(null_mut(), &src, &dst, ptr::null()).is_null());
+        }
+    }
+
+    #[test]
     fn resolve_requires_matching_format_and_disjoint_full_layer_ranges() {
+        let compatible = |src: &GraphicsTarget, dst: &GraphicsTarget| compatible(src, dst, None);
         let src = GraphicsTarget {
             target: ptr::dangling_mut::<u64>().cast(),
             target_offset: 1024,

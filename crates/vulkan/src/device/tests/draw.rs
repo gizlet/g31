@@ -167,7 +167,11 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
     unsafe {
         let api = g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS | g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            g31_abi::GRAPHICS
+                | g31_abi::GRAPHICS_MSAA4
+                | g31_abi::GRAPHICS_RESOLVE_REGIONS
+                | g31_abi::COMPUTE
+                | g31_abi::COMPUTE_1D,
         )
         .unwrap();
         let render = Arc::new(queue::Render {
@@ -536,6 +540,24 @@ pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent:
 #[test]
 #[ignore = "requires an explicit diagnostic G31 render node and submits real GPU draws"]
 fn hardware_graphics_readback() {
+    hardware(|api, dynamic| exercise(api, dynamic, true, 1));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires an explicit diagnostic G31 render node and submits real GPU resolves"]
+fn hardware_msaa_readback() {
+    hardware(|api, dynamic| {
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
+            for mode in [msaa::Mode::Attachment, msaa::Mode::Regions] {
+                msaa::exercise(api, dynamic, format, mode, true, 1);
+            }
+        }
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn hardware(work: impl Fn(&ash::Device, bool)) {
     let physical = crate::physical::diagnostic()
         .expect("set G31_DIAGNOSTIC and G31_RENDER_NODE on a real G31 board");
     let p = vk::PhysicalDevice::from_raw(ptr::from_ref(&physical).expose_provenance() as u64);
@@ -554,7 +576,7 @@ fn hardware_graphics_readback() {
                 |name| proc_addr(d, name.as_ptr()).map_or(ptr::null(), |f| f as *const c_void),
                 d,
             );
-            exercise(&api, dynamic, true, 1);
+            work(&api, dynamic);
             api.destroy_device(None);
         }
     }

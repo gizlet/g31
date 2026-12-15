@@ -323,6 +323,8 @@ fn loader_vk04_submit() {
         assert!(
             format.format_properties.optimal_tiling_features
                 == vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::TRANSFER_SRC
+                    | vk::FormatFeatureFlags::TRANSFER_DST
         );
         assert!(
             props.limits.framebuffer_color_sample_counts
@@ -339,7 +341,12 @@ fn loader_vk04_submit() {
                 .contains(vk::FormatFeatureFlags2::TRANSFER_DST)
         );
         assert!(props3.buffer_features.is_empty());
-        assert!(props3.optimal_tiling_features == vk::FormatFeatureFlags2::COLOR_ATTACHMENT);
+        assert!(
+            props3.optimal_tiling_features
+                == vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags2::TRANSFER_SRC
+                    | vk::FormatFeatureFlags2::TRANSFER_DST
+        );
         let inspect = symbol!(
             c"vkGetPhysicalDeviceImageFormatProperties2",
             PFN_vkGetPhysicalDeviceImageFormatProperties2

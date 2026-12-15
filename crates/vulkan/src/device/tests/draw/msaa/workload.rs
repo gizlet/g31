@@ -1,6 +1,22 @@
-//! Shared between the Vulkan loader recorder and the software oracle.
-//! Only the latter reads resolved pixels. The 4x image remains opaque.
+//! Shared between the loader recorder, software reference and separately
+//! gated hardware test. Only the last two read pixels. The 4x image remains opaque.
 use super::*;
+mod regions;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(in crate::device::tests) enum Mode {
+    Attachment,
+    Regions,
+}
+impl Mode {
+    pub(in crate::device::tests) fn source_usage(self) -> vk::ImageUsageFlags {
+        let color = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        match self {
+            Self::Attachment => color,
+            Self::Regions => color | vk::ImageUsageFlags::TRANSFER_SRC,
+        }
+    }
+}
 
 struct Image {
     image: vk::Image,
@@ -18,6 +34,7 @@ impl Image {
     unsafe fn new(
         d: &ash::Device,
         format: vk::Format,
+        mode: Mode,
         multi: bool,
         coherent: u32,
         readback: bool,
@@ -25,14 +42,23 @@ impl Image {
         // SAFETY: one allocation per image. All bindings start at a nonzero
         // aligned prefix and leave space after the entire memory requirement.
         unsafe {
+            let transfer = mode == Mode::Regions && !multi;
+            let extent = if transfer {
+                vk::Extent2D {
+                    width: DEST[0] as u32,
+                    height: DEST[1] as u32,
+                }
+            } else {
+                EXTENT
+            };
             let image = d
                 .create_image(
                     &vk::ImageCreateInfo::default()
                         .image_type(vk::ImageType::TYPE_2D)
                         .format(format)
                         .extent(vk::Extent3D {
-                            width: EXTENT.width,
-                            height: EXTENT.height,
+                            width: extent.width,
+                            height: extent.height,
                             depth: 1,
                         })
                         .mip_levels(1)
@@ -47,7 +73,18 @@ impl Image {
                         } else {
                             vk::ImageTiling::LINEAR
                         })
-                        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                        .initial_layout(if transfer {
+                            L::PREINITIALIZED
+                        } else {
+                            L::UNDEFINED
+                        })
+                        .usage(if multi {
+                            mode.source_usage()
+                        } else if transfer {
+                            vk::ImageUsageFlags::TRANSFER_DST
+                        } else {
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        }),
                     None,
                 )
                 .unwrap();
@@ -67,8 +104,10 @@ impl Image {
                 p.cast::<u8>().write_bytes(GUARD, total as usize);
                 d.unmap_memory(memory);
             }
-            let view = d
-                .create_image_view(
+            let view = if transfer {
+                vk::ImageView::null()
+            } else {
+                d.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .format(format)
@@ -76,7 +115,8 @@ impl Image {
                         .subresource_range(range()),
                     None,
                 )
-                .unwrap();
+                .unwrap()
+            };
             Self {
                 image,
                 view,
@@ -145,14 +185,16 @@ impl Image {
     unsafe fn destroy(self, d: &ash::Device) {
         // SAFETY: no framebuffers or pending commands reference these.
         unsafe {
-            d.destroy_image_view(self.view, None);
+            if self.view != vk::ImageView::null() {
+                d.destroy_image_view(self.view, None);
+            }
             d.destroy_image(self.image, None);
             d.free_memory(self.memory, None);
         }
     }
 }
 
-unsafe fn pass(d: &ash::Device, format: vk::Format) -> vk::RenderPass {
+unsafe fn pass(d: &ash::Device, format: vk::Format, mode: Mode) -> vk::RenderPass {
     let attachment = vk::AttachmentDescription::default()
         .format(format)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -172,14 +214,19 @@ unsafe fn pass(d: &ash::Device, format: vk::Format) -> vk::RenderPass {
     let resolve = [vk::AttachmentReference::default()
         .attachment(1)
         .layout(L::COLOR_ATTACHMENT_OPTIMAL)];
-    let subpasses = [vk::SubpassDescription::default()
-        .color_attachments(&color)
-        .resolve_attachments(&resolve)];
-    // SAFETY: one graphics subpass references the two live descriptions.
+    let mut sub = vk::SubpassDescription::default().color_attachments(&color);
+    let count = if mode == Mode::Attachment {
+        sub = sub.resolve_attachments(&resolve);
+        2
+    } else {
+        1
+    };
+    let subpasses = [sub];
+    // SAFETY: one graphics subpass references the live descriptions.
     unsafe {
         d.create_render_pass(
             &vk::RenderPassCreateInfo::default()
-                .attachments(&views)
+                .attachments(&views[..count])
                 .subpasses(&subpasses),
             None,
         )
@@ -206,18 +253,23 @@ pub(in crate::device::tests) fn exercise(
     d: &ash::Device,
     dynamic: bool,
     format: vk::Format,
+    mode: Mode,
     readback: bool,
     coherent: u32,
 ) {
     // SAFETY: all resources stay live until both submissions retire. Reuse
     // the 4x source after a fence and explicitly discard its prior layout.
     unsafe {
-        let src = Image::new(d, format, true, coherent, false);
-        let dest = PASSES.map(|_| Image::new(d, format, false, coherent, readback));
+        let inline = mode == Mode::Attachment;
+        let count = if inline { 2 } else { 1 };
+        let src = Image::new(d, format, mode, true, coherent, false);
+        let dest: Vec<_> = (0..count)
+            .map(|_| Image::new(d, format, mode, false, coherent, readback))
+            .collect();
         let pass = if dynamic {
             vk::RenderPass::null()
         } else {
-            pass(d, format)
+            pass(d, format, mode)
         };
         let (vertices, mem) = vertex_buffer(d, coherent);
         let pool = d
@@ -227,12 +279,12 @@ pub(in crate::device::tests) fn exercise(
             .allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(pool)
-                    .command_buffer_count(2),
+                    .command_buffer_count(count as u32),
             )
             .unwrap();
         let queue = d.get_device_queue(0, 0);
         let mut first = None;
-        for (i, (mask, alpha)) in PASSES.into_iter().enumerate() {
+        for (i, (mask, alpha)) in PASSES.into_iter().take(count).enumerate() {
             let dst = &dest[i];
             let cmd = commands[i];
             let (layout, pipeline) = load_pipeline(d, pass, format, Some((mask, alpha)), |_| {});
@@ -252,17 +304,21 @@ pub(in crate::device::tests) fn exercise(
                 });
                 d.cmd_pipeline_barrier2(
                     cmd,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]),
                 );
-                let color = [vk::RenderingAttachmentInfo::default()
+                let mut attachment = vk::RenderingAttachmentInfo::default()
                     .image_view(src.view)
                     .image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
-                    .resolve_mode(vk::ResolveModeFlags::AVERAGE)
-                    .resolve_image_view(dst.view)
-                    .resolve_image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::CLEAR)
                     .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(COLOR)];
+                    .clear_value(COLOR);
+                if inline {
+                    attachment = attachment
+                        .resolve_mode(vk::ResolveModeFlags::AVERAGE)
+                        .resolve_image_view(dst.view)
+                        .resolve_image_layout(L::COLOR_ATTACHMENT_OPTIMAL);
+                }
+                let color = [attachment];
                 d.cmd_begin_rendering(
                     cmd,
                     &vk::RenderingInfo::default()
@@ -275,7 +331,7 @@ pub(in crate::device::tests) fn exercise(
                     .create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
                             .render_pass(pass)
-                            .attachments(&[src.view, dst.view])
+                            .attachments(&[src.view, dst.view][..count])
                             .width(EXTENT.width)
                             .height(EXTENT.height)
                             .layers(1),
@@ -308,16 +364,31 @@ pub(in crate::device::tests) fn exercise(
             } else {
                 d.cmd_end_render_pass(cmd);
             }
+            let old = if dynamic {
+                L::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                L::GENERAL
+            };
+            let (layout_before, stage, access) = if inline {
+                (
+                    old,
+                    Stage::COLOR_ATTACHMENT_OUTPUT,
+                    Access::COLOR_ATTACHMENT_WRITE,
+                )
+            } else {
+                regions::record(d, cmd, &src, dst, dynamic, old);
+                (
+                    L::TRANSFER_DST_OPTIMAL,
+                    Stage::ALL_TRANSFER,
+                    Access::TRANSFER_WRITE,
+                )
+            };
             let ready = [dst.barrier(
-                if dynamic {
-                    L::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    L::GENERAL
-                },
+                layout_before,
                 L::GENERAL,
-                Stage::COLOR_ATTACHMENT_OUTPUT,
+                stage,
                 Stage::HOST,
-                Access::COLOR_ATTACHMENT_WRITE,
+                access,
                 Access::HOST_READ,
             )];
             d.cmd_pipeline_barrier2(
@@ -335,7 +406,9 @@ pub(in crate::device::tests) fn exercise(
             )
             .unwrap();
             d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
-            if readback {
+            if readback && !inline {
+                regions::verify(d, dst, format == vk::Format::B8G8R8A8_UNORM, mask);
+            } else if readback {
                 let pixels = dst.read(d);
                 verify(&pixels, format == vk::Format::B8G8R8A8_UNORM, mask);
                 if let Some(previous) = first {
