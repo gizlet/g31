@@ -184,6 +184,9 @@ fn cargo(target: &Path) -> Result<Command> {
     Ok(c)
 }
 pub fn build(target: &Path) -> Result<PathBuf> {
+    // Direct builds and archive jobs must reject the same stale contracts
+    // as a full verify, even when an earlier CI job used a different tree.
+    crate::registry::check(false)?;
     let source = crate::package::source_id()?;
     fs::create_dir_all(target)?;
     let target = target.canonicalize()?;

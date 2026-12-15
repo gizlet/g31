@@ -12,6 +12,10 @@ use std::{
 };
 
 const PLAN: &str = include_str!("../../../profiles/p0.toml");
+#[cfg(has_requirements)]
+const REQUIREMENTS: &str = include_str!("../../../profiles/requirements.json");
+#[cfg(not(has_requirements))]
+const REQUIREMENTS: &str = "";
 const BENCH: &str = include_str!("../../../profiles/bench.toml");
 const BOARDS: [&str; 3] = [
     include_str!("../../../profiles/boards/r36s.toml"),
@@ -96,6 +100,9 @@ impl Matrix {
             "incomplete game sequence"
         );
         let mut missing = Vec::new();
+        if REQUIREMENTS.trim().is_empty() {
+            missing.push("no compiled requirements catalog".into());
+        }
         for name in ["cts", "minecraft_vanilla", "minecraft_forge", "forge_mods"] {
             let digest = plan.workloads.get(name).context("workload not declared")?;
             if digest.is_empty() {
@@ -113,7 +120,7 @@ impl Matrix {
         for text in [PLAN, BENCH]
             .into_iter()
             .chain(BOARDS)
-            .chain([crate::cts::LOCK])
+            .chain([crate::cts::LOCK, REQUIREMENTS])
         {
             digest.update((text.len() as u64).to_le_bytes());
             digest.update(text.as_bytes());
@@ -191,6 +198,10 @@ impl Matrix {
 
 pub fn verify_plan() -> Result<()> {
     Matrix::load().map(|_| ())
+}
+
+pub(crate) fn test_modes() -> Result<BTreeMap<(String, String), String>> {
+    Ok(Matrix::load()?.tasks)
 }
 
 fn regular(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
@@ -419,17 +430,80 @@ struct Capture {
     probe_sha256: String,
     checks: Vec<Check>,
     #[serde(default)]
+    boundaries: Option<Value>,
+    #[serde(default)]
     frames: Vec<Frame>,
     game: Option<World>,
     cts: Option<Cts>,
     performance: Option<Performance>,
 }
+
+/// One concrete device limit or capability, its boundary inputs and the
+/// named assertions containing the observed outputs. An input can have
+/// multiple observations. Failure never depends on successful metadata.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Boundary {
+    clause: String,
+    query: BTreeMap<String, serde_json::Number>,
+    inputs: BTreeMap<String, serde_json::Number>,
+    checks: Vec<String>,
+    replay: String,
+}
+
+fn check_boundaries(case: &str, rows: &[Boundary], checks: &BTreeSet<&String>) -> Result<()> {
+    let required = matches!(
+        case,
+        "ES-TESS" | "FMT-BLOCK" | "GL-LIMIT" | "VK-REQ" | "VK-QUEUE" | "PACK-FAIL"
+    );
+    if rows.is_empty() && !required {
+        return Ok(());
+    }
+    let inventory: Value = serde_json::from_str(REQUIREMENTS)?;
+    let needed = inventory["tests"][case]["clauses"]
+        .as_array()
+        .context("no mapped clauses for case")?;
+    ensure!(!needed.is_empty(), "case lacks a reviewed requirement");
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        ensure!(
+            needed.iter().any(|id| id.as_str() == Some(&row.clause)),
+            "unrelated boundary record for {}",
+            row.clause
+        );
+        ensure!(
+            !row.query.is_empty()
+                && !row.inputs.is_empty()
+                && row
+                    .query
+                    .iter()
+                    .chain(&row.inputs)
+                    .all(|(k, v)| !k.trim().is_empty() && (v.is_u64() || v.is_i64()))
+                && !row.replay.trim().is_empty(),
+            "missing query, boundary input or replay for {}",
+            row.clause
+        );
+        ensure!(
+            !row.checks.is_empty()
+                && row.checks.iter().all(|n| checks.contains(n))
+                && row.checks.iter().collect::<BTreeSet<_>>().len() == row.checks.len(),
+            "missing or repeated boundary output for {}",
+            row.clause
+        );
+        seen.insert(&row.clause);
+    }
+    ensure!(
+        !required || seen.len() == needed.len(),
+        "incomplete boundary coverage for {case}"
+    );
+    Ok(())
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
     name: String,
-    expected: i64,
-    observed: i64,
+    expected: serde_json::Number,
+    observed: serde_json::Number,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -496,19 +570,25 @@ impl Capture {
         if self.result == Outcome::Incomplete {
             return Ok(Outcome::Incomplete);
         }
-        let mut checks = BTreeSet::new();
-        ensure!(
-            !self.checks.is_empty()
-                && self
-                    .checks
-                    .iter()
-                    .all(|c| !c.name.trim().is_empty() && checks.insert(&c.name)),
-            "missing or duplicate assertions"
-        );
-        // A visible failure is never erased by a pass label or missing optional telemetry.
+        // Failure takes precedence over incomplete supplemental evidence.
         if self.result == Outcome::Fail || self.checks.iter().any(|c| c.expected != c.observed) {
             return Ok(Outcome::Fail);
         }
+        let mut checks = BTreeSet::new();
+        ensure!(
+            !self.checks.is_empty()
+                && self.checks.iter().all(|c| !c.name.trim().is_empty()
+                    && checks.insert(&c.name)
+                    && (c.expected.is_u64() || c.expected.is_i64())),
+            "missing or duplicate assertions"
+        );
+        let rows: Vec<Boundary> = self
+            .boundaries
+            .as_ref()
+            .map(Vec::deserialize)
+            .transpose()?
+            .unwrap_or_default();
+        check_boundaries(&self.case, &rows, &checks)?;
         let game = self.mode.starts_with("minecraft_");
         let api_path = self.case.starts_with("PATH-10-");
         let needs_frames = game
@@ -609,12 +689,20 @@ impl Capture {
 #[derive(Default)]
 struct Report {
     passed: usize,
+    observations: BTreeMap<(String, String), &'static str>,
     failures: Vec<String>,
     incomplete: Vec<String>,
 }
 
 impl Report {
     fn finish(self, matrix: &Matrix, candidate: Option<&Candidate>) -> (u8, Value) {
+        let mut cases: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+        for key in matrix.tasks.keys() {
+            cases.entry(&key.0).or_default().insert(
+                &key.1,
+                self.observations.get(key).copied().unwrap_or("incomplete"),
+            );
+        }
         let (code, status) = if !self.failures.is_empty() {
             (1, "fail")
         } else if !self.incomplete.is_empty()
@@ -630,7 +718,9 @@ impl Report {
             json!({
                 "command":"verdict","exit":code,"status":status,
                 "manifest_sha256":candidate.map(|c| &c.digest), "plan_sha256":matrix.digest,
+                "requirements_sha256":build::digest(REQUIREMENTS.as_bytes()),
                 "required":matrix.tasks.len(),"passed":self.passed,
+                "cases":cases,
                 "failures":self.failures,"incomplete":self.incomplete
             }),
         )
@@ -729,8 +819,14 @@ impl Report {
                 Ok(result)
             };
             match load() {
-                Ok(Outcome::Pass) => self.passed += 1,
-                Ok(Outcome::Fail) => self.failures.push(name),
+                Ok(Outcome::Pass) => {
+                    self.observations.insert(key, "pass");
+                    self.passed += 1;
+                }
+                Ok(Outcome::Fail) => {
+                    self.observations.insert(key, "fail");
+                    self.failures.push(name);
+                }
                 Ok(Outcome::Incomplete) => self.incomplete.push(name),
                 Err(e) => self.incomplete.push(format!("{name}: {e:#}")),
             }
@@ -831,6 +927,67 @@ mod tests {
         let (code, report) = evaluate(Path::new("missing/graphics.json"), Path::new("missing"));
         assert_eq!(code, 2);
         assert_eq!(report["status"], "incomplete");
+        assert_eq!(report["cases"]["r36s"]["VK-QUEUE"], "incomplete");
+        assert_eq!(report["cases"]["h700"]["HOST-ROLLBACK"], "incomplete");
+        assert!(report["cases"]["h700"].get("OTA-19").is_none());
+        assert_eq!(
+            report["requirements_sha256"],
+            build::digest(REQUIREMENTS.as_bytes())
+        );
+    }
+
+    #[test]
+    fn boundary_records_reference_the_exact_requirements_and_observed_outputs() {
+        let catalog: Value = serde_json::from_str(REQUIREMENTS).unwrap();
+        let mut rows = Vec::new();
+        let output = "reported".to_owned();
+        let names = BTreeSet::from([&output]);
+        for case in [
+            "ES-TESS",
+            "FMT-BLOCK",
+            "GL-LIMIT",
+            "VK-REQ",
+            "VK-QUEUE",
+            "PACK-FAIL",
+        ] {
+            rows.clear();
+            assert!(check_boundaries(case, &rows, &names).is_err());
+            for clause in catalog["tests"][case]["clauses"].as_array().unwrap() {
+                rows.push(Boundary {
+                    clause: clause.as_str().unwrap().into(),
+                    query: BTreeMap::from([("size".into(), u64::MAX.into())]),
+                    inputs: BTreeMap::from([("offset".into(), 8188.into())]),
+                    checks: vec![output.clone()],
+                    replay: "case-7".into(),
+                });
+            }
+            check_boundaries(case, &rows, &names).unwrap();
+            let mut last = rows.pop().unwrap();
+            assert!(check_boundaries(case, &rows, &names).is_err());
+            last.checks.push("missing".into());
+            rows.push(last);
+            assert!(check_boundaries(case, &rows, &names).is_err());
+            let row = rows.last_mut().unwrap();
+            row.checks.pop();
+            row.query.clear();
+            assert!(check_boundaries(case, &rows, &names).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_case_can_report_one_boundary_without_claiming_full_coverage() {
+        let data: Value = serde_json::from_str(REQUIREMENTS).unwrap();
+        let clauses = data["tests"]["PATH-10-ES"]["clauses"].as_array().unwrap();
+        assert!(clauses.len() > 1);
+        let name = "pixel".to_owned();
+        let names = BTreeSet::from([&name]);
+        let mut row: Boundary = serde_json::from_value(json!({
+            "clause": clauses[0], "query":{"max":u64::MAX}, "inputs":{"x":-1},
+            "checks":["pixel"],"replay":"frame-42"}))
+        .unwrap();
+        check_boundaries("PATH-10-ES", std::slice::from_ref(&row), &names).unwrap();
+        row.clause = "UNRELATED".into();
+        assert!(check_boundaries("PATH-10-ES", &[row], &names).is_err());
     }
 
     #[test]
@@ -856,7 +1013,8 @@ mod tests {
         let capture = json!({
             "board":"r36s","case":"BUF-01","mode":"gles32_kms","source":"hardware",
             "result":"pass","probe_sha256":probe_hash,"manifest_sha256":candidate.digest,
-            "plan_sha256":matrix.digest,"checks":[{"name":"left","expected":1,"observed":2}]
+            "plan_sha256":matrix.digest,"checks":[{"name":"left","expected":1,"observed":2}],
+            "boundaries":{"malformed":true}
         });
         let raw = serde_json::to_vec(&capture).unwrap();
         let file = dir.join("BUF-01.json");

@@ -1,0 +1,1108 @@
+# Vulkan 1.3 acceptance checks for all P0 boards. These mappings do not
+# declare implementation support or replace the pinned CTS runs. Version
+# conditions stop at 1.3, including when a linked chapter covers later APIs.
+# G31 job traces and platform observations are additional project evidence.
+
+# Device identity, extension negotiation and conformance
+
+[[clause]]
+id = "VK13-CONFORMANCE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/introduction.html#introduction-conventions"
+section = "Document Conventions"
+requires = "For each candidate board, reconcile the pinned Vulkan 1.3 CTS case lists with complete results for the tested physical device and distinguish missing, unsupported and failed cases from passes."
+commands = ["vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties2"]
+tests = ["CTS-VK13"]
+
+[[clause]]
+id = "VK13-DEVICE-VERSION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/extensions.html#extendingvulkan-instanceanddeviceversions"
+section = "Instance and Device Versions"
+requires = "For a Vulkan 1.3 run, record the loader version and the selected physical device apiVersion independently and require the device to expose at least Vulkan 1.3."
+commands = ["vkEnumerateInstanceVersion", "vkCreateInstance", "vkGetPhysicalDeviceProperties2"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-DISPATCH"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/initialization.html#initialization-functionpointers"
+section = "Command Function Pointers"
+requires = "For a 1.3 instance and a created device, resolve core and enabled extension commands at the proper scope and exercise the returned functions on handles from that device."
+commands = ["vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkCreateInstance", "vkCreateDevice"]
+tests = ["VK-REQ", "PATH-10-VK"]
+
+[[clause]]
+id = "VK13-EXTENSIONS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/extensions.html#extendingvulkan-extensions-extensiondependencies"
+section = "Extension Dependencies"
+requires = "For each requested instance or device extension, check advertised names, required dependencies and promotion alternatives before enabling its commands."
+commands = ["vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties", "vkCreateInstance", "vkCreateDevice"]
+tests = ["VK-REQ"]
+
+[[clause]]
+id = "VK13-CHAIN"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-validusage-pNext"
+section = "Valid Usage for Structure Pointer Chains"
+requires = "For legal feature and property chains, verify that recognized structures receive the requested fields without altering sType, pNext, unrelated structures or surrounding sentinel bytes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2"]
+tests = ["VK-REQ"]
+
+[[clause]]
+id = "VK13-PROMOTIONS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/appendices/versions.html#versions-1.3"
+section = "Vulkan Version 1.3"
+requires = "For each promotion through version 1.3, compare separate core and promoted-structure queries for equivalent fields and test core commands without requiring the old extension name."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkGetDeviceProcAddr"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-FEATURE-ENABLE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-device-creation"
+section = "Device Creation"
+requires = "For supported optional features, compare a baseline device with the feature disabled against an explicitly enabled device and run feature-dependent commands only on the latter."
+commands = ["vkCreateDevice", "vkGetPhysicalDeviceFeatures2", "vkDestroyDevice"]
+tests = ["VK-REQ"]
+
+[[clause]]
+id = "VK13-FEATURE-REJECT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#vkCreateDevice"
+section = "vkCreateDevice"
+requires = "When a request names an unsupported feature or unavailable device extension, require the corresponding feature or extension error without publishing a usable device."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkEnumerateDeviceExtensionProperties", "vkCreateDevice"]
+tests = ["VK-REQ"]
+
+# Core 1.0 through 1.2 features and conditional dependencies
+
+[[clause]]
+id = "VK13-ROBUST-BUFFERS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For this non-portability Vulkan 1.3 graphics target, require robustBufferAccess and test enabled robust buffer accesses against the permitted results and guard ranges."
+commands = ["vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFeatures2", "vkCreateDevice", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-MULTIVIEW"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.1 and later, require multiview and render distinct view indices into separate layers using enabled multiview within maxMultiviewViewCount."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateRenderPass2", "vkCmdDraw"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-SHADER-DRAW-PARAMETERS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "If VK_KHR_shader_draw_parameters is advertised, require shaderDrawParameters and verify base vertex, base instance and draw index values with the feature enabled."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkEnumerateDeviceExtensionProperties", "vkCmdDrawIndexedIndirect"]
+tests = ["VK-REQ", "JM-15"]
+
+[[clause]]
+id = "VK13-SMALL-STORAGE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "When reporting 8-bit or 16-bit storage features, check the storage-buffer implications of each uniform-and-storage feature and exercise enabled widths at aligned boundaries."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateShaderModule", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-UNIFORM-LAYOUT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require uniformBufferStandardLayout and verify an enabled standard-layout uniform array with a stride smaller than the extended alignment."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkUpdateDescriptorSets", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-IMAGELESS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require imagelessFramebuffer and select different compatible attachment views at render pass begin on the same imageless framebuffer."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateFramebuffer", "vkCmdBeginRenderPass", "vkCmdEndRenderPass"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-SEPARATE-DEPTH-STENCIL"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require separateDepthStencilLayouts and verify enabled independent aspect transitions preserve the untouched depth or stencil aspect."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateImage", "vkCmdPipelineBarrier", "vkCmdBeginRenderPass2"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-HOST-QUERY-RESET"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require hostQueryReset and reset a completed query from the host before checking availability and results on reuse."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateQueryPool", "vkResetQueryPool", "vkGetQueryPoolResults"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-SUBGROUP-BROADCAST"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require subgroupBroadcastDynamicId and verify a dynamically uniform source invocation on stages supporting the corresponding subgroup operation."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateComputePipelines", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-SUBGROUP-TYPES"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require shaderSubgroupExtendedTypes and test subgroup results only for operand types and operations supported and enabled for that stage."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateShaderModule", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-TIMELINE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.2 and later, require timelineSemaphore and verify host and queue signals and waits above the 32-bit boundary while respecting maxTimelineSemaphoreValueDifference."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateSemaphore", "vkSignalSemaphore", "vkWaitSemaphores", "vkGetSemaphoreCounterValue"]
+tests = ["VK-REQ", "WAIT-12"]
+
+[[clause]]
+id = "VK13-DESCRIPTOR-INDEXING"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "If VK_EXT_descriptor_indexing or descriptorIndexing is reported, verify its conditional feature set and test only enabled indexing, partial binding and descriptor update modes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateDescriptorSetLayout", "vkUpdateDescriptorSets", "vkCmdBindDescriptorSets"]
+tests = ["VK-REQ", "VK-04", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-PROMOTED-OPTIONALS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "When the relevant predecessor extensions are advertised, verify the corresponding drawIndirectCount, samplerMirrorClampToEdge, samplerFilterMinmax, shaderOutputViewportIndex and shaderOutputLayer implications."
+commands = ["vkEnumerateDeviceExtensionProperties", "vkGetPhysicalDeviceFeatures2", "vkCreateSampler", "vkCmdDrawIndirectCount"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-INT64-ATOMICS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "When shaderBufferInt64Atomics or shaderSharedInt64Atomics is exposed, require shaderInt64 and check atomic results for the enabled storage classes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateDevice", "vkCreateShaderModule", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+# Core 1.3 features and shader execution
+
+[[clause]]
+id = "VK13-ADDRESS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require bufferDeviceAddress and verify enabled shader pointer loads and stores at known offsets in live address-capable allocations."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateBuffer", "vkAllocateMemory", "vkBindBufferMemory2", "vkGetBufferDeviceAddress", "vkCmdDispatch"]
+tests = ["VK-REQ"]
+
+[[clause]]
+id = "VK13-ADDRESS-REACHABILITY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/resources.html#resources-buffer-device-addresses"
+section = "Buffer Device Addresses"
+requires = "For enabled device addresses, follow a GPU-written pointer table to indirectly referenced buffers, retain every reachable allocation through completion and verify the addressed bytes and guard regions."
+commands = ["vkGetBufferDeviceAddress", "vkCmdDispatch", "vkCmdPipelineBarrier2", "vkQueueSubmit2", "vkWaitForFences"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-MEMORY-MODEL"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require vulkanMemoryModel and vulkanMemoryModelDeviceScope and verify a device-scope release and acquire between shader invocations after enabling both features."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateDevice", "vkCreateShaderModule", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-VISIBILITY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/appendices/memorymodel.html#memory-model-vulkan-availability-visibility"
+section = "Availability, Visibility, and Domain Operations"
+requires = "With the Vulkan memory model enabled, verify the producer data observed after a legal availability and visibility chain and exercise optional transitive chains only when enabled."
+commands = ["vkCmdDispatch", "vkCmdPipelineBarrier2", "vkCmdCopyBuffer2", "vkInvalidateMappedMemoryRanges"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-SYNC2"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require synchronization2 and compare the visible output of equivalent legal legacy and enabled synchronization2 submissions using the appropriate stage and access scopes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCmdPipelineBarrier", "vkCmdPipelineBarrier2", "vkQueueSubmit", "vkQueueSubmit2"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-DYNAMIC-RENDERING"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require dynamicRendering and verify an enabled graphics draw with declared attachment formats, a rendering area, explicit transitions and a stored output image."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateGraphicsPipelines", "vkCmdBeginRendering", "vkCmdDraw", "vkCmdEndRendering"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-INLINE-UNIFORM-BLOCK"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require inlineUniformBlock and check aligned partial updates of uniform bytes in a descriptor against shader readback and the queried byte and binding limits."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateDescriptorSetLayout", "vkUpdateDescriptorSets", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-INLINE-UPDATE-AFTER-BIND"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "If Vulkan 1.3 exposes VK_EXT_descriptor_indexing or descriptorIndexing, require descriptorBindingInlineUniformBlockUpdateAfterBind and verify a legal pre-submit edit of an enabled late-bound inline uniform block."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateDescriptorPool", "vkCreateDescriptorSetLayout", "vkCmdBindDescriptorSets", "vkUpdateDescriptorSets", "vkQueueSubmit2"]
+tests = ["VK-REQ", "VK-04"]
+
+[[clause]]
+id = "VK13-SUBGROUP-SIZE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require subgroupSizeControl and computeFullSubgroups and verify enabled full subgroups and legal required subgroup sizes against reported stages, sizes and workgroup limits."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateComputePipelines", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-WORKGROUP-ZERO"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require shaderZeroInitializeWorkgroupMemory and check that each workgroup observes its explicitly zero-initialized shared variables before writing new values."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateShaderModule", "vkCreateComputePipelines", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-DOT-PRODUCT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require shaderIntegerDotProduct and compare enabled signed and unsigned dot products against exact integer expectations without assuming acceleration for any operand width."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceProperties2", "vkCreateShaderModule", "vkCmdDispatch"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-ROBUST-IMAGES"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require robustImageAccess and check enabled out-of-bounds image reads against permitted values while guarding adjacent in-range texels against writes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateImage", "vkCmdDispatch", "vkCmdCopyImageToBuffer"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-TERMINATION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require shaderTerminateInvocation and check that a fragment terminating before a store produces no subsequent storage or attachment writes."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateShaderModule", "vkCreateGraphicsPipelines", "vkCmdDraw"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-DEMOTION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require shaderDemoteToHelperInvocation and test that demoted fragments participate in required derivative calculations without publishing later fragment side effects."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreateGraphicsPipelines", "vkCmdDraw", "vkCmdCopyImageToBuffer"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-PRIVATE-DATA"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require privateData and check separate 64-bit slot values on two device objects across updates and slot destruction."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreatePrivateDataSlot", "vkSetPrivateData", "vkGetPrivateData", "vkDestroyPrivateDataSlot"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-PIPELINE-CACHE-CONTROL"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require pipelineCreationCacheControl and check that an enabled fail-on-compile-required request either reuses available code or returns the specified compile-required result."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkCreatePipelineCache", "vkCreateComputePipelines", "vkCreateGraphicsPipelines"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-MAINTENANCE4"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/features.html#features-requirements"
+section = "Feature Requirements"
+requires = "For Vulkan 1.3, require maintenance4 and compare enabled pre-creation buffer and image memory requirements with the binding requirements of objects created from matching descriptions."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetDeviceBufferMemoryRequirements", "vkGetDeviceImageMemoryRequirements", "vkGetBufferMemoryRequirements2", "vkGetImageMemoryRequirements2"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-SPIRV"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#spirvenv-capabilities"
+section = "Capabilities"
+requires = "For Vulkan 1.3, exercise valid SPIR-V modules through version 1.6 and verify that each declared capability has the required feature, extension or version support and enablement."
+commands = ["vkCreateShaderModule", "vkCreateComputePipelines", "vkCreateGraphicsPipelines", "vkCmdDispatch", "vkCmdDraw"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+# Physical limits, formats and memory
+
+[[clause]]
+id = "VK13-LIMITS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For a 1.3 physical device, compare every applicable core and conditional limit against its minimum, maximum, bitmask or implementation-dependent rule and retain observed boundary cases."
+commands = ["vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceFeatures2"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-COMPUTE-LIMITS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For the compute queue, require at least 65535 groups per axis, local dimensions of at least 128 by 128 by 64, at least 128 total invocations and 16384 bytes of shared memory, then exercise each bound independently."
+commands = ["vkGetPhysicalDeviceProperties2", "vkCreateComputePipelines", "vkCmdDispatch"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-BUFFER-LIMITS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For Vulkan 1.3, check maxBufferSize against 1 GiB, maxStorageBufferRange against 128 MiB, maxPushConstantsSize against 128 bytes and maxBoundDescriptorSets against four using the minimum-limit rules."
+commands = ["vkGetPhysicalDeviceProperties2", "vkGetDeviceBufferMemoryRequirements", "vkCreatePipelineLayout"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-FRAMEBUFFER-LIMITS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For the graphics path, require support for at least four color attachments and four fragment outputs and test distinct writes up to the advertised legal combination."
+commands = ["vkGetPhysicalDeviceProperties2", "vkCreateGraphicsPipelines", "vkCmdDraw", "vkCmdCopyImageToBuffer"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-MULTISAMPLE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For each tested color format, intersect image-specific sample counts with the framebuffer limits, check the required sample count masks and verify a legal four-sample color resolve."
+commands = ["vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceImageFormatProperties2", "vkCmdResolveImage2"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-TIMELINE-LIMITS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax"
+section = "Limit Requirements"
+requires = "For the timeline semaphore path, require maxTimelineSemaphoreValueDifference of at least 2147483647 and keep pending waits and signals within the reported difference limit."
+commands = ["vkGetPhysicalDeviceProperties2", "vkQueueSubmit2", "vkWaitSemaphores"]
+tests = ["VK-REQ", "WAIT-12"]
+
+[[clause]]
+id = "VK13-REQUIRED-FORMATS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/formats.html#features-required-format-support"
+section = "Required Format Support"
+requires = "For each mandatory Vulkan 1.3 format, check the applicable buffer, linear and optimal tiling feature masks including conditional table entries, then exercise representative supported uses."
+commands = ["vkGetPhysicalDeviceFormatProperties", "vkGetPhysicalDeviceFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2", "vkCreateImage"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-DEPTH-FORMATS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/formats.html#features-required-format-support"
+section = "Required Format Support"
+requires = "For depth attachments, verify the required individual formats and at least one option from each pair X8_D24 or D32 and D24_S8 or D32_S8 with actual depth and stencil operations where available."
+commands = ["vkGetPhysicalDeviceFormatProperties2", "vkCreateImageView", "vkCmdClearDepthStencilImage", "vkCmdBeginRenderPass"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-COMPRESSED-FORMATS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/formats.html#features-required-format-support"
+section = "Required Format Support"
+requires = "For each exposed BC, ETC2 or ASTC LDR texture family, compare the required optimal tiling features with sampling and filtering results for complete blocks and partial edge blocks."
+commands = ["vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFormatProperties2", "vkCmdCopyBufferToImage", "vkCmdDraw"]
+tests = ["VK-REQ", "CTS-VK13"]
+
+[[clause]]
+id = "VK13-FORMAT-COMBINATIONS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/formats.html#formats-properties"
+section = "Format Properties"
+requires = "For each tested image type, tiling, usage and flag combination, compare the reported maxima and supported samples with creation at valid boundaries and reject unsupported combinations in the property query."
+commands = ["vkGetPhysicalDeviceImageFormatProperties", "vkGetPhysicalDeviceImageFormatProperties2", "vkCreateImage"]
+tests = ["VK-REQ"]
+
+# Queue families, transfers and render passes
+
+[[clause]]
+id = "VK13-QUEUE-TOPOLOGY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-queueprops"
+section = "Queue Family Properties"
+requires = "For a graphics implementation, identify a queue family supporting graphics and compute, record the real counts and test transfer operations on eligible graphics and compute families even without an explicit transfer bit."
+commands = ["vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceQueueFamilyProperties2", "vkCreateDevice", "vkGetDeviceQueue", "vkCmdCopyBuffer"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-QUEUE-OWNERSHIP"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-queue-transfers"
+section = "Queue Family Ownership Transfer"
+requires = "When distinct eligible queue families exist, transfer exclusive resource ownership with matching release and acquire operations and a semaphore, otherwise record the actual single-family path."
+commands = ["vkCmdPipelineBarrier2", "vkQueueSubmit2", "vkGetDeviceQueue2"]
+tests = ["VK-QUEUE"]
+
+[[clause]]
+id = "VK13-TIMESTAMP-WIDTH"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-queueprops"
+section = "Queue Family Properties"
+requires = "For each queue family, check that timestampValidBits is zero or in the range 36 through 64 and run timestamp queries only where supported, masking differences to the reported width."
+commands = ["vkGetPhysicalDeviceQueueFamilyProperties2", "vkCmdWriteTimestamp2", "vkGetQueryPoolResults"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-MEMORY-TYPES"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/memory.html#memory-device-properties"
+section = "Device Memory Properties"
+requires = "For each tested buffer and image, choose a memory type allowed by memoryTypeBits and verify its heap, alignment, binding offset and host visibility against the reported properties."
+commands = ["vkGetPhysicalDeviceMemoryProperties2", "vkGetBufferMemoryRequirements2", "vkGetImageMemoryRequirements2", "vkAllocateMemory", "vkBindBufferMemory2", "vkBindImageMemory2"]
+tests = ["VK-REQ", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-HOST-VISIBILITY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/memory.html#memory-device-hostaccess"
+section = "Host Access to Device Memory Objects"
+requires = "For a host-visible allocation, verify coherent round trips and, where available, noncoherent flush and invalidate ranges aligned to nonCoherentAtomSize around a completed device write."
+commands = ["vkMapMemory", "vkFlushMappedMemoryRanges", "vkCmdCopyBuffer", "vkWaitForFences", "vkInvalidateMappedMemoryRanges", "vkUnmapMemory"]
+tests = ["VK-QUEUE"]
+
+[[clause]]
+id = "VK13-HEADLESS-COMPUTE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/dispatch.html#vkCmdDispatch"
+section = "vkCmdDispatch"
+requires = "Without a surface, dispatch a compute pipeline with multiple workgroups and verify invocation-indexed storage writes, unchanged guard words and the expected push constant values."
+commands = ["vkCreateComputePipelines", "vkCmdBindPipeline", "vkCmdPushConstants", "vkCmdDispatch", "vkWaitForFences"]
+tests = ["VK-QUEUE", "VK-REQ"]
+
+[[clause]]
+id = "VK13-TRANSFER"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/copies.html#copies-buffers-images"
+section = "Copying Data Between Buffers and Images"
+requires = "For supported transfer usages, round-trip a subregion between a buffer and an image with nonzero offsets and padded rows, then compare touched pixels and unchanged padding."
+commands = ["vkCmdCopyBufferToImage2", "vkCmdCopyImageToBuffer2", "vkCmdPipelineBarrier2", "vkWaitForFences"]
+tests = ["VK-QUEUE"]
+
+[[clause]]
+id = "VK13-CLASSIC-RENDER"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/renderpass.html#renderpass-commands"
+section = "Render Pass Commands"
+requires = "Using compatible attachment views, execute a traditional render pass with a clear and stored draw, then reload the result in another pass and verify final layouts and pixels."
+commands = ["vkCreateRenderPass", "vkCreateFramebuffer", "vkCmdBeginRenderPass", "vkCmdDraw", "vkCmdEndRenderPass", "vkCmdCopyImageToBuffer"]
+tests = ["VK-QUEUE", "VK-REQ"]
+
+[[clause]]
+id = "VK13-RENDER-COMPATIBILITY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/renderpass.html#renderpass-compatibility"
+section = "Render Pass Compatibility"
+requires = "For compatible render passes, reuse a framebuffer across legacy and core version two render-pass commands and check that load and store choices preserve the specified values."
+commands = ["vkCreateRenderPass2", "vkCmdBeginRenderPass2", "vkCmdEndRenderPass2", "vkCreateFramebuffer"]
+tests = ["VK-QUEUE"]
+
+[[clause]]
+id = "VK13-FRAME-TRANSITIONS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-image-layout-transitions"
+section = "Image Layout Transitions"
+requires = "Across frames, render into a color attachment, transition the written subresource for shader reads, sample it in a later draw and compare the copied result with an independent reference."
+commands = ["vkCmdDraw", "vkCmdPipelineBarrier2", "vkCmdCopyImageToBuffer2", "vkQueueSubmit2"]
+tests = ["VK-QUEUE", "JM-15"]
+
+[[clause]]
+id = "VK13-COMPUTE-TO-GRAPHICS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-dependencies"
+section = "Execution and Memory Dependencies"
+requires = "For a graphics-capable queue, expose compute writes to the consuming draw with the necessary memory dependency and compare the rendered and transferred output after a fence."
+commands = ["vkCmdDispatch", "vkCmdPipelineBarrier2", "vkCmdDraw", "vkCmdCopyImageToBuffer", "vkQueueSubmit2", "vkWaitForFences"]
+tests = ["VK-QUEUE"]
+
+[[clause]]
+id = "VK13-LOST-DEVICE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device"
+section = "Lost Device"
+requires = "When execution reports device loss, check that finite and indefinite waits terminate as specified, incomplete GPU work cannot certify a successful frame and object destruction remains possible."
+commands = ["vkQueueSubmit2", "vkWaitForFences", "vkDeviceWaitIdle", "vkDestroyDevice"]
+tests = ["VK-QUEUE", "VK-ASYNC"]
+
+# Recording, descriptor visibility and host ownership
+
+[[clause]]
+id = "VK13-RECORDING-LIFETIME"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-lifecycle"
+section = "Command Buffer Lifecycle"
+requires = "For an executable command buffer, submit, observe the pending interval, wait for completion and test legal reset and reuse without modifying in-flight work."
+commands = ["vkBeginCommandBuffer", "vkEndCommandBuffer", "vkQueueSubmit", "vkWaitForFences", "vkResetCommandBuffer"]
+tests = ["VK-04", "JM-15"]
+
+[[clause]]
+id = "VK13-SIMULTANEOUS-REPLAY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-recording"
+section = "Command Buffer Recording"
+requires = "Record a simultaneous-use stream and overlap two legal submissions, checking that each invocation uses separate writable descriptors and scratch while the sealed stream digest remains unchanged."
+commands = ["vkBeginCommandBuffer", "vkCmdBindPipeline", "vkCmdDispatch", "vkEndCommandBuffer", "vkQueueSubmit2"]
+tests = ["VK-04", "JM-15"]
+
+[[clause]]
+id = "VK13-SECONDARY-REPLAY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-secondary"
+section = "Secondary Command Buffer Execution"
+requires = "Execute one simultaneous-use secondary from two independent primaries and compare both results and invocation data after retirement, then check invalidation on secondary reset."
+commands = ["vkAllocateCommandBuffers", "vkBeginCommandBuffer", "vkCmdExecuteCommands", "vkQueueSubmit2", "vkResetCommandBuffer"]
+tests = ["JM-15", "VK-04"]
+
+[[clause]]
+id = "VK13-DYNAMIC-OFFSET"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptors-binding"
+section = "Descriptor Set Binding"
+requires = "With dynamic storage descriptors, overwrite the caller's offset array after binding and verify the captured offset, resolved descriptor range and memory binding offset using guarded writes."
+commands = ["vkCmdBindDescriptorSets", "vkUpdateDescriptorSets", "vkCmdDispatch", "vkQueueSubmit"]
+tests = ["VK-04"]
+
+[[clause]]
+id = "VK13-UPDATE-AFTER-BIND"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptors-sets-updates"
+section = "Descriptor Set Updates"
+requires = "With the appropriate update-after-bind features and pool flags enabled, update the eligible descriptor after recording but before submission and verify the last legal binding in the GPU result."
+commands = ["vkCreateDescriptorPool", "vkCreateDescriptorSetLayout", "vkCmdBindDescriptorSets", "vkUpdateDescriptorSets", "vkQueueSubmit2"]
+tests = ["VK-04"]
+
+[[clause]]
+id = "VK13-LAYOUT-SEPARATION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptors-setlayout"
+section = "Descriptor Set Layout"
+requires = "When testing dynamic offsets and update-after-bind, use distinct compliant layouts and verify that dynamic buffer descriptors never share a layout containing an update-after-bind binding."
+commands = ["vkGetDescriptorSetLayoutSupport", "vkCreateDescriptorSetLayout", "vkAllocateDescriptorSets"]
+tests = ["VK-04"]
+
+[[clause]]
+id = "VK13-PUSH-CAPTURE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptors-push-constants"
+section = "Push Constant Updates"
+requires = "After recording partial push constant updates for compatible layouts, overwrite the client bytes and verify the values read by each later draw or dispatch independently."
+commands = ["vkCmdPushConstants", "vkCmdDraw", "vkCmdDispatch"]
+tests = ["VK-04", "VK-ASYNC"]
+
+[[clause]]
+id = "VK13-HOST-INPUT-LIFETIME"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/fundamentals.html#fundamentals-objectmodel-lifetime"
+section = "Object Lifetime"
+requires = "After each queue submission returns, overwrite its host structures, nested arrays and timeline values immediately while keeping referenced Vulkan objects live, then check the recorded results."
+commands = ["vkQueueSubmit", "vkQueueSubmit2", "vkWaitForFences", "vkGetSemaphoreCounterValue"]
+tests = ["VK-ASYNC"]
+
+[[clause]]
+id = "VK13-ALLOCATOR"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/memory.html#memory-host"
+section = "Host Memory"
+requires = "When allocation callbacks are provided, log thread identity, command entry and exit times, scope, alignment and matching frees and reject callbacks on workers or outside the provoking API call."
+commands = ["vkCreateDevice", "vkCreateCommandPool", "vkAllocateCommandBuffers", "vkCreateFence", "vkCreateSemaphore", "vkDestroyDevice"]
+tests = ["VK-ASYNC"]
+
+# Queue progress, completion and events
+
+[[clause]]
+id = "VK13-EMPTY-SUBMISSION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-submission"
+section = "Command Buffer Submission"
+requires = "Queue a command-free semaphore wait and signal behind unfinished work, then submit zero batches with a fence and verify completion follows the required semaphore and queue order."
+commands = ["vkQueueSubmit", "vkQueueSubmit2", "vkWaitForFences", "vkGetSemaphoreCounterValue"]
+tests = ["VK-ASYNC", "WAIT-12"]
+
+[[clause]]
+id = "VK13-BINARY-REUSE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-semaphores-waiting-state"
+section = "Semaphore State Requirements for Wait Operations"
+requires = "For each binary semaphore cycle, submit its signal before the consuming wait and verify that one consumption and a subsequent ordered signal work without losing or duplicating a payload."
+commands = ["vkCreateSemaphore", "vkQueueSubmit", "vkQueueSubmit2", "vkWaitForFences"]
+tests = ["VK-QUEUE", "VK-ASYNC"]
+
+[[clause]]
+id = "VK13-TIMELINE-PROGRESS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/cmdbuffers.html#commandbuffers-submission-progress"
+section = "Queue Forward Progress"
+requires = "With timelineSemaphore enabled, submit a wait before its future host or independent queue signal and check forward progress under both direct execution and a saturated encoding queue."
+commands = ["vkQueueSubmit2", "vkSignalSemaphore", "vkWaitSemaphores", "vkGetSemaphoreCounterValue"]
+tests = ["WAIT-12", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-TIMELINE-PUBLICATION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-semaphores-hostops"
+section = "Host Operations on Semaphores"
+requires = "While a submitted timeline signal remains blocked, query the counter and test waits with zero timeout, then verify the completed value and resulting memory visibility after releasing the dependency."
+commands = ["vkGetSemaphoreCounterValue", "vkWaitSemaphores", "vkSignalSemaphore", "vkQueueSubmit2"]
+tests = ["WAIT-12", "VK-ASYNC"]
+
+[[clause]]
+id = "VK13-FENCE-ORDER"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-fences"
+section = "Fences"
+requires = "With one completed and one delayed submission, compare wait-any, wait-all and zero-timeout results, then reset and reuse the fences only after their work has retired."
+commands = ["vkCreateFence", "vkGetFenceStatus", "vkWaitForFences", "vkResetFences", "vkQueueSubmit"]
+tests = ["VK-ASYNC", "WAIT-12"]
+
+[[clause]]
+id = "VK13-HOST-EVENT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#vkSetEvent"
+section = "vkSetEvent"
+requires = "For a host-visible event, set it on the host before submitting the waiting command buffer and check reset and reuse after queue completion without another producer call."
+commands = ["vkCreateEvent", "vkSetEvent", "vkGetEventStatus", "vkCmdWaitEvents", "vkResetEvent", "vkQueueSubmit"]
+tests = ["WAIT-12"]
+
+[[clause]]
+id = "VK13-EVENT-LEGACY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#vkCmdWaitEvents"
+section = "vkCmdWaitEvents"
+requires = "For a legacy event wait, use the union of preceding device set stages and HOST for host signals, then verify dependent output across same-queue set, wait and reset generations."
+commands = ["vkCmdSetEvent", "vkCmdWaitEvents", "vkCmdResetEvent", "vkQueueSubmit"]
+tests = ["JM-15", "WAIT-12"]
+
+[[clause]]
+id = "VK13-EVENT-SYNC2"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#vkCmdWaitEvents2"
+section = "vkCmdWaitEvents2"
+requires = "With synchronization2 enabled, match each same-queue device event to the exact set dependency, use only HOST in the first scope of a host wait and keep device-only events free of host operations."
+commands = ["vkCreateEvent", "vkCmdSetEvent2", "vkCmdWaitEvents2", "vkCmdResetEvent2", "vkQueueSubmit2"]
+tests = ["JM-15", "WAIT-12"]
+
+[[clause]]
+id = "VK13-EVENT-ATTACHMENTS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-events"
+section = "Events"
+requires = "For device events spanning render and compute work on one queue, trace the availability of color writes and their visibility to compute reads and check that splitting the jobs preserves stored attachments without repeating clears."
+commands = ["vkCmdEndRendering", "vkCmdSetEvent2", "vkCmdWaitEvents2", "vkCmdDispatch", "vkCmdPipelineBarrier2"]
+tests = ["JM-15", "VK-QUEUE"]
+
+# Indirect work and execution instances
+
+[[clause]]
+id = "VK13-INDIRECT-DRAW"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/drawing.html#vkCmdDrawIndirect"
+section = "vkCmdDrawIndirect"
+requires = "When a shader produces non-indexed indirect arguments, verify the indirect-read dependency, first vertex, instance values and rendered output using GPU work records for each replay."
+commands = ["vkCmdDispatch", "vkCmdPipelineBarrier2", "vkCmdDrawIndirect", "vkQueueSubmit2"]
+tests = ["JM-15"]
+
+[[clause]]
+id = "VK13-INDIRECT-INDEXED"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/drawing.html#vkCmdDrawIndexedIndirect"
+section = "vkCmdDrawIndexedIndirect"
+requires = "For GPU-produced indexed arguments, check the index range, signed vertex offset and instance behavior, using nonzero firstInstance only with drawIndirectFirstInstance enabled."
+commands = ["vkCmdDispatch", "vkCmdBindIndexBuffer", "vkCmdPipelineBarrier2", "vkCmdDrawIndexedIndirect"]
+tests = ["JM-15"]
+
+[[clause]]
+id = "VK13-INDIRECT-DISPATCH"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/dispatch.html#vkCmdDispatchIndirect"
+section = "vkCmdDispatchIndirect"
+requires = "After GPU writes to the indirect parameter buffer, verify the actual workgroup counts and invocation results from the current buffer contents on every replay, with device evidence of argument consumption."
+commands = ["vkCmdCopyBuffer2", "vkCmdDispatch", "vkCmdPipelineBarrier2", "vkCmdDispatchIndirect"]
+tests = ["JM-15", "VK-QUEUE"]
+
+[[clause]]
+id = "VK13-ZERO-WORK"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-dependencies"
+section = "Execution and Memory Dependencies"
+requires = "For valid direct and indirect draws and dispatches with zero work, verify unchanged destination guards, no shader side effects and continued query, dependency and semaphore progress."
+commands = ["vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect", "vkCmdDispatchIndirect", "vkCmdDispatch", "vkQueueSubmit2", "vkWaitSemaphores"]
+tests = ["JM-15", "VK-ASYNC"]
+
+[[clause]]
+id = "VK13-GPU-ARGUMENT-ORDER"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-barriers"
+section = "Pipeline Barriers"
+requires = "For the G31 indirect workload, trace GPU argument production, cache visibility and descriptor patching before the consumer fetch and rule out host recomputation using captured jobs and outputs."
+commands = ["vkCmdPipelineBarrier2", "vkCmdDrawIndirect", "vkCmdDrawIndexedIndirect", "vkCmdDispatchIndirect"]
+tests = ["JM-15"]
+
+# Shared surface and swapchain rules
+
+[[clause]]
+id = "VK13-SURFACE-EXTENSION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/extensions.html#extendingvulkan-instance-extensions"
+section = "Instance Extensions"
+requires = "For each native path, enumerate and enable VK_KHR_surface and its required platform extensions on the instance and verify their instance-level entry points."
+commands = ["vkEnumerateInstanceExtensionProperties", "vkCreateInstance", "vkGetInstanceProcAddr"]
+tests = ["PATH-10-VK", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-SWAPCHAIN-EXTENSION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/extensions.html#extendingvulkan-device-extensions"
+section = "Device Extensions"
+requires = "On each selected physical device, enumerate and enable VK_KHR_swapchain before obtaining its device commands and verify that the enabled device can create and destroy the chain."
+commands = ["vkEnumerateDeviceExtensionProperties", "vkCreateDevice", "vkGetDeviceProcAddr", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR"]
+tests = ["PATH-10-VK", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-SURFACE-QUERY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_surface_queries"
+section = "Surface Queries"
+requires = "For each real surface and queue family, query presentation support, capabilities, format and color-space pairs and present modes before selecting a legal swapchain configuration."
+commands = ["vkGetPhysicalDeviceSurfaceSupportKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR"]
+tests = ["WSI-06", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-SWAPCHAIN-CREATE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkCreateSwapchainKHR"
+section = "vkCreateSwapchainKHR"
+requires = "For every tested surface, create a swapchain within its image-count, usage, transform, extent and composite-alpha limits and verify the actual enumerated image count and identities."
+commands = ["vkCreateSwapchainKHR", "vkGetSwapchainImagesKHR"]
+tests = ["WSI-06", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-ACQUIRE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkAcquireNextImageKHR"
+section = "vkAcquireNextImageKHR"
+requires = "Once all immediately available images are held, check legal zero and finite timeouts, verify that unsuccessful acquisition grants no image and wait for successful acquisition before writing the image."
+commands = ["vkAcquireNextImageKHR", "vkAcquireNextImage2KHR", "vkWaitForFences", "vkQueueSubmit2"]
+tests = ["WSI-06", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-PRESENT-LAYOUT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkQueuePresentKHR"
+section = "vkQueuePresentKHR"
+requires = "For each acquired image, complete its rendering dependencies and transition it to PRESENT_SRC_KHR, present the correct index and verify the ordered visible frame number."
+commands = ["vkCmdPipelineBarrier2", "vkCmdDraw", "vkQueueSubmit2", "vkQueuePresentKHR"]
+tests = ["PATH-10-VK", "VK-WAYLAND", "VK-X11"]
+
+[[clause]]
+id = "VK13-PRESENT-SEMAPHORES"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkAcquireNextImageKHR"
+section = "vkAcquireNextImageKHR"
+requires = "Under delayed presentation, reuse an image's present wait semaphore only after a completed reacquisition of that image or an enabled equivalent presentation completion fence."
+commands = ["vkAcquireNextImageKHR", "vkWaitForFences", "vkQueueSubmit2", "vkQueuePresentKHR"]
+tests = ["WSI-06", "VK-WAYLAND-RECOVER", "VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-PRESENT-RESULTS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkQueuePresentKHR"
+section = "vkQueuePresentKHR"
+requires = "When presentation becomes suboptimal, out of date or loses its surface, check the applicable return values and per-swapchain results and account for any semaphore waits already queued."
+commands = ["vkQueuePresentKHR", "vkAcquireNextImageKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"]
+tests = ["VK-KMS-RECOVER", "VK-WAYLAND-RECOVER", "VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-SWAPCHAIN-REPLACE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkCreateSwapchainKHR"
+section = "vkCreateSwapchainKHR"
+requires = "When replacing a chain on the same native surface, pass the compatible oldSwapchain, stop new acquisitions from the retired chain even on creation failure and track outstanding images separately."
+commands = ["vkCreateSwapchainKHR", "vkAcquireNextImageKHR", "vkGetSwapchainImagesKHR", "vkDestroySwapchainKHR"]
+tests = ["WSI-06", "VK-WAYLAND-RECOVER", "VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-SWAPCHAIN-RETIRE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkDestroySwapchainKHR"
+section = "vkDestroySwapchainKHR"
+requires = "After recreation or shutdown, wait for all application uses of presentable images to complete, retire the swapchain and preserve any execution or presentation references still needed by the platform."
+commands = ["vkWaitForFences", "vkDestroySwapchainKHR", "vkDestroySurfaceKHR"]
+tests = ["VK-KMS-RECOVER", "VK-WAYLAND-RECOVER", "VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-SURFACE-LOSS"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkDestroySurfaceKHR"
+section = "vkDestroySurfaceKHR"
+requires = "When a native surface is lost, tear down associated swapchains before the surface and create a fresh surface with newly queried capabilities before presenting again."
+commands = ["vkDestroySwapchainKHR", "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["VK-KMS-RECOVER", "VK-WAYLAND-RECOVER", "VK-X11-RECOVER"]
+
+# Direct display and DRM authorization
+
+[[clause]]
+id = "VK13-DISPLAY-ENUMERATION"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_display_enumeration"
+section = "Display Enumeration"
+requires = "With VK_KHR_display enabled, enumerate physical displays and correlate the selected connector with its reported physical resolution and display handle."
+commands = ["vkGetPhysicalDeviceDisplayPropertiesKHR", "vkGetDisplayModePropertiesKHR"]
+tests = ["PATH-10-VK", "WSI-06"]
+
+[[clause]]
+id = "VK13-DISPLAY-MODE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_display_modes"
+section = "Display Modes"
+requires = "When selecting a direct-display mode, check its visible region and refresh rate against the connector and plane, and request a new mode only for parameters absent from the enumerated list."
+commands = ["vkGetDisplayModePropertiesKHR", "vkCreateDisplayModeKHR", "vkGetDisplayPlaneCapabilitiesKHR"]
+tests = ["PATH-10-VK", "WSI-06"]
+
+[[clause]]
+id = "VK13-DISPLAY-PLANE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_display_planes"
+section = "Display Planes"
+requires = "On direct display, verify that the chosen plane supports the display and mode, requested origin, extent, transform and alpha before creating the display-plane surface."
+commands = ["vkGetPhysicalDeviceDisplayPlanePropertiesKHR", "vkGetDisplayPlaneSupportedDisplaysKHR", "vkGetDisplayPlaneCapabilitiesKHR", "vkCreateDisplayPlaneSurfaceKHR"]
+tests = ["PATH-10-VK", "WSI-06"]
+
+[[clause]]
+id = "VK13-DRM-CONNECTOR"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkGetDrmDisplayEXT"
+section = "vkGetDrmDisplayEXT"
+requires = "With VK_EXT_acquire_drm_display enabled, map an owned connector through the caller's corresponding DRM primary file without requiring master for this information query and check the null-display case."
+commands = ["vkGetDrmDisplayEXT", "vkGetPhysicalDeviceDisplayPropertiesKHR"]
+tests = ["PATH-10-VK", "VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-DRM-ACQUIRE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkAcquireDrmDisplayEXT"
+section = "vkAcquireDrmDisplayEXT"
+requires = "When the application holds DRM master on the matching primary file, verify acquisition through that open file and check that a mismatched device or missing master cannot grant display control."
+commands = ["vkGetDrmDisplayEXT", "vkAcquireDrmDisplayEXT"]
+tests = ["PATH-10-VK", "WSI-06", "VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-DRM-RELEASE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkReleaseDisplayEXT"
+section = "vkReleaseDisplayEXT"
+requires = "With VK_EXT_direct_mode_display enabled, release acquired display control once all dependent work is safe and verify that the caller's original DRM file descriptor remains usable."
+commands = ["vkAcquireDrmDisplayEXT", "vkReleaseDisplayEXT"]
+tests = ["WSI-06", "VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-DRM-DISCONNECT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_acquiring_and_releasing_displays"
+section = "Acquiring and Releasing Displays"
+requires = "When the connector is unplugged or control is lost, stop using the previous authorization, rediscover the connector and reacquire valid display control before restarting numbered frames."
+commands = ["vkGetDrmDisplayEXT", "vkAcquireDrmDisplayEXT", "vkCreateDisplayPlaneSurfaceKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-KMS-BACKPRESSURE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#wsi-swapchain"
+section = "WSI Swapchain"
+requires = "On the G31 direct-display path, delay page-flip completion and inject a busy display without duplicating the flip, overwriting an owned image or releasing an obsolete generation twice."
+commands = ["vkAcquireNextImageKHR", "vkQueuePresentKHR", "vkDestroySwapchainKHR"]
+tests = ["WSI-06", "VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-KMS-RESUME"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkQueuePresentKHR"
+section = "vkQueuePresentKHR"
+requires = "After backgrounding or display-master interruption, invalidate obsolete presents and verify a continuous sequence of freshly numbered physical frames after the display and swapchain have been recovered."
+commands = ["vkReleaseDisplayEXT", "vkAcquireDrmDisplayEXT", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["WSI-06", "VK-KMS-RECOVER"]
+
+[[clause]]
+id = "VK13-NATIVE-PATH"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#wsi-display-surfaces"
+section = "Display Surfaces"
+requires = "On each board, correlate the same scene's Vulkan 1.3 calls, selected ICD, G31 job records and completed physical flips in isolation and in the integrated runtime, excluding alternate rendering paths."
+commands = ["vkCreateDisplayPlaneSurfaceKHR", "vkCreateGraphicsPipelines", "vkCmdDraw", "vkQueueSubmit2", "vkQueuePresentKHR"]
+tests = ["PATH-10-VK"]
+
+# Wayland under Weston
+
+[[clause]]
+id = "VK13-WAYLAND-SUPPORT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkGetPhysicalDeviceWaylandPresentationSupportKHR"
+section = "vkGetPhysicalDeviceWaylandPresentationSupportKHR"
+requires = "With VK_KHR_wayland_surface enabled, query the chosen queue family against the caller's wl_display and check that the resulting wl_surface can actually receive images from that device."
+commands = ["vkGetPhysicalDeviceWaylandPresentationSupportKHR", "vkCreateWaylandSurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR"]
+tests = ["VK-WAYLAND"]
+
+[[clause]]
+id = "VK13-WAYLAND-EXTENT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_wayland"
+section = "Wayland Platform"
+requires = "For a Wayland surface, check the unspecified current extent, minimum extent of one by one, implementation maximum and availability of both FIFO and MAILBOX before choosing image dimensions."
+commands = ["vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR", "vkCreateSwapchainKHR"]
+tests = ["VK-WAYLAND"]
+
+[[clause]]
+id = "VK13-WAYLAND-QUEUE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_wayland"
+section = "Wayland Platform"
+requires = "For each created Wayland surface, confirm an independent event queue, proxy wrappers on Wayland 1.11 or newer and delivery of unrelated callbacks only to the application's queue."
+commands = ["vkCreateWaylandSurfaceKHR", "vkQueuePresentKHR", "vkDestroySurfaceKHR"]
+tests = ["VK-WAYLAND", "VK-WAYLAND-RECOVER"]
+
+[[clause]]
+id = "VK13-WAYLAND-COMMIT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_wayland"
+section = "Wayland Platform"
+requires = "With Weston controlling the display, trace attachment, damage and commit requests on the borrowed wl_surface within the corresponding vkQueuePresentKHR call and verify that the client never acquires DRM master."
+commands = ["vkCreateWaylandSurfaceKHR", "vkQueuePresentKHR"]
+tests = ["VK-WAYLAND"]
+
+[[clause]]
+id = "VK13-WAYLAND-IMPORT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#_surface_format_support"
+section = "Surface Format Support"
+requires = "For the G31 Wayland path, match reported surface formats and alpha modes to compositor-supported dma-buf pairs, verify imports and reject incompatible modifiers without losing the application connection."
+commands = ["vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["VK-WAYLAND"]
+
+[[clause]]
+id = "VK13-WAYLAND-RELEASE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#wsi-swapchain"
+section = "WSI Swapchain"
+requires = "Under FIFO and MAILBOX, deliver frame callbacks and compositor buffer releases in both orders and verify that pacing or a newer commit alone never permits premature image reuse."
+commands = ["vkAcquireNextImageKHR", "vkQueuePresentKHR", "vkDestroySwapchainKHR"]
+tests = ["VK-WAYLAND", "VK-WAYLAND-RECOVER"]
+
+[[clause]]
+id = "VK13-WAYLAND-RECOVERY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_wayland"
+section = "Wayland Platform"
+requires = "After a configure, hide and resume cycle or a compositor feedback change, recreate at the selected extent and verify that delayed releases from retired images leave the replacement images untouched."
+commands = ["vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR", "vkDestroySwapchainKHR"]
+tests = ["VK-WAYLAND-RECOVER"]
+
+# XCB and Xlib under Xwayland
+
+[[clause]]
+id = "VK13-XCB-SUPPORT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkGetPhysicalDeviceXcbPresentationSupportKHR"
+section = "vkGetPhysicalDeviceXcbPresentationSupportKHR"
+requires = "With VK_KHR_xcb_surface enabled, check queue-family and visual support on the supplied XCB connection against actual presentation to an XCB-created surface."
+commands = ["vkGetPhysicalDeviceXcbPresentationSupportKHR", "vkCreateXcbSurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkQueuePresentKHR"]
+tests = ["VK-X11"]
+
+[[clause]]
+id = "VK13-XLIB-SUPPORT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkGetPhysicalDeviceXlibPresentationSupportKHR"
+section = "vkGetPhysicalDeviceXlibPresentationSupportKHR"
+requires = "With VK_KHR_xlib_surface enabled and Xlib threading initialized before other Xlib calls, check the display, queue family and visual against presentation to an Xlib-created surface."
+commands = ["vkGetPhysicalDeviceXlibPresentationSupportKHR", "vkCreateXlibSurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkQueuePresentKHR"]
+tests = ["VK-X11"]
+
+[[clause]]
+id = "VK13-X11-AVAILABILITY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/extensions.html#extendingvulkan-instance-extensions"
+section = "Instance Extensions"
+requires = "When assembling the base runtime without X11 client libraries, verify that unavailable G31 platform extensions are withheld and unrelated Vulkan paths still initialize."
+commands = ["vkEnumerateInstanceExtensionProperties", "vkGetInstanceProcAddr", "vkCreateInstance"]
+tests = ["VK-X11"]
+
+[[clause]]
+id = "VK13-X11-PRESENT"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#vkQueuePresentKHR"
+section = "vkQueuePresentKHR"
+requires = "For both Xwayland client APIs, trace G31 dma-buf delivery through DRI3 and Present, check the visible window pixels and retain each pixmap until its own idle condition."
+commands = ["vkCreateXcbSurfaceKHR", "vkCreateXlibSurfaceKHR", "vkAcquireNextImageKHR", "vkQueuePresentKHR"]
+tests = ["VK-X11"]
+
+[[clause]]
+id = "VK13-XCB-RESIZE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_xcb"
+section = "XCB Platform"
+requires = "After an XCB resize without present scaling, compare all reported extents with the new window size, defer replacement while minimized to zero and verify pixels after recreation."
+commands = ["vkCreateXcbSurfaceKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-XLIB-RESIZE"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#platformCreateSurface_xlib"
+section = "Xlib Platform"
+requires = "After an Xlib resize without present scaling, require window-sized extents and successful presentation on the replacement chain while preserving the caller's Display connection and event ownership."
+commands = ["vkCreateXlibSurfaceKHR", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkCreateSwapchainKHR", "vkQueuePresentKHR"]
+tests = ["VK-X11-RECOVER"]
+
+[[clause]]
+id = "VK13-X11-RECOVERY"
+target = "vulkan.1.3.common"
+source = "https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html#wsi-swapchain"
+section = "WSI Swapchain"
+requires = "When an X window disappears during delayed Present completion, retire its chain and prove that late notifications cannot release a new window's image or consume unrelated application events."
+commands = ["vkQueuePresentKHR", "vkDestroySwapchainKHR", "vkDestroySurfaceKHR", "vkCreateXcbSurfaceKHR", "vkCreateXlibSurfaceKHR"]
+tests = ["VK-X11-RECOVER"]

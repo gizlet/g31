@@ -1,0 +1,514 @@
+# Acceptance criteria for each current context. A mapping carries no pass status.
+# Desktop EGLImage support is a project integration requirement. The OES
+# text specifies the operations, while desktop GL specifies enumeration.
+# Write image patterns after creating siblings unless preservation is guaranteed.
+
+# OpenGL ES 3.2
+
+[[clause]]
+id = "GLES32-CONTEXT"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§20.1–20.2, 21"
+requires = "With an ES 3.2 context current on KMS, compare the version strings, numeric limits, renderer and error results with the selected driver and the ES suite."
+tests = ["CTS-ES32", "PATH-10-ES"]
+commands = ["glGetString", "glGetIntegerv", "glGetError"]
+
+[[clause]]
+id = "GLES32-LANGUAGE"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf"
+section = "GLSL ES 3.20 §§3.3, 4.7"
+requires = "Given shaders declaring #version 320 es, check version selection, precision defaults and numeric bounds with positive and negative compilation cases and rendered values."
+tests = ["CTS-ES32", "ES-TESS"]
+commands = ["glShaderSource", "glCompileShader", "glGetShaderiv", "glGetShaderPrecisionFormat", "glLinkProgram", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-EARLIER-CLIENTS"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§7.1, 7.3, 10.5 and appendices D–E"
+requires = "On the ES 3.2 path, run ES 2.0 and 3.0 client workloads with their own shader dialects and compare draw results after alternating programs."
+tests = ["CTS-ES32", "RAYLIB-60", "RAYLIB-62", "SDL2-KMSDRM"]
+commands = ["glCompileShader", "glLinkProgram", "glUseProgram", "glDrawElements", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-EGLIMAGE-ENUM"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §20.2"
+requires = "In each current ES 3.x context, find the exact GL_OES_EGL_image token among the indexed extensions and check the extension string used by ES 2.0 clients independently."
+tests = ["WESTON-20", "IMG-07"]
+commands = ["glGetIntegerv", "glGetStringi", "glGetString"]
+
+[[clause]]
+id = "GLES32-EGLIMAGE-TEXTURE"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to §3.8.2"
+requires = "With a supported EGLImage bound to GL_TEXTURE_2D, sample a synchronized pattern written after sibling creation, compare pixels and detect invalid targets or failed imports."
+tests = ["WESTON-20", "FLUTTER-VIDEO", "IMG-07"]
+commands = ["glEGLImageTargetTexture2DOES", "glBindTexture", "glDrawArrays", "glReadPixels", "glGetError"]
+
+[[clause]]
+id = "GLES32-EGLIMAGE-RENDERBUFFER"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to EXT_framebuffer_object §4.4.2.1"
+requires = "Given a renderable EGLImage, attach its renderbuffer sibling to a complete FBO, write a pattern and verify its pixels and lifetime across destruction of the EGLImage handle."
+tests = ["WESTON-20", "IMG-07"]
+commands = ["glEGLImageTargetRenderbufferStorageOES", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glClear", "glReadPixels", "glDeleteRenderbuffers"]
+
+[[clause]]
+id = "GLES32-TEXTURE-SAMPLING"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§8.2, 8.4.1, 8.10, 8.14–8.17"
+requires = "For raylib and SDL texture uploads, compare sampled colors across unpack alignment, odd widths, mip transitions, wrapping modes and independent sampler state."
+tests = ["CTS-ES32", "RAYLIB-60", "RAYLIB-62", "SDL2-KMSDRM"]
+commands = ["glPixelStorei", "glTexImage2D", "glTexSubImage2D", "glTexParameteri", "glBindSampler", "glDrawElements"]
+
+[[clause]]
+id = "GLES32-COMPRESSED-TEXTURES"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§8.7, 8.21 and appendix C §§C.1–C.2"
+requires = "With known ASTC LDR and ETC2/EAC blocks, sample partial edge blocks, small mip levels and legal subimage updates, checking sRGB conversion only for defined sRGB variants."
+tests = ["FMT-BLOCK", "CTS-ES32"]
+commands = ["glCompressedTexImage2D", "glCompressedTexSubImage2D", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-BUFFER-UPDATES"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§6.2–6.3, 10.3.7, 13.8.2"
+requires = "After a partial VBO update, overwrite the client source and verify that the earlier and later scissored draws retain distinct updated values and identical untouched attributes under reuse pressure."
+tests = ["BUF-01", "RAYLIB-60", "RAYLIB-62"]
+commands = ["glBufferData", "glBufferSubData", "glVertexAttribPointer", "glScissor", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-DELETED-BUFFER"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§5.1.2–5.1.3, 10.4"
+requires = "When a deleted buffer name is reused while an unbound VAO retains its storage, compare old and new draws and check retirement after the final reference and pending use end."
+tests = ["OBJ-02"]
+commands = ["glBindVertexArray", "glBindBuffer", "glDeleteBuffers", "glGenBuffers", "glDrawArrays", "glDeleteVertexArrays"]
+
+[[clause]]
+id = "GLES32-INSTANCING"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§10.3.2, 10.5, 11.1.2"
+requires = "For indexed and nonindexed instanced draws, vary vertex divisors and verify the instance IDs, integer attributes and primitive order."
+tests = ["CTS-ES32", "ES-TESS"]
+commands = ["glVertexAttribIPointer", "glVertexAttribDivisor", "glDrawArraysInstanced", "glDrawElementsInstanced"]
+
+[[clause]]
+id = "GLES32-PATCHES"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§10.1, 11.2 and appendix A.4"
+requires = "For adjacent patches with matching shared-edge inputs and outer levels, vary tessellation factors and spacing and verify crack-free coverage across batch boundaries."
+tests = ["ES-TESS", "PIPE-17"]
+commands = ["glPatchParameteri", "glCreateShader", "glLinkProgram", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-GEOMETRY"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§11.3, 12.2–12.5"
+requires = "For a geometry shader with variable output, compare emitted order and captured primitive counts across clipping and feedback capacity boundaries and check specified link failures above limits."
+tests = ["ES-TESS", "PIPE-17", "CTS-ES32"]
+commands = ["glTransformFeedbackVaryings", "glLinkProgram", "glBeginTransformFeedback", "glEndTransformFeedback", "glBeginQuery", "glGetQueryObjectuiv"]
+
+[[clause]]
+id = "GLES32-COMPUTE"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§7.3.1, 7.8, 7.11.2, 17"
+requires = "For direct grids and aligned indirect commands, verify workgroup limits, zero work, std430 member layout and all indexed SSBO writes after the buffer update barrier, including untouched guards."
+tests = ["CTS-ES32"]
+commands = ["glDispatchCompute", "glDispatchComputeIndirect", "glBindBufferRange", "glGetProgramResourceiv", "glMemoryBarrier", "glMapBufferRange", "glGetIntegeri_v"]
+
+[[clause]]
+id = "GLES32-SHADER-IMAGES"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§7.10–7.11, 8.23"
+requires = "For compatible image-unit formats and access modes, issue image stores, apply the barrier required by the next consumer and check sampled values at layer and texel boundaries."
+tests = ["CTS-ES32"]
+commands = ["glBindImageTexture", "glDispatchCompute", "glMemoryBarrier", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-OFFSCREEN"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§9.2.4–9.2.8, 9.4, 16.1"
+requires = "With Weston current without a window surface, allocate RGBA8 renderbuffer storage, confirm FBO completeness and compare a rendered pattern by readback."
+tests = ["WESTON-20"]
+commands = ["glRenderbufferStorage", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-CLEAR-MASKS"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§13.8.2, 15.2.2–15.2.3"
+requires = "For overlapping UI clips and partial clears, compare boundary pixels and verify that masked color, depth and stencil components retain prior contents after target switches."
+tests = ["PASS-03", "UI-CLIP", "RAYUI"]
+commands = ["glScissor", "glColorMask", "glDepthMask", "glStencilMask", "glClear", "glBindFramebuffer", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-MULTISAMPLE"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§9.4, 16.2.1, 20.3"
+requires = "For reported multisample counts, resolve complete offscreen targets into compatible single-sample images and compare subsequent textured blending and untouched border pixels."
+tests = ["PASS-03", "PIPE-17", "CTS-ES32"]
+commands = ["glGetInternalformativ", "glRenderbufferStorageMultisample", "glCheckFramebufferStatus", "glBlitFramebuffer", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-ADVANCED-BLEND"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §15.1.5"
+requires = "With a matching fragment blend_support qualifier and one active color output, separate overlapping advanced blend passes with glBlendBarrier and check the ordered color result."
+tests = ["PIPE-17", "CTS-ES32"]
+commands = ["glBlendEquation", "glBlendBarrier", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-DRAW-BUFFERS"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§15.1.5, 15.2.1–15.2.2"
+requires = "For complete multiple-output framebuffers, check independent masks and blend factors through the reported draw-buffer limit, including eight targets when available."
+tests = ["PIPE-17", "CTS-ES32"]
+commands = ["glGetIntegerv", "glDrawBuffers", "glColorMaski", "glBlendFunci", "glReadBuffer", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-APP-FRAMES"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§10.5, 15.1, 16.1"
+requires = "On the native KMS path, correlate the application draw stream and actual presentation with reference pixels for textured scenes, depth ordering, transparent overlays and scrolling."
+tests = ["PATH-10-ES", "RAYUI", "OVEREATEN", "RUSTCRAFT"]
+commands = ["glDrawElements", "glDepthFunc", "glBlendFunc", "glReadPixels"]
+
+[[clause]]
+id = "GLES32-VIDEO"
+target = "gles2.3.2.common"
+source = "https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf"
+section = "OpenGL ES 3.2 §§8.4.1, 8.14–8.15, 16.1"
+requires = "When the video path uses GL composition, compare cropped color bars from nonzero-offset NV12 planes with independent pitches against the selected range and color conversion and the direct-display reference."
+tests = ["VIDEO-DIRECT", "FLUTTER-VIDEO", "IMG-07"]
+commands = ["glBindTexture", "glPixelStorei", "glDrawArrays", "glReadPixels"]
+
+# OpenGL 3.3 Core
+
+[[clause]]
+id = "GL33-CONTEXT"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§6.1.1, 6.1.6, 6.2"
+requires = "After each successful Core binding, verify version 3.3, the Core profile bit and GLSL 3.30 against the active vendor and keep compatibility-only state and errors isolated."
+tests = ["CTS-GL33", "GL-22", "GL-09"]
+commands = ["glGetIntegerv", "glGetString", "glGetError"]
+
+[[clause]]
+id = "GL33-LANGUAGE"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.3.30.pdf"
+section = "GLSL 3.30 §§1, 3.3 and chapter 7"
+requires = "With #version 330 core, verify __VERSION__, compile and link valid stage interfaces and reject programs that require compatibility-only built-ins or mismatched interfaces."
+tests = ["CTS-GL33", "GL-09"]
+commands = ["glShaderSource", "glCompileShader", "glLinkProgram", "glGetShaderiv", "glGetProgramiv", "glGetProgramInfoLog"]
+
+[[clause]]
+id = "GL33-EGLIMAGE-ENUM"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §6.1.6"
+requires = "On the project desktop EGL path, require the GL_OES_EGL_image token in the current Core extension list and detect its removal even when a separate ES context still advertises it."
+tests = ["EGLIMAGE-CORE", "XWL-21"]
+commands = ["glGetIntegerv", "glGetStringi", "glGetError"]
+
+[[clause]]
+id = "GL33-EGLIMAGE-TEXTURE"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to §3.8.2"
+requires = "For the desktop Core integration, import a supported Xwayland pixmap as GL_TEXTURE_2D through GLVND, sample a pattern written after binding and detect a missing entry or a failed binding."
+tests = ["EGLIMAGE-CORE", "XWL-21"]
+commands = ["glEGLImageTargetTexture2DOES", "glBindTexture", "glDrawArrays", "glReadPixels", "glGetError"]
+
+[[clause]]
+id = "GL33-EGLIMAGE-RENDERBUFFER"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to EXT_framebuffer_object §4.4.2.1"
+requires = "On the desktop Core path, attach an EGLImage renderbuffer sibling, draw and read back a known pattern after releasing the image handle, and reject unsupported storage."
+tests = ["EGLIMAGE-CORE", "XWL-21"]
+commands = ["glEGLImageTargetRenderbufferStorageOES", "glCheckFramebufferStatus", "glFramebufferRenderbuffer", "glDrawArrays", "glReadPixels", "glGetError"]
+
+[[clause]]
+id = "GL33-NATIVE-DRAW"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§2.8, 3.9, 4.3.1"
+requires = "For an EGL scene run both in isolation and in the full image, match desktop GL draw calls to G31 work and the presented frame and check pixel tolerances independently of ES."
+tests = ["PATH-10-GL", "GL-09"]
+commands = ["glDrawElements", "glUseProgram", "glReadPixels"]
+
+[[clause]]
+id = "GL33-VERTEX-INPUT"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§2.8, 2.10, 2.11.3"
+requires = "With separate nonzero VAOs, switch integer inputs, index buffers and divisors, then verify instanced attribute values and reject invalid Core array setup."
+tests = ["CTS-GL33", "GL-09", "GL-LIMIT"]
+commands = ["glBindVertexArray", "glBindBuffer", "glVertexAttribIPointer", "glVertexAttribDivisor", "glDrawElementsInstanced", "glGetError"]
+
+[[clause]]
+id = "GL33-UNIFORM-BLOCKS"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §2.11.4"
+requires = "For a linked uniform block, compare reflected offsets and strides to std140, draw from aligned ranges and check invalid binding indices at the reported limit."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glGetActiveUniformsiv", "glGetActiveUniformBlockiv", "glUniformBlockBinding", "glBindBufferRange", "glGetIntegerv", "glGetError"]
+
+[[clause]]
+id = "GL33-BUFFER-TEXTURES"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §3.8.7"
+requires = "For supported buffer texture formats, sample the first and last addressable texels at the reported capacity and verify the specified error for forbidden internal formats."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glTexBuffer", "glGetIntegerv", "glGetTexLevelParameteriv", "glDrawArrays", "glReadPixels", "glGetError"]
+
+[[clause]]
+id = "GL33-SAMPLERS"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§3.8.2, 3.8.14, 6.1.5"
+requires = "With one texture bound to multiple units, compare independent sampler filtering and wrap state, texture completeness and results after sampler deletion."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glBindSampler", "glSamplerParameteri", "glGetSamplerParameteriv", "glDeleteSamplers", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GL33-GEOMETRY-LIMITS"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§2.12, 2.16–2.17, 6.2"
+requires = "Across EGL and GLX Core contexts, vary geometry output up to legal vertex and component limits, verify specified compilation or link failures beyond them and compare transform feedback order and counts."
+tests = ["GL-LIMIT", "GL-09", "CTS-GL33", "GL-22"]
+commands = ["glGetIntegerv", "glTransformFeedbackVaryings", "glLinkProgram", "glGetProgramiv", "glBeginTransformFeedback", "glBeginQuery", "glGetQueryObjectuiv"]
+
+[[clause]]
+id = "GL33-QUERIES"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§2.14, 4.1.6, 5.1, 6.1.7"
+requires = "For occlusion and timer queries, check availability against completion and compare coverage or ordered timestamps where the reported counter width permits a meaningful result."
+tests = ["CTS-GL33", "GL-09", "GL-LIMIT"]
+commands = ["glBeginQuery", "glEndQuery", "glGetQueryiv", "glQueryCounter", "glGetQueryObjectuiv", "glGetQueryObjectui64v"]
+
+[[clause]]
+id = "GL33-RGTC"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§3.8.5, 6.1.4 and appendix C.1"
+requires = "Given signed and unsigned RGTC blocks, check legal edge mip and subimage updates, sampled components and compressed readback independently of optional S3TC formats."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glCompressedTexImage2D", "glCompressedTexSubImage2D", "glGetCompressedTexImage", "glReadPixels"]
+
+[[clause]]
+id = "GL33-DUAL-SOURCE"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§3.9.2, 4.1.7"
+requires = "With indexed fragment outputs, verify source-one blending within MAX_DUAL_SOURCE_DRAW_BUFFERS and check the specified failure for excess active targets."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glBindFragDataLocationIndexed", "glLinkProgram", "glGetFragDataIndex", "glBlendFunc", "glDrawBuffers", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GL33-LOGIC-OP"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§4.1.10, 4.2.1–4.2.2"
+requires = "With logic operations enabled on normalized integer attachments, compare per-component results and write masks for legal output combinations through eight draw buffers."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glDrawBuffers", "glEnable", "glLogicOp", "glColorMaski", "glReadBuffer", "glReadPixels"]
+
+[[clause]]
+id = "GL33-SAMPLES"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§3.8.6, 4.3.2, 4.4.4"
+requires = "For reported color, integer and depth sample limits, verify supported multisample allocations, incomplete combinations, defined resolves and errors for excessive counts."
+tests = ["CTS-GL33", "GL-LIMIT"]
+commands = ["glGetIntegerv", "glTexImage2DMultisample", "glRenderbufferStorageMultisample", "glCheckFramebufferStatus", "glBlitFramebuffer", "glGetError"]
+
+[[clause]]
+id = "GL33-CLIPPED-PRIMITIVES"
+target = "gl.3.3.core"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf"
+section = "OpenGL 3.3 Core §§2.19, 3.4–3.6"
+requires = "For partially clipped triangles in line and point polygon modes, compare covered pixels with the desktop rasterization rules at viewport edges."
+tests = ["CTS-GL33", "GL-09"]
+commands = ["glPolygonMode", "glViewport", "glDrawArrays", "glReadPixels"]
+
+# OpenGL 3.1 with GL_ARB_compatibility
+
+[[clause]]
+id = "GL31-CONTEXT"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf"
+section = "OpenGL 3.1 §§6.1.1, 6.1.5, 6.2"
+requires = "For the legacy 3.1 path, verify the active desktop version, renderer, GLSL 1.40 and implementation limits without requiring the profile mask introduced in GL 3.2."
+tests = ["CTS-GL31-COMPAT", "LWJGL2", "GL-11"]
+commands = ["glGetString", "glGetIntegerv", "glGetError"]
+
+[[clause]]
+id = "GL31-COMPATIBILITY"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§6.1.11, G.2"
+requires = "After a successful legacy LWJGL 2 binding, verify GL_ARB_compatibility by indexed enumeration and exercise restored commands before and after switching to a separate Core context."
+tests = ["CTS-GL31-COMPAT", "GL-11", "LWJGL2"]
+commands = ["glGetStringi", "glGetIntegerv", "glMatrixMode", "glBegin", "glEnd", "glGetError"]
+
+[[clause]]
+id = "GL31-LANGUAGE"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.40.pdf"
+section = "GLSL 1.40 §§1, 3.3"
+requires = "In a 3.1 compatibility context, compile and link #version 140 with __VERSION__ equal to 140 and separately exercise 110, 120 and 130 sources under their own language rules."
+tests = ["CTS-GL31-COMPAT", "GLSL-LEGACY"]
+commands = ["glShaderSource", "glCompileShader", "glGetShaderiv", "glLinkProgram", "glGetProgramiv", "glUseProgram"]
+
+[[clause]]
+id = "GL31-LEGACY-BUILTINS"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.20.pdf"
+section = "GLSL 1.20 §§7.5, 8.4"
+requires = "For a fixed GLSL 1.20 workload, vary model-view and projection matrices, fog and lighting and verify gl_ModelViewProjectionMatrix, gl_Fog, gl_LightSource and ftransform results."
+tests = ["GLSL-LEGACY", "GL-11"]
+commands = ["glMatrixMode", "glLoadMatrixf", "glFogfv", "glLightfv", "glUseProgram", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GL31-ARB-SHADER-OBJECTS"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/extensions/ARB/ARB_shader_objects.txt"
+section = "GL_ARB_shader_objects, New Procedures and Functions and additions to chapter 2"
+requires = "With the legacy ARB shader API selected, verify handles, compilation and link logs, uniform updates and deferred deletion for attached shaders and the current program."
+tests = ["GLSL-LEGACY", "LWJGL2"]
+commands = ["glCreateShaderObjectARB", "glCompileShaderARB", "glLinkProgramARB", "glGetInfoLogARB", "glUniform1fARB", "glDeleteObjectARB"]
+
+[[clause]]
+id = "GL31-EGLIMAGE-ENUM"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §6.1.11"
+requires = "On the default desktop EGL compatibility path, require the project GL_OES_EGL_image token in the current indexed list and detect its removal independently of Core and ES."
+tests = ["EGLIMAGE-COMPAT"]
+commands = ["glGetStringi", "glGetIntegerv", "glGetError"]
+
+[[clause]]
+id = "GL31-EGLIMAGE-TEXTURE"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to §3.8.2"
+requires = "On the compatibility integration path, bind the GL_TEXTURE_2D sibling through GLVND and verify sampling of a synchronized pattern written after binding, including separate failures for a missing command or invalid image."
+tests = ["EGLIMAGE-COMPAT"]
+commands = ["glEGLImageTargetTexture2DOES", "glBindTexture", "glDrawArrays", "glReadPixels", "glGetError"]
+
+[[clause]]
+id = "GL31-EGLIMAGE-RENDERBUFFER"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, additions to EXT_framebuffer_object §4.4.2.1"
+requires = "In the compatibility context, bind a renderable image, check attachment completeness and visible writes, then respecify the renderbuffer and verify that the sibling relationship ends."
+tests = ["EGLIMAGE-COMPAT"]
+commands = ["glEGLImageTargetRenderbufferStorageOES", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glClear", "glReadPixels", "glRenderbufferStorage"]
+
+[[clause]]
+id = "GL31-IMMEDIATE-MODE"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§2.6–2.8"
+requires = "With conventional quads and client arrays, check current attribute propagation and primitive order and overwrite client memory after each draw to detect deferred pointer reuse."
+tests = ["GL-11", "LWJGL2", "CTS-GL31-COMPAT"]
+commands = ["glBegin", "glColor4f", "glTexCoord2f", "glVertex3f", "glEnd", "glVertexPointer", "glEnableClientState", "glDrawArrays"]
+
+[[clause]]
+id = "GL31-MATRIX-STACKS"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§2.12.1, 6.1.18"
+requires = "For independently selected matrix stacks, verify push and pop restoration, ordered transforms, stack errors and the effect of state changes during replay."
+tests = ["GL-11", "CTS-GL31-COMPAT"]
+commands = ["glMatrixMode", "glPushMatrix", "glMultMatrixf", "glPopMatrix", "glGetFloatv", "glGetError"]
+
+[[clause]]
+id = "GL31-FIXED-FUNCTION"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§2.13, 3.9.14, 3.11, 4.1.4"
+requires = "For fixed-function draws, vary light parameters, texture combiners, fog and alpha tests and compare the resulting colors and rejected fragments."
+tests = ["GL-11", "LWJGL2", "CTS-GL31-COMPAT"]
+commands = ["glLightfv", "glTexEnvi", "glFogf", "glAlphaFunc", "glEnable", "glDisable", "glDrawArrays", "glReadPixels"]
+
+[[clause]]
+id = "GL31-DISPLAY-LISTS"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§5.4–5.4.1"
+requires = "For rebuilt chunk lists, distinguish compile-only and compile-and-execute behavior, check immediate client state and compare single and multiple replay after transform changes, deletion and redefinition."
+tests = ["GL-11", "LWJGL2", "CTS-GL31-COMPAT"]
+commands = ["glNewList", "glEndList", "glCallList", "glCallLists", "glDeleteLists", "glIsList"]
+
+[[clause]]
+id = "GL31-PIXEL-TRANSFER"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§3.7, 4.3"
+requires = "For valid raster positions and nondefault pixel storage, verify pixel transfer state, row alignment, drawing, copying and guarded readback."
+tests = ["CTS-GL31-COMPAT", "GL-11"]
+commands = ["glPixelStorei", "glPixelTransferf", "glRasterPos2f", "glDrawPixels", "glCopyPixels", "glReadPixels"]
+
+[[clause]]
+id = "GL31-BUFFER-LIMITS"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf"
+section = "OpenGL 3.1 §§2.8, 2.10, 2.11.4, 3.8.4"
+requires = "For GL 3.1 buffer textures, uniform blocks and VAOs, verify binding limits, reflected strides and indexed instancing results without requiring GL 3.3 sampler objects or attribute divisors."
+tests = ["CTS-GL31-COMPAT"]
+commands = ["glBindVertexArray", "glVertexAttribIPointer", "glDrawElementsInstanced", "glTexBuffer", "glGetActiveUniformsiv", "glUniformBlockBinding"]
+
+[[clause]]
+id = "GL31-RGTC"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31.pdf"
+section = "OpenGL 3.1 §§3.8.3, 6.1.4 and appendix C.1"
+requires = "For signed and unsigned red and red-green RGTC blocks, check legal edge updates, sampled values and compressed readback in the compatibility context."
+tests = ["CTS-GL31-COMPAT"]
+commands = ["glCompressedTexImage2D", "glCompressedTexSubImage2D", "glGetCompressedTexImage", "glReadPixels"]
+
+[[clause]]
+id = "GL31-VANILLA"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§2.8, 2.12, 3.11, 4.1.8, 5.4"
+requires = "On each target board with Minecraft 1.7.10 vanilla and Java 17, trace the LWJGL 2 driver, errors, frame times and pixels from menu through chunk loading, movement, turns, transparency, fog, HUD, inventory open and close, save, world reentry and exit."
+tests = ["MC-1710-VANILLA"]
+commands = ["glGetString", "glGetError", "glCallList", "glDrawArrays", "glMatrixMode", "glFogf", "glBlendFunc"]
+
+[[clause]]
+id = "GL31-FORGE"
+target = "gl.3.1.compatibility"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility §§2.8, 2.12, 3.11, 4.1.8, 5.4"
+requires = "On each board with Minecraft 1.7.10 Forge, Java 8 and the pinned mod set, capture separate driver, error, pixel and timing evidence for menu, world entry, chunks, movement, turns, transparency, fog, HUD, inventory open and close, save, reentry and exit."
+tests = ["MC-1710-FORGE"]
+commands = ["glGetString", "glGetError", "glCallList", "glDrawArrays", "glMatrixMode", "glFogf", "glBlendFunc"]

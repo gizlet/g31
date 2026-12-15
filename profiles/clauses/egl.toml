@@ -1,0 +1,551 @@
+# Third-party specification references and P0 checks for the public loaders.
+# Desktop OES and vendor-selection checks describe the P0 interoperability contract.
+
+[[clause]]
+id = "EGL-CLIENT-EXTENSIONS"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_client_extensions.txt"
+section = "EGL_EXT_client_extensions, changes to EGL 1.4 section 3.3"
+requires = "With only the G31 vendor installed, query EGL_EXTENSIONS on EGL_NO_DISPLAY before initialization and verify that the client list includes EGL_EXT_client_extensions and EGL_EXT_platform_base independently of every display list."
+commands = ["eglQueryString", "eglGetError"]
+tests = ["WESTON-20", "XWL-21", "ABI-18"]
+
+[[clause]]
+id = "EGL-PLATFORM-EXT"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_platform_base.txt"
+section = "EGL_EXT_platform_base, initialization and surface creation in sections 3.2, 3.5.1 and 3.5.4"
+requires = "When the client advertises EGL_EXT_platform_base, resolve all three EXT functions through the public loader and exercise their EGLint attribute lists with valid objects and platform-specific invalid pixmaps."
+commands = ["eglGetProcAddress", "eglGetPlatformDisplayEXT", "eglCreatePlatformWindowSurfaceEXT", "eglCreatePlatformPixmapSurfaceEXT", "eglGetError"]
+tests = ["WESTON-20", "XWL-21", "ABI-18"]
+
+[[clause]]
+id = "EGL-DISPLAY-LIFETIME"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.2 and 3.3"
+requires = "For each selected native display, compare explicit and legacy lookups where both apply, initialize twice, record vendor and version, then terminate and verify that operations requiring initialization fail until reinitialization."
+commands = ["eglGetDisplay", "eglGetPlatformDisplay", "eglInitialize", "eglQueryString", "eglTerminate", "eglGetError"]
+tests = ["RAYLIB-60", "RAYLIB-62", "SDL2-KMSDRM", "ABI-18"]
+
+[[clause]]
+id = "EGL-GBM-VISUAL"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_platform_gbm.txt"
+section = "EGL_KHR_platform_gbm, Additions to the EGL Specification"
+requires = "When EGL_KHR_platform_gbm is present, open the application's GBM device, match EGL_NATIVE_VISUAL_ID to the GBM surface format and require EGL_BAD_MATCH for an incompatible format or missing GBM_BO_USE_RENDERING."
+commands = ["eglQueryString", "eglGetPlatformDisplay", "eglGetConfigAttrib", "eglCreatePlatformWindowSurface", "eglGetError"]
+tests = ["RAYLIB-60", "RAYLIB-62", "SDL2-KMSDRM", "XWL-21", "ABI-18"]
+
+[[clause]]
+id = "EGL-GBM-EXT"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/MESA/EGL_MESA_platform_gbm.txt"
+section = "EGL_MESA_platform_gbm, Additions to the EGL Specification"
+requires = "When the MESA GBM client token is selected, use the EXT entry points on the same device and verify the native format and the resulting scanout buffer against the caller's DRM file."
+commands = ["eglQueryString", "eglGetPlatformDisplayEXT", "eglGetConfigAttrib", "eglCreatePlatformWindowSurfaceEXT", "eglSwapBuffers"]
+tests = ["RAYLIB-60", "RAYLIB-62", "ABI-18"]
+
+[[clause]]
+id = "EGL-WAYLAND-WINDOW"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_platform_wayland.txt"
+section = "EGL_KHR_platform_wayland, platform display and native surface parameters"
+requires = "Given a live wl_display and wl_egl_window, verify the selected display and surface dimensions across resizes, check EGL_BAD_PARAMETER for a platform pixmap and repeat teardown in both native-window and EGL-surface orders."
+commands = ["eglGetPlatformDisplay", "eglCreatePlatformWindowSurface", "eglCreatePlatformPixmapSurface", "eglQuerySurface", "eglDestroySurface", "eglGetError"]
+tests = ["WESTON-20", "FLUTTER-VIDEO", "LEAKS"]
+
+[[clause]]
+id = "EGL-WAYLAND-POST"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_platform_wayland.txt"
+section = "EGL_KHR_platform_wayland, addition to section 3.10.1"
+requires = "For a Wayland window under resize, trace attachment, damage and commit within each swap call, confirm that a locked back buffer retains its size through the swap and delay compositor release to detect early reuse."
+commands = ["eglSwapBuffers", "eglSwapInterval", "eglQuerySurface"]
+tests = ["WESTON-20", "FLUTTER-VIDEO", "IMG-07"]
+
+[[clause]]
+id = "EGL-SURFACELESS-PLATFORM"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/MESA/EGL_MESA_platform_surfaceless.txt"
+section = "EGL_MESA_platform_surfaceless, Additions to the EGL Specification"
+requires = "When the client advertises the surfaceless platform, open it with EGL_DEFAULT_DISPLAY, create a supported pbuffer and check EGL_BAD_NATIVE_WINDOW and EGL_BAD_NATIVE_PIXMAP for the corresponding platform surface calls."
+commands = ["eglQueryString", "eglGetPlatformDisplay", "eglInitialize", "eglCreatePbufferSurface", "eglCreatePlatformWindowSurface", "eglCreatePlatformPixmapSurface", "eglGetError"]
+tests = ["WESTON-20", "ABI-18"]
+
+[[clause]]
+id = "EGL-DEVICE-ENUMERATION"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_device_enumeration.txt"
+section = "EGL_EXT_device_enumeration, section 3.2 Devices"
+requires = "When device enumeration is available before display initialization, compare a count-only call with a bounded device array, protect the next slot with a sentinel and check EGL_BAD_PARAMETER for a missing count pointer."
+commands = ["eglQueryDevicesEXT", "eglGetError"]
+tests = ["ABI-18", "WESTON-20"]
+
+[[clause]]
+id = "EGL-DEVICE-QUERY"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_device_query.txt"
+section = "EGL_EXT_device_query, sections 3.2 Devices and 3.4 Display Attributes"
+requires = "For each initialized display, obtain EGL_DEVICE_EXT in an EGLAttrib, read the device extension string and verify EGL_BAD_ATTRIBUTE for an unknown numeric attribute on that valid device."
+commands = ["eglQueryDisplayAttribEXT", "eglQueryDeviceStringEXT", "eglQueryDeviceAttribEXT", "eglGetError"]
+tests = ["ABI-18", "WESTON-20", "XWL-21"]
+
+[[clause]]
+id = "EGL-DEVICE-PRIMARY"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_device_drm.txt"
+section = "EGL_EXT_device_drm, New Behavior for EXT_device_drm"
+requires = "When the EGLDevice advertises EGL_EXT_device_drm, query EGL_DRM_DEVICE_FILE_EXT and compare the reported DRM identity with the display route and the separate render-node extension state."
+commands = ["eglQueryDisplayAttribEXT", "eglQueryDeviceStringEXT"]
+tests = ["ABI-18", "XWL-21"]
+
+[[clause]]
+id = "EGL-DEVICE-RENDER"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_device_drm_render_node.txt"
+section = "EGL_EXT_device_drm_render_node, changes to section 3.2 Devices"
+requires = "If the device exposes both DRM extensions, verify the distinct primary and render node queries, including a null result for an absent node, and compare the selected render file against Wayland dma-buf feedback."
+commands = ["eglQueryDisplayAttribEXT", "eglQueryDeviceStringEXT"]
+tests = ["ABI-18", "WESTON-20", "XWL-21"]
+
+[[clause]]
+id = "EGL-DEVICE-PLATFORM"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_platform_device.txt"
+section = "EGL_EXT_platform_device, platform display and window parameters"
+requires = "When EGL_EXT_platform_device is advertised, obtain a display from an enumerated EGLDeviceEXT, verify the associated device after initialization and reject native windows on the device platform."
+commands = ["eglQueryDevicesEXT", "eglGetPlatformDisplayEXT", "eglGetPlatformDisplay", "eglInitialize", "eglQueryDisplayAttribEXT", "eglCreatePlatformWindowSurface"]
+tests = ["ABI-18", "WESTON-20"]
+
+[[clause]]
+id = "EGL-CONFIG-SELECTION"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.4.1 and 3.4.3"
+requires = "On each initialized display, compare configuration counts with the enumerated IDs, filter window and pbuffer support by renderable API and verify component sizes, native visual and conformant bits on each selected configuration."
+commands = ["eglGetConfigs", "eglChooseConfig", "eglGetConfigAttrib"]
+tests = ["GL-09", "GL-22", "SDL2-KMSDRM", "WESTON-20"]
+
+[[clause]]
+id = "EGL-API-BINDING"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.7 and 3.7.4"
+requires = "With desktop GL and GLES available, switch APIs on one thread and check the bound API, context client type, configuration and actual GL and GLSL versions on both paths."
+commands = ["eglBindAPI", "eglQueryAPI", "eglCreateContext", "eglMakeCurrent", "eglQueryContext", "eglGetCurrentContext"]
+tests = ["GL-09", "GL-22", "PATH-10-ES", "PATH-10-GL"]
+
+[[clause]]
+id = "EGL-CONTEXT-PROFILE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_create_context.txt"
+section = "EGL_KHR_create_context, changes to section 3.7.1"
+requires = "Given suitable desktop configurations, exercise empty attributes, explicit 3.1, 3.3 Core and forward-compatible requests, and require EGL_BAD_MATCH when the requested 3.3 compatibility profile is unavailable."
+commands = ["eglBindAPI", "eglCreateContext", "eglQueryContext", "eglMakeCurrent", "eglDestroyContext", "eglGetError"]
+tests = ["GL-22", "XWL-21", "GL-09"]
+
+[[clause]]
+id = "EGL-NO-CONFIG"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_no_config_context.txt"
+section = "EGL_KHR_no_config_context, sections 2.2 and 3.7.1"
+requires = "If the display advertises EGL_KHR_no_config_context, exercise Xwayland's desktop 3.1 request and empty-attribute fallback with EGL_NO_CONFIG_KHR, then bind without surfaces and verify the selected API and context."
+commands = ["eglQueryString", "eglBindAPI", "eglCreateContext", "eglMakeCurrent", "eglQueryContext"]
+tests = ["XWL-21", "GL-22"]
+
+[[clause]]
+id = "EGL-SURFACELESS-CONTEXT"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_surfaceless_context.txt"
+section = "EGL_KHR_surfaceless_context, section 3.7.3"
+requires = "For Weston's selected display, require EGL_KHR_surfaceless_context, bind a compatible GLES context with both surfaces absent, check RGBA8 framebuffer pixels and reject a draw-only missing surface."
+commands = ["eglQueryString", "eglCreateContext", "eglMakeCurrent", "eglGetCurrentSurface", "eglGetError"]
+tests = ["WESTON-20", "XWL-21"]
+
+[[clause]]
+id = "EGL-CONTEXT-THREADS"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.7.2 through 3.7.4 and 3.12"
+requires = "With two threads sharing objects, attempt a concurrent bind and check EGL_BAD_ACCESS, release on the owner, migrate the context and verify draw, read and display state before final destruction."
+commands = ["eglMakeCurrent", "eglGetCurrentContext", "eglGetCurrentDisplay", "eglGetCurrentSurface", "eglReleaseThread", "eglDestroyContext", "eglGetError"]
+tests = ["GL-09", "STRESS", "LEAKS"]
+
+[[clause]]
+id = "EGL-PBUFFER"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.5.2, 3.5.3 and 3.5.6"
+requires = "With a pbuffer configuration, compare the requested and actual dimensions, render and read back a known pattern and require EGL_BAD_PARAMETER for an invalid client buffer type."
+commands = ["eglCreatePbufferSurface", "eglCreatePbufferFromClientBuffer", "eglQuerySurface", "eglMakeCurrent", "eglDestroySurface", "eglGetError"]
+tests = ["PASS-03", "WESTON-20"]
+
+[[clause]]
+id = "EGL-PBUFFER-TEXTURE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.6.1 and 3.6.2"
+requires = "For a texture-bindable pbuffer, bind its back buffer to an ES texture, sample the recorded pattern and release the binding before rendering to the pbuffer again."
+commands = ["eglChooseConfig", "eglCreatePbufferSurface", "eglBindTexImage", "eglReleaseTexImage", "eglDestroySurface"]
+tests = ["PASS-03", "PATH-10-ES"]
+
+[[clause]]
+id = "EGL-WINDOW-COLORSPACE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_gl_colorspace.txt"
+section = "EGL_KHR_gl_colorspace, changes to sections 3.5.1 and 3.5.2"
+requires = "When an sRGB-capable configuration is available, create linear and sRGB surfaces and compare reported color spaces and encoded pixels for the same linear input."
+commands = ["eglCreateWindowSurface", "eglCreatePbufferSurface", "eglQuerySurface", "eglSwapBuffers"]
+tests = ["PATH-10-ES", "PATH-10-GL"]
+
+[[clause]]
+id = "EGL-PIXMAP"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.5.4 and 3.10.2"
+requires = "On a platform with native pixmaps, compare legacy and platform pixmap creation and copy a known surface into a compatible native pixmap, checking the copied pixels and failure on an incompatible target."
+commands = ["eglCreatePixmapSurface", "eglCreatePlatformPixmapSurface", "eglCopyBuffers", "eglDestroySurface", "eglGetError"]
+tests = ["ABI-18", "IMG-07"]
+
+[[clause]]
+id = "EGL-SWAP-INTERVAL"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.10.1, 3.10.3 and 3.10.4"
+requires = "With a current window draw surface, vary the interval below and above the advertised limits, check the clamped pacing on subsequent swaps and verify error reporting after window loss."
+commands = ["eglGetConfigAttrib", "eglCreateWindowSurface", "eglSwapInterval", "eglSwapBuffers", "eglGetError"]
+tests = ["RAYLIB-60", "RAYLIB-62", "SDL2-KMSDRM", "ABI-18"]
+
+[[clause]]
+id = "EGL-BUFFER-AGE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_buffer_age.txt"
+section = "EGL_EXT_buffer_age, changes to sections 2.2 and 3.5"
+requires = "If EGL_EXT_buffer_age is advertised, query the current back buffer across swaps and resize, force a full repaint for age zero and compare the resulting frame with the full redraw reference."
+commands = ["eglMakeCurrent", "eglQuerySurface", "eglSwapBuffers"]
+tests = ["WESTON-20", "FLUTTER-VIDEO"]
+
+[[clause]]
+id = "EGL-SWAP-BEHAVIOR"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.5.6 and 3.10.3"
+requires = "With preserved swap behavior requested, compare untouched pixels after a partial redraw when the configuration supports preservation and verify the error on a configuration that does not."
+commands = ["eglSurfaceAttrib", "eglQuerySurface", "eglSwapBuffers", "eglGetError"]
+tests = ["PASS-03", "WESTON-20"]
+
+[[clause]]
+id = "EGL-NATIVE-ORDER"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 section 3.8"
+requires = "When client and native rendering share a surface, alternate writes in both directions and verify visibility after the client, GL and native waits with their corresponding APIs current."
+commands = ["eglWaitClient", "eglWaitGL", "eglWaitNative", "eglMakeCurrent"]
+tests = ["SYNC-05", "ABI-18"]
+
+[[clause]]
+id = "EGL-SYNC-CORE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 section 3.8.1"
+requires = "With a current fence-capable context, exercise the core EGLAttrib signatures, check type and status, distinguish a zero-timeout client wait from a server wait and verify eventual completion and deletion."
+commands = ["eglCreateSync", "eglGetSyncAttrib", "eglClientWaitSync", "eglWaitSync", "eglDestroySync"]
+tests = ["SYNC-05", "FENCE-14", "WESTON-20"]
+
+[[clause]]
+id = "EGL-SYNC-KHR"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_fence_sync.txt"
+section = "EGL_KHR_fence_sync, section 3.8.1 Sync Objects"
+requires = "When EGL_KHR_fence_sync is advertised, resolve and call each KHR entry with EGLint attributes, protect the query output with a sentinel and test timeout, flush, completion and destruction independently of core dispatch."
+commands = ["eglGetProcAddress", "eglCreateSyncKHR", "eglGetSyncAttribKHR", "eglClientWaitSyncKHR", "eglDestroySyncKHR"]
+tests = ["WESTON-20", "SYNC-05", "FENCE-14"]
+
+[[clause]]
+id = "EGL-SYNC-SERVER"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_wait_sync.txt"
+section = "EGL_KHR_wait_sync, section 3.8.1 Sync Objects"
+requires = "With a shared fence and a second current context, issue a zero-flag server wait, verify the consumer sees the producer's pixels after signaling and require EGL_BAD_PARAMETER for nonzero flags."
+commands = ["eglCreateSyncKHR", "eglWaitSyncKHR", "eglDestroySyncKHR", "eglGetError"]
+tests = ["WESTON-20", "SYNC-05"]
+
+[[clause]]
+id = "EGL-SYNC-NATIVE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/ANDROID/EGL_ANDROID_native_fence_sync.txt"
+section = "EGL_ANDROID_native_fence_sync, section 3.8.1 and native fence duplication"
+requires = "When native fences and KHR fence sync are present, flush a new fence, duplicate its descriptor, transfer the duplicate on import and check that destruction, failed export and caller cleanup close each owned descriptor exactly once."
+commands = ["eglCreateSyncKHR", "eglDupNativeFenceFDANDROID", "eglClientWaitSyncKHR", "eglGetSyncAttribKHR", "eglDestroySyncKHR", "eglGetError"]
+tests = ["WESTON-20", "FENCE-14", "LEAKS"]
+
+[[clause]]
+id = "EGL-IMAGE-CORE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 sections 3.9 and 3.9.1"
+requires = "With a compatible GL texture source, use the core EGLAttrib list to preserve an identifiable pattern, bind a sibling, destroy the EGLImage and verify the surviving sibling retains the expected content."
+commands = ["eglCreateImage", "eglDestroyImage", "eglMakeCurrent", "eglGetError"]
+tests = ["EGLIMAGE-CORE", "EGLIMAGE-COMPAT", "IMG-07"]
+
+[[clause]]
+id = "EGL-IMAGE-KHR"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_image_base.txt"
+section = "EGL_KHR_image_base, sections 2.5.1 and 2.5.2"
+requires = "When the display advertises EGL_KHR_image_base and a source extension, invoke the KHR pair using EGLint attributes on AArch64 and test source-first and image-first teardown with live siblings."
+commands = ["eglQueryString", "eglGetProcAddress", "eglCreateImageKHR", "eglDestroyImageKHR"]
+tests = ["WESTON-20", "XWL-21", "EGLIMAGE-CORE", "EGLIMAGE-COMPAT"]
+
+[[clause]]
+id = "EGL-IMAGE-TEXTURE-SOURCE"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/KHR/EGL_KHR_gl_image.txt"
+section = "EGL_KHR_gl_texture_2D_image, additions to section 2.5.1"
+requires = "When a consumer requests EGL_KHR_gl_texture_2D_image, create an image from a complete texture level, verify preserved texels through a sibling and exercise an invalid texture source."
+commands = ["eglMakeCurrent", "eglCreateImageKHR", "eglDestroyImageKHR", "eglGetError"]
+tests = ["XWL-21", "EGLIMAGE-CORE", "EGLIMAGE-COMPAT"]
+
+[[clause]]
+id = "EGL-IMAGE-TARGETS"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, texture specification and renderbuffer objects in section 4.4.2.1"
+requires = "In each current GLES and P0 desktop context, enumerate GL_OES_EGL_image, resolve glEGLImageTargetTexture2DOES and glEGLImageTargetRenderbufferStorageOES, sample a GL_TEXTURE_2D sibling and verify a write through the renderbuffer sibling."
+commands = ["eglMakeCurrent", "eglGetProcAddress", "eglCreateImageKHR", "eglDestroyImageKHR"]
+tests = ["WESTON-20", "XWL-21", "EGLIMAGE-CORE", "EGLIMAGE-COMPAT"]
+
+[[clause]]
+id = "EGL-IMAGE-DISPATCH"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image.txt"
+section = "GL_OES_EGL_image, New Procedures and Functions and error conditions"
+requires = "For Xwayland's desktop path, independently suppress the extension token, block the texture entry and fail an image binding, then require detection of all three faults even if a separate GLES context succeeds."
+commands = ["eglMakeCurrent", "eglGetCurrentContext", "eglGetProcAddress", "eglCreateImageKHR"]
+tests = ["XWL-21", "EGLIMAGE-CORE", "EGLIMAGE-COMPAT"]
+
+[[clause]]
+id = "EGL-DMABUF-IMPORT"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import.txt"
+section = "EGL_EXT_image_dma_buf_import, section 2.5.1 and issue 3"
+requires = "Given an initialized display with the import and image-base tokens, use EGL_NO_CONTEXT and a null client buffer, check pixels on success and verify the caller still owns the descriptors after successful and rejected imports."
+commands = ["eglQueryString", "eglCreateImageKHR", "eglDestroyImageKHR", "eglGetError"]
+tests = ["IMG-07", "WESTON-20", "XWL-21", "LEAKS"]
+
+[[clause]]
+id = "EGL-DMABUF-NV12"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import.txt"
+section = "EGL_EXT_image_dma_buf_import, section 2.5.1 YUV plane and hint attributes"
+requires = "For an NV12 source with two planes, nonzero offsets and unequal pitches, compare cropped color bars across direct video and texture composition under full and narrow range hints, then omit a required plane attribute and check EGL_BAD_PARAMETER."
+commands = ["eglCreateImageKHR", "eglDestroyImageKHR", "eglGetError"]
+tests = ["IMG-07", "VIDEO-DIRECT", "FLUTTER-VIDEO"]
+
+[[clause]]
+id = "EGL-DMABUF-MODIFIERS"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_image_dma_buf_import_modifiers.txt"
+section = "EGL_EXT_image_dma_buf_import_modifiers, sections 2.5.1 and 2.5.3"
+requires = "On a display exposing modifier queries, compare count-only and bounded results per fourcc, import a listed pair with both modifier halves and reject an unmatched half with EGL_BAD_PARAMETER."
+commands = ["eglQueryDmaBufFormatsEXT", "eglQueryDmaBufModifiersEXT", "eglCreateImageKHR", "eglDestroyImageKHR", "eglGetError"]
+tests = ["IMG-07", "XWL-21", "WESTON-20"]
+
+[[clause]]
+id = "EGL-DMABUF-EXTERNAL"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/OpenGL/extensions/OES/OES_EGL_image_external.txt"
+section = "GL_OES_EGL_image_external, OpenGL ES 2.0 section 3.7.14 External Textures"
+requires = "For a format and modifier reported as external_only, check GL_OES_EGL_image_external on the current GLES context, sample the imported image through GL_TEXTURE_EXTERNAL_OES and exclude that pair from ordinary 2D texture selection."
+commands = ["eglQueryDmaBufModifiersEXT", "eglCreateImageKHR", "eglGetProcAddress", "eglDestroyImageKHR"]
+tests = ["IMG-07", "FLUTTER-VIDEO"]
+
+[[clause]]
+id = "EGL-DMABUF-EXPORT"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/extensions/MESA/EGL_MESA_image_dma_buf_export.txt"
+section = "EGL_MESA_image_dma_buf_export, Additions to EGL 1.4 and issue 3"
+requires = "For an exportable EGLImage, query fourcc, plane count and modifiers before exporting sized arrays, round-trip offsets and pitches through import and close every returned nonnegative descriptor exactly once."
+commands = ["eglExportDMABUFImageQueryMESA", "eglExportDMABUFImageMESA", "eglCreateImageKHR", "eglDestroyImageKHR"]
+tests = ["XWL-21", "IMG-07", "LEAKS"]
+
+[[clause]]
+id = "EGL-PROC-DISPATCH"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 section 3.11"
+requires = "Under the public EGL loader, check required extension tokens and call resolved functions on the matching display, then verify preflight rejects a missing KHR token, a missing function or an unusable dispatch stub."
+commands = ["eglGetProcAddress", "eglQueryString", "eglGetCurrentDisplay", "eglGetError"]
+tests = ["WESTON-20", "XWL-21", "ABI-18"]
+
+[[clause]]
+id = "EGL-ERROR-ISOLATION"
+target = "egl.1.5.common"
+source = "https://registry.khronos.org/EGL/specs/eglspec.1.5.pdf"
+section = "EGL 1.5 section 3.1"
+requires = "On two threads using distinct current contexts, provoke a documented EGL error on one, verify the other thread is unaffected and require EGL_SUCCESS after the first thread consumes its error."
+commands = ["eglGetError", "eglMakeCurrent", "eglQuerySurface"]
+tests = ["GL-09", "STRESS"]
+
+[[clause]]
+id = "GLX-VERSION"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.3.1 and 3.3.2"
+requires = "For every X display and screen, compare negotiated GLX version and error and event bases with the server, client and usable extension strings before resolving optional commands."
+commands = ["glXQueryExtension", "glXQueryVersion", "glXGetClientString", "glXQueryServerString", "glXQueryExtensionsString"]
+tests = ["GL-22", "XWL-21", "LWJGL2"]
+
+[[clause]]
+id = "GLX-VENDOR-SELECTION"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/extensions/EXT/GLX_EXT_libglvnd.txt"
+section = "GLX_EXT_libglvnd, changes to GLX 1.4 sections 3.3.2 and 3.3.6"
+requires = "On a screen exposing GLX_EXT_libglvnd, remove the vendor override, read the ordered GLX_VENDOR_NAMES_EXT list, verify that GLVND selects the G31 vendor and cross-check GLX_SCREEN on its drawable."
+commands = ["glXQueryServerString", "glXQueryExtensionsString", "glXQueryDrawable"]
+tests = ["XWL-21", "ABI-18", "LWJGL2"]
+
+[[clause]]
+id = "GLX-FBCONFIG"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 section 3.3.3 and tables 3.1 through 3.4"
+requires = "On each screen, compare the selected FBConfig IDs with server enumeration, verify component sizes and drawable masks and map each window-capable configuration back to its visual."
+commands = ["glXGetFBConfigs", "glXChooseFBConfig", "glXGetFBConfigAttrib", "glXGetVisualFromFBConfig"]
+tests = ["GL-22", "XWL-21", "LWJGL2"]
+
+[[clause]]
+id = "GLX-LEGACY-VISUAL"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.4.1 and 3.5"
+requires = "For a legacy LWJGL2 visual request, check visual and configuration agreement, create a context with the selected visual, bind it and record the returned desktop version and compatibility features."
+commands = ["glXChooseVisual", "glXGetConfig", "glXCreateContext", "glXMakeCurrent", "glXGetCurrentContext", "glXDestroyContext"]
+tests = ["GL-11", "LWJGL2", "GL-22"]
+
+[[clause]]
+id = "GLX-CONTEXT-NEGOTIATION"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/extensions/ARB/GLX_ARB_create_context.txt"
+section = "GLX_ARB_create_context and GLX_ARB_create_context_profile, replacement of GLX section 3.3.7"
+requires = "When both context extensions are present, exercise default attributes, explicit 3.1 with a profile bit and explicit 3.3 Core, verify the pre-3.2 mask is ignored and record the actual GL and GLSL versions for each result."
+commands = ["glXQueryExtensionsString", "glXGetProcAddress", "glXCreateContextAttribsARB", "glXMakeContextCurrent", "glXQueryContext", "glXDestroyContext"]
+tests = ["GL-22", "GL-11", "GLSL-LEGACY"]
+
+[[clause]]
+id = "GLX-CONTEXT-ERRORS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/extensions/ARB/GLX_ARB_create_context.txt"
+section = "GLX_ARB_create_context_profile, section 3.3.7 context creation errors"
+requires = "With a compatible screen and FBConfig, collect asynchronous X errors for unsupported 3.3 Compatibility and invalid profile masks, check GLXBadProfileARB and verify BadMatch for a pre-3.0 forward-compatible request."
+commands = ["glXQueryExtension", "glXChooseFBConfig", "glXCreateContextAttribsARB"]
+tests = ["GL-22", "GL-11"]
+
+[[clause]]
+id = "GLX-DIRECT-CONTEXT"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 2.3 and 3.3.7"
+requires = "With default Xwayland acceleration and a valid FBConfig, request direct rendering, query the actual direct status and verify that the context, screen and configuration belong to the intended display."
+commands = ["glXCreateNewContext", "glXIsDirect", "glXQueryContext", "glXMakeContextCurrent", "glXGetCurrentDisplay"]
+tests = ["XWL-21", "LWJGL2", "ABI-18"]
+
+[[clause]]
+id = "GLX-CURRENT-DRAWABLES"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 2.7 and 3.3.7"
+requires = "With distinct read and draw surfaces, verify current display, context and drawable identities, check BadAccess on a competing bind and release the context before moving it to another thread."
+commands = ["glXMakeContextCurrent", "glXGetCurrentContext", "glXGetCurrentDisplay", "glXGetCurrentReadDrawable", "glXGetCurrentDrawable", "glXDestroyContext"]
+tests = ["GL-22", "GL-11", "STRESS"]
+
+[[clause]]
+id = "GLX-CONTEXT-COPY"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 section 3.3.7, glXCopyContext"
+requires = "For compatible same-screen contexts in one address space, copy a selected state group into a noncurrent destination, compare masked and untouched values and check the failure for an already-current destination."
+commands = ["glXCreateNewContext", "glXCopyContext", "glXMakeCurrent", "glXDestroyContext"]
+tests = ["GL-11", "GL-22"]
+
+[[clause]]
+id = "GLX-LEGACY-LISTS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf"
+section = "OpenGL 3.1 with GL_ARB_compatibility, sections 5.4 and 5.4.1"
+requires = "With the P0 3.1 compatibility context current, compile and replay chunk lists under changed matrices, fog and textures, rebuild them after a world reload and switch to Core to verify independent state and errors."
+commands = ["glXCreateContextAttribsARB", "glXMakeCurrent", "glXGetCurrentContext", "glXSwapBuffers"]
+tests = ["GL-11", "LWJGL2", "MC-1710-VANILLA", "MC-1710-FORGE"]
+
+[[clause]]
+id = "GLX-LEGACY-SHADERS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.40.pdf"
+section = "GLSL 1.40 section 8.4, ftransform"
+requires = "On the P0 3.1 context exposing GL_ARB_compatibility, resolve the shader entry points and compare ftransform with the conventional vertex and current model-view-projection transform across context changes."
+commands = ["glXGetProcAddress", "glXCreateContextAttribsARB", "glXMakeContextCurrent", "glXGetCurrentContext"]
+tests = ["GLSL-LEGACY", "GL-11", "LWJGL2"]
+
+[[clause]]
+id = "GLX-WINDOW"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.3.4 and 3.3.6"
+requires = "For a mapped X window, create its GLX drawable, verify the server FBConfig ID and dimensions after resize and recreate the wrapper without aliasing a stale drawable."
+commands = ["glXCreateWindow", "glXQueryDrawable", "glXMakeContextCurrent", "glXDestroyWindow"]
+tests = ["XWL-21", "GL-22", "LWJGL2"]
+
+[[clause]]
+id = "GLX-PIXMAP"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.3.5 and 3.4.2"
+requires = "With a compatible native pixmap and visual, exercise both legacy and FBConfig pixmap wrappers, compare the rendered pattern after synchronization and release the wrappers while retaining the application's pixmap."
+commands = ["glXCreatePixmap", "glXCreateGLXPixmap", "glXMakeCurrent", "glXWaitGL", "glXDestroyPixmap", "glXDestroyGLXPixmap"]
+tests = ["XWL-21", "GL-11"]
+
+[[clause]]
+id = "GLX-PBUFFER-EVENTS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.3.5, 3.3.6 and 3.3.8"
+requires = "For a pbuffer-capable configuration, create an offscreen drawable, query its dimensions and verify that selecting and clearing the clobber-event mask affects only that drawable."
+commands = ["glXCreatePbuffer", "glXQueryDrawable", "glXSelectEvent", "glXGetSelectedEvent", "glXDestroyPbuffer"]
+tests = ["GL-22", "GL-11"]
+
+[[clause]]
+id = "GLX-NATIVE-ORDER"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 sections 3.3.9 and 4.4"
+requires = "With a drawable shared by X and GL, alternate X writes and GL reads and the reverse sequence, checking visibility at each explicit wait without draining unrelated X events."
+commands = ["glXMakeCurrent", "glXWaitX", "glXWaitGL"]
+tests = ["XWL-21", "GL-11"]
+
+[[clause]]
+id = "GLX-SWAP"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 section 3.3.10 Double Buffering"
+requires = "On a current double-buffered Xwayland window, correlate numbered frames with swaps, DRI3 pixmaps and Present completion, then delay idle notification to detect premature reuse and stale feedback after resize."
+commands = ["glXMakeContextCurrent", "glXSwapBuffers", "glXQueryDrawable"]
+tests = ["XWL-21", "LWJGL2", "ABI-18", "LEAKS"]
+
+[[clause]]
+id = "GLX-FONT-LISTS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 section 3.3.11 Access to X Fonts"
+requires = "With an X font and a current compatibility context, build glyph display lists for a known character range and compare their replayed bitmaps and advances before deleting the lists."
+commands = ["glXMakeCurrent", "glXUseXFont", "glXWaitGL"]
+tests = ["GL-11"]
+
+[[clause]]
+id = "GLX-PROC-ADDRESS"
+target = "glx.1.4.common"
+source = "https://registry.khronos.org/OpenGL/specs/gl/glx1.4.pdf"
+section = "GLX 1.4 section 3.3.12 Obtaining Extension Function Pointers"
+requires = "Across Core and compatibility contexts, retain resolved GL function pointers and invoke them only when supported, checking that dispatch and errors track the current context through each switch."
+commands = ["glXGetProcAddress", "glXGetCurrentContext", "glXMakeContextCurrent"]
+tests = ["GL-22", "GL-11", "GLSL-LEGACY"]

@@ -31,8 +31,9 @@ reviewing a lock change, run `cargo xtask bundle-registry` with an empty
 `target/registry` cache and curl installed. This maintainer command fetches
 missing files from the pinned URLs. Check the upstream notices under
 `registry/licenses` and review the diff in
-[commands.tsv](registry/commands.tsv) before committing. That inventory lists
-interfaces to implement and validate. It does not describe conformance.
+[commands.tsv](registry/commands.tsv) and the generated
+[requirements catalog](profiles/README.md#requirement-coverage) before
+committing. The catalogs list interfaces and behaviors to validate.
 
 ## Building a candidate
 

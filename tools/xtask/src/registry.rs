@@ -1,5 +1,6 @@
 //! Deterministic registry inventory. A required entry is not a support claim.
 mod bundle;
+mod requirements;
 use crate::{
     build::{file_hash, native},
     run,
@@ -226,7 +227,12 @@ fn version(s: &str) -> Result<(u16, u16)> {
     let (a, b) = s.split_once('.').context("registry version")?;
     Ok((a.parse()?, b.parse()?))
 }
-fn apply(set: &mut BTreeSet<String>, feature: Node, api: &str, profile: &str) -> Result<()> {
+fn apply(
+    set: &mut BTreeMap<String, String>,
+    feature: Node,
+    api: &str,
+    profile: &str,
+) -> Result<()> {
     for group in feature
         .children()
         .filter(Node::is_element)
@@ -243,7 +249,8 @@ fn apply(set: &mut BTreeSet<String>, feature: Node, api: &str, profile: &str) ->
         {
             let name = c.attribute("name").context("unnamed required command")?;
             if require {
-                set.insert(name.to_string());
+                let origin = feature.attribute("name").context("missing feature name")?;
+                set.entry(name.into()).or_insert_with(|| origin.into());
             } else {
                 set.remove(name);
             }
@@ -266,14 +273,14 @@ fn inventory(
     profile: &str,
     max: &str,
     extras: &[&str],
-    out: &mut String,
+    out: &mut requirements::Inventory,
 ) -> Result<()> {
     let xml = fs::read_to_string(Path::new(CACHE).join(file))?;
     let doc = Document::parse(&xml)?;
     let root = doc.root_element();
     let mut protos = BTreeMap::new();
     let mut aliases = BTreeMap::new();
-    let mut required = BTreeSet::new();
+    let mut required = BTreeMap::new();
     let mut found = false;
     let max = version(max)?;
     for group in root.children().filter(Node::is_element) {
@@ -323,23 +330,20 @@ fn inventory(
             .with_context(|| format!("missing {ext}"))?;
         apply(&mut required, extension, api, profile)?;
     }
-    for name in &required {
+    let target = format!("{api}.{}.{}.{profile}", max.0, max.1);
+    for name in required.keys() {
         let canonical = aliases.get(name.as_str()).copied().unwrap_or(name);
         let Some(signature) = protos.get(canonical) else {
             bail!("unknown command {name}")
         };
-        writeln!(
-            out,
-            "{api}.{}.{}.{profile}\t{name}\t{signature}",
-            max.0, max.1
-        )?;
+        writeln!(out.commands, "{target}\t{name}\t{signature}")?;
     }
-    Ok(())
+    out.add_profile(target, required, extras)
 }
 /// Derive the promoted feature records from the same pinned Vulkan XML
 /// as the PFN inventory. Verify the offsets against the SDK's independent
 /// C definitions. No compiler padding or pNext pointer is a feature bit.
-fn vulkan_features(write: bool) -> Result<()> {
+fn vulkan_features(write: bool, out: &mut requirements::Inventory) -> Result<()> {
     let src = fs::read_to_string(Path::new(CACHE).join("vk.xml"))?;
     let doc = Document::parse(&src)?;
     let mut versions = BTreeMap::new();
@@ -370,6 +374,37 @@ fn vulkan_features(write: bool) -> Result<()> {
     );
     let mut layout = String::from("#include <stddef.h>\n#include <vulkan/vulkan_core.h>\n");
     let mut groups = 0;
+    let base = doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name("type")
+                && n.attribute("category") == Some("struct")
+                && n.attribute("name") == Some("VkPhysicalDeviceFeatures")
+        })
+        .context("Vulkan 1.0 features")?;
+    let mut fields = Vec::new();
+    for (i, m) in base
+        .children()
+        .filter(|n| n.has_tag_name("member"))
+        .enumerate()
+    {
+        let field = |tag: &str| {
+            m.children()
+                .find(|n| n.has_tag_name(tag))
+                .and_then(|n| n.text())
+        };
+        ensure!(
+            field("type") == Some("VkBool32"),
+            "invalid core Vulkan feature"
+        );
+        let bit = field("name").context("missing Vulkan 1.0 feature")?;
+        fields.push(bit.to_owned());
+        writeln!(
+            layout,
+            "_Static_assert(offsetof(VkPhysicalDeviceFeatures,{bit}) == {i} * sizeof(VkBool32), \"VkPhysicalDeviceFeatures.{bit}\");"
+        )?;
+    }
+    out.add_features("VkPhysicalDeviceFeatures", 0, fields)?;
     for ty in doc.descendants().filter(|n| {
         n.has_tag_name("type")
             && n.attribute("category") == Some("struct")
@@ -396,7 +431,7 @@ fn vulkan_features(write: bool) -> Result<()> {
             .context("feature type tag")?;
         members.next().context("missing pNext")?;
         writeln!(list, "    {s_type} => ({generation}, {aggregate}, [")?;
-        let mut count = 0;
+        let mut fields = Vec::new();
         for (i, m) in members.enumerate() {
             let field = |tag: &str| {
                 m.children()
@@ -413,9 +448,9 @@ fn vulkan_features(write: bool) -> Result<()> {
                 layout,
                 "_Static_assert(offsetof({name},{bit}) == sizeof(VkBaseOutStructure) + {i} * sizeof(VkBool32), \"{name}.{bit}\");"
             )?;
-            count += 1;
+            fields.push(bit.to_owned());
         }
-        ensure!(count > 0, "empty Vulkan feature group");
+        out.add_features(name, generation, fields)?;
         list.push_str("    ]),\n");
         groups += 1;
     }
@@ -453,8 +488,11 @@ fn vulkan_features(write: bool) -> Result<()> {
 pub fn check(write: bool) -> Result<()> {
     bundle::check(false)?;
     inputs(false)?;
-    vulkan_features(write)?;
-    let mut table = String::from("target\tcommand\tcanonical_prototype\n");
+    let mut table = requirements::Inventory::default();
+    vulkan_features(write, &mut table)?;
+    table
+        .commands
+        .push_str("target\tcommand\tcanonical_prototype\n");
     inventory(
         "gl.xml",
         "gles2",
@@ -478,7 +516,11 @@ pub fn check(write: bool) -> Result<()> {
         "gl",
         "compatibility",
         "3.1",
-        &["GL_ARB_compatibility", "GL_OES_EGL_image"],
+        &[
+            "GL_ARB_compatibility",
+            "GL_ARB_shader_objects",
+            "GL_OES_EGL_image",
+        ],
         &mut table,
     )?;
     inventory(
@@ -486,7 +528,11 @@ pub fn check(write: bool) -> Result<()> {
         "glx",
         "common",
         "1.4",
-        &["GLX_ARB_create_context"],
+        &[
+            "GLX_ARB_create_context",
+            "GLX_ARB_create_context_profile",
+            "GLX_EXT_libglvnd",
+        ],
         &mut table,
     )?;
     inventory(
@@ -496,8 +542,24 @@ pub fn check(write: bool) -> Result<()> {
         "1.5",
         &[
             "EGL_KHR_image_base",
+            "EGL_KHR_gl_texture_2D_image",
+            "EGL_KHR_create_context",
+            "EGL_KHR_no_config_context",
+            "EGL_KHR_surfaceless_context",
+            "EGL_KHR_platform_gbm",
+            "EGL_KHR_platform_wayland",
+            "EGL_EXT_client_extensions",
+            "EGL_EXT_device_enumeration",
+            "EGL_EXT_device_drm",
+            "EGL_EXT_device_drm_render_node",
             "EGL_EXT_device_query",
             "EGL_EXT_platform_base",
+            "EGL_EXT_platform_device",
+            "EGL_EXT_platform_wayland",
+            "EGL_MESA_platform_gbm",
+            "EGL_MESA_platform_surfaceless",
+            "EGL_MESA_image_dma_buf_export",
+            "EGL_EXT_image_dma_buf_import",
             "EGL_EXT_image_dma_buf_import_modifiers",
             "EGL_KHR_fence_sync",
             "EGL_KHR_wait_sync",
@@ -515,17 +577,19 @@ pub fn check(write: bool) -> Result<()> {
             "VK_KHR_swapchain",
             "VK_KHR_display",
             "VK_EXT_acquire_drm_display",
+            "VK_EXT_direct_mode_display",
             "VK_KHR_wayland_surface",
             "VK_KHR_xcb_surface",
             "VK_KHR_xlib_surface",
         ],
         &mut table,
     )?;
+    table.check(write)?;
     if write {
-        fs::write(OUTPUT, table)?
+        fs::write(OUTPUT, table.commands)?
     } else {
         ensure!(
-            fs::read_to_string(OUTPUT)? == table,
+            fs::read_to_string(OUTPUT)? == table.commands,
             "generated registry command inventory differs"
         )
     }
@@ -552,8 +616,8 @@ mod tests {
     use super::*;
     #[test]
     fn core_removal_is_not_an_es_or_compatibility_removal() {
-        let doc=Document::parse(r#"<feature><require><command name="A"/><command name="B" api="vulkansc"/></require><remove profile="core"><command name="A"/></remove></feature>"#).unwrap();
-        let mut commands = BTreeSet::new();
+        let doc=Document::parse(r#"<feature name="GL_VERSION_1_0"><require><command name="A"/><command name="B" api="vulkansc"/></require><remove profile="core"><command name="A"/></remove></feature>"#).unwrap();
+        let mut commands = BTreeMap::new();
         apply(&mut commands, doc.root_element(), "gl", "compatibility").unwrap();
         assert_eq!(commands.len(), 1);
         apply(&mut commands, doc.root_element(), "gl", "core").unwrap();

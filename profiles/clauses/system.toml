@@ -1,0 +1,83 @@
+# Integration requirements belong to a host or a measurement mode.
+# The tests and board applicability come from the versioned P0 plan.
+
+[[clause]]
+id = "SYS-ABI"
+target = "system"
+source = "docs/architecture.md"
+section = "Driver and package boundaries"
+requires = "Verify each public loader and the negotiated private ABI in isolated roots, including missing providers, wrong ELF class, incompatible generations and denied cache access."
+commands = []
+tests = ["ABI-18", "PACK-FAIL", "MIXED-GENERATION", "MOUNT-NAMESPACE"]
+
+[[clause]]
+id = "SYS-MEMORY"
+target = "system"
+source = "docs/architecture.md"
+section = "Driver and package boundaries"
+requires = "On every render file check handle ownership, queued lifetimes, nonempty CPU and GPU round trips and the peak allocation budget under pressure."
+commands = []
+tests = ["BO-LIFE", "MEM-16", "RES-13", "CACHE-08", "LEAKS"]
+
+[[clause]]
+id = "SYS-FENCES"
+target = "system"
+source = "profiles/p0.toml"
+section = "required.system"
+requires = "Record dependency order and individual fence status across timeouts, failed exports, predecessor errors, teardown and device loss."
+commands = []
+tests = ["SYNC-05", "FENCE-14", "RES-13"]
+
+[[clause]]
+id = "SYS-HANDOVER"
+target = "system"
+source = "profiles/p0.toml"
+section = "required.system"
+requires = "Confirm a launcher-owned frame reached the selected display, release ownership across suspend and exercise recovery with the previous matching generation."
+commands = []
+tests = ["LAUNCHER", "SUSPEND", "ROLLBACK"]
+
+[[clause]]
+id = "SYS-DURATION"
+target = "system"
+source = "profiles/p0.toml"
+section = "required.system"
+requires = "Repeat creation, scene transitions, suspend and destruction while recording memory, handles, temperature, power state and throttling."
+commands = []
+tests = ["STRESS", "LEAKS", "THERMAL", "SUSPEND"]
+
+[[clause]]
+id = "SYS-FRAME-TIMING"
+target = "system"
+source = "profiles/bench.toml"
+section = "P0 measurements"
+requires = "Correlate command cost, completion, memory traffic and display events for the same frame using the frozen benchmark inputs and clock domains."
+commands = []
+tests = ["CLOCK-23", "CPU-COMMAND", "GPU-MEMORY", "END-TO-END"]
+
+[[clause]]
+id = "SYS-OTA"
+target = "system"
+source = "profiles/p0.toml"
+section = "Gizlet OS host"
+requires = "On each Gizlet OS board test staged update, boot confirmation, interrupted activation and recovery of the previous runtime."
+commands = []
+tests = ["OTA-19", "OTA-ROLLBACK"]
+
+[[clause]]
+id = "SYS-MAX2"
+target = "system"
+source = "profiles/boards/r36max2.toml"
+section = "required"
+requires = "Validate native 1024 by 768 rendering, scaling and allocation pressure separately on the R36MAX2."
+commands = []
+tests = ["HIGHRES-SCALE", "HIGHRES-MEMORY"]
+
+[[clause]]
+id = "SYS-H700"
+target = "system"
+source = "profiles/boards/h700.toml"
+section = "required"
+requires = "For the pinned independent Linux host and panel verify DE3.3 plane formats, synchronization and host recovery."
+commands = []
+tests = ["DE33-FORMATS", "DE33-SYNC", "HOST-ROLLBACK"]
