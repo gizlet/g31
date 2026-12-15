@@ -224,3 +224,229 @@ fn color_restore_samples_only_the_chosen_slot_and_never_any_attachment() {
     }
     assert!(!valid(&plan, &packet, maps));
 }
+
+#[test]
+fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
+    use crate::triangle::{
+        pass::msaa::layer_state,
+        raster::{Plane as SamplePlane, TextureSource},
+    };
+    use g31_bifrost::texture::Format;
+
+    // Handle 1..4: geometry, fragment, code, heap. 5..13: eight outputs
+    // and packed ZS. Each private snapshot (14..22) backs four distinct
+    // descriptor BOs (23..58). A pair of triangles shares each view.
+    let mode = SampleMode::Layered4;
+    let frame = Frame {
+        extent: INPUT.size,
+        count: 8,
+        slots: std::array::from_fn(|i| {
+            Some(Plane {
+                clear: [0; 4],
+                ..plane(5 + i as u32, i as u32, mode)
+            })
+        }),
+    };
+    let primary = frame.slots[0].unwrap();
+    let depth = DepthInfo {
+        mapping: memory(13, 448 * 64 * 4),
+        stride: 448,
+        depth: 0.75,
+        stencil: 0xab,
+    };
+    let mut programs: Vec<_> = (0..8).map(|i| graphics::copy_target(i).unwrap()).collect();
+    programs.push(graphics::depth_restore().unwrap());
+    let mut batch = Batch {
+        frame,
+        routes: Vec::new(),
+        extra: Vec::new(),
+    };
+    let mut draws = Vec::new();
+    for (slot, program) in programs.iter().enumerate() {
+        let mask = if slot == 8 { 0 } else { 1 << slot };
+        assert_eq!(program.output_mask(), mask);
+        let route = frame.routes(mask, [15; 8], [BlendMode::Replace; 8]);
+        for _ in 0..4 {
+            draws.extend(sampled::quad(program).map(|mut draw| {
+                draw.triangle.clear = primary.clear;
+                draw
+            }));
+            batch.routes.extend([route; 2]);
+        }
+    }
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mode = mode;
+    plan.output_offset = primary.offset;
+    plan.mrt = Some(&batch);
+    plan.depth = Some(depth);
+    let mut maps = map();
+    maps[0].size = 72 * GEOMETRY_BYTES as u64;
+    maps[2].size = plan.code.len().next_power_of_two() as u64;
+    maps[4] = primary.mapping;
+    for view in 0..36 {
+        let (slot, sample) = (view / 4, view % 4);
+        let zs = slot == 8;
+        let (pitch, format) = if zs {
+            (depth.stride, Format::Rgba8)
+        } else {
+            let dst = frame.slots[slot].unwrap();
+            (
+                dst.stride,
+                if dst.bgra {
+                    Format::Bgra8
+                } else {
+                    Format::Rgba8
+                },
+            )
+        };
+        // The copy strips the nonzero output BO offset. The descriptor
+        // must use the private BO base plus just the layer pitch.
+        let step = pitch * 64;
+        let snapshot = memory(14 + slot as u32, u64::from(step) * 4);
+        let descriptor = memory(23 + view as u32, 4096);
+        let mut info = TextureInfo::probe(descriptor);
+        info.size = INPUT.size;
+        info.source = TextureSource::Plane(SamplePlane {
+            mapping: snapshot,
+            depth_pair: zs,
+            offset: sample as u32 * step,
+            stride: pitch,
+            format,
+        });
+        let bytes = info.descriptor().unwrap();
+        let table = if zs { 96 } else { 64 };
+        assert_eq!(ptr(&bytes, 16), descriptor.gpu_va + table as u64);
+        if zs {
+            assert_eq!(word(&bytes, 32), 0x1340_0022);
+            assert_eq!(ptr(&bytes, 48), descriptor.gpu_va + 96);
+        }
+        assert_eq!(
+            word(&bytes, 0),
+            if slot % 2 == 1 {
+                0x2ec0_1022
+            } else {
+                0x2ec0_0022
+            }
+        );
+        assert_eq!(
+            ptr(&bytes, table),
+            snapshot.gpu_va + sample as u64 * u64::from(step)
+        );
+        assert_eq!(
+            (word(&bytes, table + 8), word(&bytes, table + 12)),
+            (pitch, step)
+        );
+        for i in [2 * view, 2 * view + 1] {
+            plan.states[i] = layer_state(sample, zs);
+            plan.textures[i] = Some(info);
+        }
+    }
+    let mut packet = plan.encode(BASE, 0x809).unwrap();
+    assert_eq!(packet.draws.len(), 72);
+    let (mut space, vt, fs) = plan.graph(&packet, maps).unwrap();
+    let js1 = space.check(&vt).unwrap();
+    let js0 = space.check(&fs).unwrap();
+    assert_eq!(js1.jc(), BASE.geometry);
+    assert_eq!(js0.jc(), BASE.fragment);
+    let first: Vec<_> = [1, 3, 4].into_iter().chain(14..=58).collect();
+    assert_eq!(js1.handles(), first);
+    assert_eq!(js0.handles(), (1..=58).collect::<Vec<_>>());
+    // Remove mappings after encoding. A missing output is specific to
+    // JS0, but both chains must retain every descriptor and snapshot.
+    let storage = plan.textures.iter().step_by(2).flatten();
+    let outputs = frame.slots.iter().flatten().map(|dst| dst.mapping);
+    let snapshots = storage
+        .clone()
+        .step_by(4)
+        .map(|t| t.plane().unwrap().mapping);
+    for m in outputs
+        .chain([depth.mapping])
+        .chain(snapshots)
+        .chain(storage.map(|t| t.mapping))
+    {
+        space.remove(m.bo()).unwrap();
+        assert_eq!(
+            space.check(&vt).is_ok(),
+            m.handle < 14,
+            "JS1 missing BO {}",
+            m.handle
+        );
+        assert!(space.check(&fs).is_err(), "JS0 missing BO {}", m.handle);
+        space.insert(m).unwrap();
+    }
+    let f = &packet.fragment;
+    assert_eq!(ptr(f, 40), BASE.fragment + 0x5f);
+    assert_eq!(ptr(f, 80), BASE.fragment + 768);
+    assert_eq!(word(f, 108), 0x0438_0a92);
+    assert_eq!(ptr(f, 208), depth.mapping.gpu_va);
+    assert_eq!((word(f, 216), word(f, 220)), (448, 448 * 64));
+    for (slot, dst) in frame.slots.iter().enumerate() {
+        let dst = dst.unwrap();
+        let rt = 256 + slot * 64;
+        assert_eq!(word(f, rt), 0x0400_0000 + 512 * slot as u32);
+        assert_eq!(
+            word(f, rt + 4),
+            if dst.bgra { 0x860a_b299 } else { 0x8688_b299 }
+        );
+        assert_eq!(ptr(f, rt + 32), dst.mapping.gpu_va + u64::from(dst.offset));
+        assert_eq!(
+            (word(f, rt + 40), word(f, rt + 44)),
+            (dst.stride, dst.stride * 64)
+        );
+    }
+    for (i, g) in packet.draws.iter().enumerate() {
+        let slot = i / 8;
+        let zs = slot == 8;
+        let base = BASE.geometry + (i * GEOMETRY_BYTES) as u64;
+        let texture = memory(23 + (i / 2) as u32, 4096).gpu_va;
+        let v = JobHeader::decode(g).unwrap();
+        let t = JobHeader::decode(&g[triangle::TILER_JOB..]).unwrap();
+        assert_eq!(v.index, 2 * i as u16 + 1);
+        assert_eq!(t.dependencies, [v.index, v.index - 1]);
+        assert_eq!(
+            t.next,
+            if i == 71 {
+                0
+            } else {
+                base + GEOMETRY_BYTES as u64
+            }
+        );
+        assert_eq!(ptr(g, 264), BASE.geometry + 1088);
+        assert_eq!(ptr(g, 432), base + 896);
+        let code = BASE.code + plan.offsets[slot * 8];
+        assert_eq!(ptr(g, 448), code);
+        assert_eq!(ptr(g, 512), code + programs[slot].fragment_entry() as u64);
+        assert_eq!(ptr(g, 352), texture);
+        assert_eq!(ptr(g, 360), texture + if zs { 64 } else { 32 });
+        assert_eq!(word(g, 520), if zs { 0x20001 } else { 0x10001 });
+        assert_eq!(word(g, 544) & 0x7ffff, 0x10000 | (1 << ((i / 2) % 4)));
+        if zs {
+            assert_eq!(word(g, 528), 0x11e0_2300);
+        }
+        for rt in 0..8 {
+            let state = 576 + rt * 16;
+            if slot == rt {
+                assert_eq!(word(g, state), 0xa00);
+                assert_eq!(word(g, state + 8), 0x19 | ((rt as u32) << 16));
+            } else {
+                assert_eq!((word(g, state), word(g, state + 8)), (0, 3));
+            }
+        }
+    }
+    for (draw, offset) in [(63, 352), (63, 696), (64, 544), (71, 360)] {
+        packet.draws[draw][offset] ^= 1;
+        assert!(!valid(&plan, &packet, maps));
+        packet.draws[draw][offset] ^= 1;
+    }
+    // Reject truncation of each fourth sample, including packed Z/S.
+    for i in (7..72).step_by(8) {
+        let saved = plan.textures[i].unwrap();
+        let mut short = saved.plane().unwrap();
+        short.mapping.size -= 1;
+        assert_eq!(short.offset, short.stride * 64 * 3);
+        plan.textures[i].as_mut().unwrap().source = TextureSource::Plane(short);
+        assert!(!valid(&plan, &packet, maps));
+        plan.textures[i] = Some(saved);
+    }
+    assert!(valid(&plan, &packet, maps));
+}
