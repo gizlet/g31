@@ -3,7 +3,7 @@
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
 
-pub(super) const MAX: usize = 16;
+const MAX: usize = super::MAX_ATTRIBS;
 const CURRENT: u32 = 0x8626;
 const FLOAT: u32 = 0x1406;
 const HALF: u32 = 0x140b;
@@ -16,6 +16,8 @@ const BGRA: i32 = 0x80e1;
 #[derive(Clone)]
 pub(super) struct Attribute {
     pub buffer: Option<Store>,
+    // An offset in a deleted buffer never becomes a client pointer.
+    client: bool,
     pub enabled: bool,
     pub offset: usize,
     pub stride: usize,
@@ -30,6 +32,7 @@ impl Default for Attribute {
     fn default() -> Self {
         Self {
             buffer: None,
+            client: false,
             enabled: false,
             offset: 0,
             stride: 0,
@@ -109,7 +112,32 @@ impl Arrays {
             .and_then(Option::as_mut)
             .ok_or(INVALID_OPERATION)
     }
-    pub fn gather(&self, location: usize, order: &VertexOrder) -> Result<Vec<[[f32; 2]; 3]>> {
+    /// # Safety
+    /// For enabled client arrays, the GL caller keeps every indexed element
+    /// readable through this draw. No client borrow survives capture.
+    pub unsafe fn gather<const N: usize>(
+        &self,
+        location: usize,
+        order: &VertexOrder,
+    ) -> Result<Vec<[[f32; N]; 3]>> {
+        const { assert!(N >= 2 && N <= 4) }
+        // SAFETY: the transformation only takes the requested prefix.
+        unsafe {
+            self.gather_with(location, order, |tri| {
+                tri.map(|lanes| std::array::from_fn(|i| lanes[i]))
+            })
+        }
+    }
+
+    /// # Safety
+    /// Same client-array lifetime as gather. The callback runs with the
+    /// relevant buffer locked and must not re-enter the GL context.
+    pub unsafe fn gather_with<T>(
+        &self,
+        location: usize,
+        order: &VertexOrder,
+        mut convert: impl FnMut([[f32; 4]; 3]) -> T,
+    ) -> Result<Vec<T>> {
         let attr = self.active()?.attrs.get(location).ok_or(INVALID_VALUE)?;
         let mut out = Vec::new();
         let draws = order.indices.len() / 3 * order.instances;
@@ -117,36 +145,34 @@ impl Arrays {
         if !attr.enabled {
             // Disabled attributes take the current context value. This is
             // deliberately independent of the bound VAO.
-            let [x, y, _, _] = self.values[location].floats();
-            if !x.is_finite() || !y.is_finite() {
-                return Err(INVALID_OPERATION);
-            }
-            out.resize(draws, [[x, y]; 3]);
+            let current = self.values[location].floats();
+            out.resize_with(draws, || convert([current; 3]));
             return Ok(out);
         }
         if attr.integer {
             return Err(INVALID_OPERATION);
-        } // current linked inputs are float vec2
-        let bytes = lock(attr.buffer.as_ref().ok_or(INVALID_OPERATION)?);
-        if bytes.mapping.is_some() {
+        } // all supported linked inputs are floating point
+        let bytes = attr.buffer.as_ref().map(|b| lock(b));
+        if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
+            || bytes.is_none() && (self.bound != 0 || !attr.client)
+        {
             return Err(INVALID_OPERATION);
         }
+        let data = bytes.as_ref().map(|b| b.data.as_slice());
         for instance in 0..order.instances {
             for indices in order.indices.as_chunks::<3>().0 {
-                let mut tri = [[0.; 2]; 3];
+                let mut tri = [[0.; 4]; 3];
                 for (dst, &v) in tri.iter_mut().zip(indices) {
                     let index = if attr.divisor == 0 {
                         v
                     } else {
                         instance / attr.divisor as usize
                     };
-                    let [x, y, _, _] = attr.read(&bytes.data, index)?;
-                    if !x.is_finite() || !y.is_finite() {
-                        return Err(INVALID_OPERATION);
-                    }
-                    *dst = [x, y];
+                    // SAFETY: explicit client pointer from the default VAO,
+                    // or an offset in the locked buffer, never a stale offset.
+                    *dst = unsafe { attr.read_source(data, index)? };
                 }
-                out.push(tri);
+                out.push(convert(tri));
             }
         }
         Ok(out)
@@ -160,8 +186,11 @@ pub(super) struct VertexOrder {
     instances: usize,
 }
 impl VertexOrder {
-    pub fn new(
-        array: &Array,
+    /// # Safety
+    /// On the default ES/compatibility VAO without an element buffer,
+    /// the caller supplies count readable indices of the selected width.
+    pub unsafe fn new(
+        arrays: &Arrays,
         first: usize,
         count: usize,
         index: Option<(usize, usize)>,
@@ -180,33 +209,58 @@ impl VertexOrder {
             .try_reserve_exact(count)
             .map_err(|_| OUT_OF_MEMORY)?;
         if let Some((at, width)) = index {
-            let element = array.element.as_ref().ok_or(INVALID_OPERATION)?;
             if !matches!(width, 1 | 2 | 4) {
                 return Err(INVALID_ENUM);
             }
-            let end = at
-                .checked_add(count.checked_mul(width).ok_or(INVALID_OPERATION)?)
-                .ok_or(INVALID_OPERATION)?;
-            let bytes = lock(element);
-            if bytes.mapping.is_some() {
+            let len = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
+            let bytes = arrays.active()?.element.as_ref().map(|e| lock(e));
+            if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
+                || bytes.is_none() && arrays.bound != 0
+            {
                 return Err(INVALID_OPERATION);
             }
-            for part in bytes
-                .data
-                .get(at..end)
-                .ok_or(INVALID_OPERATION)?
-                .chunks_exact(width)
-            {
+            let data = bytes.as_ref().map(|b| b.data.as_slice());
+            // SAFETY: require() rejected a missing Core VAO. Only the
+            // default ES/compatibility VAO can reach the client path.
+            let stream = unsafe { source(data, at, 0, len)? };
+            for part in stream.chunks_exact(width) {
                 let mut raw = [0; 4];
                 raw[..width].copy_from_slice(part);
                 let n = i64::from(u32::from_le_bytes(raw)) + i64::from(base_vertex);
-                indices.push(usize::try_from(n).map_err(|_| INVALID_OPERATION)?);
+                if n < 0 {
+                    return Err(INVALID_OPERATION);
+                }
+                // Base-vertex addition promotes narrow indices to unsigned
+                // 32-bit arithmetic. Overflow wraps at 32 bits, not usize.
+                indices.push(n as u32 as usize);
             }
         } else {
             indices.extend(first..first.checked_add(count).ok_or(INVALID_OPERATION)?);
         }
         Ok(Self { indices, instances })
     }
+}
+
+// Reject null and small residual offsets before pointer arithmetic. The
+// upper bounds and actual lifetime of client storage are the GL caller's
+// responsibility, as for glBufferData and glReadPixels.
+const CLIENT_MIN: usize = 1 << 16;
+
+/// # Safety
+/// Without a buffer, base + offset must address len readable client bytes
+/// until the returned slice is consumed within this draw.
+unsafe fn source(buffer: Option<&[u8]>, base: usize, offset: usize, len: usize) -> Result<&[u8]> {
+    let start = base.checked_add(offset).ok_or(INVALID_OPERATION)?;
+    let end = start.checked_add(len).ok_or(INVALID_OPERATION)?;
+    if let Some(data) = buffer {
+        return data.get(start..end).ok_or(INVALID_OPERATION);
+    }
+    if base < CLIENT_MIN || len > isize::MAX as usize {
+        return Err(INVALID_OPERATION);
+    }
+    // SAFETY: app-owned memory is borrowed only while decoding a single
+    // packed attribute or the indices. Neither needs natural alignment.
+    Ok(unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance(start), len) })
 }
 
 pub(super) fn require(c: &Binding) -> Result<()> {
@@ -347,9 +401,8 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         format.validate(c.client)?;
         require(c)?;
         let buffer = c.inputs.array.clone();
-        // Client memory arrays require a different lifetime contract. Never
-        // interpret a stale VBO offset as a user-space pointer.
-        if buffer.is_none() && offset != 0 {
+        let client = buffer.is_none() && offset != 0;
+        if client && (c.inputs.vaos.bound != 0 || offset < CLIENT_MIN) {
             return Err(INVALID_OPERATION);
         }
         let attr = &mut c.inputs.vaos.active_mut()?.attrs[index];
@@ -361,6 +414,7 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         } = format;
         *attr = Attribute {
             buffer,
+            client,
             offset,
             size,
             ty,
@@ -417,7 +471,12 @@ impl Attribute {
     pub fn set_vec2(&mut self) {
         self.size = 2;
     }
+    #[cfg(test)]
     fn read(&self, data: &[u8], index: usize) -> Result<[f32; 4]> {
+        // SAFETY: the buffer-backed path never dereferences client memory.
+        unsafe { self.read_source(Some(data), index) }
+    }
+    unsafe fn read_source(&self, data: Option<&[u8]>, index: usize) -> Result<[f32; 4]> {
         let word = scalar_bytes(self.ty)?;
         let count = if self.size == BGRA {
             4
@@ -427,13 +486,10 @@ impl Attribute {
         let packed = matches!(self.ty, SIGNED_PACKED | UNSIGNED_PACKED);
         let bytes = if packed { 4 } else { word * count };
         let stride = if self.stride == 0 { bytes } else { self.stride };
-        let start = index
-            .checked_mul(stride)
-            .and_then(|n| self.offset.checked_add(n))
-            .ok_or(INVALID_OPERATION)?;
-        let src = data
-            .get(start..start.checked_add(bytes).ok_or(INVALID_OPERATION)?)
-            .ok_or(INVALID_OPERATION)?;
+        let offset = index.checked_mul(stride).ok_or(INVALID_OPERATION)?;
+        // SAFETY: gather validated the source kind and holds the buffer lock
+        // or the current draw's client array contract for the whole read.
+        let src = unsafe { source(data, self.offset, offset, bytes)? };
         let mut out = [0., 0., 0., 1.];
         let n = self.normalized;
         if packed {
@@ -584,7 +640,7 @@ unsafe extern "C" fn pointer(index: u32, key: u32, out: *mut *mut c_void) {
             return Err(INVALID_VALUE);
         }
         require(c)?;
-        // SAFETY: one writable pointer output. The offset is never dereferenced.
+        // SAFETY: one writable pointer output, no array fetch during a query.
         unsafe { out.write(c.inputs.vaos.active()?.attrs[i].offset as *mut c_void) }
         Ok(())
     })
@@ -759,6 +815,71 @@ mod tests {
     }
 
     #[test]
+    fn client_memory_is_explicit_and_never_inferred_from_a_detached_buffer() {
+        let xyz = [[1f32, 2., 3.], [4., 5., 6.], [7., 8., 9.]];
+        let indices = [u32::MAX, 0, 1];
+        // SAFETY: all accepted client reads address these two arrays. An
+        // intentionally address-shaped VBO offset must remain an offset.
+        unsafe {
+            let api = &*table();
+            for mode in [0x30a0, g31_abi::DESKTOP_COMPAT, 0x30a2] {
+                let ctx = (api.create)(mode, null_mut());
+                assert!((api.bind)(ctx));
+                let addr = xyz.as_ptr().cast();
+                let order = |c: &Binding, base| {
+                    VertexOrder::new(
+                        &c.inputs.vaos,
+                        0,
+                        3,
+                        Some((indices.as_ptr() as usize, 4)),
+                        1,
+                        base,
+                    )
+                };
+                attribute(1, 3, FLOAT, 0, 0, addr);
+                if mode == 0x30a2 {
+                    assert_eq!(error(api), INVALID_OPERATION);
+                } else {
+                    enable(1, true);
+                    assert_eq!(error(api), 0);
+                    let mut ptr = null_mut();
+                    pointer(1, 0x8645, &mut ptr);
+                    assert_eq!(ptr.cast_const(), addr);
+                    let captured = current(|c| c.inputs.vaos.gather::<3>(1, &order(c, 1)?));
+                    assert_eq!(captured, [xyz]);
+                    current(|c| {
+                        assert!(order(c, -1).is_err());
+                        Ok(())
+                    });
+                    let mut name = 0;
+                    generate(1, &mut name);
+                    bind_buffer(ARRAY, name);
+                    attribute(1, 3, FLOAT, 0, 0, addr);
+                    delete(1, &name);
+                    current(|c| {
+                        let vao = &c.inputs.vaos;
+                        let order = VertexOrder::new(vao, 0, 3, None, 1, 0)?;
+                        assert_eq!(vao.gather::<3>(1, &order), Err(INVALID_OPERATION));
+                        Ok(())
+                    });
+                    assert_eq!(error(api), 0);
+                }
+                let mut name = 0;
+                generate_vao(1, &mut name);
+                bind(name);
+                attribute(1, 3, FLOAT, 0, 0, addr);
+                assert_eq!(error(api), INVALID_OPERATION);
+                current(|c| {
+                    assert!(order(c, 1).is_err());
+                    Ok(())
+                });
+                assert!((api.unbind)(ctx));
+                (api.destroy)(ctx);
+            }
+        }
+    }
+
+    #[test]
     fn packed_and_normalized_decoding_checks_the_complete_element() {
         let mut a = Attribute {
             size: 2,
@@ -821,13 +942,17 @@ mod tests {
             ..Default::default()
         };
         vaos.values[1] = Value::Float([4., 3., 2., 1.]);
-        let order = VertexOrder::new(&vaos.zero, 0, 3, None, 3, 0).unwrap();
-        let captured = vaos.gather(0, &order).unwrap();
+        // SAFETY: all arrays use VAO buffers or disabled generic values.
+        let order = unsafe { VertexOrder::new(&vaos, 0, 3, None, 3, 0).unwrap() };
+        let captured = unsafe { vaos.gather::<2>(0, &order).unwrap() };
         assert_eq!(
             captured,
             [[[32., 40.]; 3], [[32., 40.]; 3], [[64., 80.]; 3]]
         );
-        assert_eq!(vaos.gather(1, &order).unwrap(), [[[4., 3.]; 3]; 3]);
-        assert!(VertexOrder::new(&vaos.zero, 0, 3, None, usize::MAX, 0).is_err());
+        assert_eq!(
+            unsafe { vaos.gather::<2>(1, &order).unwrap() },
+            [[[4., 3.]; 3]; 3]
+        );
+        assert!(unsafe { VertexOrder::new(&vaos, 0, 3, None, usize::MAX, 0).is_err() });
     }
 }

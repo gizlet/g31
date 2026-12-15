@@ -1,8 +1,10 @@
-//! Buffer-backed vec2 attributes. Draws retain copied positions and uniform
-//! words, so later uploads and name deletion cannot modify queued work.
+//! Snapshot the linked vertex inputs at draw time. Buffer writes, name
+//! deletion and reuse of client memory cannot alter a pending packet.
 mod buffer;
+#[cfg(test)]
+mod capture;
 mod vao;
-use super::{dispatch::current, objects::*};
+use super::{MAX_ATTRIBS, dispatch::current, objects::*};
 use g31_abi::Handle;
 use std::{
     collections::HashMap,
@@ -145,6 +147,20 @@ struct Packet {
     raster: super::raster::State,
     uv: Option<Vec<[[f32; 2]; 3]>>,
     vertices: Vec<[[f32; 2]; 3]>,
+    position_z: Option<Vec<[f32; 3]>>,
+    colors: Option<Vec<[[f32; 4]; 3]>>,
+}
+impl Packet {
+    fn triangle_state(
+        &self,
+        index: usize,
+        mut state: g31_linux::RasterState,
+    ) -> g31_linux::RasterState {
+        state.uv = self.uv.as_ref().map(|uv| uv[index]);
+        state.position_z = self.position_z.as_ref().map(|z| z[index]);
+        state.colors = self.colors.as_ref().map(|colors| colors[index]);
+        state
+    }
 }
 impl Inputs {
     fn target(&mut self, target: u32) -> Result<&mut Option<Store>> {
@@ -179,8 +195,11 @@ impl Inputs {
         count: usize,
         index: Option<(usize, usize)>,
     ) -> Result<Vec<[[f32; 2]; 3]>> {
-        let order = vao::VertexOrder::new(self.vaos.active()?, first, count, index, 1, 0)?;
-        self.vaos.gather(0, &order)
+        // SAFETY: these unit fixtures use only buffer-backed data.
+        unsafe {
+            let order = vao::VertexOrder::new(&self.vaos, first, count, index, 1, 0)?;
+            self.vaos.gather(0, &order)
+        }
     }
 }
 fn number(slot: &Option<Store>) -> i32 {
@@ -189,7 +208,7 @@ fn number(slot: &Option<Store>) -> i32 {
 pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     match name {
         0x85b5 => Ok(c.inputs.vaos.bound as i32),
-        0x8869 => Ok(vao::MAX as i32),
+        0x8869 => Ok(MAX_ATTRIBS as i32),
         0x8894 => Ok(number(&c.inputs.array)),
         0x8895 => Ok(number(&c.inputs.vaos.active()?.element)),
         0x8f36 => Ok(number(&c.inputs.copy_read)),
@@ -341,10 +360,27 @@ pub(super) fn append_captured(
     vertices: Vec<[[f32; 2]; 3]>,
     uv: Option<Vec<[[f32; 2]; 3]>>,
 ) -> Result<()> {
+    append(c, state, vertices, uv, None, None)
+}
+
+fn append(
+    c: &mut Binding,
+    state: Recorded,
+    vertices: Vec<[[f32; 2]; 3]>,
+    uv: Option<Vec<[[f32; 2]; 3]>>,
+    position_z: Option<Vec<[f32; 3]>>,
+    colors: Option<Vec<[[f32; 4]; 3]>>,
+) -> Result<()> {
     if uv
         .as_ref()
         .is_some_and(|coords| coords.len() != vertices.len())
         || uv.is_some() != state.program.uv_attribute().is_some()
+        || position_z
+            .as_ref()
+            .is_some_and(|v| v.len() != vertices.len())
+        || position_z.is_some() != (state.program.position_components() == 3)
+        || colors.as_ref().is_some_and(|v| v.len() != vertices.len())
+        || colors.is_some() != state.program.color_attribute().is_some()
     {
         return Err(INVALID_OPERATION);
     }
@@ -357,6 +393,8 @@ pub(super) fn append_captured(
         .chain(uv.iter().flatten())
         .flatten()
         .flatten()
+        .chain(position_z.iter().flatten().flatten())
+        .chain(colors.iter().flatten().flatten().flatten())
         .any(|v| !v.is_finite())
     {
         return Err(INVALID_OPERATION);
@@ -366,6 +404,8 @@ pub(super) fn append_captured(
         state,
         vertices,
         uv,
+        position_z,
+        colors,
         raster: c.raster,
     });
     Ok(())
@@ -400,7 +440,10 @@ pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<(
     result
 }
 
-fn draw(
+/// # Safety
+/// Client indices and enabled client arrays, where allowed by the active
+/// profile, are readable through return for the requested vertices.
+unsafe fn draw(
     mode: u32,
     first: i32,
     count: i32,
@@ -426,69 +469,68 @@ fn draw(
         admit(c, n)?;
         let state = c.record()?;
         let arrays = &c.inputs.vaos;
-        let order = vao::VertexOrder::new(
-            arrays.active()?,
-            first as usize,
-            count,
-            index,
-            instances as usize,
-            base,
-        )?;
-        let vertices = if state.program.active_attribute().is_some() {
-            arrays.gather(0, &order)?
-        } else {
-            let mut data = Vec::new();
-            data.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
-            data.resize(n, [[0.; 2]; 3]);
-            data
+        // SAFETY: this synchronous capture completes before the GL caller
+        // can release or overwrite its arrays. Any enabled VBO takes priority.
+        let order = unsafe {
+            vao::VertexOrder::new(
+                arrays,
+                first as usize,
+                count,
+                index,
+                instances as usize,
+                base,
+            )?
+        };
+        let [position, texture, color] = state.locations.map(usize::from);
+        let has_position = state.program.active_attribute().is_some();
+        let (vertices, position_z) = match state.program.position_components() {
+            2 if has_position => (unsafe { arrays.gather(position, &order)? }, None),
+            2 => (zeros(n)?, None),
+            3 if has_position => {
+                // Keep XY packed for the existing triangle encoding. Capture
+                // XYZ in a single read so a VBO update cannot split a position.
+                let mut z = Vec::new();
+                z.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+                let xy = unsafe {
+                    arrays.gather_with(position, &order, |triangle| {
+                        z.push(triangle.map(|[_, _, z, _]| z));
+                        triangle.map(|[x, y, _, _]| [x, y])
+                    })?
+                };
+                (xy, Some(z))
+            }
+            3 => (zeros(n)?, Some(zeros(n)?)),
+            _ => return Err(INVALID_OPERATION),
         };
         let uv = state
             .program
             .uv_attribute()
-            .map(|_| arrays.gather(1, &order))
+            .map(|_| unsafe { arrays.gather(texture, &order) })
             .transpose()?;
-        append_captured(c, state, vertices, uv)
+        let colors = state
+            .program
+            .color_attribute()
+            .map(|_| unsafe { arrays.gather(color, &order) })
+            .transpose()?;
+        append(c, state, vertices, uv, position_z, colors)
     })
 }
 
-extern "C" fn arrays(mode: u32, first: i32, count: i32) {
-    draw(mode, first, count, None, 1, 0)
+fn zeros<T: Default>(n: usize) -> Result<Vec<T>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+    data.resize_with(n, T::default);
+    Ok(data)
 }
-extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
-    draw(mode, first, count, None, instances, 0)
+
+unsafe extern "C" fn arrays(mode: u32, first: i32, count: i32) {
+    // SAFETY: GL draw entry points require readable client arrays.
+    unsafe { draw(mode, first, count, None, 1, 0) }
 }
-fn indexed(mode: u32, count: i32, ty: u32, offset: *const c_void, instances: i32, base: i32) {
-    let bytes = match ty {
-        0x1401 => 1,
-        0x1403 => 2,
-        0x1405 => 4,
-        _ => return super::dispatch::record_error(INVALID_ENUM),
-    };
-    draw(
-        mode,
-        0,
-        count,
-        Some((offset as usize, bytes)),
-        instances,
-        base,
-    );
+unsafe extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
+    unsafe { draw(mode, first, count, None, instances, 0) }
 }
-extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
-    indexed(mode, count, ty, offset, 1, 0)
-}
-extern "C" fn base_elements(mode: u32, count: i32, ty: u32, offset: *const c_void, base: i32) {
-    indexed(mode, count, ty, offset, 1, base)
-}
-extern "C" fn instanced_elements(
-    mode: u32,
-    count: i32,
-    ty: u32,
-    offset: *const c_void,
-    instances: i32,
-) {
-    indexed(mode, count, ty, offset, instances, 0)
-}
-extern "C" fn instanced_base_elements(
+unsafe fn indexed(
     mode: u32,
     count: i32,
     ty: u32,
@@ -496,7 +538,55 @@ extern "C" fn instanced_base_elements(
     instances: i32,
     base: i32,
 ) {
-    indexed(mode, count, ty, offset, instances, base)
+    let bytes = match ty {
+        0x1401 => 1,
+        0x1403 => 2,
+        0x1405 => 4,
+        _ => return super::dispatch::record_error(INVALID_ENUM),
+    };
+    // SAFETY: the GL caller supplies valid client indices and attributes
+    // when the active VAO does not supply corresponding buffer bindings.
+    unsafe {
+        draw(
+            mode,
+            0,
+            count,
+            Some((offset as usize, bytes)),
+            instances,
+            base,
+        )
+    }
+}
+unsafe extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
+    unsafe { indexed(mode, count, ty, offset, 1, 0) }
+}
+unsafe extern "C" fn base_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    base: i32,
+) {
+    unsafe { indexed(mode, count, ty, offset, 1, base) }
+}
+unsafe extern "C" fn instanced_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    instances: i32,
+) {
+    unsafe { indexed(mode, count, ty, offset, instances, 0) }
+}
+unsafe extern "C" fn instanced_base_elements(
+    mode: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    instances: i32,
+    base: i32,
+) {
+    unsafe { indexed(mode, count, ty, offset, instances, base) }
 }
 
 pub(super) extern "C" fn begin(color: u32) {
@@ -742,9 +832,8 @@ pub(super) fn flush_target(
                 state.stencil = None
             }
             for (v, points) in packet.vertices.iter().enumerate() {
-                state.uv = packet.uv.as_ref().map(|uv| uv[v]);
                 ops.push(RenderOp::Draw(RasterDraw {
-                    state,
+                    state: packet.triangle_state(v, state),
                     texture: image,
                     draw: BatchDraw {
                         program: &packet.state.program,
