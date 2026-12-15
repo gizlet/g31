@@ -32,6 +32,13 @@ _Static_assert(offsetof(struct g31_compute_uniforms,base) == 0, "compute prefix"
 _Static_assert(offsetof(struct g31_compute_uniforms,uniforms) == 80, "uniform reflection tail");
 _Static_assert(offsetof(struct g31_compute_uniforms,read_uniform) == 88, "uniform BO read");
 _Static_assert(sizeof(struct g31_compute_uniforms) == 96, "compute extension");
+_Static_assert(offsetof(struct g31_compute_address,base)==0,"compute uniform prefix");
+_Static_assert(offsetof(struct g31_compute_address,buffer_address)==96,"buffer address");
+_Static_assert(offsetof(struct g31_compute_address,compile_address)==104,"address compile");
+_Static_assert(offsetof(struct g31_compute_address,destroy_address)==112,"address destroy");
+_Static_assert(offsetof(struct g31_compute_address,submit_address)==120,"address submit");
+_Static_assert(sizeof(struct g31_address_info)==12,"address reflection");
+_Static_assert(sizeof(struct g31_compute_address)==128,"compute address extension");
 _Static_assert(sizeof(struct g31_uniform_word) == 12 && offsetof(struct g31_uniform_word,offset) == 8, "uniform address");
 _Static_assert(sizeof(struct g31_uniforms) == 748 && offsetof(struct g31_uniforms,words) == 4, "uniform layout");
 _Static_assert(offsetof(struct g31_api_v1,compute) == 136, "compute table");
@@ -839,7 +846,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -857,6 +864,13 @@ int main(void) {
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();
+    const struct g31_compute_address *address=(const struct g31_compute_address *)api->compute();
+    if (!address || !address->buffer_address || !address->compile_address ||
+        !address->destroy_address || !address->submit_address ||
+        address->buffer_address(NULL,NULL) ||
+        address->compile_address(NULL,0,NULL,NULL,0,NULL) ||
+        address->submit_address(NULL,NULL,NULL,0,1,NULL,0)) return 15;
+    address->destroy_address(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

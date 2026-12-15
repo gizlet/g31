@@ -8,21 +8,28 @@ use std::{
     ptr::null_mut,
 };
 
-static TABLE: ComputeUniforms = ComputeUniforms {
-    base: Compute {
-        compile,
-        reflect,
-        destroy,
-        submit,
-        map,
-        unmap,
-        gpu_id,
-        grid,
-        submit_1d,
-        read_dispatch,
+mod address;
+static TABLE: g31_abi::ComputeAddress = g31_abi::ComputeAddress {
+    buffer_address: address::buffer_address,
+    compile_address: address::compile,
+    destroy_address: address::destroy,
+    submit_address: address::submit,
+    base: ComputeUniforms {
+        base: Compute {
+            compile,
+            reflect,
+            destroy,
+            submit,
+            map,
+            unmap,
+            gpu_id,
+            grid,
+            submit_1d,
+            read_dispatch,
+        },
+        uniforms,
+        read_uniform,
     },
-    uniforms,
-    read_uniform,
 };
 pub extern "C" fn table() -> *const Compute {
     // Form the pointer from the full table. The repr(C) base is at byte

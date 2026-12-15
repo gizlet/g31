@@ -41,6 +41,11 @@ pub const GRAPHICS_SAMPLED: u64 = 1 << 23;
 pub const GRAPHICS_REVISION: u64 = 1 << 24;
 /// The compute subtable carries the uniform reflection and BO read tail.
 pub const COMPUTE_UNIFORMS: u64 = 1 << 25;
+pub const COMPUTE_ADDRESS: u64 = 1 << 26;
+pub const ADDRESS_FEATURES: u64 = COMPUTE | COMPUTE_1D | COMPUTE_UNIFORMS | COMPUTE_ADDRESS;
+pub const ADDRESS_PUBLISH: u32 = 1;
+pub const ADDRESS_DIRECT: u32 = 2;
+pub const ADDRESS_INDIRECT: u32 = 3;
 /// Negotiate the complete current subtable before constructing &Graphics.
 /// The size of the root API does not encode the size of a subtable.
 pub const GRAPHICS_TABLE_FEATURES: u64 =
@@ -296,7 +301,51 @@ pub struct ComputeUniforms {
     pub read_uniform: unsafe extern "C" fn(Handle, Handle, u64, *mut u32) -> bool,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AddressInfo {
+    pub operation: u32,
+    pub local_x: u32,
+    pub push_bytes: u32,
+}
+
+/// Physical-storage programs have distinct token types and no storage
+/// descriptors. Submit borrows the complete live allocation snapshot of
+/// one logical device. A successful job separately pins every GPU reference.
+#[repr(C)]
+pub struct ComputeAddress {
+    pub base: ComputeUniforms,
+    pub buffer_address: unsafe extern "C" fn(Handle, Handle) -> u64,
+    pub compile_address: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut AddressInfo,
+    ) -> Handle,
+    pub destroy_address: unsafe extern "C" fn(Handle),
+    pub submit_address:
+        unsafe extern "C" fn(Handle, Handle, *const u8, usize, u32, *const Handle, usize) -> Handle,
+}
 impl Api {
+    /// # Safety
+    /// The provider guarantees the negotiated prefix and immutable tail
+    /// live as long as this API. No extended reference precedes negotiation.
+    pub unsafe fn compute_address(&self) -> Option<&ComputeAddress> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, ADDRESS_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeAddress>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The API provider must honor its negotiated feature mask and keep
     /// the immutable compute table alive for at least the API lifetime.
@@ -469,6 +518,13 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GraphicsDraw, clear), 56);
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
+        assert_eq!(size_of::<ComputeAddress>(), 128);
+        assert_eq!(size_of::<AddressInfo>(), 12);
+        assert_eq!(std::mem::offset_of!(ComputeAddress, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeAddress, buffer_address), 96);
+        assert_eq!(std::mem::offset_of!(ComputeAddress, compile_address), 104);
+        assert_eq!(std::mem::offset_of!(ComputeAddress, destroy_address), 112);
+        assert_eq!(std::mem::offset_of!(ComputeAddress, submit_address), 120);
         assert_eq!(COMPUTE_UNIFORMS, 1 << 25);
         assert_eq!(std::mem::offset_of!(ComputeUniforms, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeUniforms, uniforms), 80);

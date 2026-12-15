@@ -29,6 +29,8 @@ enum { G31_GRAPHICS_RESOLVE_REGIONS = 4194304 };
 enum { G31_GRAPHICS_SAMPLED = 8388608 };
 enum { G31_GRAPHICS_REVISION = 16777216 };
 enum { G31_COMPUTE_UNIFORMS = 33554432 };
+enum { G31_COMPUTE_ADDRESS = 67108864 };
+enum { G31_ADDRESS_PUBLISH = 1, G31_ADDRESS_DIRECT = 2, G31_ADDRESS_INDIRECT = 3 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -87,6 +89,20 @@ struct g31_compute_uniforms {
     bool (*uniforms)(void *kernel, struct g31_uniforms *out);
     /* Read one word after prior GPU work retires. Offset is absolute in bo. */
     bool (*read_uniform)(void *device, void *bo, uint64_t offset, uint32_t *out);
+};
+struct g31_address_info { uint32_t operation, local_x, push_bytes; };
+/* Requires G31_COMPUTE_ADDRESS in addition to the compute and uniform
+ * prefixes. Address program handles must use this tail's destroy function.
+ * All program inputs and the complete device allocation list are borrowed
+ * through return. The returned fence owns the accepted work. */
+struct g31_compute_address {
+    struct g31_compute_uniforms base;
+    uint64_t (*buffer_address)(void *device, void *bo);
+    void *(*compile_address)(const uint32_t *spirv, size_t words, const char *entry,
+                             const uint32_t *specs, size_t pairs, struct g31_address_info *info);
+    void (*destroy_address)(void *kernel);
+    void *(*submit_address)(void *device, void *kernel, const uint8_t *push,
+                            size_t bytes, uint32_t groups, void *const *bos, size_t count);
 };
 struct g31_pixel_request {
     int32_t rect[4];
