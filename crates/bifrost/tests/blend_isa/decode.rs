@@ -8,7 +8,7 @@ fn word(bytes: &[u8]) -> u128 {
     u128::from_le_bytes(bytes[..16].try_into().unwrap())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Inputs {
     pub src: [f32; 4],
     pub secondary: [f32; 4],
@@ -63,11 +63,18 @@ impl Inputs {
                 assert!(a < c);
             }
             let dst = field(16, 6) as usize;
-            assert_eq!(field(22, 6) as usize, dst);
+            let third = field(22, 6) as usize;
+            if mode == 3 {
+                assert!(third < 16, "third source outside the blend work registers");
+                assert!(c < 16 && a < 16 && third != a as usize && third != c as usize);
+            } else {
+                assert_eq!(third, dst);
+            }
             assert!(dst < 16, "clobbers high registers");
             let arg = |n: u32| match n & 7 {
                 0 => regs[a as usize],
                 1 => regs[c as usize],
+                2 if mode == 3 => regs[third],
                 3 => 0, // FMA zero
                 4 => ec as u32,
                 5 => (ec >> 32) as u32,
@@ -88,7 +95,8 @@ impl Inputs {
             assert_eq!(field(94, 3), if stream.is_empty() { 0 } else { 3 });
             assert_eq!(field(99, 1), u32::from(!stream.is_empty()));
             if fma != 0x701963 {
-                assert_eq!((msg, mode, add), (0, 9, 0x3d964));
+                assert_eq!((msg, add), (0, 0x3d964));
+                assert!(matches!(mode, 3 | 9));
                 let x = arg(fma);
                 let y = arg(fma >> 3);
                 let neg = |v: u32, bit: u32| {
@@ -100,6 +108,23 @@ impl Inputs {
                 };
                 let out = match fma {
                     _ if fma & 0x7ffff8 == 0x701968 => x,
+                    _ if fma & 0x7fc000 == 0x2e0000 => {
+                        // Bifrost ISA.xml CSEL.f32: the comparison ports
+                        // exclude register selector 2. LT/LE/NE require
+                        // the assembler to exchange the operands.
+                        assert_ne!(fma & 7, 2);
+                        assert_ne!((fma >> 3) & 7, 2);
+                        let (x, y) = (f32::from_bits(x), f32::from_bits(y));
+                        let choose = match (fma >> 12) & 3 {
+                            0 => x == y,
+                            1 => x > y,
+                            2 => x >= y,
+                            _ => panic!("reserved CSEL comparison"),
+                        };
+                        let yes = arg(fma >> 6);
+                        let no = arg(fma >> 9);
+                        if choose { yes } else { no }
+                    }
                     _ if fma & 0x7e0000 == 0x2c0000 => {
                         let sum = neg(x, 7) + neg(y, 8);
                         match (fma >> 15) & 3 {
@@ -139,6 +164,22 @@ impl Inputs {
                 regs[dst] = out;
             } else if mode == 13 && msg == 0 {
                 regs[dst] = match add & !7 {
+                    0x66000 | 0x66100 => {
+                        // FRCP/FRSQ.f32 with neither sign nor widening
+                        // modifiers. Round the ideal result once to f32.
+                        assert_ne!(add & 7, 3);
+                        let input = f64::from(f32::from_bits(arg(add)));
+                        assert!(
+                            input.is_finite() && input > 0.,
+                            "invalid guarded reciprocal {input}"
+                        );
+                        let n = if add & (1 << 8) != 0 {
+                            input.sqrt()
+                        } else {
+                            input
+                        };
+                        (n.recip() as f32).to_bits()
+                    }
                     0x3c988 => f32::from_bits(arg(add)).round_ties_even() as u32,
                     0x3cb88 => f32::from(arg(add) as u8).to_bits(),
                     _ => {

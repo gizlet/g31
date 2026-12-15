@@ -1,7 +1,7 @@
 //! V7 raster state for one opaque or blended triangle. Vertex transforms
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
-use crate::blend::{Arithmetic, BlendLink, Links, LogicOp};
+use crate::blend::{Advanced, Arithmetic, BlendLink, Links, LogicOp};
 use crate::{
     Error, MAX_COLORS, double, end,
     triangle::{
@@ -30,6 +30,7 @@ pub enum BlendMode {
     AdditiveAlpha,
     Logic(LogicOp),
     Arithmetic(Arithmetic),
+    Advanced(Advanced),
 }
 
 impl BlendMode {
@@ -46,7 +47,7 @@ impl BlendMode {
             Self::Premultiplied => (0xd32, 0xd32),
             Self::Additive => (0x932, 0x932),
             Self::AdditiveAlpha => (0x523, 0x523),
-            Self::Logic(_) | Self::Arithmetic(_) => return 0,
+            Self::Logic(_) | Self::Arithmetic(_) | Self::Advanced(_) => return 0,
         };
         rgb | alpha << 12 | u32::from(mask) << 28
     }
@@ -74,7 +75,11 @@ const _: () =
 
 impl ColorState {
     pub fn needs_shader(self) -> bool {
-        self.mask != 0 && matches!(self.blend, BlendMode::Logic(_) | BlendMode::Arithmetic(_))
+        self.mask != 0
+            && matches!(
+                self.blend,
+                BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
+            )
     }
     pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
         self.linked(target, alpha_to_one, 0, None)
@@ -97,6 +102,9 @@ impl ColorState {
         }
         if let Some(call) = link {
             call.validate(fs)?;
+            if target != 0 && matches!(self.blend, BlendMode::Advanced(_)) {
+                return Err(Error::InvalidTarget);
+            }
             if let BlendMode::Arithmetic(eq) = self.blend {
                 eq.validate()?
             }

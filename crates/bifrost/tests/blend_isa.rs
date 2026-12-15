@@ -23,6 +23,30 @@ fn quad(b: &[u8]) -> u128 {
 }
 
 #[test]
+#[should_panic(expected = "reserved CSEL comparison")]
+fn reject_reserved_compare_in_an_advanced_blend_instruction() {
+    use g31_bifrost::blend::Advanced;
+    let state = ColorState {
+        blend: BlendMode::Advanced(Advanced::SoftLight),
+        mask: 15,
+    };
+    let mut code = compile(0, state, false, true).unwrap();
+    let mut start = 0;
+    while start < code.len() - 112 {
+        let tuple = quad(&code[start..]);
+        if (tuple >> 43) & 0x7fc000 == 0x2e0000 {
+            // cmpf=3 is reserved. GT and GE must not silently decode it.
+            let corrupted = tuple | (3u128 << (43 + 12));
+            code[start..start + 16].copy_from_slice(&corrupted.to_le_bytes());
+            DATA.run(&code);
+            return;
+        }
+        start += if tuple & 64 == 0 { 32 } else { 16 };
+    }
+    panic!("missing expected CSEL.f32 clause");
+}
+
+#[test]
 fn v7_tile_access_and_return_words() {
     // ISA.xml: LD_TILE.v4/ST_TILE.v4 read ports 0,1 and EC0.lo.
     // The second quad carries the v7 RGBA8_TB f32 conversion word.

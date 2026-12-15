@@ -2,6 +2,8 @@
 //! r0..3 = source, r4..7 = secondary source, r8..11 = previous color.
 //! r12..15 are scratch. The outer fragment owns r48 (link), r60 (coverage)
 //! and r61 (sample ID). Never write these or consume fragment uniforms.
+mod advanced;
+
 use super::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, ports};
 use crate::{
     Error, MAX_COLORS,
@@ -297,6 +299,9 @@ pub fn compile(
             return Err(Error::InvalidTarget);
         }
     }
+    if matches!(state.blend, BlendMode::Advanced(_)) && target != 0 {
+        return Err(Error::InvalidTarget);
+    }
     let mut shader = Shader::default();
     shader
         .bytes
@@ -310,6 +315,10 @@ pub fn compile(
         } else {
             shader.normalized(reg)?;
         }
+    }
+    if let BlendMode::Advanced(equation) = state.blend {
+        shader.advanced(equation, state.mask)?;
+        return shader.finish(target);
     }
     // Commit channels in order. RGB computations can see both original
     // alpha values until the last channel is processed.

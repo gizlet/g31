@@ -2,6 +2,47 @@
 //! RGBA channels. A BGRA writeback swaps channels only after tile blending.
 use crate::{Error, MAX_COLORS, end};
 
+/// GLES 3.2 advanced equations in specification order. Inputs and the
+/// result use premultiplied alpha, with the same overlap model for all modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Advanced {
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    HslHue,
+    HslSaturation,
+    HslColor,
+    HslLuminosity,
+}
+impl Advanced {
+    pub const ALL: [Self; 15] = [
+        Self::Multiply,
+        Self::Screen,
+        Self::Overlay,
+        Self::Darken,
+        Self::Lighten,
+        Self::ColorDodge,
+        Self::ColorBurn,
+        Self::HardLight,
+        Self::SoftLight,
+        Self::Difference,
+        Self::Exclusion,
+        Self::HslHue,
+        Self::HslSaturation,
+        Self::HslColor,
+        Self::HslLuminosity,
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum LogicOp {
