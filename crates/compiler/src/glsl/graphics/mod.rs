@@ -161,7 +161,11 @@ impl<'a> Reader<'a> {
 
     fn typed_name(&mut self) -> Result<Decl<'a>> {
         let line = self.p.current().line;
-        if !self.p.eat("highp") && !self.default_precision {
+        let highp = self.p.eat("highp");
+        if highp && matches!(self.language, Language::Desktop(110 | 120)) {
+            return Err(error(line, "precision not supported in this version"));
+        }
+        if !highp && !self.default_precision {
             return Err(error(line, "expected explicit highp precision"));
         }
         let ty = self.p.take()?;

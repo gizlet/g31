@@ -171,6 +171,17 @@ impl<'a> Parser<'a> {
             || matches!(
                 t.text,
                 "in" | "out"
+                    | "attribute"
+                    | "varying"
+                    | "smooth"
+                    | "flat"
+                    | "invariant"
+                    | "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "mat2"
+                    | "mat3"
+                    | "mat4"
                     | "uniform"
                     | "layout"
                     | "buffer"

@@ -99,6 +99,7 @@ struct Emitter<'a> {
     slots: Vec<Push>,
     assigned: Vec<u8>,
     refs: Vec<u16>,
+    uniform_map: [u8; 56],
 }
 
 impl Emitter<'_> {
@@ -157,7 +158,7 @@ impl Emitter<'_> {
             let op = match e {
                 Expr::Input(_, slot) => Op::Push {
                     dst,
-                    word: slot - 4 + if source.stage == Stage::Vertex { 6 } else { 0 },
+                    word: self.uniform_map[usize::from(slot - 4)],
                 },
                 Expr::Literal(_, bits) => {
                     let literal = Push::Literal(bits);
@@ -241,7 +242,7 @@ impl Emitter<'_> {
                 self.emit(Op::StoreVarying)?;
             }
             Stage::Fragment => {
-                if self.shader.input.is_some() {
+                if write_varying {
                     self.emit(Op::Interpolate)?;
                 }
                 self.pack_vector(self.shader.main)?;
@@ -251,6 +252,34 @@ impl Emitter<'_> {
         }
         Ok(())
     }
+}
+
+fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
+    let mut live = [false; super::MAX_NODES];
+    for root in [
+        Some(shader.main),
+        shader.varying.filter(|_| include_varying),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for &id in &root.idx[..root.len] {
+            live[id] = true;
+        }
+    }
+    let mut mask = 0u64;
+    for (i, &node) in shader.nodes.iter().enumerate().rev() {
+        if !live[i] {
+            continue;
+        }
+        if let Expr::Input(_, index) = node {
+            mask |= 1 << index;
+        }
+        for dep in node.sources() {
+            live[dep] = true;
+        }
+    }
+    mask
 }
 
 fn build(
@@ -268,7 +297,18 @@ fn build(
         }
         slots.extend([Push::Literal(0.5f32.to_bits()); 2]);
     }
+    let live = live_inputs(shader, varying) >> 4;
+    let mut cursor = 0;
+    let mut uniform_map = [0; 56];
     for u in &shader.uniforms {
+        let input = cursor;
+        cursor += u.width;
+        if (live >> input) & ((1 << u.width) - 1) == 0 {
+            continue;
+        }
+        for i in 0..u.width {
+            uniform_map[input + i] = (slots.len() + i) as u8;
+        }
         let start = if let Some(old) = uniforms.iter().find(|old| old.name == u.name) {
             if usize::from(old.components) != u.width {
                 return Err(error(u.line, "uniform type differs between stages"));
@@ -292,6 +332,7 @@ fn build(
     let mut emitter = Emitter {
         shader,
         slots,
+        uniform_map,
         instructions: reserve(4096).map_err(oom)?,
         assigned: reserve(shader.nodes.len()).map_err(oom)?,
         refs: reserve(shader.nodes.len()).map_err(oom)?,
@@ -319,7 +360,17 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
     if vertex.language != fragment.language {
         return Err(error(1, "language version mismatch"));
     }
-    let varying = if let Some(input) = fragment.input {
+    for declared in &vertex.uniforms {
+        if let Some(other) = fragment.uniforms.iter().find(|d| d.name == declared.name)
+            && other.width != declared.width
+        {
+            return Err(error(other.line, "uniform type differs between stages"));
+        }
+    }
+    let varying = if let Some(input) = fragment
+        .input
+        .filter(|_| live_inputs(fragment, false) & 15 != 0)
+    {
         let output = vertex
             .output
             .ok_or(error(input.line, "fragment input has no producer"))?;

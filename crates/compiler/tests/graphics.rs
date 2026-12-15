@@ -225,3 +225,28 @@ fn diagnostic_lines_and_graphics_input_limits() {
         }
     }
 }
+
+#[test]
+fn inactive_uniforms_and_unused_varyings_do_not_consume_slots() {
+    let v = VS.replace(
+        "uniform vec2 scale;",
+        "uniform vec4 unused; uniform vec2 scale;",
+    );
+    let f = FS.replace("tint.bgra * gain", "gain");
+    let p = pair(&v, &f);
+    assert_eq!(p.varying(), None);
+    assert_eq!(p.uniforms().len(), 2);
+    assert_eq!(p.uniforms()[0].name, "scale");
+    let words = [1.0, 0.5, 0.25, 0.5, 0.75, 1.0];
+    let vs = p.push(Stage::Vertex, [64, 64], &words).unwrap();
+    assert_eq!(
+        model(&p.code()[..p.fragment_entry()], &vs, [0., 1., 0., 1.])[0],
+        Some([32., 48., 0.5, 1.])
+    );
+    assert!(compile_shader(Stage::Vertex, &v.replace("unused;", "vec4;")).is_err());
+    let bad = compile_shader(
+        Stage::Vertex,
+        "#version 120\nattribute highp vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}",
+    );
+    assert!(bad.is_err());
+}
