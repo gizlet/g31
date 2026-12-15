@@ -67,6 +67,7 @@ pub struct Shader<'a> {
     varying: Option<Value>,
     sampler: Option<&'a str>,
     uv: Option<Decl<'a>>,
+    locations: [Option<u8>; 3],
     clip: [Option<usize>; 8],
 }
 
@@ -107,6 +108,7 @@ struct Reader<'a> {
     uniform_words: usize,
     allow_uv: bool,
     uv: Option<Decl<'a>>,
+    locations: [Option<u8>; 3],
 }
 
 impl<'a> Reader<'a> {
@@ -142,6 +144,9 @@ impl<'a> Reader<'a> {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
         self.p.expect(";")?;
+        if vertex && input {
+            self.locations[usize::from(uv)] = location.map(|n| n as u8);
+        }
         if uv {
             if decl.width != 2 || self.uv.replace(decl).is_some() {
                 return Err(error(line, "expected one vec2 UV attribute"));
@@ -524,6 +529,7 @@ impl<'a> Reader<'a> {
             varying,
             sampler: None,
             uv: self.uv,
+            locations: self.locations,
             clip,
         })
     }
@@ -587,6 +593,7 @@ fn compile_inputs(stage: Stage, source: &str, allow_uv: bool) -> Result<Shader<'
         uniform_words: 0,
         allow_uv,
         uv: None,
+        locations: [None; 3],
     }
     .parse()
 }
@@ -735,6 +742,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
         varying: None,
         sampler: Some(sampler),
         uv: None,
+        locations: [None; 3],
         clip: [None; 8],
     })
 }

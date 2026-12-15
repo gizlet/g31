@@ -31,6 +31,9 @@ pub struct Program {
     fragment_push: Vec<Push>,
     attribute: String,
     attribute_active: bool,
+    position_width: u8,
+    locations: [Option<u8>; 3],
+    color: Option<String>,
     target: Option<String>,
     varying: Option<String>,
     sampler: Option<String>,
@@ -61,6 +64,17 @@ impl Program {
     pub fn active_attribute(&self) -> Option<&str> {
         self.attribute_active.then_some(self.attribute.as_str())
     }
+    /// Explicit GLSL locations in logical position, UV, color order.
+    /// API bindings and automatic allocation are resolved by the GL linker.
+    pub fn attribute_locations(&self) -> [Option<u8>; 3] {
+        self.locations
+    }
+    pub fn position_components(&self) -> u8 {
+        self.position_width
+    }
+    pub fn color_attribute(&self) -> Option<&str> {
+        self.color.as_deref()
+    }
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
     }
@@ -82,7 +96,9 @@ impl Program {
         self.clip_mask
     }
     pub fn interpolator_count(&self) -> usize {
-        usize::from(self.varying.is_some()) + (self.clip_mask.count_ones() as usize).div_ceil(4)
+        usize::from(self.varying.is_some())
+            + usize::from(self.color.is_some())
+            + (self.clip_mask.count_ones() as usize).div_ceil(4)
     }
 
     /// Return stage-local push words, padded to complete FAU register
@@ -533,6 +549,7 @@ pub fn link_with_clip_distances(
         mask,
         &mut code,
     )?;
+    let position = vertex.input.ok_or(error(1, "missing position"))?;
     Ok(Program {
         code,
         depth_restore: false,
@@ -542,8 +559,11 @@ pub fn link_with_clip_distances(
         words,
         vertex_push,
         fragment_push,
-        attribute: owned(vertex.input.ok_or(error(1, "missing position"))?.name)?,
-        attribute_active: live_inputs(vertex, varying.is_some()) & 3 != 0,
+        attribute: owned(position.name)?,
+        attribute_active: live_inputs(vertex, varying.is_some()) & ((1 << position.width) - 1) != 0,
+        position_width: position.width as u8,
+        locations: vertex.locations,
+        color: None,
         uv: vertex
             .uv
             .filter(|_| live_inputs(vertex, varying.is_some()) & 12 != 0)

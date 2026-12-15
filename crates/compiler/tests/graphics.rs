@@ -429,6 +429,9 @@ fn user_uv_lanes_and_depth_range_slots_are_independent() {
     let vs = compile_uv_vertex(source).unwrap();
     let program = link(&vs, &fs).unwrap();
     assert_eq!(program.uv_attribute(), Some("vertexTexCoord"));
+    assert_eq!(program.position_components(), 2);
+    assert_eq!(program.color_attribute(), None);
+    assert_eq!(program.attribute_locations(), [Some(0), Some(1), None]);
     let mut push = program.push(Stage::Vertex, [64, 64], &[]).unwrap();
     push[5] = 0.25f32.to_bits();
     let results = model(
