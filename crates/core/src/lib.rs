@@ -11,7 +11,12 @@ use std::{
 
 static TABLE: Api = Api {
     header: Header::new(
-        LINEAR | PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES | g31_abi::ASYNC_CLEAR,
+        LINEAR
+            | PRIME
+            | g31_abi::CLEAR_RGBA8
+            | g31_abi::SURFACES
+            | g31_abi::ASYNC_CLEAR
+            | g31_abi::DEVICE_PINS,
     ),
     open,
     close,

@@ -143,6 +143,7 @@ dependencies = [
 name = "g31-linux"
 version = "0.1.0"
 dependencies = [
+ "g31-abi",
  "g31-bifrost",
  "g31-compiler",
  "g31-execution",

@@ -10,6 +10,7 @@ pub const LINEAR: u64 = 1;
 pub const PRIME: u64 = 2;
 pub const CLEAR_RGBA8: u64 = 4;
 pub const SURFACES: u64 = 8;
+pub const DEVICE_PINS: u64 = 32;
 pub const ASYNC_CLEAR: u64 = 16;
 pub type Handle = *mut c_void;
 

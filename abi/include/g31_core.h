@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 struct g31_header { uint16_t major, minor; uint32_t bytes; uint64_t features; };
-enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4, G31_SURFACES = 8, G31_ASYNC_CLEAR = 16 };
+enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4, G31_SURFACES = 8, G31_ASYNC_CLEAR = 16, G31_DEVICE_PINS = 32 };
 struct g31_api_v1 {
     struct g31_header header;
     void *(*open)(int fd);
