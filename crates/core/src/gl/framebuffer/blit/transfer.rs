@@ -304,7 +304,7 @@ impl Copy {
                             },
                         },
                     },
-                    blend: [BlendMode::Replace; 8],
+                    blend: &[BlendMode::Replace; 8],
                     masks: [self.channels; 8],
                 });
             }

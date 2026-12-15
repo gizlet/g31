@@ -1,5 +1,6 @@
 //! Validate the full stream before taking a snapshot. Each split is an
 //! operation boundary and preserves every live color and depth sample.
+use super::super::batch::blends;
 use super::*;
 use frame::Plane;
 
@@ -9,6 +10,7 @@ struct Budget {
     depth: bool,
     first: usize,
     next: usize,
+    mode: SampleMode,
 }
 const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 * 9 + 8));
 
@@ -28,7 +30,10 @@ impl Budget {
             return Err(invalid("invalid indexed color mask"));
         }
         match op {
-            MrtOp::Draw { draw, .. } => {
+            MrtOp::Draw { draw, blend, .. } => {
+                let active = self.active & written(masks);
+                let colors = blends::indexed(draw.draw.program, active, masks, blend);
+                blends::validate(draw.draw.program, &colors, active)?;
                 draw.state
                     .validate_raster(draw.draw.triangle.size, self.depth)
                     .map_err(|_| invalid("invalid MRT draw raster state"))?;
@@ -62,9 +67,19 @@ impl Budget {
                 self.first
             };
             let mut end = 0;
+            let mut code = blends::CodeBudget::default();
             for op in ops {
                 let cost = self.draws(op)?;
                 if draws + cost > MAX_BATCH_DRAWS {
+                    break;
+                }
+                if let MrtOp::Draw { draw, blend, masks } = op
+                    && !code.admit(
+                        draw,
+                        blends::indexed(draw.draw.program, self.active, *masks, blend),
+                        self.mode,
+                    )?
+                {
                     break;
                 }
                 draws += cost;
@@ -223,6 +238,7 @@ impl<'a> Pass<'a> {
         let active = frame.active();
         let budget = Budget {
             active,
+            mode,
             depth: depth.is_some(),
             first: 2 * seeds,
             next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
@@ -316,14 +332,89 @@ mod tests {
                 state: Default::default(),
                 texture: None,
             },
-            blend: [BlendMode::Replace; 8],
+            blend: &[BlendMode::Replace; 8],
             masks: [15; 8],
         }
     }
     #[test]
+    fn unique_blend_kernels_limit_executable_size_while_shared_ones_reuse_storage() {
+        use g31_compiler::graphics::{self, Stage};
+        let vs = graphics::compile_shader(
+            Stage::Vertex,
+            "#version 120\nattribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}",
+        )
+        .unwrap();
+        let fs = graphics::compile_compat_fragment(
+            "#version 120\nvoid main(){gl_FragColor=vec4(0.25);}",
+        )
+        .unwrap();
+        let p = graphics::link_with_broadcast(&vs, &fs, 0, &[], 255).unwrap();
+        assert_eq!(p.output_mask(), 255);
+        let budget = Budget {
+            active: 255,
+            mode: SampleMode::Layered4,
+            depth: true,
+            first: 0,
+            next: 72,
+        };
+        let equations = (0..1024)
+            .map(|i| {
+                [BlendMode::Arithmetic(crate::Arithmetic {
+                    rgb: crate::Channel {
+                        src: crate::Factor::ConstantColor,
+                        ..Default::default()
+                    },
+                    constant: [(i as f32 / 1024.).to_bits(); 4],
+                    ..Default::default()
+                }); 8]
+            })
+            .collect::<Vec<_>>();
+        let ops = equations
+            .iter()
+            .map(|blend| MrtOp::Draw {
+                draw: RasterDraw {
+                    draw: BatchDraw {
+                        program: &p,
+                        uniforms: &[],
+                        triangle: INPUT,
+                    },
+                    state: Default::default(),
+                    texture: None,
+                },
+                blend,
+                masks: [15; 8],
+            })
+            .collect::<Vec<_>>();
+        let trace = |ops: &[MrtOp<'_>]| {
+            let mut batches = Vec::new();
+            budget
+                .run(
+                    ops,
+                    &[] as &[&usize],
+                    |_| Ok(()),
+                    |batch, keep, draws, _| {
+                        assert_eq!(draws, batch.len() + if keep { 72 } else { 0 });
+                        batches.push(batch.len());
+                        Ok(batches.len())
+                    },
+                )
+                .unwrap();
+            batches
+        };
+        assert_eq!(trace(&vec![ops[0]; 1024]), [1024]);
+        let sizes = trace(&ops);
+        assert_eq!(sizes.iter().sum::<usize>(), 1024);
+        assert!(sizes.len() > 1);
+        for n in sizes {
+            assert!(n * 8 * g31_bifrost::isa::blend::MAX_BYTES + p.code().len() <= blends::LIMIT);
+        }
+    }
+
+    #[test]
     fn invalid_tail_never_publishes_a_prefix_or_starts_a_restore() {
         let budget = Budget {
             active: 255,
+            mode: SampleMode::Layered4,
             depth: true,
             first: 0,
             next: 72,
@@ -377,6 +468,7 @@ mod tests {
     fn continuations_fit_all_nine_four_sample_restores_and_whole_masked_clears() {
         let budget = Budget {
             active: 255,
+            mode: SampleMode::Layered4,
             depth: true,
             first: 0,
             next: 72,

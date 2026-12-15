@@ -139,6 +139,7 @@ fn fixed_function_blend_matches_factor_equations() {
                     SrcOver | Premultiplied => src + dst * (1. - alpha),
                     Additive => src + dst,
                     AdditiveAlpha => src * alpha + dst,
+                    Logic(_) | Arithmetic(_) => unreachable!("fixed-function cases only"),
                 };
                 assert_eq!(a + b * c, expected);
             }

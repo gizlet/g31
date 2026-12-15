@@ -69,6 +69,127 @@ fn linked(i: usize, mode: SampleMode) -> [u8; GEOMETRY_BYTES] {
 }
 
 #[test]
+fn tile_program_links_preserve_fragment_pushes_and_enable_sample_ids_only_when_needed() {
+    use g31_bifrost::blend::{BlendLink, LogicOp};
+    for mode in [SampleMode::Single, SampleMode::Layered4] {
+        for enable in [false, true] {
+            let mut b = linked(0, mode);
+            let original = b;
+            let state = RasterState {
+                blend: Logic(LogicOp::Xor),
+                color_mask: 5,
+                multisample: enable,
+                ..Default::default()
+            };
+            let mut links = [None; 8];
+            assert!(state.apply(&mut b, DRAW.size, false).is_err());
+            assert_eq!(b, original);
+            let call = BlendLink {
+                pc: A.code + 0x300,
+                return_pc: 0,
+            };
+            links[0] = Some(call);
+            state
+                .apply_linked(&mut b, DRAW.size, false, &links)
+                .unwrap();
+            assert_eq!(words(&b, 576), [0xa01, 0, 0, call.pc as u32]);
+            let per_sample = enable && mode != SampleMode::Single;
+            assert_eq!(wd(&b, 544) & (1 << 18) != 0, per_sample);
+            assert_eq!(
+                wd(&b, 560),
+                wd(&original, 560) | (u32::from(per_sample) << 13)
+            );
+            state.validate_samples(&b, mode).unwrap();
+            state.validate_linked(&b, &links).unwrap();
+            for (index, mask) in [(546, 4), (561, 32)] {
+                let mut invalid = b;
+                invalid[index] ^= mask;
+                assert!(state.validate_samples(&invalid, mode).is_err());
+            }
+            let mut colors = [None; 8];
+            colors[0] = Some(ColorState {
+                blend: state.blend,
+                mask: 5,
+            });
+            colors[2] = Some(ColorState::default());
+            colors[7] = Some(ColorState {
+                blend: Logic(LogicOp::Invert),
+                mask: 8,
+            });
+            let ret = addr(&b, 512) + 0x28;
+            links[0].as_mut().unwrap().return_pc = ret;
+            links[7] = Some(BlendLink {
+                pc: A.code + 0x600,
+                return_pc: 0,
+            });
+            let mut mrt = original;
+            state
+                .apply_mrt_linked(&mut mrt, DRAW.size, false, &colors, &links)
+                .unwrap();
+            state.validate_samples(&mrt, mode).unwrap();
+            state.validate_mrt_linked(&mrt, &colors, &links).unwrap();
+            assert_eq!(words(&mrt, 576), [0xa01, 0, ret as u32, call.pc as u32]);
+            assert_eq!(
+                words(&mrt, 576 + 7 * 16),
+                [0xa01, 0, 0, (A.code + 0x600) as u32]
+            );
+            assert_eq!(wd(&mrt, 576 + 2 * 16 + 8) & 3, 1);
+            assert_eq!(words(&mrt, 576 + 5 * 16), [0, 0, 3, 0]);
+            for offset in [
+                576,
+                580,
+                584,
+                588,
+                592 + 12,
+                576 + 7 * 16 + 8,
+                576 + 7 * 16 + 12,
+            ] {
+                let mut corrupted = mrt;
+                corrupted[offset] ^= 32;
+                assert!(
+                    state
+                        .validate_mrt_linked(&corrupted, &colors, &links)
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn illegal_tile_program_relocations_leave_the_linked_record_untouched() {
+    use g31_bifrost::blend::{BlendLink, LogicOp};
+    let original = linked(0, SampleMode::Single);
+    let fs = addr(&original, 512);
+    let state = RasterState {
+        blend: Logic(LogicOp::Or),
+        ..Default::default()
+    };
+    let pc = A.code + 0x400;
+    for (slot, pc, ret) in [
+        (0, 0, 0),
+        (0, fs, 0),
+        (0, pc + 8, 0),
+        (0, pc + (1 << 32), 0),
+        (0, pc, fs),
+        (0, pc, fs + 4),
+        (0, pc, pc),
+        (0, pc, fs + 16 + (1 << 32)),
+        (1, pc, 0),
+    ] {
+        let mut links = [None; 8];
+        links[slot] = Some(BlendLink { pc, return_pc: ret });
+        let mut b = original;
+        assert!(
+            state
+                .apply_linked(&mut b, DRAW.size, false, &links)
+                .is_err()
+        );
+        assert_eq!(b, original);
+    }
+}
+
+#[test]
 fn blend_messages_keep_coverage_and_restage_rgba_for_each_slot() {
     let mut ops = vec![];
     for slot in 0..8 {

@@ -46,6 +46,7 @@ fn graph(
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
         fetch: None,
+        blends: [None; 8],
     };
     batch_graph(
         mappings,
@@ -66,6 +67,7 @@ struct Record<'a> {
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
     fetch: Option<vertices::Fetch>,
+    blends: batch::blends::Calls,
 }
 
 /// Validate all indirect fetches against the linked shader, independent
@@ -329,6 +331,13 @@ fn batch_graph(
         let vertex = geo(0, 192);
         let tiler = geo(192, 256);
         let draw = geo(512, 64 + 16 * count as u64);
+        for (slot, program) in record.blends[..count].iter().enumerate() {
+            let at = 576 + 16 * slot;
+            let shader_mode = ptr(g, at) & (1 << 9) != 0 && ptr(g, at + 8) & 3 == 0;
+            if shader_mode != program.is_some() {
+                return Err(invalid("unexpected or absent blend program reference"));
+            }
+        }
         let storage = geo(
             if mrt.is_some() {
                 triangle::MRT_TLS as u64
@@ -480,6 +489,37 @@ fn batch_graph(
         }
         for chain in [&mut first, &mut second] {
             chain.reference(draw, shader(entry), ptr(g, 512));
+            for (slot, call) in record.blends.into_iter().enumerate() {
+                let Some(call) = call else {
+                    continue;
+                };
+                if slot >= count {
+                    return Err(invalid("blend program outside framebuffer"));
+                }
+                let next = program
+                    .ok_or(invalid("missing fragment shader"))?
+                    .blend_return(slot);
+                let return_offset = if next == 0 {
+                    None
+                } else {
+                    Some(
+                        record
+                            .code_offset
+                            .checked_add(next as u64)
+                            .ok_or(invalid("invalid blend return"))?,
+                    )
+                };
+                chain
+                    .blend_shader(
+                        draw,
+                        code,
+                        shader(entry),
+                        Address::new(c, call.offset.into(), call.bytes.into()),
+                        return_offset,
+                        ptr(g, 584 + 16 * slot),
+                    )
+                    .map_err(io::Error::other)?;
+            }
         }
     }
     Ok((space, first, second))

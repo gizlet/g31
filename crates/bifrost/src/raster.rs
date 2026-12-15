@@ -1,6 +1,7 @@
 //! V7 raster state for one opaque or blended triangle. Vertex transforms
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
+use crate::blend::{Arithmetic, BlendLink, Links, LogicOp};
 use crate::{
     Error, MAX_COLORS, double, end,
     triangle::{
@@ -13,7 +14,7 @@ use crate::{
 // triangles require per-fragment near/far discard. Fix both depth ranges.
 pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlendMode {
     #[default]
     Replace,
@@ -27,9 +28,14 @@ pub enum BlendMode {
     Additive,
     /// GL_SRC_ALPHA, GL_ONE.
     AdditiveAlpha,
+    Logic(LogicOp),
+    Arithmetic(Arithmetic),
 }
 
 impl BlendMode {
+    pub fn uses_src1(self) -> bool {
+        matches!(self,Self::Arithmetic(a) if a.uses_src1())
+    }
     fn equation(self, mask: u8) -> u32 {
         // A + B*C. The low 12 bits apply to RGB and the next 12 to A.
         // D + (S-D)*As and S + D*(1-As) differ for nonpremultiplied RGB.
@@ -40,13 +46,14 @@ impl BlendMode {
             Self::Premultiplied => (0xd32, 0xd32),
             Self::Additive => (0x932, 0x932),
             Self::AdditiveAlpha => (0x523, 0x523),
+            Self::Logic(_) | Self::Arithmetic(_) => return 0,
         };
         rgb | alpha << 12 | u32::from(mask) << 28
     }
 }
 
 /// One per-attachment equation and the low four logical RGBA write bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorState {
     pub blend: BlendMode,
     pub mask: u8,
@@ -66,12 +73,41 @@ const _: () =
     assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
 
 impl ColorState {
+    pub fn needs_shader(self) -> bool {
+        self.mask != 0 && matches!(self.blend, BlendMode::Logic(_) | BlendMode::Arithmetic(_))
+    }
     pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
+        self.linked(target, alpha_to_one, 0, None)
+    }
+    fn linked(
+        self,
+        target: u8,
+        alpha_to_one: bool,
+        fs: u64,
+        link: Option<BlendLink>,
+    ) -> Result<[u32; 4], Error> {
+        if self.needs_shader() != link.is_some() {
+            return Err(Error::InvalidAddress);
+        }
         if usize::from(target) >= MAX_COLORS || self.mask > 15 {
             return Err(Error::InvalidTarget);
         }
         if self.mask == 0 {
             return Ok(OFF);
+        }
+        if let Some(call) = link {
+            call.validate(fs)?;
+            if let BlendMode::Arithmetic(eq) = self.blend {
+                eq.validate()?
+            }
+            // Shader mode shares the low bits of the return address (zero).
+            // The shader performs both channel masking and quantization.
+            return Ok([
+                1 | (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8),
+                0,
+                call.return_pc as u32,
+                call.pc as u32,
+            ]);
         }
         // The tile color is always logical RGBA. Plane order is applied
         // only by the corresponding JS0 writeback descriptor.
@@ -85,14 +121,24 @@ impl ColorState {
     }
 }
 
-fn blends(colors: &[Option<ColorState>], alpha_one: bool) -> Result<[[u32; 4]; MAX_COLORS], Error> {
+fn fragment(b: &[u8; GEOMETRY_BYTES]) -> u64 {
+    u64::from_le_bytes(b[FS..FS + 8].try_into().unwrap())
+}
+fn blends(
+    colors: &[Option<ColorState>],
+    alpha_one: bool,
+    fs: u64,
+    links: &Links,
+) -> Result<[[u32; 4]; MAX_COLORS], Error> {
     if !(1..=MAX_COLORS).contains(&colors.len()) {
         return Err(Error::InvalidTarget);
     }
     let mut words = [OFF; MAX_COLORS];
-    for (slot, state) in colors.iter().enumerate() {
-        if let Some(c) = state {
-            words[slot] = c.descriptor(slot as u8, alpha_one)?;
+    for (i, link) in links.iter().copied().enumerate() {
+        match colors.get(i).copied().flatten() {
+            Some(c) => words[i] = c.linked(i as u8, alpha_one, fs, link)?,
+            None if link.is_some() => return Err(Error::InvalidTarget),
+            None => (),
         }
     }
     Ok(words)
@@ -253,12 +299,24 @@ impl RasterState {
         has_zs: bool,
         colors: &[Option<ColorState>],
     ) -> Result<(), Error> {
+        self.apply_mrt_linked(b, size, has_zs, colors, &[None; 8])
+    }
+    pub fn apply_mrt_linked(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        colors: &[Option<ColorState>],
+        links: &Links,
+    ) -> Result<(), Error> {
         let base = linked_base(b, TLS)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && sample_pattern(b) == 2,
+            fragment(b),
+            links,
         )?;
-        self.apply(b, size, has_zs)?;
+        self.apply_common(b, size, has_zs, links.iter().any(Option::is_some))?;
         // The two 64-byte aligned RSDs stay at offsets 448 and 512.
         // Their shared no-scratch TLS descriptor originally occupied RT4/5.
         b.copy_within(TLS..TLS + 32, MRT_TLS);
@@ -277,10 +335,20 @@ impl RasterState {
         b: &[u8; GEOMETRY_BYTES],
         colors: &[Option<ColorState>],
     ) -> Result<(), Error> {
+        self.validate_mrt_linked(b, colors, &[None; 8])
+    }
+    pub fn validate_mrt_linked(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        colors: &[Option<ColorState>],
+        links: &Links,
+    ) -> Result<(), Error> {
         linked_base(b, MRT_TLS)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && b[546] & 1 != 0,
+            fragment(b),
+            links,
         )?;
         for (i, expected) in descriptors.as_flattened().iter().enumerate() {
             let at = BLENDS + 4 * i;
@@ -309,7 +377,13 @@ impl RasterState {
         // on every descriptor in that layout instead.
         let single = get(176).checked_sub(get(120)) == Some((TLS - VS) as u32);
         let alpha_one = self.alpha_to_one && self.multisample && mode != SampleMode::Single;
-        if get(544) & 0x7ffff != mask
+        let shader = (0..if single { 1 } else { MAX_COLORS }).any(|i| {
+            let addr = BLENDS + 16 * i;
+            get(addr) & (1 << 9) != 0 && get(addr + 8) & 3 == 0
+        });
+        let per_sample = shader && self.multisample && mode != SampleMode::Single;
+        if get(544) & 0x7ffff != mask | (u32::from(per_sample) << 18)
+            || get(560) & (1 << 13) != u32::from(per_sample) << 13
             || get(548) & (3 << 17) != u32::from(alpha) << 17
             || alpha && (get(528) & (0x3f << 19)) != (0xf << 21)
             || single && get(BLENDS) & (1 << 8) != u32::from(alpha_one) << 8
@@ -397,6 +471,65 @@ impl RasterState {
         size: [u32; 2],
         has_zs: bool,
     ) -> Result<(), Error> {
+        self.apply_linked(b, size, has_zs, &[None; 8])
+    }
+    fn single(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        four: bool,
+        links: &Links,
+    ) -> Result<[u32; 4], Error> {
+        if links[1..].iter().any(Option::is_some) {
+            return Err(Error::InvalidTarget);
+        }
+        let color = ColorState {
+            blend: self.blend,
+            mask: self.color_mask,
+        };
+        let alpha_one = self.alpha_to_one && four && self.multisample;
+        // Keep the pre-existing disabled single-target descriptor including
+        // the conversion format. This path also serves internal Z/S passes.
+        if self.color_mask == 0 && links[0].is_none() {
+            return Ok([
+                (1 << 9) | (1 << 11) | 1 | (u32::from(alpha_one) << 8),
+                self.blend.equation(0),
+                (3 << 3) | 3,
+                (237 << 12) | (1 << 24),
+            ]);
+        }
+        color.linked(0, alpha_one, fragment(b), links[0])
+    }
+    pub fn apply_linked(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        links: &Links,
+    ) -> Result<(), Error> {
+        let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
+        self.apply_common(b, size, has_zs, links[0].is_some())?;
+        for (i, v) in descriptor.into_iter().enumerate() {
+            word(b, BLENDS + 4 * i, v)
+        }
+        Ok(())
+    }
+    pub fn validate_linked(self, b: &[u8; GEOMETRY_BYTES], links: &Links) -> Result<(), Error> {
+        let expected = self.single(b, b[546] & 1 != 0, links)?;
+        for (i, v) in expected.into_iter().enumerate() {
+            let addr = BLENDS + 4 * i;
+            if b[addr..addr + 4] != v.to_le_bytes() {
+                return Err(Error::InvalidTarget);
+            }
+        }
+        Ok(())
+    }
+    fn apply_common(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        shader: bool,
+    ) -> Result<(), Error> {
         self.validate_raster(size, has_zs)?;
         self.validate_vertex_inputs()?;
         let four = match sample_pattern(b) {
@@ -464,7 +597,14 @@ impl RasterState {
             compare: Compare::Always,
             write: false,
         });
-        let (coverage, alpha) = self.coverage(four);
+        let (mut coverage, alpha) = self.coverage(four);
+        // A tile read must see the invoking sample's ID, and only when
+        // the application actually enabled multisampling.
+        if shader && four && self.multisample {
+            coverage |= 1 << 18;
+            let preload = u32::from_le_bytes(b[560..564].try_into().unwrap());
+            word(b, 560, preload | (1 << 13));
+        }
         word(
             b,
             544,
@@ -483,22 +623,6 @@ impl RasterState {
             let properties = u32::from_le_bytes(b[528..532].try_into().unwrap());
             word(b, 528, (properties & !(0x3f << 19)) | (0xf << 21));
         }
-        let load = self.blend != BlendMode::Replace || self.color_mask != 15;
-        let mode = if self.color_mask == 0 {
-            3
-        } else if load {
-            2
-        } else {
-            1
-        };
-        let alpha_one = self.alpha_to_one && four && self.multisample;
-        word(
-            b,
-            576,
-            (1 << 9) | (1 << 11) | u32::from(load) | u32::from(alpha_one) << 8,
-        );
-        word(b, 580, self.blend.equation(self.color_mask));
-        word(b, 584, (3 << 3) | mode);
         Ok(())
     }
 }

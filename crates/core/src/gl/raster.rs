@@ -1,7 +1,10 @@
 //! State is captured at draw time. Only the final target extent and orientation
 //! are needed to convert GL's lower-left rectangles to storage coordinates.
 use super::{dispatch::current, objects::*};
-use g31_linux::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};
+use g31_linux::{
+    Arithmetic, BlendMode, Channel, Compare, DepthTest, Equation, Factor, LogicOp, RasterState,
+    StencilOp, StencilTest,
+};
 use std::{ffi::c_void, ptr::null};
 
 const INVALID_ENUM: u32 = 0x500;
@@ -15,24 +18,50 @@ const BACK: u32 = 0x0405;
 const BOTH: u32 = 0x0408;
 const CW: u32 = 0x0900;
 const CCW: u32 = 0x0901;
-const SRC_ALPHA: u32 = 0x302;
-const INV_ALPHA: u32 = 0x303;
+const LOGIC: u32 = 0xbf2;
 
 mod indexed;
 pub(super) use indexed::ColorUpdate;
 #[derive(Clone, Copy)]
 struct Color {
     blend: bool,
-    mode: BlendMode,
+    rgb: Channel,
+    alpha: Channel,
     mask: u8,
 }
 impl Color {
-    fn resolve(self) -> BlendMode {
-        if self.blend {
-            self.mode
-        } else {
-            BlendMode::Replace
+    fn resolve(self, logic: Option<LogicOp>, constant: [u32; 4]) -> BlendMode {
+        if let Some(op) = logic {
+            return if op == LogicOp::Copy {
+                BlendMode::Replace
+            } else {
+                BlendMode::Logic(op)
+            };
         }
+        if !self.blend {
+            return BlendMode::Replace;
+        }
+        // These six combinations map directly to v7 A+B*C. Keep all
+        // other equations in full precision until the tile store.
+        if self.rgb.equation == Equation::Add && self.alpha.equation == Equation::Add {
+            use Factor::*;
+            match [self.rgb.src, self.rgb.dst, self.alpha.src, self.alpha.dst] {
+                [One, Zero, One, Zero] => return BlendMode::Replace,
+                [SrcAlpha, OneMinusSrcAlpha, SrcAlpha, OneMinusSrcAlpha] => {
+                    return BlendMode::SrcAlpha;
+                }
+                [SrcAlpha, OneMinusSrcAlpha, One, OneMinusSrcAlpha] => return BlendMode::SrcOver,
+                [One, OneMinusSrcAlpha, One, OneMinusSrcAlpha] => return BlendMode::Premultiplied,
+                [One, One, One, One] => return BlendMode::Additive,
+                [SrcAlpha, One, SrcAlpha, One] => return BlendMode::AdditiveAlpha,
+                _ => (),
+            }
+        }
+        BlendMode::Arithmetic(Arithmetic {
+            rgb: self.rgb,
+            alpha: self.alpha,
+            constant,
+        })
     }
 }
 #[derive(Clone, Copy)]
@@ -45,6 +74,9 @@ pub(super) struct State {
     winding: u32,
     scissor: bool,
     colors: [Color; 8],
+    pub blend_color: [f32; 4],
+    logic: LogicOp,
+    logic_enabled: bool,
     depth: bool,
     depth_test: DepthTest,
     range: [f32; 2],
@@ -65,9 +97,13 @@ impl Default for State {
             scissor: false,
             colors: [Color {
                 blend: false,
-                mode: BlendMode::Replace,
+                rgb: Channel::default(),
+                alpha: Channel::default(),
                 mask: 15,
             }; 8],
+            blend_color: [0.; 4],
+            logic: LogicOp::Copy,
+            logic_enabled: false,
             depth: false,
             depth_test: DepthTest {
                 compare: Compare::Less,
@@ -88,17 +124,6 @@ impl Default for State {
             clear_stencil: 0,
         }
     }
-}
-fn factors(v: [u32; 4]) -> Result<BlendMode> {
-    Ok(match v {
-        [1, 0, 1, 0] => BlendMode::Replace,
-        [SRC_ALPHA, INV_ALPHA, SRC_ALPHA, INV_ALPHA] => BlendMode::SrcAlpha,
-        [SRC_ALPHA, INV_ALPHA, 1, INV_ALPHA] => BlendMode::SrcOver,
-        [1, INV_ALPHA, 1, INV_ALPHA] => BlendMode::Premultiplied,
-        [1, 1, 1, 1] => BlendMode::Additive,
-        [SRC_ALPHA, 1, SRC_ALPHA, 1] => BlendMode::AdditiveAlpha,
-        _ => return Err(INVALID_ENUM),
-    })
 }
 fn compare(x: u32) -> Result<Compare> {
     let values = [
@@ -156,8 +181,40 @@ impl State {
             .enumerate()
             .fold(0, |bits, (i, &m)| bits | (u8::from(m != 0) << i))
     }
+    fn blend_mode(&self, slot: Color) -> BlendMode {
+        slot.resolve(
+            self.logic_enabled.then_some(self.logic),
+            self.blend_color.map(f32::to_bits),
+        )
+    }
     pub(super) fn blends(self) -> [BlendMode; 8] {
-        self.colors.map(Color::resolve)
+        self.colors.map(|slot| self.blend_mode(slot))
+    }
+    pub(super) fn dual_blend(&self) -> bool {
+        !self.logic_enabled
+            && self
+                .colors
+                .iter()
+                .any(|s| s.blend && (s.rgb.uses_src1() || s.alpha.uses_src1()))
+    }
+    /// A shader without a secondary export leaves its value undefined.
+    /// Choose zero so such draws never read uninitialised GPU registers.
+    pub(super) fn with_secondary(mut self, has_secondary: bool) -> Self {
+        if !has_secondary && self.dual_blend() {
+            for slot in &mut self.colors {
+                for channel in [&mut slot.rgb, &mut slot.alpha] {
+                    for factor in [&mut channel.src, &mut channel.dst] {
+                        use Factor::*;
+                        *factor = match *factor {
+                            Src1Alpha | Src1Color => Zero,
+                            OneMinusSrc1Alpha | OneMinusSrc1Color => One,
+                            other => other,
+                        }
+                    }
+                }
+            }
+        }
+        self
     }
     pub(super) fn scissor_box(&self) -> Option<[i32; 4]> {
         self.clip.filter(|_| self.scissor)
@@ -165,6 +222,8 @@ impl State {
     pub(super) fn integer(&self, name: u32) -> Result<i32> {
         Ok(match name {
             CULL => self.cull.into(),
+            LOGIC => self.logic_enabled.into(),
+            0xbf0 => 0x1500 + self.logic as i32,
             0x0b45 => self.face as i32,
             0x0b46 => self.winding as i32,
             _ => return Err(INVALID_ENUM),
@@ -199,7 +258,7 @@ impl State {
             } else {
                 None
             },
-            blend: self.colors[0].resolve(),
+            blend: self.blend_mode(self.colors[0]),
             color_mask: self.colors[0].mask,
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
@@ -288,6 +347,12 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
             None => {}
         }
         return Ok(c.clip_mask & mask != 0);
+    }
+    if cap == LOGIC && c.client == Client::Desktop {
+        if let Some(v) = update {
+            ColorUpdate::Enable(LOGIC, v).issue(c, None)?
+        }
+        return Ok(c.raster.logic_enabled);
     }
     if cap == BLEND {
         if let Some(v) = update {
@@ -467,7 +532,16 @@ mod tests {
             stencil: true,
             colors: [Color {
                 blend: true,
-                mode: BlendMode::SrcOver,
+                rgb: Channel {
+                    src: Factor::SrcAlpha,
+                    dst: Factor::OneMinusSrcAlpha,
+                    ..Default::default()
+                },
+                alpha: Channel {
+                    src: Factor::One,
+                    dst: Factor::OneMinusSrcAlpha,
+                    ..Default::default()
+                },
                 mask: 15,
             }; 8],
             ..State::default()

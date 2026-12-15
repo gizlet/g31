@@ -5,6 +5,7 @@
 //! Reference fields: Bifrost ISA.xml and bifrost.h in Mesa 26.2.8. No
 //! compiler or generated packer is linked or called here.
 use crate::Error;
+pub mod blend;
 
 /// Internal scalar compute convention: u0 holds the output VA, with
 /// incoming 32-bit words starting at the low half of u1.

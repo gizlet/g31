@@ -35,7 +35,7 @@ pub struct MrtColor<'a> {
 pub enum MrtOp<'a> {
     Draw {
         draw: RasterDraw<'a>,
-        blend: [BlendMode; 8],
+        blend: &'a [BlendMode; 8],
         masks: [u8; 8],
     },
     Clear {

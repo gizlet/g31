@@ -199,7 +199,7 @@ impl Pass<'_> {
                     let mut item = *draw;
                     item.draw.triangle.clear = initial;
                     draws.push(item);
-                    routes.push(frame.routes(item.draw.program.output_mask(), *masks, *blend));
+                    routes.push(frame.routes(item.draw.program.output_mask(), *masks, **blend));
                 }
                 MrtOp::Clear { clear, masks } => {
                     let mut patch = *clear;

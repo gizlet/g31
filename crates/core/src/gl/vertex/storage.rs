@@ -320,6 +320,15 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == 0x8005 {
+            let value = c
+                .raster
+                .blend_color
+                .map(|v| (v as f64 * i64::MAX as f64).round() as i64);
+            // SAFETY: four normalized GLints promoted to 64-bit components.
+            unsafe { out.cast::<[i64; 4]>().write_unaligned(value) }
+            return Ok(());
+        }
         if name == 0xc23 {
             let value = c.raster.components(0)?.map(i64::from);
             // SAFETY: COLOR_WRITEMASK returns exactly four components.
@@ -337,7 +346,11 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        if name == 0xc23 {
+        if name == 0x8005 && index.is_none() {
+            let value = c.raster.blend_color.map(|v| u8::from(v != 0.));
+            // SAFETY: four GLboolean components in the application array.
+            unsafe { out.cast::<[u8; 4]>().write_unaligned(value) }
+        } else if name == 0xc23 {
             let value = c.raster.components(index.unwrap_or(0))?;
             // SAFETY: the GLboolean destination contains four components.
             unsafe { out.cast::<[u8; 4]>().write_unaligned(value) }

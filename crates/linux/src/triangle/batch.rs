@@ -1,6 +1,7 @@
 //! Several immutable program and uniform snapshots share one render pass.
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
+pub(super) mod blends;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
 use super::vertices::{External, Stream};
@@ -24,6 +25,7 @@ pub struct BatchDraw<'a> {
 struct Plan<'a> {
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
+    blends: blends::Library,
     offsets: Vec<u64>,
     output_bytes: u64,
     output_offset: u32,
@@ -91,7 +93,7 @@ impl<'a> Plan<'a> {
                 offsets.push(offsets[n]);
             } else {
                 let bytes = draw.program.code();
-                if code.len() + bytes.len() > 8 << 20 {
+                if code.len() + bytes.len() > blends::LIMIT {
                     return Err(invalid("linked programs exceed the executable BO limit"));
                 }
                 offsets.push(code.len() as u64);
@@ -114,6 +116,7 @@ impl<'a> Plan<'a> {
             output_bytes,
             output_offset: 0,
             code,
+            blends: blends::Library::default(),
             offsets,
             order: StoreOrder::Rgba,
             mode: SampleMode::Single,
@@ -153,6 +156,7 @@ impl<'a> Plan<'a> {
         let mut fragment = [0; g31_bifrost::MAX_CLEAR_BYTES];
         for (i, item) in self.draws.iter().enumerate() {
             let state = self.states[i];
+            let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
             vertex_bindings(program, &state)?;
             let push = |stage| {
@@ -212,11 +216,12 @@ impl<'a> Plan<'a> {
                     ));
                 }
                 state
-                    .apply_mrt(
+                    .apply_mrt_linked(
                         &mut instance.geometry,
                         item.triangle.size,
                         self.depth.is_some(),
                         &routes[..mrt.frame.count],
+                        &links,
                     )
                     .map_err(io::Error::other)?;
             } else {
@@ -224,10 +229,11 @@ impl<'a> Plan<'a> {
                     return Err(invalid("multiple shader outputs require MRT routing"));
                 }
                 state
-                    .apply(
+                    .apply_linked(
                         &mut instance.geometry,
                         item.triangle.size,
                         self.depth.is_some(),
+                        &links,
                     )
                     .map_err(io::Error::other)?;
             }
@@ -293,14 +299,20 @@ impl<'a> Plan<'a> {
         if image.draws.len() != self.draws.len() {
             return Err(invalid("incomplete draw image"));
         }
+        self.verify_code(mappings[2])?;
         let mut records = Vec::new();
         records
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
         for (i, geometry) in image.draws.iter().enumerate() {
+            let (links, blends) = self.links(i, mappings[2].gpu_va)?;
             if let Some(mrt) = self.mrt {
                 self.states[i]
-                    .validate_mrt(geometry, &mrt.routes[i][..mrt.frame.count])
+                    .validate_mrt_linked(geometry, &mrt.routes[i][..mrt.frame.count], &links)
+                    .map_err(io::Error::other)?;
+            } else {
+                self.states[i]
+                    .validate_linked(geometry, &links)
                     .map_err(io::Error::other)?;
             }
             self.states[i]
@@ -314,6 +326,7 @@ impl<'a> Plan<'a> {
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
                 fetch: self.stream.and_then(|s| s.fetch(i)),
+                blends,
             });
         }
         batch_graph(
@@ -372,6 +385,7 @@ impl Device {
         plan.order = order;
         plan.textures
             .fill(texture.map(|t| TextureInfo::probe(t.mapping())));
+        plan.link_blends()?;
         self.execute(&plan, dst, inputs, texture.as_slice(), None, None)
     }
 
@@ -465,6 +479,7 @@ impl Device {
                 }
             }
         }
+        plan.link_blends()?;
         self.execute(
             &plan,
             dst,
@@ -658,6 +673,7 @@ fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod blend;
     mod msaa;
     mod outputs;
     use crate::triangle::{INPUT, gradient, ptr};

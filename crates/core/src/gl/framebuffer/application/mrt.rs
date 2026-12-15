@@ -2,6 +2,9 @@
 //! indexed blend and component state in device-less GL and ES sessions.
 use super::*;
 use g31_linux::BlendMode;
+#[path = "blend.rs"]
+mod blend;
+
 const COLOR0: u32 = 0x8ce0;
 const BLEND: u32 = 0x0be2;
 const WRITES: u32 = 0xc23;
@@ -51,38 +54,44 @@ fn query(name: u32) -> u32 {
     assert_eq!(result[1], -1);
     result[0] as u32
 }
+fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
+    let versions = app
+        .split_once("const char *parts[] = {")
+        .unwrap()
+        .1
+        .split_once("es ? ")
+        .unwrap()
+        .1
+        .split_once(',')
+        .unwrap()
+        .0;
+    let (gles, desktop) = versions.split_once(" : ").unwrap();
+    let decode = |s: &str| {
+        s.trim()
+            .strip_prefix('"')
+            .unwrap()
+            .strip_suffix('"')
+            .unwrap()
+            .replace(r"\n", "\n")
+    };
+    let version = decode(if es { gles } else { desktop });
+    ["vertex", fragment].map(|stage| {
+        let key = format!("static const char {stage}[] =");
+        let body = app.split_once(&key).unwrap().1.split_once("\";").unwrap().0;
+        let body: String = format!("{body}\"").trim().lines().map(decode).collect();
+        [
+            CString::new(version.as_str()).unwrap(),
+            CString::new(body).unwrap(),
+        ]
+    })
+}
+
 #[test]
 fn packaged_program_captures_one_geometry_stream_with_eight_exports() {
     const APP: &str = include_str!("../../../../../egl/tests/mrt.c");
     for es in [true, false] {
         let _scene = targets8(es);
-        let (es_version, desktop_version) = APP
-            .split_once("s->es ? ")
-            .unwrap()
-            .1
-            .split_once(',')
-            .unwrap()
-            .0
-            .split_once(" : ")
-            .unwrap();
-        let decode = |s: &str| {
-            s.trim()
-                .strip_prefix('"')
-                .unwrap()
-                .strip_suffix('"')
-                .unwrap()
-                .replace(r"\n", "\n")
-        };
-        let version = decode(if es { es_version } else { desktop_version });
-        let program = link_program(["vertex", "fragment"].map(|stage| {
-            let key = format!("static const char {stage}[] =");
-            let body = APP.split_once(&key).unwrap().1.split_once("\";").unwrap().0;
-            let body: String = format!("{body}\"").trim().lines().map(decode).collect();
-            [
-                CString::new(version.as_str()).unwrap(),
-                CString::new(body).unwrap(),
-            ]
-        }));
+        let program = link_program(stages(APP, es, "fragment"));
         let masks: [u8; 8] = APP
             .split_once("masks[SLOTS] = {")
             .unwrap()

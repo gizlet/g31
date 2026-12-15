@@ -110,6 +110,9 @@ fn expect(code: u32) {
 }
 
 fn link_program(stages: [[CString; 2]; 2]) -> u32 {
+    link_with_bindings(stages, |_| {})
+}
+fn link_with_bindings(stages: [[CString; 2]; 2], before_link: impl FnOnce(u32)) -> u32 {
     let program = gl!(c"glCreateProgram", extern "C" fn() -> u32)();
     assert_ne!(program, 0);
     for (stage, strings) in [0x8b31, 0x8b30].into_iter().zip(stages) {
@@ -131,6 +134,7 @@ fn link_program(stages: [[CString; 2]; 2]) -> u32 {
         gl!(c"glAttachShader", extern "C" fn(u32, u32))(program, id);
         gl!(c"glDeleteShader", extern "C" fn(u32))(id);
     }
+    before_link(program);
     gl!(c"glLinkProgram", extern "C" fn(u32))(program);
     let status = gl!(c"glGetProgramiv", unsafe extern "C" fn(u32, u32, *mut i32));
     let mut ok = 0;

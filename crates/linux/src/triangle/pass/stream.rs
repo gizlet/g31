@@ -1,5 +1,6 @@
 //! Split only between operations. The caller retains the original command
 //! slice, while all temporary command copies are bounded by one JM batch.
+use super::super::batch::blends;
 use super::{
     ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS, RenderOp, SampleMode,
     invalid,
@@ -75,12 +76,21 @@ impl Pass {
             };
             let mut draws = 2 * (seeds + usize::from(restore) * self.mode.samples() as usize);
             let mut end = 0;
+            let mut code = blends::CodeBudget::default();
             for op in ops {
                 draws += op.triangles(self.depth)?;
                 if draws > MAX_BATCH_DRAWS {
                     break;
                 }
+                if let RenderOp::Draw(draw) = op
+                    && !code.admit(draw, blends::single(&draw.state), self.mode)?
+                {
+                    break;
+                }
                 end += 1;
+            }
+            if end == 0 && !ops.is_empty() {
+                return Err(invalid("draw exceeds batch capacity"));
             }
             // One clear consumes two triangles, which must stay together.
             let (batch, tail) = ops.split_at(end);

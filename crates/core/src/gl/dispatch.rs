@@ -619,6 +619,9 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x821d => 1,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
+        0x88fc if c.client == Client::Desktop && !c.compatibility => 1,
+        0xbf0 | 0xbf2 if c.client == Client::Desktop => c.raster.integer(name)?,
+        0xbe0 | 0xbe1 if c.compatibility => c.raster.blend_param(name - 0xbe0 + 0x80c8, 0)?,
         0x0c02 => c.frames.selection(true, 0),
         0x0c01 if c.client == Client::Desktop => c.frames.selection(false, 0),
         0x8825..=0x882c => c.frames.selection(false, (name - 0x8825) as usize),
@@ -654,7 +657,17 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        if name == 0xc23 {
+        if name == 0x8005 {
+            if c.legacy.in_begin() {
+                return Err(INVALID_OPERATION);
+            }
+            let value = c
+                .raster
+                .blend_color
+                .map(|v| (v as f64 * f64::from(i32::MAX)).round() as i32);
+            // SAFETY: BLEND_COLOR returns four normalized components.
+            unsafe { out.cast::<[i32; 4]>().write_unaligned(value) }
+        } else if name == 0xc23 {
             if c.legacy.in_begin() {
                 return Err(INVALID_OPERATION);
             }

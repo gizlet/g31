@@ -151,6 +151,11 @@ fn query(name: u32, double: bool, mut write: impl FnMut(usize, f64)) {
         }
         let state = &c.legacy;
         match name {
+            0x8005 => {
+                for (i, v) in c.raster.blend_color.into_iter().enumerate() {
+                    write(i, f64::from(v))
+                }
+            }
             0xc23 => {
                 for (i, v) in c.raster.components(0)?.into_iter().enumerate() {
                     write(i, f64::from(v))

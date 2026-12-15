@@ -201,9 +201,17 @@ impl RenderOp<'_> {
     fn triangles(&self, depth: bool) -> io::Result<usize> {
         Ok(match self {
             RenderOp::Draw(r) => {
-                if !depth && (r.state.depth.is_some() || r.state.stencil.is_some()) {
-                    return Err(invalid("missing depth or stencil storage"));
+                if r.draw.program.output_mask() & !1 != 0 {
+                    return Err(invalid("multiple shader outputs require MRT routing"));
                 }
+                r.state
+                    .validate_raster(r.draw.triangle.size, depth)
+                    .map_err(|_| invalid("invalid raster state"))?;
+                super::batch::blends::validate(
+                    r.draw.program,
+                    &super::batch::blends::single(&r.state),
+                    1,
+                )?;
                 1
             }
             RenderOp::Clear(c) => {

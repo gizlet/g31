@@ -170,6 +170,9 @@ pub(super) struct Inputs {
     pending: Vec<Packet>,
 }
 struct Packet {
+    // A materialized blend equation can carry four full float constants.
+    // Keep the eight routes once per API draw, shared by all its triangles.
+    blends: [g31_linux::BlendMode; 8],
     state: Recorded,
     raster: super::raster::State,
     uv: Option<Vec<[[f32; 2]; 3]>>,
@@ -456,6 +459,9 @@ fn admit(c: &Binding, n: usize) -> Result<()> {
         return Err(INVALID_OPERATION);
     }
     c.frames.require_draw()?;
+    if c.raster.dual_blend() && c.frames.draw_slots() & !1 != 0 {
+        return Err(INVALID_OPERATION);
+    }
     c.inputs.budget.check_count(n)
 }
 
@@ -504,14 +510,19 @@ fn append(
         return Err(INVALID_OPERATION);
     }
     let active = c.frames.draw_slots() & state.program.output_mask();
+    let raster = c
+        .raster
+        .with_secondary(state.program.dual_source())
+        .routed(active);
     let packet = Packet {
+        blends: raster.blends(),
         state,
         vertices,
         uv,
         position_z,
         position_w,
         colors,
-        raster: c.raster.routed(active),
+        raster,
     };
     c.inputs.push_packet(packet)
 }
@@ -1196,7 +1207,7 @@ fn submit_bound<'a>(
             if multi {
                 mrt.push(MrtOp::Draw {
                     draw,
-                    blend: packet.raster.blends(),
+                    blend: &packet.blends,
                     masks: packet.raster.masks(),
                 })
             } else {

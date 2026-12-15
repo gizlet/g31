@@ -1,7 +1,52 @@
 //! Blend and component masks are indexed by fragment location. Attachment
 //! remapping is framebuffer state and never moves the per-location state.
 use super::*;
-const ADD: u32 = 0x8006;
+const FACTORS: [(u32, Factor); 19] = {
+    use Factor::*;
+    [
+        (0, Zero),
+        (1, One),
+        (0x300, SrcColor),
+        (0x301, OneMinusSrcColor),
+        (0x302, SrcAlpha),
+        (0x303, OneMinusSrcAlpha),
+        (0x304, DstAlpha),
+        (0x305, OneMinusDstAlpha),
+        (0x306, DstColor),
+        (0x307, OneMinusDstColor),
+        (0x308, SrcAlphaSaturate),
+        (0x8001, ConstantColor),
+        (0x8002, OneMinusConstantColor),
+        (0x8003, ConstantAlpha),
+        (0x8004, OneMinusConstantAlpha),
+        (0x88f9, Src1Color),
+        (0x88fa, OneMinusSrc1Color),
+        (0x8589, Src1Alpha),
+        (0x88fb, OneMinusSrc1Alpha),
+    ]
+};
+const EQUATIONS: [(u32, Equation); 5] = {
+    use Equation::*;
+    [
+        (0x8006, Add),
+        (0x800a, Subtract),
+        (0x800b, ReverseSubtract),
+        (0x8007, Min),
+        (0x8008, Max),
+    ]
+};
+fn value<T: Copy>(table: &[(u32, T)], key: u32) -> Result<T> {
+    table
+        .iter()
+        .find_map(|&(k, v)| (key == k).then_some(v))
+        .ok_or(INVALID_ENUM)
+}
+fn key<T: Copy + Eq>(table: &[(u32, T)], value: T) -> Result<u32> {
+    table
+        .iter()
+        .find_map(|&(k, v)| (value == v).then_some(k))
+        .ok_or(INVALID_ENUM)
+}
 impl State {
     fn slot(&self, i: u32) -> Result<Color> {
         self.colors.get(i as usize).copied().ok_or(INVALID_VALUE)
@@ -12,21 +57,14 @@ impl State {
     }
     pub(in crate::gl) fn blend_param(&self, key: u32, i: u32) -> Result<i32> {
         let slot = self.slot(i)?;
-        let [src, dst, a, b] = match slot.mode {
-            BlendMode::Replace => [1, 0, 1, 0],
-            BlendMode::SrcAlpha => [SRC_ALPHA, INV_ALPHA, SRC_ALPHA, INV_ALPHA],
-            BlendMode::SrcOver => [SRC_ALPHA, INV_ALPHA, 1, INV_ALPHA],
-            BlendMode::Premultiplied => [1, INV_ALPHA, 1, INV_ALPHA],
-            BlendMode::Additive => [1, 1, 1, 1],
-            BlendMode::AdditiveAlpha => [SRC_ALPHA, 1, SRC_ALPHA, 1],
-        };
         Ok(match key {
             BLEND => u32::from(slot.blend),
-            0x80c9 => src,
-            0x80c8 => dst,
-            0x80cb => a,
-            0x80ca => b,
-            0x8009 | 0x883d => ADD,
+            0x80c9 => self::key(&FACTORS, slot.rgb.src)?,
+            0x80c8 => self::key(&FACTORS, slot.rgb.dst)?,
+            0x80cb => self::key(&FACTORS, slot.alpha.src)?,
+            0x80ca => self::key(&FACTORS, slot.alpha.dst)?,
+            0x8009 => self::key(&EQUATIONS, slot.rgb.equation)?,
+            0x883d => self::key(&EQUATIONS, slot.alpha.equation)?,
             _ => return Err(INVALID_ENUM),
         } as i32)
     }
@@ -38,6 +76,8 @@ impl State {
 pub(in crate::gl) enum ColorUpdate {
     Enable(u32, bool),
     Mask(u8),
+    Logic(u32),
+    Constant([f32; 4]),
     Factors([u32; 4]),
     Equation(u32, u32),
 }
@@ -66,11 +106,36 @@ impl ColorUpdate {
         match self {
             Self::Enable(BLEND, value) => selected.iter_mut().for_each(|slot| slot.blend = value),
             Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
-            Self::Factors(values) => {
-                let mode = factors(values)?;
-                selected.iter_mut().for_each(|slot| slot.mode = mode);
+            Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
+                c.raster.logic_enabled = on
             }
-            Self::Equation(ADD, ADD) => (),
+            Self::Logic(code) if c.client == Client::Desktop => {
+                c.raster.logic = *LogicOp::ALL
+                    .get(code.wrapping_sub(0x1500) as usize)
+                    .ok_or(INVALID_ENUM)?;
+            }
+            Self::Constant(rgba) => {
+                c.raster.blend_color = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) })
+            }
+            Self::Factors([s, d, a, b]) => {
+                let factor = |f| {
+                    let v = value(&FACTORS, f)?;
+                    if v.uses_src1() && (c.client == Client::Es || c.compatibility) {
+                        return Err(INVALID_ENUM);
+                    }
+                    Ok(v)
+                };
+                let args = [factor(s)?, factor(d)?, factor(a)?, factor(b)?];
+                for slot in selected {
+                    [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
+                }
+            }
+            Self::Equation(rgb, alpha) => {
+                let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
+                for slot in selected {
+                    [slot.rgb.equation, slot.alpha.equation] = pair
+                }
+            }
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
@@ -133,8 +198,16 @@ extern "C" fn equation_i(i: u32, mode: u32) {
 extern "C" fn equations_i(i: u32, rgb: u32, a: u32) {
     check(Some(i), rgb, a)
 }
+extern "C" fn logic(op: u32) {
+    current(|c| ColorUpdate::Logic(op).issue(c, None))
+}
+extern "C" fn color(r: f32, g: f32, b: f32, a: f32) {
+    current(|c| ColorUpdate::Constant([r, g, b, a]).issue(c, None))
+}
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     match n {
+        b"glLogicOp" => logic as _,
+        b"glBlendColor" | b"glBlendColorEXT" => color as _,
         b"glEnablei" => enable_i::<true> as _,
         b"glDisablei" => enable_i::<false> as _,
         b"glIsEnabledi" => enabled as _,
