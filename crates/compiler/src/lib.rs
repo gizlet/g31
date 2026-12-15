@@ -72,7 +72,7 @@ impl Expr {
         }
     }
 
-    fn sources(self) -> impl Iterator<Item = usize> {
+    fn sources(self) -> impl DoubleEndedIterator<Item = usize> {
         use Expr::*;
         let mut src = [0; 3];
         let n = match self {

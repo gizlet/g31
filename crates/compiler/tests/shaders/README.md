@@ -39,3 +39,11 @@ glslang -l flat.vert flat.frag
 
 The host tests inspect the emitted instructions and evaluate their ALU
 results. Rendering and interpolation still require a physical G31 device.
+
+The `mvp.vert` variant takes a column-major mat4 and links with
+`gradient.frag`. The reference check is `glslang -l mvp.vert gradient.frag`.
+Tests include asymmetric transforms, non-unit and negative W, zero,
+matrix composition and row-vector multiplication. Clip space is mapped to
+window XYZ and reciprocal W before the SNAP4 write. See the Mali conventions
+in [viewport lowering](https://github.com/chaotic-cx/mesa-mirror/blob/mesa-26.2.8/src/compiler/nir/nir_lower_viewport_transform.c)
+and [Bifrost model flags](https://github.com/chaotic-cx/mesa-mirror/blob/mesa-26.2.8/src/panfrost/compiler/bifrost/bi_quirks.h).

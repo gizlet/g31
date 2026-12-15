@@ -1,6 +1,6 @@
 //! Floating-point, nonindexed, single-target shader pairs. The vertex
 //! input is a vec2 position. Optional smooth interpolation uses one
-//! varying, packed to an f32 vec4. W must be statically +1. Unsupported
+//! varying, packed to an f32 vec4. Matrices are column-major. Unsupported
 //! constructs produce source-line diagnostics before a job is assembled.
 mod emit;
 pub use emit::{Program, Uniform, link};
@@ -31,14 +31,14 @@ impl Language {
 
 #[derive(Clone, Copy, Debug)]
 struct Value {
-    idx: [usize; 4],
+    idx: [usize; 16],
     len: usize,
 }
 
 impl Value {
     fn single(i: usize) -> Self {
         Self {
-            idx: [i; 4],
+            idx: [i; 16],
             len: 1,
         }
     }
@@ -121,6 +121,9 @@ impl<'a> Reader<'a> {
             ));
         }
         let decl = self.typed_name()?;
+        if (input || output) && decl.width == 16 {
+            return Err(error(line, "matrix stage interfaces are unsupported"));
+        }
         self.p.expect(";")?;
         if input {
             if (vertex && decl.width != 2) || self.input.replace(decl).is_some() {
@@ -147,7 +150,7 @@ impl<'a> Reader<'a> {
 
     fn leaf(&mut self, d: Decl<'a>, first: usize) -> Result<()> {
         let mut v = Value {
-            idx: [0; 4],
+            idx: [0; 16],
             len: d.width,
         };
         for lane in 0..v.len {
@@ -169,8 +172,11 @@ impl<'a> Reader<'a> {
             return Err(error(line, "expected explicit highp precision"));
         }
         let ty = self.p.take()?;
-        let width =
-            width(ty.text).ok_or(error(line, "expected a floating-point scalar or vector"))?;
+        let width = if ty.text == "mat4" {
+            16
+        } else {
+            width(ty.text).ok_or(error(line, "expected float, vector or mat4"))?
+        };
         let name = self.p.name()?;
         if self.names.len() >= 256
             || self.names.iter().any(|(s, _)| *s == name)
@@ -217,7 +223,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(",")?;
                 let z = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
-                if x.len != y.len || y.len != z.len {
+                if x.len > 4 || x.len != y.len || y.len != z.len {
                     return Err(error(t.line, "fma argument widths differ"));
                 }
                 let mut result = x;
@@ -255,7 +261,7 @@ impl<'a> Reader<'a> {
                 .into_iter()
                 .find(|set| sw.text.chars().all(|c| set.contains(c)));
             let alphabet = alphabet.ok_or(error(sw.line, "invalid swizzle"))?;
-            if sw.text.len() > 4 || lhs.len == 1 {
+            if sw.text.len() > 4 || lhs.len == 1 || lhs.len > 4 {
                 return Err(error(sw.line, "invalid swizzle size"));
             }
             let before = lhs;
@@ -280,6 +286,10 @@ impl<'a> Reader<'a> {
             }
             self.p.take()?;
             let rhs = self.expr(precedence + 1, depth + 1)?;
+            if op.text == "*" && matches!((lhs.len, rhs.len), (16, 4) | (4, 16) | (16, 16)) {
+                lhs = self.multiply(lhs, rhs, op.line)?;
+                continue;
+            }
             if lhs.len != rhs.len && lhs.len != 1 && rhs.len != 1 {
                 return Err(error(op.line, "incompatible vector widths"));
             }
@@ -298,10 +308,38 @@ impl<'a> Reader<'a> {
         Ok(lhs)
     }
 
+    /// A vec4 on the left is a row vector, on the right a column.
+    /// Emit individual products and sums with no implicit contraction.
+    fn multiply(&mut self, lhs: Value, rhs: Value, line: usize) -> Result<Value> {
+        let rows = if lhs.len == 16 { 4 } else { 1 };
+        let columns = if rhs.len == 16 { 4 } else { 1 };
+        let mut result = Value {
+            idx: [0; 16],
+            len: rows * columns,
+        };
+        for col in 0..columns {
+            for row in 0..rows {
+                let mut sum = None;
+                for k in 0..4 {
+                    let a = lhs.idx[rows * k + row];
+                    let b = rhs.idx[col * 4 + k];
+                    let term = self.p.push(Expr::FMul(a, b), line)?;
+                    sum = Some(if let Some(acc) = sum {
+                        self.p.push(Expr::FAdd(acc, term), line)?
+                    } else {
+                        term
+                    });
+                }
+                result.idx[col * rows + row] = sum.unwrap();
+            }
+        }
+        Ok(result)
+    }
+
     fn constructor(&mut self, n: usize, depth: usize, line: usize) -> Result<Value> {
         self.p.expect("(")?;
         let mut v = Value {
-            idx: [0; 4],
+            idx: [0; 16],
             len: 0,
         };
         loop {
@@ -309,6 +347,9 @@ impl<'a> Reader<'a> {
                 return Err(error(line, "extra constructor argument"));
             }
             let arg = self.expr(0, depth + 1)?;
+            if arg.len > 4 {
+                return Err(error(line, "matrix conversion unsupported"));
+            }
             let count = arg.len.min(n - v.len);
             v.idx[v.len..v.len + count].copy_from_slice(&arg.idx[..count]);
             v.len += count;
@@ -318,7 +359,7 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(")")?;
         if v.len == 1 {
-            v.idx = [v.idx[0]; 4];
+            v.idx = [v.idx[0]; 16];
             v.len = n;
         }
         if v.len != n {
@@ -361,7 +402,7 @@ impl<'a> Reader<'a> {
         let mut varying = None;
         while !self.p.eat("}") {
             let t = self.p.current();
-            if t.text == "highp" || width(t.text).is_some() {
+            if t.text == "highp" || t.text == "mat4" || width(t.text).is_some() {
                 let d = self.typed_name()?;
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
@@ -402,12 +443,6 @@ impl<'a> Reader<'a> {
             }
             if self.output.is_some() && varying.is_none() {
                 return Err(error(tail.line, "missing varying assignment"));
-            }
-            if self.p.nodes[main.idx[3]] != Expr::Literal(Type::F32, 1f32.to_bits()) {
-                return Err(error(
-                    self.p.lines[main.idx[3]],
-                    "position W must be a constant one",
-                ));
             }
         }
         Ok(Shader {

@@ -21,6 +21,9 @@ pub enum Alu {
     FSub(u8, u8),
     FMul(u8, u8),
     Fma(u8, u8, u8),
+    Reciprocal(u8),
+    FMin(u8, u8),
+    FMax(u8, u8),
 }
 
 const FMA_NOP: u32 = 0x701963;
@@ -85,6 +88,18 @@ fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
 pub fn alu(dst: u8, op: Alu, before_store: bool) -> Result<[u8; 16], Error> {
     use Alu::*;
     let (regs, fma, add) = match op {
+        Reciprocal(x) => {
+            let (regs, src) = ports(dst, &[x], true)?;
+            (regs, FMA_NOP, 0x66000 | src)
+        }
+        FMin(x, y) | FMax(x, y) => {
+            let (regs, src) = ports(dst, &[x, y], true)?;
+            (
+                regs,
+                FMA_NOP,
+                src | if matches!(op, FMin(..)) { 0x10000 } else { 0 },
+            )
+        }
         Uniform(word) => {
             if word >= MAX_INPUT_WORDS {
                 return Err(Error::InvalidUniform);

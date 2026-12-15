@@ -52,6 +52,22 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
                 assert_eq!((msg, sr), (9, 0));
                 output[0] = Some(r[..4].try_into().unwrap());
             }
+            opcode if opcode & !7 == 0x66000 || matches!(opcode & !63, 0 | 0x10000) => {
+                assert_eq!(fma, 0x701963);
+                let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
+                let x = r[ports[(opcode & 7) as usize] as usize];
+                let value = if opcode & !7 == 0x66000 {
+                    x.recip()
+                } else {
+                    let y = r[ports[((opcode >> 3) & 7) as usize] as usize];
+                    if opcode & 0x10000 == 0 {
+                        x.max(y)
+                    } else {
+                        x.min(y)
+                    }
+                };
+                r[((a >> 16) & 63) as usize] = value;
+            }
             0x3d964 => {
                 assert_eq!(msg, 0);
                 let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
@@ -208,7 +224,7 @@ fn diagnostic_lines_and_graphics_input_limits() {
         ("out vec4 tint", "out vec2 tint", 7),
         ("position * scale", "position * other", 6),
         ("position * scale", "position.zw", 6),
-        ("1.0);", "0.0);", 6),
+        ("1.0);", "1.0, 2.0);", 6),
         ("scale;", "position;", 3),
         ("position * scale", "position.xg", 6),
         ("position * scale", "position * vec3(2.0)", 6),
@@ -264,4 +280,90 @@ fn inactive_position_is_not_reflected_or_loaded() {
         model(code, &vs, [f32::NAN; 4])[0],
         Some([32., 32., 0.5, 1.])
     );
+}
+
+const MVP: &str = include_str!("shaders/mvp.vert");
+const M: [f32; 16] = [
+    2., 1., 0., 0., 0., 1., -1., 0., 0., 0., 1., 0., -0.25, 0.125, 0.25, 2.,
+];
+
+fn vertex_result(program: &Program, matrix: &[f32]) -> [f32; 4] {
+    let mut uniforms = matrix.to_vec();
+    uniforms.extend([1.; 4]);
+    let push = program.push(Stage::Vertex, [128, 64], &uniforms).unwrap();
+    let vertex = &program.code()[..program.fragment_entry()];
+    model(vertex, &push, [0.5, -0.25, 0., 1.])[0].unwrap()
+}
+
+#[test]
+fn column_major_mvp_and_perspective_transform() {
+    let p = pair(MVP, FS);
+    assert_eq!(p.uniforms()[0].components, 16);
+    assert_eq!(p.uniforms()[0].name, "mvp");
+    assert_eq!(p.uniforms()[1].word, 16);
+    // Independent dot products produce clip=(0.75, 0.375, 0.5, 2).
+    assert_eq!(vertex_result(&p, &M), [88., 38., 0.625, 0.5]);
+    let desktop = MVP.replace("300 es", "330 core");
+    let d = pair(&desktop, DFS);
+    assert_eq!(vertex_result(&d, &M), [88., 38., 0.625, 0.5]);
+    let mut flipped = M;
+    flipped[15] = -2.;
+    assert_eq!(vertex_result(&p, &flipped), [40., 26., 0.375, -0.5]);
+    let row = pair(
+        &MVP.replace(
+            "mvp * vec4(position, 0.0, 1.0)",
+            "vec4(position, 0.0, 1.0) * mvp",
+        ),
+        FS,
+    );
+    let transpose: [f32; 16] = std::array::from_fn(|i| M[(i % 4) * 4 + i / 4]);
+    assert_eq!(vertex_result(&row, &transpose), [88., 38., 0.625, 0.5]);
+}
+
+#[test]
+fn compose_mat4_without_changing_the_order_of_dots() {
+    let source = MVP
+        .replace("uniform mat4 mvp;", "uniform mat4 mvp; uniform mat4 model;")
+        .replace("mvp * vec4", "mvp * model * vec4");
+    let p = pair(&source, FS);
+    let mut data = M.to_vec();
+    data.extend([
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., -0.25, 0.125, 0., 1.,
+    ]);
+    // model space (0.25,-0.125,0,1), then clip (0.25,0.25,0.375,2).
+    assert_eq!(vertex_result(&p, &data), [72., 36., 0.59375, 0.5]);
+    let nested = pair(
+        &source.replace(
+            "mvp * model * vec4(position, 0.0, 1.0)",
+            "mvp * (model * vec4(position, 0.0, 1.0))",
+        ),
+        FS,
+    );
+    assert_eq!(vertex_result(&nested, &data), [72., 36., 0.59375, 0.5]);
+}
+
+#[test]
+fn bounded_reciprocal_and_matrix_validation() {
+    for (w, expected) in [
+        ("0.0", 32768f32),
+        ("-0.0", -32768f32),
+        ("0.000001", 32768f32),
+    ] {
+        let source = VS.replace(
+            "position * scale, 0.0, 1.0",
+            &format!("position * scale, 0.0, {w}"),
+        );
+        let p = pair(&source, FS);
+        let out = vertex_result(&p, &[0., 0.]);
+        assert_eq!(out, [64., 32., 0.5, expected]);
+    }
+    assert!(
+        compile_shader(
+            Stage::Vertex,
+            &MVP.replace("vec4(position, 0.0, 1.0)", "position")
+        )
+        .is_err()
+    );
+    assert!(compile_shader(Stage::Vertex, &MVP.replace("mvp * vec4", "mvp.x * vec4")).is_err());
+    assert!(compile_shader(Stage::Vertex, &MVP.replace("in vec2", "in mat4")).is_err());
 }

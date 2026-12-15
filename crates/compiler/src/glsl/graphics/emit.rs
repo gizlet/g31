@@ -6,6 +6,8 @@ use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
+    /// A scalar or vector occupies 1..=4 words. A column-major mat4
+    /// occupies 16 consecutive words and a single GL uniform location.
     pub components: u8,
     /// Uniform offset in the caller's packed f32 input slice.
     pub word: u8,
@@ -121,20 +123,26 @@ impl Emitter<'_> {
         let source = self.shader;
         let refs = &mut self.refs;
         refs.fill(0);
-        refs[root] = 1;
-        for i in (0..=root).rev() {
-            if refs[i] > 0 {
-                for s in source.nodes[i].sources() {
-                    refs[s] += 1;
-                }
+        // Order a bounded SSA DAG in postorder. Loading all matrix words
+        // in declaration order would exhaust scratch before the first dot.
+        let mut order = reserve(root + 1).map_err(|_| error(1, "out of memory"))?;
+        let mut pending = reserve(3 * root + 4).map_err(|_| error(1, "out of memory"))?;
+        pending.push((root, false));
+        while let Some((i, visited)) = pending.pop() {
+            if visited {
+                order.push(i);
+                continue;
             }
+            refs[i] += 1;
+            if refs[i] != 1 {
+                continue;
+            }
+            pending.push((i, true));
+            pending.extend(source.nodes[i].sources().rev().map(|s| (s, false)));
         }
         // Staging vector r0..3 and attribute r8..11 remain pinned.
         let mut free = 0xf0f0u16;
-        for i in 0..=root {
-            if self.refs[i] == 0 {
-                continue;
-            }
+        for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
             if let Expr::Input(_, slot @ 0..4) = e {
@@ -243,6 +251,33 @@ impl Emitter<'_> {
                     self.emit(Op::StoreVarying)?;
                 }
                 self.pack_vector(self.shader.main)?;
+                if self.shader.nodes[self.shader.main.idx[3]]
+                    != Expr::Literal(crate::Type::F32, 1f32.to_bits())
+                {
+                    // Mali position records contain (window.xyz, 1/W).
+                    // Limit reciprocal magnitudes before perspective divide
+                    // so even signed zero does not generate huge infinities.
+                    // G31 (v7) implements native FRCP.f32.
+                    self.emit(Op::Arithmetic {
+                        dst: 3,
+                        op: Alu::Reciprocal(3),
+                    })?;
+                    for (bound, op) in [(-32768f32, Alu::FMax(3, 4)), (32768f32, Alu::FMin(3, 4))] {
+                        if self.slots.len() >= 64 {
+                            return Err(error(1, "perspective constants exceed push limit"));
+                        }
+                        let word = self.slots.len() as u8;
+                        self.slots.push(Push::Literal(bound.to_bits()));
+                        self.emit(Op::Push { dst: 4, word })?;
+                        self.emit(Op::Arithmetic { dst: 3, op })?;
+                    }
+                    for axis in 0..3 {
+                        self.emit(Op::Arithmetic {
+                            dst: axis,
+                            op: Alu::FMul(axis, 3),
+                        })?;
+                    }
+                }
                 for axis in 0..3 {
                     self.emit(Op::Viewport(axis))?;
                 }
