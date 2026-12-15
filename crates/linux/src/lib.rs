@@ -19,6 +19,7 @@ pub use triangle::batch::BatchDraw;
 pub use triangle::input::{
     MAX_BATCH_DRAWS, indexed_pairs, indexed_positions, vertex_pairs, vertex_positions,
 };
+pub use triangle::pass::{ColorAttachment, ColorLoad, RectClear, RenderOp};
 pub use triangle::raster::{DepthStencil, RasterDraw, SampledImage};
 
 use std::{
