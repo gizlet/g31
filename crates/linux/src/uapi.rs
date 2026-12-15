@@ -59,6 +59,8 @@ pub const GET_CAP: Request<Capability> = Request::new(RW, DRM, 0x0c);
 pub const GET_PARAM: Request<Param> = Request::new(RW, DRM, 0x44);
 
 const WRITE: u32 = 1;
+layout!(PageFlip, 24, { crtc_id:u32, fb_id:u32, flags:u32, reserved:u32, user_data:u64 });
+pub const PAGE_FLIP: Request<PageFlip> = Request::new(RW, DRM, 0xb0);
 layout!(Handle, 8, { handle: u32, flags: u32 });
 layout!(CreateBo, 24, { size: u32, flags: u32, handle: u32, pad: u32, offset: u64 });
 layout!(MapBo, 16, { handle: u32, flags: u32, offset: u64 });
@@ -111,6 +113,8 @@ mod tests {
     #[test]
     fn linux_lp64_commands() {
         assert_eq!(VERSION.0, 0xc0406400);
+        assert_eq!(PAGE_FLIP.0, 0xc01864b0);
+        assert_eq!(offset_of!(PageFlip, user_data), 16);
         assert_eq!(GET_CAP.0, 0xc010640c);
         assert_eq!(CLOSE.0, 0x40086409);
         assert_eq!(PRIME_EXPORT.0, 0xc00c642d);
