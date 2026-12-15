@@ -157,6 +157,15 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.submit_batch(draws, dst, inputs).map(|s| s.finish)
+    }
+
+    fn submit_batch(
+        &self,
+        draws: &[BatchDraw<'_>],
+        dst: &Buffer,
+        inputs: &[&Fence],
+    ) -> io::Result<super::Submitted> {
         let plan = Plan::new(draws)?;
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < plan.output_bytes {
             return Err(invalid("invalid triangle destination"));
@@ -183,13 +192,112 @@ impl Device {
         fragment.write(0, &image.fragment)?;
         code.write(0, &plan.code)?;
         let ready = self.submit(&vt, &[&geometry, &code, &heap], inputs, Stage::VertexTiler)?;
-        self.submit(
+        let finish = self.submit(
             &fs,
             &[&geometry, &fragment, &code, &heap, dst],
             &[&ready],
             Stage::Fragment,
-        )
+        )?;
+        Ok(super::Submitted {
+            geometry,
+            fragment,
+            finish,
+        })
     }
+
+    /// Run the same two opaque draws in both orders. Return the number
+    /// of shared pixel centers. An extra clear, overwritten push words or
+    /// missing dependency must be visible in at least one of the images.
+    pub fn probe_overlap(&self, timeout: std::time::Duration) -> io::Result<u32> {
+        let vs = super::compile_shader(
+            ShaderStage::Vertex,
+            include_str!("../../../compiler/tests/shaders/flat.vert"),
+        )
+        .map_err(io::Error::other)?;
+        let fs = super::compile_shader(
+            ShaderStage::Fragment,
+            include_str!("../../../compiler/tests/shaders/flat.frag"),
+        )
+        .map_err(io::Error::other)?;
+        let program = super::link(&vs, &fs).map_err(io::Error::other)?;
+        let red = BatchDraw {
+            program: &program,
+            triangle: super::INPUT,
+            uniforms: &[0., 0., 2., 0., 0., 1.],
+        };
+        let green = BatchDraw {
+            program: &program,
+            uniforms: &[0., 0., 0., 2., 0., 1.],
+            triangle: Triangle {
+                points: [[0.75, -0.25], [-0.75, -0.25], [0.75, 0.75]],
+                ..super::INPUT
+            },
+        };
+        let start = std::time::Instant::now();
+        let dst = self.allocate(64 * 64 * 4 + 64, MemoryKind::Data)?;
+        let mut pixels = [0u8; 64 * 64 * 4 + 64];
+        let mut shared = 0;
+        for reverse in [false, true] {
+            let draws = if reverse { [green, red] } else { [red, green] };
+            pixels.fill(0x73);
+            dst.write(0, &pixels)?;
+            let batch = self.submit_batch(&draws, &dst, &[])?;
+            batch.finish.wait(timeout.saturating_sub(start.elapsed()))?;
+            super::probe::completed(&batch.fragment)?;
+            let mut headers = [0u8; 32];
+            for i in 0..2 {
+                for job in [0, triangle::TILER_JOB] {
+                    batch
+                        .geometry
+                        .read((i * GEOMETRY_BYTES + job) as u64, &mut headers)?;
+                    if g31_bifrost::JobHeader::decode(&headers)
+                        .map_err(io::Error::other)?
+                        .exception_status
+                        != 1
+                    {
+                        return Err(invalid("overlapping triangle job failed"));
+                    }
+                }
+            }
+            dst.read(0, &mut pixels)?;
+            if pixels[64 * 64 * 4..] != [0x73; 64] {
+                return Err(invalid("batch readback overrun"));
+            }
+            shared = check_overlap(&pixels[..64 * 64 * 4], reverse)?;
+        }
+        Ok(shared)
+    }
+}
+
+fn check_overlap(bytes: &[u8], reverse: bool) -> io::Result<u32> {
+    if bytes.len() != 64 * 64 * 4 {
+        return Err(invalid("wrong overlap image size"));
+    }
+    let mut count = [0u32; 4];
+    for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let x = i % 64;
+        let y = i / 64;
+        // Integer half-pixel edge tests for the two non-axis edges.
+        let red = x >= 8 && y >= 8 && 2 * (2 * x + 1) + 3 * (2 * y + 1) < 272;
+        let green = x < 56 && y >= 24 && 2 * (111 - 2 * x) + 3 * (2 * y - 47) < 192;
+        count[usize::from(red) + 2 * usize::from(green)] += 1;
+        let expected = if red && (!green || reverse) {
+            [255, 0, 0, 255]
+        } else if green {
+            [0, 255, 0, 255]
+        } else {
+            super::INPUT.clear
+        };
+        if *pixel != expected {
+            return Err(io::Error::other(format!(
+                "ordered draw pixel ({x},{y}) got {pixel:?}, expected {expected:?}"
+            )));
+        }
+    }
+    if count != [2656, 672, 672, 96] {
+        return Err(invalid("invalid reference areas"));
+    }
+    Ok(count[3])
 }
 
 #[cfg(test)]
@@ -222,6 +330,38 @@ mod tests {
             reservation: i as u64 + 1,
             bda: false,
         })
+    }
+
+    #[test]
+    fn both_orders_have_distinct_known_overlap_results() {
+        for reverse in [false, true] {
+            let mut image = [INPUT.clear; 4096];
+            // Independent construction from the two right triangles'
+            // normalized leg distances.
+            for green in [reverse, !reverse] {
+                for y in 0..64 {
+                    for x in 0..64 {
+                        let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+                        let (dx, dy) = if green {
+                            (56. - u, v - 24.)
+                        } else {
+                            (u - 8., v - 8.)
+                        };
+                        if dx > 0. && dy > 0. && dx / 48. + dy / 32. < 1. {
+                            image[y * 64 + x] = if green {
+                                [0, 255, 0, 255]
+                            } else {
+                                [255, 0, 0, 255]
+                            };
+                        }
+                    }
+                }
+            }
+            assert_eq!(check_overlap(image.as_flattened(), reverse).unwrap(), 96);
+            assert!(check_overlap(image.as_flattened(), !reverse).is_err());
+            image[9 * 64 + 9] = INPUT.clear;
+            assert!(check_overlap(image.as_flattened(), reverse).is_err());
+        }
     }
 
     #[test]
