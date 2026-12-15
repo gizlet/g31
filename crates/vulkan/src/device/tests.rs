@@ -8,6 +8,8 @@ mod address;
 mod address_reference;
 #[cfg(target_os = "linux")]
 mod ballots;
+#[cfg(target_os = "linux")]
+mod compute_cases;
 mod draw;
 mod image_board;
 #[cfg(target_os = "linux")]

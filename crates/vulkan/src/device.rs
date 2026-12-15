@@ -11,6 +11,7 @@ use std::{
 };
 
 pub(crate) mod address;
+mod arithmetic;
 mod ballot;
 mod binding;
 pub(super) mod cache;
@@ -206,6 +207,7 @@ struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
     addresses: Option<Arc<address::Space>>,
+    arithmetic: arithmetic::Enabled,
     ballot_mask: u32,
     size_control: bool,
     full_subgroups: bool,
@@ -305,6 +307,7 @@ impl Logical {
             sampled,
             private: private::State::default(),
             addresses: None,
+            arithmetic: arithmetic::Enabled::default(),
             ballot_mask: 0,
             size_control: false,
             full_subgroups: false,
@@ -423,6 +426,12 @@ pub(super) unsafe extern "system" fn open(
                     .ok_or(UNSUPPORTED)?,
             );
         }
+        logical.arithmetic = arithmetic::Enabled {
+            standard_layout: enabled.standard_layout,
+            dot: enabled.dot_product,
+            int8: enabled.int8,
+            int16: enabled.int16,
+        };
         logical.ballot_mask = ballot::enabled(enabled);
         logical.size_control = enabled.size_control;
         logical.full_subgroups = enabled.full_subgroups;

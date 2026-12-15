@@ -1,0 +1,244 @@
+use super::*;
+
+pub(super) struct Runner<'a> {
+    d: &'a ash::Device,
+    schema: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    descriptors: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    pipeline: vk::Pipeline,
+    pub output: Storage<'a>,
+}
+impl<'a> Runner<'a> {
+    pub fn new(target: Target<'a>, input: Input, bytes: u64) -> Self {
+        let d = target.device;
+        let offset = 68u64.next_multiple_of(target.storage_align);
+        let output = Storage::new(d, target.coherent, offset, bytes, Usage::STORAGE_BUFFER);
+        let binding = |id, ty, n| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(id)
+                .descriptor_type(ty)
+                .descriptor_count(n)
+                .stage_flags(Stages::COMPUTE)
+        };
+        let size = |ty, n| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n);
+        let mut bindings = vec![binding(0, Descriptor::STORAGE_BUFFER, 1)];
+        let mut sizes = vec![size(Descriptor::STORAGE_BUFFER, 1)];
+        if let Some((ty, n)) = input.binding() {
+            if input == Input::Inline {
+                // Preserve binding numbers without sparse inline gaps on
+                // older Lavapipe. These entries allocate zero descriptors.
+                bindings.extend([1, 2].map(|i| binding(i, Descriptor::UNIFORM_BUFFER, 0)));
+            }
+            bindings.push(binding(3, ty, n));
+            sizes.push(size(ty, n));
+        }
+        // SAFETY: the fixture owns all handles until the last fence retires.
+        unsafe {
+            let schema = d
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .unwrap();
+            let mut inline = vk::DescriptorPoolInlineUniformBlockCreateInfo::default()
+                .max_inline_uniform_block_bindings(1);
+            let desc = vk::DescriptorPoolCreateInfo::default()
+                .pool_sizes(&sizes)
+                .max_sets(1);
+            let desc = if input == Input::Inline {
+                desc.push_next(&mut inline)
+            } else {
+                desc
+            };
+            let descriptors = d.create_descriptor_pool(&desc, None).unwrap();
+            let layouts = [schema];
+            let set = d
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(descriptors)
+                        .set_layouts(&layouts),
+                )
+                .unwrap()[0];
+            let range;
+            let layout = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            let layout = if let Input::Push(n) = input {
+                range = [vk::PushConstantRange::default()
+                    .size(n)
+                    .stage_flags(Stages::COMPUTE)];
+                layout.push_constant_ranges(&range)
+            } else {
+                layout
+            };
+            let layout = d.create_pipeline_layout(&layout, None).unwrap();
+            let view = [vk::DescriptorBufferInfo::default()
+                .buffer(output.buffer)
+                .offset(offset)
+                .range(bytes)];
+            d.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .descriptor_type(Descriptor::STORAGE_BUFFER)
+                    .buffer_info(&view)],
+                &[],
+            );
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
+                .unwrap();
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+            let fence = d.create_fence(&Default::default(), None).unwrap();
+            Self {
+                d,
+                schema,
+                layout,
+                descriptors,
+                set,
+                pool,
+                cmd,
+                fence,
+                pipeline: vk::Pipeline::null(),
+                output,
+            }
+        }
+    }
+    pub fn uniform(&self, input: Input, buffer: vk::Buffer, offset: u64) {
+        let view = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(offset)
+            .range(128)];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(3)
+            .descriptor_type(input.binding().unwrap().0)
+            .buffer_info(&view);
+        unsafe { self.d.update_descriptor_sets(&[write], &[]) };
+    }
+    pub fn inline(&self, at: u32, data: &[u8]) {
+        let mut block = vk::WriteDescriptorSetInlineUniformBlock::default().data(data);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(3)
+            .dst_array_element(at)
+            .descriptor_type(Descriptor::INLINE_UNIFORM_BLOCK)
+            .descriptor_count(data.len() as u32)
+            .push_next(&mut block);
+        unsafe { self.d.update_descriptor_sets(&[write], &[]) };
+    }
+    pub fn compile(&mut self, code: &[u8], local: Option<u32>) {
+        let words: Vec<_> = code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        let data = local.unwrap_or_default().to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry::default().constant_id(5).size(4)];
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&data);
+        unsafe {
+            let module = self
+                .d
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+                .unwrap();
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(Stages::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let stage = if local.is_some() {
+                stage.specialization_info(&spec)
+            } else {
+                stage
+            };
+            let create = vk::ComputePipelineCreateInfo::default()
+                .layout(self.layout)
+                .stage(stage);
+            let result =
+                self.d
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[create], None);
+            self.d.destroy_shader_module(module, None);
+            let next = result.unwrap_or_else(|(_, e)| {
+                panic!(
+                    "shader {} bytes, local={local:?} failed with {e:?}",
+                    code.len()
+                )
+            })[0];
+            self.d.destroy_pipeline(self.pipeline, None);
+            self.pipeline = next;
+        }
+    }
+    pub fn record(&self, groups: u32, offsets: &[u32], push: &[u32]) {
+        let (d, cmd) = (self.d, self.cmd);
+        let point = vk::PipelineBindPoint::COMPUTE;
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            d.begin_command_buffer(cmd, &Default::default()).unwrap();
+            d.cmd_bind_descriptor_sets(cmd, point, self.layout, 0, &[self.set], offsets);
+            d.cmd_bind_pipeline(cmd, point, self.pipeline);
+            if !push.is_empty() {
+                let mut bytes: Vec<_> = push.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                d.cmd_push_constants(cmd, self.layout, Stages::COMPUTE, 0, &bytes);
+                bytes.fill(0xcc);
+                std::hint::black_box(bytes);
+            }
+            d.cmd_dispatch(cmd, groups, 1, 1);
+            let visible = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &visible,
+                &[],
+                &[],
+            );
+            d.end_command_buffer(cmd).unwrap();
+        }
+    }
+    pub fn submit(&self) {
+        self.output.initialize(&[]);
+        let d = self.d;
+        unsafe {
+            let queue = d.get_device_queue(0, 0);
+            let cmds = [self.cmd];
+            d.queue_submit(
+                queue,
+                &[vk::SubmitInfo::default().command_buffers(&cmds)],
+                self.fence,
+            )
+            .unwrap();
+            d.wait_for_fences(&[self.fence], true, 5_000_000_000)
+                .unwrap();
+            d.reset_fences(&[self.fence]).unwrap();
+        }
+    }
+}
+impl Drop for Runner<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.d.destroy_fence(self.fence, None);
+            self.d.destroy_command_pool(self.pool, None);
+            self.d.destroy_pipeline(self.pipeline, None);
+            self.d.destroy_pipeline_layout(self.layout, None);
+            self.d.destroy_descriptor_pool(self.descriptors, None);
+            self.d.destroy_descriptor_set_layout(self.schema, None);
+        }
+    }
+}

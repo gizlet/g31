@@ -23,6 +23,8 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) standard_layout: bool,
+    pub(super) dot_product: bool,
     pub(super) dynamic_id: bool,
     pub(super) extended_types: bool,
     pub(super) int8: bool,
@@ -52,6 +54,8 @@ pub(super) struct Enabled {
 impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
+            "uniformBufferStandardLayout" => Some(&mut self.standard_layout),
+            "shaderIntegerDotProduct" => Some(&mut self.dot_product),
             "subgroupBroadcastDynamicId" => Some(&mut self.dynamic_id),
             "shaderSubgroupExtendedTypes" => Some(&mut self.extended_types),
             "shaderInt8" => Some(&mut self.int8),
@@ -248,6 +252,8 @@ mod tests {
                     data.payload[i] = vk::TRUE;
                     let mut expected = Enabled::default();
                     match *field {
+                        "uniformBufferStandardLayout" => expected.standard_layout = true,
+                        "shaderIntegerDotProduct" => expected.dot_product = true,
                         "subgroupBroadcastDynamicId" => expected.dynamic_id = true,
                         "shaderSubgroupExtendedTypes" => expected.extended_types = true,
                         "shaderInt8" => expected.int8 = true,

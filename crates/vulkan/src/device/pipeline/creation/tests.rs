@@ -21,6 +21,25 @@ pub(in crate::device) fn configured(
             Some(address::Space::new(logical.queue.backend.render.as_ref().unwrap()).unwrap());
     })
 }
+pub(in crate::device) fn arithmetic_host(
+    standard_layout: bool,
+    dot: bool,
+    int8: bool,
+    int16: bool,
+    maintenance4: bool,
+) -> ash::Device {
+    fixture(true, maintenance4, |d, _| {
+        d.arithmetic = arithmetic::Enabled {
+            standard_layout,
+            dot,
+            int8,
+            int16,
+        };
+        d.inline = true;
+        d.size_control = true;
+        d.full_subgroups = true;
+    })
+}
 pub(in crate::device) fn ballot_host(mask: u32) -> ash::Device {
     fixture(true, mask & g31_abi::BALLOT_MAINTENANCE4 != 0, |d, _| {
         d.ballot_mask = mask;

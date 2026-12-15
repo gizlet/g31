@@ -49,6 +49,8 @@ pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
 #[derive(Clone, Copy)]
 pub(super) enum Profile {
     Standard,
+    CompactUniform,
+    Dot(g31_abi::DotInfo),
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
     Subgroup(g31_abi::SubgroupInfo),
@@ -74,6 +76,9 @@ impl Drop for Executable {
 #[derive(Clone, Copy)]
 struct Compiler {
     compute: &'static g31_abi::Compute,
+    layout: Option<&'static g31_abi::ComputeLayout>,
+    dots: Option<&'static g31_abi::ComputeDot>,
+    arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
     address: Option<&'static g31_abi::ComputeAddress>,
     ballots: Option<&'static g31_abi::ComputeBallot>,
@@ -84,9 +89,32 @@ struct Compiler {
     maintenance4: bool,
 }
 impl Compiler {
+    fn check(self, profile: Profile) -> Result {
+        match profile {
+            Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
+            Profile::Dot(info) => self
+                .arithmetic
+                .dot_bytes(info, self.maintenance4)
+                .map(|_| ()),
+            _ => Ok(()),
+        }
+    }
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            layout: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_layout() }),
+            dots: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_dot() }),
+            arithmetic: d.arithmetic,
             ballot_mask: d.ballot_mask,
             ballots: d
                 .queue
@@ -145,6 +173,9 @@ impl Stage {
 
 #[derive(Default, PartialEq, Eq)]
 struct Requirements {
+    dot: bool,
+    byte_vectors: bool,
+    short_vectors: bool,
     physical: bool,
     vulkan: bool,
     device: bool,
@@ -166,6 +197,9 @@ impl Requirements {
                 break;
             }
             match (word & 0xffff, &code[1..n]) {
+                (17, [6016..=6019]) => req.dot = true,
+                (17, [39]) => req.byte_vectors = true,
+                (17, [22]) => req.short_vectors = true,
                 (17, [61]) => req.subgroup = true, // GroupNonUniform
                 (17, [64]) if req.ballot.is_none() => {
                     // GroupNonUniformBallot
@@ -193,6 +227,11 @@ impl Requirements {
 
     fn supported(&self, device: Compiler) -> bool {
         (device.maintenance4 || !self.local_size_id)
+            && (!self.dot
+                || device.dots.is_some()
+                    && device.arithmetic.dot
+                    && (!self.byte_vectors || device.arithmetic.int8)
+                    && (!self.short_vectors || device.arithmetic.int16))
             && (device.address.is_some() || !self.physical)
             && (device.subgroups.is_some() || !self.subgroup)
             && self
@@ -242,7 +281,9 @@ impl Key {
         match &*self.0 {
             Input::Compute(s, _) => s.requirements.supported(device),
             Input::Graphics(v, f) => {
-                !v.requirements.subgroup
+                !v.requirements.dot
+                    && !f.requirements.dot
+                    && !v.requirements.subgroup
                     && !f.requirements.subgroup
                     && v.requirements.supported(device)
                     && f.requirements.supported(device)
@@ -255,6 +296,23 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.requirements.dot => {
+                    let ops = device.dots.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::DotInfo::default();
+                    let raw = (ops.compile_dot)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        profile: Profile::Dot(info),
+                        raw,
+                        destroy: ops.destroy_dot,
+                    }
+                }
                 Input::Compute(s, specs) if s.requirements.ballot.is_some() => {
                     let ops = device.ballots.ok_or(UNSUPPORTED)?;
                     let mut info = g31_abi::BallotInfo::default();
@@ -335,6 +393,31 @@ impl Key {
                         destroy: ops.destroy_address,
                     }
                 }
+                Input::Compute(s, specs) if device.layout.is_some() => {
+                    let ops = device.layout.unwrap();
+                    let mut compact = 0;
+                    let raw = (ops.compile_layout)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut compact,
+                    );
+                    let program = Executable {
+                        profile: if compact == 0 {
+                            Profile::Standard
+                        } else {
+                            Profile::CompactUniform
+                        },
+                        raw,
+                        destroy: device.compute.destroy,
+                    };
+                    if compact > 1 {
+                        return Err(INVALID);
+                    }
+                    program
+                }
                 Input::Compute(s, specs) => {
                     let ops = device.compute;
                     Executable {
@@ -373,6 +456,10 @@ impl Key {
                 UNSUPPORTED
             });
         }
+        // Some layouts can only be classified after the compiler has
+        // validated the entire declared type graph. Never cache a token
+        // requiring a feature disabled on the receiving logical device.
+        device.check(program.profile)?;
         Ok(Arc::new(program))
     }
 }
@@ -486,6 +573,7 @@ pub(super) fn obtain(
     let fail = flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
     let store = cache.map_or_else(|| logical.programs.store(), |c| &c.entries);
     let (program, hit) = store.lookup(key.clone(), fail, || key.build(compiler))?;
+    compiler.check(program.profile)?;
     Ok((program, hit && cache.is_some()))
 }
 
@@ -534,9 +622,13 @@ unsafe extern "system" fn create_cache(
                         if !k.supported(compiler) {
                             continue;
                         }
-                        let Ok(p) = k.build(compiler) else {
-                            *table = Entries::default();
-                            break;
+                        let p = match k.build(compiler) {
+                            Ok(p) => p,
+                            Err(UNSUPPORTED) if matches!(&*k.0, Input::Compute(..)) => continue,
+                            Err(_) => {
+                                *table = Entries::default();
+                                break;
+                            }
                         };
                         table.insert(k, p)?;
                     }

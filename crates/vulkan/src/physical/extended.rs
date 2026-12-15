@@ -132,6 +132,11 @@ unsafe extern "system" fn properties2(
                         max_descriptor_set_update_after_bind_inline_uniform_blocks = 4
                     )
                 }
+                // v7 uses scalar expansion. Clear all acceleration flags,
+                // even if the caller left nonzero values in the structure.
+                vk::StructureType::PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES => {
+                    set!(PhysicalDeviceShaderIntegerDotProductProperties)
+                }
                 vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => set!(
                     PhysicalDeviceMaintenance4Properties,
                     max_buffer_size = limit

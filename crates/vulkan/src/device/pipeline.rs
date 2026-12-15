@@ -10,8 +10,12 @@ use super::{
 mod ballot_tests;
 pub(super) mod creation;
 #[cfg(test)]
+mod dot_tests;
+#[cfg(test)]
 mod indexed;
 mod interface;
+#[cfg(test)]
+mod layout_tests;
 pub(super) mod specializations;
 #[cfg(test)]
 mod subgroup_tests;
@@ -124,7 +128,8 @@ impl Kernel {
                     cache::Profile::Visibility(_) => 16,
                     cache::Profile::Subgroup(_) => g31_abi::SUBGROUP_STRIDE,
                     cache::Profile::Ballot(info) => u64::from(info.stride),
-                    cache::Profile::Standard => 4,
+                    cache::Profile::Standard | cache::Profile::CompactUniform => 4,
+                    cache::Profile::Dot(_) => g31_abi::DOT_STRIDE,
                     cache::Profile::Address(_) => return Err(Error::InvalidRange),
                 };
                 Ok(u64::from(x) * u64::from(self.local_x) * stride)
@@ -258,7 +263,19 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if matches!(self.kernel.program.profile, cache::Profile::Ballot(_)) {
+            if matches!(self.kernel.program.profile, cache::Profile::Dot(_)) {
+                let ops = render.api.compute_dot().ok_or(Error::DeviceLost)?;
+                (ops.submit_dot)(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if matches!(self.kernel.program.profile, cache::Profile::Ballot(_)) {
                 let ops = render.api.compute_ballot().ok_or(Error::DeviceLost)?;
                 (ops.submit_ballot)(
                     render.device,
@@ -452,6 +469,13 @@ unsafe fn compile(
         )?));
     }
     let storage = match program.profile {
+        cache::Profile::Dot(info) => {
+            let size = request
+                .logical
+                .arithmetic
+                .dot_bytes(info, request.logical.maintenance4)?;
+            Some((info.local_x, info.set, info.binding, size))
+        }
         cache::Profile::Ballot(info) => {
             ballot::validate(request.logical, info)?;
             Some((

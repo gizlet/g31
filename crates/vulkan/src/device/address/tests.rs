@@ -174,7 +174,9 @@ fn device(enabled: bool, trace: Trace) -> ash::Device {
             core().header.features
                 & !(g31_abi::COMPUTE_VISIBILITY
                     | g31_abi::COMPUTE_SUBGROUP
-                    | g31_abi::COMPUTE_BALLOT),
+                    | g31_abi::COMPUTE_BALLOT
+                    | g31_abi::COMPUTE_LAYOUT
+                    | g31_abi::COMPUTE_DOT),
         ),
         close,
         fence_status: poll,
