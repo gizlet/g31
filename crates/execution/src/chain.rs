@@ -246,6 +246,86 @@ impl Chain {
             .push((target, Some(encoded_va)));
     }
 
+    /// v7 BLEND shader descriptors carry two truncated pointers (Return
+    /// Value in word 2, PC in word 3). Both inherit the high 32 bits of
+    /// the fragment PC. The return offset, if present, points into that
+    /// fragment's executable body, never its trailing prefetch padding.
+    ///
+    /// This backend appends blend programs to the same executable BO as
+    /// the linked shaders. All ranges include the full prefetch window.
+    pub fn blend_shader(
+        &mut self,
+        renderer: Address,
+        code: Mapping,
+        fragment: Address,
+        blend: Address,
+        return_offset: Option<u64>,
+        descriptor: u64,
+    ) -> Result<(), Error> {
+        const CLAUSE: u64 = 16;
+        const PREFETCH: u64 = 112;
+        if fragment.bo != code.bo() || blend.bo != code.bo() {
+            return Err(Error::StaleObject);
+        }
+        if renderer.bo.file != code.file {
+            return Err(Error::ForeignFile);
+        }
+        if !(80..=192).contains(&renderer.bytes)
+            || !renderer.bytes.is_multiple_of(16)
+            || renderer.bo == code.bo()
+        {
+            return Err(Error::InvalidRange);
+        }
+        for span in [fragment, blend] {
+            if !span.offset.is_multiple_of(CLAUSE) || !span.bytes.is_multiple_of(CLAUSE) {
+                return Err(Error::InvalidAlignment);
+            }
+            if span.bytes < CLAUSE + PREFETCH {
+                return Err(Error::InvalidRange);
+            }
+        }
+        let fs = code.executable(fragment.offset, fragment.bytes)?;
+        let shader = code.executable(blend.offset, blend.bytes)?;
+        let end = fragment.offset + fragment.bytes;
+        if blend.offset < end || fs >> 32 != shader >> 32 {
+            return Err(Error::InvalidRange);
+        }
+        // Reject all reserved bits, including a different blend mode. No
+        // masking of an invalid pointer into a valid suballocation.
+        if descriptor & 0xf_0000_0007 != 0 {
+            return Err(Error::InvalidAlignment);
+        }
+        let high = fs & !u64::from(u32::MAX);
+        let pc = high | (descriptor >> 32);
+        let ret = descriptor & u64::from(u32::MAX);
+        if pc != shader {
+            return Err(Error::UncoveredAddress);
+        }
+        let continuation = if let Some(off) = return_offset {
+            if !off.is_multiple_of(CLAUSE) {
+                return Err(Error::InvalidAlignment);
+            }
+            if off <= fragment.offset || off > end - PREFETCH - CLAUSE {
+                return Err(Error::InvalidRange);
+            }
+            let va = code.executable(off, end - off)?;
+            if ret == 0 || high | ret != va {
+                return Err(Error::UncoveredAddress);
+            }
+            Some((Address::new(code.bo(), off, end - off), va))
+        } else {
+            if ret != 0 {
+                return Err(Error::UncoveredAddress);
+            }
+            None
+        };
+        self.reference(renderer, blend, pc);
+        if let Some((target, va)) = continuation {
+            self.reference(renderer, target, va);
+        }
+        Ok(())
+    }
+
     /// Register one of the legal targets of a GPU-generated address.
     pub fn indirect(&mut self, source: Address, target: Address) {
         self.edges.entry(source).or_default().push((target, None));

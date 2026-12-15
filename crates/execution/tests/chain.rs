@@ -60,6 +60,97 @@ fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
 }
 
 #[test]
+fn blend_pc_and_return_cover_the_exact_fragment_tail_and_blend_executable() {
+    let code = Mapping {
+        gpu_va: (1 << 32) - 4096,
+        ..mapping(7)
+    };
+    let mut space = AddressSpace::new(code.file);
+    let shader = space.insert(code).unwrap();
+    let rsd = Address::new(space.insert(mapping(1)).unwrap(), 512, 192);
+    let fs = Address::new(shader, 256, 176);
+    let blend = Address::new(shader, 4096 - 128, 128);
+    let pc = code.gpu_va + blend.offset;
+    let ret = fs.offset + 48;
+    let packed = pc << 32 | (code.gpu_va + ret);
+    for (tail, words) in [(Some(ret), packed), (None, pc << 32)] {
+        let mut chain = Chain::new(rsd);
+        chain
+            .blend_shader(rsd, code, fs, blend, tail, words)
+            .unwrap();
+        assert_eq!(space.check(&chain).unwrap().handles(), [1, 7]);
+    }
+    let check = |bo, fragment, program, tail, words| {
+        let mut chain = Chain::new(rsd);
+        let result = chain.blend_shader(rsd, bo, fragment, program, tail, words);
+        if result.is_err() {
+            // Validation is atomic. A bad return cannot leave an extra edge.
+            assert_eq!(space.check(&chain).unwrap().handles(), [1]);
+        }
+        result
+    };
+    for bad in [1, 4, 8, 16, 1 << 32, 8 << 32, 16 << 32, 1 << 63] {
+        assert!(check(code, fs, blend, Some(ret), packed ^ bad).is_err());
+    }
+    for off in [
+        fs.offset - 16,
+        fs.offset,
+        ret + 8,
+        ret + 16,
+        fs.offset + fs.bytes,
+        blend.offset,
+    ] {
+        assert!(check(code, fs, blend, Some(off), pc << 32 | (code.gpu_va + off)).is_err());
+    }
+    assert!(check(code, fs, blend, None, packed).is_err());
+    assert!(check(code, fs, blend, Some(ret), pc << 32).is_err());
+    for shader in [
+        Address {
+            offset: fs.offset,
+            ..blend
+        },
+        Address {
+            bytes: 112,
+            ..blend
+        },
+        Address {
+            bytes: 144,
+            ..blend
+        },
+        Address {
+            offset: blend.offset + 8,
+            ..blend
+        },
+        Address {
+            bo: mapping(8).bo(),
+            ..blend
+        },
+    ] {
+        assert!(check(code, fs, shader, Some(ret), packed).is_err());
+    }
+    for bad in [
+        Mapping {
+            gpu_va: code.gpu_va + (1 << 32),
+            ..code
+        },
+        Mapping {
+            generation: 13,
+            ..code
+        },
+        Mapping {
+            gpu_va: code.gpu_va + 16,
+            ..code
+        },
+        Mapping {
+            size: 1 << 24,
+            ..code
+        },
+    ] {
+        assert!(check(bad, fs, blend, Some(ret), packed).is_err());
+    }
+}
+
+#[test]
 fn stale_handle_domain_generation_and_relocation_rejected() {
     let mut space = AddressSpace::new(4);
     let key = space.insert(mapping(1)).unwrap();
