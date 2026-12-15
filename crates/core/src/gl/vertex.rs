@@ -1008,8 +1008,17 @@ pub(super) fn flush_target(
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    let Some(job) = current(|c| submit_bound(c, device, colors, depth, flip_y).map(Some)) else {
-        return -1;
+    let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y)))) {
+        Some(Ok(job)) => job,
+        Some(Err(error)) => {
+            super::dispatch::record_error(error);
+            return if error == OUT_OF_MEMORY {
+                g31_abi::NO_MEMORY
+            } else {
+                g31_abi::INVALID_LAYOUT
+            };
+        }
+        None => return g31_abi::INVALID_LAYOUT,
     };
     // The public API releases the binding lock before the terminal wait.
     job.wait(depth, || {

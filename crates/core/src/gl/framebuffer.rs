@@ -506,21 +506,46 @@ extern "C" fn flush() -> i32 {
     if !bound(false) || !vertex::pending() {
         return 0;
     }
-    let Some((device, out)) = current(|c| c.frames.resolve(vertex::written_slots(c)).map(Some))
-    else {
-        return g31_abi::INVALID_LAYOUT;
-    };
-    vertex::flush_target(&device, &out.colors, out.depth.as_ref(), false)
+    let resolved = current(|c| {
+        let output = if vertex::lost(c) {
+            Err(0x507)
+        } else {
+            c.frames.resolve(vertex::written_slots(c))
+        };
+        Ok(Some(output))
+    });
+    match resolved {
+        Some(Ok((device, out))) => {
+            vertex::flush_target(&device, &out.colors, out.depth.as_ref(), false)
+        }
+        Some(Err(error)) => {
+            super::dispatch::record_error(error);
+            match error {
+                0x507 => -1,
+                OUT_OF_MEMORY => g31_abi::NO_MEMORY,
+                _ => g31_abi::INVALID_LAYOUT,
+            }
+        }
+        None => g31_abi::INVALID_LAYOUT,
+    }
+}
+fn flush_result(status: i32) -> Result<()> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(0x507),
+        g31_abi::NO_MEMORY => Err(OUT_OF_MEMORY),
+        _ => Err(INVALID_OPERATION),
+    }
 }
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
         return true;
     }
-    if flush() == 0 {
-        return true;
+    if let Err(e) = flush_result(flush()) {
+        super::dispatch::record_error(e);
+        return false;
     }
-    super::dispatch::record_error(INVALID_OPERATION);
-    false
+    true
 }
 
 /// A texture upload from a display list can change the attachment after
@@ -542,12 +567,17 @@ pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<
     flush_current(c)
 }
 fn flush_current(c: &mut Binding) -> Result<()> {
-    let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
-    match vertex::flush_bound(c, &device, &out.colors, out.depth.as_ref(), false) {
-        0 => Ok(()),
-        g31_abi::NO_MEMORY => Err(OUT_OF_MEMORY),
-        _ => Err(INVALID_OPERATION),
+    if vertex::lost(c) {
+        return Err(0x507);
     }
+    let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
+    flush_result(vertex::flush_bound(
+        c,
+        &device,
+        &out.colors,
+        out.depth.as_ref(),
+        false,
+    ))
 }
 extern "C" fn bind(target: u32, name: u32) {
     if !synchronize() {

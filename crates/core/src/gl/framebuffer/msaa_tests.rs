@@ -228,6 +228,23 @@ fn aliased_slots_cannot_turn_a_recorded_clear_into_permanent_self_contention() {
 }
 
 #[test]
+fn a_lost_context_cannot_be_downgraded_to_a_route_or_device_error() {
+    let gl = Gl::open(CORE, None);
+    gl.target(4);
+    current(|c| {
+        vertex::lose(c);
+        Ok(())
+    });
+    routing::draw(COLOR7);
+    gl.expect(0x507);
+    assert_eq!(gl.integer(0x8825), COLOR0);
+    assert!(!synchronize());
+    gl.expect(0x507);
+    assert_eq!(flush_result(g31_abi::NO_MEMORY), Err(OUT_OF_MEMORY));
+    assert_eq!(flush_result(g31_abi::BUSY), Err(INVALID_OPERATION));
+}
+
+#[test]
 fn requested_minimum_rounds_to_four_and_invalid_storage_is_transactional() {
     for client in [ES, CORE] {
         let gl = Gl::open(client, None);
