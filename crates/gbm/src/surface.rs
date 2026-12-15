@@ -42,7 +42,7 @@ unsafe extern "C" fn gbm_surface_create(
     if !d
         .core
         .header
-        .supports(abi::MAJOR, abi::MINOR, abi::API_BYTES, abi::SURFACES)
+        .supports(abi::MAJOR, abi::MINOR, abi::API_BYTES, super::REQUIRED)
         || !layout::supported(format, flags | layout::RENDERING, d.display())
     {
         return reject(null_mut(), libc::ENOTSUP);

@@ -16,6 +16,10 @@ use std::{
     sync::Mutex,
 };
 
+// The initial 72-byte registry did not have device pins. Pin methods may
+// only be dereferenced after negotiating the extended table capability.
+const REQUIRED: u64 = abi::LINEAR | abi::PRIME | abi::SURFACES | abi::DEVICE_PINS;
+
 fn reject<T>(v: T, errno: i32) -> T {
     #[cfg(target_os = "linux")]
     // SAFETY: glibc returns writable errno storage for this thread.
@@ -57,10 +61,12 @@ impl Drop for Device {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gbm_create_device(fd: i32) -> *mut Device {
-    if fd < 0 {
+    // SAFETY: F_GETFD does not borrow an invalid raw descriptor. Borrow
+    // it only after validation, for the lifetime guaranteed by the caller.
+    if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return reject(null_mut(), libc::EBADF);
     }
-    let Some(core) = abi::core(abi::LINEAR | abi::PRIME | abi::SURFACES) else {
+    let Some(core) = abi::core(REQUIRED) else {
         return reject(null_mut(), libc::ENOSYS);
     };
     // SAFETY: open validates the caller's borrowed DRM file and takes a duplicate.
@@ -472,6 +478,15 @@ mod tests {
 
     #[test]
     fn gbm_abi_and_aliases() {
+        let legacy = abi::Header::new(abi::LINEAR | abi::PRIME | abi::SURFACES);
+        assert!(!legacy.supports(abi::MAJOR, abi::MINOR, abi::API_BYTES, REQUIRED));
+        let small = abi::Header {
+            bytes: 72,
+            ..abi::Header::new(REQUIRED)
+        };
+        assert!(!small.supports(abi::MAJOR, abi::MINOR, abi::API_BYTES, REQUIRED));
+        // SAFETY: exercise raw invalid fd rejection, no actual device opened.
+        assert!(unsafe { gbm_create_device(i32::MAX) }.is_null());
         assert_eq!(size_of::<BoHandle>(), 8);
         assert_eq!(size_of::<Import>(), 20);
         assert_eq!(size_of::<ImportModifier>(), 72);
