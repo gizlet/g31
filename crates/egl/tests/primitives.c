@@ -278,14 +278,14 @@ static bool points(const struct scene *s, bool lower_left, bool programmable, bo
         glScissor(LO, 0, 10, 16);
         glEnable(GL_SCISSOR_TEST);
     }
-    if (programmable)
-        TEST(begin_capture(s, GL_POINTS));
+    TEST(begin_capture(s, GL_POINTS));
     if (clipped)
         glDrawElements(GL_POINTS, 5, GL_UNSIGNED_BYTE, (const void *)(uintptr_t)1);
     else
         glDrawArrays(GL_POINTS, 0, 4);
-    if (programmable) {
-        /* Scissor discards most fragments but all vertices reach feedback. */
+    {
+        /* Scissor and the desktop fixed-size override affect rasterization.
+         * Feedback still receives each vertex's unmodified shader output. */
         const int order[] = {0, 1, 2, 3}, split[] = {0, 1, 3, 2};
         TEST(end_capture(s, 4, clipped ? split : order, 4, false, NULL));
     }
@@ -448,6 +448,217 @@ static bool flat_shading(const struct scene *s)
     return true;
 }
 
+static const char depth_vertex[] =
+    "layout(location=0) in vec3 p;\n"
+    "uniform float scale;\n"
+    "void main(){\n"
+    " gl_Position=vec4(p,1.0);\n"
+    " gl_PointSize=scale*2.0+1.0;\n"
+    "}\n";
+
+struct depth_scene {
+    GLuint draw, resolve, color, zs, resolved;
+    GLint ink;
+    int samples;
+};
+
+static bool storage(GLuint *name, GLenum attachment, GLenum format, int samples)
+{
+    glGenRenderbuffers(1, name);
+    TEST(*name);
+    glBindRenderbuffer(GL_RENDERBUFFER, *name);
+    if (samples)
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, format, SIDE, SIDE);
+    else
+        glRenderbufferStorage(GL_RENDERBUFFER, format, SIDE, SIDE);
+    GLint actual = -1;
+    glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_SAMPLES, &actual);
+    TEST(actual == samples);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, *name);
+    CHECK_GL();
+    return true;
+}
+
+static bool depth_targets(struct depth_scene *d)
+{
+    if (d->samples) {
+        glGenFramebuffers(1, &d->resolve);
+        TEST(d->resolve);
+        glBindFramebuffer(GL_FRAMEBUFFER, d->resolve);
+        TEST(storage(&d->resolved, GL_COLOR_ATTACHMENT0, GL_RGBA8, 0));
+        TEST(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    }
+    glGenFramebuffers(1, &d->draw);
+    TEST(d->draw);
+    glBindFramebuffer(GL_FRAMEBUFFER, d->draw);
+    TEST(storage(&d->color, GL_COLOR_ATTACHMENT0, GL_RGBA8, d->samples));
+    TEST(storage(&d->zs, GL_DEPTH_STENCIL_ATTACHMENT, GL_DEPTH24_STENCIL8, d->samples));
+    TEST(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    TEST(integer(GL_SAMPLES, d->samples));
+    TEST(integer(GL_SAMPLE_BUFFERS, d->samples != 0));
+    return true;
+}
+
+static bool read_depth_color(const struct depth_scene *d, Image image)
+{
+    if (d->samples) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d->resolve);
+        glBlitFramebuffer(0, 0, SIDE, SIDE, 0, 0, SIDE, SIDE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, d->resolve);
+    }
+    TEST(read_image(image));
+    glBindFramebuffer(GL_FRAMEBUFFER, d->draw);
+    CHECK_GL();
+    return true;
+}
+
+static bool bias(bool enabled, GLfloat factor, GLfloat units)
+{
+    glPolygonOffset(factor, units);
+    if (enabled)
+        glEnable(GL_POLYGON_OFFSET_FILL);
+    else
+        glDisable(GL_POLYGON_OFFSET_FILL);
+    GLfloat slope = -99.f, constant = -99.f;
+    glGetFloatv(GL_POLYGON_OFFSET_FACTOR, &slope);
+    glGetFloatv(GL_POLYGON_OFFSET_UNITS, &constant);
+    TEST(slope == factor && constant == units);
+    TEST(glIsEnabled(GL_POLYGON_OFFSET_FILL) == enabled);
+    CHECK_GL();
+    return true;
+}
+
+static void reset_depth(GLfloat z)
+{
+    const GLfloat blue[] = {0.f, 0.f, 1.f, 1.f};
+    glClearBufferfv(GL_COLOR, 0, blue);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, z, 37);
+}
+
+static bool coplanar(const struct depth_scene *d)
+{
+    /* The first triangle has constant window z=1/2. The second has
+     * dz/dx=1/64. Reuse the very same vertices for each red/green pair.
+     * With LESS, either a positive bias on red or a negative bias on
+     * green must let green pass. An equal-depth pass must stay red. */
+    const struct {
+        int first;
+        GLfloat factor, units;
+        bool offset_red, green_wins;
+    } cases[] = {
+        {0,  0.f,    0.f, false, false},
+        {0,  0.f,  128.f, false, false},
+        {0,  0.f, -128.f, false, true},
+        {0,  0.f,  128.f, true,  true},
+        {0, -2.f,    0.f, false, false},
+        {3,  0.f,    0.f, false, false},
+        {3,  2.f,    0.f, false, false},
+        {3, -2.f,    0.f, false, true},
+        {3,  2.f,    0.f, true,  true},
+        {3,  0.f, -128.f, false, true}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        reset_depth(1.f);
+        TEST(bias(cases[i].offset_red, cases[i].factor, cases[i].units));
+        glUniform4f(d->ink, 1.f, 0.f, 0.f, 1.f);
+        glDrawArrays(GL_TRIANGLES, cases[i].first, 3);
+        TEST(bias(!cases[i].offset_red, cases[i].factor, cases[i].units));
+        glUniform4f(d->ink, 0.f, 1.f, 0.f, 1.f);
+        glDrawArrays(GL_TRIANGLES, cases[i].first, 3);
+        TEST(bias(false, 0.f, 0.f));
+        Image image;
+        TEST(read_depth_color(d, image));
+        for (int y = 0; y < SIDE; ++y) {
+            for (int x = 0; x < SIDE; ++x) {
+                /* The diagonal has sample-dependent coverage. */
+                if (abs(x+y+1-SIDE) <= 1)
+                    continue;
+                bool inside = x+y+1 < SIDE;
+                bool green = inside && cases[i].green_wins;
+                if (!pixel(image, x, y, inside && !green ? 255 : 0, green ? 255 : 0,
+                           inside ? 0 : 255, 255)) {
+                    fprintf(stderr, "Polygon offset %d samples case %zu, factor %g units %g\n",
+                            d->samples, i, (double)cases[i].factor, (double)cases[i].units);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static bool independent_points_and_lines(const struct depth_scene *d, bool es)
+{
+    if (!es) {
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glEnable(GL_POLYGON_OFFSET_POINT);
+        glEnable(GL_POLYGON_OFFSET_LINE);
+        TEST(glIsEnabled(GL_POLYGON_OFFSET_POINT) && glIsEnabled(GL_POLYGON_OFFSET_LINE));
+    }
+    glLineWidth(3.f);
+    for (int i = 0; i < 2; ++i) {
+        /* These independent primitives differ from clear depth by exactly
+         * 2^-16. Applying the polygon bias would reverse both decisions. */
+        bool visible = i == 0;
+        reset_depth(0.5f);
+        TEST(bias(true, visible ? 1.f : -1.f, visible ? 4096.f : -4096.f));
+        glUniform4f(d->ink, 1.f, 0.f, 0.f, 1.f);
+        glDrawArrays(GL_POINTS, 6+3*i, 1);
+        glUniform4f(d->ink, 0.f, 1.f, 0.f, 1.f);
+        glDrawArrays(GL_LINES, 7+3*i, 2);
+        Image image;
+        TEST(read_depth_color(d, image));
+        TEST(pixel(image, LO, LO, visible ? 255 : 0, 0, visible ? 0 : 255, 255));
+        TEST(pixel(image, LO+1, LO-1, visible ? 255 : 0, 0, visible ? 0 : 255, 255));
+        for (int x = LO+2; x <= HI-2; ++x)
+            TEST(pixel(image, x, HI, 0, visible ? 255 : 0, visible ? 0 : 255, 255));
+        TEST(pixel(image, LO, LO+4, 0, 0, 255, 255));
+        TEST(pixel(image, 15, HI-3, 0, 0, 255, 255));
+    }
+    if (!es) {
+        glDisable(GL_POLYGON_OFFSET_POINT);
+        glDisable(GL_POLYGON_OFFSET_LINE);
+        glDisable(GL_PROGRAM_POINT_SIZE);
+    }
+    return bias(false, 0.f, 0.f);
+}
+
+static bool polygon_offset(const struct scene *s)
+{
+    const GLfloat step = 1.f / 32768.f;
+    const GLfloat vertices[][3] = {
+        {-1.f,-1.f,0.f}, {1.f,-1.f,0.f}, {-1.f,1.f,0.f},
+        {-1.f,-1.f,-0.5f}, {1.f,-1.f,0.5f}, {-1.f,1.f,-0.5f},
+        {-0.59375f,-0.59375f,-step}, {-0.59375f,0.53125f,-step}, {0.53125f,0.53125f,-step},
+        {-0.59375f,-0.59375f, step}, {-0.59375f,0.53125f, step}, {0.53125f,0.53125f, step},
+    };
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+    GLuint program = glCreateProgram();
+    bool ok = link_program(program, s->es, depth_vertex, line_fragment);
+    GLint ink = ok ? glGetUniformLocation(program, "ink") : -1;
+    ok = ok && ink >= 0;
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    TEST(glIsEnabled(GL_DEPTH_TEST));
+    for (int samples = 0; ok && samples <= 4; samples += 4) {
+        struct depth_scene d = {.ink=ink, .samples=samples};
+        ok = depth_targets(&d) && coplanar(&d) && independent_points_and_lines(&d, s->es);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &d.draw);
+        glDeleteFramebuffers(1, &d.resolve);
+        glDeleteRenderbuffers(1, &d.color);
+        glDeleteRenderbuffers(1, &d.zs);
+        glDeleteRenderbuffers(1, &d.resolved);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glUseProgram(0);
+    glDeleteProgram(program);
+    CHECK_GL();
+    return ok;
+}
+
 static bool exercise(bool es, bool reference)
 {
     struct scene s = {.es=es, .reference=reference};
@@ -455,7 +666,7 @@ static bool exercise(bool es, bool reference)
               (es || (points(&s, true, true, false) && points(&s, false, false, false))) &&
               lines(&s, GL_LINES, false, 1) && lines(&s, GL_LINE_STRIP, false, 3) &&
               lines(&s, GL_LINE_LOOP, false, 3) && lines(&s, GL_LINE_STRIP, true, 3) &&
-              flat_shading(&s);
+              flat_shading(&s) && polygon_offset(&s);
     glFinish();
     glUseProgram(0);
     glDeleteQueries(2, s.counters);
