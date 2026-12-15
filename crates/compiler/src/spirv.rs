@@ -6,7 +6,7 @@
 use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, reserve};
 use std::fmt;
 
-const MAX_WORDS: usize = MAX_NODES * 8;
+pub(crate) const MAX_WORDS: usize = MAX_NODES * 8;
 const PUSH: u32 = 9;
 const STORAGE: u32 = 12;
 
@@ -144,7 +144,7 @@ fn node(ids: &[Id<'_>], n: u32, ty: u32) -> Option<usize> {
     }
 }
 
-fn string_prefix<'a>(words: &'a [u32], name: &str) -> Option<&'a [u32]> {
+pub(crate) fn string_prefix<'a>(words: &'a [u32], name: &str) -> Option<&'a [u32]> {
     if name.is_empty() || name.as_bytes().contains(&0) {
         return None;
     }

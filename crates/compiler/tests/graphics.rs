@@ -1033,3 +1033,105 @@ fn compatibility_builtins_are_scoped_typed_and_read_only() {
         assert!(compile_compat_vertex(&COMPAT_VS[..at]).is_err());
     }
 }
+
+#[test]
+fn vulkan_spirv_graphics_emit_window_depth_and_typed_varying_from_position() {
+    use g31_compiler::graphics::link_spirv;
+    let words = |blob: &[u8]| {
+        blob.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!("shaders/vulkan.vert.spv"));
+    let fs = words(include_bytes!("shaders/vulkan.frag.spv"));
+    let flat_vs = words(include_bytes!("shaders/vulkan-flat.vert.spv"));
+    let flat_fs = words(include_bytes!("shaders/vulkan-flat.frag.spv"));
+    let p = link_spirv(&vs, "main", &fs, "main").unwrap();
+    assert_eq!(p.attribute_locations(), [Some(0), None, None]);
+    assert_eq!(p.position_components(), 2);
+    assert_eq!(p.uniform_words(), 0);
+    assert_eq!(p.interpolator_count(), 1);
+    assert!(p.active_attribute().is_some());
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let value = model(
+        vertex,
+        &p.push(Stage::Vertex, [64, 32], &[]).unwrap(),
+        [-0.5, 0.75, f32::NAN, f32::NAN],
+    );
+    assert_eq!(
+        value,
+        [Some([16., 28., 0., 1.]), Some([0.25, 0.875, 0.25, 1.])]
+    );
+    let color = model(
+        fragment,
+        &p.push(Stage::Fragment, [64, 32], &[]).unwrap(),
+        value[1].unwrap(),
+    );
+    assert_eq!(color, [value[1], None]);
+
+    let p = link_spirv(&flat_vs, "main", &flat_fs, "main").unwrap();
+    assert_eq!(p.interpolator_count(), 0);
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let window = model(
+        vertex,
+        &p.push(Stage::Vertex, [64, 32], &[]).unwrap(),
+        [0.5, -0.5, f32::NAN, f32::NAN],
+    );
+    // Vulkan z=0.5 and W=2 give depth 0.25. Positive viewport height
+    // preserves the sign of Y, without a GL origin transformation.
+    assert_eq!(window, [Some([40., 12., 0.25, 0.5]), None]);
+    assert_eq!(
+        model(
+            fragment,
+            &p.push(Stage::Fragment, [64, 32], &[]).unwrap(),
+            [f32::NAN; 4]
+        ),
+        [Some([1., 0.25, 0.5, 1.]), None]
+    );
+    // Different SPIR-V versions are allowed, and dead exports do not
+    // induce interpolators. A live input must still have a producer.
+    assert_eq!(
+        link_spirv(&vs, "main", &flat_fs, "main")
+            .unwrap()
+            .interpolator_count(),
+        0
+    );
+    assert!(link_spirv(&flat_vs, "main", &fs, "main").is_err());
+}
+
+#[test]
+fn named_vulkan_entry_uses_typed_loads_swizzles_and_local_values() {
+    use g31_compiler::graphics::link_spirv;
+    let words = |blob: &[u8]| {
+        blob.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!("shaders/vulkan-named.vert.spv"));
+    let fs = words(include_bytes!("shaders/vulkan-named.frag.spv"));
+    assert!(link_spirv(&vs, "main", &fs, "paint").is_err());
+    assert!(link_spirv(&vs, "draw", &fs, "main").is_err());
+    let p = link_spirv(&vs, "draw", &fs, "paint").unwrap();
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let value = model(
+        vertex,
+        &p.push(Stage::Vertex, [64, 32], &[]).unwrap(),
+        [-0.75, 0.5, f32::NAN, f32::NAN],
+    );
+    assert_eq!(
+        value,
+        [Some([48., 4., 1., 1.]), Some([0.75, 0.5, 0.25, 1.])]
+    );
+    let pixel = model(
+        fragment,
+        &p.push(Stage::Fragment, [64, 32], &[]).unwrap(),
+        value[1].unwrap(),
+    );
+    assert_eq!(pixel, [Some([0.25, 0.375, 0.75, 1.]), None]);
+}

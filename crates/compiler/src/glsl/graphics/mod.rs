@@ -2,7 +2,9 @@
 //! RGBA32F records and matrices are column-major. Unsupported constructs
 //! produce source-line diagnostics before a job is assembled.
 mod emit;
+mod spirv;
 pub use emit::{Program, Uniform, depth_restore, link, link_with_clip_distances};
+pub use spirv::link_spirv;
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
@@ -17,6 +19,7 @@ pub enum Stage {
 pub enum Language {
     Es(u16),
     Desktop(u16),
+    Spirv,
 }
 
 impl Language {

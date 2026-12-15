@@ -1,0 +1,571 @@
+//! Single-entry Vulkan graphics modules. Interface matching uses decorations,
+//! not debug names. The supported straight-line operations lower directly
+//! to floating-point graph nodes shared with the Bifrost graphics backend.
+//! Diagnostics report SPIR-V word offsets in the line field.
+mod body;
+
+use super::{
+    Decl, Expr, Language, MAX_NODES, Program, Result, Shader, Stage, Type, Value, error, link,
+    reserve,
+};
+use crate::spirv::{MAX_WORDS, string_prefix};
+
+const INPUT: u32 = 1;
+const OUTPUT: u32 = 3;
+const FUNCTION: u32 = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ty {
+    Void,
+    Signature,
+    Int(bool),
+    Float(usize),
+    Array,
+    PerVertex(usize),
+    Pointer(u32, u32),
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Input,
+    Lane(usize),
+    Output,
+    Position,
+    Block(usize),
+    Local(Option<Value>),
+}
+
+#[derive(Clone, Copy)]
+enum Def {
+    Empty,
+    Glsl450,
+    Type(Ty),
+    Index(u32),
+    Data {
+        ty: u32,
+        value: Value,
+        constant: bool,
+    },
+    Pointer {
+        ty: u32,
+        place: Place,
+    },
+    Function,
+    Label,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decoration {
+    Block,
+    LocationZero,
+    Position,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Metadata {
+    decoration: Option<Decoration>,
+    // The only block in this profile is gl_PerVertex. Built-ins can
+    // appear in any order, and only Position may be accessed.
+    builtins: [Option<u32>; 4],
+    member_names: u8,
+    named: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Id {
+    def: Def,
+    metadata: Metadata,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Capability,
+    Imports,
+    Entry,
+    Mode,
+    Debug,
+    Annotations,
+    Declarations,
+    Label,
+    Locals,
+    Body,
+    Return,
+    Done,
+}
+
+struct Module<'a> {
+    stage: Stage,
+    phase: Phase,
+    ids: Vec<Id>,
+    entry_id: u32,
+    interfaces: &'a [u32],
+    globals: usize,
+    at: usize,
+    nodes: Vec<Expr>,
+    lines: Vec<usize>,
+    input: Option<Value>,
+    output_declared: bool,
+    position_declared: bool,
+    position: Option<Value>,
+    output: Option<Value>,
+}
+
+impl<'a> Module<'a> {
+    fn define(&mut self, id: u32, def: Def) -> Option<()> {
+        let slot = self.ids.get_mut(id as usize)?;
+        if id == 0
+            || !matches!(slot.def, Def::Empty)
+            || slot.metadata.decoration.is_some()
+            || slot.metadata.member_names != 0
+            || slot.metadata.builtins.iter().any(Option::is_some)
+        {
+            return None;
+        }
+        slot.def = def;
+        Some(())
+    }
+
+    fn def(&self, id: u32) -> Option<Def> {
+        Some(self.ids.get(id as usize)?.def)
+    }
+
+    fn ty(&self, id: u32) -> Option<Ty> {
+        let Def::Type(t) = self.def(id)? else {
+            return None;
+        };
+        Some(t)
+    }
+
+    fn width(&self, id: u32) -> Option<usize> {
+        let Ty::Float(n) = self.ty(id)? else {
+            return None;
+        };
+        Some(n)
+    }
+
+    fn index(&self, id: u32) -> Option<u32> {
+        let Def::Index(i) = self.def(id)? else {
+            return None;
+        };
+        Some(i)
+    }
+
+    fn push(&mut self, expr: Expr) -> Option<usize> {
+        if self.nodes.len() >= MAX_NODES {
+            return None;
+        }
+        self.nodes.push(expr);
+        self.lines.push(self.at);
+        Some(self.nodes.len() - 1)
+    }
+
+    fn decorate(&mut self, op: u16, args: &[u32]) -> Option<()> {
+        let (&target, args) = args.split_first()?;
+        let m = &mut self.ids.get_mut(target as usize)?.metadata;
+        if target == 0 {
+            return None;
+        }
+        match (op, args) {
+            (71, [2]) if m.decoration.is_none() => m.decoration = Some(Decoration::Block),
+            (71, [30, 0]) if m.decoration.is_none() => {
+                m.decoration = Some(Decoration::LocationZero)
+            }
+            (71, [11, 0]) if m.decoration.is_none() => m.decoration = Some(Decoration::Position),
+            (72, [index, 11, kind @ (0 | 1 | 3 | 4)]) if !m.builtins.contains(&Some(*kind)) => {
+                if m.builtins
+                    .get_mut(*index as usize)?
+                    .replace(*kind)
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn block(&mut self, id: u32, fields: &[u32]) -> Option<Ty> {
+        let m = self.ids.get(id as usize)?.metadata;
+        if self.stage != Stage::Vertex
+            || m.decoration != Some(Decoration::Block)
+            || !(1..=4).contains(&fields.len())
+            || m.member_names >> fields.len() != 0
+            || m.builtins[fields.len()..].iter().any(Option::is_some)
+        {
+            return None;
+        }
+        let mut position = None;
+        for (i, &field) in fields.iter().enumerate() {
+            match (m.builtins[i]?, self.ty(field)?) {
+                (0, Ty::Float(4)) => position = Some(i),
+                (1, Ty::Float(1)) | (3 | 4, Ty::Array) => (),
+                _ => return None,
+            }
+        }
+        self.ids[id as usize].metadata = Metadata::default();
+        Some(Ty::PerVertex(position?))
+    }
+
+    fn declare_type(&mut self, op: u16, args: &[u32]) -> Option<()> {
+        let (&id, args) = args.split_first()?;
+        let ty = match (op, args) {
+            (19, []) => Ty::Void,
+            (21, [32, signed @ 0..=1]) => Ty::Int(*signed == 1),
+            (22, [32]) => Ty::Float(1),
+            (23, [component, n @ 2..=4]) if self.width(*component)? == 1 => Ty::Float(*n as usize),
+            (28, [component, len])
+                if self.width(*component)? == 1 && (1..=8).contains(&self.index(*len)?) =>
+            {
+                Ty::Array
+            }
+            (30, fields) => self.block(id, fields)?,
+            (32, [class @ (INPUT | OUTPUT | FUNCTION), data]) => {
+                match self.ty(*data)? {
+                    Ty::Float(_) => (),
+                    Ty::PerVertex(_) if *class == OUTPUT => (),
+                    _ => return None,
+                }
+                Ty::Pointer(*class, *data)
+            }
+            (33, [ret]) if self.ty(*ret)? == Ty::Void => Ty::Signature,
+            _ => return None,
+        };
+        // No duplicate non-aggregate type declarations. In particular this
+        // makes float/vector shape comparisons equivalent to ID checks.
+        if !matches!(ty, Ty::Array | Ty::PerVertex(_))
+            && self
+                .ids
+                .iter()
+                .any(|s| matches!(s.def,Def::Type(t) if t==ty))
+        {
+            return None;
+        }
+        self.define(id, Def::Type(ty))
+    }
+
+    fn global(&mut self, ptr: u32, id: u32, class: u32) -> Option<()> {
+        let Ty::Pointer(storage, ty) = self.ty(ptr)? else {
+            return None;
+        };
+        if storage != class || !self.interfaces.contains(&id) {
+            return None;
+        }
+        let decoration = self.ids.get_mut(id as usize)?.metadata.decoration.take();
+        let place = match (class, self.ty(ty)?, decoration) {
+            (INPUT, Ty::Float(n), Some(Decoration::LocationZero))
+                if self.input.is_none() && n == if self.stage == Stage::Vertex { 2 } else { 4 } =>
+            {
+                let mut value = Value {
+                    idx: [0; 16],
+                    len: n,
+                };
+                for (i, node) in value.idx[..n].iter_mut().enumerate() {
+                    *node = self.push(Expr::Input(Type::F32, i as u8))?;
+                }
+                self.input = Some(value);
+                Place::Input
+            }
+            (OUTPUT, Ty::Float(4), Some(Decoration::LocationZero)) if !self.output_declared => {
+                self.output_declared = true;
+                Place::Output
+            }
+            (OUTPUT, Ty::PerVertex(member), None) if !self.position_declared => {
+                self.position_declared = true;
+                Place::Block(member)
+            }
+            (OUTPUT, Ty::Float(4), Some(Decoration::Position))
+                if self.stage == Stage::Vertex && !self.position_declared =>
+            {
+                self.position_declared = true;
+                Place::Position
+            }
+            _ => return None,
+        };
+        self.globals += 1;
+        self.define(id, Def::Pointer { ty, place })
+    }
+
+    fn declaration(&mut self, op: u16, args: &[u32]) -> Option<()> {
+        match (op, args) {
+            (19..=33, _) => self.declare_type(op, args),
+            (43, [ty, id, word]) => match self.ty(*ty)? {
+                Ty::Int(_) => self.define(*id, Def::Index(*word)),
+                Ty::Float(1) => {
+                    let value = Value::single(self.push(Expr::Literal(Type::F32, *word))?);
+                    self.define(
+                        *id,
+                        Def::Data {
+                            ty: *ty,
+                            value,
+                            constant: true,
+                        },
+                    )
+                }
+                _ => None,
+            },
+            (44, [ty, id, parts @ ..]) => self.construct(*ty, *id, parts, true),
+            (46, [ty, id]) => {
+                let len = self.width(*ty)?;
+                let mut value = Value::single(self.push(Expr::Literal(Type::F32, 0))?);
+                value.len = len;
+                self.define(
+                    *id,
+                    Def::Data {
+                        ty: *ty,
+                        value,
+                        constant: true,
+                    },
+                )
+            }
+            (59, [ty, id, class]) => self.global(*ty, *id, *class),
+            _ => None,
+        }
+    }
+
+    fn debug(&mut self, op: u16, args: &[u32]) -> Option<()> {
+        match (op, args) {
+            (3, [_, _]) => Some(()),
+            (4 | 330, text) => string(text),
+            (5, [id, text @ ..]) if *id != 0 => {
+                self.ids.get_mut(*id as usize)?.metadata.named = true;
+                string(text)
+            }
+            (6, [id, member, text @ ..]) if *id != 0 && *member < 4 => {
+                self.ids.get_mut(*id as usize)?.metadata.member_names |= 1 << member;
+                string(text)
+            }
+            _ => None,
+        }
+    }
+
+    fn instruction(&mut self, op: u16, args: &'a [u32], entry: &str) -> Option<()> {
+        use Phase::*;
+        match (self.phase, op, args) {
+            (Capability, 17, [1]) => self.phase = Imports,
+            (Imports, 11, [id, name @ ..]) if string_prefix(name, "GLSL.std.450") == Some(&[]) => {
+                self.define(*id, Def::Glsl450)?;
+            }
+            (Imports, 14, [0, 1]) => self.phase = Entry,
+            (Entry, 15, [model, id, rest @ ..]) => {
+                if (*model, self.stage) != (0, Stage::Vertex)
+                    && (*model, self.stage) != (4, Stage::Fragment)
+                {
+                    return None;
+                }
+                self.entry_id = *id;
+                self.interfaces = string_prefix(rest, entry)?;
+                if self.interfaces.len() > 3
+                    || self.interfaces.iter().enumerate().any(|(i, &var)| {
+                        var == 0
+                            || var as usize >= self.ids.len()
+                            || self.interfaces[..i].contains(&var)
+                    })
+                {
+                    return None;
+                }
+                self.phase = if self.stage == Stage::Fragment {
+                    Mode
+                } else {
+                    Debug
+                };
+            }
+            (Mode, 16, [target, 7]) if *target == self.entry_id => self.phase = Debug,
+            (Debug, 3..=6 | 330, _) => self.debug(op, args)?,
+            (Debug | Annotations, 71 | 72, _) => {
+                self.phase = Annotations;
+                self.decorate(op, args)?;
+            }
+            (Debug | Annotations | Declarations, 54, [ret, id, 0, sig])
+                if *id == self.entry_id
+                    && self.ty(*ret)? == Ty::Void
+                    && self.ty(*sig)? == Ty::Signature =>
+            {
+                self.define(*id, Def::Function)?;
+                self.phase = Label;
+            }
+            (Debug | Annotations | Declarations, 19..=59, _) => {
+                self.phase = Declarations;
+                self.declaration(op, args)?;
+            }
+            (Label, 248, [id]) => {
+                self.define(*id, Def::Label)?;
+                self.phase = Locals;
+            }
+            (Locals, 59, [ptr, id, FUNCTION]) => {
+                let Ty::Pointer(FUNCTION, ty) = self.ty(*ptr)? else {
+                    return None;
+                };
+                self.define(
+                    *id,
+                    Def::Pointer {
+                        ty,
+                        place: Place::Local(None),
+                    },
+                )?;
+            }
+            (Locals | Body, 253, []) => self.phase = Return,
+            (Locals | Body, _, _) => {
+                self.phase = Body;
+                self.body(op, args)?;
+            }
+            (Return, 56, []) => self.phase = Done,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn finish(mut self) -> Result<Shader<'static>> {
+        if self.phase != Phase::Done
+            || self.globals != self.interfaces.len()
+            || self.ids.iter().any(|id| {
+                let m = &id.metadata;
+                m.decoration.is_some()
+                    || m.builtins.iter().any(Option::is_some)
+                    || m.member_names != 0
+                    || (m.named && matches!(id.def, Def::Empty))
+            })
+        {
+            return Err(error(
+                self.at,
+                "SPIR-V incomplete entry or unbound interface",
+            ));
+        }
+        let vertex = self.stage == Stage::Vertex;
+        if vertex && self.input.is_none() || self.output_declared != self.output.is_some() {
+            return Err(error(
+                self.at,
+                "SPIR-V missing stage input or output assignment",
+            ));
+        }
+        let main = if vertex {
+            let mut position = self
+                .position
+                .ok_or(error(self.at, "SPIR-V missing Position"))?;
+            // Vulkan clip Z is [0,W]. The existing viewport maps [-W,W].
+            // Preserve both Y and W, including non-unit homogeneous W.
+            let z = position.idx[2];
+            let doubled = self
+                .push(Expr::FAdd(z, z))
+                .ok_or(error(self.at, "SPIR-V node limit"))?;
+            position.idx[2] = self
+                .push(Expr::FSub(doubled, position.idx[3]))
+                .ok_or(error(self.at, "SPIR-V node limit"))?;
+            position
+        } else {
+            self.output
+                .ok_or(error(self.at, "SPIR-V missing fragment output"))?
+        };
+        // Location 0 is the sole supported interface on each boundary.
+        // OpName is debug information and does not participate in linking.
+        let decl = |width| Decl {
+            name: "location0",
+            width,
+            line: 1,
+        };
+        Ok(Shader {
+            stage: self.stage,
+            language: Language::Spirv,
+            uniforms: Vec::new(),
+            input: self.input.map(|v| decl(v.len)),
+            output: self.output.map(|v| decl(v.len)),
+            nodes: self.nodes,
+            lines: self.lines,
+            main,
+            varying: if vertex { self.output } else { None },
+            sampler: None,
+            uv: None,
+            color: None,
+            color_varying: None,
+            locations: [vertex.then_some(0), None, None],
+            clip: [None; 8],
+        })
+    }
+}
+
+fn string(words: &[u32]) -> Option<()> {
+    let mut bytes = reserve(words.len() * 4).ok()?;
+    bytes.extend(words.iter().flat_map(|n| n.to_le_bytes()));
+    let len = bytes.iter().position(|&c| c == 0)?;
+    if bytes.len() - len > 4 || bytes[len..].iter().any(|&c| c != 0) {
+        return None;
+    }
+    std::str::from_utf8(&bytes[..len]).ok().map(|_| ())
+}
+
+fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
+    let [0x0723_0203, version, _, bound, 0, ..] = words else {
+        return Err(error(0, "invalid SPIR-V header"));
+    };
+    if words.len() > MAX_WORDS
+        || entry.len() > 256
+        || !(2..=MAX_NODES as u32).contains(bound)
+        || !(0x10000..=0x10600).contains(version)
+        || version & 255 != 0
+    {
+        return Err(error(0, "unsupported SPIR-V version or module size"));
+    }
+    let oom = |_| error(0, "out of memory");
+    let mut ids = reserve(*bound as usize).map_err(oom)?;
+    ids.resize(
+        *bound as usize,
+        Id {
+            def: Def::Empty,
+            metadata: Metadata::default(),
+        },
+    );
+    let mut module = Module {
+        stage,
+        phase: Phase::Capability,
+        ids,
+        entry_id: 0,
+        interfaces: &[],
+        globals: 0,
+        at: 5,
+        nodes: reserve(MAX_NODES).map_err(oom)?,
+        lines: reserve(MAX_NODES).map_err(oom)?,
+        input: None,
+        output_declared: false,
+        position_declared: false,
+        position: None,
+        output: None,
+    };
+    while module.at < words.len() {
+        let at = module.at;
+        let n = (words[at] >> 16) as usize;
+        if n == 0 || at + n > words.len() {
+            return Err(error(at, "invalid SPIR-V instruction length"));
+        }
+        let op = words[at] as u16;
+        module
+            .instruction(op, &words[at + 1..at + n], entry)
+            .ok_or_else(|| {
+                error(
+                    at,
+                    match op {
+                        15 | 16 => "invalid SPIR-V entry point or execution mode",
+                        71 | 72 => "unsupported SPIR-V interface decoration",
+                        19..=59 => "invalid SPIR-V type, declaration or result ID",
+                        61 | 62 | 65 => "invalid SPIR-V load, store or access chain",
+                        _ => "invalid or unsupported SPIR-V graphics instruction",
+                    },
+                )
+            })?;
+        module.at += n;
+    }
+    module.finish()
+}
+
+/// Compile and link a Vulkan 1.x graphics pair from native SPIR-V words.
+/// This profile accepts a single straight-line entry per stage and one
+/// optional smooth vec4 varying. Diagnostic locations are word offsets.
+pub fn link_spirv(
+    vertex: &[u32],
+    vertex_entry: &str,
+    fragment: &[u32],
+    fragment_entry: &str,
+) -> Result<Program> {
+    let vs = lower(Stage::Vertex, vertex, vertex_entry)?;
+    let fs = lower(Stage::Fragment, fragment, fragment_entry)?;
+    link(&vs, &fs)
+}
