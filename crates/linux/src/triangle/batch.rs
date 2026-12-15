@@ -23,6 +23,7 @@ struct Plan<'a> {
     code: Vec<u8>,
     offsets: Vec<u64>,
     output_bytes: u64,
+    output_offset: u32,
     order: StoreOrder,
     textures: Vec<Option<TextureInfo>>,
     states: Vec<RasterState>,
@@ -86,6 +87,7 @@ impl<'a> Plan<'a> {
         Ok(Self {
             draws,
             output_bytes,
+            output_offset: 0,
             code,
             offsets,
             order: StoreOrder::Rgba,
@@ -96,6 +98,13 @@ impl<'a> Plan<'a> {
     }
 
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
+        let addresses = Addresses {
+            target: addresses
+                .target
+                .checked_add(u64::from(self.output_offset))
+                .ok_or(invalid("output address overflow"))?,
+            ..addresses
+        };
         let mut draws = Vec::new();
         draws
             .try_reserve_exact(self.draws.len())
@@ -196,6 +205,7 @@ impl<'a> Plan<'a> {
             mappings,
             &records,
             &image.fragment[..self.fragment_bytes()],
+            self.output_offset,
             self.output_bytes,
             self.depth,
         )
@@ -270,6 +280,18 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<super::Submitted> {
+        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs)
+    }
+
+    pub(super) fn submit_raster_at(
+        &self,
+        draws: &[RasterDraw<'_>],
+        dst: &Buffer,
+        offset: u32,
+        bgra: bool,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<super::Submitted> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid render pass size"));
         }
@@ -282,6 +304,7 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.output_offset = offset;
         if bgra {
             plan.order = StoreOrder::Bgra;
         }
@@ -322,7 +345,13 @@ impl Device {
         textures: &[&Buffer],
         depth: Option<&Buffer>,
     ) -> io::Result<super::Submitted> {
-        if dst.is_heap() || dst.file_id() != self.id() || dst.size() < plan.output_bytes {
+        if dst.is_heap()
+            || dst.file_id() != self.id()
+            || !plan.output_offset.is_multiple_of(64)
+            || u64::from(plan.output_offset)
+                .checked_add(plan.output_bytes)
+                .is_none_or(|end| end > dst.size())
+        {
             return Err(invalid("invalid triangle destination"));
         }
         let geometry =
@@ -540,6 +569,56 @@ mod tests {
             image[9 * 64 + 9] = INPUT.clear;
             assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
         }
+    }
+
+    #[test]
+    fn shifted_attachment_tracks_the_suballocated_range_in_both_frame_formats() {
+        let p = gradient().unwrap();
+        let draws = [BatchDraw {
+            triangle: INPUT,
+            uniforms: &[1.; 6],
+            program: &p,
+        }];
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.output_offset = 192;
+        let mut maps = map();
+        maps[4].size += 192;
+        for depth in [false, true] {
+            if depth {
+                plan.depth = Some(DepthInfo {
+                    mapping: Mapping {
+                        handle: 6,
+                        generation: 6,
+                        reservation: 6,
+                        size: 16384,
+                        gpu_va: 0x07000000,
+                        ..map()[0]
+                    },
+                    stride: 256,
+                    depth: 1.,
+                    stencil: 0,
+                });
+            }
+            let mut image = plan.encode(BASE, 0x809).unwrap();
+            let at = if depth { 288 } else { 224 };
+            assert_eq!(ptr(&image.fragment, at), BASE.target + 192);
+            let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+            assert!(space.check(&vt).is_ok() && space.check(&fs).is_ok());
+            let mut short = maps;
+            short[4].size -= 1;
+            let (s, _, f) = plan.graph(&image, short).unwrap();
+            assert!(s.check(&f).is_err());
+            image.fragment[at] ^= 64;
+            let (s, _, f) = plan.graph(&image, maps).unwrap();
+            assert!(s.check(&f).is_err());
+            image.fragment[at] ^= 64;
+            image.fragment[at + 8] ^= 64;
+            assert!(plan.graph(&image, maps).is_err());
+        }
+        plan.output_offset = 1;
+        assert!(plan.encode(BASE, 0x809).is_err());
+        plan.output_offset = u32::MAX - 63;
+        assert!(plan.encode(BASE, 0x809).is_err());
     }
 
     #[test]

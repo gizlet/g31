@@ -25,6 +25,8 @@ pub enum ColorLoad<'a> {
     Keep,
     /// A separate image with the same extent, for example another FBO.
     From(ColorAttachment<'a>),
+    /// Load an aligned subresource in a separate single-plane BO.
+    FromAt(ColorAttachment<'a>, u32),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,10 +61,12 @@ fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
 }
 
 impl ColorAttachment<'_> {
-    fn validate(self, device: &Device) -> io::Result<()> {
+    fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
         if self.buffer.file_id() != device.id()
             || self.buffer.is_heap()
-            || self.buffer.size() < u64::from(footprint(self.size, self.stride)?)
+            || !offset.is_multiple_of(64)
+            || self.buffer.size()
+                < u64::from(offset) + u64::from(footprint(self.size, self.stride)?)
         {
             return Err(invalid("invalid linear render target"));
         }
@@ -73,11 +77,19 @@ impl ColorAttachment<'_> {
     /// conversion or texel upload. Invoke the next draw with the producer's
     /// completion fence as an input on the same device.
     pub fn sample(&self, device: &Device, sampler: Sampler) -> io::Result<SampledImage> {
-        self.validate(device)?;
+        self.sample_at(device, 0, sampler)
+    }
+    pub fn sample_at(
+        &self,
+        device: &Device,
+        offset: u32,
+        sampler: Sampler,
+    ) -> io::Result<SampledImage> {
+        self.validate(device, offset)?;
         let format = if self.bgra { *b"AR24" } else { *b"AB24" };
         device.sample_linear_with_sampler(
             self.buffer,
-            0,
+            offset,
             self.size,
             self.stride,
             u32::from_le_bytes(format),
@@ -217,7 +229,21 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        dst.validate(self)?;
+        self.render_pass_at(dst, 0, load, ops, depth, inputs)
+    }
+    /// As render_pass, but the color plane starts at an aligned byte
+    /// offset. Keep uses exactly this range for both the initial source
+    /// read and the final write. Depth/stencil storage is independent.
+    pub fn render_pass_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        dst.validate(self, offset)?;
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
@@ -232,7 +258,7 @@ impl Device {
             ColorLoad::Clear(c) => c,
             _ => [0; 4],
         };
-        if count == 0 && depth.is_none() {
+        if count == 0 && depth.is_none() && offset == 0 {
             let mut bytes = initial;
             if dst.bgra {
                 bytes.swap(0, 2);
@@ -263,15 +289,20 @@ impl Device {
         let texture;
         let dependencies = match load {
             ColorLoad::Clear(_) => inputs,
-            ColorLoad::From(src) => {
-                src.validate(self)?;
+            ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
+                let src_offset = if let ColorLoad::FromAt(_, at) = load {
+                    at
+                } else {
+                    0
+                };
+                src.validate(self, src_offset)?;
                 if src.size != dst.size
                     || src.buffer.handle() == dst.buffer.handle()
                     || depth.is_some_and(|d| d.buffer.handle() == src.buffer.handle())
                 {
                     return Err(invalid("invalid color load source or feedback"));
                 }
-                texture = src.sample(self, Sampler::NEAREST)?;
+                texture = src.sample_at(self, src_offset, Sampler::NEAREST)?;
                 draws.extend(quad(
                     dst,
                     initial,
@@ -286,7 +317,7 @@ impl Device {
                 // The destination is read only by the snapshot pass, then
                 // written only by the final pass. Its last writer is an
                 // explicit predecessor of the sample, even across JM slots.
-                let previous = dst.sample(self, Sampler::NEAREST)?;
+                let previous = dst.sample_at(self, offset, Sampler::NEAREST)?;
                 let (buffer, stride) = self.allocate_color(dst.size)?;
                 let scratch = ColorAttachment {
                     buffer: &buffer,
@@ -348,6 +379,7 @@ impl Device {
                 },
             ));
         }
-        self.draw_raster_batch(&draws, dst.buffer, dst.bgra, depth, dependencies)
+        self.submit_raster_at(&draws, dst.buffer, offset, dst.bgra, depth, dependencies)
+            .map(|batch| batch.finish)
     }
 }

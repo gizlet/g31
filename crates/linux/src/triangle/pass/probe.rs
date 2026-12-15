@@ -7,6 +7,9 @@ const W: usize = 37;
 const H: usize = 23;
 const PITCH: usize = 192;
 const LEN: usize = PITCH * H;
+const PREFIX_A: u32 = 128;
+const PREFIX_B: u32 = 192;
+const STORAGE: usize = PREFIX_B as usize + LEN + 64;
 const BASE: [u8; 4] = [7, 26, 53, 172];
 const BOX: [u8; 4] = [29, 88, 113, 240];
 const RED_BLUE: [u8; 4] = [211, 24, 197, 35];
@@ -67,13 +70,27 @@ fn verify(a: &[u8], b: &[u8], zs: &[u8]) -> io::Result<u32> {
     Ok((W * H) as u32)
 }
 
+fn visible(image: &[u8; STORAGE], offset: u32) -> io::Result<&[u8]> {
+    let start = offset as usize;
+    let end = start + LEN;
+    if end + 64 > STORAGE
+        || image[..start]
+            .iter()
+            .chain(&image[end..])
+            .any(|&b| b != 0xc7)
+    {
+        return Err(invalid("render pass overwrote an adjacent subresource"));
+    }
+    Ok(&image[start..end + 64])
+}
+
 impl Device {
     /// No intervening CPU pixel access. The first GPU completion fences
     /// the source texture, and the second fences the GPU-only snapshot.
     pub fn probe_render_pass(&self, timeout: Duration) -> io::Result<u32> {
         let allocate = || -> io::Result<Buffer> {
-            let b = self.allocate((LEN + 64) as u32, MemoryKind::Data)?;
-            b.write(0, &[0xc7; LEN + 64])?;
+            let b = self.allocate(STORAGE as u32, MemoryKind::Data)?;
+            b.write(0, &[0xc7; STORAGE])?;
             Ok(b)
         };
         let a = allocate()?;
@@ -90,8 +107,9 @@ impl Device {
             bgra: true,
             ..src
         };
-        let first = self.render_pass(
+        let first = self.render_pass_at(
             src,
+            PREFIX_A,
             ColorLoad::Clear(BASE),
             &[
                 RenderOp::Clear(mask(BOX, 15, [3, 2, 24, 16])),
@@ -111,33 +129,53 @@ impl Device {
             clear_depth: 1.,
             clear_stencil: 0xab,
         };
-        let second = self.render_pass(
+        let second = self.render_pass_at(
             dst,
-            ColorLoad::From(src),
+            PREFIX_B,
+            ColorLoad::FromAt(src, PREFIX_A),
             &[RenderOp::Clear(middle)],
             Some(attachment),
             &[&first],
         )?;
-        let end = self.render_pass(
+        let end = self.render_pass_at(
             dst,
+            PREFIX_B,
             ColorLoad::Keep,
             &[RenderOp::Clear(mask(EDGE, 4, [-2, -1, 5, 5]))],
             None,
             &[&second],
         )?;
         end.wait(timeout)?;
-        let read = |bo: &Buffer| -> io::Result<[u8; LEN + 64]> {
-            let mut pixels = [0; LEN + 64];
+        let read = |bo: &Buffer| -> io::Result<[u8; STORAGE]> {
+            let mut pixels = [0; STORAGE];
             bo.read(0, &mut pixels)?;
             Ok(pixels)
         };
-        verify(&read(&a)?, &read(&b)?, &read(&z)?)
+        verify(
+            visible(&read(&a)?, PREFIX_A)?,
+            visible(&read(&b)?, PREFIX_B)?,
+            visible(&read(&z)?, 0)?,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_subresources_are_guarded_on_both_sides() {
+        for offset in [PREFIX_A, PREFIX_B] {
+            let mut data = [0xc7; STORAGE];
+            let start = offset as usize;
+            data[start..start + LEN].fill(8);
+            assert_eq!(visible(&data, offset).unwrap()[0], 8);
+            for bad in [0, start - 1, start + LEN, STORAGE - 1] {
+                data[bad] ^= 1;
+                assert!(visible(&data, offset).is_err());
+                data[bad] ^= 1;
+            }
+        }
+    }
     #[test]
     fn validate_odd_pitch_and_clear_contract() {
         assert_eq!(footprint([37, 23], 192).unwrap(), 4416);

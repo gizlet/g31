@@ -41,7 +41,7 @@ fn graph(
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
     };
-    batch_graph(mappings, &[data], &image.fragment, output_bytes, None)
+    batch_graph(mappings, &[data], &image.fragment, 0, output_bytes, None)
 }
 
 struct Record<'a> {
@@ -56,6 +56,7 @@ fn batch_graph(
     [geom, frag, code, heap, dst]: [Mapping; 5],
     records: &[Record<'_>],
     f: &[u8],
+    output_offset: u32,
     output_bytes: u64,
     depth: Option<raster::DepthInfo>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
@@ -90,13 +91,27 @@ fn batch_graph(
     second.reference(fragment, fb, ptr(f, 40) & !63);
     second.reference(fb, pixel(256 + extra as u64, 256), ptr(f, 80));
     second.reference(fb, context, ptr(f, 120));
-    second.reference(fb, Address::new(e, 0, output_bytes), ptr(f, 224 + extra));
+    let width = u64::from(u16::from_le_bytes([f[96], f[97]])) + 1;
+    let height = u64::from(u16::from_le_bytes([f[98], f[99]])) + 1;
+    let pitch = ptr(f, 232 + extra) & 0xffff_ffff;
+    if !output_offset.is_multiple_of(64)
+        || !pitch.is_multiple_of(64)
+        || pitch < width * 4
+        || pitch * height != output_bytes
+        || ptr(f, 232 + extra) >> 32 != output_bytes
+    {
+        return Err(invalid("mismatched linear attachment pitch or byte span"));
+    }
+    second.reference(
+        fb,
+        Address::new(e, u64::from(output_offset), output_bytes),
+        ptr(f, 224 + extra),
+    );
     if let Some(z) = depth {
         if [a, b, c, d, e].contains(&z.mapping.bo()) {
             return Err(invalid("aliased depth attachment"));
         }
         let bo = space.insert(z.mapping).map_err(io::Error::other)?;
-        let height = u64::from(u16::from_le_bytes([f[98], f[99]])) + 1;
         let size = height * u64::from(z.stride);
         if ptr(f, 216) != ((size << 32) | u64::from(z.stride)) || size > u64::from(u32::MAX) {
             return Err(invalid("D24S8 descriptor stride mismatch"));
