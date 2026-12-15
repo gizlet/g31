@@ -1,0 +1,9 @@
+[package]
+name = "g31-probe"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+g31-linux = { path = "../../crates/linux" }
+serde_json.workspace = true

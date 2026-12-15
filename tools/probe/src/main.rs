@@ -1,0 +1,79 @@
+//! Opt-in hardware probe. Never fall back to software devices.
+use g31_linux::{Device, MemoryKind};
+use serde_json::{Value, json};
+use std::{env, fs, io, path::Path, process::ExitCode, time::Duration};
+
+fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
+    let device = Device::open(node)?;
+    let d = device.info();
+    let mut report = json!({
+        "node":node,"kernel":fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
+        "gpu_id":d.gpu_id,"revision":d.gpu_revision,"shader_present":d.shader_present,
+        "js_present":d.js_present,"tiler_features":d.tiler_features,"max_threads":d.max_threads,
+        "thread_tls_alloc":d.thread_tls_alloc,"drm":d.drm_version,
+        "timestamp_frequency":d.timestamp_frequency,"coherent":d.coherent,
+        "syncobj":d.syncobj,"timeline":d.timeline,
+    });
+    if submit {
+        let timeout = Duration::from_secs(5);
+        report["js1_u64"] = json!(device.probe_write_value(timeout)?);
+        report["js0_rgba8"] = json!(device.probe_clear(timeout)?);
+        if d.drm_version[1] >= 6 {
+            report["js1_wb_u64"] = json!(device.probe_memory(MemoryKind::Cached, timeout)?);
+        }
+    }
+    Ok(report)
+}
+fn node_name(s: &str) -> bool {
+    s.strip_prefix("/dev/dri/renderD")
+        .and_then(|n| n.parse::<u16>().ok())
+        .is_some_and(|n| (128..=191).contains(&n) && s == format!("/dev/dri/renderD{n}"))
+}
+fn main() -> ExitCode {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let (node, submit) = match args.as_slice() {
+        [n] if node_name(n) => (n, false),
+        [n, s] if node_name(n) && s == "--submit" => (n, true),
+        _ => {
+            eprintln!("usage: g31-probe /dev/dri/renderD128 [--submit]");
+            return ExitCode::from(2);
+        }
+    };
+    match inspect(Path::new(node), submit) {
+        Ok(v) => {
+            println!("{}", json!({"probe":v,"submitted":submit,"exit":0}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let code = match e.kind() {
+                io::ErrorKind::NotFound
+                | io::ErrorKind::Unsupported
+                | io::ErrorKind::PermissionDenied => 2,
+                _ => 1,
+            };
+            println!(
+                "{}",
+                json!({"node":node,"submit_requested":submit,"error":e.to_string(),"exit":code})
+            );
+            ExitCode::from(code)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn render_nodes_only() {
+        for n in [
+            "/dev/dri/card0",
+            "/dev/dri/renderD192",
+            "/dev/dri/renderD128/..",
+            "/dev/dri/renderD0128",
+            "/dev/null",
+        ] {
+            assert!(!node_name(n));
+        }
+        assert!(node_name("/dev/dri/renderD128"));
+        assert!(node_name("/dev/dri/renderD191"));
+    }
+}

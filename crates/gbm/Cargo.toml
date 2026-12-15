@@ -1,0 +1,16 @@
+[package]
+name = "g31-gbm"
+build = "../../abi/link.rs"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc.workspace = true
+g31-abi = { path = "../abi" }
+
+[dev-dependencies]
+g31-core = { path = "../core" }

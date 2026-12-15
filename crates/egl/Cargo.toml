@@ -1,0 +1,15 @@
+[package]
+name = "g31-egl"
+build = "../../abi/link.rs"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+g31-abi = { path = "../abi" }
+
+[dev-dependencies]
+g31-core = { path = "../core" }
