@@ -44,3 +44,44 @@ Store only indexed evidence under this directory. Retain diagnostic logs,
 host benchmarks, QEMU checks and instrumented builds separately. Checksums
 bind bytes to a reviewed run. They cannot independently certify the collector
 or prove that a hardware assertion is truthful.
+
+## Local prerequisite checks
+
+The read-only preflight inspects the local device tree, panel modes, kernel,
+effective application UID and permissions, read-only Runtime 1 mount, its
+G31 files and a writable cache. It never opens a DRM device or starts a
+remote session. A device's real GPU revision, ioctl support, display ownership
+and rendering remain unverified. Selecting `all` compares one local host
+against every profile to expose missing inputs.
+
+Use `GIZLET_RUNTIME_1` and `XDG_CACHE_HOME` to select the runtime and cache
+directories. The default paths are `/data/device/runtime/1` and
+`/data/device/cache`. Keep the following authorized inputs in `G31_ASSETS`
+(default `runs/inputs`), outside the source tree's tracked files.
+
+* Use the exact workload keys from `p0.toml` as filenames for the CTS suite,
+  both Minecraft inputs and the Forge mod set.
+* Use `benchmark_policy` for the frozen policy, and `h700_host` for the
+  independently reproducible H700 boot environment.
+* Extract `weston/lib/libGLX_g31.so.0` under this directory from the matching
+  Weston archive. Its SHA-256 must match the installed graphics manifest.
+
+A missing file and an absent reviewed checksum are separate blockers. The
+preflight cannot create checksums for the plan or substitute host test data.
+
+## Offline measurements
+
+Use `cargo xtask analyze --input experiment.json` to compare recorded traces.
+The [typed schema](../tools/xtask/src/stats.rs) and
+[synthetic test inputs](../tools/xtask/src/stats/tests.rs) define the fields.
+Use independent replay rounds for the first experiment and its confirmation.
+Mark run order as `AB` or `BA`, alternating within each series. An input
+window has the same replay time interval, work units and image checkpoint
+in both arms. It may contain different numbers of frames. Unwrap KMS
+sequence numbers and record each target relative to the preceding actual
+flip. All frame times and budgets use nanoseconds.
+
+The offline report includes absolute guards and paired confidence intervals.
+Sensitivity runs use the planned and doubled contiguous input-window lengths,
+then whole rounds. A null interval for zero missed refreshes records exposure
+without claiming an improvement. This analysis cannot qualify a package.
