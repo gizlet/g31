@@ -39,12 +39,9 @@ impl Samples {
         }
     }
 
-    /// 8.8 fixed-point coordinates in pixel space. Index 32 stores the
-    /// origin used for centroid/offset calculations. The same table can
-    /// be bound by a shader implementing gl_SamplePosition.
-    pub fn locations(self) -> [u8; 256] {
+    fn positions(self) -> &'static [(u32, u32)] {
         // Standard locations in 1/16 px units, measured from the corner.
-        let points: &[(u32, u32)] = match self {
+        match self {
             Self::One => &[(8, 8)],
             Self::Four => &[(6, 2), (14, 6), (2, 10), (10, 14)],
             Self::Eight => &[
@@ -75,9 +72,21 @@ impl Samples {
                 (14, 15),
                 (1, 0),
             ],
-        };
+        }
+    }
+    /// Physical sample location in the pixel, measured from the storage
+    /// origin. A top-down window system must invert Y for GL queries.
+    pub fn position(self, index: u32) -> Option<[f32; 2]> {
+        self.positions()
+            .get(index as usize)
+            .map(|&(x, y)| [x as f32 / 16., y as f32 / 16.])
+    }
+    /// 8.8 fixed-point coordinates in pixel space. Index 32 stores the
+    /// origin used for centroid/offset calculations. The same table can
+    /// be bound by a shader implementing gl_SamplePosition.
+    pub fn locations(self) -> [u8; 256] {
         let mut lut = [0; 256];
-        for (i, &(x, y)) in points.iter().enumerate() {
+        for (i, &(x, y)) in self.positions().iter().enumerate() {
             word(&mut lut, i * 4, (x << 4) | (y << 20));
         }
         word(&mut lut, 128, 0x0080_0080);

@@ -3,7 +3,7 @@
 //! deliberately separate from the tile-buffer blend.
 use crate::{
     Error,
-    triangle::{GEOMETRY_BYTES, VS_PUSH, bind_vertex_inputs},
+    triangle::{GEOMETRY_BYTES, SampleMode, VS_PUSH, bind_vertex_inputs, sample_pattern},
     word,
 };
 // In addition to primitive-level trivial reject, partially crossing
@@ -111,6 +111,10 @@ pub struct RasterState {
     pub depth_range: [f32; 2],
     pub blend: BlendMode,
     pub color_mask: u8,
+    /// Per-draw coverage, independent of the color and stencil write masks.
+    pub sample_mask: u16,
+    pub alpha_to_coverage: bool,
+    pub multisample: bool,
     pub depth: Option<DepthTest>,
     pub stencil: Option<StencilTest>,
     /// Object-space Z of each vertex. Absent for the packed vec2 path.
@@ -135,6 +139,9 @@ impl Default for RasterState {
             depth_range: [0., 1.],
             blend: BlendMode::Replace,
             color_mask: 15,
+            sample_mask: u16::MAX,
+            alpha_to_coverage: false,
+            multisample: true,
             depth: None,
             stencil: None,
             position_z: None,
@@ -146,6 +153,29 @@ impl Default for RasterState {
 }
 
 impl RasterState {
+    fn coverage(self, four: bool) -> (u32, bool) {
+        if four && self.multisample {
+            (
+                (1 << 16) | u32::from(self.sample_mask),
+                self.alpha_to_coverage,
+            )
+        } else {
+            (0xffff, false)
+        }
+    }
+
+    /// Verify a draw's RSD even when the chain owns only one tiler context.
+    pub fn validate_samples(self, b: &[u8; GEOMETRY_BYTES], mode: SampleMode) -> Result<(), Error> {
+        let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let (mask, alpha) = self.coverage(mode != SampleMode::Single);
+        if get(544) & 0x7ffff != mask
+            || get(548) & (3 << 17) != u32::from(alpha) << 17
+            || alpha && (get(528) & (0x3f << 19)) != (0xf << 21)
+        {
+            return Err(Error::InvalidSamples);
+        }
+        Ok(())
+    }
     /// Validate captured lanes before a streamed pass submits its first job.
     /// Z selects the independent RGBA32F fetch. The packed XYUV stream
     /// cannot also carry a homogeneous coordinate.
@@ -215,6 +245,11 @@ impl RasterState {
             return Err(Error::InvalidTarget);
         }
         self.validate_vertex_inputs()?;
+        let four = match sample_pattern(b) {
+            0 => false,
+            2 => true,
+            _ => return Err(Error::InvalidSamples),
+        };
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);
         let sc = self.scissor.unwrap_or(full);
@@ -278,15 +313,24 @@ impl RasterState {
             compare: Compare::Always,
             write: false,
         });
+        let (coverage, alpha) = self.coverage(four);
         word(
             b,
             544,
-            CLIP_DEPTH | 0xffff | (test.compare as u32) << 24 | u32::from(test.write) << 27,
+            CLIP_DEPTH | coverage | (test.compare as u32) << 24 | u32::from(test.write) << 27,
         );
+        let mut stencil = u32::from(alpha) << 17;
         if let Some(s) = self.stencil {
-            word(b, 548, (u32::from(s.write_mask) * 0x101) | (1 << 16));
+            stencil |= (u32::from(s.write_mask) * 0x101) | (1 << 16);
             word(b, 552, s.descriptor());
             word(b, 556, s.descriptor());
+        }
+        word(b, 548, stencil);
+        if alpha {
+            // The shader's alpha determines final coverage. Defer both
+            // kill and Z/S writes and disallow forward pixel kill.
+            let properties = u32::from_le_bytes(b[528..532].try_into().unwrap());
+            word(b, 528, (properties & !(0x3f << 19)) | (0xf << 21));
         }
         let load = self.blend != BlendMode::Replace || self.color_mask != 15;
         let mode = if self.color_mask == 0 {

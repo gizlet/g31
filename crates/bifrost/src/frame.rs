@@ -177,11 +177,40 @@ impl ClearPass<'_> {
     /// Encode one complete JS0 packet without touching the caller's image
     /// on failure. The sample table follows the variable length RT array.
     pub fn encode(&self, job_gpu: u64, output: &mut [u8]) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, None, output)
+    }
+
+    /// Build the JS0 consumer of a JS1 polygon list. The tiler allocation
+    /// includes the referenced heap descriptor and must remain resident
+    /// until writeback. The caller validates the matching geometry chain.
+    pub fn encode_for_tiler(
+        &self,
+        job_gpu: u64,
+        tiler_gpu: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, Some(tiler_gpu), output)
+    }
+
+    fn encode_pass(
+        &self,
+        job_gpu: u64,
+        tiler: Option<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
         let len = self.encoded_len()?;
         let out = output.get_mut(..len).ok_or(Error::Truncated)?;
-        let mut ranges = [(0u64, 0u64); MAX_COLORS + 2];
+        let mut ranges = [(0u64, 0u64); MAX_COLORS + 3];
         ranges[0] = (job_gpu, end(job_gpu, len as u64, 64)?);
         let mut used = 1;
+        if let Some(context) = tiler {
+            let last = end(context, crate::TILER_BYTES as u64, 64)?;
+            if context < ranges[0].1 && job_gpu < last {
+                return Err(Error::Overlap);
+            }
+            ranges[1] = (context, last);
+            used += 1;
+        }
         let mut retain = |plane: Plane| {
             let last = plane.gpu + plane.size;
             if ranges[..used]
@@ -280,6 +309,7 @@ impl ClearPass<'_> {
         word(b, 108, tile.fb_word(count, self.samples));
         word(b, 112, zs_flags);
         word(b, 116, z.to_bits());
+        double(b, 120, tiler.unwrap_or(0));
         b[samples_at..].copy_from_slice(&self.samples.locations());
         out.copy_from_slice(b);
         Ok(len)

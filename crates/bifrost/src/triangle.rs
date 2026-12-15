@@ -13,6 +13,49 @@ pub enum StoreOrder {
     Bgra,
 }
 
+/// Tile sample count and color writeback are independent on v7. Depth
+/// and stencil always retain every sample of the selected tile pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleMode {
+    #[default]
+    Single,
+    Layered4,
+    Resolve4,
+}
+impl SampleMode {
+    pub const fn samples(self) -> Samples {
+        match self {
+            Self::Single => Samples::One,
+            Self::Layered4 | Self::Resolve4 => Samples::Four,
+        }
+    }
+    pub const fn resolve(self) -> bool {
+        matches!(self, Self::Resolve4)
+    }
+    pub const fn color_planes(self) -> u32 {
+        if matches!(self, Self::Layered4) { 4 } else { 1 }
+    }
+    fn color_bytes(self, triangle: &Triangle) -> Result<u64, Error> {
+        u64::from(triangle.stride)
+            .checked_mul(u64::from(triangle.size[1]))
+            .and_then(|size| size.checked_mul(u64::from(self.color_planes())))
+            .ok_or(Error::InvalidAddress)
+    }
+
+    /// Check the tiler context of a fresh draw or the head of a chain.
+    /// Writeback mode itself is in the separate fragment descriptor.
+    pub fn validate_geometry(self, b: &[u8; GEOMETRY_BYTES]) -> Result<(), Error> {
+        if sample_pattern(b) != self.samples().pattern() {
+            return Err(Error::InvalidSamples);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn sample_pattern(b: &[u8; GEOMETRY_BYTES]) -> u32 {
+    (u32::from_le_bytes(b[CONTEXT + 8..CONTEXT + 12].try_into().unwrap()) >> 13) & 7
+}
+
 /// Geometry image layout. Vertex and tiler headers, then aligned descriptors
 /// and the per-draw input/output area. The trailing tiler allocation includes
 /// the heap descriptor at CONTEXT + 192.
@@ -214,6 +257,14 @@ impl Triangle {
     /// geometry completion point as input. Both chains retain their
     /// reachable descriptors, shader BO and the private HEAP | NOEXEC BO.
     pub fn encode(&self, a: Addresses, tiler_features: u64) -> Result<Jobs, Error> {
+        self.encode_with_samples(a, tiler_features, SampleMode::Single)
+    }
+    pub fn encode_with_samples(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        mode: SampleMode,
+    ) -> Result<Jobs, Error> {
         if self
             .points
             .iter()
@@ -222,44 +273,42 @@ impl Triangle {
         {
             return Err(Error::InvalidExtent);
         }
-        self.encode_with_order(a, tiler_features, StoreOrder::Rgba)
+        self.encode_with_order(a, tiler_features, StoreOrder::Rgba, mode)
     }
     fn encode_with_order(
         &self,
         a: Addresses,
         tiler_features: u64,
         order: StoreOrder,
+        mode: SampleMode,
     ) -> Result<Jobs, Error> {
         let [w, h] = self.size;
         if self.points.iter().flatten().any(|x| !x.is_finite()) {
             return Err(Error::InvalidExtent);
         }
         let mut fragment = [0; CLEAR_BYTES];
+        let target_bytes = mode.color_bytes(self)?;
+        validate(a, target_bytes, isa::GRAPHICS_CODE_BYTES as u64)?;
+        let addr = |offset: usize| a.geometry + offset as u64;
         let color = Target {
             surface: Surface {
                 gpu: a.target,
-                bytes: u64::from(self.stride) * u64::from(h),
+                bytes: target_bytes,
                 layout: Layout::Linear { pitch: self.stride },
             },
             clear: match order {
                 StoreOrder::Rgba => Color::Rgba8(self.clear),
                 StoreOrder::Bgra => Color::Bgra8(self.clear),
             },
-            resolve: false,
+            resolve: mode.resolve(),
         };
         ClearPass {
             extent: self.size,
-            samples: Samples::One,
+            samples: mode.samples(),
             colors: &[color],
             depth: None,
         }
-        .encode(a.fragment, &mut fragment)?;
-        validate(
-            a,
-            u64::from(self.stride) * u64::from(h),
-            isa::GRAPHICS_CODE_BYTES as u64,
-        )?;
-        let addr = |offset: usize| a.geometry + offset as u64;
+        .encode_for_tiler(a.fragment, addr(CONTEXT), &mut fragment)?;
         let mut g = [0; GEOMETRY_BYTES];
         let b = &mut g[..];
         // Vertex → tiler. Single instance with three independent vertices.
@@ -307,7 +356,12 @@ impl Triangle {
         word(b, VS + 48, (3 << 13) | (2 << 15)); // vertex/instance ID and two uniform pairs
         double(b, FS, a.code + isa::FRAGMENT_ENTRY as u64);
         word(b, FS + 16, (2 << 8) | (2 << 12)); // fixed depth source and split register file
-        word(b, FS + 32, crate::raster::CLIP_DEPTH | (7 << 24) | 0xffff);
+        let msaa = u32::from(mode.samples() == Samples::Four) << 16;
+        word(
+            b,
+            FS + 32,
+            crate::raster::CLIP_DEPTH | (7 << 24) | msaa | 0xffff,
+        );
         word(b, FS + 48, (1 << 7) | (2 << 15)); // coverage and two uniform pairs
         // Replace all channels: source + source * zero. Fixed opaque
         // conversion of four f32 channels into RGBA8 tile-buffer format.
@@ -347,14 +401,12 @@ impl Triangle {
         }
         let tiler = Tiler {
             extent: self.size,
-            samples: Samples::One,
+            samples: mode.samples(),
             features: tiler_features,
             heap_gpu: a.heap,
             heap_bytes: HEAP_BYTES,
         };
         b[CONTEXT..VS_PUSH].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
-        // Enable bin traversal. The fragment-only clear form leaves this null.
-        double(&mut fragment, 120, addr(CONTEXT));
         Ok(Jobs {
             geometry: g,
             fragment,
@@ -389,6 +441,16 @@ impl Triangle {
         stages: Stages<'a, '_>,
         order: StoreOrder,
     ) -> Result<Jobs<&'a [u8]>, Error> {
+        self.encode_linked_with_samples(a, tiler_features, stages, order, SampleMode::Single)
+    }
+    pub fn encode_linked_with_samples<'a>(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        stages: Stages<'a, '_>,
+        order: StoreOrder,
+        mode: SampleMode,
+    ) -> Result<Jobs<&'a [u8]>, Error> {
         let Stages {
             code,
             fragment_entry,
@@ -416,16 +478,12 @@ impl Triangle {
         {
             return Err(Error::InvalidUniform);
         }
-        validate(
-            a,
-            u64::from(self.stride) * u64::from(self.size[1]),
-            code.len() as u64,
-        )?;
+        validate(a, mode.color_bytes(self)?, code.len() as u64)?;
         let Jobs {
             mut geometry,
             fragment,
             ..
-        } = self.encode_with_order(a, tiler_features, order)?;
+        } = self.encode_with_order(a, tiler_features, order, mode)?;
         let b = &mut geometry;
         let addr = |pos: usize| a.geometry + pos as u64;
         double(b, FS, a.code + fragment_entry as u64);
@@ -461,7 +519,26 @@ pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<()
         return Err(Error::InvalidJob);
     }
     end(base, (count * GEOMETRY_BYTES) as u64, 64)?;
+    let pattern = sample_pattern(&records[0]);
+    if (pattern != Samples::One.pattern() && pattern != Samples::Four.pattern())
+        || records.iter().any(|b| sample_pattern(b) != pattern)
+    {
+        return Err(Error::InvalidSamples);
+    }
     let context = base + CONTEXT as u64;
+    // Reject stale relocations and incompatible render areas before
+    // replacing any job header or discarding the later private contexts.
+    for (i, b) in records.iter().enumerate() {
+        let own = context + (i * GEOMETRY_BYTES) as u64;
+        if b[TILER_JOB + 72..TILER_JOB + 80] != own.to_le_bytes()
+            || b[CONTEXT + 24..CONTEXT + 32] != (own + 192).to_le_bytes()
+        {
+            return Err(Error::InvalidAddress);
+        }
+        if b[CONTEXT + 12..CONTEXT + 16] != records[0][CONTEXT + 12..CONTEXT + 16] {
+            return Err(Error::InvalidExtent);
+        }
+    }
     for (i, b) in records.iter_mut().enumerate() {
         let previous = (i as u32) * 2;
         word(
