@@ -36,6 +36,21 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
+    let uniforms = fixture(
+        "device::tests::uniform_reference::software_uniform_reference",
+        false,
+        Some(&manifest),
+    )?;
+    for mode in UNIFORM_MODES {
+        let passed = format!("software {mode} uniform readback and guards verified");
+        let skip = format!("software {mode} skipped unsupported update-after-bind");
+        ensure!(
+            uniforms
+                .lines()
+                .any(|line| line == passed || (mode.ends_with("Late") && line == skip)),
+            "missing software descriptor evidence for {mode}"
+        );
+    }
     let promoted = fixture(
         "device::tests::promotion::software_promoted_reference",
         false,
@@ -242,6 +257,16 @@ pub fn wayland_wire() -> Result<()> {
     Ok(())
 }
 
+const UNIFORM_MODES: [&str; 7] = [
+    "Inline",
+    "InlineLate",
+    "InlineTemplate",
+    "Ubo",
+    "UboDynamic",
+    "UboLate",
+    "UboTemplate",
+];
+
 fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     for event in [
         "private data slots and maintenance4 resource requirements verified",
@@ -268,6 +293,17 @@ pub fn vk_commands() -> Result<()> {
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     promoted_workload(&proof, "loader")?;
+    for mode in UNIFORM_MODES {
+        for gaps in [false, true] {
+            let marker = format!(
+                "loader {mode} explicit_gaps={gaps}, descriptor offsets and both submissions verified"
+            );
+            ensure!(
+                proof.lines().any(|line| line == marker),
+                "missing loader trace for {mode} gaps={gaps}"
+            );
+        }
+    }
     let cache = fixture(
         "device::cache::implicit::tests::cross_process_warmup",
         false,

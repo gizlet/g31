@@ -67,8 +67,8 @@ An unsuccessful admission leaves the previous layout at the queue tail.
 A successful admission advances the projected layout. Visibility to a host
 reader still requires synchronization and completion.
 
-* **VK-04** covers dynamic offsets and late storage-buffer descriptor updates
-  in separate sets. The compute path accepts a scalar store or an indexed
+* **VK-04** covers dynamic offsets, inline uniform blocks, uniform buffers
+  and update-after-bind descriptors in separate sets. The compute path accepts a scalar store or an indexed
   store using the X component of the global invocation ID.
 * **VK-ASYNC** exercises legacy and synchronization2 commands, future timeline
   waits, binary dependencies, empty batches and allocator callback scope.
@@ -156,8 +156,9 @@ test. They are host observations and cannot establish a frame-time gain.
 The [SPIR-V linker](../crates/compiler/src/glsl/graphics/spirv.rs) accepts
 one combined 2D sampler and a single implicit-LOD lookup in the fragment
 stage. The vertex shader computes a smooth vec2 from its position. The
-pipeline checks the reflected set and binding against its layout. Each set
-can hold one descriptor. A sampler may be immutable. Ordinary updates
+pipeline checks the reflected set and binding against its layout. A set
+can hold a combined sampler alongside compute uniform bindings. The sampler
+may be immutable. Ordinary updates
 invalidate recorded uses. With sampled-image update-after-bind enabled,
 the queue resolves the latest view and sampler at admission and checks
 every visible mip against its projected layout. The submission retains
@@ -244,6 +245,53 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Compute uniform inputs
+
+The compute [SPIR-V frontend](../crates/compiler/src/spirv.rs) reflects
+each scalar block load by set, binding and byte offset. It packs distinct
+32-bit inputs after the declared push block. The current compiler accepts
+up to 62 input words in total. Repeated reads share a slot and gaps in a
+uniform block cost no extra input words. This path supports constant member
+indices and scalar fields in the existing straight-line compute profile.
+
+| Descriptor | When this driver captures it |
+| --- | --- |
+| Static or dynamic uniform buffer | The command copies dynamic offsets in binding and array order. Submission pins the buffer range. Queue execution reads the referenced words after earlier jobs finish, including an earlier `vkCmdUpdateBuffer`. |
+| Inline uniform block | Writes copy the application bytes immediately. Aligned partial writes and copies preserve neighboring words. Each submitted dispatch has a private snapshot. Unwritten words read as zero in this implementation. |
+| Update-after-bind | Pipeline creation checks the declared type and range. Queue admission resolves each current descriptor. Updating a fixed binding invalidates the older recording even when a sibling allows late writes. |
+
+The diagnostic limits include 16 KiB per uniform buffer range, four-byte
+dynamic offset alignment, twelve uniform buffers per shader stage and up
+to eight dynamic uniform buffers per pipeline layout. With
+`inlineUniformBlock` enabled, a layout supports four inline blocks of up
+to 256 bytes each. The two uniform update-after-bind features are enabled
+separately. Dynamic descriptors and late descriptors use different sets.
+A layout can also contain one storage output or combined sampler. The
+private `G31_COMPUTE_UNIFORMS` capability protects the extended compute
+table while preserving the original 80-byte prefix.
+
+[Update templates](../crates/vulkan/src/device/template.rs) retain a layout
+and checked entry spans. Ordinary descriptors honor the source stride.
+Inline descriptors consume contiguous bytes. Pools account separately for
+set count, descriptor types, inline bytes and inline bindings. Failed batch
+allocation rolls back all handles before returning. The release-build
+timing test uses the same public PFNs as the correctness tests.
+
+```console
+cargo test --offline --locked --release -p g31-vulkan --lib -- --ignored --exact device::binding::tests::profile::descriptor_pool_profile --nocapture
+```
+
+The [uniform workload](../crates/vulkan/src/device/tests/uniform.rs)
+checks seven modes with factors at byte 4 and biases at byte 252. Late
+updates replay two instances of the same command buffer in each submit.
+The loader checks both sparse layouts and layouts with explicit empty
+bindings. The software reference declares zero-count entries at bindings
+1 and 2 between active bindings 0 and 3 in the single-set case. This avoids
+a crash observed with Mesa 25.0.7 Lavapipe on the sparse inline case.
+Optional late modes are reported separately if the reference ICD lacks
+the feature. Host measurements and software readbacks do not qualify GPU
+memory visibility or real-device performance.
+
 ## Indexed compute
 
 The [SPIR-V tests](../crates/compiler/tests/spirv_indexed.rs) exercise
@@ -269,7 +317,8 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_spirv_readback`, `hardware_transfer_compute_readback`,
+The explicitly ignored `hardware_spirv_readback`, `hardware_uniform_readback`,
+`hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`
 tests submit real work only on a selected G31 render node. The host

@@ -90,6 +90,9 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+The [compute uniform tests](docs/vulkan.md#compute-uniform-inputs) cover
+inline and buffer-backed data, partial writes, templates, dynamic offsets
+and replay of simultaneous-use commands.
 It also exercises [pipeline caches, private data and maintenance4](docs/vulkan.md#pipeline-caches-and-vulkan-13-object-features),
 including isolated processes for warmup and recovery.
 The [sampled-image workload](docs/vulkan.md#sampled-images-and-blits) checks
