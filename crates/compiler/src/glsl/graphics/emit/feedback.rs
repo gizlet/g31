@@ -129,6 +129,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         advanced: Default::default(),
         varying: None,
         sampler: None,
+        sampled_binding: None,
         uv: None,
         depth_restore: false,
         clip_mask: 0,

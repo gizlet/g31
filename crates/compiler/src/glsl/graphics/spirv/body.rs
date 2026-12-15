@@ -95,6 +95,7 @@ impl Module<'_> {
             return None;
         }
         let value = match place {
+            Place::Sampler => return self.define(id, Def::SampledImage),
             Place::Input => self.input?,
             Place::Lane(i) => Value::single(self.input?.idx[i]),
             Place::Local(v) => v?,
@@ -103,6 +104,55 @@ impl Module<'_> {
             Place::Block(_) => return None,
         };
         self.result(id, ty, value)
+    }
+
+    fn sample(&mut self, ty: u32, id: u32, image: u32, coordinates: u32) -> Option<()> {
+        let (_, uv) = self.data(coordinates)?;
+        let varying = self.input?;
+        if self.stage != Stage::Fragment
+            || self.sampled_binding.is_none()
+            || self.texel.is_some()
+            || !matches!(self.def(image)?, Def::SampledImage)
+            || self.width(ty)? != 4
+            || varying.len != 2
+            || uv.len != 2
+            || uv.idx[..2] != varying.idx[..2]
+        {
+            return None;
+        }
+        let mut result = Value {
+            len: 4,
+            idx: [0; 16],
+        };
+        for (i, slot) in result.idx[..4].iter_mut().enumerate() {
+            *slot = self.push(Expr::Input(Type::F32, i as u8))?;
+        }
+        self.texel = Some(result);
+        self.result(id, ty, result)
+    }
+
+    pub(super) fn valid_sampling(&self) -> bool {
+        let Some(texel) = self.texel else {
+            return self.sampled_binding.is_none() && self.input.is_none_or(|v| v.len == 4);
+        };
+        let (Some(uv), Some(out)) = (self.input, self.output) else {
+            return false;
+        };
+        // The current v7 sampler consumes the two interpolated lanes and
+        // repurposes the input registers for the four sampled components.
+        // Do not silently use sampled RG when a later expression needs UV.
+        let mut live = [false; MAX_NODES];
+        for &i in &out.idx[..out.len] {
+            live[i] = true;
+        }
+        for (i, node) in self.nodes.iter().enumerate().rev() {
+            if live[i] {
+                for src in node.sources() {
+                    live[src] = true;
+                }
+            }
+        }
+        texel.idx[..4].iter().any(|&i| live[i]) && !uv.idx[..2].iter().any(|&i| live[i])
     }
 
     fn store(&mut self, pointer: u32, id: u32) -> Option<()> {
@@ -158,6 +208,7 @@ impl Module<'_> {
                 self.result(*id, *ty, Value::single(v.idx[*lane as usize]))
             }
             (83, [ty, id, obj]) => self.result(*id, *ty, self.operand(*obj, *ty)?),
+            (87, [ty, id, image, uv]) => self.sample(*ty, *id, *image, *uv),
             (127, [ty, id, obj]) => {
                 let mut v = self.operand(*obj, *ty)?;
                 let neg = self.push(Expr::Literal(Type::F32, (-1.0f32).to_bits()))?;

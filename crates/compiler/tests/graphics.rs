@@ -456,6 +456,7 @@ fn opt_in_texture_shader_and_descriptor_contract() {
     let fs = compile_sampled_fragment(source).unwrap();
     let p = link(&vs, &fs).unwrap();
     assert_eq!(p.sampler(), Some("source"));
+    assert_eq!(p.sampled_binding(), None);
     assert_eq!(p.varying(), Some("uv"));
     assert_eq!(p.uniform_words(), 0);
     let frag = &p.code()[p.fragment_entry()..];
@@ -1154,6 +1155,71 @@ fn vulkan_spirv_graphics_emit_window_depth_and_typed_varying_from_position() {
         0
     );
     assert!(link_spirv(&flat_vs, "main", &fs, "main").is_err());
+}
+
+#[test]
+fn vulkan_sampling_uses_position_derived_uv_and_a_single_texture_message() {
+    use g31_compiler::graphics::link_spirv;
+    let words = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!("shaders/vulkan-sampled.vert.spv"));
+    let flip = words(include_bytes!("shaders/vulkan-sampled-y.vert.spv"));
+    let fs = words(include_bytes!("shaders/vulkan-sampled.frag.spv"));
+    let signed = words(include_bytes!("shaders/vulkan-signed.frag.spv"));
+    let numbered = words(include_bytes!("shaders/vulkan-binding.frag.spv"));
+    for (vertex, v) in [(&vs, 0.875), (&flip, 0.125)] {
+        for (fragment, binding, remap) in [
+            (&fs, (0, 0), false),
+            (&signed, (0, 0), true),
+            (&numbered, (1, 3), false),
+        ] {
+            let p = link_spirv(vertex, "main", fragment, "main").unwrap();
+            assert_eq!(p.sampled_binding(), Some(binding));
+            assert!(p.sampler().is_some());
+            assert_eq!(p.position_components(), 2);
+            assert_eq!(p.attribute_locations(), [Some(0), None, None]);
+            assert!(p.active_attribute().is_some());
+            assert!(p.uv_attribute().is_none() && p.color_attribute().is_none());
+            assert_eq!(p.interpolator_count(), 1);
+            assert_eq!(p.uniform_words(), 0);
+            let (vcode, fcode) = p.code().split_at(p.fragment_entry());
+            let output = model(
+                vcode,
+                &p.push(Stage::Vertex, [64, 32], &[]).unwrap(),
+                [-0.5, 0.75, f32::NAN, f32::NAN],
+            );
+            assert_eq!(output[0], Some([16., 28., 0., 1.]));
+            assert_eq!(output[1].unwrap()[..2], [0.25, v]);
+            let fpush = p.push(Stage::Fragment, [64, 32], &[]).unwrap();
+            let ops: Vec<_> = fcode[..fcode.len() - 112]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .map(|c| {
+                    let hi = u32::from_le_bytes(c[8..12].try_into().unwrap());
+                    ((u32::from(c[0]) & 7) << 17) | ((hi >> 2) & 0x1ffff)
+                })
+                .collect();
+            assert_eq!(&ops[..2], &[0x50304, 0x58008]);
+            assert_eq!(ops.iter().filter(|&&op| op == 0x58008).count(), 1);
+            for uv in [output[1].unwrap(), [-1., -0.25, f32::NAN, f32::NAN]] {
+                let color = [uv[0], uv[1], 0.75, 0.5];
+                let expected = if remap {
+                    color.map(|x| x * 0.5 + 0.5)
+                } else {
+                    color
+                };
+                assert_eq!(model(fcode, &fpush, uv), [Some(expected), None]);
+            }
+        }
+    }
 }
 
 #[test]

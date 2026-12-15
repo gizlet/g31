@@ -51,6 +51,7 @@ pub struct Program {
     advanced: super::targets::BlendSupport,
     varying: Option<String>,
     sampler: Option<String>,
+    sampled_binding: Option<(u32, u32)>,
     uv: Option<String>,
     depth_restore: bool,
     clip_mask: u8,
@@ -178,6 +179,11 @@ impl Program {
     }
     pub fn sampler(&self) -> Option<&str> {
         self.sampler.as_deref()
+    }
+    /// Vulkan descriptor set and binding for the fragment-stage combined
+    /// image sampler. OpenGL programs use the sampler uniform instead.
+    pub fn sampled_binding(&self) -> Option<(u32, u32)> {
+        self.sampled_binding
     }
     pub fn uv_attribute(&self) -> Option<&str> {
         self.uv.as_deref()
@@ -1133,6 +1139,7 @@ fn link_bound(
         broadcast,
         advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,
+        sampled_binding: fragment.sampled_binding,
         varying,
     })
 }

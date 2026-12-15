@@ -14,6 +14,13 @@ fn pair() -> (Vec<u32>, Vec<u32>) {
     )
 }
 
+fn sampled() -> (Vec<u32>, Vec<u32>) {
+    (
+        words(include_bytes!("shaders/vulkan-sampled.vert.spv")),
+        words(include_bytes!("shaders/vulkan-sampled.frag.spv")),
+    )
+}
+
 // Locate operations in the pristine module by opcode and occurrence.
 // Numeric result IDs and instruction order are assigned by glslang.
 fn at(words: &[u32], opcode: u16, mut occurrence: usize) -> usize {
@@ -160,6 +167,127 @@ fn invalid_local_loads_shuffles_and_extension_instructions_are_rejected() {
         bad[i + arg] = replacement;
         let d = link_spirv(&vs, "draw", &bad, "paint").unwrap_err();
         assert_eq!(d.line, i);
+    }
+}
+
+#[test]
+fn combined_sampler_interface_tracks_spirv_version_and_ignores_debug_names() {
+    let (vs, fs) = sampled();
+    let old = link_spirv(&vs, "main", &fs, "main").unwrap();
+    let mut renamed = fs.clone();
+    let binding = at(&fs, 71, 1);
+    let set = at(&fs, 71, 2);
+    assert_eq!((fs[binding + 2], fs[set + 2]), (33, 34));
+    renamed[binding + 3] = 11;
+    renamed[set + 3] = 4;
+    let name = at(&fs, 5, 2);
+    renamed[name + 2] = u32::from_le_bytes(*b"test");
+    let p = link_spirv(&vs, "main", &renamed, "main").unwrap();
+    assert_eq!(p.sampled_binding(), Some((4, 11)));
+    assert_eq!(p.code(), old.code());
+    for i in [binding, set] {
+        let mut missing = fs.clone();
+        missing.drain(i..i + 4);
+        assert!(link_spirv(&vs, "main", &missing, "main").is_err());
+        let mut repeat = fs.clone();
+        repeat.splice(i..i, fs[i..i + 4].iter().copied());
+        assert!(link_spirv(&vs, "main", &repeat, "main").is_err());
+        let mut foreign = fs.clone();
+        foreign[i + 1] = fs[at(&fs, 59, 2) + 2];
+        assert!(link_spirv(&vs, "main", &foreign, "main").is_err());
+    }
+    let mut missing = fs.clone();
+    missing[1] = 0x10400;
+    assert!(link_spirv(&vs, "main", &missing, "main").is_err());
+    let mut listed = words(include_bytes!("shaders/vulkan-binding.frag.spv"));
+    listed[1] = 0x10300;
+    assert!(link_spirv(&vs, "main", &listed, "main").is_err());
+    let (color_vs, color_fs) = pair();
+    assert_eq!(
+        link_spirv(&color_vs, "main", &color_fs, "main")
+            .unwrap()
+            .sampled_binding(),
+        None
+    );
+    assert!(link_spirv(&color_vs, "main", &fs, "main").is_err());
+    assert!(link_spirv(&vs, "main", &color_fs, "main").is_err());
+}
+
+#[test]
+fn image_shape_storage_inputs_and_lookup_type_are_checked_before_emission() {
+    let (vs, fs) = sampled();
+    let float = fs[at(&fs, 22, 0) + 1];
+    let vec2 = fs[at(&fs, 23, 1) + 1];
+    let image = fs[at(&fs, 25, 0) + 1];
+    let sampler = fs[at(&fs, 59, 1) + 2];
+    let sample = at(&fs, 87, 0);
+    let sampled_image = fs[sample + 3];
+    let coordinates = fs[sample + 4];
+    for (opcode, n, arg, replacement) in [
+        (25, 0, 2, vec2),
+        (25, 0, 3, 3),
+        (25, 0, 4, 1),
+        (25, 0, 5, 1),
+        (25, 0, 6, 1),
+        (25, 0, 7, 0),
+        (25, 0, 7, 2),
+        (25, 0, 8, 1),
+        (27, 0, 2, float),
+        (32, 1, 3, image),
+        (59, 1, 3, 1),
+        (61, 0, 1, image),
+        (87, 0, 1, vec2),
+        (87, 0, 2, coordinates),
+        (87, 0, 3, sampler),
+        (87, 0, 3, coordinates),
+        (87, 0, 4, sampled_image),
+    ] {
+        let mut bad = fs.clone();
+        let i = at(&bad, opcode, n);
+        assert_ne!(bad[i + arg], replacement);
+        bad[i + arg] = replacement;
+        let error = link_spirv(&vs, "main", &bad, "main").unwrap_err();
+        assert_eq!(error.line, i, "{opcode} operand {arg}");
+    }
+    let mut bias = fs.clone();
+    bias[sample] += 2 << 16;
+    bias.splice(sample + 5..sample + 5, [1, coordinates]);
+    assert!(link_spirv(&vs, "main", &bias, "main").is_err());
+    let mut duplicate = fs.clone();
+    let mut second = fs[sample..sample + 5].to_vec();
+    second[2] = fs[3];
+    duplicate[3] += 1;
+    duplicate.splice(sample + 5..sample + 5, second);
+    assert!(link_spirv(&vs, "main", &duplicate, "main").is_err());
+}
+
+#[test]
+fn reject_changed_coordinates_and_live_uv_after_texture_message() {
+    let (vs, fs) = sampled();
+    let sample = at(&fs, 87, 0);
+    let output = at(&fs, 62, 0);
+    let uv = fs[sample + 4];
+    let vec2 = fs[at(&fs, 23, 1) + 1];
+    let vec4 = fs[sample + 1];
+    let next = fs[3];
+    let mut swapped = fs.clone();
+    swapped[3] += 1;
+    swapped[sample + 4] = next;
+    // OpVectorShuffle uv.yx changes the coordinates before the lookup.
+    swapped.splice(sample..sample, [(7 << 16) | 79, vec2, next, uv, uv, 1, 0]);
+    assert!(link_spirv(&vs, "main", &swapped, "main").is_err());
+    for mixed in [false, true] {
+        let mut bad = fs.clone();
+        // vec4(uv,uv) or texture(s,uv)+vec4(uv,uv). The latter must
+        // not read sampled RG in place of the still-live coordinates.
+        let mut ops = vec![(5 << 16) | 80, vec4, next, uv, uv];
+        if mixed {
+            ops.extend([(5 << 16) | 129, vec4, next + 1, fs[sample + 2], next]);
+        }
+        bad[3] += 1 + u32::from(mixed);
+        bad[output + 2] = next + u32::from(mixed);
+        bad.splice(output..output, ops);
+        assert!(link_spirv(&vs, "main", &bad, "main").is_err());
     }
 }
 

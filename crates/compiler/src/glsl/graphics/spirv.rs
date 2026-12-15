@@ -10,6 +10,7 @@ use super::{
 };
 use crate::spirv::{MAX_WORDS, string_prefix};
 
+const UNIFORM_CONSTANT: u32 = 0;
 const INPUT: u32 = 1;
 const OUTPUT: u32 = 3;
 const FUNCTION: u32 = 7;
@@ -20,6 +21,8 @@ enum Ty {
     Signature,
     Int(bool),
     Float(usize),
+    Image2D,
+    Combined,
     Array,
     PerVertex(usize),
     Pointer(u32, u32),
@@ -32,6 +35,7 @@ enum Place {
     Output,
     Position,
     Block(usize),
+    Sampler,
     Local(Option<Value>),
 }
 
@@ -41,6 +45,7 @@ enum Def {
     Glsl450,
     Type(Ty),
     Index(u32),
+    SampledImage,
     Data {
         ty: u32,
         value: Value,
@@ -64,6 +69,8 @@ enum Decoration {
 #[derive(Clone, Copy, Default)]
 struct Metadata {
     decoration: Option<Decoration>,
+    set: Option<u32>,
+    binding: Option<u32>,
     // The only block in this profile is gl_PerVertex. Built-ins can
     // appear in any order, and only Position may be accessed.
     builtins: [Option<u32>; 4],
@@ -95,6 +102,7 @@ enum Phase {
 
 struct Module<'a> {
     stage: Stage,
+    version: u32,
     phase: Phase,
     ids: Vec<Id>,
     entry_id: u32,
@@ -104,6 +112,8 @@ struct Module<'a> {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
     input: Option<Value>,
+    sampled_binding: Option<(u32, u32)>,
+    texel: Option<Value>,
     output_declared: bool,
     position_declared: bool,
     position: Option<Value>,
@@ -116,6 +126,8 @@ impl<'a> Module<'a> {
         if id == 0
             || !matches!(slot.def, Def::Empty)
             || slot.metadata.decoration.is_some()
+            || slot.metadata.set.is_some()
+            || slot.metadata.binding.is_some()
             || slot.metadata.member_names != 0
             || slot.metadata.builtins.iter().any(Option::is_some)
         {
@@ -171,6 +183,8 @@ impl<'a> Module<'a> {
                 m.decoration = Some(Decoration::LocationZero)
             }
             (71, [11, 0]) if m.decoration.is_none() => m.decoration = Some(Decoration::Position),
+            (71, [33, binding]) if m.binding.is_none() => m.binding = Some(*binding),
+            (71, [34, set]) if m.set.is_none() => m.set = Some(*set),
             (72, [index, 11, kind @ (0 | 1 | 3 | 4)]) if !m.builtins.contains(&Some(*kind)) => {
                 if m.builtins
                     .get_mut(*index as usize)?
@@ -189,6 +203,8 @@ impl<'a> Module<'a> {
         let m = self.ids.get(id as usize)?.metadata;
         if self.stage != Stage::Vertex
             || m.decoration != Some(Decoration::Block)
+            || m.set.is_some()
+            || m.binding.is_some()
             || !(1..=4).contains(&fields.len())
             || m.member_names >> fields.len() != 0
             || m.builtins[fields.len()..].iter().any(Option::is_some)
@@ -214,6 +230,17 @@ impl<'a> Module<'a> {
             (21, [32, signed @ 0..=1]) => Ty::Int(*signed == 1),
             (22, [32]) => Ty::Float(1),
             (23, [component, n @ 2..=4]) if self.width(*component)? == 1 => Ty::Float(*n as usize),
+            // Float, 2D, no depth comparison, array or MSAA. A sampled
+            // image has Unknown format and no access qualifier.
+            (25, [component, 1, 0, 0, 0, 1, 0])
+                if self.stage == Stage::Fragment && self.width(*component)? == 1 =>
+            {
+                Ty::Image2D
+            }
+            (27, [image]) if self.ty(*image)? == Ty::Image2D => Ty::Combined,
+            (32, [UNIFORM_CONSTANT, data]) if self.ty(*data)? == Ty::Combined => {
+                Ty::Pointer(UNIFORM_CONSTANT, *data)
+            }
             (28, [component, len])
                 if self.width(*component)? == 1 && (1..=8).contains(&self.index(*len)?) =>
             {
@@ -248,13 +275,21 @@ impl<'a> Module<'a> {
         let Ty::Pointer(storage, ty) = self.ty(ptr)? else {
             return None;
         };
-        if storage != class || !self.interfaces.contains(&id) {
+        // Before SPIR-V 1.4 the interface list only includes stage I/O.
+        // A used descriptor must also be listed in 1.4 and later.
+        let listed = class != UNIFORM_CONSTANT || self.version >= 0x10400;
+        if storage != class || self.interfaces.contains(&id) != listed {
             return None;
         }
         let decoration = self.ids.get_mut(id as usize)?.metadata.decoration.take();
         let place = match (class, self.ty(ty)?, decoration) {
+            (UNIFORM_CONSTANT, Ty::Combined, None) if self.sampled_binding.is_none() => {
+                let m = &mut self.ids[id as usize].metadata;
+                self.sampled_binding = Some((m.set.take()?, m.binding.take()?));
+                Place::Sampler
+            }
             (INPUT, Ty::Float(n), Some(Decoration::LocationZero))
-                if self.input.is_none() && n == if self.stage == Stage::Vertex { 2 } else { 4 } =>
+                if self.input.is_none() && (n == 2 || self.stage == Stage::Fragment && n == 4) =>
             {
                 let mut value = Value {
                     idx: [0; 16],
@@ -266,7 +301,9 @@ impl<'a> Module<'a> {
                 self.input = Some(value);
                 Place::Input
             }
-            (OUTPUT, Ty::Float(4), Some(Decoration::LocationZero)) if !self.output_declared => {
+            (OUTPUT, Ty::Float(n), Some(Decoration::LocationZero))
+                if !self.output_declared && (n == 4 || self.stage == Stage::Vertex && n == 2) =>
+            {
                 self.output_declared = true;
                 Place::Output
             }
@@ -282,7 +319,7 @@ impl<'a> Module<'a> {
             }
             _ => return None,
         };
-        self.globals += 1;
+        self.globals += usize::from(listed);
         self.define(id, Def::Pointer { ty, place })
     }
 
@@ -421,6 +458,8 @@ impl<'a> Module<'a> {
             || self.ids.iter().any(|id| {
                 let m = &id.metadata;
                 m.decoration.is_some()
+                    || m.binding.is_some()
+                    || m.set.is_some()
                     || m.builtins.iter().any(Option::is_some)
                     || m.member_names != 0
                     || (m.named && matches!(id.def, Def::Empty))
@@ -432,6 +471,12 @@ impl<'a> Module<'a> {
             ));
         }
         let vertex = self.stage == Stage::Vertex;
+        if !vertex && !self.valid_sampling() {
+            return Err(error(
+                self.at,
+                "SPIR-V fragment requires a single live sampler2D lookup with unmodified vec2 coordinates",
+            ));
+        }
         if vertex && self.input.is_none() || self.output_declared != self.output.is_some() {
             return Err(error(
                 self.at,
@@ -484,7 +529,8 @@ impl<'a> Module<'a> {
             lines: self.lines,
             main,
             varying: if vertex { self.output } else { None },
-            sampler: None,
+            sampler: self.sampled_binding.map(|_| "combined_image"),
+            sampled_binding: self.sampled_binding,
             uv: None,
             color: None,
             color_varying: None,
@@ -527,6 +573,7 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
     );
     let mut module = Module {
         stage,
+        version: *version,
         phase: Phase::Capability,
         ids,
         entry_id: 0,
@@ -536,6 +583,8 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
         nodes: reserve(MAX_NODES).map_err(oom)?,
         lines: reserve(MAX_NODES).map_err(oom)?,
         input: None,
+        sampled_binding: None,
+        texel: None,
         output_declared: false,
         position_declared: false,
         position: None,
@@ -558,6 +607,7 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
                         71 | 72 => "unsupported SPIR-V interface decoration",
                         19..=59 => "invalid SPIR-V type, declaration or result ID",
                         61 | 62 | 65 => "invalid SPIR-V load, store or access chain",
+                        87 => "unsupported SPIR-V implicit-LOD image sample",
                         _ => "invalid or unsupported SPIR-V graphics instruction",
                     },
                 )
@@ -569,7 +619,8 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
 
 /// Compile and link a Vulkan 1.x graphics pair from native SPIR-V words.
 /// This profile accepts a single straight-line entry per stage and one
-/// optional smooth vec4 varying. Diagnostic locations are word offsets.
+/// optional smooth vec4 varying or a vec2 for an implicit-LOD sampler2D
+/// lookup. Diagnostic locations are word offsets.
 pub fn link_spirv(
     vertex: &[u32],
     vertex_entry: &str,

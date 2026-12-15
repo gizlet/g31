@@ -103,6 +103,33 @@ declares BuiltIn Position without a block. Host tests decode the emitted
 instructions with positive viewport height. Vulkan depth is Z/W and
 the shader preserves Y. The tests check numeric stage values only.
 
+## Vulkan combined image sampling
+
+The sampled vertex shaders consume one vec2 position at location 0 and
+write a smooth vec2 at location 0. The `-y` variant flips V while keeping
+the same clip position. The regular and signed fragment shaders use a
+combined image sampler at set 0, binding 0. The signed variant maps each
+component of the fetched vector from [-1, 1] to [0, 1].
+
+The stripped `vulkan-binding.frag` uses set 1, binding 3 and a local copy
+of the incoming coordinates. Its SPIR-V 1.6 entry point lists the sampler.
+The SPIR-V 1.0 samples list only the stage inputs and outputs. The shader
+tests check both interface contracts and decode the emitted v7 texture
+message, viewport arithmetic and post-sample arithmetic.
+
+```console
+glslang -V --target-env vulkan1.0 -o vulkan-sampled.vert.spv vulkan-sampled.vert
+glslang -V --target-env vulkan1.0 -o vulkan-sampled-y.vert.spv vulkan-sampled-y.vert
+glslang -V --target-env vulkan1.0 -o vulkan-sampled.frag.spv vulkan-sampled.frag
+glslang -V --target-env vulkan1.0 -o vulkan-signed.frag.spv vulkan-signed.frag
+glslang -g0 -V --target-env vulkan1.3 -o vulkan-binding.frag.spv vulkan-binding.frag
+spirv-val --target-env vulkan1.0 vulkan-sampled.vert.spv
+spirv-val --target-env vulkan1.0 vulkan-sampled-y.vert.spv
+spirv-val --target-env vulkan1.0 vulkan-sampled.frag.spv
+spirv-val --target-env vulkan1.0 vulkan-signed.frag.spv
+spirv-val --target-env vulkan1.3 vulkan-binding.frag.spv
+```
+
 ## Indexed GLSL ES compute
 
 These std430 shaders store exactly one 32-bit word at each global X
