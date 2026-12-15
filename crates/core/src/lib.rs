@@ -8,7 +8,7 @@ use std::{
 };
 
 static TABLE: Api = Api {
-    header: Header::new(LINEAR | PRIME),
+    header: Header::new(LINEAR | PRIME | g31_abi::CLEAR_RGBA8),
     open,
     close,
     create,
@@ -17,6 +17,7 @@ static TABLE: Api = Api {
     handle,
     export,
     transfer,
+    clear,
 };
 
 #[unsafe(no_mangle)]
@@ -117,6 +118,33 @@ unsafe extern "C" fn transfer(
     if r.is_ok() { 0 } else { -1 }
 }
 
+/// Synchronous clear used by ordered front ends. The all-zero status is
+/// returned only after the fragment fence retires without upstream errors.
+unsafe extern "C" fn clear(
+    dev: Handle,
+    bo: Handle,
+    width: u32,
+    height: u32,
+    stride: u32,
+    rgba: u32,
+) -> i32 {
+    // SAFETY: device and destination are borrowed from their owners for this call.
+    let (Some(d), Some(b)) = (unsafe { dev.cast::<Device>().as_ref() }, unsafe {
+        bo.cast::<Buffer>().as_ref()
+    }) else {
+        return -1;
+    };
+    if b.file_id() != d.id() || u64::from(stride) * u64::from(height) > b.size() {
+        return -1;
+    }
+    match d
+        .clear_rgba8(b, [width, height], stride, rgba.to_le_bytes(), &[])
+        .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
+    {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,7 +154,7 @@ mod tests {
         unsafe {
             let table = g31_abi::resolve(g31_get_api_v1, PRIME | LINEAR).unwrap();
             assert!(std::ptr::eq(table, &TABLE));
-            assert!(g31_abi::resolve(g31_get_api_v1, 4).is_none());
+            assert!(g31_abi::resolve(g31_get_api_v1, 8).is_none());
             assert!((table.open)(-1).is_null());
             assert!((table.create)(null_mut(), 1).is_null());
             assert!((table.import)(null_mut(), -1, 0).is_null());

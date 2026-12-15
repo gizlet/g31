@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 struct g31_header { uint16_t major, minor; uint32_t bytes; uint64_t features; };
-enum { G31_LINEAR = 1, G31_PRIME = 2 };
+enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4 };
 struct g31_api_v1 {
     struct g31_header header;
     void *(*open)(int fd);
@@ -18,6 +18,7 @@ struct g31_api_v1 {
     uint32_t (*handle)(void *bo);
     int (*export_fd)(void *bo);
     int (*transfer)(void *bo, uint64_t offset, uint8_t *data, size_t bytes, bool write);
+    int (*clear)(void *device, void *bo, uint32_t width, uint32_t height, uint32_t stride, uint32_t rgba);
 };
 const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
 #ifdef __cplusplus
