@@ -23,6 +23,12 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) dynamic_id: bool,
+    pub(super) extended_types: bool,
+    pub(super) int8: bool,
+    pub(super) int16: bool,
+    pub(super) int64: bool,
+    pub(super) float16: bool,
     pub(super) size_control: bool,
     pub(super) full_subgroups: bool,
     pub(super) memory_model: bool,
@@ -46,6 +52,10 @@ pub(super) struct Enabled {
 impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
+            "subgroupBroadcastDynamicId" => Some(&mut self.dynamic_id),
+            "shaderSubgroupExtendedTypes" => Some(&mut self.extended_types),
+            "shaderInt8" => Some(&mut self.int8),
+            "shaderFloat16" => Some(&mut self.float16),
             "subgroupSizeControl" => Some(&mut self.size_control),
             "computeFullSubgroups" => Some(&mut self.full_subgroups),
             "vulkanMemoryModel" => Some(&mut self.memory_model),
@@ -161,6 +171,12 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
                 return Err(INVALID);
             }
             match i * 4 {
+                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int16) => {
+                    enabled.int16 = true
+                }
+                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int64) => {
+                    enabled.int64 = true
+                }
                 n if n
                     == std::mem::offset_of!(
                         vk::PhysicalDeviceFeatures,
@@ -232,6 +248,10 @@ mod tests {
                     data.payload[i] = vk::TRUE;
                     let mut expected = Enabled::default();
                     match *field {
+                        "subgroupBroadcastDynamicId" => expected.dynamic_id = true,
+                        "shaderSubgroupExtendedTypes" => expected.extended_types = true,
+                        "shaderInt8" => expected.int8 = true,
+                        "shaderFloat16" => expected.float16 = true,
                         "subgroupSizeControl" => expected.size_control = true,
                         "computeFullSubgroups" => expected.full_subgroups = true,
                         "vulkanMemoryModel" => expected.memory_model = true,

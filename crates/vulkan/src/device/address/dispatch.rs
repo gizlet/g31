@@ -81,7 +81,7 @@ impl Kernel {
             _ => return Err(INVALID),
         };
         if info.push_bytes != bytes
-            || layout.push < bytes as usize
+            || !layout.covers_prefix(bytes as usize)
             || !(1..=64).contains(&info.local_x)
         {
             return Err(INVALID);
@@ -132,17 +132,19 @@ impl Kernel {
         }
         Ok((va, spans))
     }
+    pub(in crate::device) fn push_mask(&self) -> u64 {
+        (1u64 << (self.info.push_bytes / 4)) - 1
+    }
     pub(in crate::device) fn record(
         self: &Arc<Self>,
         groups: u32,
         counts: Option<(Weak<Backing>, u64)>,
         values: &[u8],
-        push_size: usize,
         written: u64,
         maintenance: bool,
     ) -> Result<Recorded> {
         let n = self.info.push_bytes as usize;
-        let needed = (1u64 << (n / 4)) - 1;
+        let needed = self.push_mask();
         // Even when numeric push values may be undefined, the entire
         // address root must be available before a native job can use it.
         let mask = match self.info.operation {
@@ -151,7 +153,7 @@ impl Kernel {
             _ => 3,
         };
         let required = if maintenance { mask } else { needed };
-        if written & required != required || push_size != self.layout.push {
+        if written & required != required {
             return Err(INVALID);
         }
         let mut push = [0; 24];

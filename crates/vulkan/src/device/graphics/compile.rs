@@ -203,9 +203,6 @@ unsafe fn compile(
                 return Err(INVALID);
             }
             subgroup::Launch::stage(request.logical, stage)?;
-            if !stage.p_specialization_info.is_null() {
-                return Err(UNSUPPORTED);
-            }
             let i = match stage.stage {
                 vk::ShaderStageFlags::VERTEX => 0,
                 vk::ShaderStageFlags::FRAGMENT => 1,
@@ -214,6 +211,11 @@ unsafe fn compile(
             let module = stage.module.get()?;
             if module.device != device || stages[i].is_some() {
                 return Err(INVALID);
+            }
+            if !pipeline::specializations::collect(&module.words, stage.p_specialization_info)?
+                .is_empty()
+            {
+                return Err(UNSUPPORTED);
             }
             stages[i] = Some((&module.words, stage.p_name));
         }

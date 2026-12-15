@@ -171,7 +171,10 @@ fn device(enabled: bool, trace: Trace) -> ash::Device {
         compute: table,
         // This fixture deliberately implements only the address prefix.
         header: g31_abi::Header::new(
-            core().header.features & !(g31_abi::COMPUTE_VISIBILITY | g31_abi::COMPUTE_SUBGROUP),
+            core().header.features
+                & !(g31_abi::COMPUTE_VISIBILITY
+                    | g31_abi::COMPUTE_SUBGROUP
+                    | g31_abi::COMPUTE_BALLOT),
         ),
         close,
         fence_status: poll,

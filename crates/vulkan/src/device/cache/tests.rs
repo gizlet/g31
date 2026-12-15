@@ -267,6 +267,8 @@ fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
             compute: &*(api.compute)(),
             graphics: Some(&*(api.graphics)()),
             address: api.compute_address(),
+            ballots: api.compute_ballot(),
+            ballot_mask: g31_abi::BALLOT_MAINTENANCE4,
             subgroups: api.compute_subgroup(),
             memory_model: api.compute_visibility(),
             device_scope: false,

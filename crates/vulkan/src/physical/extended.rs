@@ -71,7 +71,8 @@ unsafe extern "system" fn properties2(
                     PhysicalDeviceVulkan11Properties,
                     subgroup_size = SIZE,
                     subgroup_supported_stages = vk::ShaderStageFlags::COMPUTE,
-                    subgroup_supported_operations = vk::SubgroupFeatureFlags::BASIC,
+                    subgroup_supported_operations =
+                        vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT,
                     max_per_set_descriptors = 25,
                     max_memory_allocation_size = limit
                 ),
@@ -140,7 +141,8 @@ unsafe extern "system" fn properties2(
                         PhysicalDeviceSubgroupProperties,
                         subgroup_size = SIZE,
                         supported_stages = vk::ShaderStageFlags::COMPUTE,
-                        supported_operations = vk::SubgroupFeatureFlags::BASIC
+                        supported_operations =
+                            vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT
                     )
                 }
                 vk::StructureType::PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES => {

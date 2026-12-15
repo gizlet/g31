@@ -52,6 +52,7 @@ pub(super) enum Profile {
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
     Subgroup(g31_abi::SubgroupInfo),
+    Ballot(g31_abi::BallotInfo),
 }
 pub(super) struct Executable {
     pub(super) profile: Profile,
@@ -75,6 +76,8 @@ struct Compiler {
     compute: &'static g31_abi::Compute,
     graphics: Option<&'static g31_abi::Graphics>,
     address: Option<&'static g31_abi::ComputeAddress>,
+    ballots: Option<&'static g31_abi::ComputeBallot>,
+    ballot_mask: u32,
     subgroups: Option<&'static g31_abi::ComputeSubgroup>,
     memory_model: Option<&'static g31_abi::ComputeVisibility>,
     device_scope: bool,
@@ -84,6 +87,13 @@ impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            ballot_mask: d.ballot_mask,
+            ballots: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_ballot() }),
             // SAFETY: Render owns a negotiated, process-lifetime root.
             subgroups: d
                 .queue
@@ -141,6 +151,7 @@ struct Requirements {
     local_size_id: bool,
     atomic_add: bool,
     subgroup: bool,
+    ballot: Option<u32>,
 }
 
 impl Requirements {
@@ -156,6 +167,11 @@ impl Requirements {
             }
             match (word & 0xffff, &code[1..n]) {
                 (17, [61]) => req.subgroup = true, // GroupNonUniform
+                (17, [64]) if req.ballot.is_none() => {
+                    // GroupNonUniformBallot
+                    req.subgroup = true;
+                    req.ballot = Some(ballot::requirements(words));
+                }
                 (17, [5345]) => req.vulkan = true,
                 (17, [5346]) => {
                     req.vulkan = true;
@@ -179,6 +195,9 @@ impl Requirements {
         (device.maintenance4 || !self.local_size_id)
             && (device.address.is_some() || !self.physical)
             && (device.subgroups.is_some() || !self.subgroup)
+            && self
+                .ballot
+                .is_none_or(|mask| device.ballots.is_some() && mask & !device.ballot_mask == 0)
             && (device.memory_model.is_some() || !self.vulkan)
             && (device.device_scope || !self.device)
     }
@@ -236,6 +255,27 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.requirements.ballot.is_some() => {
+                    let ops = device.ballots.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::BallotInfo::default();
+                    let raw = (ops.compile_ballot)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    let program = Executable {
+                        profile: Profile::Ballot(info),
+                        raw,
+                        destroy: ops.destroy_ballot,
+                    };
+                    if info.requires & !device.ballot_mask != 0 {
+                        return Err(UNSUPPORTED);
+                    }
+                    program
+                }
                 Input::Compute(s, specs) if s.requirements.subgroup => {
                     let ops = device.subgroups.ok_or(UNSUPPORTED)?;
                     let mut info = g31_abi::SubgroupInfo::default();

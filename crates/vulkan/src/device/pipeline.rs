@@ -6,10 +6,13 @@ use super::{
     *,
 };
 
+#[cfg(test)]
+mod ballot_tests;
 pub(super) mod creation;
 #[cfg(test)]
 mod indexed;
 mod interface;
+pub(super) mod specializations;
 #[cfg(test)]
 mod subgroup_tests;
 mod uniforms;
@@ -32,6 +35,20 @@ pub(super) struct PipelineLayout {
     pub device: vk::Device,
     pub sets: Vec<Layout>,
     pub push: usize,
+    pub push_words: u64,
+}
+impl PipelineLayout {
+    // The compute profile admits a single contiguous range. Comparing
+    // its first and end word is equivalent to comparing the whole mask.
+    pub(super) fn push_range(&self) -> [u8; 2] {
+        [
+            self.push_words.trailing_zeros() as u8,
+            (self.push / 4) as u8,
+        ]
+    }
+    pub(super) fn covers_prefix(&self, bytes: usize) -> bool {
+        bytes == 0 || bytes <= self.push && self.push_words & 1 != 0
+    }
 }
 impl Object for vk::PipelineLayout {
     type Data = Arc<PipelineLayout>;
@@ -78,6 +95,27 @@ pub(crate) struct Invocation {
 }
 
 impl Kernel {
+    pub(super) fn capture_push(&self, bytes: &[u8; MAX_PUSH]) -> Result<Vec<u8>> {
+        let mut push = Vec::new();
+        push.try_reserve_exact(self.bytes).map_err(|_| OOM)?;
+        push.extend_from_slice(&bytes[..self.bytes]);
+        if let cache::Profile::Ballot(info) = self.program.profile {
+            // A fixed source can leave the first word entirely outside the
+            // declared push range. Do not pass unrelated bytes into the core.
+            if info.push_mask & 1 == 0 {
+                push[..4].fill(0);
+            } else if u32::from_ne_bytes(push[..4].try_into().unwrap()) >= g31_abi::SUBGROUP_SIZE {
+                return Err(INVALID);
+            }
+        }
+        Ok(push)
+    }
+    pub(super) fn push_mask(&self) -> u64 {
+        match self.program.profile {
+            cache::Profile::Ballot(info) => info.push_mask.into(),
+            _ => (1u64 << (self.bytes / 4)) - 1,
+        }
+    }
     fn required(&self, x: u32) -> std::result::Result<u64, Error> {
         match (self.indexed, x) {
             (false, 1) => Ok(4),
@@ -85,6 +123,7 @@ impl Kernel {
                 let stride = match self.program.profile {
                     cache::Profile::Visibility(_) => 16,
                     cache::Profile::Subgroup(_) => g31_abi::SUBGROUP_STRIDE,
+                    cache::Profile::Ballot(info) => u64::from(info.stride),
                     cache::Profile::Standard => 4,
                     cache::Profile::Address(_) => return Err(Error::InvalidRange),
                 };
@@ -219,7 +258,19 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if matches!(self.kernel.program.profile, cache::Profile::Subgroup(_)) {
+            if matches!(self.kernel.program.profile, cache::Profile::Ballot(_)) {
+                let ops = render.api.compute_ballot().ok_or(Error::DeviceLost)?;
+                (ops.submit_ballot)(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if matches!(self.kernel.program.profile, cache::Profile::Subgroup(_)) {
                 let ops = render.api.compute_subgroup().ok_or(Error::DeviceLost)?;
                 (ops.submit_subgroup)(
                     render.device,
@@ -297,21 +348,35 @@ unsafe extern "system" fn layout(
             sets.push(**layout);
         }
         binding::validate_layouts(&sets)?;
-        let push = if let Some(range) =
+        let (push, push_words) = if let Some(range) =
             items(info.p_push_constant_ranges, info.push_constant_range_count)?.first()
         {
             if range.stage_flags != vk::ShaderStageFlags::COMPUTE
-                || range.offset != 0
+                || !range.offset.is_multiple_of(4)
+                || range
+                    .offset
+                    .checked_add(range.size)
+                    .is_none_or(|end| end as usize > MAX_PUSH)
                 || !range.size.is_multiple_of(4)
                 || !(4..=MAX_PUSH).contains(&(range.size as usize))
             {
                 return Err(UNSUPPORTED);
             }
-            range.size as usize
+            let words = ((1u64 << (range.size / 4)) - 1) << (range.offset / 4);
+            ((range.offset + range.size) as usize, words)
         } else {
-            0
+            (0, 0)
         };
-        create(out, alloc, Arc::new(PipelineLayout { device, sets, push }))
+        create(
+            out,
+            alloc,
+            Arc::new(PipelineLayout {
+                device,
+                sets,
+                push,
+                push_words,
+            }),
+        )
     })
 }
 
@@ -367,38 +432,12 @@ unsafe fn compile(
         return Err(UNSUPPORTED);
     }
     let launch = unsafe { subgroup::Launch::stage(request.logical, stage)? };
-    let mut specs = Vec::<[u32; 2]>::new();
-    if !stage.p_specialization_info.is_null() {
-        let spec = &unsafe { items(stage.p_specialization_info, 1)? }[0];
-        if spec.map_entry_count > 62 {
-            return Err(UNSUPPORTED);
-        }
-        specs
-            .try_reserve_exact(spec.map_entry_count as usize)
-            .map_err(|_| OOM)?;
-        for entry in unsafe { items(spec.p_map_entries, spec.map_entry_count)? } {
-            let offset = entry.offset as usize;
-            if entry.size != 4
-                || spec.p_data.is_null()
-                || offset.checked_add(4).is_none_or(|n| n > spec.data_size)
-            {
-                return Err(INVALID);
-            }
-            let value = unsafe {
-                spec.p_data
-                    .cast::<u8>()
-                    .add(offset)
-                    .cast::<u32>()
-                    .read_unaligned()
-            };
-            specs.push([entry.constant_id, value]);
-        }
-    }
     let layout = unsafe { info.layout.get()? }.clone();
     let shader = unsafe { stage.module.get()? };
     if shader.device != device || layout.device != device {
         return Err(INVALID);
     }
+    let specs = unsafe { specializations::collect(&shader.words, stage.p_specialization_info)? };
     let key = cache::Key::compute(
         &shader.words,
         unsafe { CStr::from_ptr(stage.p_name) },
@@ -413,6 +452,15 @@ unsafe fn compile(
         )?));
     }
     let storage = match program.profile {
+        cache::Profile::Ballot(info) => {
+            ballot::validate(request.logical, info)?;
+            Some((
+                info.local_x,
+                info.set,
+                info.binding,
+                info.push_bytes as usize,
+            ))
+        }
         cache::Profile::Subgroup(info) => Some((info.local_x, info.set, info.binding, 0)),
         cache::Profile::Visibility(info) => {
             if request.logical.memory_model.is_none()
@@ -435,7 +483,13 @@ unsafe fn compile(
     if let Some((local_x, set, binding, bytes)) = storage {
         launch.check(local_x)?;
         let set = set as usize;
-        if layout.push < bytes
+        let covered = match program.profile {
+            cache::Profile::Ballot(info) => {
+                u64::from(info.declared_push_mask) & !layout.push_words == 0
+            }
+            _ => layout.covers_prefix(bytes),
+        };
+        if !covered
             || layout
                 .sets
                 .get(set)
@@ -474,7 +528,7 @@ unsafe fn compile(
         || indexed > 1
         || (indexed == 0 && kernel.local_x != 1)
         || !size.is_multiple_of(4)
-        || size as usize > kernel.layout.push
+        || !kernel.layout.covers_prefix(size as usize)
         || kernel
             .layout
             .sets

@@ -35,7 +35,8 @@ struct Bindings {
     sets: [Option<Bound>; MAX_SETS],
     bytes: [u8; MAX_PUSH],
     written: u64,
-    push_size: usize,
+    // Updating one push range leaves every other word undisturbed.
+    push_ranges: [[u8; 2]; MAX_PUSH / 4],
     error: Option<vk::Result>,
 }
 impl Default for Bindings {
@@ -48,7 +49,7 @@ impl Default for Bindings {
             sets: std::array::from_fn(|_| None),
             bytes: [0; MAX_PUSH],
             written: 0,
-            push_size: 0,
+            push_ranges: [[0; 2]; MAX_PUSH / 4],
             error: None,
         }
     }
@@ -385,18 +386,38 @@ unsafe extern "system" fn push(
             {
                 return Err(INVALID);
             }
-            if state.push_size != layout.push {
-                state.written = 0;
-                state.push_size = layout.push;
+            let mask = ((1u64 << (size / 4)) - 1) << (offset / 4);
+            if mask & !layout.push_words != 0 {
+                return Err(INVALID);
             }
+            state.push_ranges[start / 4..end / 4].fill(layout.push_range());
             state.bytes[start..end].copy_from_slice(items(values.cast(), size)?);
-            state.written |= ((1u64 << (size / 4)) - 1) << (offset / 4);
+            state.written |= mask;
             Ok(())
         })
     }
 }
 
 impl Bindings {
+    fn check_push(
+        &self,
+        layout: &pipeline::PipelineLayout,
+        required: u64,
+        maintenance4: bool,
+    ) -> Result {
+        if !maintenance4 && self.written & required != required {
+            return Err(INVALID);
+        }
+        let mut used = self.written & required;
+        let range = layout.push_range();
+        while used != 0 {
+            if self.push_ranges[used.trailing_zeros() as usize] != range {
+                return Err(INVALID);
+            }
+            used &= used - 1;
+        }
+        Ok(())
+    }
     fn record_dispatch(
         &self,
         stream: &queue::Buffer,
@@ -408,14 +429,8 @@ impl Bindings {
             return Err(INVALID);
         }
         if let Some(k) = &self.address {
-            let packet = k.record(
-                x,
-                indirect,
-                &self.bytes,
-                self.push_size,
-                self.written,
-                maintenance4,
-            )?;
+            self.check_push(&k.layout, k.push_mask(), maintenance4)?;
+            let packet = k.record(x, indirect, &self.bytes, self.written, maintenance4)?;
             stream.address(packet).map_err(error)
         } else {
             stream
@@ -436,20 +451,13 @@ impl Bindings {
         if groups_x > 65535 || !kernel.indexed && groups_x > 1 {
             return Err(UNSUPPORTED);
         }
-        let required = (1u64 << (kernel.bytes / 4)) - 1;
-        if !maintenance4 && self.written & required != required
-            || self.written & required != 0 && self.push_size != kernel.layout.push
-        {
-            return Err(INVALID);
-        }
+        self.check_push(&kernel.layout, kernel.push_mask(), maintenance4)?;
         let binding = self.sets[kernel.set]
             .as_ref()
             .filter(|bound| bound.valid_for(&kernel.layout, kernel.set))
             .ok_or(INVALID)?
             .clone();
-        let mut push = Vec::new();
-        push.try_reserve_exact(kernel.bytes).map_err(|_| OOM)?;
-        push.extend_from_slice(&self.bytes[..kernel.bytes]);
+        let push = kernel.capture_push(&self.bytes)?;
         let packet = Recorded {
             inputs: kernel.capture_uniforms(&self.sets)?,
             kernel,

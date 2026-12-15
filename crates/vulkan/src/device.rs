@@ -11,6 +11,7 @@ use std::{
 };
 
 pub(crate) mod address;
+mod ballot;
 mod binding;
 pub(super) mod cache;
 mod command;
@@ -205,6 +206,7 @@ struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
     addresses: Option<Arc<address::Space>>,
+    ballot_mask: u32,
     size_control: bool,
     full_subgroups: bool,
     memory_model: Option<&'static g31_abi::ComputeVisibility>,
@@ -303,6 +305,7 @@ impl Logical {
             sampled,
             private: private::State::default(),
             addresses: None,
+            ballot_mask: 0,
             size_control: false,
             full_subgroups: false,
             memory_model: None,
@@ -420,6 +423,7 @@ pub(super) unsafe extern "system" fn open(
                     .ok_or(UNSUPPORTED)?,
             );
         }
+        logical.ballot_mask = ballot::enabled(enabled);
         logical.size_control = enabled.size_control;
         logical.full_subgroups = enabled.full_subgroups;
         logical.device_scope = enabled.device_scope;

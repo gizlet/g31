@@ -21,6 +21,13 @@ pub(in crate::device) fn configured(
             Some(address::Space::new(logical.queue.backend.render.as_ref().unwrap()).unwrap());
     })
 }
+pub(in crate::device) fn ballot_host(mask: u32) -> ash::Device {
+    fixture(true, mask & g31_abi::BALLOT_MAINTENANCE4 != 0, |d, _| {
+        d.ballot_mask = mask;
+        d.size_control = true;
+        d.full_subgroups = true;
+    })
+}
 fn fixture(
     enabled: bool,
     maintenance4: bool,

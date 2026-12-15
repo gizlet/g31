@@ -6,6 +6,8 @@ use super::*;
 mod address;
 #[cfg(target_os = "linux")]
 mod address_reference;
+#[cfg(target_os = "linux")]
+mod ballots;
 mod draw;
 mod image_board;
 #[cfg(target_os = "linux")]

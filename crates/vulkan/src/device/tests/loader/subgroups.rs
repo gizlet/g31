@@ -118,7 +118,7 @@ pub(super) fn exercise(
         basic.supported_operations,
         core.subgroup_supported_operations,
     ] {
-        assert!(ops == vk::SubgroupFeatureFlags::BASIC);
+        assert!(ops == vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::BALLOT);
     }
     for (min, max, groups) in [
         (

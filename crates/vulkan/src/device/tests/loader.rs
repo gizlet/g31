@@ -17,6 +17,7 @@ static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
 type Dispatch = (u64, u32, u64, [u8; 8], u32);
 static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+mod ballots;
 mod graphics;
 mod ordering;
 mod pointers;
@@ -121,7 +122,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::SUBGROUP_FEATURES) }.unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::BALLOT_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -141,37 +142,42 @@ unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u
     true
 }
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<g31_abi::ComputeSubgroup> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeBallot> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        g31_abi::ComputeSubgroup {
-            compile_subgroup: subgroups::compile,
-            destroy_subgroup: subgroups::destroy,
-            submit_subgroup: subgroups::submit,
-            base: g31_abi::ComputeVisibility {
-                compile_visibility: ordering::compile,
-                destroy_visibility: ordering::destroy,
-                submit_visibility: ordering::submit,
-                base: g31_abi::ComputeAddress {
-                    buffer_address: pointers::va,
-                    compile_address: pointers::compile,
-                    destroy_address: pointers::destroy,
-                    submit_address: pointers::submit,
-                    base: ComputeUniforms {
-                        uniforms: ext.uniforms,
-                        read_uniform,
-                        base: Compute {
-                            compile: api.compile,
-                            reflect: api.reflect,
-                            destroy: api.destroy,
-                            submit,
-                            map,
-                            unmap,
-                            gpu_id: api.gpu_id,
-                            grid: api.grid,
-                            submit_1d,
-                            read_dispatch,
+        g31_abi::ComputeBallot {
+            compile_ballot: ballots::compile,
+            destroy_ballot: ballots::destroy,
+            submit_ballot: ballots::submit,
+            base: g31_abi::ComputeSubgroup {
+                compile_subgroup: subgroups::compile,
+                destroy_subgroup: subgroups::destroy,
+                submit_subgroup: subgroups::submit,
+                base: g31_abi::ComputeVisibility {
+                    compile_visibility: ordering::compile,
+                    destroy_visibility: ordering::destroy,
+                    submit_visibility: ordering::submit,
+                    base: g31_abi::ComputeAddress {
+                        buffer_address: pointers::va,
+                        compile_address: pointers::compile,
+                        destroy_address: pointers::destroy,
+                        submit_address: pointers::submit,
+                        base: ComputeUniforms {
+                            uniforms: ext.uniforms,
+                            read_uniform,
+                            base: Compute {
+                                compile: api.compile,
+                                reflect: api.reflect,
+                                destroy: api.destroy,
+                                submit,
+                                map,
+                                unmap,
+                                gpu_id: api.gpu_id,
+                                grid: api.grid,
+                                submit_1d,
+                                read_dispatch,
+                            },
                         },
                     },
                 },
@@ -620,6 +626,16 @@ fn loader_vk04_submit() {
             .push_next(&mut transitive);
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
+        ballots::exercise(
+            physical,
+            gpa,
+            open,
+            get_features2,
+            symbol!(
+                c"vkGetPhysicalDeviceFeatures",
+                PFN_vkGetPhysicalDeviceFeatures
+            ),
+        );
         subgroups::exercise(
             physical,
             gpa,

@@ -134,7 +134,7 @@ impl Bound {
             return index < pipeline.sets.len();
         }
         self.layout.device == pipeline.device
-            && self.layout.push == pipeline.push
+            && self.layout.push_words == pipeline.push_words
             && self
                 .layout
                 .sets

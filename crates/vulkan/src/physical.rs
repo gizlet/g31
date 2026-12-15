@@ -183,6 +183,8 @@ unsafe fn clear<T: Default>(out: *mut T) {
 fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let sampled = physical.is_some_and(|p| p.graphics() && p.transfers());
     vk::PhysicalDeviceFeatures::default()
+        .shader_int16(physical.is_some())
+        .shader_int64(physical.is_some())
         .texture_compression_etc2(sampled)
         .texture_compression_astc_ldr(sampled)
 }
