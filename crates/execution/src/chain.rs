@@ -1,0 +1,312 @@
+//! Freeze the final address graph for **one** hardware chain. The encoder must
+//! register every address it emits, including private scratch and code. The
+//! backend matches these identities to live BO leases before issuing the ioctl.
+
+use crate::Error;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A handle is scoped to one open DRM file and may be recycled after close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bo {
+    pub file: u64,
+    pub handle: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mapping {
+    pub file: u64,
+    pub handle: u32,
+    pub generation: u64,
+    pub gpu_va: u64,
+    pub size: u64,
+    /// Identity of the dma-resv, shared by aliases, independent of GEM identity.
+    pub reservation: u64,
+    /// May be dereferenced through a device address on this logical device.
+    pub bda: bool,
+}
+
+impl Mapping {
+    pub fn bo(self) -> Bo {
+        Bo {
+            file: self.file,
+            handle: self.handle,
+            generation: self.generation,
+        }
+    }
+
+    /// Validate a suballocated code range against the Bifrost 24-bit PC.
+    pub fn executable(self, offset: u64, bytes: u64) -> Result<u64, Error> {
+        const SEGMENT: u64 = 1 << 24;
+        if !self.size.is_power_of_two()
+            || self.size >= SEGMENT
+            || !self.gpu_va.is_multiple_of(self.size)
+            || self.gpu_va < 32 << 20
+            || self
+                .gpu_va
+                .checked_add(self.size)
+                .is_none_or(|end| end > 1 << 32)
+        {
+            return Err(Error::InvalidRange);
+        }
+        let va = self.resolve(offset, bytes)?;
+        if va / SEGMENT != (va + (bytes - 1)) / SEGMENT {
+            return Err(Error::InvalidRange);
+        }
+        Ok(va)
+    }
+
+    fn resolve(self, offset: u64, bytes: u64) -> Result<u64, Error> {
+        if bytes == 0 || offset.checked_add(bytes).is_none_or(|end| end > self.size) {
+            return Err(Error::InvalidRange);
+        }
+        self.gpu_va.checked_add(offset).ok_or(Error::InvalidRange)
+    }
+}
+
+/// An exact byte range referenced by a descriptor or an indirect candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Address {
+    pub bo: Bo,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+impl Address {
+    pub const fn new(bo: Bo, offset: u64, bytes: u64) -> Self {
+        Self { bo, offset, bytes }
+    }
+}
+
+/// Per logical device. Make all device-address-capable allocations visible
+/// here, even those absent from descriptor bindings.
+#[derive(Debug)]
+pub struct AddressSpace {
+    file: u64,
+    objects: BTreeMap<u32, Mapping>,
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl AddressSpace {
+    pub fn new(file: u64) -> Self {
+        Self {
+            file,
+            objects: BTreeMap::new(),
+            ranges: BTreeMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, mapping: Mapping) -> Result<Bo, Error> {
+        let Mapping {
+            file,
+            gpu_va,
+            size,
+            handle,
+            ..
+        } = mapping;
+        if file != self.file {
+            return Err(Error::ForeignFile);
+        }
+        let end = gpu_va.checked_add(size).ok_or(Error::InvalidRange)?;
+        if gpu_va == 0 || size == 0 || handle == 0 {
+            return Err(Error::InvalidRange);
+        }
+        if self.objects.get(&handle) == Some(&mapping) {
+            return Ok(mapping.bo());
+        }
+        if self.objects.contains_key(&handle)
+            || self
+                .ranges
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &last)| last > gpu_va)
+        {
+            return Err(Error::MappingConflict);
+        }
+        self.ranges.insert(gpu_va, end);
+        self.objects.insert(handle, mapping);
+        Ok(mapping.bo())
+    }
+
+    pub fn remove(&mut self, key: Bo) -> Result<(), Error> {
+        let va = self.lookup(key)?.gpu_va;
+        self.ranges.remove(&va);
+        self.objects.remove(&key.handle);
+        Ok(())
+    }
+
+    fn lookup(&self, key: Bo) -> Result<&Mapping, Error> {
+        if key.file != self.file {
+            return Err(Error::ForeignFile);
+        }
+        self.objects
+            .get(&key.handle)
+            .filter(|m| m.generation == key.generation)
+            .ok_or(Error::StaleObject)
+    }
+
+    pub fn resolve(&self, address: Address) -> Result<u64, Error> {
+        self.lookup(address.bo)?
+            .resolve(address.offset, address.bytes)
+    }
+
+    /// Traverse all reachable descriptor addresses, rejecting stale patches.
+    /// A checked chain borrows this address space until submitted so the BDA
+    /// candidate set cannot change under the submission.
+    pub fn check(&self, chain: &Chain) -> Result<CheckedChain<'_>, Error> {
+        let jc = self.resolve(chain.root)?;
+        if !jc.is_multiple_of(64) {
+            return Err(Error::InvalidAlignment);
+        }
+        if chain.root.bytes < 32 {
+            return Err(Error::InvalidRange);
+        }
+        if chain.writes_timestamp && !chain.cycle_count {
+            return Err(Error::MissingCycleCounter);
+        }
+        let mut objects = BTreeSet::new();
+        let mut reached = BTreeSet::new();
+        let mut todo = vec![chain.root];
+        if chain.uses_bda {
+            for m in self.objects.values().filter(|m| m.bda) {
+                objects.insert(m.handle);
+            }
+            // Also follow the references of descriptors that may themselves
+            // be reached through a dynamically produced address.
+            for &src in chain.edges.keys() {
+                if self.lookup(src.bo)?.bda {
+                    todo.push(src);
+                }
+            }
+        }
+        while let Some(addr) = todo.pop() {
+            if !reached.insert(addr) {
+                continue;
+            }
+            self.resolve(addr)?;
+            objects.insert(addr.bo.handle);
+            if let Some(edges) = chain.edges.get(&addr) {
+                for &(target, encoded) in edges {
+                    let va = self.resolve(target)?;
+                    if encoded.is_some_and(|observed| observed != va) {
+                        return Err(Error::UncoveredAddress);
+                    }
+                    todo.push(target);
+                }
+            }
+        }
+        if chain.edges.keys().any(|src| !reached.contains(src)) {
+            return Err(Error::UnreachableAddress);
+        }
+        let mut checked = CheckedChain {
+            space: self,
+            jc,
+            cycle_count: chain.cycle_count,
+            handles: Vec::with_capacity(objects.len()),
+            generations: Vec::with_capacity(objects.len()),
+            gpu_vas: Vec::with_capacity(objects.len()),
+            sizes: Vec::with_capacity(objects.len()),
+        };
+        for handle in objects {
+            let mapping = &self.objects[&handle];
+            checked.handles.push(handle);
+            checked.generations.push(mapping.generation);
+            checked.gpu_vas.push(mapping.gpu_va);
+            checked.sizes.push(mapping.size);
+        }
+        Ok(checked)
+    }
+}
+
+#[derive(Debug)]
+pub struct Chain {
+    root: Address,
+    edges: BTreeMap<Address, Vec<(Address, Option<u64>)>>,
+    pub uses_bda: bool,
+    pub writes_timestamp: bool,
+    pub cycle_count: bool,
+}
+
+impl Chain {
+    pub fn new(root: Address) -> Self {
+        Self {
+            root,
+            edges: BTreeMap::new(),
+            uses_bda: false,
+            writes_timestamp: false,
+            cycle_count: false,
+        }
+    }
+
+    /// Pass the untagged address read back from the final encoded bytes.
+    pub fn reference(&mut self, source: Address, target: Address, encoded_va: u64) {
+        self.edges
+            .entry(source)
+            .or_default()
+            .push((target, Some(encoded_va)));
+    }
+
+    /// Register one of the legal targets of a GPU-generated address.
+    pub fn indirect(&mut self, source: Address, target: Address) {
+        self.edges.entry(source).or_default().push((target, None));
+    }
+}
+
+/// Immutable and nonempty. Separate objects sharing a reservation stay in the
+/// list because their GPU mappings require separate kernel job references.
+#[derive(Debug)]
+pub struct CheckedChain<'a> {
+    space: &'a AddressSpace,
+    jc: u64,
+    cycle_count: bool,
+    handles: Vec<u32>,
+    generations: Vec<u64>,
+    gpu_vas: Vec<u64>,
+    sizes: Vec<u64>,
+}
+
+impl CheckedChain<'_> {
+    pub fn file(&self) -> u64 {
+        self.space.file
+    }
+    pub fn jc(&self) -> u64 {
+        self.jc
+    }
+    pub fn cycle_count(&self) -> bool {
+        self.cycle_count
+    }
+    pub fn handles(&self) -> &[u32] {
+        &self.handles
+    }
+    pub fn generations(&self) -> &[u64] {
+        &self.generations
+    }
+    pub fn gpu_vas(&self) -> &[u64] {
+        &self.gpu_vas
+    }
+    pub fn sizes(&self) -> &[u64] {
+        &self.sizes
+    }
+
+    /// Compare an externally supplied handle list for an offline submission.
+    pub fn verify_handles(&self, file: u64, handles: &[u32]) -> Result<(), Error> {
+        if file != self.file() {
+            return Err(Error::ForeignFile);
+        }
+        if handles.len() != self.handles.len() {
+            return Err(Error::UncoveredAddress);
+        }
+        let mut order = handles.to_vec();
+        order.sort_unstable();
+        if order != self.handles {
+            return Err(Error::UncoveredAddress);
+        }
+        Ok(())
+    }
+
+    pub fn reservations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.handles
+            .iter()
+            .map(|handle| self.space.objects[handle].reservation)
+    }
+}
