@@ -297,6 +297,62 @@ static int blits(const struct g31_gl_api *gl) {
     return glGetError() ? 69 : 0;
 }
 
+/* Check the actual installed core without a display or a DRM file. Distinct
+ * uploaded pixels catch implementations that always read attachment zero. */
+static int color_slots(const struct g31_gl_api *gl, uint32_t client) {
+    typedef uint32_t U;
+    enum { FRAME=0x8d40, TEX=0x0de1, RGBA=0x1908, BYTE=0x1401,
+           FIRST=0x8ce0, MASK=0xc23, BLEND=0x0be2 };
+    LOAD(U, glGetError, void);
+    LOAD(void, glGenFramebuffers, int, U *);
+    LOAD(void, glGenTextures, int, U *);
+    LOAD(void, glBindTexture, U, U);
+    LOAD(void, glTexImage2D, U, int, int, int, int, int, U, U, const void *);
+    LOAD(void, glFramebufferTexture2D, U, U, U, U, int);
+    LOAD(U, glCheckFramebufferStatus, U);
+    LOAD(void, glReadBuffer, U);
+    LOAD(void, glDrawBuffers, int, const U *);
+    LOAD(void, glGetIntegerv, U, int *);
+    LOAD(void, glColorMaski, U, uint8_t, uint8_t, uint8_t, uint8_t);
+    LOAD(void, glGetBooleani_v, U, U, uint8_t *);
+    LOAD(void, glEnablei, U, U);
+    LOAD(uint8_t, glIsEnabledi, U, U);
+    void *ctx=gl->create(client,NULL);
+    const struct g31_frame_api *frame=gl->framebuffer();
+    if (!ctx || !gl->bind(ctx) || !frame || !frame->read || !frame->bind) return 86;
+    U fb=0, tex[8]={0}, slots[8]={0}, pixels[8]={0};
+    glGenFramebuffers(1,&fb);
+    glGenTextures(8,tex);
+    frame->bind(FRAME,fb);
+    for (U i=0;i<8;i++) {
+        const U dst=client==0x30a2 ? 7-i : i;
+        slots[i]=FIRST+dst;
+        pixels[i]=0xf035ca10u+i;
+        glBindTexture(TEX,tex[i]);
+        glTexImage2D(TEX,0,0x8058,1,1,0,RGBA,BYTE,&pixels[i]);
+        glFramebufferTexture2D(FRAME,FIRST+i,TEX,tex[i],0);
+    }
+    glDrawBuffers(8,slots);
+    if (!fb || glCheckFramebufferStatus(FRAME)!=0x8cd5 || glGetError()) return 87;
+    glEnablei(BLEND,7);
+    glColorMaski(7,1,0,0,1);
+    for (U i=0;i<8;i++) {
+        uint8_t mask[5]={0,0,0,0,37};
+        U got[3]={19,0,23};
+        int location=-1;
+        glGetIntegerv(0x8825+i,&location);
+        glGetBooleani_v(MASK,i,mask);
+        glReadBuffer(FIRST+i);
+        frame->read(0,0,1,1,RGBA,BYTE,&got[1]);
+        if (glGetError() || location!=(int)slots[i] || glIsEnabledi(BLEND,i)!=(i==7) ||
+            mask[0]!=1 || mask[1]!=(i!=7) || mask[2]!=(i!=7) || mask[3]!=1 ||
+            mask[4]!=37 || got[0]!=19 || got[1]!=pixels[i] || got[2]!=23) return 88;
+    }
+    if (glGetError() || !gl->unbind(ctx)) return 89;
+    gl->destroy(ctx);
+    return 0;
+}
+
 static int samplers(const struct g31_gl_api *gl, uint32_t client) {
     typedef uint32_t U;
     enum { TEX=0xde1, MAG=0x2800, BINDING=0x8919 };
@@ -505,6 +561,10 @@ int main(void) {
     int result=shaders(api->gl());
     if (result) return result;
     result = legacy(api->gl());
+    if (result) return result;
+    result = color_slots(api->gl(), 0x30a0);
+    if (result) return result;
+    result = color_slots(api->gl(), 0x30a2);
     if (result) return result;
     result = samplers(api->gl(), 0x30a0);
     if (result) return result;
