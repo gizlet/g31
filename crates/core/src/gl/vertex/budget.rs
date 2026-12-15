@@ -10,6 +10,7 @@ const MAX_BYTES: usize = 32 << 20;
 pub(super) struct Usage {
     triangles: usize,
     streams: usize,
+    pub(super) expansion: polygon::Budget,
 }
 
 impl Usage {
@@ -59,11 +60,19 @@ impl Inputs {
         self.budget.triangles - self.clears.len()
     }
 
-    fn projected(&self, n: usize, streams: usize, entry: Entry, scratch: usize) -> Result<Usage> {
+    fn projected(
+        &self,
+        n: usize,
+        streams: usize,
+        entry: Entry,
+        scratch: usize,
+        expansion: polygon::Budget,
+    ) -> Result<Usage> {
         self.budget.check_count(n)?;
         let draw = entry == Entry::Draw;
         let clear = entry == Entry::Clear;
         let next = Usage {
+            expansion,
             triangles: self.budget.triangles + n,
             streams: self
                 .budget
@@ -72,7 +81,8 @@ impl Inputs {
                 .ok_or(OUT_OF_MEMORY)?,
         };
         let ops = next.triangles - self.clears.len() - usize::from(clear);
-        let deferred = ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
+        let deferred = expansion.host_bytes()
+            + ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
             + (self.pending.len() + usize::from(draw)) * size_of::<Option<Prepared>>();
         let arrays = queue_space(&self.pending, draw)
             + queue_space(&self.clears, clear)
@@ -95,7 +105,8 @@ impl Inputs {
             + 4 * usize::from(state.program.color_attribute().is_some());
         let streams = allocation(&state.values) + n * 3 * lanes * size_of::<f32>();
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
-        self.projected(n, streams, Entry::Draw, scratch).map(|_| ())
+        self.projected(n, streams, Entry::Draw, scratch, self.budget.expansion)
+            .map(|_| ())
     }
 
     pub(super) fn check_capture(&self, n: usize, indices: usize, assembly: usize) -> Result<()> {
@@ -108,14 +119,21 @@ impl Inputs {
         }
         Ok(())
     }
-    pub(super) fn push_packet(&mut self, packet: Packet) -> Result<()> {
-        let streams = allocation(&packet.state.values)
+    pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
+        let streams = packet.edges.bytes()
+            + allocation(&packet.state.values)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)
             + packet.position_w.as_ref().map_or(0, allocation)
             + packet.uv.as_ref().map_or(0, allocation)
             + packet.colors.as_ref().map_or(0, allocation);
-        let next = self.projected(packet.vertices.len(), streams, Entry::Draw, 0)?;
+        let next = self.projected(
+            packet.vertices.len() * packet.raster.passes(),
+            streams,
+            Entry::Draw,
+            0,
+            self.budget.expansion.with_packet(&packet, page)?,
+        )?;
         push(&mut self.pending, packet)?;
         self.budget = next;
         Ok(())
@@ -127,7 +145,7 @@ impl Inputs {
         mask: u32,
         color: [u8; 4],
     ) -> Result<()> {
-        let next = self.projected(2, 0, Entry::Clear, 0)?;
+        let next = self.projected(2, 0, Entry::Clear, 0, self.budget.expansion)?;
         push(&mut self.clears, (self.pending.len(), state, mask, color))?;
         self.budget = next;
         Ok(())
@@ -140,7 +158,7 @@ impl Inputs {
         if self.barriers.last() == Some(&position) {
             return Ok(());
         }
-        self.projected(0, 0, Entry::Barrier, 0)?;
+        self.projected(0, 0, Entry::Barrier, 0, self.budget.expansion)?;
         push(&mut self.barriers, position)
     }
 

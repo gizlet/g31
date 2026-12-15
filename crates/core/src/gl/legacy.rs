@@ -40,6 +40,7 @@ pub(super) struct Vertex {
     pub color: [f32; 4],
     pub texcoord: [f32; 4],
     pub normal: [f32; 3],
+    pub edge: bool,
 }
 
 #[derive(Clone)]
@@ -53,6 +54,7 @@ enum Op {
     TextureParameter(u32, u32, texture::Value),
     Upload(Arc<texture::Upload>),
     Normal([f32; 3]),
+    Edge(bool),
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
     Discard(bool),
@@ -176,6 +178,7 @@ impl Default for State {
                 color: [1.; 4],
                 texcoord: [0., 0., 0., 1.],
                 normal: [0., 0., 1.],
+                edge: true,
             },
             enabled: 0,
             primitive_units: None,
@@ -196,6 +199,9 @@ impl State {
     }
     pub fn in_begin(&self) -> bool {
         self.primitive.is_some() || self.compiler.as_ref().is_some_and(|list| list.inside)
+    }
+    pub(super) fn edge_flag(&self) -> bool {
+        self.current.edge
     }
     pub fn texture_2d_enabled(&self) -> bool {
         self.enabled & (1 << self.matrices.unit) != 0
@@ -231,6 +237,7 @@ impl State {
             return Err(INVALID_OPERATION);
         }
         match name {
+            0xb43 => Ok(self.current.edge.into()),
             0x0b30 => Ok(self.compiler.as_ref().map_or(0, |list| list.mode as i32)),
             0x0b31 => Ok(MAX_NESTING as i32),
             0x0b32 => Ok(self.base as i32),
@@ -378,13 +385,34 @@ pub(super) fn expand<T: Copy>(mode: u32, mut vertices: Vec<T>) -> Result<(u32, V
     Ok((if mode <= 3 { 1 } else { 4 }, out))
 }
 
+/// Bits correspond to directed edges 0->1, 1->2 and 2->0 after expand.
+/// A shared edge of *different* polygons remains visible on each polygon.
+pub(super) fn boundary(mode: u32, triangle: usize, total: usize) -> u8 {
+    match mode {
+        7 => [0b101, 0b011][triangle % 2],
+        8 => [0b011, 0b101][triangle % 2],
+        9 => 2 | u8::from(triangle == 0) | (u8::from(triangle + 1 == total) << 2),
+        _ => 7,
+    }
+}
+
 fn end(c: &mut Binding, draw: Draw) -> Result<()> {
     let mode = c.legacy.primitive.take().ok_or(INVALID_OPERATION)?;
     let input = std::mem::take(&mut c.legacy.vertices);
     if std::mem::take(&mut c.legacy.overflow) {
         return Err(OUT_OF_MEMORY);
     }
+    let original = mode;
     let (mode, mut vertices) = expand(mode, input)?;
+    if mode == 4 && c.raster.polygon_mode() {
+        let n = vertices.len() / 3;
+        for (i, triangle) in vertices.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let mask = boundary(original, i, n);
+            for (edge, v) in triangle.iter_mut().enumerate() {
+                v.edge = (mask & (1 << edge) != 0) && (matches!(original, 5 | 6 | 8) || v.edge);
+            }
+        }
+    }
     let mvp = c.legacy.matrices.mvp();
     let result = if vertices.is_empty() {
         Ok(())
@@ -426,6 +454,10 @@ impl Execution {
         }
         self.left -= 1;
         let result = match op {
+            Op::Edge(edge) => {
+                c.legacy.current.edge = *edge;
+                Ok(())
+            }
             Op::Color(color) => {
                 c.legacy.current.color = *color;
                 Ok(())
@@ -591,20 +623,21 @@ fn emit(op: Op) {
 pub(super) fn array_elements(
     c: &mut Binding,
     mode: Option<u32>,
-    n: usize,
+    range: std::ops::Range<usize>,
     inputs: &[(u32, Vec<[f32; 4]>)],
 ) -> Result<()> {
     let draw = super::legacy_draw::submit;
     if let Some(mode) = mode {
         issue(c, Op::Begin(mode), draw)?
     }
-    for i in 0..n {
+    for i in range {
         for (kind, data) in inputs {
             let v = data[i];
             let op = match *kind {
                 0x8074 => Op::Vertex(v),
                 0x8075 => Op::Normal([v[0], v[1], v[2]]),
                 0x8076 => Op::Color(v),
+                0x8079 => Op::Edge(v[0] != 0.),
                 unit => Op::Texcoord(unit, v),
             };
             if let Err(e) = issue(c, op, draw) {

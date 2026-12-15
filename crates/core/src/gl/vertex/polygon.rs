@@ -1,0 +1,218 @@
+//! A boundary expansion is a private vertex job followed by a GPU clip
+//! kernel. No transformed value or generated index is read on the CPU.
+use super::*;
+use g31_compiler::polygon::Params;
+use g31_linux::{Device, Expanded, Primitive, RasterState};
+use std::{ops::Range, time::Duration};
+
+pub(super) enum Edges {
+    Uniform(u8),
+    // Per source triangle, repeated for each instance of the vertex array.
+    PerPrimitive(Vec<u8>),
+}
+impl Edges {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::PerPrimitive(v) => v.capacity(),
+        }
+    }
+    pub(super) fn at(&self, i: usize) -> u8 {
+        match self {
+            Self::Uniform(mask) => *mask,
+            Self::PerPrimitive(v) => v[i % v.len()],
+        }
+    }
+}
+
+const SLICE_BYTES: usize = 4 << 20;
+pub(super) const OUTPUT_LIMIT: usize = 64 << 20;
+const MAX_IN_FLIGHT: usize = 16;
+
+#[derive(Clone, Debug)]
+struct Slice {
+    range: Range<usize>,
+    params: Params,
+    bytes: usize,
+}
+
+/// The CPU sizes every allocation from the worst case. Runs of user
+/// edge flags stay together provided their expansion fits one slice.
+fn slices(
+    packet: &Packet,
+    kind: Primitive,
+    params: Params,
+    mut emit: impl FnMut(Slice) -> Result<()>,
+) -> Result<()> {
+    let stages = packet.state.program.polygon().ok_or(INVALID_OPERATION)?;
+    let bytes = stages.raster_stride() as usize
+        * kind.vertices()
+        * (9 + stages.clip_mask().count_ones() as usize);
+    let stride = bytes + 3 * stages.raw_stride() as usize;
+    let limit = (SLICE_BYTES / stride).min(65535);
+    if limit == 0 {
+        return Err(OUT_OF_MEMORY);
+    }
+    let mut first = 0;
+    while first < packet.vertices.len() {
+        let flags = packet.edges.at(first);
+        let mut stop = first + 1;
+        let end = packet.vertices.len().min(first + limit);
+        while stop < end && packet.edges.at(stop) == flags {
+            stop += 1
+        }
+        emit(Slice {
+            range: first..stop,
+            params: Params {
+                edges: flags,
+                ..params
+            },
+            bytes: bytes * (stop - first),
+        })?;
+        first = stop;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) struct Budget {
+    pub output: usize,
+    pub blocks: [usize; 2],
+    pub scratch: usize,
+}
+impl Budget {
+    pub fn host_bytes(&self) -> usize {
+        self.blocks.iter().sum::<usize>() * size_of::<Block>() + self.scratch
+    }
+    pub fn with_packet(mut self, packet: &Packet, page: usize) -> Result<Self> {
+        if !packet.raster.expands() {
+            return Ok(self);
+        }
+        let native = packet.raster.resolve(1, false, true)?;
+        for side in 0..packet.raster.passes() {
+            let (state, params) = packet.raster.polygon_pass(native, side, [1; 2], true);
+            if let Some(params) = params {
+                params.uniforms().map_err(|_| INVALID_VALUE)?;
+                slices(packet, state.primitive, params, |slice| {
+                    self.blocks[side] += 1;
+                    // Expansion copies only one slice of input at a time.
+                    self.scratch = self
+                        .scratch
+                        .max(3 * slice.range.len() * size_of::<g31_linux::Vertex>());
+                    self.output = self
+                        .output
+                        .checked_add(slice.bytes.next_multiple_of(page))
+                        .ok_or(OUT_OF_MEMORY)?;
+                    if self.output > OUTPUT_LIMIT {
+                        return Err(OUT_OF_MEMORY);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(self)
+    }
+}
+struct Block<'a> {
+    packet: usize,
+    range: Range<usize>,
+    source: Expanded<'a>,
+}
+#[derive(Default)]
+pub(super) struct Prepared<'a> {
+    sides: [Vec<Block<'a>>; 2],
+}
+
+fn error(e: std::io::Error) -> u32 {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        OutOfMemory | WouldBlock => OUT_OF_MEMORY,
+        InvalidInput | Unsupported => INVALID_OPERATION,
+        _ => 0x507,
+    }
+}
+impl<'a> Prepared<'a> {
+    pub fn new(device: &Device, inputs: &'a Inputs, size: [u32; 2], depth: bool) -> Result<Self> {
+        let mut out = Self::default();
+        for (blocks, count) in out.sides.iter_mut().zip(inputs.budget.expansion.blocks) {
+            blocks.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
+        }
+        let mut outstanding = 0;
+        for (index, packet) in inputs.pending.iter().enumerate() {
+            if !packet.raster.expands() {
+                continue;
+            }
+            let native = packet.raster.resolve(size[1], false, depth)?;
+            for side in 0..packet.raster.passes() {
+                let (state, Some(params)) = packet.raster.polygon_pass(native, side, size, depth)
+                else {
+                    continue;
+                };
+                slices(packet, state.primitive, params, |slice| {
+                    // Each expansion consumes two JS1 submissions. Throttle
+                    // only this private stream before reaching the file limit.
+                    if outstanding >= MAX_IN_FLIGHT {
+                        for blocks in &out.sides {
+                            for block in blocks.iter().rev().take(MAX_IN_FLIGHT) {
+                                block.source.wait(Duration::from_secs(5)).map_err(error)?;
+                            }
+                        }
+                        outstanding = 0;
+                    }
+                    let vertices =
+                        packet.vertex_range(3 * slice.range.start..3 * slice.range.end)?;
+                    let blocks = &mut out.sides[side];
+                    if blocks.len() >= inputs.budget.expansion.blocks[side] {
+                        return Err(INVALID_OPERATION);
+                    }
+                    let source = device
+                        .expand_polygons(
+                            &packet.state.program,
+                            &packet.state.values,
+                            &vertices,
+                            slice.params,
+                            state.primitive,
+                            &[],
+                        )
+                        .map_err(error)?;
+                    blocks.push(Block {
+                        packet: index,
+                        range: slice.range,
+                        source,
+                    });
+                    outstanding += 1;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get(&self, side: usize, packet: usize, v: usize) -> Result<(&Expanded<'a>, u32)> {
+        let blocks = &self.sides[side];
+        let i =
+            blocks.partition_point(|b| b.packet < packet || b.packet == packet && b.range.end <= v);
+        let block = blocks
+            .get(i)
+            .filter(|b| b.packet == packet && b.range.contains(&v))
+            .ok_or(INVALID_OPERATION)?;
+        Ok((&block.source, (v - block.range.start) as u32))
+    }
+}
+
+pub(super) fn state_for(
+    packet: &Packet,
+    base: RasterState,
+    v: usize,
+    side: usize,
+    size: [u32; 2],
+    depth: bool,
+) -> (RasterState, bool) {
+    let (mut state, expansion) = packet.raster.polygon_pass(base, side, size, depth);
+    state.primitive_id = (v % packet.per_instance) as u32;
+    if expansion.is_some() {
+        (state, true)
+    } else {
+        (packet.triangle_state(v, state), false)
+    }
+}

@@ -275,6 +275,7 @@ pub(super) struct VertexOrder {
     // Each record holds up to three lanes. Never fetch padding indices.
     width: usize,
     rotate: Vec<bool>,
+    pub(super) boundary: Vec<u8>,
     pub(super) indices: Vec<usize>,
     pub(super) instances: usize,
 }
@@ -294,7 +295,11 @@ impl VertexOrder {
     ) -> Result<Self> {
         let arrays = &c.inputs.vaos;
         let restart = index.and_then(|(_, w)| c.inputs.feedback.restart(c.client, w));
-        if mode == TRIANGLES && restart.is_none() {
+        let flags = c.compatibility
+            && c.raster.polygon_mode()
+            && !c.inputs.discard()
+            && matches!(mode, TRIANGLES | 7 | 9);
+        if mode == TRIANGLES && restart.is_none() && !flags {
             return unsafe { Self::new(arrays, first, count, index, instances, base) };
         }
         let mut input =
@@ -312,7 +317,28 @@ impl VertexOrder {
                     .extend((0..segment.len().saturating_sub(2)).map(|i| mode == 6 || i % 2 != 0));
             }
         }
-        input.assemble(mode, restart.is_some())
+        if c.raster.polygon_mode() && matches!(mode, 7..=9) && !c.inputs.discard() {
+            for part in input.indices.split(|&i| i == usize::MAX) {
+                let n = match mode {
+                    7 => part.len() / 4 * 2,
+                    8 => (part.len() / 2).saturating_sub(1) * 2,
+                    _ => part.len().saturating_sub(2),
+                };
+                input.boundary.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+                input
+                    .boundary
+                    .extend((0..n).map(|i| crate::gl::legacy::boundary(mode, i, n)));
+            }
+        }
+        let mut order = input.assemble(mode, restart.is_some())?;
+        if flags {
+            // SAFETY: each edge attribute uses the same live client-array
+            // or VBO contract as every other enabled vertex input.
+            unsafe {
+                conventional::boundary_flags(c, &mut order)?;
+            }
+        }
+        Ok(order)
     }
 
     /// Preserve the feedback order. Rotate only the copy that will be
@@ -470,6 +496,7 @@ impl VertexOrder {
             instances,
             width: 3,
             rotate: Vec::new(),
+            boundary: Vec::new(),
         })
     }
 }

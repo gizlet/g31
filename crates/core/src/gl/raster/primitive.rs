@@ -3,6 +3,10 @@
 use super::*;
 use g31_linux::{DepthBias, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive};
 
+const POLYGON_MODE: u32 = 0xb40;
+const GL_POINT: u32 = 0x1b00;
+const GL_LINE: u32 = 0x1b01;
+const FILL: u32 = 0x1b02;
 const PROGRAM: u32 = 0x8642;
 const POINT_SIZE: u32 = 0xb11;
 const LINE_WIDTH: u32 = 0xb21;
@@ -20,6 +24,7 @@ const OFFSET_POINT: u32 = 0x2a01;
 #[derive(Clone, Copy)]
 pub(super) struct Shape {
     class: Primitive,
+    modes: [u32; 2],
     point_size: f32,
     line_width: f32,
     fade: f32,
@@ -36,6 +41,7 @@ impl Default for Shape {
     fn default() -> Self {
         Self {
             class: Primitive::Triangles,
+            modes: [FILL; 2],
             point_size: 1.,
             line_width: 1.,
             fade: 1.,
@@ -68,7 +74,7 @@ impl Shape {
             Primitive::Lines => self.line_width.clamp(1., MAX_LINE_WIDTH),
             Primitive::Triangles => 1.,
         };
-        state.programmable_point_size = self.use_array;
+        state.programmable_point_size = self.use_array && self.class == Primitive::Points;
         state.point_coord_lower_left = self.lower_left;
         // Offset applies to polygons in the selected polygon mode. Native
         // GL_POINTS and GL_LINES are unaffected by all polygon offset enables.
@@ -93,9 +99,71 @@ impl State {
             4 => Primitive::Triangles,
             _ => return Err(INVALID_ENUM),
         };
-        self.shape.use_array =
-            class == 0 && writes_size && (client == Client::Es || self.shape.program);
+        self.shape.use_array = writes_size && (client == Client::Es || self.shape.program);
         Ok(self)
+    }
+    pub(in crate::gl) fn polygon_mode(&self) -> bool {
+        self.shape.modes != [FILL; 2]
+    }
+    pub(in crate::gl) fn expands(&self) -> bool {
+        self.shape.class == Primitive::Triangles && self.polygon_mode()
+    }
+    pub(in crate::gl) fn passes(&self) -> usize {
+        if self.expands() && self.shape.modes[0] != self.shape.modes[1] {
+            2
+        } else {
+            1
+        }
+    }
+    /// Apply culling to the source polygon in logical window coordinates.
+    /// The compute program outputs its final depth in [-W,W], so the
+    /// pass-through raster shader must use the full [0,1] depth range.
+    pub(in crate::gl) fn polygon_pass(
+        &self,
+        mut native: RasterState,
+        side: usize,
+        size: [u32; 2],
+        depth: bool,
+    ) -> (RasterState, Option<g31_compiler::polygon::Params>) {
+        if !self.expands() {
+            return (native, None);
+        }
+        if self.passes() == 2 {
+            native.cull_front |= side == 1;
+            native.cull_back |= side == 0;
+        }
+        let mut shape = self.shape;
+        let offset = match shape.modes[side] {
+            GL_LINE => {
+                shape.class = Primitive::Lines;
+                shape.line_offset
+            }
+            GL_POINT => {
+                shape.class = Primitive::Points;
+                shape.point_offset
+            }
+            _ => return (native, None),
+        };
+        let bias = if depth && offset {
+            shape.bias
+        } else {
+            DepthBias::default()
+        };
+        let params = g31_compiler::polygon::Params {
+            cull_front: native.cull_front,
+            cull_back: native.cull_back,
+            first_provoking: shape.first,
+            front_ccw: self.winding == CCW,
+            factor: bias.factor,
+            units: bias.units,
+            viewport: self.viewport.map_or(size, |v| [v[2] as u32, v[3] as u32]),
+            depth_range: native.depth_range,
+            edges: 7,
+        };
+        shape.apply(&mut native);
+        native.depth_range = [0., 1.];
+        native.depth_bias = None;
+        (native, Some(params))
     }
     pub(in crate::gl) fn first_provoking(&self) -> bool {
         self.shape.first
@@ -118,6 +186,11 @@ pub(in crate::gl) fn values(
     let desktop = c.client == Client::Desktop;
     let mut shape = c.raster.shape;
     let value = match key {
+        POLYGON_MODE if desktop => {
+            put(0, shape.modes[0] as f32);
+            put(1, shape.modes[1] as f32);
+            return Ok(true);
+        }
         0x846e | 0xb22 if key == 0x846e || desktop => {
             put(0, 1.);
             put(1, MAX_LINE_WIDTH);
@@ -157,6 +230,7 @@ pub(in crate::gl) enum Change {
     Enable(u32, bool),
     Origin(bool),
     First(bool),
+    Polygon(u32, u32),
 }
 impl Change {
     pub(in crate::gl) fn apply(self, c: &mut Binding) -> Result<()> {
@@ -169,6 +243,14 @@ impl Change {
             Self::Bias(b) => s.bias = b,
             Self::Origin(lower) => s.lower_left = lower,
             Self::First(first) => s.first = first,
+            Self::Polygon(face, mode) => {
+                if face != BACK {
+                    s.modes[0] = mode
+                }
+                if face != FRONT {
+                    s.modes[1] = mode
+                }
+            }
             Self::Enable(cap, on) => *s.flag(c.client, cap)? = on,
         }
         Ok(())
@@ -211,6 +293,19 @@ extern "C" fn offset(factor: f32, units: f32) {
             return Err(INVALID_VALUE);
         }
         Change::Bias(DepthBias { factor, units }).issue(c)
+    })
+}
+extern "C" fn polygon(face: u32, mode: u32) {
+    current(|c| {
+        if c.client != Client::Desktop || c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if !(face == BOTH || c.compatibility && matches!(face, FRONT | BACK))
+            || !matches!(mode, GL_POINT | GL_LINE | FILL)
+        {
+            return Err(INVALID_ENUM);
+        }
+        Change::Polygon(face, mode).issue(c)
     })
 }
 extern "C" fn provoking(which: u32) {
@@ -261,6 +356,7 @@ unsafe extern "C" fn point_v<T: Copy + Into<f64>>(key: u32, p: *const T) {
 }
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     match n {
+        b"glPolygonMode" => polygon as _,
         b"glPointSize" => size::<POINT_SIZE> as _,
         b"glLineWidth" => size::<LINE_WIDTH> as _,
         b"glPolygonOffset" => offset as _,

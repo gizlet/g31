@@ -3,6 +3,8 @@
 use super::mrt::{query, stages};
 use super::*;
 
+#[path = "polygon.rs"]
+mod boundary;
 #[path = "primitives.rs"]
 mod primitives;
 

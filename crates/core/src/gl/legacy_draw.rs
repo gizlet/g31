@@ -173,7 +173,12 @@ pub(super) fn submit(
         } else {
             (None, None)
         };
+        let edges = triangle
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (i, v)| bits | (u8::from(v.edge) << i));
         packets.push((
+            edges,
             Recorded {
                 program: binary.clone(),
                 locations: [0, 1, 2],
@@ -197,6 +202,7 @@ mod tests {
         position: [1., 2., 3., 1.],
         color: [0.2, 0.3, 0.4, 1.],
         normal: [0., 0., 1.],
+        edge: true,
         texcoord: [0., 0., 0., 1.],
     };
     #[test]

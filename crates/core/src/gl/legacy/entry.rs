@@ -30,6 +30,17 @@ extern "C" fn is_list(id: u32) -> u8 {
 extern "C" fn call_list(id: u32) {
     emit(Op::Call(id));
 }
+extern "C" fn edge_flag(v: u8) {
+    emit(Op::Edge(v != 0))
+}
+unsafe extern "C" fn edge_flag_v(v: *const u8) {
+    if v.is_null() {
+        emit(Op::Invalid(INVALID_VALUE));
+        return;
+    }
+    // SAFETY: glEdgeFlagv takes one readable boolean and copies it now.
+    edge_flag(unsafe { v.read() })
+}
 extern "C" fn list_base(base: u32) {
     emit(Op::Base(base));
 }
@@ -612,6 +623,8 @@ pub(crate) fn lookup(name: &[u8]) -> *const c_void {
         b"glNormal3sv" => n3sv as _,
         b"glNormal3i" => n3i as _,
         b"glNormal3iv" => n3iv as _,
+        b"glEdgeFlag" => edge_flag as _,
+        b"glEdgeFlagv" => edge_flag_v as _,
         b"glNormal3f" => n3f as _,
         b"glNormal3fv" => n3fv as _,
         b"glNormal3d" => n3d as _,

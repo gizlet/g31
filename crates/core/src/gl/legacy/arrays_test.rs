@@ -548,3 +548,317 @@ fn indexed_textured_list_copies_the_selected_client_stream_before_replay() {
         assert!((api().pending)());
     }
 }
+
+const EDGE_FLAG: u32 = 0x0b43;
+const EDGE: u32 = 0x8079;
+const EDGE_STRIDE: u32 = 0x808c;
+const EDGE_POINTER: u32 = 0x8093;
+const EDGE_BUFFER: u32 = 0x889b;
+type EdgePointer = unsafe extern "C" fn(i32, *const c_void);
+type Generate = unsafe extern "C" fn(i32, *mut u32);
+
+fn edge_pointer() -> *const c_void {
+    let get = gl!(
+        c"glGetPointerv",
+        unsafe extern "C" fn(u32, *mut *const c_void)
+    );
+    let mut out = ptr::null();
+    // SAFETY: output is one pointer-sized value.
+    unsafe { get(EDGE_POINTER, &mut out) }
+    expect_error(0);
+    out
+}
+fn flag() -> bool {
+    let get = gl!(c"glGetBooleanv", unsafe extern "C" fn(u32, *mut u8));
+    let mut out = [3u8; 3];
+    // SAFETY: one GLboolean output between sentinel bytes.
+    unsafe { get(EDGE_FLAG, out.as_mut_ptr().add(1)) }
+    expect_error(0);
+    assert_eq!((out[0], out[2]), (3, 3));
+    out[1] != 0
+}
+fn wire() {
+    gl!(c"glPolygonMode", Bind)(0x408, 0x1b01);
+    let vertex = gl!(c"glVertexPointer", Pointer);
+    // SAFETY: these four static XYZW positions live beyond the draw.
+    unsafe { vertex(4, FLOAT, 0, POINTS.as_ptr().cast()) }
+    gl!(c"glEnableClientState", State)(VERTEX);
+    expect_error(0);
+}
+fn edges() -> Vec<u8> {
+    dispatch::current(|c| Ok(c.inputs.pending_edges()))
+}
+
+#[test]
+fn edge_flags_use_byte_stride_apply_before_array_vertices_and_reject_other_profiles() {
+    let edge = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let disable = gl!(c"glDisableClientState", State);
+    let data = [0u8, 4, 0, 9, 1, 0, 2, 0];
+    for client in [0x30a0, 0x30a2] {
+        let _ctx = Context::new(client);
+        // SAFETY: even the unsupported entry point receives valid bytes.
+        unsafe { edge(2, data.as_ptr().cast()) }
+        expect_error(INVALID_OPERATION);
+        enable(EDGE);
+        expect_error(INVALID_OPERATION);
+    }
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    wire();
+    assert!(flag() && !enabled(EDGE));
+    assert_eq!((integer(EDGE_STRIDE), integer(EDGE_BUFFER)), (0, 0));
+    assert!(edge_pointer().is_null());
+    let begin = gl!(c"glBegin", State);
+    let end = gl!(c"glEnd", extern "C" fn());
+    let element = gl!(c"glArrayElement", unsafe extern "C" fn(i32));
+    let set = gl!(c"glEdgeFlag", extern "C" fn(u8));
+    let vector = gl!(c"glEdgeFlagv", unsafe extern "C" fn(*const u8));
+    let draw = gl!(c"glDrawArrays", Draw);
+    // SAFETY: nonzero stride selects bytes 0,2,4,6. The remaining bytes
+    // guard against accidentally treating edge data as tightly packed.
+    unsafe {
+        edge(2, data.as_ptr().cast());
+        enable(EDGE);
+        assert!(enabled(EDGE));
+        assert_eq!(integer(EDGE_STRIDE), 2);
+        assert_eq!(integer(EDGE), 1);
+        edge(-1, ptr::null());
+        expect_error(INVALID_VALUE);
+        begin(TRIANGLES);
+        edge(1, ptr::null());
+        element(0);
+        element(3);
+        element(2);
+        end();
+        expect_error(INVALID_OPERATION);
+        assert_eq!(edge_pointer(), data.as_ptr().cast());
+        assert_eq!(edges(), [0b110]);
+        disable(VERTEX);
+        element(1);
+        assert!(!flag());
+        element(3);
+        assert!(flag());
+        disable(EDGE);
+        element(0);
+        assert!(flag());
+        enable(VERTEX);
+        set(0);
+        draw(TRIANGLES, 0, 3);
+        vector(&7);
+        draw(TRIANGLES, 0, 3);
+        assert_eq!(edges(), [0b110, 0, 7]);
+        expect_error(0);
+    }
+}
+
+#[test]
+fn mapped_edge_vbo_is_rejected_and_compiled_quad_keeps_copied_flags_after_deletion() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    wire();
+    let generate = gl!(c"glGenBuffers", Generate);
+    let bind = gl!(c"glBindBuffer", Bind);
+    let data = gl!(c"glBufferData", Data);
+    let edge = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let unmap = gl!(c"glUnmapBuffer", extern "C" fn(u32) -> u8);
+    let map = gl!(
+        c"glMapBufferRange",
+        unsafe extern "C" fn(u32, isize, isize, u32) -> *mut c_void
+    );
+    let delete = gl!(c"glDeleteBuffers", unsafe extern "C" fn(i32, *const u32));
+    let compile = gl!(c"glNewList", Bind);
+    let finish = gl!(c"glEndList", extern "C" fn());
+    let call = gl!(c"glCallList", State);
+    let draw = gl!(c"glDrawArrays", Draw);
+    let mut name = 0;
+    let bytes = [9u8, 9, 9, 9, 1, 0, 1, 0];
+    let offset = ptr::without_provenance(4);
+    // SAFETY: VBO offset remains a byte offset. After deletion the call
+    // must reject this stale binding without dereferencing an address.
+    unsafe {
+        generate(1, &mut name);
+        bind(ARRAY, name);
+        data(ARRAY, 8, bytes.as_ptr().cast(), 0x88e4);
+        compile(52, 0x1300);
+        edge(0, offset);
+        enable(EDGE);
+        assert!(enabled(EDGE));
+        assert_eq!(edge_pointer(), offset);
+        assert_eq!(integer(EDGE_BUFFER), name as i32);
+        draw(QUADS, 0, 4);
+        finish();
+        assert!(edges().is_empty());
+        assert!(!map(ARRAY, 0, 8, 1).is_null());
+        draw(QUADS, 0, 4);
+        expect_error(INVALID_OPERATION);
+        assert!(edges().is_empty());
+        assert_eq!(unmap(ARRAY), 1);
+        data(ARRAY, 7, bytes.as_ptr().cast(), 0x88e4);
+        draw(QUADS, 0, 4);
+        expect_error(INVALID_OPERATION);
+        assert!(edges().is_empty());
+        delete(1, &name);
+        assert_eq!(integer(EDGE_BUFFER), 0);
+        draw(QUADS, 0, 4);
+        expect_error(INVALID_OPERATION);
+        call(52);
+        expect_error(0);
+        assert_eq!(edges(), [0b001, 0b010]);
+        // Client state commands inside a list changed the compiling
+        // context immediately. Replaying the list cannot restore pointers.
+        assert_eq!(integer(EDGE_BUFFER), 0);
+        assert!(enabled(EDGE));
+    }
+}
+
+#[test]
+fn restart_and_instances_preserve_polygon_boundaries_and_list_values() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    wire();
+    let edge = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let draw = gl!(
+        c"glDrawElementsInstanced",
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
+    );
+    let elements = gl!(c"glDrawElements", Elements);
+    let open = gl!(c"glNewList", Bind);
+    let finish = gl!(c"glEndList", extern "C" fn());
+    let call = gl!(c"glCallList", State);
+    let disable = gl!(c"glDisable", State);
+    let mut flags = [1u8, 0, 1, 0];
+    let mut indices = [7u8, 0, 1, 2, 3, 7, 7, 1, 2, 3, 0, 7, 0, 1, 7];
+    gl!(c"glPrimitiveRestartIndex", State)(7);
+    gl!(c"glEnable", State)(0x8f9d);
+    // SAFETY: the restart marker is not a vertex index. The two complete
+    // segments and the incomplete tail only reference the four live lanes.
+    unsafe {
+        edge(0, flags.as_ptr().cast());
+        enable(EDGE);
+        draw(
+            QUADS,
+            indices.len() as i32,
+            UBYTE,
+            indices.as_ptr().cast(),
+            2,
+        );
+        expect_error(0);
+        let masks = [1, 2, 4, 1];
+        assert_eq!(edges(), masks.repeat(2));
+        (api().begin)(0);
+        open(6, 0x1300);
+        elements(QUADS, indices.len() as i32, UBYTE, indices.as_ptr().cast());
+        finish();
+        flags.fill(0);
+        indices.fill(0);
+        disable(0x8f9d);
+        assert!(edges().is_empty());
+        call(6);
+        expect_error(0);
+        assert_eq!(edges(), masks);
+        (api().begin)(0);
+        let order = [0u8, 1, 2, 3];
+        draw(8, 4, UBYTE, order.as_ptr().cast(), 3);
+        expect_error(0);
+        // A quad strip has an implicit boundary even for false edge flags.
+        assert_eq!(edges(), [0b011, 0b101].repeat(3));
+    }
+}
+
+#[test]
+fn linked_gl_vertex_uses_the_same_edge_bytes_and_restart_boundaries_as_fixed_draws() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    install_ftransform();
+    wire();
+    let draw = gl!(c"glDrawArrays", Draw);
+    let indexed = gl!(
+        c"glDrawElementsInstanced",
+        unsafe extern "C" fn(u32, i32, u32, *const c_void, i32)
+    );
+    let flags = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let disable = gl!(c"glDisableClientState", State);
+    let set = gl!(c"glEdgeFlag", extern "C" fn(u8));
+    let restart = gl!(c"glPrimitiveRestartIndex", State);
+    let on = gl!(c"glEnable", State);
+    let data = [1u8, 0, 1, 0];
+    let indices = [0u8, 1, 2, 3, 99, 1, 2, 3, 0];
+    // SAFETY: the input stream has four entries. The marker 99 is
+    // stripped during assembly before any client edge lookup.
+    unsafe {
+        draw(TRIANGLES, 0, 3);
+        set(0);
+        draw(TRIANGLES, 0, 3);
+        assert_eq!(edges(), [7, 0]);
+        flags(0, data.as_ptr().cast());
+        enable(EDGE);
+        draw(TRIANGLES, 0, 3);
+        assert_eq!(edges(), [7, 0, 5]);
+        (api().begin)(0);
+        restart(99);
+        on(0x8f9d);
+        indexed(QUADS, 9, UBYTE, indices.as_ptr().cast(), 2);
+        expect_error(0);
+        assert_eq!(edges(), [1, 2, 4, 1].repeat(2));
+        (api().begin)(0);
+        draw(9, 0, 4); // Polygon fan: the diagonal is not a boundary.
+        assert_eq!(edges(), [1, 2]);
+        disable(EDGE);
+        draw(QUADS, 0, 4);
+        assert_eq!(edges(), [1, 2, 0, 0]);
+        draw(8, 0, 4); // Quad strip is unaffected by glEdgeFlag(false).
+        assert_eq!(edges(), [1, 2, 0, 0, 3, 5]);
+    }
+    expect_error(0);
+}
+
+#[test]
+fn named_vaos_own_edge_binding_and_reject_reinterpreted_offsets() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    install_ftransform();
+    wire();
+    let flags = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let vertex = gl!(c"glVertexPointer", Pointer);
+    let create = gl!(c"glGenVertexArrays", Generate);
+    let vao = gl!(c"glBindVertexArray", State);
+    let bind = gl!(c"glBindBuffer", Bind);
+    let data = gl!(c"glBufferData", Data);
+    let remove = gl!(c"glDeleteBuffers", unsafe extern "C" fn(i32, *const u32));
+    let enable = gl!(c"glEnableClientState", State);
+    let draw = gl!(c"glDrawArrays", Draw);
+    let mut name = 0;
+    let bytes = [0u8, 0, 1, 0, 1, 1];
+    // SAFETY: host addresses refer to complete live arrays. With a VBO
+    // bound both pointers are byte offsets into the allocated stores.
+    unsafe {
+        create(1, &mut name);
+        vao(name);
+        flags(0, bytes.as_ptr().cast());
+        expect_error(INVALID_OPERATION);
+        bind(ARRAY, 30);
+        data(ARRAY, 64, POINTS.as_ptr().cast(), 0x88e4);
+        vertex(4, FLOAT, 0, ptr::null());
+        enable(VERTEX);
+        bind(ARRAY, 40);
+        data(ARRAY, 6, bytes.as_ptr().cast(), 0x88e4);
+        flags(0, ptr::without_provenance(2));
+        enable(EDGE);
+        assert_eq!(integer(EDGE_BUFFER), 40);
+        vao(0);
+        assert_eq!(integer(EDGE_BUFFER), 0);
+        assert!(!enabled(EDGE));
+        assert!(edge_pointer().is_null());
+        vao(name);
+        assert!(enabled(EDGE));
+        assert_eq!(integer(EDGE_BUFFER), 40);
+        assert_eq!(edge_pointer() as usize, 2);
+        draw(QUADS, 0, 4);
+        expect_error(0);
+        assert_eq!(edges(), [5, 2]);
+        remove(1, &40);
+        assert_eq!(integer(EDGE_BUFFER), 0);
+        draw(TRIANGLES, 0, 3);
+        expect_error(INVALID_OPERATION);
+        assert_eq!(edges(), [5, 2]);
+    }
+}

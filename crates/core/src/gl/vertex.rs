@@ -11,6 +11,7 @@ mod capture;
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
 mod feedback;
+mod polygon;
 mod query;
 mod storage;
 mod vao;
@@ -193,6 +194,9 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
 }
 struct Packet {
+    // Primitive restart does not reset the ID. Each new instance does.
+    per_instance: usize,
+    edges: polygon::Edges,
     // A materialized blend equation can carry four full float constants.
     // Keep the eight routes once per API draw, shared by all its triangles.
     blends: [g31_linux::BlendMode; 8],
@@ -218,6 +222,13 @@ impl Packet {
     }
 }
 impl Inputs {
+    #[cfg(test)]
+    pub(in crate::gl) fn pending_edges(&self) -> Vec<u8> {
+        self.pending
+            .iter()
+            .flat_map(|packet| (0..packet.vertices.len()).map(|i| packet.edges.at(i)))
+            .collect()
+    }
     pub(in crate::gl) fn record_generated(&mut self, n: usize) {
         self.queries.record(n, 0)
     }
@@ -505,6 +516,7 @@ fn admit(c: &Binding, n: usize) -> Result<()> {
 fn append(
     c: &mut Binding,
     class: u32,
+    edges: polygon::Edges,
     state: Recorded,
     vertices: Vec<[[f32; 2]; 3]>,
     uv: Option<Vec<[[f32; 2]; 3]>>,
@@ -552,6 +564,8 @@ fn append(
         .with_secondary(state.program.dual_source())
         .routed(active);
     let packet = Packet {
+        per_instance: vertices.len(),
+        edges,
         blends: raster.blends(),
         state,
         vertices,
@@ -561,10 +575,16 @@ fn append(
         colors,
         raster,
     };
-    c.inputs.push_packet(packet)
+    let page = c
+        .frames
+        .device
+        .as_ref()
+        .map_or(4096, |d| d.info().page_size as usize);
+    c.inputs.push_packet(packet, page)
 }
 
 pub(super) type LegacyDraw = (
+    u8,
     Recorded,
     [[f32; 2]; 3],
     Option<[[f32; 2]; 3]>,
@@ -588,11 +608,12 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
     }
     let result = draws
         .into_iter()
-        .try_for_each(|(state, vertices, uv, colors)| {
+        .try_for_each(|(edges, state, vertices, uv, colors)| {
             let z = colors.as_ref().map(|_| single([0.; 3])).transpose()?;
             append(
                 c,
                 class,
+                polygon::Edges::Uniform(edges),
                 state,
                 single(vertices)?,
                 uv.map(single).transpose()?,
@@ -701,7 +722,7 @@ unsafe fn draw(
         }
         let arrays = &c.inputs.vaos;
         // SAFETY: the GL client retains the indices and arrays through draw.
-        let order = unsafe {
+        let mut order = unsafe {
             vao::VertexOrder::primitives(c, mode, first as usize, count, index, instances, base)?
         };
         let total = order.indices.len() * order.instances;
@@ -773,14 +794,20 @@ unsafe fn draw(
             .map(|_| unsafe { arrays.gather(color, &order) })
             .transpose()?;
         let old = c.inputs.budget;
+        let edges = if order.boundary.is_empty() {
+            polygon::Edges::Uniform(7)
+        } else {
+            polygon::Edges::PerPrimitive(std::mem::take(&mut order.boundary))
+        };
         append(
-            c, class, state, vertices, uv, position_z, position_w, colors,
+            c, class, edges, state, vertices, uv, position_z, position_w, colors,
         )?;
         let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
         if outcome.is_err() {
             c.inputs.pending.pop();
             c.inputs.budget = old;
         } else if let Some(packet) = c.inputs.pending.last_mut() {
+            packet.per_instance = n / instances;
             order.prepare_raster(packet)
         }
         outcome
@@ -1206,7 +1233,7 @@ fn submit_bound<'a>(
         || c.inputs
             .pending
             .iter()
-            .any(|p| p.state.program.output_mask() & !1 != 0);
+            .any(|p| p.raster.expands() || p.state.program.output_mask() & !1 != 0);
     let target_for = |plane: &'a super::framebuffer::Plane| ColorAttachment {
         buffer: &plane.buffer,
         size: plane.size,
@@ -1276,6 +1303,14 @@ fn submit_bound<'a>(
             }
         }
     }
+    let expanded = match polygon::Prepared::new(device, i, dst.size, has_depth) {
+        Ok(sources) => sources,
+        Err(0x507) => {
+            i.submission_failed = true;
+            return Ok(Flush::Rejected(-1));
+        }
+        Err(e) => return Err(e),
+    };
     let mut clears = i.clears.iter().peekable();
     for (index, image) in images
         .iter()
@@ -1310,29 +1345,42 @@ fn submit_bound<'a>(
             state.stencil = None
         }
         for (v, points) in packet.vertices.iter().enumerate() {
-            let draw = RasterDraw {
-                state: packet.triangle_state(v, state),
-                texture: image,
-                draw: BatchDraw {
-                    program: &packet.state.program,
-                    uniforms: &packet.state.values,
-                    triangle: Triangle {
-                        size: dst.size,
-                        stride: dst.stride,
-                        points: *points,
-                        clear: [0; 4],
-                        color: [0; 4],
+            for side in 0..packet.raster.passes() {
+                let (native, external) =
+                    polygon::state_for(packet, state, v, side, dst.size, has_depth);
+                let draw = RasterDraw {
+                    state: native,
+                    texture: image,
+                    draw: BatchDraw {
+                        program: &packet.state.program,
+                        uniforms: &packet.state.values,
+                        triangle: Triangle {
+                            size: dst.size,
+                            stride: dst.stride,
+                            points: *points,
+                            clear: [0; 4],
+                            color: [0; 4],
+                        },
                     },
-                },
-            };
-            if multi {
-                mrt.push(MrtOp::Draw {
-                    draw,
-                    blend: &packet.blends,
-                    masks: packet.raster.masks(),
-                })
-            } else {
-                ops.push(RenderOp::Draw(draw))
+                };
+                if external {
+                    let (source, triangle) = expanded.get(side, index, v)?;
+                    mrt.push(MrtOp::Expanded {
+                        draw,
+                        source,
+                        triangle,
+                        blend: &packet.blends,
+                        masks: packet.raster.masks(),
+                    });
+                } else if multi {
+                    mrt.push(MrtOp::Draw {
+                        draw,
+                        blend: &packet.blends,
+                        masks: packet.raster.masks(),
+                    })
+                } else {
+                    ops.push(RenderOp::Draw(draw))
+                }
             }
         }
     }
@@ -1391,6 +1439,7 @@ fn submit_bound<'a>(
     };
     drop(ops);
     drop(mrt);
+    drop(expanded);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.
     i.submitted(submitted.is_ok());
