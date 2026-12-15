@@ -1,6 +1,8 @@
 //! Run from the repository root via cargo xtask.
 mod build;
 mod package;
+mod registry;
+mod verdict;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
@@ -16,6 +18,8 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn verify() -> Result<()> {
+    verdict::verify_plan()?;
+    registry::check(false)?;
     run(Command::new("cargo").args(["fmt", "--all", "--", "--check"]))?;
     run(Command::new("cargo").args(["test", "--workspace", "--locked", "--offline"]))?;
     run(Command::new("cc").args([
@@ -40,6 +44,9 @@ fn verify() -> Result<()> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args {
+        [cmd] if cmd == "fetch" => registry::fetch(),
+        [cmd] if cmd == "generate" => registry::check(true),
+        [cmd] if cmd == "registry" => registry::check(false),
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {
@@ -62,6 +69,15 @@ fn dispatch(args: &[String]) -> Result<()> {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [cmd, m, manifest, r, runs] = args.as_slice()
+        && cmd == "verdict"
+        && m == "--manifest"
+        && r == "--runs"
+    {
+        let (code, report) = verdict::evaluate(manifest.as_ref(), runs.as_ref());
+        println!("{report}");
+        return ExitCode::from(code);
+    }
     let result = dispatch(&args);
     let code = match &result {
         Ok(()) => 0,

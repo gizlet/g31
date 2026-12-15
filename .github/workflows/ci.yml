@@ -73,6 +73,7 @@ jobs:
           toolchain: 1.100.0
           components: clippy,rustfmt
       - run: cargo fetch --locked
+      - run: cargo xtask fetch
       - run: cargo xtask verify
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce

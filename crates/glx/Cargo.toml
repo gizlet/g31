@@ -9,6 +9,8 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+libc.workspace = true
+x11rb = { version = "=0.13.2", features = ["allow-unsafe-code","dl-libxcb","glx","dri3","present","sync"] }
 g31-abi = { path = "../abi" }
 
 [dev-dependencies]

@@ -1,0 +1,8 @@
+b9ca2cfa5c676e901c20d34af3407f1687cde0f1336a5ff7a8974d04c7494ad3 gl.xml https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/6af574a14089ccfee87efe230ebcdd8742859813/xml/gl.xml
+e977a1518ad70bde5fd25bf29941361cc7ef76836e2611d8ddcd625b3209a598 glx.xml https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/6af574a14089ccfee87efe230ebcdd8742859813/xml/glx.xml
+1cd33bcfd8fdfb5352a4b8088d322bdc3d1ecbba5cdbddb2ecce82987eaad31b egl.xml https://raw.githubusercontent.com/KhronosGroup/EGL-Registry/aa39a34729e6d20b0b982e279c351976a5c91075/api/egl.xml
+96e57e5d5713be1384eb6aa1fe41e1539512217507af182367810c8988cc719a vk.xml https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/v1.3.281/registry/vk.xml
+6c80200a7fcc4c7da3170ef9dc674eab142c92767bfc9733c98649bce78aecb9 vk_icd.h https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/v1.3.281/include/vulkan/vk_icd.h
+95f3b4a6ee5175c7cc5d47368d4efb100063fe49e5a6f5b19030ac2ceed73b81 gbm.h https://raw.githubusercontent.com/chaotic-cx/mesa-mirror/mesa-26.2.8/src/gbm/main/gbm.h
+c87bd45f1b8d987535b8b56d2bc87d1089f25a00369b07b69246d9ed04b69b95 libeglabi.h https://raw.githubusercontent.com/NVIDIA/libglvnd/v1.7.0/include/glvnd/libeglabi.h
+13945c394404ea83d7459548f6e0f4412bb22e988ddc3fa43441d5b3f76586a6 libglxabi.h https://raw.githubusercontent.com/NVIDIA/libglvnd/v1.7.0/include/glvnd/libglxabi.h
