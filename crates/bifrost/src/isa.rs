@@ -370,6 +370,10 @@ pub enum GraphicsOp {
     VaryingAddress(u8),
     StoreVarying,
     AlphaTest,
+    /// Stage RGBA in r0..3 for attachment 0..7. Preserve coverage in
+    /// r60, but assume r0..15 and the blend link register r48 are dead
+    /// after the message. Rebuild each subsequent output independently.
+    BlendTarget(u8),
     Blend,
 }
 
@@ -382,7 +386,7 @@ impl GraphicsOp {
             Self::EmitDepthStencil => 12,
             Self::StoreVarying => 6,
             Self::AlphaTest => 13,
-            Self::Blend => 9,
+            Self::Blend | Self::BlendTarget(_) => 9,
             _ => 0,
         }
     }
@@ -392,21 +396,40 @@ impl GraphicsOp {
     /// dedicated depth and color waits before coverage and output.
     pub fn encode(self, next: Option<Self>) -> Result<[u8; 16], Error> {
         use GraphicsOp::*;
+        if matches!(self, BlendTarget(8..)) || matches!(next, Some(BlendTarget(8..))) {
+            return Err(Error::InvalidTarget);
+        }
+        // Between independent outputs only value-producing fragment
+        // operations are legal. Coverage and clip tests run once.
+        let restart = matches!(
+            next,
+            Some(
+                Push { .. }
+                    | Move { .. }
+                    | Arithmetic { .. }
+                    | Interpolate
+                    | InterpolateClip(_)
+                    | Sample2D
+            )
+        );
         let mut header = self.message() << 35;
         if let Some(n) = next {
             header |= (3 << 11) | (1 << 16) | (n.message() << 40);
             if self.message() != 0 {
                 header |= 1 << 24;
             }
-            if self == StoreVarying {
+            if matches!(self, StoreVarying | BlendTarget(_)) {
                 header |= 1 << 17;
             }
             match n {
                 AlphaTest => header |= 1 << 30,
-                Blend => header |= 3 << 30,
+                Blend | BlendTarget(_) => header |= 3 << 30,
                 _ => {}
             }
-        } else if !matches!(self, StoreVarying | Blend | EmitDepthStencil) {
+        } else if !matches!(
+            self,
+            StoreVarying | Blend | BlendTarget(_) | EmitDepthStencil
+        ) {
             return Err(Error::InvalidJob);
         }
         let ids = (2 << 20) | (1 << 25) | (8 << 31);
@@ -511,7 +534,7 @@ impl GraphicsOp {
                 header,
             ),
             AlphaTest => {
-                if !matches!(next, Some(Blend | EmitDepthStencil)) {
+                if !restart && !matches!(next, Some(Blend | BlendTarget(_) | EmitDepthStencil)) {
                     return Err(Error::InvalidJob);
                 }
                 clause(
@@ -521,12 +544,19 @@ impl GraphicsOp {
                     header | (60 << 18),
                 )
             }
-            Blend => {
-                if next.is_some() {
+            Blend | BlendTarget(_) => {
+                if next.is_some() && (self == Blend || !restart) {
                     return Err(Error::InvalidJob);
                 }
+                let target = if let BlendTarget(slot) = self {
+                    slot
+                } else {
+                    0
+                };
+                // Descriptor pair FAU 8 + target, regular r48 link
+                // destination, read port 0 = r60 cumulative coverage.
                 clause(
-                    8 | (48 << 8) | (48 << 14) | (28 << 20) | (53 << 25),
+                    u128::from(8 + target) | (48 << 8) | (48 << 14) | (28 << 20) | (53 << 25),
                     FMA_NOP,
                     0xca960,
                     header,

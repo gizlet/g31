@@ -79,9 +79,12 @@ pub const TILER_JOB: usize = 192;
 pub const POSITIONS: usize = 1024;
 pub const CONTEXT: usize = 1088;
 pub const HEAP_BYTES: u32 = 2 << 20;
-const VS: usize = 448;
-const FS: usize = 512;
-const TLS: usize = 640;
+pub(crate) const VS: usize = 448;
+pub(crate) const FS: usize = 512;
+pub(crate) const TLS: usize = 640;
+/// Linked programs move all pushes into VS_PUSH and FS_PUSH, freeing
+/// the old fixed-color slot for an aligned TLS descriptor on MRT draws.
+pub const MRT_TLS: usize = COLOR;
 const VIEWPORT: usize = 704;
 const INPUT_BUFFER: usize = 768;
 const OUTPUT_BUFFER: usize = 800;

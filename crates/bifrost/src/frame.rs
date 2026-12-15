@@ -166,12 +166,30 @@ pub struct ClearPass<'a> {
     pub depth: Option<(Surface, Depth)>,
 }
 
+/// Attachment positions are physical render-target numbers. A hole has a
+/// disabled RT descriptor and consumes no tile memory or backing address.
+#[derive(Debug, Clone, Copy)]
+pub struct MrtPass<'a> {
+    pub extent: [u32; 2],
+    pub samples: Samples,
+    pub colors: &'a [Option<Target>],
+    pub depth: Option<(Surface, Depth)>,
+}
+
+fn frame_length(count: usize, depth: bool, color: bool) -> Result<usize, Error> {
+    if count > MAX_COLORS || (!color && !depth) {
+        return Err(Error::InvalidTarget);
+    }
+    Ok(64 + 128 + 64 * (usize::from(depth) + count.max(1)) + 256)
+}
+
 impl ClearPass<'_> {
     pub fn encoded_len(&self) -> Result<usize, Error> {
-        if self.colors.len() > MAX_COLORS || (self.colors.is_empty() && self.depth.is_none()) {
-            return Err(Error::InvalidTarget);
-        }
-        Ok(64 + 128 + 64 * (usize::from(self.depth.is_some()) + self.colors.len().max(1)) + 256)
+        frame_length(
+            self.colors.len(),
+            self.depth.is_some(),
+            !self.colors.is_empty(),
+        )
     }
 
     /// Encode one complete JS0 packet without touching the caller's image
@@ -183,6 +201,49 @@ impl ClearPass<'_> {
     /// Build the JS0 consumer of a JS1 polygon list. The tiler allocation
     /// includes the referenced heap descriptor and must remain resident
     /// until writeback. The caller validates the matching geometry chain.
+    pub fn encode_for_tiler(
+        &self,
+        job_gpu: u64,
+        tiler_gpu: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, Some(tiler_gpu), output)
+    }
+
+    fn encode_pass(
+        &self,
+        job_gpu: u64,
+        tiler: Option<u64>,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.encoded_len()?;
+        let mut slots = [None; MAX_COLORS];
+        for (slot, &rt) in slots.iter_mut().zip(self.colors) {
+            *slot = Some(rt);
+        }
+        MrtPass {
+            extent: self.extent,
+            samples: self.samples,
+            colors: &slots[..self.colors.len()],
+            depth: self.depth,
+        }
+        .encode_pass(job_gpu, tiler, output)
+    }
+}
+
+impl MrtPass<'_> {
+    pub fn encoded_len(&self) -> Result<usize, Error> {
+        frame_length(
+            self.colors.len(),
+            self.depth.is_some(),
+            self.colors.iter().take(MAX_COLORS).any(Option::is_some),
+        )
+    }
+
+    pub fn encode(&self, job_gpu: u64, output: &mut [u8]) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, None, output)
+    }
+
     pub fn encode_for_tiler(
         &self,
         job_gpu: u64,
@@ -225,7 +286,7 @@ impl ClearPass<'_> {
         };
         let mut widths = [0; MAX_COLORS];
         for (slot, rt) in self.colors.iter().enumerate() {
-            widths[slot] = rt.clear.cpp() as u8;
+            widths[slot] = rt.map_or(0, |t| t.clear.cpp() as u8);
         }
         let tile = TileLayout::select(&widths, self.samples)?;
         let count = self.colors.len().max(1) as u32;
@@ -257,12 +318,16 @@ impl ClearPass<'_> {
             plane.encode(&mut b[base + 16..base + 32]);
             base += 64;
         }
-        if self.colors.is_empty() {
-            // Depth-only passes still carry a disabled color descriptor.
-            word(b, base, 1 << 26);
-            word(b, base + 4, 1 << 8);
-        }
-        for (i, rt) in self.colors.iter().enumerate() {
+        for i in 0..count as usize {
+            let pos = base + i * 64;
+            let Some(rt) = self.colors.get(i).copied().flatten() else {
+                // Use the end of tile memory for an unbound slot, with
+                // all write enables and addresses zero. v7 requires a
+                // nonzero block format even on the depth-only dummy RT.
+                word(b, pos, (1 << 26) | tile.color_bytes);
+                word(b, pos + 4, 1 << 8);
+                continue;
+            };
             let (mode, samples) = if rt.resolve {
                 if self.samples == Samples::One
                     || !matches!(rt.clear, Color::Rgba8(_) | Color::Bgra8(_))
@@ -276,7 +341,6 @@ impl ClearPass<'_> {
             let plane = rt.surface.plane(self.extent, rt.clear.cpp(), samples)?;
             retain(plane)?;
             let (internal, format, swizzle, lanes) = rt.clear.fields();
-            let pos = base + i * 64;
             word(b, pos, (internal << 26) | tile.offset[i]);
             // Write even clean tiles. Dithering is enabled in the output
             // conversion. The clear values are already in tile precision.

@@ -2,8 +2,11 @@
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
 use crate::{
-    Error,
-    triangle::{GEOMETRY_BYTES, SampleMode, VS_PUSH, bind_vertex_inputs, sample_pattern},
+    Error, MAX_COLORS, double, end,
+    triangle::{
+        FS, FS_PUSH, GEOMETRY_BYTES, MRT_TLS, SampleMode, TLS, VS, VS_PUSH, bind_vertex_inputs,
+        sample_pattern,
+    },
     word,
 };
 // In addition to primitive-level trivial reject, partially crossing
@@ -40,6 +43,92 @@ impl BlendMode {
         };
         rgb | alpha << 12 | u32::from(mask) << 28
     }
+}
+
+/// One per-attachment equation and the low four logical RGBA write bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorState {
+    pub blend: BlendMode,
+    pub mask: u8,
+}
+impl Default for ColorState {
+    fn default() -> Self {
+        Self {
+            blend: BlendMode::Replace,
+            mask: 15,
+        }
+    }
+}
+
+const BLENDS: usize = FS + 64;
+const OFF: [u32; 4] = [0, 0, 3, 0];
+const _: () =
+    assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
+
+impl ColorState {
+    pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
+        if usize::from(target) >= MAX_COLORS || self.mask > 15 {
+            return Err(Error::InvalidTarget);
+        }
+        if self.mask == 0 {
+            return Ok(OFF);
+        }
+        // The tile color is always logical RGBA. Plane order is applied
+        // only by the corresponding JS0 writeback descriptor.
+        let load = self.blend != BlendMode::Replace || self.mask != 15;
+        Ok([
+            (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8) | u32::from(load),
+            self.blend.equation(self.mask),
+            (u32::from(target) << 16) | (3 << 3) | if load { 2 } else { 1 },
+            (237 << 12) | (1 << 24),
+        ])
+    }
+}
+
+fn blends(colors: &[Option<ColorState>], alpha_one: bool) -> Result<[[u32; 4]; MAX_COLORS], Error> {
+    if !(1..=MAX_COLORS).contains(&colors.len()) {
+        return Err(Error::InvalidTarget);
+    }
+    let mut words = [OFF; MAX_COLORS];
+    for (slot, state) in colors.iter().enumerate() {
+        if let Some(c) = state {
+            words[slot] = c.descriptor(slot as u8, alpha_one)?;
+        }
+    }
+    Ok(words)
+}
+
+// A linked draw uses the separate push banks. Do not repurpose a fixed
+// shader's live color pointer or accept an already patched stale record.
+fn linked_base(b: &[u8; GEOMETRY_BYTES], tls: usize) -> Result<u64, Error> {
+    let field = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let base = field(120)
+        .checked_sub(VS as u64)
+        .ok_or(Error::InvalidAddress)?;
+    end(base, GEOMETRY_BYTES as u64, 64)?;
+    let pairs = |rsd: usize| (field(rsd + 48) >> 15) & 0x7f;
+    if !(3..=32).contains(&pairs(VS)) || pairs(FS) > 32 {
+        return Err(Error::InvalidUniform);
+    }
+    let fs_push = if pairs(FS) == 0 {
+        0
+    } else {
+        base + FS_PUSH as u64
+    };
+    if field(376) != base + FS as u64
+        || field(112) != base + VS_PUSH as u64
+        || field(368) != fs_push
+        || field(176) != base + tls as u64
+        || field(432) != field(176)
+    {
+        return Err(Error::InvalidAddress);
+    }
+    let mut no_scratch = [0u8; 32];
+    word(&mut no_scratch, 4, 31);
+    if b[tls..tls + 32] != no_scratch {
+        return Err(Error::InvalidScratch);
+    }
+    Ok(base)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +203,7 @@ pub struct RasterState {
     /// Per-draw coverage, independent of the color and stencil write masks.
     pub sample_mask: u16,
     pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
     pub multisample: bool,
     pub depth: Option<DepthTest>,
     pub stencil: Option<StencilTest>,
@@ -141,6 +231,7 @@ impl Default for RasterState {
             color_mask: 15,
             sample_mask: u16::MAX,
             alpha_to_coverage: false,
+            alpha_to_one: false,
             multisample: true,
             depth: None,
             stencil: None,
@@ -153,6 +244,52 @@ impl Default for RasterState {
 }
 
 impl RasterState {
+    /// Patch a fresh linked draw. Each entry corresponds to the same
+    /// physical slot of MrtPass, including holes and disabled outputs.
+    pub fn apply_mrt(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        colors: &[Option<ColorState>],
+    ) -> Result<(), Error> {
+        let base = linked_base(b, TLS)?;
+        let descriptors = blends(
+            colors,
+            self.alpha_to_one && self.multisample && sample_pattern(b) == 2,
+        )?;
+        self.apply(b, size, has_zs)?;
+        // The two 64-byte aligned RSDs stay at offsets 448 and 512.
+        // Their shared no-scratch TLS descriptor originally occupied RT4/5.
+        b.copy_within(TLS..TLS + 32, MRT_TLS);
+        double(b, 176, base + MRT_TLS as u64);
+        double(b, 432, base + MRT_TLS as u64);
+        for (i, value) in descriptors.as_flattened().iter().enumerate() {
+            word(b, BLENDS + 4 * i, *value);
+        }
+        Ok(())
+    }
+
+    /// Validate before either JM submission. Chained draws use the first
+    /// tiler context, so use this RSD's MSAA bit after validate_samples.
+    pub fn validate_mrt(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        colors: &[Option<ColorState>],
+    ) -> Result<(), Error> {
+        linked_base(b, MRT_TLS)?;
+        let descriptors = blends(
+            colors,
+            self.alpha_to_one && self.multisample && b[546] & 1 != 0,
+        )?;
+        for (i, expected) in descriptors.as_flattened().iter().enumerate() {
+            let at = BLENDS + 4 * i;
+            if b[at..at + 4] != expected.to_le_bytes() {
+                return Err(Error::InvalidTarget);
+            }
+        }
+        Ok(())
+    }
     fn coverage(self, four: bool) -> (u32, bool) {
         if four && self.multisample {
             (
@@ -168,9 +305,14 @@ impl RasterState {
     pub fn validate_samples(self, b: &[u8; GEOMETRY_BYTES], mode: SampleMode) -> Result<(), Error> {
         let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let (mask, alpha) = self.coverage(mode != SampleMode::Single);
+        // MRT routes may disable slot zero. validate_mrt checks alpha
+        // on every descriptor in that layout instead.
+        let single = get(176).checked_sub(get(120)) == Some((TLS - VS) as u32);
+        let alpha_one = self.alpha_to_one && self.multisample && mode != SampleMode::Single;
         if get(544) & 0x7ffff != mask
             || get(548) & (3 << 17) != u32::from(alpha) << 17
             || alpha && (get(528) & (0x3f << 19)) != (0xf << 21)
+            || single && get(BLENDS) & (1 << 8) != u32::from(alpha_one) << 8
         {
             return Err(Error::InvalidSamples);
         }
@@ -340,7 +482,12 @@ impl RasterState {
         } else {
             1
         };
-        word(b, 576, (1 << 9) | (1 << 11) | u32::from(load));
+        let alpha_one = self.alpha_to_one && four && self.multisample;
+        word(
+            b,
+            576,
+            (1 << 9) | (1 << 11) | u32::from(load) | u32::from(alpha_one) << 8,
+        );
         word(b, 580, self.blend.equation(self.color_mask));
         word(b, 584, (3 << 3) | mode);
         Ok(())
