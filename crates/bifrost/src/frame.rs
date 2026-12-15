@@ -33,7 +33,12 @@ struct Plane {
 }
 
 impl Layout {
-    fn checked(self, width: u32, height: u32, cpp: u32) -> Result<(u32, u32, u32), Error> {
+    pub(crate) fn checked(
+        self,
+        width: u32,
+        height: u32,
+        cpp: u32,
+    ) -> Result<(u32, u32, u32), Error> {
         if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
             return Err(Error::InvalidExtent);
         }

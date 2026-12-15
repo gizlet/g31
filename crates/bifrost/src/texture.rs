@@ -1,0 +1,131 @@
+//! Bifrost texture + sampler descriptors for normalized 2D sampling.
+//! The surface array follows the two 32-byte descriptors, with one
+//! 16-byte pointer/stride entry for each mip. Keep each mip BO resident.
+use crate::{Error, Surface, double, end, word};
+
+pub const MAX_MIPS: usize = 15;
+pub const TEXTURE_BYTES: usize = 64 + MAX_MIPS * 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Rgba8,
+    Bgra8,
+    Rgbx8,
+    Bgrx8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Wrap {
+    Repeat = 8,
+    Clamp = 9,
+    Mirrored = 12,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampler {
+    pub min: Filter,
+    pub mag: Filter,
+    pub mip: Option<Filter>,
+    pub wrap: [Wrap; 2],
+}
+
+impl Sampler {
+    pub const NEAREST: Self = Self {
+        min: Filter::Nearest,
+        mag: Filter::Nearest,
+        mip: None,
+        wrap: [Wrap::Clamp; 2],
+    };
+    fn first_word(self) -> u32 {
+        let nearest = self.min == Filter::Nearest;
+        let mag = self.mag == Filter::Nearest;
+        let mip_mode = match self.mip {
+            None => 1,
+            Some(Filter::Nearest) => 0,
+            Some(Filter::Linear) => 3,
+        };
+        // For NEAREST disable round-to-even, giving floor(s*extent).
+        1 | (9 << 8)
+            | ((self.wrap[1] as u32) << 12)
+            | ((self.wrap[0] as u32) << 16)
+            | (u32::from(!nearest || !mag) << 21)
+            | (1 << 25)
+            | (1 << 26)
+            | (u32::from(nearest) << 27)
+            | (u32::from(mag) << 28)
+            | (mip_mode << 30)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Texture2D<'a> {
+    pub size: [u32; 2],
+    pub format: Format,
+    pub srgb: bool,
+    pub mips: &'a [Surface],
+}
+
+impl Texture2D<'_> {
+    /// gpu points to the texture header. Bind gpu+32 as the sampler table.
+    /// The hardware interprets each level independently at its own pitch.
+    pub fn encode(&self, gpu: u64, sampler: Sampler) -> Result<[u8; TEXTURE_BYTES], Error> {
+        let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
+        let [w, h] = self.size;
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+            return Err(Error::InvalidExtent);
+        }
+        if self.mips.is_empty() || self.mips.len() > w.max(h).ilog2() as usize + 1 {
+            return Err(Error::InvalidTarget);
+        }
+        let mut image = [0; TEXTURE_BYTES];
+        let order = match self.format {
+            Format::Rgba8 => 0,
+            Format::Bgra8 => 4,
+            Format::Rgbx8 => 16,
+            Format::Bgrx8 => 20,
+        };
+        let format = order | (187 << 12) | (u32::from(self.srgb) << 20);
+        word(&mut image, 0, 2 | (2 << 4) | (format << 10));
+        word(&mut image, 4, (w - 1) | ((h - 1) << 16));
+        let max_level = self.mips.len() as u32 - 1;
+        let mut layout = 0;
+        for (i, level) in self.mips.iter().enumerate() {
+            let (block, row, step) = level.layout.checked((w >> i).max(1), (h >> i).max(1), 4)?;
+            if i > 0 && block != layout {
+                return Err(Error::InvalidTarget);
+            }
+            layout = block;
+            // Surface strides are signed on v7. No negative pitch in this
+            // profile. A U-tile row is 16 logical pixel rows.
+            if row > i32::MAX as u32 || step > i32::MAX as u32 {
+                return Err(Error::InvalidStride);
+            }
+            if u64::from(step) > level.bytes {
+                return Err(Error::InvalidAddress);
+            }
+            let stop = end(level.gpu, u64::from(step), 64)?;
+            if level.gpu < last && gpu < stop {
+                return Err(Error::Overlap);
+            }
+            let at = 64 + 16 * i;
+            double(&mut image, at, level.gpu);
+            word(&mut image, at + 8, row);
+            word(&mut image, at + 12, step);
+        }
+        word(&mut image, 8, 0x688 | (layout << 12) | (max_level << 16));
+        word(&mut image, 12, max_level << 24);
+        double(&mut image, 16, gpu + 64);
+        word(&mut image, 32, sampler.first_word());
+        if sampler.mip.is_some() {
+            word(&mut image, 36, max_level << 24);
+        }
+        Ok(image)
+    }
+}

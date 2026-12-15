@@ -244,9 +244,20 @@ pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
 pub enum GraphicsOp {
     Attribute,
     Interpolate,
-    Move { dst: u8, src: u8 },
-    Push { dst: u8, word: u8 },
-    Arithmetic { dst: u8, op: Alu },
+    /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
+    Sample2D,
+    Move {
+        dst: u8,
+        src: u8,
+    },
+    Push {
+        dst: u8,
+        word: u8,
+    },
+    Arithmetic {
+        dst: u8,
+        op: Alu,
+    },
     Viewport(u8),
     VaryingAddress(u8),
     StoreVarying,
@@ -259,6 +270,7 @@ impl GraphicsOp {
         match self {
             Self::Attribute | Self::VaryingAddress(_) => 2,
             Self::Interpolate => 1,
+            Self::Sample2D => 3,
             Self::StoreVarying => 6,
             Self::AlphaTest => 13,
             Self::Blend => 9,
@@ -294,6 +306,7 @@ impl GraphicsOp {
             // Center-sampled, vec4 f32, LD_VAR_IMM index 0. The offset
             // operand is unused for center mode. Supply FAU zero.
             Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),
+            Sample2D => clause((8 << 20) | (9 << 25) | (8 << 31), FMA_NOP, 0x58008, header),
             Move { dst, src } => {
                 let (regs, sel) = ports(dst, &[src], false)?;
                 clause(regs, 0x701968 | sel, ADD_NOP, header)
