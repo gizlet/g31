@@ -17,6 +17,7 @@ fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
     if submit {
         let timeout = Duration::from_secs(5);
         report["js1_u64"] = json!(device.probe_write_value(timeout)?);
+        report["js1_compute_u32"] = json!(device.probe_compute(timeout)?);
         report["js0_rgba8"] = json!(device.probe_clear(timeout)?);
         if d.drm_version[1] >= 6 {
             report["js1_wb_u64"] = json!(device.probe_memory(MemoryKind::Cached, timeout)?);

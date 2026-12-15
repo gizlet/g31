@@ -9,6 +9,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+g31-execution = { path = "../execution" }
 ash = { version = "=0.38.0", default-features = false }
 g31-abi = { path = "../abi" }
 

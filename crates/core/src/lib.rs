@@ -1,5 +1,6 @@
 //! Single owner of DRM objects. All pointers crossing this boundary are opaque.
 //! Callers must keep a handle alive until the last invocation using it returns.
+mod fence;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};
@@ -9,7 +10,9 @@ use std::{
 };
 
 static TABLE: Api = Api {
-    header: Header::new(LINEAR | PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES),
+    header: Header::new(
+        LINEAR | PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES | g31_abi::ASYNC_CLEAR,
+    ),
     open,
     close,
     create,
@@ -20,6 +23,9 @@ static TABLE: Api = Api {
     transfer,
     clear,
     surfaces: surface::registry,
+    clear_async: fence::clear_async,
+    fence_status: fence::fence_status,
+    fence_destroy: fence::fence_destroy,
 };
 
 #[unsafe(no_mangle)]
