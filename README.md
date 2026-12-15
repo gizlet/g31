@@ -90,6 +90,9 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+The [memory model tests](docs/vulkan.md#vulkan-memory-model) check release
+and acquire across dispatches at queue family and device scope, with
+legacy barriers and synchronization2.
 The [device address tests](docs/vulkan.md#buffer-device-addresses) follow
 a GPU-written pointer table, check address lifetimes across queue waits
 and verify the complete result and guard bytes on the software ICD.

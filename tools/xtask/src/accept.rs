@@ -36,6 +36,12 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
+    let visibility = fixture(
+        "device::tests::visibility::software_visibility_reference",
+        false,
+        Some(&manifest),
+    )?;
+    visibility_workload(&visibility, true)?;
     let addresses = fixture(
         "device::tests::address_reference::software_address_reference",
         false,
@@ -297,12 +303,37 @@ fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     Ok(())
 }
 
+fn visibility_workload(log: &str, reference: bool) -> Result<()> {
+    let source = if reference { "software" } else { "loader" };
+    let marker = format!("{source} Vulkan memory model and physical pointers verified");
+    ensure!(
+        log.lines().any(|s| s == marker),
+        "missing {source} pointer-table checks"
+    );
+    for scope in [false, true] {
+        for sync2 in [false, true] {
+            let mode = format!("device_scope={scope} sync2={sync2}");
+            let verified = if reference {
+                let suffix = format!(", {mode} data, atomic return and transfer guards verified");
+                log.lines()
+                    .any(|s| s.starts_with("software ") && s.ends_with(&suffix))
+            } else {
+                let signal = format!("loader {mode} release, acquire and transfer verified");
+                log.lines().any(|s| s == signal)
+            };
+            ensure!(verified, "missing Vulkan memory-model check for {mode}");
+        }
+    }
+    Ok(())
+}
+
 pub fn vk_commands() -> Result<()> {
     ensure!(
         build::native(),
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    visibility_workload(&proof, false)?;
     promoted_workload(&proof, "loader")?;
     for mode in UNIFORM_MODES {
         for gaps in [false, true] {
@@ -457,6 +488,33 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_memory_model_mode_and_physical_pointer_probe_must_finish() {
+        for reference in [true, false] {
+            let source = if reference { "software" } else { "loader" };
+            let mut lines = vec![format!(
+                "{source} Vulkan memory model and physical pointers verified"
+            )];
+            for scope in [false, true] {
+                for sync2 in [false, true] {
+                    let mode = format!("device_scope={scope} sync2={sync2}");
+                    lines.push(if reference {
+                        format!("software llvmpipe, {mode} data, atomic return and transfer guards verified")
+                    } else {
+                        format!("loader {mode} release, acquire and transfer verified")
+                    });
+                }
+            }
+            let proof = lines.join("\n");
+            visibility_workload(&proof, reference).unwrap();
+            assert!(visibility_workload(&proof, !reference).is_err());
+            for line in &lines {
+                let partial = proof.replace(line, "incomplete");
+                assert!(visibility_workload(&partial, reference).is_err());
+            }
+        }
+    }
+
     #[test]
     fn failure_dominates_missing_evidence() {
         assert_eq!(outcome(true, true), (1, "fail"));

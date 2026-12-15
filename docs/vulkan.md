@@ -245,6 +245,55 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Vulkan memory model
+
+The diagnostic device reports `vulkanMemoryModel` and
+`vulkanMemoryModelDeviceScope` through both Vulkan 1.2 and the standalone
+feature structure. The application enables each feature it uses. The
+pipeline checks each stage before cache lookup and reconstructs the same
+requirements from serialized SPIR-V during import. A device-scope module
+needs both features. Availability and visibility chains stay disabled.
+The ICD requires a core with `G31_COMPUTE_VISIBILITY` and the preceding
+compute capabilities. The first 128 bytes of the compute table are
+unchanged. The three new callbacks compile, destroy and submit scoped
+programs.
+
+The ordinary logical compute and graphics paths accept
+[modules using the Vulkan memory model](../crates/compiler/tests/shaders/vmm.md)
+within their existing instruction limits. Physical pointer programs also
+accept aligned non-private accesses. They still require
+`bufferDeviceAddress`. The [scoped compiler](../crates/compiler/src/visibility.rs)
+checks the precise dataflow of a one-dimensional producer and consumer.
+Each invocation owns a 16-byte storage record. The producer writes the
+payload and atomically increments a flag. The consumer adds zero to the
+flag, saves the previous value and reads the payload. The
+[fixtures](../crates/compiler/tests/shaders/README.md#vulkan-memory-visibility)
+use either release and acquire on the atomics or explicit barriers around
+relaxed atomics. Both paths require the corresponding make-available
+and make-visible semantics and non-private payload accesses.
+
+The [Linux backend](../crates/linux/src/visibility.rs) splits each dispatch
+into two JS1 submissions. Before submitting either job, it reserves both
+queue slots, sync objects and spare file descriptors, and validates both
+command chains. The second submission depends on the first fence. This places the [v7 atomic instructions](../crates/bifrost/src/visibility.rs)
+on the opposite side of a job boundary from the ordinary payload access.
+The design relies on the [Panfrost job cache configuration in Linux 7.1.2](https://github.com/gregkh/linux/blob/v7.1.2/drivers/gpu/drm/panfrost/panfrost_job.c#L233-L268).
+A fence orders jobs without guaranteeing cancellation of the successor
+on a fault. The driver holds an exclusive write reservation and only
+publishes the result after both jobs succeed.
+
+The [shared workload](../crates/vulkan/src/device/tests/visibility.rs)
+runs 1, 19 and 29 groups of seven invocations at QueueFamily and Device
+scope with both legacy commands and synchronization2. Between dispatches
+the API memory barriers cover only the four-byte flags. The payload relies
+on the shader [synchronization rules](https://docs.vulkan.org/spec/latest/appendices/memorymodel.html).
+The loader recorder checks the ordered ABI calls, descriptor offsets,
+ranges, parameters and final copy. Lavapipe independently checks every
+storage and readback word, including guards. A second workload uses a
+GPU-written pointer table with the Vulkan memory model. Hardware cache
+visibility and atomic returns still require physical readback. Arbitrary
+memory operations, control flow and general barrier programs remain open.
+
 ## Buffer device addresses
 
 The diagnostic device accepts the core `bufferDeviceAddress` feature
@@ -371,7 +420,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`
