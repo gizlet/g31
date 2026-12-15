@@ -1,5 +1,6 @@
 //! JS1 compute transfers. The GPU reads both storage operands directly.
 //! vkCmdUpdateBuffer alone needs a private, immutable upload snapshot.
+mod rows;
 use crate::submit::RenderWrite;
 use crate::{Buffer, Device, Fence, MemoryKind, invalid};
 use g31_bifrost::{
@@ -7,6 +8,7 @@ use g31_bifrost::{
     blit::{Blit, CODE_BYTES, Source},
 };
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
+pub(super) use rows::Rows;
 use std::{io, sync::Arc};
 
 enum Access {
@@ -105,7 +107,24 @@ impl Plan {
         code: Mapping,
         image: &[[u8; COMPUTE_BYTES]],
     ) -> io::Result<(AddressSpace, Chain)> {
-        if image.len() != self.work.chunks().count() {
+        Self::chain(std::slice::from_ref(self), job, code, image)
+    }
+
+    // A strided copy chains multiple disjoint row blits. Validate every
+    // invocation extent and pointer against its own row, including tails.
+    fn chain(
+        plans: &[Plan],
+        job: Mapping,
+        code: Mapping,
+        image: &[[u8; COMPUTE_BYTES]],
+    ) -> io::Result<(AddressSpace, Chain)> {
+        let first = plans.first().ok_or(invalid("missing transfer run"))?;
+        let chunks = || {
+            plans
+                .iter()
+                .flat_map(|p| p.work.chunks().map(move |c| (p, c)))
+        };
+        if image.len() > u16::MAX as usize || image.len() != chunks().count() {
             return Err(invalid("wrong transfer chain length"));
         }
         code.executable(0, CODE_BYTES as u64)
@@ -113,15 +132,21 @@ impl Plan {
         let mut space = AddressSpace::new(job.file);
         let jobs = space.insert(job).map_err(io::Error::other)?;
         let shader = space.insert(code).map_err(io::Error::other)?;
-        let dst = space.insert(self.dst.0).map_err(io::Error::other)?;
-        let src = self
+        let dst = space.insert(first.dst.0).map_err(io::Error::other)?;
+        let src = first
             .src
-            .map(|(m, offset)| space.insert(m).map(|bo| (bo, offset)))
+            .map(|(m, _)| space.insert(m))
             .transpose()
             .map_err(io::Error::other)?;
         let mut chain = Chain::new(Address::new(jobs, 0, 192));
-        for (i, (g, chunk)) in image.iter().zip(self.work.chunks()).enumerate() {
-            check_dispatch(g, self.work.element_bytes(), chunk.bytes)?;
+        for (i, (g, (plan, chunk))) in image.iter().zip(chunks()).enumerate() {
+            if plan.dst.0 != first.dst.0
+                || plan.src.map(|s| s.0) != first.src.map(|s| s.0)
+                || plan.work.element_bytes() != first.work.element_bytes()
+            {
+                return Err(invalid("mixed transfer chain resources"));
+            }
+            check_dispatch(g, plan.work.element_bytes(), chunk.bytes)?;
             let header = JobHeader::decode(g).map_err(io::Error::other)?;
             if header.kind != JobType::Compute
                 || !header.barrier
@@ -147,16 +172,16 @@ impl Plan {
             chain.reference(rsd, Address::new(shader, 0, CODE_BYTES as u64), ptr(192));
             chain.reference(
                 push,
-                Address::new(dst, self.dst.1 + chunk.offset, chunk.bytes),
+                Address::new(dst, plan.dst.1 + chunk.offset, chunk.bytes),
                 ptr(320),
             );
-            if let Some((bo, start)) = src {
+            if let (Some(bo), Some((_, start))) = (src, plan.src) {
                 chain.reference(
                     push,
                     Address::new(bo, start + chunk.offset, chunk.bytes),
                     ptr(328),
                 );
-            } else if ptr(328) != u64::from(self.pattern) {
+            } else if ptr(328) != u64::from(plan.pattern) {
                 return Err(invalid("incorrect transfer fill pattern"));
             }
         }

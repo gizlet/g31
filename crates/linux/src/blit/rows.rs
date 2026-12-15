@@ -1,0 +1,273 @@
+//! A rectangular RGBA8 transfer is one checked JS1 chain, even with
+//! padding on both sides. Nothing reads or rewrites destination guards.
+use super::*;
+use crate::{ColorAttachment, ResolveRegion, Stage, submit::ImageUse};
+
+struct Runs(Vec<Plan>);
+impl Runs {
+    fn new(
+        (src, from, src_pitch): (Mapping, u64, u32),
+        (dst, to, dst_pitch): (Mapping, u64, u32),
+        [width, height]: [u32; 2],
+    ) -> io::Result<Self> {
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || src.handle == dst.handle
+            || src.reservation == dst.reservation
+            || !from.is_multiple_of(4)
+            || !to.is_multiple_of(4)
+            || [src_pitch, dst_pitch]
+                .iter()
+                .any(|p| !p.is_multiple_of(4) || *p < width * 4)
+        {
+            return Err(invalid("invalid source or destination rows"));
+        }
+        let bytes = u64::from(width) * 4;
+        let tight = bytes == u64::from(src_pitch) && src_pitch == dst_pitch;
+        let count = if tight { 1 } else { height };
+        let len = if tight {
+            bytes * u64::from(height)
+        } else {
+            bytes
+        };
+        let mut runs = Vec::new();
+        runs.try_reserve_exact(count as usize)
+            .map_err(io::Error::other)?;
+        for i in 0..count {
+            let at = |base: u64, pitch: u32| {
+                base.checked_add(u64::from(i) * u64::from(pitch))
+                    .ok_or(invalid("row address overflow"))
+            };
+            runs.push(Plan::new(
+                (dst, at(to, dst_pitch)?),
+                Some((src, at(from, src_pitch)?)),
+                0,
+                len,
+            )?);
+        }
+        Ok(Self(runs))
+    }
+    fn count(&self) -> usize {
+        self.0.iter().map(|p| p.work.chunks().count()).sum()
+    }
+    fn encode(&self, job: Mapping, code: Mapping) -> io::Result<Vec<[u8; COMPUTE_BYTES]>> {
+        let n = self.count();
+        if n == 0 || n > usize::from(u16::MAX) {
+            return Err(invalid("too many row jobs"));
+        }
+        address(job, 0, (n * COMPUTE_BYTES) as u64)?;
+        let mut image = Vec::new();
+        image.try_reserve_exact(n).map_err(io::Error::other)?;
+        image.resize(n, [0; COMPUTE_BYTES]);
+        let mut start = 0;
+        for plan in &self.0 {
+            let end = start + plan.work.chunks().count();
+            let at = job.gpu_va + (start * COMPUTE_BYTES) as u64;
+            plan.work
+                .encode(at, code.gpu_va, &mut image[start..end])
+                .map_err(io::Error::other)?;
+            start = end;
+        }
+        // Rebase each independently encoded row's indices and connect its
+        // last job to the next row. The address graph checks these fields.
+        for (i, g) in image.iter_mut().enumerate() {
+            g[18..20].copy_from_slice(&((i + 1) as u16).to_le_bytes());
+            g[20..22].copy_from_slice(&(i as u16).to_le_bytes());
+            if i + 1 < n {
+                let next = job.gpu_va + ((i + 1) * COMPUTE_BYTES) as u64;
+                g[24..32].copy_from_slice(&next.to_le_bytes());
+            }
+        }
+        Ok(image)
+    }
+}
+
+pub(crate) struct Rows<'a> {
+    job: Buffer,
+    code: Buffer,
+    src: &'a Buffer,
+    dst: &'a Buffer,
+    space: AddressSpace,
+    chain: Chain,
+}
+
+impl<'a> Rows<'a> {
+    /// Encode the entire copy before submitting the resolve.
+    pub fn prepare(
+        device: &Device,
+        src: ColorAttachment<'a>,
+        dst: ColorAttachment<'a>,
+        dst_offset: u32,
+        region: ResolveRegion,
+    ) -> io::Result<Self> {
+        let runs = Runs::new(
+            (
+                src.buffer.mapping(),
+                pixel(0, src.stride, region.src),
+                src.stride,
+            ),
+            (
+                dst.buffer.mapping(),
+                pixel(dst_offset, dst.stride, region.dst),
+                dst.stride,
+            ),
+            region.extent,
+        )?;
+        let bytes = u32::try_from(runs.count() * COMPUTE_BYTES).map_err(io::Error::other)?;
+        let job = device.allocate(bytes, MemoryKind::Data)?;
+        let code = device.allocate(CODE_BYTES as u32, MemoryKind::Code)?;
+        let image = runs.encode(job.mapping(), code.mapping())?;
+        let (space, chain) = Plan::chain(&runs.0, job.mapping(), code.mapping(), &image)?;
+        code.write(0, &runs.0[0].work.code())?;
+        job.write(0, image.as_flattened())?;
+        Ok(Self {
+            job,
+            code,
+            src: src.buffer,
+            dst: dst.buffer,
+            space,
+            chain,
+        })
+    }
+    pub fn submit(
+        self,
+        device: &Device,
+        target: Arc<RenderWrite>,
+        resolve: impl FnOnce() -> io::Result<Fence>,
+    ) -> io::Result<Fence> {
+        let checked = self.space.check(&self.chain).map_err(io::Error::other)?;
+        let ready = resolve()?;
+        device.submit_inner(
+            &checked,
+            &[&self.job, &self.code, self.src, self.dst],
+            &[&ready],
+            Stage::VertexTiler,
+            ImageUse::Target(&mut Some(target)),
+        )
+    }
+}
+
+// The enclosing image and region checks restrict both coordinates to 16383.
+fn pixel(offset: u32, stride: u32, [x, y]: [u32; 2]) -> u64 {
+    u64::from(offset) + u64::from(stride) * u64::from(y) + u64::from(x) * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapping(handle: u32, size: u64) -> Mapping {
+        Mapping {
+            file: 7,
+            handle,
+            generation: u64::from(handle),
+            reservation: u64::from(handle),
+            size,
+            gpu_va: u64::from(handle + 1) << 24,
+            bda: false,
+        }
+    }
+    fn ptr(g: &[u8; COMPUTE_BYTES], at: usize) -> u64 {
+        u64::from_le_bytes(g[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn padded_region_chain_uses_exact_row_spans_and_partial_workgroups() {
+        let job = mapping(1, 4096);
+        let code = mapping(2, 4096);
+        // Three rows of 65 pixels use 64 invocations followed by one.
+        // Both images have an offset and a different padded pitch.
+        let from = pixel(128, 384, [7, 1]);
+        let to = pixel(192, 448, [11, 2]);
+        let src = mapping(3, from + 2 * 384 + 260);
+        let dst = mapping(4, to + 2 * 448 + 260);
+        let runs = Runs::new((src, from, 384), (dst, to, 448), [65, 3]).unwrap();
+        let mut data = runs.encode(job, code).unwrap();
+        assert_eq!(data.len(), 6);
+        let valid = |packets: &[[u8; COMPUTE_BYTES]]| {
+            Plan::chain(&runs.0, job, code, packets).is_ok_and(|(space, chain)| {
+                space
+                    .check(&chain)
+                    .is_ok_and(|c| c.handles() == [1, 2, 3, 4])
+            })
+        };
+        assert!(valid(&data));
+        let mut touched = vec![false; dst.size as usize];
+        for (i, g) in data.iter().enumerate() {
+            let row = (i / 2) as u64;
+            let step = (i % 2) as u64 * 256;
+            let n = if step == 0 { 256 } else { 4 };
+            let h = JobHeader::decode(g).unwrap();
+            assert_eq!(h.index as usize, i + 1);
+            assert_eq!(h.dependencies, [i as u16, 0]);
+            assert_eq!(
+                h.next,
+                if i == 5 {
+                    0
+                } else {
+                    job.gpu_va + ((i + 1) * COMPUTE_BYTES) as u64
+                }
+            );
+            assert_eq!(ptr(g, 328), src.gpu_va + from + row * 384 + step);
+            assert_eq!(ptr(g, 320), dst.gpu_va + to + row * 448 + step);
+            check_dispatch(g, 4, n).unwrap();
+            let offset = (ptr(g, 320) - dst.gpu_va) as usize;
+            for flag in &mut touched[offset..offset + n as usize] {
+                assert!(!*flag);
+                *flag = true;
+            }
+        }
+        for (index, hit) in touched.iter().enumerate() {
+            let index = index as u64;
+            assert_eq!(*hit, index >= to && (index - to) % 448 < 260);
+        }
+        for i in 0..data.len() {
+            for at in [18, 20, 24, 32, 112, 192, 320, 328, 336] {
+                data[i][at] ^= 4;
+                assert!(!valid(&data), "job {i} byte {at}");
+                data[i][at] ^= 4;
+            }
+        }
+        assert!(!valid(&data[..5]));
+        for (a, b) in [
+            (
+                Mapping {
+                    size: src.size - 1,
+                    ..src
+                },
+                dst,
+            ),
+            (
+                src,
+                Mapping {
+                    size: dst.size - 1,
+                    ..dst
+                },
+            ),
+        ] {
+            assert!(Runs::new((a, from, 384), (b, to, 448), [65, 3]).is_err());
+        }
+    }
+
+    #[test]
+    fn contiguous_rows_coalesce_and_invalid_pitches_never_enter_a_chain() {
+        let src = mapping(1, 4096);
+        let dst = mapping(2, 4096);
+        let tight = Runs::new((src, 0, 64), (dst, 0, 64), [16, 16]).unwrap();
+        assert_eq!(tight.0.len(), 1);
+        assert_eq!(tight.count(), 1);
+        for (from, pitch, size) in [
+            (1, 64, [16, 16]),
+            (u64::MAX - 3, 64, [16, 16]),
+            (0, 60, [16, 16]),
+            (0, 64, [0, 1]),
+            (0, 64, [16, 0]),
+            (0, 64, [16, 16385]),
+            (0, 64, [17, 1]),
+        ] {
+            assert!(Runs::new((src, from, pitch), (dst, 0, 64), size).is_err());
+        }
+        assert!(Runs::new((src, 0, 64), (src, 1024, 64), [16, 16]).is_err());
+        assert!(Runs::new((src, 0, 64), (Mapping { file: 8, ..dst }, 0, 64), [16, 16]).is_err());
+    }
+}

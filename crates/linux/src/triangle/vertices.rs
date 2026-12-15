@@ -6,8 +6,8 @@ use super::{
     pass::msaa, ptr,
 };
 use crate::{
-    BatchDraw, ColorAttachment, ColorLoad, ImageRead, MAX_BATCH_DRAWS, RasterDraw, RasterState,
-    RenderOp, submit::RenderWrite,
+    BatchDraw, ColorAttachment, ColorLoad, MAX_BATCH_DRAWS, RasterDraw, RasterState, RenderOp,
+    submit::RenderWrite,
 };
 use std::{io, sync::Arc};
 
@@ -177,7 +177,6 @@ impl Fetch {
 pub(super) struct External<'a> {
     pub input: Option<(&'a Buffer, Stream)>,
     pub writer: Option<Arc<RenderWrite>>,
-    pub read: Option<ImageRead>,
 }
 
 impl Device {
@@ -302,7 +301,6 @@ impl Device {
         let pass = External {
             input,
             writer: Some(RenderWrite::reserve(dst.buffer)?),
-            read: None,
         };
         if mode == SampleMode::Layered4 {
             return msaa::submit(

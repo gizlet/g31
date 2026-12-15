@@ -1,6 +1,7 @@
 //! Native four-sample storage, continuation and explicit resolves.
 //! Each plane is a complete linear image. A restore samples four immutable
 //! views of a GPU snapshot. Each full-screen pair writes exactly one sample.
+mod region;
 use super::{
     ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MemoryKind, RasterState, RenderOp,
     SampleMode, SampledImage, Sampler, copy_shader, footprint, invalid, quad, restore_shader,
@@ -8,6 +9,7 @@ use super::{
 };
 use crate::{submit::RenderWrite, triangle::vertices::External};
 use g31_execution::Mapping;
+pub use region::ResolveRegion;
 use std::{io, sync::Arc};
 
 const LAYERS: u32 = 4;
@@ -379,12 +381,7 @@ impl Device {
             )?;
             Some(External {
                 input: None,
-                read: if alias {
-                    None
-                } else {
-                    Some(src.buffer.image_read()?)
-                },
-                writer: Some(RenderWrite::reserve(dst.buffer)?),
+                writer: Some(RenderWrite::resolve(src.buffer, dst.buffer, alias)?),
             })
         } else {
             None

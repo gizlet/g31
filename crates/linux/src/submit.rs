@@ -229,12 +229,45 @@ impl Drop for Permit {
 pub(super) struct RenderWrite {
     guard: Option<crate::ImageWrite>,
     failed: AtomicBool,
+    _lifetime: Lifetime,
+}
+enum Lifetime {
+    Direct,
+    // The final copy reads a private image. Also retain the original
+    // handles and source lease until that last fence is terminal.
+    Resolve {
+        _src: Buffer,
+        _dst: Buffer,
+        _read: Option<crate::ImageRead>,
+    },
+    // A rejected copy may leave the preceding resolve running on JS0.
+    Intermediate {
+        _target: Arc<RenderWrite>,
+    },
 }
 impl RenderWrite {
     pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
+        Self::acquire(dst, Lifetime::Direct)
+    }
+    pub fn resolve(src: &Buffer, dst: &Buffer, alias: bool) -> io::Result<Arc<Self>> {
+        let read = if alias { None } else { Some(src.image_read()?) };
+        Self::acquire(
+            dst,
+            Lifetime::Resolve {
+                _src: src.clone(),
+                _dst: dst.clone(),
+                _read: read,
+            },
+        )
+    }
+    pub fn intermediate(scratch: &Buffer, target: Arc<Self>) -> io::Result<Arc<Self>> {
+        Self::acquire(scratch, Lifetime::Intermediate { _target: target })
+    }
+    fn acquire(dst: &Buffer, lifetime: Lifetime) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             guard: Some(dst.begin_image_write(None)?),
             failed: AtomicBool::new(false),
+            _lifetime: lifetime,
         }))
     }
 }
@@ -252,7 +285,8 @@ pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Vertex(&'a Buffer),
-    Target(&'a mut Option<Arc<RenderWrite>>, Option<crate::ImageRead>),
+    Target(&'a mut Option<Arc<RenderWrite>>),
+    Geometry(Arc<RenderWrite>),
     Snapshot(&'a Buffer, Option<Arc<RenderWrite>>),
 }
 
@@ -261,7 +295,7 @@ struct Leases {
     _read: Option<crate::ImageRead>,
     write: Option<crate::ImageWrite>,
     target: Option<Arc<RenderWrite>>,
-    _snapshot: Option<Arc<RenderWrite>>,
+    _pin: Option<Arc<RenderWrite>>,
 }
 
 impl ImageUse<'_> {
@@ -274,8 +308,8 @@ impl ImageUse<'_> {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
             }
-            Self::Target(reservation, read) => {
-                leases._read = read;
+            Self::Geometry(pin) => leases._pin = Some(pin),
+            Self::Target(reservation) => {
                 let target = reservation
                     .take()
                     .ok_or(invalid("missing image reservation"))?;
@@ -286,7 +320,7 @@ impl ImageUse<'_> {
             }
             Self::Snapshot(dst, pin) => {
                 leases.write = Some(dst.begin_image_write(None)?);
-                leases._snapshot = pin;
+                leases._pin = pin;
             }
         }
         Ok(leases)
@@ -994,9 +1028,9 @@ mod faults {
             let target = fs.buffers[0].clone();
             let mut reservation = Some(RenderWrite::reserve(&target).unwrap());
             vt.leases = ImageUse::Vertex(&vt.buffers[0]).reserve().unwrap();
-            fs.leases = ImageUse::Target(&mut reservation, None).reserve().unwrap();
+            fs.leases = ImageUse::Target(&mut reservation).reserve().unwrap();
             assert!(reservation.is_none());
-            assert!(ImageUse::Target(&mut reservation, None).reserve().is_err());
+            assert!(ImageUse::Target(&mut reservation).reserve().is_err());
             assert!(!fs.advance_with(export, |_| Ok(Status::Success), ready));
             assert!(vt.buffers[0].begin_image_write(None).is_err());
             assert!(target.image_read().is_err());
@@ -1017,10 +1051,11 @@ mod faults {
             let mut fs = pending(&d, vec![vt.fence.clone()]);
             let src = vt.buffers[0].clone();
             let dst = fs.buffers[0].clone();
-            let mut write = Some(RenderWrite::reserve(&dst).unwrap());
-            fs.leases = ImageUse::Target(&mut write, Some(src.image_read().unwrap()))
+            let mut write = Some(RenderWrite::resolve(&src, &dst, false).unwrap());
+            vt.leases = ImageUse::Geometry(write.as_ref().unwrap().clone())
                 .reserve()
                 .unwrap();
+            fs.leases = ImageUse::Target(&mut write).reserve().unwrap();
             fs.buffers.push(src.clone());
             assert!(vt.advance_with(export, |_| Ok(Status::Success), ready));
             assert!(src.image_read().is_ok());
@@ -1048,7 +1083,7 @@ mod faults {
                 .unwrap();
             copy.buffers.push(dst.clone());
             if accepted {
-                draw.leases = ImageUse::Target(&mut write, None).reserve().unwrap();
+                draw.leases = ImageUse::Target(&mut write).reserve().unwrap();
             }
             drop(write);
             assert!(dst.image_read().is_err());
@@ -1062,6 +1097,102 @@ mod faults {
                 assert!(dst.image_read().is_ok());
             }
         }
+    }
+
+    #[test]
+    fn region_owner_survives_a_rejected_copy_and_the_full_chain_on_success_or_fault() {
+        for alias in [true, false] {
+            for result in [
+                None,
+                Some(Status::Success),
+                Some(Status::Failed(libc::ECANCELED)),
+            ] {
+                let d = fixture();
+                let mut resolve = pending(&d, vec![]);
+                let mut rows = pending(&d, vec![resolve.fence.clone()]);
+                let scratch = resolve.buffers[0].clone();
+                let dst = rows.buffers[0].clone();
+                let src = if alias {
+                    dst.clone()
+                } else {
+                    Buffer::retirement_fixture(&d)
+                };
+                let active = || {
+                    assert!(src.begin_image_write(None).is_err());
+                    assert!(dst.image_read().is_err());
+                };
+                let write = RenderWrite::resolve(&src, &dst, alias).unwrap();
+                let temp = RenderWrite::intermediate(&scratch, write.clone()).unwrap();
+                resolve.leases = ImageUse::Target(&mut Some(temp)).reserve().unwrap();
+                if result.is_some() {
+                    rows.leases = ImageUse::Target(&mut Some(write)).reserve().unwrap();
+                } else {
+                    drop(write);
+                }
+                active();
+                assert!(resolve.advance_with(export, |_| Ok(Status::Success), ready));
+                assert!(scratch.image_read().is_ok());
+                if let Some(status) = result {
+                    active();
+                    assert!(rows.advance_with(export, |_| Ok(status), ready));
+                    assert_eq!(rows.fence.status(), status);
+                }
+                let failed = result.is_some_and(|s| s != Status::Success);
+                assert_eq!(dst.image_failed(), failed);
+                assert_eq!(src.image_failed(), alias && failed);
+                if !alias {
+                    src.begin_image_write(None).unwrap().complete();
+                }
+                assert_eq!(dst.image_read().is_ok(), !failed);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_region_fragment_still_pins_resources_on_accepted_geometry() {
+        let d = fixture();
+        let mut geometry = pending(&d, vec![]);
+        let src = Buffer::retirement_fixture(&d);
+        let dst = Buffer::retirement_fixture(&d);
+        let scratch = Buffer::retirement_fixture(&d);
+        let target = RenderWrite::resolve(&src, &dst, false).unwrap();
+        let temp = RenderWrite::intermediate(&scratch, target).unwrap();
+        geometry.leases = ImageUse::Geometry(temp.clone()).reserve().unwrap();
+        // The JS0 ioctl rejects the request after taking its reservation.
+        ImageUse::Target(&mut Some(temp))
+            .reserve()
+            .unwrap()
+            .release(true);
+        assert!(src.begin_image_write(None).is_err());
+        assert!(dst.image_read().is_err());
+        assert!(geometry.advance_with(export, |_| Ok(Status::Success), ready));
+        src.begin_image_write(None).unwrap().complete();
+        assert!(dst.image_read().is_ok());
+        assert!(scratch.image_read().is_ok());
+    }
+
+    #[test]
+    fn region_copy_fence_cannot_hide_a_failed_resolve() {
+        let d = fixture();
+        let mut first = pending(&d, vec![]);
+        let mut last = pending(&d, vec![first.fence.clone()]);
+        let src = Buffer::retirement_fixture(&d);
+        let lifetime = Arc::downgrade(&src.0);
+        let dst = last.buffers[0].clone();
+        let target = RenderWrite::resolve(&src, &dst, false).unwrap();
+        let scratch = RenderWrite::intermediate(&first.buffers[0], target.clone()).unwrap();
+        first.leases = ImageUse::Target(&mut Some(scratch)).reserve().unwrap();
+        last.leases = ImageUse::Target(&mut Some(target)).reserve().unwrap();
+        drop(src);
+        assert!(!last.advance_with(export, |_| Ok(Status::Success), ready));
+        assert!(lifetime.upgrade().is_some());
+        assert_eq!(last.fence.status(), Status::Active);
+        assert!(first.advance_with(export, |_| Ok(Status::Failed(libc::ECANCELED)), ready));
+        assert!(lifetime.upgrade().is_some());
+        assert!(last.advance_with(export, |_| unreachable!(), ready));
+        assert!(lifetime.upgrade().is_none());
+        assert!(dst.image_failed());
+        assert_eq!(last.fence.status(), Status::Failed(libc::ECANCELED));
     }
 
     #[test]

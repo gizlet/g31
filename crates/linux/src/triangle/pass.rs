@@ -3,6 +3,7 @@
 //! A same-image load snapshots through a separate GPU BO first, so no pass
 //! ever samples its own writeback target.
 pub(super) mod msaa;
+pub use msaa::ResolveRegion;
 mod probe;
 mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};

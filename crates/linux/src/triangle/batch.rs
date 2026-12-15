@@ -478,13 +478,19 @@ impl Device {
             all.pop();
             fence
         } else {
-            self.submit(&vt, &all, inputs, Stage::VertexTiler)?
+            // If JS0 admission fails, any already accepted resolve geometry
+            // must still retain its original source and destination leases.
+            let pin = external
+                .as_ref()
+                .and_then(|p| p.writer.clone())
+                .map_or(ImageUse::None, ImageUse::Geometry);
+            self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, pin)?
         };
         all.extend([&fragment, dst]);
         all.extend(depth);
-        let usage = external.as_mut().map_or(ImageUse::None, |p| {
-            ImageUse::Target(&mut p.writer, p.read.take())
-        });
+        let usage = external
+            .as_mut()
+            .map_or(ImageUse::None, |p| ImageUse::Target(&mut p.writer));
         let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
         Ok(super::Submitted {
             geometry,
