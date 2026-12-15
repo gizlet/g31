@@ -26,7 +26,10 @@ Each row contains the suite, group ID, upstream path, byte size, Git blob
 ID, required flags and the upstream first-EGL-config policy. Review the
 export against those roots before updating its digest in the verifier.
 
-Run a group from its working directory using the listed flags followed by
+Build the upstream suite with Git release metadata for the pinned commit.
+The verifier checks the full revision, release ID and the reported renderer
+or Vulkan device in the session header. Builds with fallback release metadata
+cannot supply this evidence. Run a group from its working directory using the listed flags followed by
 `--deqp-caselist-file=<id>.txt --deqp-log-filename=<id>.qpa`. Use full QPA
 logs. This keeps the parameters in the header unambiguous. For example,
 verify an existing Vulkan depth log from the repository root with

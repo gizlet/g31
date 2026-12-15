@@ -170,7 +170,13 @@ fn outcome(name: &str, xml: &str, version: &str) -> Result<String> {
     Ok(status.to_owned())
 }
 
-fn inspect(list: &str, mut log: impl BufRead, arguments: &str) -> Result<(Count, String)> {
+fn read_qpa(
+    list: &str,
+    mut log: impl BufRead,
+    arguments: &str,
+    revision: &str,
+    vk: bool,
+) -> Result<(Count, String)> {
     let mut expected = HashSet::new();
     for item in list
         .lines()
@@ -222,14 +228,40 @@ fn inspect(list: &str, mut log: impl BufRead, arguments: &str) -> Result<(Count,
                     .all(|k| info.contains_key(*k)),
                 "missing QPA session header"
             );
-            version = info["logFormatVersion"].trim_matches('"').to_owned();
             ensure!(
-                version == "0.3.4"
-                    && info["releaseId"]
-                        .strip_prefix("0x")
-                        .is_some_and(|v| hex(v, 8)),
+                info["logFormatVersion"] == "\"0.3.4\"",
                 "expected full QPA format"
             );
+            version = "0.3.4".to_owned();
+            // Require the upstream --git release generator, not the fallback
+            // "unknown" or a release label from a different code revision.
+            ensure!(
+                (info["releaseName"] == revision
+                    || info["releaseName"].ends_with(&format!("-g{revision}")))
+                    && info["releaseId"] == format!("0x{}", &revision[..8]),
+                "wrong CTS source revision"
+            );
+            if vk {
+                let product = info
+                    .get("deviceID")
+                    .and_then(|s| s.strip_prefix("0x"))
+                    .and_then(|s| u16::from_str_radix(s, 16).ok());
+                ensure!(
+                    info.get("vendorID").map(String::as_str) == Some("0x13b5")
+                        && product.is_some_and(|id| id & 0xf00f == 0x7003)
+                        && info
+                            .get("deviceName")
+                            .is_some_and(|s| s.starts_with("Mali-G31 (Gizlet ")),
+                    "wrong CTS Vulkan device"
+                );
+            } else {
+                ensure!(
+                    info.get("vendor").map(String::as_str) == Some("\"Gizlet\"")
+                        && info.get("renderer").map(String::as_str)
+                            == Some("\"Mali-G31 (Gizlet G31)\""),
+                    "wrong CTS GL renderer"
+                );
+            }
             ensure!(
                 info.get("commandLineParameters") == Some(&format!("\"{arguments}\"")),
                 "missing or mismatched CTS command line"
@@ -311,7 +343,7 @@ fn inspect(list: &str, mut log: impl BufRead, arguments: &str) -> Result<(Count,
     count.incomplete += expected.len() as u64;
     Ok((count, format!("{:x}", digest.finalize())))
 }
-fn check(run: &Run, list: &Path, log: &Path) -> Result<(Count, String, String)> {
+fn check(table: &Catalog, run: &Run, list: &Path, log: &Path) -> Result<(Count, String, String)> {
     let meta = list.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() == run.3,
@@ -341,10 +373,13 @@ fn check(run: &Run, list: &Path, log: &Path) -> Result<(Count, String, String)> 
         log.symlink_metadata()?.is_file(),
         "expected a regular QPA log"
     );
-    let (results, hash) = inspect(
+    let vk = run.0 == "CTS-VK13";
+    let (results, hash) = read_qpa(
         std::str::from_utf8(&bytes)?,
         BufReader::new(fs::File::open(log)?),
         &run.parameters(),
+        if vk { &table.vk } else { &table.gl },
+        vk,
     )?;
     Ok((results, crate::build::digest(&bytes), hash))
 }
@@ -355,7 +390,7 @@ pub fn evaluate(id: &str, list: &Path, log: &Path) -> Result<Value> {
         .iter()
         .find(|r| r.1 == id)
         .context("unknown CTS run id")?;
-    let (counts, list_sha, qpa_sha) = check(row, list, log)?;
+    let (counts, list_sha, qpa_sha) = check(&table, row, list, log)?;
     Ok(
         json!({"id":id,"suite":row.0,"exit":counts.code(),"counts":counts,"qualification":false,
         "list_sha256":list_sha,"qpa_sha256":qpa_sha,"arguments":row.parameters(),"first_config_policy":row.6}),
@@ -384,6 +419,7 @@ pub fn audit(
             "wrong CTS configuration"
         );
         let (counts, list, qpa) = check(
+            &table,
             row,
             &resolve(&format!("{}.txt", log.id))?,
             &resolve(&format!("{}.qpa", log.id))?,
@@ -410,11 +446,21 @@ pub fn audit(
 mod tests {
     use super::*;
     const HEADER: &str = concat!(
-        "#sessionInfo releaseName fixture\n#sessionInfo releaseId 0x00000001\n",
+        "#sessionInfo releaseName fixture-g0000000100000000000000000000000000000000\n#sessionInfo releaseId 0x00000001\n",
+        "#sessionInfo vendor \"Gizlet\"\n#sessionInfo renderer \"Mali-G31 (Gizlet G31)\"\n",
         "#sessionInfo targetName \"test\"\n#sessionInfo logFormatVersion \"0.3.4\"\n",
         "#sessionInfo commandLineParameters \"--deqp-base-seed=1\"\n#beginSession\n"
     );
     const FLAGS: &str = "--deqp-base-seed=1";
+    fn inspect(list: &str, log: impl BufRead, flags: &str) -> Result<(Count, String)> {
+        read_qpa(
+            list,
+            log,
+            flags,
+            "0000000100000000000000000000000000000000",
+            false,
+        )
+    }
     fn case(name: &str, status: &str) -> String {
         format!(
             "#beginTestCaseResult {name}\n<TestCaseResult CasePath=\"{name}\" Version=\"0.3.4\" CaseType=\"SelfValidate\"><Result StatusCode=\"{status}\">Result</Result></TestCaseResult>\n#endTestCaseResult\n"
@@ -468,6 +514,13 @@ mod tests {
         let (count, _) = inspect("a\nb", qpa.as_bytes(), FLAGS).unwrap();
         assert_eq!((count.skip, count.unsupported, count.code()), (1, 1, 2));
         assert!(inspect("a\nb", qpa.as_bytes(), "--deqp-base-seed=2").is_err());
+        for change in [
+            qpa.replace("Gizlet", "other"),
+            qpa.replace("0x00000001", "0xcafebabe"),
+            qpa.replace("fixture-g", "other-"),
+        ] {
+            assert!(inspect("a\nb", change.as_bytes(), FLAGS).is_err());
+        }
         assert!(
             inspect(
                 "a\nb",
