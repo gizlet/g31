@@ -39,6 +39,8 @@ pub const GRAPHICS_RESOLVE_REGIONS: u64 = 1 << 22;
 pub const GRAPHICS_SAMPLED: u64 = 1 << 23;
 /// The graphics table appends the revision of the opened GPU.
 pub const GRAPHICS_REVISION: u64 = 1 << 24;
+/// The compute subtable carries the uniform reflection and BO read tail.
+pub const COMPUTE_UNIFORMS: u64 = 1 << 25;
 /// Negotiate the complete current subtable before constructing &Graphics.
 /// The size of the root API does not encode the size of a subtable.
 pub const GRAPHICS_TABLE_FEATURES: u64 =
@@ -258,6 +260,64 @@ pub struct Compute {
     pub read_dispatch: unsafe extern "C" fn(Handle, Handle, u64, *mut u32) -> bool,
 }
 
+/// An active 32-bit UBO component. Offset is in bytes from the start
+/// of the descriptor, independent of the VkDeviceMemory binding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UniformWord {
+    pub set: u32,
+    pub binding: u32,
+    pub offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uniforms {
+    pub count: u32,
+    pub words: [UniformWord; 62],
+}
+
+impl Default for Uniforms {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            words: [UniformWord::default(); 62],
+        }
+    }
+}
+
+/// Compute retains its original layout. When the tail is negotiated,
+/// submit and submit_1d take the declared push bytes followed by count
+/// little-endian words in reflection order.
+#[repr(C)]
+pub struct ComputeUniforms {
+    pub base: Compute,
+    pub uniforms: unsafe extern "C" fn(Handle, *mut Uniforms) -> bool,
+    pub read_uniform: unsafe extern "C" fn(Handle, Handle, u64, *mut u32) -> bool,
+}
+
+impl Api {
+    /// # Safety
+    /// The API provider must honor its negotiated feature mask and keep
+    /// the immutable compute table alive for at least the API lifetime.
+    pub unsafe fn compute_uniforms(&self) -> Option<&ComputeUniforms> {
+        if !self.header.supports(
+            MAJOR,
+            MINOR,
+            API_BYTES,
+            COMPUTE | COMPUTE_1D | COMPUTE_UNIFORMS,
+        ) {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeUniforms>();
+        if !p.is_aligned() {
+            return None;
+        }
+        // SAFETY: COMPUTE_UNIFORMS guarantees the full repr(C) object.
+        unsafe { p.as_ref() }
+    }
+}
+
 #[repr(C)]
 pub struct GlApi {
     pub create: unsafe extern "C" fn(u32, Handle) -> Handle,
@@ -409,6 +469,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GraphicsDraw, clear), 56);
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
+        assert_eq!(COMPUTE_UNIFORMS, 1 << 25);
+        assert_eq!(std::mem::offset_of!(ComputeUniforms, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeUniforms, uniforms), 80);
+        assert_eq!(std::mem::offset_of!(ComputeUniforms, read_uniform), 88);
+        assert_eq!(size_of::<ComputeUniforms>(), 96);
+        assert_eq!(std::mem::offset_of!(UniformWord, offset), 8);
+        assert_eq!(size_of::<UniformWord>(), 12);
+        assert_eq!(std::mem::offset_of!(Uniforms, words), 4);
+        assert_eq!(size_of::<Uniforms>(), 748);
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);

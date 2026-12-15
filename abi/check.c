@@ -27,6 +27,13 @@ _Static_assert(offsetof(struct g31_graphics_draw,clear) == 56, "clear RGBA");
 _Static_assert(offsetof(struct g31_api_v1,transfer_buffer) == 144, "buffer transfer extension");
 _Static_assert(offsetof(struct g31_compute,grid) == 56, "compute prefix");
 _Static_assert(sizeof(struct g31_compute) == 80, "compute callbacks");
+_Static_assert(G31_COMPUTE_UNIFORMS == (1u<<25), "compute uniforms feature");
+_Static_assert(offsetof(struct g31_compute_uniforms,base) == 0, "compute prefix");
+_Static_assert(offsetof(struct g31_compute_uniforms,uniforms) == 80, "uniform reflection tail");
+_Static_assert(offsetof(struct g31_compute_uniforms,read_uniform) == 88, "uniform BO read");
+_Static_assert(sizeof(struct g31_compute_uniforms) == 96, "compute extension");
+_Static_assert(sizeof(struct g31_uniform_word) == 12 && offsetof(struct g31_uniform_word,offset) == 8, "uniform address");
+_Static_assert(sizeof(struct g31_uniforms) == 748 && offsetof(struct g31_uniforms,words) == 4, "uniform layout");
 _Static_assert(offsetof(struct g31_api_v1,compute) == 136, "compute table");
 _Static_assert(offsetof(struct g31_api_v1,interop) == 128, "interop offset");
 _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
@@ -832,7 +839,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -849,6 +856,12 @@ int main(void) {
     graphics->destroy(NULL);
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
+    const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();
+    struct g31_uniforms uniforms = { .count=99 };
+    if (!compute || !compute->uniforms || !compute->read_uniform ||
+        g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||
+        compute->uniforms(NULL,&uniforms) || compute->read_uniform(NULL,NULL,0,&uniforms.count) ||
+        uniforms.count != 99) return 14;
     if (!api->compute() || api->compute()->gpu_id(NULL) ||
         api->compute()->grid(NULL,NULL,NULL) || api->compute()->read_dispatch(NULL,NULL,0,NULL) ||
         api->compute()->submit_1d(NULL,NULL,NULL,0,NULL,0,1,4) ||

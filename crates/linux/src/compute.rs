@@ -87,6 +87,23 @@ fn graph(
 }
 
 impl Device {
+    /// Read one UBO word when the queue reaches a dispatch, not when it
+    /// records the descriptor. Buffer::read holds the image read lease,
+    /// waits for preceding GPU access and performs native cache maintenance.
+    pub fn read_uniform(&self, buffer: &Buffer, offset: u64) -> io::Result<u32> {
+        if self.is_lost()
+            || self.id() != buffer.file_id()
+            || !buffer.transfer_data()
+            || !offset.is_multiple_of(4)
+            || offset.checked_add(4).is_none_or(|end| end > buffer.size())
+        {
+            return Err(invalid("invalid uniform word or backing allocation"));
+        }
+        let mut bytes = [0; 4];
+        buffer.read(offset, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
     fn compute_job(
         &self,
         kernel: &ScalarKernel,
@@ -208,6 +225,30 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uniform_word_checks_the_exact_bo_tail_and_rejects_in_flight_or_failed_writes() {
+        use crate::submit::faults;
+        use std::io::ErrorKind;
+        let d = faults::fixture();
+        let other = faults::fixture();
+        let buffer = Buffer::retirement_fixture(&d);
+        // Guard even the valid spans with a producer. Nonblocking read
+        // acquisition must fail before the inert test fd could be used.
+        let producer = buffer.begin_image_write(None).unwrap();
+        let kind = |d: &Device, at| d.read_uniform(&buffer, at).unwrap_err().kind();
+        for at in [0, 4, 324, 572, buffer.size() - 4] {
+            assert_eq!(kind(&d, at), ErrorKind::WouldBlock);
+        }
+        for bad in [1, 2, buffer.size() - 1, buffer.size(), u64::MAX - 3] {
+            assert_eq!(kind(&d, bad), ErrorKind::InvalidInput);
+        }
+        assert_eq!(kind(&other, 0), ErrorKind::InvalidInput);
+        producer.complete();
+        drop(buffer.image_read().unwrap());
+        drop(buffer.begin_image_write(None).unwrap());
+        assert_eq!(kind(&d, 0), ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn graph_covers_every_index_and_isolates_allocation_generations() {

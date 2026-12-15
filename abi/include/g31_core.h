@@ -28,6 +28,7 @@ enum { G31_GRAPHICS_MSAA4 = 2097152 };
 enum { G31_GRAPHICS_RESOLVE_REGIONS = 4194304 };
 enum { G31_GRAPHICS_SAMPLED = 8388608 };
 enum { G31_GRAPHICS_REVISION = 16777216 };
+enum { G31_COMPUTE_UNIFORMS = 33554432 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -68,6 +69,24 @@ struct g31_compute {
     void *(*submit_1d)(void *device, void *kernel, const uint8_t *push, size_t push_bytes,
                        void *bo, uint64_t offset, uint32_t groups_x, uint64_t range);
     bool (*read_dispatch)(void *device, void *bo, uint64_t offset, uint32_t groups[3]);
+};
+/* Only after negotiating G31_COMPUTE_UNIFORMS, cast api->compute()
+ * to const struct g31_compute_uniforms *. The original prefix is intact.
+ * reflect() returns the declared push size. For submit() and submit_1d(),
+ * append count little-endian words in reflection order to that prefix,
+ * and pass the combined byte size. */
+struct g31_uniform_word {
+    uint32_t set, binding, offset; /* Byte offset relative to descriptor. */
+};
+struct g31_uniforms {
+    uint32_t count;
+    struct g31_uniform_word words[62];
+};
+struct g31_compute_uniforms {
+    struct g31_compute base;
+    bool (*uniforms)(void *kernel, struct g31_uniforms *out);
+    /* Read one word after prior GPU work retires. Offset is absolute in bo. */
+    bool (*read_uniform)(void *device, void *bo, uint64_t offset, uint32_t *out);
 };
 struct g31_pixel_request {
     int32_t rect[4];

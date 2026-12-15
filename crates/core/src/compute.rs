@@ -1,6 +1,6 @@
 //! An immutable SPIR-V executable lives in the core. Vulkan only carries an
 //! opaque token and copies the reflected layout at pipeline creation time.
-use g31_abi::{Compute, Handle, allocate, release};
+use g31_abi::{Compute, ComputeUniforms, Handle, UniformWord, Uniforms, allocate, release};
 use g31_compiler::spirv::{Module, compile_spirv};
 use g31_linux::{Buffer, Device};
 use std::{
@@ -8,20 +8,26 @@ use std::{
     ptr::null_mut,
 };
 
-static TABLE: Compute = Compute {
-    compile,
-    reflect,
-    destroy,
-    submit,
-    map,
-    unmap,
-    gpu_id,
-    grid,
-    submit_1d,
-    read_dispatch,
+static TABLE: ComputeUniforms = ComputeUniforms {
+    base: Compute {
+        compile,
+        reflect,
+        destroy,
+        submit,
+        map,
+        unmap,
+        gpu_id,
+        grid,
+        submit_1d,
+        read_dispatch,
+    },
+    uniforms,
+    read_uniform,
 };
 pub extern "C" fn table() -> *const Compute {
-    &TABLE
+    // Form the pointer from the full table. The repr(C) base is at byte
+    // zero, and negotiated clients may recover the enclosing extension.
+    std::ptr::from_ref(&TABLE).cast()
 }
 unsafe extern "C" fn compile(
     code: *const u32,
@@ -79,6 +85,61 @@ unsafe extern "C" fn reflect(
     }
     true
 }
+unsafe extern "C" fn uniforms(kernel: Handle, out: *mut Uniforms) -> bool {
+    if kernel.is_null()
+        || !kernel.cast::<Module>().is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+    {
+        return false;
+    }
+    // SAFETY: the caller borrows a live immutable compiler token and
+    // provides space for the full reflection record.
+    let module = unsafe { &*kernel.cast::<Module>() };
+    if input_bytes(module).is_none() {
+        return false;
+    }
+    let mut reflection = Uniforms {
+        count: module.uniforms.len() as u32,
+        ..Default::default()
+    };
+    for (dst, src) in reflection.words.iter_mut().zip(&module.uniforms) {
+        if !src.offset.is_multiple_of(4) || src.offset.checked_add(4).is_none() {
+            return false;
+        }
+        *dst = UniformWord {
+            set: src.set,
+            binding: src.binding,
+            offset: src.offset,
+        };
+    }
+    unsafe { out.write(reflection) };
+    true
+}
+
+/// Read a single already range-checked descriptor component at execution
+/// time. The source is a BO and the offset is absolute within that BO.
+unsafe extern "C" fn read_uniform(device: Handle, bo: Handle, offset: u64, out: *mut u32) -> bool {
+    if device.is_null()
+        || !device.cast::<Device>().is_aligned()
+        || bo.is_null()
+        || !bo.cast::<Buffer>().is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+        || !offset.is_multiple_of(4)
+        || offset.checked_add(4).is_none()
+    {
+        return false;
+    }
+    // SAFETY: the dispatch owns both tokens through this synchronous read.
+    let (device, buffer) = unsafe { (&*device.cast::<Device>(), &*bo.cast::<Buffer>()) };
+    let Ok(value) = device.read_uniform(buffer, offset) else {
+        return false;
+    };
+    unsafe { out.write(value) };
+    true
+}
+
 unsafe extern "C" fn grid(kernel: Handle, local_x: *mut u32, indexed: *mut u32) -> bool {
     if local_x.is_null() || indexed.is_null() {
         return false;
@@ -97,13 +158,18 @@ unsafe extern "C" fn destroy(kernel: Handle) {
     // SAFETY: final external ownership of this compile result is transferred back.
     unsafe { release(kernel.cast::<Module>()) }
 }
+fn input_bytes(module: &Module) -> Option<usize> {
+    let push = usize::try_from(module.push_bytes).ok()?;
+    let total = push.checked_add(module.uniforms.len().checked_mul(4)?)?;
+    (push.is_multiple_of(4)
+        && total <= 62 * 4
+        && usize::from(module.kernel.stats().input_words) * 4 <= total)
+        .then_some(total)
+}
+
 fn constants(module: &Module, block: &[u8]) -> Option<([u32; 62], usize)> {
     let words = usize::from(module.kernel.stats().input_words);
-    if block.len() != module.push_bytes as usize
-        || !block.len().is_multiple_of(4)
-        || words > 62
-        || words > block.len() / 4
-    {
+    if block.len() != input_bytes(module)? {
         return None;
     }
     let mut data = [0; 62];
@@ -178,12 +244,13 @@ unsafe fn issue(
         return null_mut();
     };
     if !span(kernel, offset, dst.size(), dispatch)
-        || len != kernel.push_bytes as usize
+        || Some(len) != input_bytes(kernel)
         || (len > 0 && data.is_null())
     {
         return null_mut();
     }
-    // SAFETY: the caller supplies exactly the reflected push range.
+    // SAFETY: the caller supplies the full push range followed by the
+    // reflected uniform words, with no borrowed resources in this slice.
     let bytes = if len == 0 {
         &[]
     } else {
@@ -340,3 +407,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod uniform_tests;
