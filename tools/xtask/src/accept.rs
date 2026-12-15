@@ -49,6 +49,36 @@ pub fn reference() -> Result<()> {
                 .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
         "Vulkan validation and pixel checks did not finish in both rendering modes"
     );
+    let sampled = fixture(
+        "device::tests::draw::sampled::software_sampled_reference",
+        false,
+        Some(&manifest),
+    )?;
+    // Require every baseline format in both modes. Mesa builds can expose
+    // additional ETC2/EAC or ASTC formats, which the workload checks too.
+    for dynamic in [false, true] {
+        let decoded = format!("dynamic={dynamic}, decoded_formats=50, decoded_blits=50");
+        ensure!(
+            sampled.lines().any(|line| line.ends_with(&decoded)),
+            "missing decoded texture reference, {decoded}"
+        );
+        for format in ["RGBA8", "SRGBA8", "BGRA8", "SBGRA8"]
+            .map(String::from)
+            .into_iter()
+            .chain((131..=142).map(|n| format!("VkFormat({n})")))
+        {
+            for proof in [
+                "sampler and raw block checks passed",
+                "flipped scaled blit and guards verified",
+            ] {
+                let signal = format!("dynamic={dynamic}, format={format}, {proof}");
+                ensure!(
+                    sampled.lines().any(|line| line.ends_with(&signal)),
+                    "missing sampled-image reference, {signal}"
+                );
+            }
+        }
+    }
     let msaa = fixture(
         "device::tests::draw::reference::software_msaa_reference",
         false,
@@ -212,6 +242,10 @@ pub fn vk_commands() -> Result<()> {
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     for signal in [
+        "loader dynamic=false, sampled views, transfers and blits verified for 54 formats",
+        "loader dynamic=true, sampled views, transfers and blits verified for 54 formats",
+        "loader dynamic=false, sampled update after recording verified",
+        "loader dynamic=true, sampled update after recording verified",
         "loader dynamic=false, 4x draw and resolve callbacks verified",
         "loader dynamic=true, 4x draw and resolve callbacks verified",
         "loader command=vkCmdResolveImage, 4x region callbacks verified",

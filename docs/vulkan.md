@@ -10,7 +10,7 @@ path. Loading an ICD through a Vulkan 1.3 loader does not qualify a device.
 | --- | --- | --- |
 | `cargo xtask registry` | Reads the locked Vulkan XML and checks the [feature inventory](../registry/vulkan-features.inc) against the C SDK field offsets | Checks structure layout |
 | `cargo test --locked --offline -p g31-vulkan` | Public function signatures, resource ownership, submission ordering, failure cases and command replay | No hardware commands |
-| `cargo xtask probe-vk-commands` | A Linux child loads libvulkan and the actual dispatch functions through direct driver loading. The recorder retains the shader compiler and captures transfer, compute, draw and resolve arguments at the last ABI boundary | No G31 pixels |
+| `cargo xtask probe-vk-commands` | A Linux child loads libvulkan and the actual dispatch functions through direct driver loading. The recorder retains the shader compiler and captures transfer, compute, sampled-image, blit, draw and resolve arguments at the last ABI boundary | No G31 pixels |
 | `cargo xtask probe-wsi` | A test-only headless surface exercises the Vulkan loader, binary waits, render-pass transitions and image reuse. A private Xvfb session exercises Present events and shutdown. | Xvfb lacks DRI3 hardware |
 | `cargo xtask probe-wayland-wire` | Private libwayland sockets exercise v3/v4 dma-buf negotiation, feedback tables, FIFO pacing, mailbox commits and late release | Test compositor and test storage |
 | `cargo xtask probe-vk-reference` | Separate ARM64 Linux processes select Lavapipe and the Khronos validation layer. Both render modes run the [draw workload](../crates/vulkan/src/device/tests/draw.rs). An [XCB workload](../crates/vulkan/src/device/tests/draw/reference/present.rs) presents, resizes, replaces the swapchain and checks the virtual screen. | Validates the workload and software reference pixels only |
@@ -75,16 +75,67 @@ reader still requires synchronization and completion.
   Event waits require a prior host signal or an ordered matching device set.
   Image transitions inside event dependencies remain unsupported.
 * **VK-QUEUE** includes byte-addressed buffer copies, fills, inline updates,
-  color clears and pitched transfers. Images have one 2D linear subresource.
-  RGBA8 UNORM and BGRA8 UNORM can be color attachments. RGBA8 UINT and
-  SINT are transfer formats. Layout tracking assumes exclusive ownership.
+  color clears and pitched transfers. Each image has one 2D layer.
+  RGBA8 UNORM and BGRA8 UNORM support color attachments at mip zero.
+  RGBA8 UINT and SINT are linear transfer formats. Queue admission
+  tracks layouts per mip and assumes exclusive ownership.
 * **Graphics** accepts triangle lists with one strided RG32F vertex input,
   full viewport and scissor, a single unblended color output and one or four samples.
-  The current SPIR-V subset supports a single basic block, no shader
-  resources and an optional smooth color varying. Both render-pass forms
+  The current SPIR-V subset supports a single basic block, an optional
+  smooth color varying or one textured fragment. Both render-pass forms
   and dynamic rendering share the JS1 vertex fetch and JS0 color path.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
+
+## Sampled images and blits
+
+The [SPIR-V linker](../crates/compiler/src/glsl/graphics/spirv.rs) accepts
+one combined 2D sampler and a single implicit-LOD lookup in the fragment
+stage. The vertex shader computes a smooth vec2 from its position. The
+pipeline checks the reflected set and binding against its layout. Each set
+can hold one descriptor. A sampler may be immutable. Ordinary updates
+invalidate recorded uses. With sampled-image update-after-bind enabled,
+the queue resolves the latest view and sampler at admission and checks
+every visible mip against its projected layout. The submission retains
+the bound storage until its fence retires.
+
+| Optimal 2D sampling and blit sources | Formats | Limits |
+| --- | --- | --- |
+| RGBA8 and BGRA8 | UNORM and sRGB, 4 total | The two UNORM formats also allow linear tiling and blit destinations |
+| BC1 through BC5 | 12 variants | BC6H and BC7 are unavailable, so the BC family feature stays off |
+| ETC2 and EAC | 6 ETC2 and 4 EAC variants | Enable `textureCompressionETC2` |
+| ASTC LDR | 14 footprints in UNORM and sRGB | Enable `textureCompressionASTC_LDR` |
+
+The [format table](../crates/vulkan/src/device/image/format.rs) controls
+both queries and image creation. The sampled sources support nearest and
+linear filtering. Optimal images can have several mips, each with its own
+64-byte-aligned row pitch. Buffer copies preserve compressed bytes and
+permit partial blocks only at image edges. The two blit commands accept
+scaling and reversed axes. Shared allocations require disjoint source
+and destination levels across all regions in a single command.
+
+The `G31_GRAPHICS_SAMPLED` flag guards reflection, draw and blit callbacks.
+Native sampling uses the original allocation. If the device lacks a block
+format, the [core](../crates/core/src/graphics/sampling.rs) decodes into
+temporary storage and uploads a private texture for GPU sampling.
+A process-wide 96 MiB budget covers CPU staging and live fallback uploads.
+Compressed sampling and transfer sources are capped at 2048 by 2048 with
+up to 12 levels. This bounds one worst-case decode. Concurrent fallback
+uploads still compete for that budget.
+
+The [workload](../crates/vulkan/src/device/tests/draw/sampled.rs) uses a
+9 by 5 image, a 4 by 2 mip, two sampler views, pitched block transfers
+and a flipped, scaled blit with an untouched border. The system loader
+recorder checks all 54 formats in both rendering modes. It also checks
+descriptor replacement after recording and a vertex buffer sharing a
+disjoint allocation with a color target. The separate Lavapipe check
+requires the four unpacked formats and twelve BC formats. It reports
+unsupported ETC2, EAC and ASTC cases individually. A separate pass uses
+the Rust decoders for all 50 compressed formats and has Lavapipe sample
+and blit the resulting unpacked textures. Expected colors come from
+the source block endpoints. These checks cover the decoded values and
+software rendering. Skipped direct formats contribute no compressed
+sampling evidence. Native G31 pixels still need board tests.
 
 ## Four-sample color
 

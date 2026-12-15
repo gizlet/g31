@@ -44,7 +44,10 @@ Implementation and test modules serve different parts of the pipeline.
 5. [Vulkan](../crates/vulkan/src/lib.rs) has one diagnostic queue and a
    [limited native graphics path](vulkan.md). The vertex and fragment
    SPIR-V modules are lowered directly to graphics SSA and Bifrost clauses.
-   Normal enumeration exposes no physical devices. The opt-in diagnostic
+   The [sampling path](vulkan.md#sampled-images-and-blits) sends a combined
+   descriptor and a checked array of mip offsets and row pitches through
+   the private graphics table. The core shares the texture codecs and
+   hardware descriptors with GL. Normal enumeration exposes no physical devices. The opt-in diagnostic
    device reports API version zero.
 
 ## Sampling and pixel transfers

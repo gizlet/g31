@@ -89,9 +89,11 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 `cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
-loads the driver through a test recorder and checks the same draw workload
-with a separate CPU implementation. The latter requires Lavapipe and the
-Khronos validation layer on the test host.
+checks transfers, draw calls and blits through the system Vulkan loader.
+The [sampled-image workload](docs/vulkan.md#sampled-images-and-blits) checks
+54 source formats at the core boundary. A separate Lavapipe run with the
+Khronos validation layer compares pixels and raw blocks for the formats
+that the software driver exposes.
 
 ```console
 cargo xtask probe-vk-commands
