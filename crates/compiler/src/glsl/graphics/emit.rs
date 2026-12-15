@@ -18,6 +18,7 @@ enum Push {
     Uniform(u8),
     Literal(u32),
     Viewport(u8),
+    Depth,
 }
 
 #[derive(Debug)]
@@ -33,6 +34,7 @@ pub struct Program {
     target: Option<String>,
     varying: Option<String>,
     sampler: Option<String>,
+    uv: Option<String>,
 }
 
 impl Program {
@@ -68,6 +70,9 @@ impl Program {
     pub fn sampler(&self) -> Option<&str> {
         self.sampler.as_deref()
     }
+    pub fn uv_attribute(&self) -> Option<&str> {
+        self.uv.as_deref()
+    }
 
     /// Return stage-local push words, padded to complete FAU register
     /// pairs. Do not reuse the corresponding allocations across live draws.
@@ -88,6 +93,7 @@ impl Program {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::Literal(bits) => bits,
                 Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
+                Push::Depth => 0.5f32.to_bits(),
             });
         }
         if data.len() % 2 != 0 {
@@ -346,7 +352,9 @@ fn build(
         for axis in 0..2 {
             slots.extend([Push::Viewport(axis); 2]);
         }
-        slots.extend([Push::Literal(0.5f32.to_bits()); 2]);
+        // The depth range can be changed at draw time. Never intern
+        // shader literals into these two mutable viewport words.
+        slots.extend([Push::Depth; 2]);
     }
     let live = live_inputs(shader, varying) >> 4;
     let mut cursor = 0;
@@ -461,7 +469,12 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         vertex_push,
         fragment_push,
         attribute: owned(vertex.input.ok_or(error(1, "missing position"))?.name)?,
-        attribute_active: live_inputs(vertex, varying.is_some()) & 15 != 0,
+        attribute_active: live_inputs(vertex, varying.is_some()) & 3 != 0,
+        uv: vertex
+            .uv
+            .filter(|_| live_inputs(vertex, varying.is_some()) & 12 != 0)
+            .map(|d| owned(d.name))
+            .transpose()?,
         target: fragment.output.map(|d| owned(d.name)).transpose()?,
         sampler: fragment.sampler.map(owned).transpose()?,
         varying,

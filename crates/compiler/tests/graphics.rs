@@ -394,3 +394,34 @@ fn opt_in_texture_shader_and_descriptor_contract() {
     assert!(compile_sampled_fragment(&source.replace("source, uv", "source, uv.yx")).is_err());
     assert!(link(&compile_shader(Stage::Vertex, VS).unwrap(), &fs).is_err());
 }
+
+#[test]
+fn user_uv_lanes_and_depth_range_slots_are_independent() {
+    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
+    let source = include_str!("shaders/ui.vert");
+    assert!(compile_shader(Stage::Vertex, source).is_err());
+    let fs = compile_sampled_fragment(include_str!("shaders/sampled.frag")).unwrap();
+    let vs = compile_uv_vertex(source).unwrap();
+    let program = link(&vs, &fs).unwrap();
+    assert_eq!(program.uv_attribute(), Some("vertexTexCoord"));
+    let mut push = program.push(Stage::Vertex, [64, 64], &[]).unwrap();
+    push[5] = 0.25f32.to_bits();
+    let results = model(
+        &program.code()[..program.fragment_entry()],
+        &push,
+        [-0.5, 0.5, 0.375, 0.75],
+    );
+    assert_eq!(results[0], Some([16., 48., 0.25, 1.]));
+    assert_eq!(&results[1].unwrap()[..2], &[0.375, 0.75]);
+    let shader = pair(VS, FS);
+    let mut push = shader.push(Stage::Vertex, [64, 64], &[1.; 6]).unwrap();
+    push[4] = 0.125f32.to_bits();
+    push[5] = 0.75f32.to_bits();
+    let results = model(
+        &shader.code()[..shader.fragment_entry()],
+        &push,
+        [-0.5, 0.5, 0., 1.],
+    );
+    assert_eq!(results[0], Some([16., 48., 0.75, 1.]));
+    assert_eq!(results[1], Some([0.25, 0.75, 0.25, 1.]));
+}

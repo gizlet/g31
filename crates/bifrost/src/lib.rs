@@ -11,6 +11,7 @@ mod frame;
 pub use compute::{COMPUTE_BYTES, encode_scalar_compute};
 pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, Surface, Target};
 pub mod isa;
+pub mod raster;
 mod storage;
 pub mod texture;
 mod tile;

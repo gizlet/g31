@@ -66,6 +66,7 @@ pub struct Shader<'a> {
     main: Value,
     varying: Option<Value>,
     sampler: Option<&'a str>,
+    uv: Option<Decl<'a>>,
 }
 
 impl Shader<'_> {
@@ -97,6 +98,8 @@ struct Reader<'a> {
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     uniform_words: usize,
+    allow_uv: bool,
+    uv: Option<Decl<'a>>,
 }
 
 impl<'a> Reader<'a> {
@@ -113,8 +116,11 @@ impl<'a> Reader<'a> {
             "uniform" => (false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
+        let uv = self.allow_uv && vertex && input && location == Some(1);
         if let Some(slot) = location
-            && (slot != 0 || !self.language.locations() || !(vertex && input || !vertex && output))
+            && ((slot != 0 && !uv)
+                || !self.language.locations()
+                || !(vertex && input || !vertex && output))
         {
             return Err(error(
                 line,
@@ -126,7 +132,12 @@ impl<'a> Reader<'a> {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
         self.p.expect(";")?;
-        if input {
+        if uv {
+            if decl.width != 2 || self.uv.replace(decl).is_some() {
+                return Err(error(line, "expected one vec2 UV attribute"));
+            }
+            self.leaf(decl, 2)?;
+        } else if input {
             if (vertex && decl.width != 2) || self.input.replace(decl).is_some() {
                 return Err(error(
                     line,
@@ -457,6 +468,7 @@ impl<'a> Reader<'a> {
             main,
             varying,
             sampler: None,
+            uv: self.uv,
         })
     }
 }
@@ -495,6 +507,16 @@ fn preamble(source: &str) -> Result<(Parser<'_>, Language)> {
 }
 
 pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
+    compile_inputs(stage, source, false)
+}
+
+/// Opt-in two-attribute vertex profile. The second vec2 is supplied by
+/// the raster draw's UV snapshot, and is not fetched from the position.
+pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
+    compile_inputs(Stage::Vertex, source, true)
+}
+
+fn compile_inputs(stage: Stage, source: &str, allow_uv: bool) -> Result<Shader<'_>> {
     let (p, language) = preamble(source)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
@@ -507,6 +529,8 @@ pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
         input: None,
         output: None,
         uniform_words: 0,
+        allow_uv,
+        uv: None,
     }
     .parse()
 }
@@ -583,5 +607,6 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
         main: coords,
         varying: None,
         sampler: Some(sampler),
+        uv: None,
     })
 }

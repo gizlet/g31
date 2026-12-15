@@ -1,0 +1,217 @@
+//! V7 raster state for one opaque or blended triangle. Vertex transforms
+//! and scissor use window coordinates. Render target format conversion is
+//! deliberately separate from the tile-buffer blend.
+use crate::{
+    Error,
+    triangle::{GEOMETRY_BYTES, VS_PUSH},
+    word,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlendMode {
+    #[default]
+    Replace,
+    /// GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA on both RGB and A.
+    SrcAlpha,
+    /// RGB uses source alpha, A uses one. Destination is scaled by 1-As.
+    SrcOver,
+    /// GL_ONE, GL_ONE_MINUS_SRC_ALPHA.
+    Premultiplied,
+    /// GL_ONE, GL_ONE.
+    Additive,
+    /// GL_SRC_ALPHA, GL_ONE.
+    AdditiveAlpha,
+}
+
+impl BlendMode {
+    fn equation(self, mask: u8) -> u32 {
+        // A + B*C. The low 12 bits apply to RGB and the next 12 to A.
+        // D + (S-D)*As and S + D*(1-As) differ for nonpremultiplied RGB.
+        let (rgb, alpha) = match self {
+            Self::Replace => (0x122, 0x122),
+            Self::SrcAlpha => (0x503, 0x503),
+            Self::SrcOver => (0x503, 0xd32),
+            Self::Premultiplied => (0xd32, 0xd32),
+            Self::Additive => (0x932, 0x932),
+            Self::AdditiveAlpha => (0x523, 0x523),
+        };
+        rgb | alpha << 12 | u32::from(mask) << 28
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Compare {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthTest {
+    pub compare: Compare,
+    pub write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum StencilOp {
+    Keep,
+    Replace,
+    Zero,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+    IncrementClamp,
+    DecrementClamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilTest {
+    pub compare: Compare,
+    pub reference: u8,
+    pub compare_mask: u8,
+    pub write_mask: u8,
+    pub fail: StencilOp,
+    pub depth_fail: StencilOp,
+    pub pass: StencilOp,
+}
+
+impl StencilTest {
+    fn descriptor(self) -> u32 {
+        u32::from(self.reference)
+            | u32::from(self.compare_mask) << 8
+            | (self.compare as u32) << 16
+            | (self.fail as u32) << 19
+            | (self.depth_fail as u32) << 22
+            | (self.pass as u32) << 25
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RasterState {
+    /// Window-space [x,y,width,height], with increasing y in storage order.
+    pub viewport: Option<[i32; 4]>,
+    pub scissor: Option<[i32; 4]>,
+    pub depth_range: [f32; 2],
+    pub blend: BlendMode,
+    pub color_mask: u8,
+    pub depth: Option<DepthTest>,
+    pub stencil: Option<StencilTest>,
+    /// A second vec2 attribute is packed into the zw lanes of the same
+    /// RGBA32F fetch. Each triangle has its own, immutable copy.
+    pub uv: Option<[[f32; 2]; 3]>,
+}
+impl Default for RasterState {
+    fn default() -> Self {
+        Self {
+            viewport: None,
+            scissor: None,
+            depth_range: [0., 1.],
+            blend: BlendMode::Replace,
+            color_mask: 15,
+            depth: None,
+            stencil: None,
+            uv: None,
+        }
+    }
+}
+
+impl RasterState {
+    /// Patch a fresh linked draw before job chaining. The framebuffer
+    /// carries depth and stencil together when either test is enabled.
+    pub fn apply(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+    ) -> Result<(), Error> {
+        if size.iter().any(|x| !(1..=65536).contains(x))
+            || self.depth_range.iter().any(|x| !(0.0..=1.0).contains(x))
+        {
+            return Err(Error::InvalidExtent);
+        }
+        if self.color_mask > 15 || (!has_zs && (self.depth.is_some() || self.stencil.is_some())) {
+            return Err(Error::InvalidTarget);
+        }
+        if self.uv.iter().flatten().flatten().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidTarget);
+        }
+        let full = [0, 0, size[0] as i32, size[1] as i32];
+        let vp = self.viewport.unwrap_or(full);
+        let sc = self.scissor.unwrap_or(full);
+        if vp[2..].iter().any(|n| !(0..=65536).contains(n)) || sc[2..].iter().any(|n| *n < 0) {
+            return Err(Error::InvalidExtent);
+        }
+        let mut lo = 0u32;
+        let mut hi = 0u32;
+        let mut culled = false;
+        for i in 0..2 {
+            let min = vp[i].max(sc[i]).max(0);
+            let max = vp[i]
+                .saturating_add(vp[i + 2])
+                .min(sc[i].saturating_add(sc[i + 2]))
+                .min(full[i + 2]);
+            if min >= max {
+                culled = true;
+            } else {
+                lo |= (min as u32) << (i * 16);
+                hi |= ((max - 1) as u32) << (i * 16);
+            }
+            let scale = vp[i + 2] as f32 * 0.5;
+            word(b, VS_PUSH + i * 8, scale.to_bits());
+            word(b, VS_PUSH + i * 8 + 4, (vp[i] as f32 + scale).to_bits());
+        }
+        if culled {
+            // Both face cull bits. Never encode a wrapped empty scissor.
+            word(b, 320, 0xc3);
+            lo = 0;
+            hi = 0;
+        }
+        word(b, 728, lo);
+        word(b, 732, hi);
+        let [near, far] = self.depth_range;
+        word(b, VS_PUSH + 16, ((far - near) * 0.5).to_bits());
+        word(b, VS_PUSH + 20, ((near + far) * 0.5).to_bits());
+        word(b, 720, near.min(far).to_bits());
+        word(b, 724, near.max(far).to_bits());
+
+        let test = self.depth.unwrap_or(DepthTest {
+            compare: Compare::Always,
+            write: false,
+        });
+        word(
+            b,
+            544,
+            0xffff | (test.compare as u32) << 24 | u32::from(test.write) << 27,
+        );
+        if let Some(s) = self.stencil {
+            word(b, 548, (u32::from(s.write_mask) * 0x101) | (1 << 16));
+            word(b, 552, s.descriptor());
+            word(b, 556, s.descriptor());
+        }
+        let load = self.blend != BlendMode::Replace || self.color_mask != 15;
+        let mode = if self.color_mask == 0 {
+            3
+        } else if load {
+            2
+        } else {
+            1
+        };
+        word(b, 576, (1 << 9) | (1 << 11) | u32::from(load));
+        word(b, 580, self.blend.equation(self.color_mask));
+        word(b, 584, (3 << 3) | mode);
+        if let Some(uv) = self.uv {
+            for (i, [u, v]) in uv.into_iter().enumerate() {
+                word(b, 968 + 16 * i, u.to_bits());
+                word(b, 972 + 16 * i, v.to_bits());
+            }
+        }
+        Ok(())
+    }
+}
