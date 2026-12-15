@@ -20,6 +20,9 @@ pub const RASTER: u64 = 1024;
 pub const COMPUTE: u64 = 2048;
 pub const FRAMEBUFFER: u64 = 4096;
 pub const SURFACE_DEPTH: u64 = 8192;
+pub const LEGACY_STATE: u64 = 16384;
+/// Private context selector for pre-3.2 desktop semantics. Do not pass to EGL.
+pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;

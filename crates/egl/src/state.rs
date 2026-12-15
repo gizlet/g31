@@ -27,7 +27,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::INTEROP
     | g31_abi::RASTER
     | g31_abi::FRAMEBUFFER
-    | g31_abi::SURFACE_DEPTH;
+    | g31_abi::SURFACE_DEPTH
+    | g31_abi::LEGACY_STATE;
 pub fn frames(table: &'static g31_abi::GlApi) -> &'static g31_abi::FrameApi {
     // SAFETY: FRAMEBUFFER and the complete core table are checked at negotiation.
     unsafe { &*(table.framebuffer)() }
@@ -265,6 +266,7 @@ impl Context {
     pub fn new(
         client: u32,
         major: i32,
+        minor: i32,
         config_id: i32,
         share: Option<&Arc<Mutex<Self>>>,
     ) -> Result<Self> {
@@ -278,7 +280,12 @@ impl Context {
             .and_then(|s| s.shader.as_ref())
             .map_or(null_mut(), |s| s.handle);
         // SAFETY: display and optional share token stay borrowed through create.
-        let handle = unsafe { (table.create)(client, other) };
+        let selector = if client == 0x30a2 && (major, minor) < (3, 2) {
+            g31_abi::DESKTOP_COMPAT
+        } else {
+            client
+        };
+        let handle = unsafe { (table.create)(selector, other) };
         if handle.is_null() {
             return Err(BAD_ALLOC);
         }

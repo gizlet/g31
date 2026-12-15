@@ -17,6 +17,7 @@ enum { G31_RASTER = 1024 };
 enum { G31_COMPUTE = 2048 };
 enum { G31_FRAMEBUFFER = 4096 };
 enum { G31_SURFACE_DEPTH = 8192 };
+enum { G31_LEGACY_STATE = 16384, G31_DESKTOP_COMPAT = 0x10030a2 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);

@@ -124,6 +124,7 @@ impl Link {
 
 #[derive(Default)]
 pub struct Objects {
+    pub(super) lists: super::legacy::Lists,
     pub(super) buffers: super::vertex::Names,
     pub(super) textures: super::texture::Names,
     pub(super) renderbuffers: super::framebuffer::Buffers,
@@ -278,6 +279,8 @@ impl Objects {
 }
 pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
+    pub(super) legacy: super::legacy::State,
+    pub(super) compatibility: bool,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
     pub(super) frames: super::framebuffer::Bindings,
@@ -295,6 +298,8 @@ pub struct Recorded {
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
         Self {
+            legacy: Default::default(),
+            compatibility: false,
             inputs: Default::default(),
             textures: Default::default(),
             frames: Default::default(),

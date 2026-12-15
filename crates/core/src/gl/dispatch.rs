@@ -63,9 +63,10 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
 }
 
 unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
+    let compatibility = client == g31_abi::DESKTOP_COMPAT;
     let client = match client {
         0x30a0 => Client::Es,
-        0x30a2 => Client::Desktop,
+        0x30a2 | g31_abi::DESKTOP_COMPAT => Client::Desktop,
         _ => return null_mut(),
     };
     // SAFETY: share is null or the caller retains a live core context.
@@ -78,12 +79,11 @@ unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
     } else {
         Group::default()
     };
+    let mut binding = Binding::new(client, group);
+    binding.compatibility = compatibility;
     allocate(Arc::new(Session {
         owner: Mutex::new(None),
-        state: Mutex::new(State {
-            binding: Binding::new(client, group),
-            error: 0,
-        }),
+        state: Mutex::new(State { binding, error: 0 }),
     }))
     .cast()
 }
@@ -446,6 +446,9 @@ extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
 }
 unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
@@ -453,7 +456,13 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
             0x821d => 1,
             0x8b8d => c.current() as i32,
             0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
-            _ => return Err(INVALID_ENUM),
+            _ => super::vertex::integer(c, name).or_else(|e| {
+                if e == INVALID_ENUM && c.compatibility {
+                    c.legacy.integer(name)
+                } else {
+                    Err(e)
+                }
+            })?,
         };
         // SAFETY: currently supported parameters all write exactly one GLint.
         unsafe { out.write(value) };
@@ -466,6 +475,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     }
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let legacy = super::legacy::lookup(name);
+    if !legacy.is_null() {
+        return legacy;
+    }
     let frame = super::framebuffer::lookup(name);
     if !frame.is_null() {
         return frame;

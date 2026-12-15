@@ -62,6 +62,42 @@ static int shaders(const struct g31_gl_api *gl) {
     return 0;
 }
 
+/* Exercise desktop compatibility via the packaged function table. This
+ * deliberately stops before submission and needs no DRM device. */
+static int legacy(const struct g31_gl_api *gl) {
+    void (*begin)(uint32_t)=gl->get_proc("glBegin");
+    void (*vertex)(float,float,float)=gl->get_proc("glVertex3f");
+    void (*end)(void)=gl->get_proc("glEnd");
+    void (*new_list)(uint32_t,uint32_t)=gl->get_proc("glNewList");
+    void (*end_list)(void)=gl->get_proc("glEndList");
+    void (*call_list)(uint32_t)=gl->get_proc("glCallList");
+    void (*translate)(float,float,float)=gl->get_proc("glTranslatef");
+    uint32_t (*error)(void)=gl->get_proc("glGetError");
+    if (!begin||!vertex||!end||!new_list||!end_list||!call_list||!translate||!error) return 11;
+    void *modern=gl->create(0x30a2,NULL);
+    if (!modern||!gl->bind(modern)) return 12;
+    begin(7);
+    if (error()!=0x502||!gl->unbind(modern)) return 13;
+    gl->destroy(modern);
+    void *ctx=gl->create(G31_DESKTOP_COMPAT,NULL);
+    if (!ctx||!gl->bind(ctx)) return 14;
+    gl->configure(64,48,false);
+    new_list(42,0x1300);
+    begin(7);
+    vertex(-0.5f,-0.5f,0.0f);
+    vertex(0.5f,-0.5f,0.0f);
+    vertex(0.5f,0.5f,0.0f);
+    vertex(-0.5f,0.5f,0.0f);
+    end();
+    end_list();
+    if (gl->pending()||error()) return 15;
+    translate(0.1f,0.0f,0.0f);
+    call_list(42);
+    if (!gl->pending()||error()||!gl->unbind(ctx)) return 16;
+    gl->destroy(ctx);
+    return 0;
+}
+
 int main(void) {
     const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
@@ -78,5 +114,6 @@ int main(void) {
     api->fence_destroy(NULL);
     api->close(NULL);
     api->destroy(NULL);
-    return shaders(api->gl());
+    int result=shaders(api->gl());
+    return result ? result : legacy(api->gl());
 }

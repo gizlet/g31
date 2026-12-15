@@ -551,14 +551,20 @@ extern "C" fn bind(target: u32, id: u32) {
         if target != TARGET {
             return Err(INVALID_ENUM);
         }
-        let tex = if id == 0 {
-            None
-        } else {
-            Some(lock(&c.objects).textures.acquire(id)?)
-        };
-        c.textures.textures[c.textures.active] = tex;
-        Ok(())
+        if c.compatibility {
+            return super::legacy::bind_texture(c, id);
+        }
+        bind_name(c, id)
     })
+}
+pub(super) fn bind_name(c: &mut Binding, id: u32) -> Result<()> {
+    let tex = if id == 0 {
+        None
+    } else {
+        Some(lock(&c.objects).textures.acquire(id)?)
+    };
+    c.textures.textures[c.textures.active] = tex;
+    Ok(())
 }
 extern "C" fn active(unit: u32) {
     current(|c| {

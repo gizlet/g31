@@ -327,8 +327,13 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
         requested(client, major, minor, profile)?;
         let key = st::id()?;
         s.contexts.try_reserve(1).map_err(|_| BAD_ALLOC)?;
-        let context =
-            st::Context::new(client, major, config_id, s.contexts.get(&(share as usize)))?;
+        let context = st::Context::new(
+            client,
+            major,
+            minor,
+            config_id,
+            s.contexts.get(&(share as usize)),
+        )?;
         s.contexts.insert(key, Arc::new(Mutex::new(context)));
         Ok(key as P)
     }))

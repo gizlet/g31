@@ -174,6 +174,18 @@ impl State {
     }
 }
 fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
+    if cap == 0x0de1 && c.compatibility {
+        if update.is_none() && c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if let Some(enabled) = update {
+            super::legacy::texture_2d(c, enabled)?;
+        }
+        return Ok(c.legacy.texture_2d_enabled());
+    }
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
     if (0x3000..0x3008).contains(&cap) {
         if c.client != Client::Desktop {
             return Err(INVALID_ENUM);
