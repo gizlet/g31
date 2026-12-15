@@ -93,6 +93,9 @@ checks transfers, draw calls and blits through the system Vulkan loader.
 The [compute subgroup tests](docs/vulkan.md#compute-subgroups) exercise
 all 64 supported X sizes, independent size-control and full-subgroup
 features, and election readback using two software subgroup widths.
+The [ballot and broadcast tests](docs/vulkan.md#broadcast-and-ballot) check
+static and runtime sources, packed extended types, subgroup masks, counts
+and the preservation of all unused output words.
 The [memory model tests](docs/vulkan.md#vulkan-memory-model) check release
 and acquire across dispatches at queue family and device scope, with
 legacy barriers and synchronization2.

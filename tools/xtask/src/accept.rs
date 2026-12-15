@@ -41,14 +41,22 @@ pub fn reference() -> Result<()> {
     // compiled for a different forced width even across processes.
     // Disable its disk cache here and check the observed width too.
     for (bits, width) in [("128", 4), ("256", 8)] {
+        let env = [
+            ("LP_NATIVE_VECTOR_WIDTH", bits),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ];
+        let ballots = fixture_with_env(
+            "device::tests::ballots::reference::software_ballot_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        ballot_workload(&ballots, true, width)?;
         let subgroups = fixture_with_env(
             "device::tests::subgroups::reference::software_subgroup_reference",
             false,
             Some(&manifest),
-            &[
-                ("LP_NATIVE_VECTOR_WIDTH", bits),
-                ("MESA_SHADER_CACHE_DISABLE", "true"),
-            ],
+            &env,
         )?;
         subgroup_workload(&subgroups, true, width)?;
     }
@@ -328,6 +336,34 @@ fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     Ok(())
 }
 
+fn ballot_workload(log: &str, reference: bool, width: u32) -> Result<()> {
+    ensure!(
+        width == 4 || reference && width == 8,
+        "invalid ballot width {width}"
+    );
+    // Exhaust all sources and predicate masks, then repeat representative
+    // masks for raw and specialized modules. An SSA load of a constant also
+    // needs dynamic broadcast enablement, even without a push source.
+    let dynamic = width * ((1 << width) + 9 * 6) + 6;
+    for (name, count) in [
+        ("Fixed", 13 * 6),
+        ("Dynamic", dynamic),
+        ("Packed", 6 * width),
+    ] {
+        let mode = format!("width={width} ballot={name} dispatches={count}");
+        let ok = if reference {
+            let suffix = format!(", {mode} broadcast values and guards verified");
+            log.lines()
+                .any(|line| line.starts_with("software ") && line.ends_with(&suffix))
+        } else {
+            let marker = format!("loader {mode} features, push words and ranges verified");
+            log.lines().any(|line| line == marker)
+        };
+        ensure!(ok, "missing Vulkan broadcast or ballot check for {mode}");
+    }
+    Ok(())
+}
+
 fn subgroup_workload(log: &str, reference: bool, width: u32) -> Result<()> {
     // Six fixed inputs, four additional specializations and X=1..64.
     // For both features, add the Vulkan memory model input in all six
@@ -387,6 +423,7 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    ballot_workload(&proof, false, 4)?;
     subgroup_workload(&proof, false, 4)?;
     visibility_workload(&proof, false)?;
     promoted_workload(&proof, "loader")?;
@@ -544,6 +581,43 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ballot_evidence_distinguishes_modes_widths_and_backends() {
+        for (reference, width, counts) in [
+            (false, 4, [78, 286, 24]),
+            (true, 4, [78, 286, 24]),
+            (true, 8, [78, 2486, 48]),
+        ] {
+            let lines = ["Fixed", "Dynamic", "Packed"]
+                .into_iter()
+                .zip(counts)
+                .map(|(name, n)| {
+                    let row = format!("width={width} ballot={name} dispatches={n}");
+                    if reference {
+                        format!("software llvmpipe, {row} broadcast values and guards verified")
+                    } else {
+                        format!("loader {row} features, push words and ranges verified")
+                    }
+                })
+                .collect::<Vec<_>>();
+            let log = lines.join("\n");
+            ballot_workload(&log, reference, width).unwrap();
+            assert!(ballot_workload(&log, !reference, width).is_err());
+            assert!(ballot_workload(&log, reference, 12 - width).is_err());
+            for marker in lines {
+                assert!(ballot_workload(&log.replace(&marker, ""), reference, width).is_err());
+            }
+            assert!(
+                ballot_workload(
+                    &log.replace("dispatches=78", "dispatches=77"),
+                    reference,
+                    width
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn subgroup_evidence_requires_the_observed_width_and_all_independent_modes() {
         for (width, counts) in [(4, [74, 97, 222, 297]), (8, [74, 88, 222, 270])] {

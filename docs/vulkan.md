@@ -248,7 +248,7 @@ overwritten its original arrays.
 ## Compute subgroups
 
 The diagnostic G31 device reports a fixed subgroup size of four for
-compute and exposes BASIC operations on that stage. Its Vulkan 1.1
+compute and exposes BASIC and BALLOT operations on that stage. Its Vulkan 1.1
 properties match the standalone subgroup properties. Its Vulkan 1.3
 properties match the standalone size control properties. With a maximum
 of 64 X invocations, a workgroup can contain up to 16 subgroups.
@@ -300,10 +300,78 @@ the observed subgroup sizes are four and eight respectively. Each of
 these processes disables Mesa's shader disk cache to prevent a program
 compiled with one vector width from being reused with the other.
 
-Hardware scheduling of short workgroups, active masks, cache effects,
-and actual GPU results still require board verification. General subgroup
-programs, broadcast, voting, ballot, shuffle, extended operand types and
-divergent control flow remain outside this diagnostic profile.
+The [Linux submission layer](../crates/linux/src/records.rs) lazily retains
+up to sixteen immutable subgroup code templates, one per possible subgroup
+count, and four templates for release and acquire steps. The job,
+executable BO and output addresses remain private to each dispatch. The
+backend verifies the complete staged code and control graph on every use.
+Programs with caller-selected XOR constants use separately generated code.
+
+The ignored [CPU comparison](../crates/linux/src/records/tests/templates.rs)
+measures staging, job construction, descriptor validation and address
+graph checks. It uses synthetic mappings and excludes allocations on
+the GPU, kernel calls and waits. Its test-only selector accepts
+`G31_RECORDS_ARM=A` for fresh encoding and `G31_RECORDS_ARM=B` for
+reuse. With the selector unset, it alternates both paths.
+
+```console
+cargo test --release --offline --locked -p g31-linux --lib -- --ignored --exact records::tests::templates::graph_profile --nocapture
+```
+
+### Broadcast and ballot
+
+The [ballot compiler](../crates/compiler/src/ballot.rs) follows each
+broadcast's source ID through the typed instruction stream. The host
+checks every enabled feature again after cache reuse. A literal or a
+direct specialization constant selects a fixed source. A runtime ID
+must be dynamically uniform within the subgroup, requires SPIR-V 1.5
+or newer and needs `subgroupBroadcastDynamicId`. An unoptimized load
+of a constant can therefore require an extra feature. A per-lane ID
+fails validation even when structural validation of the module passes.
+See the [Vulkan SPIR-V rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#VUID-RuntimeSpirv-subgroupBroadcastDynamicId-06277)
+and the [reproducible shader matrix](../crates/compiler/tests/shaders/ballot/README.md).
+
+| Compute operation | Record contents | Additional gates |
+| --- | --- | --- |
+| Broadcast, broadcast-first and ballot | 128 bytes per global X. The first 19 words contain lane ID, broadcasts, a four-word ballot, inverse and extract, reduction, inclusive and exclusive counts, low and high set bits and five lane masks. | An ID supplied through a push constant needs dynamic broadcast. Specializing `LocalSizeId` also needs `maintenance4`. |
+| Packed broadcasts | 64 bytes per global X. The first eight words preserve the bit patterns of 4 × 8-bit integers, 2 × 16-bit integers, 2 × half floats and a split 64-bit integer. | `shaderSubgroupExtendedTypes`, `shaderInt8`, `shaderInt16`, `shaderFloat16` and `shaderInt64` are independently checked for the mixed-type shader. |
+
+The [G31 encoder](../crates/bifrost/src/ballot.rs) uses the four-lane
+`CLPER_OLD` instruction and subgroup masks. The CPU never infers the
+active lane set from X. This diagnostic rejects a broadcast ID outside
+0 through 3. An inactive source in a partial subgroup leaves its broadcast
+value undefined. The new `G31_COMPUTE_BALLOT` ABI tail follows the
+unchanged 176-byte subgroup prefix.
+
+The [shared tests](../crates/vulkan/src/device/tests/ballots.rs) request
+full subgroups and sweep every broadcast ID and predicate mask on
+four- and eight-lane software devices. The empty ballot only excludes the
+two undefined find results. The [readback](../crates/vulkan/src/device/tests/ballots/output.rs)
+checks bit patterns, per-group membership and all padding. Only the
+ballot record includes a hardware lane ID. For the packed variant, a
+single readback cannot distinguish every consistent permutation of
+nonzero lanes. The independent instruction decoder checks lane selection.
+
+The current diagnostic compiler accepts the described straight-line
+programs. It does not yet support general subgroup control flow, arbitrary
+arithmetic on extended types, or the separate VOTE and SHUFFLE operations.
+Real G31 lane scheduling, masks, cache behavior and output require
+physical readback.
+
+### Push ranges and specialization maps
+
+Pipeline creation checks that the declared block fits the stage range.
+Command recording tracks the layout of each written word. A fixed source
+may leave a shader reading only the predicate at offset four. A later
+write to a disjoint range preserves that predicate. A conflicting writer
+to the same word invalidates its use until a compatible update.
+
+The [specialization filter](../crates/vulkan/src/device/pipeline/specializations.rs)
+checks every ID and byte interval before retaining the constants declared
+by the stage. Application-wide maps may contain up to 4096 entries.
+The core receives at most 62 selected four-byte scalars. Unrelated
+entries neither cause reads of application data nor change the cache
+key. See [VkSpecializationMapEntry](https://docs.vulkan.org/refpages/latest/refpages/source/VkSpecializationMapEntry.html).
 
 ## Vulkan memory model
 
@@ -480,7 +548,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`
