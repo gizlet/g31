@@ -1,5 +1,5 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
-use super::{Result, Shader, Stage, Value, error, reserve};
+use super::{COLOR_INPUT, Result, Shader, Stage, Value, error, reserve};
 use crate::Expr;
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 
@@ -177,18 +177,22 @@ impl Emitter<'_> {
             pending.push((i, true));
             pending.extend(source.nodes[i].sources().rev().map(|s| (s, false)));
         }
-        // Staging vector r0..3 and attribute r8..11 remain pinned.
-        let mut free = 0xf0f0u16;
+        // Reserve r0..3 for stores and r8..11 for attribute/texel.
+        // A second FS interpolant lives in r12..15 across sampling.
+        let color = source.stage == Stage::Fragment && source.color_varying.is_some();
+        let mut free = if color { 0x00f0u16 } else { 0xf0f0u16 };
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
-            if let Expr::Input(_, slot @ 0..4) = e {
-                self.assigned[i] = 8 + slot;
+            if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=63)) = e {
+                let src = if slot < 4 {
+                    8 + slot
+                } else {
+                    12 + (slot - COLOR_INPUT)
+                };
+                self.assigned[i] = src;
                 if i == root {
-                    self.emit(Op::Move {
-                        dst: target,
-                        src: 8 + slot,
-                    })?;
+                    self.emit(Op::Move { dst: target, src })?;
                 }
                 continue;
             }
@@ -250,7 +254,7 @@ impl Emitter<'_> {
             for s in e.sources() {
                 self.refs[s] -= 1;
                 let reg = self.assigned[s];
-                if self.refs[s] == 0 && !(8..12).contains(&reg) {
+                if self.refs[s] == 0 && (reg < 8 || !color && reg >= 12) {
                     free |= 1 << reg;
                 }
             }
@@ -275,10 +279,26 @@ impl Emitter<'_> {
     fn stage(&mut self, write_varying: bool, clip: u8) -> Result<()> {
         match self.shader.stage {
             Stage::Vertex => {
-                if live_inputs(self.shader, write_varying) & 15 != 0 {
+                let reads_position = live_inputs(self.shader, write_varying) & 15 != 0;
+                if self.shader.color.is_some() {
+                    // The three attributes use distinct XYZ1, UV01 and
+                    // RGBA descriptors. Preserve both varying exports
+                    // before reusing the input lanes for position math.
+                    for index in [1, 2] {
+                        self.emit(Op::AttributeAt(index))?;
+                        for i in 0..4 {
+                            self.emit(Op::Move { dst: i, src: 8 + i })?;
+                        }
+                        self.emit(Op::VaryingAddress(index))?;
+                        self.emit(Op::StoreVarying)?;
+                    }
+                    if reads_position {
+                        self.emit(Op::AttributeAt(0))?;
+                    }
+                } else if reads_position {
                     self.emit(Op::Attribute)?;
                 }
-                if write_varying {
+                if write_varying && self.shader.color.is_none() {
                     self.pack_vector(
                         self.shader
                             .varying
@@ -354,12 +374,27 @@ impl Emitter<'_> {
                     count = count.saturating_sub(4);
                     slot += 1;
                 }
+                if self.shader.color_varying.is_some() {
+                    self.emit(Op::InterpolateClip(1))?;
+                    for i in 0..4 {
+                        self.emit(Op::Move {
+                            dst: 12 + i,
+                            src: 8 + i,
+                        })?;
+                    }
+                }
                 if write_varying {
                     self.emit(Op::Interpolate)?;
                 }
                 if self.shader.sampler.is_some() {
                     self.emit(Op::Sample2D)?;
-                    if !self.shader.uniforms.is_empty() {
+                    if !self.shader.main.idx[..4]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &node)| {
+                            self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
+                        })
+                    {
                         // Preserve sampled lanes in the input registers before
                         // the ALU writes the final blend staging vector.
                         for i in 0..4 {
@@ -378,7 +413,7 @@ impl Emitter<'_> {
     }
 }
 
-fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
+pub(super) fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
     let mut live = [false; super::MAX_NODES];
     // Plane enables may change between draws. Keep one uniform layout
     // across enabled masks even when a uniform is used by clips only.
@@ -529,6 +564,20 @@ pub fn link_with_clip_distances(
     } else {
         None
     };
+    let color = match (vertex.color_varying, fragment.color_varying) {
+        (Some(output), Some(input))
+            if input.name == output.name && input.width == output.width && varying.is_some() =>
+        {
+            Some(owned(
+                vertex
+                    .color
+                    .ok_or(error(output.line, "missing color attribute"))?
+                    .name,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err(error(1, "color varying interface mismatch")),
+    };
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
@@ -563,10 +612,10 @@ pub fn link_with_clip_distances(
         attribute_active: live_inputs(vertex, varying.is_some()) & ((1 << position.width) - 1) != 0,
         position_width: position.width as u8,
         locations: vertex.locations,
-        color: None,
+        color,
         uv: vertex
             .uv
-            .filter(|_| live_inputs(vertex, varying.is_some()) & 12 != 0)
+            .filter(|_| vertex.color.is_some() || live_inputs(vertex, varying.is_some()) & 12 != 0)
             .map(|d| owned(d.name))
             .transpose()?,
         target: fragment.output.map(|d| owned(d.name)).transpose()?,

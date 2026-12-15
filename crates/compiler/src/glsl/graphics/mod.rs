@@ -1,7 +1,6 @@
-//! Floating-point, nonindexed, single-target shader pairs. The vertex
-//! input is a vec2 position. Optional smooth interpolation uses one
-//! varying, packed to an f32 vec4. Matrices are column-major. Unsupported
-//! constructs produce source-line diagnostics before a job is assembled.
+//! Floating-point single-target shader pairs. Smooth varyings occupy
+//! RGBA32F records and matrices are column-major. Unsupported constructs
+//! produce source-line diagnostics before a job is assembled.
 mod emit;
 pub use emit::{Program, Uniform, depth_restore, link, link_with_clip_distances};
 
@@ -67,6 +66,8 @@ pub struct Shader<'a> {
     varying: Option<Value>,
     sampler: Option<&'a str>,
     uv: Option<Decl<'a>>,
+    color: Option<Decl<'a>>,
+    color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
     clip: [Option<usize>; 8],
 }
@@ -96,6 +97,18 @@ fn width(s: &str) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Plain,
+    PackedUv,
+    SeparateAttributes,
+    Sampled,
+}
+
+// Uniform inputs occupy slots 4..60. Texture samples occupy 0..4,
+// leaving the top four slots of the live mask for the second interpolant.
+const COLOR_INPUT: u8 = 60;
+
 struct Reader<'a> {
     p: Parser<'a>,
     stage: Stage,
@@ -106,8 +119,12 @@ struct Reader<'a> {
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     uniform_words: usize,
-    allow_uv: bool,
+    profile: Profile,
+    sampler: Option<&'a str>,
+    sampled: bool,
     uv: Option<Decl<'a>>,
+    color: Option<Decl<'a>>,
+    color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
 }
 
@@ -125,41 +142,74 @@ impl<'a> Reader<'a> {
             "uniform" => (false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
-        let uv = self.allow_uv
-            && vertex
+        let separate = self.profile == Profile::SeparateAttributes;
+        let uv = self.profile == Profile::PackedUv
             && input
             && (location == Some(1) || (location.is_none() && self.input.is_some()));
         if let Some(slot) = location
-            && ((slot != 0 && !uv)
-                || !self.language.locations()
-                || !(vertex && input || !vertex && output))
+            && (!self.language.locations()
+                || !(vertex && input || !vertex && output)
+                || slot >= 16
+                || (slot != 0 && !uv && !separate))
         {
-            return Err(error(
-                line,
-                "only attribute or fragment output location 0 is supported",
-            ));
+            return Err(error(line, "unsupported shader location"));
         }
         let decl = self.typed_name()?;
+        self.p.expect(";")?;
         if (input || output) && decl.width == 16 {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
-        self.p.expect(";")?;
-        if vertex && input {
-            self.locations[usize::from(uv)] = location.map(|n| n as u8);
+        if self.profile == Profile::Sampled {
+            match (input, output, decl.width) {
+                (true, false, 2) if self.input.is_none() => self.input = Some(decl),
+                (true, false, 4) if self.color_varying.is_none() => {
+                    self.color_varying = Some(decl);
+                    self.leaf(decl, usize::from(COLOR_INPUT))?;
+                }
+                (false, true, 4) if self.output.is_none() => self.output = Some(decl),
+                (false, false, 0) if self.sampler.is_none() => self.sampler = Some(decl.name),
+                (false, false, 4) if self.uniforms.is_empty() => {
+                    self.leaf(decl, 4)?;
+                    self.uniforms.push(decl);
+                }
+                _ => return Err(error(line, "unsupported sampled interface")),
+            }
+            return Ok(());
         }
-        if uv {
-            if decl.width != 2 || self.uv.replace(decl).is_some() {
-                return Err(error(line, "expected one vec2 UV attribute"));
+        if separate && input {
+            // Logical roles are determined by type and validated by the
+            // output assignments. GL locations never select GPU indices.
+            let (slot, dest) = match decl.width {
+                3 => (0, &mut self.input),
+                2 => (1, &mut self.uv),
+                4 => (2, &mut self.color),
+                _ => return Err(error(line, "unsupported vertex input type")),
+            };
+            if dest.replace(decl).is_some() {
+                return Err(error(line, "duplicate vertex input type"));
             }
-            self.leaf(decl, 2)?;
+            self.locations[slot] = location.map(|n| n as u8);
+            if slot == 0 {
+                self.leaf(decl, 0)?;
+            }
+        } else if separate && output {
+            let dest = match decl.width {
+                2 => &mut self.output,
+                4 => &mut self.color_varying,
+                _ => return Err(error(line, "expected UV or color varying")),
+            };
+            if dest.replace(decl).is_some() {
+                return Err(error(line, "duplicate varying type"));
+            }
         } else if input {
-            if (vertex && decl.width != 2) || self.input.replace(decl).is_some() {
-                return Err(error(
-                    line,
-                    "expected a single vec2 position or fragment varying",
-                ));
+            if vertex {
+                self.locations[usize::from(uv)] = location.map(|n| n as u8);
             }
-            self.leaf(decl, 0)?;
+            let dest = if uv { &mut self.uv } else { &mut self.input };
+            if (vertex && decl.width != 2) || dest.replace(decl).is_some() {
+                return Err(error(line, "unexpected input type or duplicate input"));
+            }
+            self.leaf(decl, if uv { 2 } else { 0 })?;
         } else if output {
             if (!vertex && decl.width != 4) || self.output.replace(decl).is_some() {
                 return Err(error(line, "expected one varying or vec4 target"));
@@ -191,15 +241,17 @@ impl<'a> Reader<'a> {
 
     fn typed_name(&mut self) -> Result<Decl<'a>> {
         let line = self.p.current().line;
-        let highp = self.p.eat("highp");
-        if highp && matches!(self.language, Language::Desktop(110 | 120)) {
+        let precision = self.p.eat("highp")
+            || (self.profile != Profile::Plain && (self.p.eat("mediump") || self.p.eat("lowp")));
+        if precision && matches!(self.language, Language::Desktop(110 | 120)) {
             return Err(error(line, "precision not supported in this version"));
         }
-        if !highp && !self.default_precision {
-            return Err(error(line, "expected explicit highp precision"));
-        }
         let ty = self.p.take()?;
-        let width = if ty.text == "mat4" {
+        let width = if self.profile == Profile::Sampled && ty.text == "sampler2D" {
+            0
+        } else if !precision && !self.default_precision {
+            return Err(error(line, "expected explicit floating-point precision"));
+        } else if ty.text == "mat4" {
             16
         } else {
             width(ty.text).ok_or(error(line, "expected float, vector or mat4"))?
@@ -207,11 +259,49 @@ impl<'a> Reader<'a> {
         let name = self.p.name()?;
         if self.names.len() >= 256
             || self.names.iter().any(|(s, _)| *s == name)
-            || self.output.is_some_and(|o| o.name == name)
+            || [
+                self.input,
+                self.output,
+                self.uv,
+                self.color,
+                self.color_varying,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|d| d.name == name)
+            || self.sampler == Some(name)
+            || matches!(name, "texture" | "texture2D" | "sampler2D")
         {
             return Err(error(line, "duplicate or excessive declarations"));
         }
         Ok(Decl { name, width, line })
+    }
+
+    fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
+        if self.sampled || self.language.modern() != modern {
+            return Err(error(
+                line,
+                "only one texture lookup of the declared version is supported",
+            ));
+        }
+        self.p.expect("(")?;
+        if Some(self.p.name()?) != self.sampler {
+            return Err(error(line, "unknown sampler"));
+        }
+        self.p.expect(",")?;
+        if Some(self.p.name()?) != self.input.map(|d| d.name) {
+            return Err(error(line, "unknown texture coordinates"));
+        }
+        self.p.expect(")")?;
+        self.sampled = true;
+        let mut value = Value {
+            idx: [0; 16],
+            len: 4,
+        };
+        for (i, node) in value.idx[..4].iter_mut().enumerate() {
+            *node = self.p.push(Expr::Input(Type::F32, i as u8), line)?;
+        }
+        Ok(value)
     }
 
     fn expr(&mut self, minimum: u8, depth: usize) -> Result<Value> {
@@ -220,6 +310,9 @@ impl<'a> Reader<'a> {
         }
         let t = self.p.take()?;
         let mut lhs = match t.text {
+            "texture" | "texture2D" if self.profile == Profile::Sampled => {
+                self.sample(t.line, t.text == "texture")?
+            }
             "(" => {
                 let v = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
@@ -396,8 +489,10 @@ impl<'a> Reader<'a> {
     }
 
     fn parse(mut self) -> Result<Shader<'a>> {
-        let clip_supported =
-            self.stage == Stage::Vertex && matches!(self.language, Language::Desktop(130..));
+        let separate = self.profile == Profile::SeparateAttributes;
+        let clip_supported = !separate
+            && self.stage == Stage::Vertex
+            && matches!(self.language, Language::Desktop(130..));
         let mut bound = None;
         let mut clip = [None; 8];
         while self.p.current().text != "void" {
@@ -424,7 +519,10 @@ impl<'a> Reader<'a> {
                 if matches!(self.language, Language::Desktop(110 | 120)) {
                     return Err(error(self.p.current().line, "precision not supported"));
                 }
-                self.p.expect("highp")?;
+                if self.profile == Profile::Plain || !(self.p.eat("mediump") || self.p.eat("lowp"))
+                {
+                    self.p.expect("highp")?;
+                }
                 self.p.expect("float")?;
                 self.p.expect(";")?;
                 self.default_precision = true;
@@ -442,6 +540,18 @@ impl<'a> Reader<'a> {
             };
             self.declaration(location)?;
         }
+        if separate
+            && (self.input.is_none()
+                || self.uv.is_none()
+                || self.color.is_none()
+                || self.output.is_none()
+                || self.color_varying.is_none())
+        {
+            return Err(error(
+                self.p.current().line,
+                "expected position, UV and color with both varying outputs",
+            ));
+        }
         self.p.expect("void")?;
         self.p.expect("main")?;
         self.p.expect("(")?;
@@ -450,6 +560,7 @@ impl<'a> Reader<'a> {
         self.p.expect("{")?;
         let mut main = None;
         let mut varying = None;
+        let mut forwarded = [false; 2];
         while !self.p.eat("}") {
             let t = self.p.current();
             if t.text == "gl_ClipDistance" {
@@ -474,11 +585,29 @@ impl<'a> Reader<'a> {
                         "expected one scalar assignment to clip distance",
                     ));
                 }
-            } else if t.text == "highp" || t.text == "mat4" || width(t.text).is_some() {
+            } else if separate
+                && [self.output, self.color_varying]
+                    .into_iter()
+                    .flatten()
+                    .any(|d| d.name == t.text)
+            {
+                // A separate attribute is available only while its own
+                // varying is exported. Reject any cross-input expression.
+                let index = usize::from(self.color_varying.is_some_and(|d| d.name == t.text));
+                let input = [self.uv, self.color][index];
+                self.p.take()?;
+                self.p.expect("=")?;
+                if forwarded[index] || Some(self.p.name()?) != input.map(|d| d.name) {
+                    return Err(error(t.line, "expected matching varying passthrough"));
+                }
+                forwarded[index] = true;
+            } else if matches!(t.text, "highp" | "mediump" | "lowp" | "mat4")
+                || width(t.text).is_some()
+            {
                 let d = self.typed_name()?;
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
-                if value.len != d.width {
+                if d.width == 0 || value.len != d.width {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
                 self.names.push((d.name, value));
@@ -513,11 +642,13 @@ impl<'a> Reader<'a> {
             if self.input.is_none() {
                 return Err(error(tail.line, "missing vec2 position attribute"));
             }
-            if self.output.is_some() && varying.is_none() {
+            if (separate && forwarded != [true; 2])
+                || (!separate && self.output.is_some() && varying.is_none())
+            {
                 return Err(error(tail.line, "missing varying assignment"));
             }
         }
-        Ok(Shader {
+        let mut shader = Shader {
             stage: self.stage,
             language: self.language,
             uniforms: self.uniforms,
@@ -527,11 +658,23 @@ impl<'a> Reader<'a> {
             lines: self.p.lines,
             main,
             varying,
-            sampler: None,
+            sampler: self.sampler,
             uv: self.uv,
+            color: self.color,
+            color_varying: self.color_varying,
             locations: self.locations,
             clip,
-        })
+        };
+        if self.profile == Profile::Sampled {
+            let live = emit::live_inputs(&shader, false);
+            if !self.sampled || live & 15 == 0 {
+                return Err(error(tail.line, "expected live texture lookup"));
+            }
+            if live >> COLOR_INPUT == 0 {
+                shader.color_varying = None;
+            }
+        }
+        Ok(shader)
     }
 }
 
@@ -569,17 +712,40 @@ fn preamble(source: &str) -> Result<(Parser<'_>, Language)> {
 }
 
 pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_inputs(stage, source, false)
+    compile_inputs(stage, source, Profile::Plain)
 }
 
-/// Opt-in two-attribute vertex profile. The second vec2 is supplied by
-/// the raster draw's UV snapshot, and is not fetched from the position.
+/// Packed vec2 position / vec2 UV, or independent vec3 position, vec2
+/// UV and vec4 color. Explicit GL locations are reflected separately.
 pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
-    compile_inputs(Stage::Vertex, source, true)
+    compile_inputs(Stage::Vertex, source, Profile::PackedUv)
 }
 
-fn compile_inputs(stage: Stage, source: &str, allow_uv: bool) -> Result<Shader<'_>> {
-    let (p, language) = preamble(source)?;
+/// Unit zero, normalized UV, a single texture lookup and an optional
+/// vec4 uniform and smooth color. The lookup result participates in the
+/// same typed expression graph as locals and uniforms.
+pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
+    compile_inputs(Stage::Fragment, source, Profile::Sampled)
+}
+
+fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
+    let (mut p, language) = preamble(source)?;
+    if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
+        select_precision(&mut p)?;
+    }
+    if profile == Profile::PackedUv {
+        let storage = if language.modern() { "in" } else { "attribute" };
+        let mut declarations = p.tokens[p.at..].iter().take_while(|t| t.text != "void");
+        while let Some(t) = declarations.next() {
+            if t.text == storage {
+                let ty = declarations.find(|t| !matches!(t.text, "highp" | "mediump" | "lowp"));
+                if ty.is_some_and(|ty| ty.text == "vec3") {
+                    profile = Profile::SeparateAttributes;
+                    break;
+                }
+            }
+        }
+    }
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
         p,
@@ -591,158 +757,66 @@ fn compile_inputs(stage: Stage, source: &str, allow_uv: bool) -> Result<Shader<'
         input: None,
         output: None,
         uniform_words: 0,
-        allow_uv,
+        profile,
+        sampler: None,
+        sampled: false,
         uv: None,
+        color: None,
+        color_varying: None,
         locations: [None; 3],
     }
     .parse()
 }
 
-/// Opt-in sampled profile. A single smooth vec2 varying supplies normalized
-/// coordinates. Unit zero is selected by the caller, with an optional
-/// multiplicative vec4 tint. GLSL 1.10/1.20 and ES 1.00 use texture2D.
-pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
-    let (mut p, language) = preamble(source)?;
-    let modern = language.modern();
-    let mut default_float = matches!(language, Language::Desktop(_));
-    let mut input = None;
-    let mut output = None;
-    let mut tint: Option<Decl<'_>> = None;
-    let mut sampler = None;
-    let mut names = reserve(4).map_err(|_| error(1, "out of memory"))?;
-    while p.current().text != "void" {
-        let line = p.current().line;
-        if p.eat("precision") {
-            if matches!(language, Language::Desktop(110 | 120)) {
-                return Err(error(line, "unexpected precision"));
+/// Fragment highp is supported by the f32 path. Compact the selected
+/// branch in place, retaining source line numbers and the EOF sentinel.
+fn select_precision(p: &mut Parser<'_>) -> Result<()> {
+    let mut start = None;
+    let mut skip = false;
+    let mut src = p.at;
+    let mut dst = src;
+    while !p.tokens[src].text.is_empty() {
+        let t = p.tokens[src];
+        if t.text != "#" {
+            if !skip {
+                p.tokens[dst] = t;
+                dst += 1;
             }
-            if !matches!(p.take()?.text, "highp" | "mediump" | "lowp") {
-                return Err(error(line, "invalid default precision"));
-            }
-            p.expect("float")?;
-            p.expect(";")?;
-            default_float = true;
+            src += 1;
             continue;
         }
-        let located = p.eat("layout");
-        if located {
-            if !language.locations() {
-                return Err(error(line, "output location not supported"));
+        if p.tokens[src - 1].line == t.line {
+            return Err(error(t.line, "directive must start a line"));
+        }
+        let first = src;
+        while !p.tokens[src].text.is_empty() && p.tokens[src].line == t.line {
+            src += 1;
+        }
+        match &p.tokens[first + 1..src] {
+            [directive, flag]
+                if start.is_none()
+                    && directive.text == "ifdef"
+                    && flag.text == "GL_FRAGMENT_PRECISION_HIGH" =>
+            {
+                start = Some(t.line);
             }
-            for token in ["(", "location", "=", "0", ")"] {
-                p.expect(token)?;
+            [directive] if start.is_some() && !skip && directive.text == "else" => skip = true,
+            [directive] if start.is_some() && directive.text == "endif" => {
+                start = None;
+                skip = false;
+            }
+            _ => {
+                return Err(error(
+                    t.line,
+                    "unsupported or malformed precision directive",
+                ));
             }
         }
-        let storage = p.take()?.text;
-        if located && storage != "out" {
-            return Err(error(line, "expected output location"));
-        }
-        let precision = matches!(p.current().text, "highp" | "mediump" | "lowp");
-        if precision {
-            if matches!(language, Language::Desktop(110 | 120)) {
-                return Err(error(line, "unexpected precision"));
-            }
-            p.take()?;
-        }
-        let ty = p.take()?.text;
-        if ty != "sampler2D" && !precision && !default_float {
-            return Err(error(line, "floating-point precision missing"));
-        }
-        let name = p.name()?;
-        if names.contains(&name) || matches!(name, "sampler2D" | "texture" | "texture2D") {
-            return Err(error(line, "invalid sampled interface name"));
-        }
-        p.expect(";")?;
-        let decl = Decl {
-            name,
-            width: width(ty).unwrap_or(0),
-            line,
-        };
-        match (storage, ty) {
-            ("in", "vec2") if modern && input.is_none() => input = Some(decl),
-            ("varying", "vec2") if !modern && input.is_none() => input = Some(decl),
-            ("uniform", "sampler2D") if sampler.is_none() => sampler = Some(name),
-            ("uniform", "vec4") if tint.is_none() => tint = Some(decl),
-            ("out", "vec4") if modern && output.is_none() => output = Some(decl),
-            _ => return Err(error(line, "unsupported sampled interface")),
-        }
-        names.push(name);
     }
-    let input = input.ok_or(error(1, "missing vec2 varying"))?;
-    let sampler = sampler.ok_or(error(1, "missing sampler2D"))?;
-    let target = if modern {
-        output.ok_or(error(1, "missing vec4 output"))?.name
-    } else {
-        "gl_FragColor"
-    };
-    p.expect("void")?;
-    p.expect("main")?;
-    p.expect("(")?;
-    p.eat("void");
-    p.expect(")")?;
-    p.expect("{")?;
-    let line = p.current().line;
-    if p.take()?.text != target {
-        return Err(error(line, "unknown color output"));
+    if let Some(line) = start {
+        return Err(error(line, "unterminated precision directive"));
     }
-    p.expect("=")?;
-    let leading = tint.is_some_and(|t| t.name == p.current().text);
-    if leading {
-        p.take()?;
-        p.expect("*")?;
-    }
-    p.expect(if modern { "texture" } else { "texture2D" })?;
-    p.expect("(")?;
-    if p.name()? != sampler {
-        return Err(error(line, "unknown sampler"));
-    }
-    p.expect(",")?;
-    if p.name()? != input.name {
-        return Err(error(line, "unknown texture coordinates"));
-    }
-    p.expect(")")?;
-    let trailing = p.eat("*");
-    if trailing && (leading || Some(p.name()?) != tint.map(|t| t.name)) {
-        return Err(error(line, "unknown tint or unsupported product"));
-    }
-    p.expect(";")?;
-    p.expect("}")?;
-    if !p.current().text.is_empty() {
-        return Err(error(p.current().line, "unexpected trailing tokens"));
-    }
-    let mut uniforms = reserve(1).map_err(|_| error(1, "out of memory"))?;
-    let use_tint = leading || trailing;
-    if use_tint {
-        uniforms.push(tint.ok_or(error(line, "missing texture tint"))?);
-    }
-    // TEXS consumes uv.xy, then replaces the interpolation lanes with
-    // the sampled color. Selectors in the post-sample DAG read that vector.
-    let mut result = Value {
-        idx: [0; 16],
-        len: 4,
-    };
-    for (i, node) in result.idx[..4].iter_mut().enumerate() {
-        let channel = p.push(Expr::Input(Type::F32, i as u8), line)?;
-        *node = if use_tint {
-            let factor = p.push(Expr::Input(Type::F32, 4 + i as u8), line)?;
-            p.push(Expr::FMul(channel, factor), line)?
-        } else {
-            channel
-        };
-    }
-    Ok(Shader {
-        stage: Stage::Fragment,
-        language,
-        uniforms,
-        input: Some(input),
-        output,
-        nodes: p.nodes,
-        lines: p.lines,
-        main: result,
-        varying: None,
-        sampler: Some(sampler),
-        uv: None,
-        locations: [None; 3],
-        clip: [None; 8],
-    })
+    p.tokens[dst] = p.tokens[src];
+    p.tokens.truncate(dst + 1);
+    Ok(())
 }

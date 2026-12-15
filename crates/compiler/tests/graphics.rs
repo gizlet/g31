@@ -1,4 +1,7 @@
-use g31_compiler::graphics::{Language, Program, Stage, compile_shader, link};
+use g31_compiler::graphics::{
+    Language, Program, Stage, compile_sampled_fragment, compile_shader, compile_uv_vertex, link,
+    link_with_clip_distances,
+};
 
 const VS: &str = include_str!("shaders/gradient.vert");
 const FS: &str = include_str!("shaders/gradient.frag");
@@ -39,15 +42,13 @@ fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 
         next = Some(d >> 27);
         let sr = (d >> 5) & 63;
         match add {
-            0x43808 | 0x50304 | 0x5030c | 0x50314 => {
-                assert_eq!(sr, 8);
-                assert_eq!(msg, if add == 0x43808 { 2 } else { 1 });
-                let slot = if add == 0x43808 {
-                    0
-                } else {
-                    ((add >> 3) & 31) as usize
-                };
-                r[8..12].copy_from_slice(&inputs[slot]);
+            0x43808 | 0x43848 | 0x43888 => {
+                assert_eq!((msg, sr), (2, 8));
+                r[8..12].copy_from_slice(&inputs[((add >> 6) & 15) as usize]);
+            }
+            0x50304 | 0x5030c | 0x50314 => {
+                assert_eq!((msg, sr), (1, 8));
+                r[8..12].copy_from_slice(&inputs[((add >> 3) & 31) as usize]);
             }
             0xc8ca0 => {
                 assert_eq!(msg, 0);
@@ -395,7 +396,6 @@ fn bounded_reciprocal_and_matrix_validation() {
 
 #[test]
 fn opt_in_texture_shader_and_descriptor_contract() {
-    use g31_compiler::graphics::compile_sampled_fragment;
     let source = include_str!("shaders/sampled.frag");
     let vs = compile_shader(Stage::Vertex, include_str!("shaders/sampled.vert")).unwrap();
     assert!(compile_shader(Stage::Fragment, source).is_err());
@@ -422,7 +422,6 @@ fn opt_in_texture_shader_and_descriptor_contract() {
 
 #[test]
 fn user_uv_lanes_and_depth_range_slots_are_independent() {
-    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
     let source = include_str!("shaders/ui.vert");
     assert!(compile_shader(Stage::Vertex, source).is_err());
     let fs = compile_sampled_fragment(include_str!("shaders/sampled.frag")).unwrap();
@@ -456,7 +455,6 @@ fn user_uv_lanes_and_depth_range_slots_are_independent() {
 
 #[test]
 fn sampled_es100_and_desktop330_preserve_tint_product() {
-    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
     for (vertex, fragment, name) in [
         (
             include_str!("shaders/textured-v1.vert"),
@@ -490,7 +488,6 @@ fn sampled_es100_and_desktop330_preserve_tint_product() {
 
 #[test]
 fn enabled_clip_masks_pack_only_their_selected_scalar_distances() {
-    use g31_compiler::graphics::link_with_clip_distances;
     let vs = compile_shader(Stage::Vertex, include_str!("shaders/clip.vert")).unwrap();
     let fs = compile_shader(Stage::Fragment, include_str!("shaders/clip.frag")).unwrap();
     assert_eq!(vs.clip_outputs(), 255);
@@ -524,7 +521,6 @@ fn enabled_clip_masks_pack_only_their_selected_scalar_distances() {
 
 #[test]
 fn invalid_clip_outputs_and_unavailable_masks_fail_closed() {
-    use g31_compiler::graphics::link_with_clip_distances;
     let vs = compile_shader(Stage::Vertex, DVS).unwrap();
     let fs = compile_shader(Stage::Fragment, DFS).unwrap();
     assert!(link_with_clip_distances(&vs, &fs, 1).is_err());
@@ -538,5 +534,217 @@ fn invalid_clip_outputs_and_unavailable_masks_fail_closed() {
         src.replace("[1] =", "[idx] ="),
     ] {
         assert!(compile_shader(Stage::Vertex, &shader).is_err());
+    }
+}
+
+const COLORED_VS: &str = include_str!("shaders/colored.vert");
+const COLORED_FS: &str = include_str!("shaders/colored.frag");
+const HIGH_PRECISION: &str = "#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif";
+
+fn colored_sources(version: &str) -> (String, String) {
+    let mut vs = COLORED_VS.replace("#version 100", &format!("#version {version}"));
+    let mut fs = COLORED_FS.replace("#version 100", &format!("#version {version}"));
+    if matches!(version, "120" | "330") {
+        vs = vs.replace("precision mediump float;", "");
+        fs = fs.replace("precision mediump float;", "");
+    }
+    if matches!(version, "300 es" | "330") {
+        vs = vs.replace("attribute", "in").replace("varying", "out");
+        fs = fs
+            .replace("varying", "in")
+            .replace("texture2D", "texture")
+            .replace("gl_FragColor", "finalColor")
+            .replace(
+                "uniform sampler2D",
+                "out vec4 finalColor;\nuniform sampler2D",
+            );
+    }
+    (vs, fs)
+}
+
+fn colored_pair(vs: &str, fs: &str) -> Program {
+    link(
+        &compile_uv_vertex(vs).unwrap(),
+        &compile_sampled_fragment(fs).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn independent_xyz_uv_and_color_survive_matrix_sampling_and_tint() {
+    for version in ["100", "300 es", "120", "330"] {
+        let (vs, fs) = colored_sources(version);
+        let p = colored_pair(&vs, &fs);
+        assert_eq!(p.attribute_locations(), [None; 3]);
+        assert_eq!(p.active_attribute(), Some("vertexPosition"));
+        assert_eq!(p.position_components(), 3);
+        assert_eq!(p.uv_attribute(), Some("vertexTexCoord"));
+        assert_eq!(p.color_attribute(), Some("vertexColor"));
+        assert_eq!(p.interpolator_count(), 2);
+        assert_eq!(p.varying(), Some("fragTexCoord"));
+        assert_eq!(p.sampler(), Some("texture0"));
+        assert_eq!(p.uniforms()[0].name, "mvp");
+        assert_eq!(p.uniforms()[1].name, "colDiffuse");
+        assert_eq!(p.uniforms()[1].word, 16);
+        let mut values = M.to_vec();
+        values.extend([0.5, 0.25, 1., 0.75]);
+        let uv = [0.125, 0.5, 0., 1.];
+        let rgba = [0.5, 0.25, 0.125, 0.5];
+        let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+        let v = model_all(
+            vertex,
+            &p.push(Stage::Vertex, [128, 64], &values).unwrap(),
+            [[0.5, -0.25, 0.25, 1.], uv, rgba],
+        );
+        // Matrix includes translation and a projective W of 2.
+        assert_eq!(
+            v,
+            [Some([88., 38., 0.6875, 0.5]), Some(uv), Some(rgba), None]
+        );
+        let f = model_all(
+            fragment,
+            &p.push(Stage::Fragment, [128, 64], &values).unwrap(),
+            [v[1].unwrap(), v[2].unwrap(), [f32::NAN; 4]],
+        );
+        assert_eq!(f[0], Some([0.03125, 0.03125, 0.09375, 0.1875]));
+        if matches!(version, "100" | "300 es") {
+            let conditional = fs.replace("precision mediump float;", HIGH_PRECISION);
+            assert_eq!(p.code(), colored_pair(&vs, &conditional).code());
+        }
+    }
+}
+
+#[test]
+fn order_and_identifiers_do_not_choose_gpu_descriptors() {
+    let vs = "#version 330 core
+        layout(location=9) in vec4 ink;
+        out vec4 shade;
+        layout(location=2) in vec2 coord;
+        layout(location=5) in vec3 origin;
+        out vec2 st;
+        void main(void) {
+            gl_Position = vec4(0.0, 0.0, origin.z, 1.0);
+            shade = ink;
+            st = coord;
+        }";
+    let fs = "#version 330 core
+        layout(location=0) out vec4 surface;
+        uniform vec4 wash;
+        in vec4 shade;
+        uniform sampler2D tile;
+        in vec2 st;
+        void main() {
+            surface = (shade.bgra * wash) * texture(tile, st);
+        }";
+    let p = colored_pair(vs, fs);
+    assert_eq!(p.attribute_locations(), [Some(5), Some(2), Some(9)]);
+    assert_eq!(p.active_attribute(), Some("origin"));
+    assert_eq!(p.uv_attribute(), Some("coord"));
+    assert_eq!(p.color_attribute(), Some("ink"));
+    assert_eq!(p.varying(), Some("st"));
+    assert_eq!(p.sampler(), Some("tile"));
+    assert_eq!(p.target(), Some("surface"));
+    let rgba = [0.25, 0.5, 0.75, 1.];
+    let uv = [0.5, 0.125, 0., 1.];
+    let values = [0.5, 1., 0.25, 0.125];
+    let (vertex, fragment) = p.code().split_at(p.fragment_entry());
+    let v = model_all(
+        vertex,
+        &p.push(Stage::Vertex, [32; 2], &values).unwrap(),
+        [[0., 0., -0.5, 1.], uv, rgba],
+    );
+    assert_eq!(v, [Some([16., 16., 0.25, 1.]), Some(uv), Some(rgba), None]);
+    let f = model_all(
+        fragment,
+        &p.push(Stage::Fragment, [32; 2], &values).unwrap(),
+        [uv, rgba, [f32::NAN; 4]],
+    );
+    assert_eq!(f[0], Some([0.1875, 0.0625, 0.046875, 0.0625]));
+    assert!(compile_uv_vertex(&vs.replace("location=9", "location=16")).is_err());
+}
+
+#[test]
+fn reject_incompatible_inputs_unsupported_stages_and_unbound_lookups() {
+    let vs = compile_uv_vertex(COLORED_VS).unwrap();
+    let fs = compile_sampled_fragment(COLORED_FS).unwrap();
+    assert!(link_with_clip_distances(&vs, &fs, 1).is_err());
+    for (from, to) in [
+        ("vec3 vertexPosition", "vec2 vertexPosition"),
+        ("vec4 vertexColor", "vec3 vertexColor"),
+        ("fragColor = vertexColor;", ""),
+        (
+            "fragColor = vertexColor;",
+            "fragColor = vertexColor; fragColor = vertexColor;",
+        ),
+        (
+            "fragTexCoord = vertexTexCoord",
+            "fragTexCoord = vertexPosition",
+        ),
+        ("fragColor = vertexColor", "fragColor = vertexTexCoord"),
+        ("vec4(vertexPosition, 1.0)", "vertexColor"),
+        ("vec4 vertexColor", "vec4 vertexPosition"),
+    ] {
+        assert!(
+            compile_uv_vertex(&COLORED_VS.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
+    }
+    for (from, to) in [
+        ("vec4 fragColor", "vec2 fragColor"),
+        ("texture0, fragTexCoord", "texture0, fragColor"),
+        ("texture0, fragTexCoord", "colDiffuse, fragTexCoord"),
+        ("texture2D", "texture"),
+        ("vec4 texelColor", "vec3 texelColor"),
+        ("texelColor*colDiffuse", "unknown*colDiffuse"),
+        ("texelColor*colDiffuse", "colDiffuse"),
+        ("*colDiffuse", "*texture2D(texture0,fragTexCoord)"),
+        ("vec4 texelColor", "vec4 fragColor"),
+    ] {
+        assert!(
+            compile_sampled_fragment(&COLORED_FS.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
+    }
+    for name in ["fragTexCoord", "fragColor"] {
+        let s = COLORED_FS.replace(name, "other");
+        assert!(link(&vs, &compile_sampled_fragment(&s).unwrap()).is_err());
+    }
+    let (desktop, _) = colored_sources("330");
+    assert!(
+        compile_uv_vertex(&desktop.replace(
+            "gl_Position =",
+            "gl_ClipDistance[0]=vertexPosition.z; gl_Position ="
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn precision_guard_accepts_only_balanced_non_nested_directives_preserving_lines() {
+    let source = COLORED_FS.replace("precision mediump float;", HIGH_PRECISION);
+    let selected = source.replace("precision mediump float;", "inactive tokens;");
+    compile_sampled_fragment(&selected).unwrap();
+    let active = source.replace("precision highp float;", "invalid tokens;");
+    assert_eq!(compile_sampled_fragment(&active).unwrap_err().line, 3);
+    let later = source.replace("texture0, fragTexCoord", "unknown, fragTexCoord");
+    assert_eq!(compile_sampled_fragment(&later).unwrap_err().line, 12);
+    for (from, to) in [
+        ("#else", "#else\n#else"),
+        ("#endif", ""),
+        ("#endif", "#endif\n#endif"),
+        ("#else", "#else extra"),
+        ("#else", "#else\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#endif"),
+        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#ifdef INVALID"),
+        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#else"),
+        ("#else", "unused; #else"),
+    ] {
+        assert!(
+            compile_sampled_fragment(&source.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
     }
 }
