@@ -8,12 +8,17 @@ use super::{
 
 pub(super) const MAX_PUSH: usize = 62 * 4;
 pub(super) const MAX_SETS: usize = 8;
+pub(super) struct Module {
+    pub device: vk::Device,
+    pub words: Vec<u32>,
+}
 impl Object for vk::ShaderModule {
-    type Data = Vec<u32>;
+    type Data = Module;
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct PipelineLayout {
+    pub device: vk::Device,
     pub sets: Vec<Layout>,
     pub push: usize,
 }
@@ -38,8 +43,12 @@ impl Drop for Kernel {
         unsafe { (self.ops.destroy)(self.raw) }
     }
 }
+pub(super) enum Pipeline {
+    Compute(Arc<Kernel>),
+    Graphics(Arc<super::graphics::Pipeline>),
+}
 impl Object for vk::Pipeline {
-    type Data = Arc<Kernel>;
+    type Data = Pipeline;
 }
 
 pub(crate) struct Recorded {
@@ -105,7 +114,7 @@ impl Invocation {
 }
 
 unsafe extern "system" fn layout(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::PipelineLayoutCreateInfo<'_>,
     alloc: Alloc<'_>,
     out: *mut vk::PipelineLayout,
@@ -136,12 +145,12 @@ unsafe extern "system" fn layout(
         } else {
             0
         };
-        create(out, alloc, Arc::new(PipelineLayout { sets, push }))
+        create(out, alloc, Arc::new(PipelineLayout { device, sets, push }))
     })
 }
 
 unsafe extern "system" fn shader(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::ShaderModuleCreateInfo<'_>,
     alloc: Alloc<'_>,
     out: *mut vk::ShaderModule,
@@ -158,11 +167,15 @@ unsafe extern "system" fn shader(
         if source[0] != 0x07230203 {
             return Err(INVALID);
         }
-        create(out, alloc, source.to_vec())
+        let mut words = Vec::new();
+        words.try_reserve_exact(source.len()).map_err(|_| OOM)?;
+        words.extend_from_slice(source);
+        create(out, alloc, Module { device, words })
     })
 }
 
 unsafe fn compile(
+    device: vk::Device,
     info: &vk::ComputePipelineCreateInfo<'_>,
     ops: &'static g31_abi::Compute,
 ) -> Result<Arc<Kernel>> {
@@ -198,7 +211,11 @@ unsafe fn compile(
         }
     }
     let layout = unsafe { info.layout.get()? }.clone();
-    let words = unsafe { stage.module.get()? };
+    let shader = unsafe { stage.module.get()? };
+    if shader.device != device || layout.device != device {
+        return Err(INVALID);
+    }
+    let words = &shader.words;
     let raw = unsafe {
         (ops.compile)(
             words.as_ptr(),
@@ -243,14 +260,18 @@ unsafe extern "system" fn pipelines(
     out: *mut vk::Pipeline,
 ) -> vk::Result {
     status(|| unsafe {
-        if out.is_null() || cache != vk::PipelineCache::null() {
+        if out.is_null() || !out.is_aligned() || count == 0 {
             return Err(INVALID);
         }
         ptr::write_bytes(out, 0, count as usize);
+        if cache != vk::PipelineCache::null() {
+            return Err(UNSUPPORTED);
+        }
         let ops = device.get()?.compute;
         let mut failure = None;
         for (index, info) in items(infos, count)?.iter().enumerate() {
-            let result = compile(info, ops).and_then(|k| create(out.add(index), alloc, k));
+            let result = compile(device, info, ops)
+                .and_then(|k| create(out.add(index), alloc, Pipeline::Compute(k)));
             if let Err(e) = result {
                 failure = Some(e);
             }

@@ -1,5 +1,5 @@
 //! Mandatory physical-device dispatch slots in the loader's ICD table.
-//! The experimental route has one scalar compute family and no version claim.
+//! The experimental route uses one shared queue and makes no version claim.
 mod extended;
 
 use super::{Instance, LOADER_MAGIC, device::open as create_device, queue::Render};
@@ -16,6 +16,9 @@ pub(super) struct Physical {
     heap_size: u64,
 }
 impl Physical {
+    fn graphics(&self) -> bool {
+        crate::device::graphics::table(&self.render).is_some()
+    }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
             g31_abi::MAJOR,
@@ -162,8 +165,14 @@ unsafe extern "system" fn features2(
         return;
     };
     out.features = vk::PhysicalDeviceFeatures::default();
-    let supported = unsafe { get(device) }.is_some();
-    unsafe { super::device::features::report(out.p_next, supported) };
+    let physical = unsafe { get(device) };
+    unsafe {
+        super::device::features::report(
+            out.p_next,
+            physical.is_some(),
+            physical.is_some_and(Physical::graphics),
+        )
+    };
 }
 
 unsafe extern "system" fn properties(
@@ -208,6 +217,23 @@ unsafe extern "system" fn properties(
         super::device::image::MAX_DIMENSION.min((device.buffer_limit() / 4) as u32);
     l.max_image_array_layers = 1;
     l.buffer_image_granularity = 64;
+    if device.graphics() {
+        l.max_vertex_input_attributes = 1;
+        l.max_vertex_input_bindings = 1;
+        l.max_vertex_input_attribute_offset = 2047;
+        l.max_vertex_input_binding_stride = 2048;
+        l.max_vertex_output_components = 4;
+        l.max_fragment_input_components = 4;
+        l.max_fragment_output_attachments = 1;
+        l.max_color_attachments = 1;
+        l.max_framebuffer_width = l.max_image_dimension2_d;
+        l.max_framebuffer_height = l.max_image_dimension2_d;
+        l.max_framebuffer_layers = 1;
+        l.max_viewports = 1;
+        l.max_viewport_dimensions = [l.max_image_dimension2_d; 2];
+        l.viewport_bounds_range = [0., l.max_image_dimension2_d as f32];
+        l.framebuffer_color_sample_counts = vk::SampleCountFlags::TYPE_1;
+    }
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
     l.min_memory_map_alignment = 4096;
@@ -220,8 +246,13 @@ unsafe extern "system" fn format_properties(
     out: *mut vk::FormatProperties,
 ) {
     if !out.is_null() {
-        let props = if unsafe { get(device) }.is_some_and(Physical::transfers) {
-            super::device::image::formats(format)
+        let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
+            let mut v = super::device::image::formats(format);
+            if !dev.graphics() {
+                v.linear_tiling_features &= !vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                v.buffer_features = vk::FormatFeatureFlags::empty();
+            }
+            v
         } else {
             vk::FormatProperties::default()
         };
@@ -262,6 +293,9 @@ unsafe extern "system" fn image_properties(
     let Some(device) = (unsafe { get(device) }).filter(|d| d.transfers()) else {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     };
+    if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !device.graphics() {
+        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    }
     match super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
     {
         Ok(properties) => {
@@ -289,6 +323,9 @@ unsafe extern "system" fn queue_properties(
             return;
         }
         let mut flags = vk::QueueFlags::COMPUTE;
+        if physical.graphics() {
+            flags |= vk::QueueFlags::GRAPHICS
+        }
         if physical.transfers() {
             flags |= vk::QueueFlags::TRANSFER;
         }

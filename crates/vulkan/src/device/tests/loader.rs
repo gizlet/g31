@@ -14,6 +14,7 @@ thread_local! {
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+mod graphics;
 mod transfer;
 
 unsafe extern "C" fn create_bo(_: Token, size: u32) -> Token {
@@ -97,6 +98,7 @@ pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
             destroy: destroy_bo,
             compute: table,
             transfer_buffer: transfer::capture,
+            graphics: graphics::table,
             fence_status: poll,
             fence_destroy: destroy_fence,
             ..original
@@ -217,7 +219,7 @@ fn loader_vk04_submit() {
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
         assert_eq!(f12.buffer_device_address, 0);
         assert_eq!(f13.synchronization2, 1);
-        assert_eq!(f13.dynamic_rendering, 0);
+        assert_eq!(f13.dynamic_rendering, 1);
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut p = vk::PhysicalDeviceProperties2::default()
@@ -250,7 +252,10 @@ fn loader_vk04_submit() {
         groups(physical, &mut n, &mut family);
         let q = family.queue_family_properties;
         assert_eq!(q.queue_count, 1);
-        assert!(q.queue_flags == (vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER));
+        assert!(
+            q.queue_flags
+                == (vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER | vk::QueueFlags::GRAPHICS)
+        );
         let mut props3 = vk::FormatProperties3::default()
             .buffer_features(vk::FormatFeatureFlags2::STORAGE_TEXEL_BUFFER);
         let mut format = vk::FormatProperties2::default().push_next(&mut props3);
@@ -282,7 +287,7 @@ fn loader_vk04_submit() {
             )(physical, &bad_info, &mut out),
             vk::Result::ERROR_FORMAT_NOT_SUPPORTED
         );
-        let mut unsupported = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut unsupported = vk::PhysicalDeviceVulkan13Features::default().maintenance4(true);
         let mut bad = vk::Device::null();
         let request = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
@@ -302,6 +307,21 @@ fn loader_vk04_submit() {
         );
         transfer::exercise(dev, gpa);
         assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        for dynamic in [false, true] {
+            let mut flags = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(dynamic)
+                .synchronization2(true);
+            let mut d = vk::Device::null();
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .push_next(&mut flags);
+            assert_eq!(
+                open(physical, &info, ptr::null(), &mut d),
+                vk::Result::SUCCESS
+            );
+            graphics::exercise(d, gpa, dynamic);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        }
         for dynamic in [false, true] {
             let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
                 .descriptor_binding_storage_buffer_update_after_bind(true);

@@ -278,6 +278,7 @@ unsafe extern "system" fn create_buffer(
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
         let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         if out.is_null() || info.s_type != vk::StructureType::BUFFER_CREATE_INFO {

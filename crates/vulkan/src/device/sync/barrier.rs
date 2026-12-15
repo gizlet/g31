@@ -9,6 +9,13 @@ pub(super) fn queue_stages(stages: Stage) -> Result {
         | Stage::BOTTOM_OF_PIPE
         | Stage::DRAW_INDIRECT
         | Stage::COMPUTE_SHADER
+        | Stage::VERTEX_INPUT
+        | Stage::VERTEX_ATTRIBUTE_INPUT
+        | Stage::VERTEX_SHADER
+        | Stage::FRAGMENT_SHADER
+        | Stage::COLOR_ATTACHMENT_OUTPUT
+        | Stage::ALL_GRAPHICS
+        | Stage::PRE_RASTERIZATION_SHADERS
         | Stage::ALL_TRANSFER
         | Stage::COPY
         | Stage::CLEAR
@@ -26,7 +33,21 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
     if all || stage.contains(Stage::DRAW_INDIRECT) {
         valid |= Access::INDIRECT_COMMAND_READ;
     }
-    if all || stage.contains(Stage::COMPUTE_SHADER) {
+    let graphics = all || stage.contains(Stage::ALL_GRAPHICS);
+    if graphics || stage.intersects(Stage::VERTEX_INPUT | Stage::VERTEX_ATTRIBUTE_INPUT) {
+        valid |= Access::VERTEX_ATTRIBUTE_READ;
+    }
+    if graphics || stage.contains(Stage::COLOR_ATTACHMENT_OUTPUT) {
+        valid |= Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE;
+    }
+    if graphics
+        || stage.intersects(
+            Stage::VERTEX_SHADER
+                | Stage::FRAGMENT_SHADER
+                | Stage::PRE_RASTERIZATION_SHADERS
+                | Stage::COMPUTE_SHADER,
+        )
+    {
         valid |= Access::SHADER_READ
             | Access::SHADER_WRITE
             | Access::UNIFORM_READ

@@ -278,7 +278,7 @@ fn disabled_sync2_and_invalid_descriptions_never_publish_a_prefix() {
     let mask = [vk::CommandBufferSubmitInfo::default()
         .command_buffer(cmd)
         .device_mask(2)];
-    let unsupported = [point(sem, 2, S::FRAGMENT_SHADER)];
+    let unsupported = [point(sem, 2, S::GEOMETRY_SHADER)];
     let bad_index = [point(binary, 0, S::COPY).device_index(1)];
     let missing = vk::SubmitInfo2 {
         wait_semaphore_info_count: 1,

@@ -13,10 +13,12 @@ use std::{
 mod binding;
 mod command;
 pub(super) mod features;
+pub(crate) mod graphics;
 pub(crate) mod image;
 mod image_ops;
 mod memory;
 mod pipeline;
+pub(crate) mod rendering;
 pub(crate) use pipeline::{Invocation, Recorded};
 mod sync;
 pub(crate) use sync::event;
@@ -182,6 +184,7 @@ struct Logical {
     update_after_bind: bool,
     timeline: bool,
     synchronization2: bool,
+    dynamic_rendering: bool,
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -245,6 +248,7 @@ impl Logical {
             update_after_bind,
             timeline,
             synchronization2: false,
+            dynamic_rendering: false,
         }
     }
 }
@@ -303,6 +307,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
+        if enabled.dynamic_rendering && graphics::table(&physical.render).is_none() {
+            return Err(UNSUPPORTED);
+        }
         let queue = queue::Queue::from_render(physical.render.clone(), 64).map_err(error)?;
         let mut logical = Logical::new(
             queue,
@@ -311,6 +318,7 @@ pub(super) unsafe extern "system" fn open(
             enabled.timeline,
         );
         logical.synchronization2 = enabled.synchronization2;
+        logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.max_buffer_size = physical.buffer_limit();
         logical.queue.synchronization2 = enabled.synchronization2;
         out.write(vk::Device::new_handle(
@@ -388,6 +396,8 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkQueueWaitIdle" => entry!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkGetDeviceProcAddr" => entry!(proc_addr, vk::PFN_vkGetDeviceProcAddr),
         _ => memory::lookup(command)
+            .or_else(|| rendering::lookup(command))
+            .or_else(|| graphics::lookup(command))
             .or_else(|| image::lookup(command))
             .or_else(|| image_ops::lookup(command))
             .or_else(|| transfer::lookup(command))

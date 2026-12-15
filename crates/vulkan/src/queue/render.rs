@@ -148,6 +148,7 @@ pub(super) struct Clear {
 }
 
 pub(super) enum Work {
+    Graphics(crate::device::graphics::Invocation),
     Clear(Clear),
     Compute(crate::device::Invocation),
     Transfer(crate::device::transfer::Invocation),
@@ -157,6 +158,7 @@ pub(super) enum Work {
 impl Work {
     pub(super) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         match self {
+            Self::Graphics(target) => target.belongs_to(render),
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Transfer(transfer) => transfer.belongs_to(render),
@@ -178,6 +180,7 @@ unsafe impl Send for Active {}
 impl Active {
     fn begin(mut work: Work) -> Result<Option<Self>> {
         let (api, fence) = match &mut work {
+            Work::Graphics(target) => target.start()?,
             Work::Event(event) => {
                 // The preceding job has already retired successfully. A
                 // host signal was checked on admission, so never block here.

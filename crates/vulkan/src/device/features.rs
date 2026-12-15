@@ -26,6 +26,7 @@ pub(super) struct Enabled {
     pub(super) timeline: bool,
     pub(super) update: bool,
     pub(super) synchronization2: bool,
+    pub(super) dynamic_rendering: bool,
 }
 
 impl Enabled {
@@ -34,6 +35,7 @@ impl Enabled {
             "timelineSemaphore" => Some(&mut self.timeline),
             "descriptorBindingStorageBufferUpdateAfterBind" => Some(&mut self.update),
             "synchronization2" => Some(&mut self.synchronization2),
+            "dynamicRendering" => Some(&mut self.dynamic_rendering),
             _ => None,
         }
     }
@@ -48,7 +50,7 @@ unsafe fn fields<T>(p: *const T) -> *const u32 {
 
 /// SAFETY: the queried chain must contain writable records of the type
 /// specified in each header. The boolean output slots may be uninitialized.
-pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool) {
+pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool, graphics: bool) {
     let mut available = Enabled::default();
     for _ in 0..256 {
         let header = p.cast::<vk::BaseOutStructure>();
@@ -59,7 +61,9 @@ pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool) {
         if let Some(block) = BLOCKS.iter().find(|b| b.kind == kind) {
             let start = unsafe { fields(p) }.cast_mut();
             for (i, name) in block.fields.iter().enumerate() {
-                let present = supported && available.bit(name).is_some();
+                let present = supported
+                    && available.bit(name).is_some()
+                    && (*name != "dynamicRendering" || graphics);
                 unsafe { start.add(i).write(present.into()) };
             }
         }
@@ -160,14 +164,14 @@ mod tests {
             // SAFETY: both records are live throughout every query. The
             // feature storage is large enough for every generated block.
             unsafe {
-                report(raw, true);
+                report(raw, true, true);
                 let n = block.fields.len();
                 assert!(data.header.s_type == block.kind);
                 assert_eq!(data.header.p_next, ptr::from_mut(&mut unknown));
                 assert_eq!(unknown.s_type.as_raw(), 1_999_999_991);
                 assert!(data.payload[n..].iter().all(|v| *v == 0xcacacaca));
                 let answers = data.payload;
-                report(raw, false);
+                report(raw, false, false);
                 assert!(data.payload[..n].iter().all(|v| *v == 0));
                 assert_eq!(requested(&info).unwrap(), Enabled::default());
                 for (i, field) in block.fields.iter().enumerate() {
@@ -175,6 +179,7 @@ mod tests {
                     let mut expected = Enabled::default();
                     match *field {
                         "synchronization2" => expected.synchronization2 = true,
+                        "dynamicRendering" => expected.dynamic_rendering = true,
                         "timelineSemaphore" => expected.timeline = true,
                         "descriptorBindingStorageBufferUpdateAfterBind" => expected.update = true,
                         _ => (),
@@ -210,6 +215,7 @@ mod tests {
             timeline: true,
             update: true,
             synchronization2: true,
+            dynamic_rendering: false,
         };
         assert_eq!(
             read(

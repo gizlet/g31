@@ -25,6 +25,8 @@ impl Drop for Commands {
 }
 
 struct Bindings {
+    graphics: graphics::State,
+    scope: Option<rendering::Scope>,
     pipeline: Option<Arc<Kernel>>,
     sets: [Option<Bound>; MAX_SETS],
     bytes: [u8; MAX_PUSH],
@@ -34,6 +36,8 @@ struct Bindings {
 impl Default for Bindings {
     fn default() -> Self {
         Self {
+            graphics: graphics::State::default(),
+            scope: None,
             pipeline: None,
             sets: std::array::from_fn(|_| None),
             bytes: [0; MAX_PUSH],
@@ -45,7 +49,8 @@ impl Default for Bindings {
 
 pub(super) struct Command {
     pub(super) device: vk::Device,
-    synchronization2: bool,
+    pub(super) synchronization2: bool,
+    pub(super) dynamic_rendering: bool,
     pub stream: Arc<queue::Buffer>,
     state: Mutex<Bindings>,
 }
@@ -109,6 +114,7 @@ unsafe extern "system" fn allocate(
                 vk::CommandBuffer::new_handle(
                     Command {
                         device,
+                        dynamic_rendering: device.get()?.dynamic_rendering,
                         synchronization2: owner.synchronization2,
                         stream,
                         state: Mutex::default(),
@@ -189,7 +195,10 @@ unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
     status(|| unsafe {
         let cmd = cmd.get()?;
         let state = std::mem::take(&mut *cmd.state.lock().unwrap());
-        if let Some(e) = state.error {
+        if let Some(e) = state
+            .error
+            .or_else(|| state.scope.is_some().then_some(INVALID))
+        {
             cmd.stream.invalidate_recording();
             return Err(e);
         }
@@ -223,7 +232,56 @@ pub(super) unsafe fn record_op(
     cmd: vk::CommandBuffer,
     f: impl FnOnce(&queue::Buffer, bool) -> Result,
 ) {
-    unsafe { record(cmd, |stream, _| f(stream, cmd.get()?.synchronization2)) }
+    unsafe {
+        record(cmd, |stream, state| {
+            if state.scope.is_some() {
+                return Err(UNSUPPORTED);
+            }
+            f(stream, cmd.get()?.synchronization2)
+        })
+    }
+}
+
+pub(super) unsafe fn record_graphics(
+    cmd: vk::CommandBuffer,
+    f: impl FnOnce(&queue::Buffer, &mut graphics::State, Option<&mut rendering::Scope>) -> Result,
+) {
+    unsafe {
+        record(cmd, |stream, state| {
+            if stream.state() != queue::State::Recording {
+                return Err(INVALID);
+            }
+            f(stream, &mut state.graphics, state.scope.as_mut())
+        })
+    }
+}
+pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<rendering::Scope>) {
+    unsafe {
+        record(cmd, |stream, state| {
+            if state.scope.is_some() || !stream.primary() {
+                return Err(INVALID);
+            }
+            let scope = scope?;
+            scope.begin(stream)?;
+            state.scope = Some(scope);
+            Ok(())
+        })
+    }
+}
+pub(super) unsafe fn end_render(cmd: vk::CommandBuffer, dynamic: bool) {
+    unsafe {
+        record(cmd, |stream, state| {
+            let scope = state.scope.take().ok_or(INVALID)?;
+            if scope.dynamic != dynamic {
+                return Err(INVALID);
+            }
+            // Also retain empty LOAD passes for object lifetime validation.
+            stream
+                .graphics(graphics::Recorded::finish(&scope))
+                .map_err(error)?;
+            scope.end(stream)
+        })
+    }
 }
 
 unsafe extern "system" fn bind_pipeline(
@@ -233,10 +291,20 @@ unsafe extern "system" fn bind_pipeline(
 ) {
     unsafe {
         record(cmd, |_, state| {
-            if point != vk::PipelineBindPoint::COMPUTE {
-                return Err(UNSUPPORTED);
-            }
-            state.pipeline = Some(pipeline.get()?.clone());
+            let d = cmd.get()?.device;
+            match (point, pipeline.get()?) {
+                (vk::PipelineBindPoint::COMPUTE, pipeline::Pipeline::Compute(k))
+                    if k.layout.device == d =>
+                {
+                    state.pipeline = Some(k.clone())
+                }
+                (vk::PipelineBindPoint::GRAPHICS, pipeline::Pipeline::Graphics(p))
+                    if p.device == d =>
+                {
+                    state.graphics.bind(p)
+                }
+                _ => return Err(INVALID),
+            };
             Ok(())
         })
     }
@@ -303,6 +371,9 @@ unsafe extern "system" fn push(
 unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
     unsafe {
         record(cmd, |stream, state| {
+            if state.scope.is_some() {
+                return Err(INVALID);
+            }
             if [x, y, z].contains(&0) {
                 return Ok(());
             }
@@ -333,6 +404,9 @@ unsafe extern "system" fn execute(
 ) {
     unsafe {
         record(cmd, |stream, state| {
+            if state.scope.is_some() {
+                return Err(UNSUPPORTED);
+            }
             for s in items(secondary, count)? {
                 stream.execute(&s.get()?.stream).map_err(error)?;
             }

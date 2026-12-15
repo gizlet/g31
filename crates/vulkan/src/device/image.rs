@@ -24,6 +24,12 @@ pub(crate) fn formats(format: F) -> vk::FormatProperties {
         result.linear_tiling_features =
             vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
     }
+    if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
+        result.linear_tiling_features |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+    }
+    if format == F::R32G32_SFLOAT {
+        result.buffer_features = vk::FormatFeatureFlags::VERTEX_BUFFER;
+    }
     result
 }
 
@@ -35,12 +41,19 @@ pub(crate) fn properties(
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
 ) -> Result<vk::ImageFormatProperties> {
+    let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
+    if formats(format)
+        .linear_tiling_features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+    {
+        supported |= Usage::COLOR_ATTACHMENT;
+    }
     if !FORMATS.contains(&format)
         || ty != vk::ImageType::TYPE_2D
         || tiling != vk::ImageTiling::LINEAR
         || !flags.is_empty()
         || usage.is_empty()
-        || !(Usage::TRANSFER_SRC | Usage::TRANSFER_DST).contains(usage)
+        || !supported.contains(usage)
         || max_bytes < ALIGNMENT
     {
         return Err(BAD_FORMAT);
@@ -61,6 +74,7 @@ pub(crate) fn properties(
 }
 
 pub(crate) struct Binding {
+    pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
     pub(crate) layout: Mutex<Layout>,
     pub(crate) size: [u32; 2],
@@ -110,6 +124,7 @@ impl Image {
             return Err(INVALID);
         }
         Ok(Arc::new(Binding {
+            usage: self.usage,
             backing: Backing::bind(device, memory, offset, self.requirements())?,
             layout: Mutex::new(self.initial),
             size: self.size,
@@ -379,11 +394,12 @@ mod tests {
                     supported.buffer_features.is_empty()
                         && supported.optimal_tiling_features.is_empty()
                 );
-                assert!(
-                    supported.linear_tiling_features
-                        == vk::FormatFeatureFlags::TRANSFER_SRC
-                            | vk::FormatFeatureFlags::TRANSFER_DST
-                );
+                let mut flags =
+                    vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+                if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
+                    flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                }
+                assert!(supported.linear_tiling_features == flags);
                 let limits = properties(
                     format,
                     desc.image_type,

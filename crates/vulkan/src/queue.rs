@@ -57,6 +57,7 @@ pub enum State {
 }
 
 enum Op {
+    Graphics(crate::device::graphics::Recorded),
     Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
@@ -268,6 +269,11 @@ impl Batch {
             self.budget = self.budget.after(op)?;
             self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             match op {
+                Op::Graphics(packet) => {
+                    if let Some(draw) = packet.resolve()? {
+                        self.work.push(Work::Graphics(draw));
+                    }
+                }
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => self.work.push(Work::Event(event.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
@@ -356,11 +362,15 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    pub(crate) fn primary(&self) -> bool {
+        self.level == Level::PRIMARY
+    }
     pub fn state(&self) -> State {
         let _lock = self.domain.lock().unwrap();
         let mut data = self.data.lock().unwrap();
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
+                Op::Graphics(packet) => packet.resolve().is_err(),
                 Op::Clear(_) | Op::Compute(_) => false,
                 Op::Event(event) => !event.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
@@ -415,6 +425,19 @@ impl Buffer {
 
     pub(crate) fn event(&self, operation: event::Recorded) -> Result<()> {
         self.data.lock().unwrap().push(Op::Event(operation), &[])
+    }
+    pub(crate) fn graphics(&self, packet: crate::device::graphics::Recorded) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        if let Some(draw) = packet.resolve()? {
+            let (vertices, target) = draw.accesses();
+            if let Some(input) = vertices {
+                data.push(Op::Graphics(packet), &[input, target])
+            } else {
+                data.push(Op::Graphics(packet), &[target])
+            }
+        } else {
+            data.push(Op::Graphics(packet), &[])
+        }
     }
     pub(crate) fn image_layout(
         &self,
@@ -541,7 +564,9 @@ pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::devi
         .into_iter()
         .map(|work| match work {
             Work::Compute(cmd) => Ok(cmd),
-            Work::Clear(_) | Work::Transfer(_) | Work::Event(_) => Err(Error::InvalidSync),
+            Work::Clear(_) | Work::Transfer(_) | Work::Event(_) | Work::Graphics(_) => {
+                Err(Error::InvalidSync)
+            }
         })
         .collect()
 }

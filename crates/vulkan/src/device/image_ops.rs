@@ -22,6 +22,7 @@ fn usage(layout: L) -> Result<U> {
         L::GENERAL => Ok(U::empty()),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
+        L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),
         _ => Err(UNSUPPORTED),
     }
 }
@@ -36,6 +37,9 @@ pub(super) unsafe fn transition(
 ) -> Result {
     range(r)?;
     let image = unsafe { handle.get()? };
+    if !sync2 && (old == L::ATTACHMENT_OPTIMAL || new == L::ATTACHMENT_OPTIMAL) {
+        return Err(UNSUPPORTED);
+    }
     // With synchronization2, equal layout values express a pure memory
     // dependency. In particular, UNDEFINED -> UNDEFINED discards nothing.
     if sync2 && old == new {
