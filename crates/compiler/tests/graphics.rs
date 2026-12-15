@@ -7,6 +7,8 @@ use g31_compiler::graphics::{
 mod feedback;
 #[path = "graphics/mrt.rs"]
 mod mrt;
+#[path = "graphics/points.rs"]
+mod points;
 
 const VS: &str = include_str!("shaders/gradient.vert");
 const FS: &str = include_str!("shaders/gradient.frag");
@@ -69,6 +71,18 @@ fn model_exports(
             0x43808 | 0x43848 | 0x43888 => {
                 assert_eq!((msg, sr), (2, 8));
                 r[8..12].copy_from_slice(&inputs[((add >> 6) & 15) as usize]);
+            }
+            0x528a4 => {
+                assert_eq!((msg, sr), (1, 8));
+                // A synthetic hardware point coordinate, independent of
+                // ordinary interpolants. Poison any non-existent ZW lanes.
+                r[8..12].copy_from_slice(&[0.25, 0.75, f32::NAN, f32::NAN]);
+            }
+            0x53b03 | 0x53b0b | 0x53b13 => {
+                assert_eq!((msg, sr), (1, 8));
+                // The caller supplies each flat value from a single
+                // provoking vertex. This message has no sample operand.
+                r[8..12].copy_from_slice(&inputs[((add >> 3) & 31) as usize]);
             }
             0x50304 | 0x5030c | 0x50314 => {
                 assert_eq!((msg, sr), (1, 8));

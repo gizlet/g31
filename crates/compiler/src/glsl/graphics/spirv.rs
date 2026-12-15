@@ -459,6 +459,7 @@ impl<'a> Module<'a> {
         // Location 0 is the sole supported interface on each boundary.
         // OpName is debug information and does not participate in linking.
         let decl = |width| Decl {
+            interpolation: Default::default(),
             name: "location0",
             width,
             line: 1,
@@ -477,6 +478,8 @@ impl<'a> Module<'a> {
             output: self.output.map(|v| decl(v.len)),
             extra: Vec::new(),
             clip_count: 0,
+            point_size: None,
+            sample_point: false,
             nodes: self.nodes,
             lines: self.lines,
             main,

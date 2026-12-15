@@ -55,8 +55,36 @@ impl Value {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Interpolation {
+    #[default]
+    Implicit,
+    Smooth,
+    Flat,
+}
+impl Interpolation {
+    fn parse(p: &mut Parser<'_>) -> Self {
+        if p.eat("flat") {
+            Self::Flat
+        } else if p.eat("smooth") {
+            Self::Smooth
+        } else {
+            Self::Implicit
+        }
+    }
+    fn matches(self, other: Self, language: Language) -> bool {
+        // ESSL 3.20 §9.2 compares the resulting qualification. Desktop
+        // GLSL 3.30 §4.3.9 also requires matching qualifier presence.
+        match language {
+            Language::Es(_) => (self == Self::Flat) == (other == Self::Flat),
+            _ => self == other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Decl<'a> {
+    interpolation: Interpolation,
     name: &'a str,
     width: usize,
     line: usize,
@@ -74,6 +102,8 @@ pub struct Shader<'a> {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
     main: Value,
+    point_size: Option<usize>,
+    sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
     uv: Option<Decl<'a>>,
@@ -124,9 +154,11 @@ enum Profile {
 pub const COMPAT_VERTEX: &str = "gl_Vertex";
 pub const COMPAT_MVP: &str = "gl_ModelViewProjectionMatrix";
 
-// Uniform inputs occupy slots 4..60. Texture samples occupy 0..4,
-// leaving the top four slots of the live mask for the second interpolant.
+// Uniform inputs occupy slots 4..60. Fragment inputs 0..4 denote the
+// primary interpolant or sampled texel. Keep separate dependency bits for
+// the secondary interpolant and hardware point-coordinate system value.
 const COLOR_INPUT: u8 = 60;
+const POINT_INPUT: u8 = 64;
 
 struct Reader<'a> {
     p: Parser<'a>,
@@ -144,6 +176,7 @@ struct Reader<'a> {
     compat_fragment: bool,
     sampler: Option<&'a str>,
     sampled: bool,
+    sample_point: bool,
     uv: Option<Decl<'a>>,
     color: Option<Decl<'a>>,
     color_varying: Option<Decl<'a>>,
@@ -210,7 +243,12 @@ impl<'a> Reader<'a> {
     }
 
     fn declaration(&mut self, location: Option<u32>, index: u8) -> Result<()> {
+        let mut interpolation = Interpolation::parse(&mut self.p);
         let storage = self.p.take()?;
+        if matches!(self.language, Language::Es(310..)) && interpolation == Interpolation::Implicit
+        {
+            interpolation = Interpolation::parse(&mut self.p);
+        }
         let line = storage.line;
         let modern = self.language.modern();
         let vertex = self.stage == Stage::Vertex;
@@ -223,6 +261,14 @@ impl<'a> Reader<'a> {
             "uniform" => (false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
+        if interpolation != Interpolation::Implicit
+            && !(modern && matches!((vertex, storage.text), (true, "out") | (false, "in")))
+        {
+            return Err(error(
+                line,
+                "interpolation qualifier requires a vertex out or fragment in",
+            ));
+        }
         let separate = self.profile == Profile::SeparateAttributes;
         let uv = self.profile == Profile::PackedUv
             && input
@@ -239,7 +285,8 @@ impl<'a> Reader<'a> {
         {
             return Err(error(line, "unsupported shader location"));
         }
-        let decl = self.typed_name()?;
+        let mut decl = self.typed_name()?;
+        decl.interpolation = interpolation;
         self.p.expect(";")?;
         if (input || output) && decl.width == 16 {
             return Err(error(line, "matrix stage interfaces are unsupported"));
@@ -397,7 +444,12 @@ impl<'a> Reader<'a> {
         {
             return Err(error(line, "duplicate or excessive declarations"));
         }
-        Ok(Decl { name, width, line })
+        Ok(Decl {
+            name,
+            width,
+            line,
+            interpolation: Interpolation::Implicit,
+        })
     }
 
     fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
@@ -413,7 +465,9 @@ impl<'a> Reader<'a> {
             return Err(error(line, "unknown sampler"));
         }
         self.p.expect(",")?;
-        if Some(self.p.name()?) != self.input.map(|d| d.name) {
+        if self.language != Language::Desktop(110) && self.p.eat("gl_PointCoord") {
+            self.sample_point = true;
+        } else if Some(self.p.name()?) != self.input.map(|d| d.name) {
             return Err(error(line, "unknown texture coordinates"));
         }
         self.p.expect(")")?;
@@ -435,6 +489,7 @@ impl<'a> Reader<'a> {
             return Ok(value);
         }
         self.uniform(Decl {
+            interpolation: Interpolation::Implicit,
             name: COMPAT_MVP,
             width: 16,
             line,
@@ -447,6 +502,22 @@ impl<'a> Reader<'a> {
         }
         let t = self.p.take()?;
         let mut lhs = match t.text {
+            "gl_PointCoord"
+                if self.stage == Stage::Fragment && self.language != Language::Desktop(110) =>
+            {
+                match self.lookup(t.text) {
+                    Some(v) => v,
+                    None => self.leaf(
+                        Decl {
+                            interpolation: Interpolation::Implicit,
+                            name: t.text,
+                            width: 2,
+                            line: t.line,
+                        },
+                        usize::from(POINT_INPUT),
+                    )?,
+                }
+            }
             COMPAT_MVP if self.profile == Profile::Compatibility => self.compat_matrix(t.line)?,
             "ftransform" if self.profile == Profile::Compatibility => {
                 self.p.expect("(")?;
@@ -687,6 +758,7 @@ impl<'a> Reader<'a> {
             // Conventional input aliases hardware position index zero.
             // Do not expose it in the explicit-position subset.
             let vertex = Decl {
+                interpolation: Interpolation::Implicit,
                 name: COMPAT_VERTEX,
                 width: 4,
                 line: self.p.current().line,
@@ -713,6 +785,7 @@ impl<'a> Reader<'a> {
         self.p.expect(")")?;
         self.p.expect("{")?;
         let mut main = None;
+        let mut point_size = None;
         let mut varying = None;
         let mut forwarded = [false; 2];
         while !self.p.eat("}") {
@@ -793,6 +866,8 @@ impl<'a> Reader<'a> {
                 let value = self.expr(0, 0)?;
                 let (slot, expected) = if target.text == "gl_Position" {
                     (&mut main, 4)
+                } else if target.text == "gl_PointSize" {
+                    (&mut point_size, 1)
                 } else if let Some(d) = self.output.filter(|d| d.name == target.text) {
                     (&mut varying, d.width)
                 } else if let Some((d, v)) =
@@ -804,6 +879,17 @@ impl<'a> Reader<'a> {
                 };
                 if value.len != expected || slot.replace(value).is_some() {
                     return Err(error(t.line, "invalid or repeated output assignment"));
+                }
+                if target.text == "gl_PointSize" {
+                    self.define(
+                        Decl {
+                            interpolation: Interpolation::Implicit,
+                            name: target.text,
+                            width: 1,
+                            line: t.line,
+                        },
+                        value,
+                    )?;
                 }
             }
             self.p.expect(";")?;
@@ -819,7 +905,9 @@ impl<'a> Reader<'a> {
             // gl_Position capture can both reject an undefined position.
             .or_else(|| {
                 (self.stage == Stage::Vertex
-                    && (varying.is_some() || clip.iter().any(Option::is_some)))
+                    && (varying.is_some()
+                        || point_size.is_some()
+                        || clip.iter().any(Option::is_some)))
                 .then_some(Value {
                     idx: [0; 16],
                     len: 0,
@@ -847,6 +935,8 @@ impl<'a> Reader<'a> {
             nodes: self.p.nodes,
             lines: self.p.lines,
             main,
+            point_size: point_size.map(|v| v.idx[0]),
+            sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
             uv: self.uv,
@@ -868,7 +958,7 @@ impl<'a> Reader<'a> {
             if !self.sampled || live & 15 == 0 {
                 return Err(error(tail.line, "expected live texture lookup"));
             }
-            if live >> COLOR_INPUT == 0 {
+            if (live >> COLOR_INPUT) & 15 == 0 {
                 shader.color_varying = None;
             }
         }
@@ -996,6 +1086,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         compat_fragment,
         sampler: None,
         sampled: false,
+        sample_point: false,
         uv: None,
         color: None,
         color_varying: None,

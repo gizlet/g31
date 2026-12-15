@@ -1,6 +1,6 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
-use super::{Builtin, Language, targets::Slots};
-use super::{COLOR_INPUT, Result, Shader, Stage, Value, error, reserve};
+use super::{Builtin, Interpolation, Language, targets::Slots};
+use super::{COLOR_INPUT, POINT_INPUT, Result, Shader, Stage, Value, error, reserve};
 use crate::Expr;
 mod feedback;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
@@ -47,6 +47,9 @@ pub struct Program {
     uv: Option<String>,
     depth_restore: bool,
     clip_mask: u8,
+    point_size: bool,
+    flat_mask: u8,
+    point_coord: bool,
     capture: Option<FeedbackProgram>,
 }
 
@@ -173,6 +176,22 @@ impl Program {
     pub fn restores_depth(&self) -> bool {
         self.depth_restore
     }
+    /// A raster vertex shader writes the extra R16F point-size descriptor
+    /// after position and all interpolated outputs. Point draws alone can
+    /// select this array in place of the fixed width.
+    pub fn writes_point_size(&self) -> bool {
+        self.point_size
+    }
+    /// LD_VAR_SPECIAL reads the hardware point coordinate, with no extra
+    /// interpolation descriptor or vertex output.
+    pub fn reads_point_coord(&self) -> bool {
+        self.point_coord
+    }
+    /// Hardware flat inputs in fragment descriptor order. Position and
+    /// point size are vertex-only. Clip distances always stay smooth.
+    pub fn flat_mask(&self) -> u8 {
+        self.flat_mask
+    }
     pub fn clip_distance_mask(&self) -> u8 {
         self.clip_mask
     }
@@ -232,6 +251,7 @@ struct Emitter<'a> {
     assigned: Vec<u8>,
     refs: Vec<u16>,
     uniform_map: [u8; 56],
+    point_coord: bool,
 }
 
 impl Emitter<'_> {
@@ -262,9 +282,17 @@ impl Emitter<'_> {
 
     fn scalar(&mut self, root: usize, target: u8) -> Result<()> {
         // Reserve r0..3 for stores and r8..11 for attribute/texel.
-        // A second FS interpolant lives in r12..15 across sampling.
-        let color = self.shader.stage == Stage::Fragment && self.shader.color_varying.is_some();
-        self.scalar_with(root, target, if color { 0x00f0 } else { 0xf0f0 })
+        // Preserve the secondary FS interpolant or the point coordinate
+        // across the primary interpolation and texture lookup.
+        let scratch = if self.shader.stage == Stage::Fragment && self.shader.color_varying.is_some()
+        {
+            0x00f0
+        } else if self.point_coord {
+            0xc0f0
+        } else {
+            0xf0f0
+        };
+        self.scalar_with(root, target, scratch)
     }
 
     fn scalar_with(&mut self, root: usize, target: u8, scratch: u16) -> Result<()> {
@@ -292,9 +320,11 @@ impl Emitter<'_> {
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
-            if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=63)) = e {
+            if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = e {
                 let src = if slot < 4 {
                     8 + slot
+                } else if slot >= POINT_INPUT {
+                    12 + (slot - POINT_INPUT)
                 } else {
                     12 + (slot - COLOR_INPUT)
                 };
@@ -389,9 +419,34 @@ impl Emitter<'_> {
         }
     }
 
-    fn fragment_inputs(&mut self, inputs: u64, direct: bool) -> Result<()> {
-        if inputs >> COLOR_INPUT != 0 {
-            self.emit(Op::InterpolateClip(1))?;
+    fn fragment_inputs(&mut self, inputs: u128, direct: bool) -> Result<()> {
+        if inputs >> POINT_INPUT != 0 {
+            if (inputs >> COLOR_INPUT) & 15 != 0 {
+                return Err(error(
+                    1,
+                    "point coordinate conflicts with secondary interpolant",
+                ));
+            }
+            self.emit(Op::PointCoord)?;
+            for i in 0..2 {
+                self.emit(Op::Move {
+                    dst: 12 + i,
+                    src: 8 + i,
+                })?;
+            }
+        }
+        if (inputs >> COLOR_INPUT) & 15 != 0 {
+            self.emit(
+                if self
+                    .shader
+                    .color_varying
+                    .is_some_and(|d| d.interpolation == Interpolation::Flat)
+                {
+                    Op::InterpolateFlat(1)
+                } else {
+                    Op::InterpolateClip(1)
+                },
+            )?;
             for i in 0..4 {
                 self.emit(Op::Move {
                     dst: 12 + i,
@@ -400,7 +455,17 @@ impl Emitter<'_> {
             }
         }
         if inputs & 15 != 0 {
-            self.emit(Op::Interpolate)?;
+            self.emit(if self.shader.sample_point {
+                Op::PointCoord
+            } else if self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat)
+            {
+                Op::InterpolateFlat(0)
+            } else {
+                Op::Interpolate
+            })?;
             if self.shader.sampler.is_some() {
                 self.emit(Op::Sample2D)?;
                 if !direct {
@@ -437,7 +502,8 @@ impl Emitter<'_> {
                 live[root] = true;
                 inputs |= dependencies(self.shader, &mut live);
             }
-            preserve[i] = ((inputs & 15) as u16) << 8 | ((inputs >> COLOR_INPUT) as u16) << 12;
+            let secondary = ((inputs >> COLOR_INPUT) & 15) | (inputs >> POINT_INPUT);
+            preserve[i] = ((inputs & 15) as u16) << 8 | (secondary as u16) << 12;
         }
         self.fragment_inputs(inputs, false)?;
         for (i, node) in nodes.into_iter().enumerate() {
@@ -485,7 +551,7 @@ impl Emitter<'_> {
                 }
                 // Densely pack only enabled distances. A full precision
                 // varying stores four distances in ascending plane order.
-                let mut slot = 1 + u8::from(write_varying);
+                let mut slot = 1 + u8::from(write_varying) + u8::from(self.shader.color.is_some());
                 let mut group = Value {
                     idx: [0; 16],
                     len: 0,
@@ -504,6 +570,21 @@ impl Emitter<'_> {
                         group.len = 0;
                         slot += 1;
                     }
+                }
+                if let Some(id) = self.shader.point_size {
+                    self.scalar(id, 0)?;
+                    // Tiler widths use a separate R16F array. Clamp the
+                    // raster export only, leaving raw SSA intact for XFB.
+                    for (bound, op) in [
+                        (1f32, Alu::FMax(0, 4)),
+                        (g31_bifrost::raster::MAX_POINT_SIZE, Alu::FMin(0, 4)),
+                    ] {
+                        let value = self.literal(4, bound.to_bits(), self.shader.lines[id])?;
+                        self.emit(value)?;
+                        self.emit(Op::Arithmetic { dst: 0, op })?;
+                    }
+                    self.emit(Op::VaryingAddress(slot))?;
+                    self.emit(Op::StoreVaryingN(1))?;
                 }
                 self.pack_vector(self.shader.main)?;
                 if self.shader.nodes[self.shader.main.idx[3]]
@@ -592,11 +673,11 @@ struct Interpolant {
     // graph. The separate attribute path forwards the two inputs directly.
     value: Option<Value>,
 }
-pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u64 {
+pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u128 {
     let mut live = [false; super::MAX_NODES];
     // Plane enables may change between draws. Keep one uniform layout
     // across enabled masks even when a uniform is used by clips only.
-    for &root in shader.clip.iter().flatten() {
+    for &root in shader.clip.iter().flatten().chain(shader.point_size.iter()) {
         live[root] = true;
     }
     for root in [Some(shader.main), varying]
@@ -611,8 +692,8 @@ pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u64 {
     dependencies(shader, &mut live)
 }
 
-fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u64 {
-    let mut mask = 0u64;
+fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u128 {
+    let mut mask = 0u128;
     for (i, &node) in shader.nodes.iter().enumerate().rev() {
         if !live[i] {
             continue;
@@ -631,7 +712,7 @@ fn prepare<'a>(
     shader: &'a Shader<'a>,
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
-    live: u64,
+    live: u128,
 ) -> Result<Emitter<'a>> {
     let oom = |_| error(1, "out of memory");
     let mut slots = reserve(64).map_err(oom)?;
@@ -643,6 +724,7 @@ fn prepare<'a>(
         // shader literals into these two mutable viewport words.
         slots.extend([Push::Depth; 2]);
     }
+    let point_coord = live >> POINT_INPUT != 0;
     let live = live >> 4;
     let mut cursor = 0;
     let mut uniform_map = [0; 56];
@@ -677,6 +759,7 @@ fn prepare<'a>(
     }
     let mut emitter = Emitter {
         shader,
+        point_coord,
         slots,
         uniform_map,
         instructions: reserve(4096).map_err(oom)?,
@@ -813,10 +896,30 @@ fn link_bound(
     if vertex.main.len != 4 {
         return Err(error(1, "missing raster position"));
     }
+    for input in [fragment.input, fragment.color_varying]
+        .into_iter()
+        .flatten()
+    {
+        let producer = vertex
+            .output
+            .into_iter()
+            .chain(vertex.extra.iter().map(|&(d, _)| d))
+            .chain(vertex.color_varying)
+            .find(|d| d.name == input.name);
+        if let Some(output) = producer
+            && (input.width != output.width
+                || !input
+                    .interpolation
+                    .matches(output.interpolation, vertex.language))
+        {
+            return Err(error(input.line, "varying type or interpolation mismatch"));
+        }
+    }
+    let fragment_live = live_inputs(fragment, None);
     let mut interpolant = Interpolant::default();
     let varying = if let Some(input) = fragment
         .input
-        .filter(|_| live_inputs(fragment, None) & 15 != 0)
+        .filter(|_| !fragment.sample_point && fragment_live & 15 != 0)
     {
         let (output, value) = vertex
             .output
@@ -902,6 +1005,18 @@ fn link_bound(
         depth_restore: false,
         capture: None,
         clip_mask: mask,
+        point_size: vertex.point_size.is_some(),
+        flat_mask: u8::from(
+            interpolant.active
+                && fragment
+                    .input
+                    .is_some_and(|d| d.interpolation == Interpolation::Flat),
+        ) | (u8::from(
+            fragment
+                .color_varying
+                .is_some_and(|d| d.interpolation == Interpolation::Flat),
+        ) << 1),
+        point_coord: fragment.sample_point || fragment_live >> POINT_INPUT != 0,
         fragment_entry,
         uniforms,
         words,

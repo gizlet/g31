@@ -97,11 +97,18 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         uv: None,
         depth_restore: false,
         clip_mask: 0,
+        point_size: false,
+        point_coord: false,
+        flat_mask: 0,
         capture: None,
     })
 }
 
 fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
+    if name == "gl_PointSize" {
+        let value = v.point_size.ok_or(error(1, "unassigned gl_PointSize"))?;
+        return Ok((Source::Vector(Value::single(value)), 1, 1));
+    }
     if name == "gl_Position" {
         if v.main.len != 4 {
             return Err(error(1, "unassigned gl_Position"));
