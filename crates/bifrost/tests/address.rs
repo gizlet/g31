@@ -196,6 +196,41 @@ fn jm_push_pairs_and_message_vectors_match_v7_layout() {
 }
 
 #[test]
+fn publishing_self_references_never_reads_the_stored_pointers() {
+    for (src, dst) in [
+        (TABLE, DST),
+        (SRC, TABLE + 4),
+        (TABLE, TABLE),
+        (TABLE + 12, TABLE + 8),
+    ] {
+        let job = Publish
+            .job(JOB, CODE, grid(Publish), &push(Publish, TABLE, src, dst))
+            .unwrap();
+        let mut mem = BTreeMap::new();
+        assert_eq!(
+            execute(&Publish.code(), &job, 0, &mut mem),
+            [Write(TABLE, 8), Write(TABLE + 8, 8)]
+        );
+        assert_eq!(
+            mem,
+            BTreeMap::from([
+                (TABLE, src as u32),
+                (TABLE + 4, 0),
+                (TABLE + 8, dst as u32),
+                (TABLE + 12, 0)
+            ])
+        );
+    }
+    for bad in [TABLE + 2, CODE, JOB + 64, 1 << 32] {
+        assert!(
+            Publish
+                .job(JOB, CODE, grid(Publish), &push(Publish, TABLE, TABLE, bad))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn publication_and_indirect_lanes_use_gpu_table_values() {
     let publication = Publish
         .job(JOB, CODE, grid(Publish), &push(Publish, TABLE, SRC, DST))

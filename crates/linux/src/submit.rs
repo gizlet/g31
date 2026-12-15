@@ -285,6 +285,7 @@ pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Feedback(&'a [&'a Buffer]),
+    Address(&'a [&'a Buffer]),
     Vertex(&'a Buffer, Option<Arc<RenderWrite>>),
     Fragment {
         samples: SampleReads,
@@ -321,7 +322,7 @@ struct Leases {
     write: Option<crate::ImageWrite>,
     target: Option<Arc<RenderWrite>>,
     _pin: Option<Arc<RenderWrite>>,
-    feedback: Vec<crate::ImageWrite>,
+    writes: Vec<crate::ImageWrite>,
 }
 
 impl ImageUse<'_> {
@@ -343,19 +344,24 @@ impl ImageUse<'_> {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
             }
-            Self::Feedback(outputs) => {
-                if !(1..=4).contains(&outputs.len()) {
-                    return Err(invalid("invalid feedback stream count"));
+            Self::Feedback(outputs) | Self::Address(outputs) => {
+                let bound = if matches!(self, Self::Address(_)) {
+                    crate::MAX_ADDRESS_BUFFERS
+                } else {
+                    4
+                };
+                if !(1..=bound).contains(&outputs.len()) {
+                    return Err(invalid("invalid output lease count"));
                 }
                 leases
-                    .feedback
+                    .writes
                     .try_reserve_exact(outputs.len())
                     .map_err(io::Error::other)?;
                 // A failed acquisition leaves every earlier output untouched.
                 // No hardware job has been accepted at this point.
                 for b in outputs {
                     match b.begin_image_write(None) {
-                        Ok(write) => leases.feedback.push(write),
+                        Ok(write) => leases.writes.push(write),
                         Err(e) => {
                             leases.release(true);
                             return Err(e);
@@ -391,7 +397,7 @@ impl Leases {
             write.complete();
         }
         if valid {
-            for write in self.feedback {
+            for write in self.writes {
                 write.complete();
             }
         }
@@ -813,7 +819,7 @@ impl Device {
 // Separate feedback streams can each refer to the same earlier draw.
 // Preserve the input order for error reporting while passing one syncobj
 // and retaining one software predecessor for each distinct fence.
-fn dependencies(device: u64, inputs: &[&Fence]) -> io::Result<(Vec<u32>, Vec<Fence>)> {
+pub(super) fn dependencies(device: u64, inputs: &[&Fence]) -> io::Result<(Vec<u32>, Vec<Fence>)> {
     let mut handles = Vec::new();
     let mut deps = Vec::new();
     handles
@@ -1664,6 +1670,68 @@ pub(crate) mod faults {
         drop(job);
         assert!(pin.upgrade().is_none());
         assert_eq!(sig.status(), Status::Unknown);
+    }
+
+    #[test]
+    fn indirect_address_leases_roll_back_until_accepted() {
+        let d = fixture();
+        let buffers: Vec<_> = (3..=12)
+            .map(|i| Buffer::retirement_fixture_at(&d, i))
+            .collect();
+        let refs: Vec<_> = buffers.iter().collect();
+        let busy = buffers[8].image_read().unwrap();
+        assert!(
+            matches!(ImageUse::Address(&refs).reserve(),Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+        );
+        drop(busy);
+        for b in &buffers {
+            b.begin_image_write(None).unwrap().complete();
+        }
+        assert!(ImageUse::Feedback(&refs).reserve().is_err());
+        let leases = ImageUse::Address(&refs).reserve().unwrap();
+        assert!(buffers.iter().all(|b| b.image_read().is_err()));
+        // Same release path as a rejected SUBMIT ioctl.
+        leases.release(true);
+        for b in &buffers {
+            drop(b.image_read().unwrap());
+        }
+    }
+
+    #[test]
+    fn address_submission_pins_controls_and_every_candidate_until_retirement() {
+        for terminal in [
+            Status::Success,
+            Status::Failed(libc::ECANCELED),
+            Status::Unknown,
+        ] {
+            let d = fixture();
+            let mut before = pending(&d, vec![]);
+            let mut job = pending(&d, vec![before.fence.clone()]);
+            // Handles 1 and 2 stand for job and code, 3..=9 are the BDA
+            // table, possible sources and possible destinations.
+            job.buffers
+                .extend((2..=9).map(|n| Buffer::retirement_fixture_at(&d, n)));
+            let refs: Vec<_> = job.buffers[2..].iter().collect();
+            job.leases = ImageUse::Address(&refs).reserve().unwrap();
+            let watches: Vec<_> = job.buffers.iter().map(|b| Arc::downgrade(&b.0)).collect();
+            let candidate = job.buffers[5].clone();
+            assert!(job.fence.wait(Duration::ZERO).is_err());
+            assert!(!job.advance_with(export, |_| Ok(terminal), |_| false));
+            assert!(candidate.image_read().is_err());
+            assert!(watches.iter().all(|w| w.strong_count() > 0));
+            assert!(before.advance_with(export, |_| Ok(Status::Success), ready));
+            if terminal == Status::Unknown {
+                assert_eq!(job.fence.status(), Status::Unknown);
+                assert!(!job.advance_with(|_| unreachable!(), |_| unreachable!(), |_| false));
+                assert!(watches.iter().all(|w| w.strong_count() > 0));
+                assert!(candidate.image_read().is_err());
+            }
+            assert!(job.advance_with(|_| unreachable!(), |_| unreachable!(), ready));
+            assert_eq!(job.fence.status(), terminal);
+            assert_eq!(candidate.image_failed(), terminal != Status::Success);
+            drop(candidate);
+            assert!(watches.iter().all(|w| w.strong_count() == 0));
+        }
     }
 
     #[test]

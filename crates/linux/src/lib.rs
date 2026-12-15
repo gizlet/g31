@@ -1,5 +1,6 @@
 //! Panfrost job manager interface for Linux AArch64. Each opened render node
 //! owns a distinct handle space and GPU virtual address space.
+mod address;
 mod blit;
 mod compute;
 mod feedback;
@@ -11,9 +12,12 @@ mod tiled;
 mod timing;
 mod triangle;
 mod uapi;
+pub use address::MAX_ADDRESS_BUFFERS;
 pub use blit::BufferTransfer;
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
+pub use g31_bifrost::Dispatch1D;
 pub use g31_bifrost::Samples;
+pub use g31_bifrost::address::Operation as AddressOperation;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
 pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,

@@ -399,6 +399,12 @@ impl Buffer {
         Self::retirement_fixture_at(device, 1)
     }
     #[cfg(test)]
+    pub(super) fn retirement_alias(&self, device: &Device, handle: u32) -> Self {
+        let mut alias = Self::retirement_fixture_at(device, handle);
+        Arc::get_mut(&mut alias.0).unwrap().image = self.0.image.clone();
+        alias
+    }
+    #[cfg(test)]
     pub(super) fn retirement_fixture_at(device: &Device, handle: u32) -> Self {
         Self(Arc::new(Storage {
             image: Arc::default(),
@@ -434,6 +440,22 @@ impl Buffer {
     }
     pub(super) fn transfer_data(&self) -> bool {
         self.0.flags & (HEAP | NOEXEC) == NOEXEC && !self.image_failed()
+    }
+    pub(super) fn address_data(&self) -> bool {
+        self.transfer_data()
+            && self.0.texture_charge.get().is_none()
+            && self.0.handle != 0
+            && self.0.generation != 0
+            && validate_va(
+                self.0.va,
+                self.0.size,
+                self.0.flags,
+                self.0.device.info.page_size,
+            )
+            .is_ok()
+    }
+    pub(super) fn image_identity(&self) -> usize {
+        Arc::as_ptr(&self.0.image).addr()
     }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
@@ -705,6 +727,30 @@ pub(super) fn memory_barrier() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_query_rejects_exec_heap_and_private_texture_allocations() {
+        let d = crate::submit::faults::fixture();
+        for flags in [0, NOEXEC | HEAP, NOEXEC, NOEXEC | WB] {
+            let mut bo = Buffer::retirement_fixture(&d);
+            Arc::get_mut(&mut bo.0).unwrap().flags = flags;
+            d.0.buffers
+                .lock()
+                .unwrap()
+                .insert(bo.handle(), Arc::downgrade(&bo.0));
+            assert_eq!(
+                d.buffer_address(&bo).is_ok(),
+                flags == NOEXEC || flags == (NOEXEC | WB)
+            );
+        }
+        let mut private = Buffer::retirement_fixture(&d);
+        let charge = TextureCharge::reserve(&Arc::default(), 4096, 64, 4096).unwrap();
+        private.charge_texture(&charge, None).unwrap();
+        d.0.buffers
+            .lock()
+            .unwrap()
+            .insert(private.handle(), Arc::downgrade(&private.0));
+        assert!(d.buffer_address(&private).is_err());
+    }
     #[test]
     fn heap_and_code_are_distinct() {
         assert_eq!(

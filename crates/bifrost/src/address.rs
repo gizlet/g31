@@ -142,12 +142,12 @@ impl Operation {
                 }
             }
             Self::Publish | Self::Indirect => {
-                let table = span(pointer(0), 16, 8)?;
+                span(pointer(0), 16, 8)?;
                 if self == Self::Publish {
+                    // Publication stores pointer values. It never reads
+                    // through either pointer, including a self-reference.
                     for off in [8, 16] {
-                        if overlaps(&table, &span(pointer(off), 4, 4)?) {
-                            return Err(Error::Overlap);
-                        }
+                        span(pointer(off), 4, 4)?;
                     }
                 }
             }
