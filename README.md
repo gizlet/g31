@@ -70,8 +70,9 @@ two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
 
-The GL and GLES software checks build eleven applications from the staged
+The GL and GLES software checks build twelve applications from the staged
 fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md#sampling-and-pixel-transfers),
+[compressed 2D textures](docs/architecture.md#compressed-2d-textures),
 [multisample resolves](docs/architecture.md#multisample-framebuffers),
 [eight color outputs](docs/architecture.md#multiple-color-outputs),
 [tile blending](docs/architecture.md#tile-blending),
@@ -83,7 +84,7 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation) and
 the three [compute shaders](docs/architecture.md#gles-compute).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
-DRI driver and the system GBM library. The ARM64 build job runs all eleven.
+DRI driver and the system GBM library. The ARM64 build job runs all twelve.
 Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 `cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 
@@ -135,6 +136,9 @@ sizes. They time fresh shader compilation and repeated scheduling with
 cached internal programs separately. The tessellation benchmark measures
 initial pipeline construction, resizing a linked pipeline and creating its
 job schedule in 18 combinations of domain, spacing and geometry stages.
+The 42 block-format cases report decoding time and storage for a 67×61
+texture down to its 1×1 mip, including separate native and decoded GPU
+upload sizes.
 These measurements never count as board evidence.
 The verdict for a development package is expected to report incomplete.
 

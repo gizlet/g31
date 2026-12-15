@@ -143,6 +143,7 @@ mod tests {
             include_str!("../../egl/tests/polygon.c"),
             include_str!("../../egl/tests/geometry.c"),
             include_str!("../../egl/tests/tessellation.c"),
+            include_str!("../../egl/tests/blocks.c"),
         ]
         .into_iter()
         .flat_map(|src| src.split('('))

@@ -96,10 +96,64 @@ replacement, border channel defaults, forced filter selection on a
 one-level black and white image, sRGB decoding and alpha. Core tests use the application's
 shader sources to check linking and recording without a render file.
 Hardware filtering and render-to-texture results still need a board.
-Current limits include one sampled 2D input per shader and 8-bit color
-readback. sRGB texture uploads do not
+Current limits include one sampled 2D input per shader and 8-bit
+framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
+
+## Compressed 2D textures
+
+The [GL level store](../crates/core/src/gl/texture/blocks.rs) retains
+the exact input blocks through display-list playback, sampler changes
+and device-specific materialization. GLES accepts the ten ETC2/EAC formats
+and 14 ASTC LDR footprints in both linear and sRGB encodings. Desktop
+core and compatibility contexts accept the four signed and unsigned RGTC
+formats. S3TC is surveyed independently and has no advertised extension
+in this build.
+
+Each mip is a full rectangle of blocks, rounded up separately in X and Y.
+A subimage must start on a block boundary and may end on a partial block
+only at the corresponding level edge. Compressed client and PBO transfers
+use the exact encoded byte count. A captured draw retains its old blocks
+when a later upload changes the texture. Textures with mismatched block
+formats cannot form a complete mip chain. A compressed image cannot be a
+color attachment.
+
+The [render-node probe](../tools/probe/src/formats.rs) reports the raw
+texture feature words and per-format native support for sampling, filtering,
+rendering and storage. The [Linux upload path](../crates/linux/src/triangle/raster/upload.rs)
+checks the requested usage on the selected device. V7 compressed
+descriptors use linear block rows, 64-byte pitch alignment and explicit
+ASTC footprint tags. Validation checks each mip against the retained
+allocation after removing those address tags.
+
+On devices missing the required native sampling capability, the
+[Rust decoder](../crates/blocks/src/lib.rs) prepares a temporary level
+chain from the original bytes. EAC and RGTC expand to one or two
+16-bit normalized channels with the original signedness. Linear ASTC
+uses RGBA16F. ETC2 and sRGB ASTC use RGBA8. The sampler performs the
+sRGB transfer. The 96 MiB share-group texture budget includes the original
+blocks, temporary expanded levels and page-rounded GPU storage. New
+sampler views share the texel allocation. A submission retains its storage
+charge even after a client timeout and cache eviction.
+
+Desktop `glGetCompressedTexImage` returns the stored blocks. Ordinary
+RGTC readback instead decodes at most four rows at once and preserves
+negative values for signed and floating destinations. For ordinary byte
+uploads to RGTC and generated mip levels the driver uses a lossy
+[RGTC encoder](../crates/blocks/src/encode.rs). It recompresses only
+affected blocks on an update. GLES callers supply their compressed mip
+levels explicitly.
+
+The [public workload](../crates/egl/tests/blocks.c) checks sampled
+pixels through GLVND, PBO offsets, malformed transfers, edge updates and
+mips. It uses desktop-only compressed readback on core and compatibility
+contexts. The [ASTC regression](../crates/blocks/tests/astc_reference.rs)
+uses synthetic inputs and reference hashes. The
+[ETC2/EAC and RGTC checks](../crates/blocks/tests/etc_reference.rs)
+compare individual texels with stored CPU reference values. Device
+capabilities, real G31 filtering, memory pressure and sampling rates still
+need physical-board validation.
 
 ## Multisample framebuffers
 

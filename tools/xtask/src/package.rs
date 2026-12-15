@@ -190,6 +190,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/board.c", "egl-board.c"),
         ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
+        ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
         ("crates/egl/tests/mrt.c", "egl-mrt.c"),
         ("crates/egl/tests/blend.c", "egl-blend.c"),
@@ -351,6 +352,7 @@ pub fn gles_reference() -> Result<()> {
     for fixture in [
         "compute",
         "sampler",
+        "blocks",
         "msaa",
         "mrt",
         "blend",
@@ -387,7 +389,7 @@ pub fn gles_reference() -> Result<()> {
             // The cold blend run compiles all sixteen logic operations
             // across eight outputs at both single and four-sample counts.
             .arg(
-                if matches!(fixture, "blend" | "advanced" | "tessellation") {
+                if matches!(fixture, "blend" | "advanced" | "tessellation" | "blocks") {
                     "240"
                 } else {
                     "60"
