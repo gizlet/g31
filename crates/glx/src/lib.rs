@@ -1,6 +1,9 @@
 //! GLX vendor ABI 1.0. A real X screen must pass DRI3 and Present discovery
 //! before this vendor can claim it. No process-global default X display.
 mod config;
+mod context;
+mod drawable;
+mod present;
 mod x11;
 #[cfg(test)]
 use g31_core as _;
@@ -44,7 +47,14 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
     // SAFETY: GLVND provides a borrowed NUL-terminated GLubyte string.
     match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
         b"glXGetClientString" => client_string as Proc,
-        name => config::proc(name),
+        name => {
+            let p = config::proc(name);
+            if !p.is_null() {
+                return p;
+            }
+            let p = drawable::proc(name);
+            if p.is_null() { context::proc(name) } else { p }
+        }
     }
 }
 extern "C" fn dispatch(_: *const u8) -> Proc {

@@ -1,0 +1,429 @@
+//! GLVND dispatch remains responsible for thread-to-vendor routing. Each
+//! direct context owns its local state, with a stable cross-display handle
+//! and a separate, server-assigned GLX protocol XID.
+use super::{
+    P, Proc,
+    config::{self, Config},
+    drawable::{self, Drawable, Xid},
+    x11::{Client, Screen, Visual, client, lock},
+};
+use std::{
+    cell::RefCell,
+    ffi::c_ulong,
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use x11rb::{
+    connection::Connection,
+    protocol::{glx, xproto},
+};
+
+const RGBA_TYPE: u32 = 0x8014;
+const INVALID_OPERATION: u32 = 0x502;
+const INVALID_VALUE: u32 = 0x501;
+const INVALID_ENUM: u32 = 0x500;
+const COLOR_BUFFER_BIT: u32 = 0x4000;
+
+#[derive(Default)]
+struct State {
+    color: [u8; 4],
+    error: u32,
+}
+
+impl State {
+    fn fail(&mut self, error: u32) {
+        if self.error == 0 {
+            self.error = error
+        }
+    }
+}
+
+pub struct Context {
+    owner: Weak<Client>,
+    screen: Arc<Screen>,
+    config_index: usize,
+    xid: u32,
+    bound: AtomicBool,
+    state: Mutex<State>,
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(client) = self.owner.upgrade()
+            && let Ok(req) = glx::destroy_context(&client.conn, self.xid)
+        {
+            let _ = req.check();
+        }
+    }
+}
+
+struct Current {
+    context: Arc<Context>,
+    draw: Arc<Mutex<Drawable>>,
+    read: Arc<Mutex<Drawable>>,
+}
+impl Drop for Current {
+    fn drop(&mut self) {
+        self.context.bound.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {static CURRENT:RefCell<Option<Current>>=const {RefCell::new(None)};}
+
+fn lookup(c: &Client, p: P) -> Option<Arc<Context>> {
+    lock(&c.contexts).get(&(p as usize)).cloned()
+}
+
+fn supported(cfg: &Config) -> bool {
+    cfg.get(config::RENDER).unwrap_or(0) & 1 == 1
+        && cfg.get(6) == Some(0)
+        && [8, 9, 10].iter().all(|k| cfg.get(*k) == Some(8))
+        && matches!(cfg.get(11), Some(0 | 8))
+        && [12, 13, 100_000]
+            .iter()
+            .all(|k| cfg.get(*k).unwrap_or(0) == 0)
+}
+
+fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool) -> Option<P> {
+    screen.render.as_ref()?;
+    let cfg = &screen.configs[i];
+    if !supported(cfg) {
+        return None;
+    }
+    let shared = if share.is_null() {
+        None
+    } else {
+        let parent = lookup(c, share)?;
+        if !Arc::ptr_eq(&parent.screen, &screen) {
+            return None;
+        }
+        Some(parent)
+    };
+    let share_id = shared.as_ref().map_or(0, |ctx| ctx.xid);
+    let xid = c.conn.generate_id().ok()?;
+    let mut map = lock(&c.contexts);
+    map.try_reserve(1).ok()?;
+    if legacy {
+        glx::create_context(
+            &c.conn,
+            xid,
+            cfg.visual,
+            screen.index as u32,
+            share_id,
+            true,
+        )
+    } else {
+        glx::create_new_context(
+            &c.conn,
+            xid,
+            cfg.id,
+            screen.index as u32,
+            RGBA_TYPE,
+            share_id,
+            true,
+        )
+    }
+    .ok()?
+    .check()
+    .ok()?;
+    let context = Arc::new(Context {
+        owner: Arc::downgrade(c),
+        screen,
+        config_index: i,
+        xid,
+        bound: AtomicBool::new(false),
+        state: Mutex::default(),
+    });
+    if !glx::is_direct(&c.conn, xid).ok()?.reply().ok()?.is_direct {
+        return None;
+    }
+    let key = Arc::as_ptr(&context) as usize;
+    map.insert(key, context);
+    Some(key as P)
+}
+
+extern "C" fn new_context(d: P, config: P, ty: i32, share: P, direct: i32) -> P {
+    if direct == 0 || ty as u32 != RGBA_TYPE {
+        return null_mut();
+    }
+    let Some(c) = client(d) else {
+        return null_mut();
+    };
+    let Some((screen, i)) = c.config(config) else {
+        return null_mut();
+    };
+    create(&c, screen, i, share, false).unwrap_or(null_mut())
+}
+
+unsafe extern "C" fn legacy_context(d: P, v: *const Visual, share: P, direct: i32) -> P {
+    if direct == 0 {
+        return null_mut();
+    }
+    // SAFETY: glXCreateContext borrows a live XVisualInfo.
+    let Some(v) = (unsafe { v.as_ref() }) else {
+        return null_mut();
+    };
+    let Some(c) = client(d) else {
+        return null_mut();
+    };
+    let Some(screen) = c.screen(v.screen) else {
+        return null_mut();
+    };
+    let Some(i) = screen
+        .configs
+        .iter()
+        .position(|cfg| supported(cfg) && cfg.visual != 0 && u64::from(cfg.visual) == v.visualid)
+    else {
+        return null_mut();
+    };
+    create(&c, screen, i, share, true).unwrap_or(null_mut())
+}
+
+extern "C" fn destroy(d: P, p: P) {
+    let Some(c) = client(d) else { return };
+    let old = lock(&c.contexts).remove(&(p as usize));
+    drop(old);
+}
+
+extern "C" fn is_direct(d: P, p: P) -> i32 {
+    let Some(c) = client(d) else { return 0 };
+    let Some(context) = lookup(&c, p) else {
+        return 0;
+    };
+    i32::from(
+        glx::is_direct(&c.conn, context.xid)
+            .ok()
+            .and_then(|q| q.reply().ok())
+            .is_some_and(|r| r.is_direct),
+    )
+}
+
+unsafe extern "C" fn query(d: P, p: P, key: i32, out: *mut i32) -> i32 {
+    if out.is_null() {
+        return 6;
+    }
+    let Some(c) = client(d) else { return 1 };
+    let Some(ctx) = lookup(&c, p) else { return 5 };
+    let Some(reply) = glx::query_context(&c.conn, ctx.xid)
+        .ok()
+        .and_then(|q| q.reply().ok())
+    else {
+        return 5;
+    };
+    let value = reply
+        .attribs
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find_map(|&[k, v]| (k == key as u32).then_some(v));
+    let Some(v) = value else { return 2 };
+    // SAFETY: caller supplies one writable GLX integer.
+    unsafe { out.write(v as i32) }
+    0
+}
+
+extern "C" fn copy(d: P, src: P, dst: P, mask: c_ulong) {
+    let Some(c) = client(d) else { return };
+    let (Some(src), Some(dst)) = (lookup(&c, src), lookup(&c, dst)) else {
+        return;
+    };
+    if !Arc::ptr_eq(&src.screen, &dst.screen) || dst.bound.load(Ordering::Acquire) {
+        return;
+    }
+    // Current contexts are direct. Only the locally maintained color group
+    // contains mutable GL attributes. Never ask the server to render.
+    if mask & c_ulong::from(COLOR_BUFFER_BIT) != 0 {
+        let color = lock(&src.state).color;
+        lock(&dst.state).color = color;
+    }
+}
+
+fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
+    if p.is_null() {
+        if draw != 0 || read != 0 {
+            return None;
+        }
+        CURRENT.with_borrow_mut(|slot| *slot = None);
+        return Some(());
+    }
+    let c = client(d)?;
+    let context = lookup(&c, p)?;
+    let target = |xid: Xid| {
+        drawable::lookup(
+            &c,
+            &context.screen,
+            &context.screen.configs[context.config_index],
+            xid.try_into().ok()?,
+        )
+    };
+    let back = target(draw)?;
+    let front = if read == draw {
+        back.clone()
+    } else {
+        target(read)?
+    };
+    CURRENT.with_borrow_mut(|slot| {
+        if let Some(current) = slot
+            && Arc::ptr_eq(&current.context, &context)
+        {
+            current.draw = back;
+            current.read = front;
+            return Some(());
+        }
+        if context.bound.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        *slot = Some(Current {
+            context,
+            draw: back,
+            read: front,
+        });
+        Some(())
+    })
+}
+
+extern "C" fn make_context_current(d: P, draw: Xid, read: Xid, p: P) -> i32 {
+    i32::from(bind(d, draw, read, p).is_some())
+}
+extern "C" fn make_current(d: P, draw: Xid, p: P) -> i32 {
+    make_context_current(d, draw, draw, p)
+}
+
+fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -> T) -> T {
+    CURRENT.with_borrow(|slot| {
+        let Some(cur) = slot else { return T::default() };
+        let Some(c) = cur.context.owner.upgrade() else {
+            return T::default();
+        };
+        f(&c, cur, &mut lock(&cur.context.state))
+    })
+}
+
+extern "C" fn swap(d: P, xid: Xid) {
+    let Some(c) = client(d) else { return };
+    with_current(|owner, current, state| {
+        if !Arc::ptr_eq(&c, owner) {
+            return state.fail(INVALID_OPERATION);
+        }
+        let mut target = lock(&current.draw);
+        if u64::from(target.xid) != xid || target.swap(&c).is_none() {
+            state.fail(INVALID_OPERATION)
+        }
+    })
+}
+
+extern "C" fn wait_gl() {
+    // Core clears are synchronous. Publish the X requests that observed
+    // their completion before a caller relies on the GL-to-X transition.
+    with_current(|c, _, state| {
+        if c.conn.flush().is_err() {
+            state.fail(INVALID_OPERATION)
+        }
+    })
+}
+extern "C" fn wait_x() {
+    with_current(|c, _, state| {
+        if xproto::get_input_focus(&c.conn)
+            .ok()
+            .and_then(|r| r.reply().ok())
+            .is_none()
+        {
+            state.fail(INVALID_OPERATION)
+        }
+    })
+}
+
+extern "C" fn use_font(font: Xid, first: i32, count: i32, _base: i32) {
+    with_current(|c, _, state| {
+        if first < 0 || count < 0 || first.checked_add(count).is_none() {
+            return state.fail(INVALID_VALUE);
+        }
+        if count == 0 {
+            return;
+        }
+        let Ok(id) = u32::try_from(font) else {
+            return state.fail(INVALID_VALUE);
+        };
+        if xproto::query_font(&c.conn, id)
+            .ok()
+            .and_then(|r| r.reply().ok())
+            .is_none()
+        {
+            return state.fail(INVALID_VALUE);
+        }
+        // Bitmap display lists require the compatibility frontend. Do not
+        // create bogus empty lists or send an indirect rendering request.
+        state.fail(INVALID_OPERATION)
+    })
+}
+
+extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
+    with_current(|_, _, s| {
+        s.color = [r, g, b, a].map(|v| (v.clamp(0., 1.) * 255.).round_ties_even() as u8)
+    })
+}
+extern "C" fn clear(mask: u32) {
+    with_current(|c, current, s| {
+        if mask & !(COLOR_BUFFER_BIT | 0x100 | 0x400) != 0 {
+            return s.fail(INVALID_VALUE);
+        }
+        if mask & COLOR_BUFFER_BIT != 0 && lock(&current.draw).clear(c, s.color).is_none() {
+            s.fail(INVALID_OPERATION)
+        }
+    })
+}
+unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
+    with_current(|c, current, s| {
+        if w < 0 || h < 0 {
+            return s.fail(INVALID_VALUE);
+        }
+        if format != 0x1908 || ty != 0x1401 {
+            return s.fail(INVALID_ENUM);
+        }
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut read = lock(&current.read);
+        if out.is_null() || w > u16::MAX as i32 || h > u16::MAX as i32 {
+            return s.fail(INVALID_OPERATION);
+        }
+        // SAFETY: checked positive dimensions within LP64 and exclusively
+        // writable packed RGBA8 output supplied by the GL caller.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.cast::<u8>(), w as usize * h as usize * 4)
+        };
+        if read
+            .read(c, [x as u32, y as u32, w as u32, h as u32], bytes)
+            .is_none()
+        {
+            s.fail(INVALID_OPERATION)
+        }
+    })
+}
+extern "C" fn error() -> u32 {
+    with_current(|_, _, s| std::mem::take(&mut s.error))
+}
+
+pub fn proc(name: &[u8]) -> Proc {
+    match name {
+        b"glXCopyContext" => copy as Proc,
+        b"glXCreateContext" => legacy_context as Proc,
+        b"glXCreateNewContext" => new_context as Proc,
+        b"glXDestroyContext" => destroy as Proc,
+        b"glXIsDirect" => is_direct as Proc,
+        b"glXMakeCurrent" => make_current as Proc,
+        b"glXMakeContextCurrent" => make_context_current as Proc,
+        b"glXQueryContext" => query as Proc,
+        b"glXSwapBuffers" => swap as Proc,
+        b"glXUseXFont" => use_font as Proc,
+        b"glXWaitGL" => wait_gl as Proc,
+        b"glXWaitX" => wait_x as Proc,
+        b"glClearColor" => clear_color as Proc,
+        b"glClear" => clear as Proc,
+        b"glGetError" => error as Proc,
+        b"glReadPixels" => read_pixels as Proc,
+        _ => null(),
+    }
+}

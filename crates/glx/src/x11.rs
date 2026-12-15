@@ -227,6 +227,8 @@ impl Screen {
 }
 
 pub struct Client {
+    pub contexts: Mutex<HashMap<usize, Arc<super::context::Context>>>,
+    pub drawables: Mutex<HashMap<u32, Arc<Mutex<super::drawable::Drawable>>>>,
     pub conn: XCBConnection,
     _extension: i32,
     screens: Mutex<HashMap<i32, Arc<Screen>>>,
@@ -308,6 +310,8 @@ pub fn client(dpy: P) -> Option<Arc<Client>> {
             let extension = (x.add)(dpy).as_ref()?.extension;
             (x.set_close)(dpy, extension, Some(closed));
             let client = Arc::new(Client {
+                contexts: Mutex::default(),
+                drawables: Mutex::default(),
                 conn,
                 _extension: extension,
                 screens: Mutex::default(),
