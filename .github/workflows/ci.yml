@@ -83,7 +83,7 @@ jobs:
         if: steps.checkout.outcome == 'failure' && steps.checkout.conclusion == 'success'
         env:
           PUSH_TREE: ${{ github.event.head_commit.tree_id }}
-        timeout-minutes: 12
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           # Never overlay any files left behind by a partial checkout.
@@ -91,8 +91,9 @@ jobs:
           leftover=$(find . -mindepth 1 -maxdepth 1 ! -name .git -print -quit)
           test -z "$leftover"
           stage=$(mktemp -d "$RUNNER_TEMP/g31-source.XXXXXXXX")
-          curl --fail --silent --show-error --connect-timeout 20 --max-time 150 \
-            --retry 3 --retry-all-errors --proto '=https' -o "$stage/source.gz" \
+          curl --fail --silent --show-error --connect-timeout 20 --max-time 360 \
+            --speed-limit 1024 --speed-time 60 --retry 2 --retry-all-errors \
+            --proto '=https' -o "$stage/source.gz" \
             "https://codeload.github.com/gizlet/g31/tar.gz/$GITHUB_SHA"
           gzip -dc "$stage/source.gz" > "$stage/source.tar"
           test "$(git get-tar-commit-id < "$stage/source.tar")" = "$GITHUB_SHA"
