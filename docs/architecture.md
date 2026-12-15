@@ -41,10 +41,11 @@ Implementation and test modules serve different parts of the pipeline.
    Publishing makes a buffer available for an application to lock. It does
    not prove that KMS selected it. Shader state is shared only when explicitly
    requested. A source edit cannot mutate code held by an earlier draw.
-5. [Vulkan](../crates/vulkan/src/lib.rs) implements a loader boundary and
-   internal command tracking. Normal enumeration exposes no physical
-   devices. An explicit diagnostic mode can select a real G31 render
-   node for limited compute testing. It reports API version zero.
+5. [Vulkan](../crates/vulkan/src/lib.rs) has one diagnostic queue and a
+   [limited native graphics path](vulkan.md). The vertex and fragment
+   SPIR-V modules are lowered directly to graphics SSA and Bifrost clauses.
+   Normal enumeration exposes no physical devices. The opt-in diagnostic
+   device reports API version zero.
 
 ## Integration status
 

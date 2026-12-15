@@ -78,9 +78,13 @@ jobs:
         run: |
           test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = aarch64
-          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! command -v pkg-config || ! dpkg-query -W libc6-dev libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth; then
+          packages=(gcc libc6-dev binutils xz-utils pkg-config libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth)
+          if [ "$GITHUB_JOB" = package ]; then
+            packages+=(mesa-vulkan-drivers vulkan-validationlayers)
+          fi
+          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! command -v pkg-config || ! dpkg-query -W "${packages[@]}"; then
             sudo apt-get -o Acquire::Retries=3 update -q
-            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc libc6-dev binutils xz-utils pkg-config libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"
           fi
       - &rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -111,8 +115,10 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
-      - name: Verify Vulkan descriptor capture through the system loader
+      - name: Check Vulkan dispatch, transfers and draws at the core ABI boundary
         run: cargo test --offline --locked -p g31-vulkan loader_vk04_submit -- --ignored
+      - name: Check both Vulkan draw paths with Lavapipe and Khronos validation
+        run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity
         run: |

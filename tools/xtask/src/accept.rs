@@ -5,6 +5,73 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
+/// A separate CPU implementation checks the validity and expected pixels of
+/// the Vulkan workload. No output from this process enters board evidence.
+pub fn reference() -> Result<()> {
+    ensure!(
+        build::native(),
+        "the Vulkan reference requires Linux AArch64"
+    );
+    let manifest = if let Some(file) = std::env::var_os("G31_REFERENCE_LVP") {
+        std::path::PathBuf::from(file)
+    } else {
+        let mut found = Vec::new();
+        for e in fs::read_dir("/usr/share/vulkan/icd.d")? {
+            let e = e?;
+            if e.file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("lvp_icd.") && s.ends_with(".json"))
+            {
+                found.push(e.path());
+            }
+        }
+        ensure!(
+            found.len() == 1,
+            "set G31_REFERENCE_LVP to exactly one Lavapipe manifest"
+        );
+        found.remove(0)
+    };
+    let manifest = manifest.canonicalize()?;
+    ensure!(
+        manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
+        "expected a Lavapipe manifest"
+    );
+    let result = Command::new("timeout")
+        .args([
+            "120",
+            "cargo",
+            "test",
+            "--locked",
+            "--offline",
+            "-p",
+            "g31-vulkan",
+            "device::tests::draw::reference::software_draw_reference",
+            "--",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("G31_REFERENCE_LVP", manifest)
+        .env_remove("G31_REFERENCE_CHILD")
+        .env_remove("G31_DIAGNOSTIC")
+        .env_remove("G31_RENDER_NODE")
+        .output()
+        .context("starting Vulkan CPU reference")?;
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    eprint!("{diagnostics}");
+    eprint!("{}", String::from_utf8_lossy(&result.stdout));
+    ensure!(
+        result.status.success()
+            && ["dynamic=false", "dynamic=true"]
+                .into_iter()
+                .all(|mode| diagnostics
+                    .lines()
+                    .any(|s| s.contains(mode) && s.ends_with("draw and pixel checks passed"))),
+        "Vulkan validation and pixel checks did not finish in both rendering modes"
+    );
+    Ok(())
+}
+
 fn loaders() -> Result<()> {
     package::sdk::probe()?;
     package::probe_egl()?;
@@ -89,6 +156,9 @@ pub fn assess(command: &str) -> Result<Value> {
     if current && command != "bench" {
         if build::native() {
             failed |= !step(&mut steps, "system loaders", loaders);
+            if std::env::var_os("G31_REFERENCE_LVP").is_some() {
+                failed |= !step(&mut steps, "Vulkan CPU reference", reference);
+            }
         } else {
             incomplete = true;
             steps.push(json!({"name":"system loaders","status":"incomplete","reason":"requires Linux AArch64"}));

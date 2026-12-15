@@ -62,6 +62,16 @@ two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
 
+For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
+loads the driver through a test recorder and checks the same draw workload
+with a separate CPU implementation. The latter requires Lavapipe and the
+Khronos validation layer on the test host.
+
+```console
+cargo test --locked --offline -p g31-vulkan loader_vk04_submit -- --ignored
+cargo xtask probe-vk-reference
+```
+
 ## Code and measurements
 
 - [Architecture and packaging](docs/architecture.md) covers ownership,
