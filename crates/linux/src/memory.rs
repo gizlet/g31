@@ -353,6 +353,9 @@ impl Buffer {
     pub fn is_heap(&self) -> bool {
         self.0.flags & HEAP != 0
     }
+    pub(super) fn transfer_data(&self) -> bool {
+        self.0.flags & (HEAP | NOEXEC) == NOEXEC && !self.image_failed()
+    }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
     }

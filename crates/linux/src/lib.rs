@@ -1,5 +1,6 @@
 //! Panfrost job manager interface for Linux AArch64. Each opened render node
 //! owns a distinct handle space and GPU virtual address space.
+mod blit;
 mod compute;
 pub mod kms;
 mod memory;
@@ -9,6 +10,7 @@ mod tiled;
 mod timing;
 mod triangle;
 mod uapi;
+pub use blit::BufferTransfer;
 pub use g31_bifrost::raster::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};
 pub use g31_bifrost::texture::{Filter, Sampler, Wrap};
 pub use g31_bifrost::triangle::Triangle;

@@ -228,6 +228,7 @@ struct Pending {
     fence: Fence,
     deps: Vec<Fence>,
     buffers: Vec<Buffer>,
+    transfer: Option<(crate::ImageWrite, Option<crate::ImageRead>)>,
     file: Option<OwnedFd>,
     observed: Status,
     export_attempts: u8,
@@ -289,6 +290,15 @@ impl Pending {
         let result = combine(self.deps.iter().map(Fence::status).chain([self.observed]));
         if result == Status::Active {
             return false;
+        }
+        // Release each transfer's image leases before waking the client.
+        // The next queue item may immediately reuse either BO. A failed
+        // write must remain invalid, even if its client fence was dropped.
+        if let Some((write, _read)) = self.transfer.take()
+            && result == Status::Success
+            && self.fence.status() == Status::Active
+        {
+            write.complete();
         }
         self.fence.finish(result);
         true
@@ -500,6 +510,7 @@ impl Device {
             fence: fence.clone(),
             deps: vec![],
             buffers: vec![],
+            transfer: None,
             file: Some(fd.try_clone_to_owned()?),
             observed: Status::Active,
             export_attempts: 0,
@@ -516,6 +527,38 @@ impl Device {
         bos: &[&Buffer],
         inputs: &[&Fence],
         stage: Stage,
+    ) -> io::Result<Fence> {
+        self.submit_inner(chain, bos, inputs, stage, None)
+    }
+
+    pub(super) fn submit_transfer(
+        &self,
+        chain: &CheckedChain<'_>,
+        job: &Buffer,
+        code: &Buffer,
+        dst: &Buffer,
+        src: Option<&Buffer>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        // The same BO can be both source and destination for a disjoint
+        // copy. Its exclusive lease and its handle must appear only once.
+        let bos = [job, code, dst, src.unwrap_or(dst)];
+        self.submit_inner(
+            chain,
+            &bos[..3 + usize::from(src.is_some())],
+            inputs,
+            Stage::VertexTiler,
+            Some((dst, src)),
+        )
+    }
+
+    fn submit_inner(
+        &self,
+        chain: &CheckedChain<'_>,
+        bos: &[&Buffer],
+        inputs: &[&Fence],
+        stage: Stage,
+        transfer: Option<(&Buffer, Option<&Buffer>)>,
     ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
@@ -550,6 +593,7 @@ impl Device {
             fence: fence.clone(),
             deps: inputs.iter().map(|d| (*d).clone()).collect(),
             buffers,
+            transfer: None,
             file: None,
             observed: Status::Active,
             export_attempts: 0,
@@ -585,8 +629,18 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        if let Some((dst, src)) = transfer {
+            let read = src.map(Buffer::image_read).transpose()?;
+            pending.transfer = Some((dst.begin_image_write(None)?, read));
+        }
         memory::memory_barrier();
-        drm::SUBMIT.call(&self.0.fd, &mut req)?;
+        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+            // The ioctl did not accept a job. No write can be pending.
+            if let Some((write, _read)) = pending.transfer.take() {
+                write.complete();
+            }
+            return Err(error);
+        }
         drop(locks);
         drop(reserve);
         pending.file = fence.export().ok();
@@ -747,6 +801,7 @@ mod faults {
             fence,
             deps,
             buffers: vec![Buffer::retirement_fixture(device)],
+            transfer: None,
             file: None,
             observed: Status::Active,
             export_attempts: 0,
@@ -772,6 +827,47 @@ mod faults {
         });
         *device.0.progress.lock().unwrap() = Some(service.clone());
         (service, receiver)
+    }
+
+    #[test]
+    fn transfer_retirement_owns_storage_and_publishes_before_fence_success() {
+        for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
+            let d = fixture();
+            let mut job = pending(&d, vec![]);
+            let dst = job.buffers[0].clone();
+            let upload = Buffer::retirement_fixture(&d);
+            let lifetime = Arc::downgrade(&upload.0);
+            job.transfer = Some((
+                dst.begin_image_write(None).unwrap(),
+                Some(upload.image_read().unwrap()),
+            ));
+            job.buffers.push(upload);
+            assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
+            assert!(lifetime.upgrade().is_some());
+            assert!(dst.image_read().is_err());
+            assert!(job.buffers[1].begin_image_write(None).is_err());
+            assert!(job.advance_with(export, |_| Ok(result), ready));
+            assert_eq!(job.fence.status(), result);
+            assert_eq!(dst.image_read().is_ok(), result == Status::Success);
+            assert_eq!(dst.image_failed(), result != Status::Success);
+            job.buffers[1].begin_image_write(None).unwrap().complete();
+            drop(job);
+            assert!(lifetime.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn early_device_loss_cannot_republish_an_uncertain_transfer() {
+        let d = fixture();
+        let mut job = pending(&d, vec![]);
+        let dst = job.buffers[0].clone();
+        job.transfer = Some((dst.begin_image_write(None).unwrap(), None));
+        d.0.lost.store(true, Ordering::Release);
+        assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
+        assert_eq!(job.fence.status(), Status::Failed(libc::ENODEV));
+        assert!(dst.image_read().is_err());
+        assert!(job.advance_with(export, |_| Ok(Status::Success), ready));
+        assert!(dst.image_failed());
     }
 
     #[test]
