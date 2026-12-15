@@ -80,6 +80,88 @@ fn configure(plan: &mut Plan<'_>, depth: bool) {
 }
 
 #[test]
+fn external_spirv_vertices_follow_layer_restores_but_do_not_inherit_their_coverage() {
+    let words = |src: &[u8]| {
+        src.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan-named.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan-named.frag.spv"
+    ));
+    let program = g31_compiler::graphics::link_spirv(&vs, "draw", &fs, "paint").unwrap();
+    crate::triangle::vertices::validate_shader(&program).unwrap();
+    let copy = sampled::program().unwrap();
+    let maps = mappings(4);
+    let vertex = mapping(6, 168);
+    for keep in [true, false] {
+        let mut draws = if keep {
+            sampled::quad(&copy).repeat(4)
+        } else {
+            vec![]
+        };
+        let base = draws.len();
+        draws.extend(
+            [BatchDraw {
+                program: &program,
+                triangle: INPUT,
+                uniforms: &[],
+            }; 2],
+        );
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.mode = SampleMode::Layered4;
+        plan.output_offset = OFFSET;
+        if keep {
+            configure(&mut plan, false);
+        }
+        plan.stream = Some(Stream::with_mode(vertex, maps[4], 60, 20, 6, keep, plan.mode).unwrap());
+        for (mask, alpha) in [(0, false), (5, true), (15, false)] {
+            plan.states[base..].fill(RasterState {
+                sample_mask: mask,
+                alpha_to_coverage: alpha,
+                ..Default::default()
+            });
+            let mut image = plan.encode(BASE, 0x809).unwrap();
+            let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+            let vt = space.check(&vt).unwrap();
+            let fs = space.check(&fs).unwrap();
+            assert!(vt.handles().contains(&6));
+            assert!(!fs.handles().contains(&6));
+            for handle in [8, 10, 11, 12, 13] {
+                assert_eq!(vt.handles().contains(&handle), keep);
+                assert_eq!(fs.handles().contains(&handle), keep);
+            }
+            for (i, g) in image.draws.iter().enumerate() {
+                let expected = if i < base { 1 << (i / 2) } else { mask };
+                assert_eq!(word(g, 544) & 0x7ffff, 0x10000 | u32::from(expected));
+                assert_eq!((word(g, 548) >> 17) & 1, u32::from(alpha && i >= base));
+                if i >= base {
+                    let position = (ptr(g, 768) & !63) + u64::from(word(g, 836));
+                    assert_eq!(position, vertex.gpu_va + 60 + 60 * (i - base) as u64);
+                    assert_eq!(word(g, 776), 20);
+                }
+            }
+            for (job, field, bit) in [
+                (base, 768, 64),
+                (base + 1, 836, 4),
+                (base, 544, 2),
+                (base + 1, 550, 2),
+            ] {
+                image.draws[job][field] ^= bit;
+                assert!(!valid(&plan, &image, maps));
+                image.draws[job][field] ^= bit;
+            }
+        }
+    }
+}
+
+#[test]
 fn four_masked_views_feed_either_native_resolve_or_layered_store() {
     let copy = sampled::program().unwrap();
     let draws = sampled::quad(&copy).repeat(4);

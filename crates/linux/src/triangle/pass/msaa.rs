@@ -6,7 +6,9 @@ use super::{
     SampleMode, SampledImage, Sampler, copy_shader, footprint, invalid, quad, restore_shader,
     stream::attachment_offset,
 };
-use std::io;
+use crate::{submit::RenderWrite, triangle::vertices::External};
+use g31_execution::Mapping;
+use std::{io, sync::Arc};
 
 const LAYERS: u32 = 4;
 const RESTORE_DRAWS: usize = 2 * LAYERS as usize;
@@ -38,7 +40,7 @@ fn checked(device: &Device, dst: ColorAttachment<'_>, offset: u32) -> io::Result
     layer_offsets(dst.size, dst.stride, offset, dst.buffer.size())
 }
 
-pub(super) fn validate(
+pub(in crate::triangle) fn validate(
     device: &Device,
     dst: ColorAttachment<'_>,
     offset: u32,
@@ -111,9 +113,10 @@ fn snapshot(
     offset: u32,
     depth: bool,
     inputs: &[&Fence],
+    pin: Option<Arc<RenderWrite>>,
 ) -> io::Result<(Views, Fence)> {
     let bytes = storage_bytes(src.size, src.stride)?;
-    let (copy, ready) = device.snapshot_writeback(src.buffer, offset, bytes, inputs)?;
+    let (copy, ready) = device.snapshot_writeback(src.buffer, offset, bytes, inputs, pin)?;
     // Each view retains the same backing BO. Nothing maps or rewrites it
     // between JS1's raw copy and the texture fetches in the next pass.
     Ok((
@@ -164,7 +167,7 @@ fn append<'a>(
     clippy::too_many_arguments,
     reason = "Matches render_pass_streamed_msaa4"
 )]
-pub(super) fn submit(
+pub(in crate::triangle) fn submit(
     device: &Device,
     dst: ColorAttachment<'_>,
     offset: u32,
@@ -173,7 +176,13 @@ pub(super) fn submit(
     depth: Option<DepthStencil<'_>>,
     restore: bool,
     inputs: &[&Fence],
+    external: Option<External<'_>>,
 ) -> io::Result<Fence> {
+    let pin = if matches!(load, ColorLoad::Keep) {
+        external.as_ref().and_then(|e| e.writer.clone())
+    } else {
+        None
+    };
     let draw = |load, batch: &[RenderOp<'_>], deps: &[&Fence]| {
         device.render_pass_inner(
             dst,
@@ -182,7 +191,7 @@ pub(super) fn submit(
             batch,
             depth,
             deps,
-            None,
+            external,
             SampleMode::Layered4,
         )
     };
@@ -199,7 +208,7 @@ pub(super) fn submit(
     let color_wait;
     let depth_wait;
     if matches!(load, ColorLoad::Keep) {
-        color = snapshot(device, dst, offset, false, deps)?;
+        color = snapshot(device, dst, offset, false, deps, pin)?;
         append(&mut combined, dst, &color.0, false)?;
         load = ColorLoad::Clear([0; 4]);
         color_wait = [&color.1];
@@ -213,13 +222,36 @@ pub(super) fn submit(
             stride: d.stride,
             bgra: false,
         };
-        zs = snapshot(device, raw, 0, true, deps)?;
+        zs = snapshot(device, raw, 0, true, deps, None)?;
         append(&mut combined, dst, &zs.0, true)?;
         depth_wait = [&zs.1];
         deps = &depth_wait;
     }
     combined.extend_from_slice(ops);
     draw(load, &combined, deps)
+}
+
+// Return true only when one live BO backs both disjoint subresources.
+// In that case sampling must use a private snapshot of the four layers.
+fn resolve_alias(
+    (src, from, n): (Mapping, u32, u32),
+    (dst, to, m): (Mapping, u32, u32),
+) -> io::Result<bool> {
+    let end = u64::from(from) + u64::from(n);
+    let stop = u64::from(to) + u64::from(m);
+    if src.file != dst.file || end > src.size || stop > dst.size || n == 0 || m == 0 {
+        return Err(invalid("invalid resolve ranges"));
+    }
+    if src.handle != dst.handle {
+        if src.reservation == dst.reservation {
+            return Err(invalid("ambiguous resolve alias"));
+        }
+        return Ok(false);
+    }
+    if src != dst || u64::from(from) < stop && u64::from(to) < end {
+        return Err(invalid("overlapping or stale resolve images"));
+    }
+    Ok(true)
 }
 
 impl Device {
@@ -255,6 +287,29 @@ impl Device {
             dst_offset,
             inputs,
             SampleMode::Resolve4,
+            false,
+        )
+    }
+
+    /// Resolve a complete four-plane image, reserving both resources
+    /// through retirement. Formats and dimensions must match. Disjoint
+    /// suballocations of one BO take a single exclusive reservation.
+    pub fn resolve_msaa4_owned(
+        &self,
+        src: ColorAttachment<'_>,
+        src_offset: u64,
+        dst: ColorAttachment<'_>,
+        dst_offset: u64,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.store_msaa4(
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            inputs,
+            SampleMode::Resolve4,
+            true,
         )
     }
 
@@ -275,9 +330,14 @@ impl Device {
             dst_offset,
             inputs,
             SampleMode::Layered4,
+            false,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The caller either owns both leases or requests retirement-owned resources"
+    )]
     fn store_msaa4(
         &self,
         src: ColorAttachment<'_>,
@@ -286,11 +346,13 @@ impl Device {
         dst_offset: u64,
         inputs: &[&Fence],
         mode: SampleMode,
+        owned: bool,
     ) -> io::Result<Fence> {
         let src_offset = attachment_offset(src_offset)?;
         let dst_offset = attachment_offset(dst_offset)?;
         if src.size != dst.size
-            || src.buffer.handle() == dst.buffer.handle()
+            || owned && src.bgra != dst.bgra
+            || !owned && src.buffer.handle() == dst.buffer.handle()
             || !dst.buffer.transfer_data()
         {
             return Err(invalid("invalid four-sample transfer target"));
@@ -300,17 +362,55 @@ impl Device {
         } else {
             checked(self, dst, dst_offset)?;
         }
-        let source = views(self, src, src_offset, false)?;
+        checked(self, src, src_offset)?;
+        let mut alias = false;
+        let external = if owned {
+            alias = resolve_alias(
+                (
+                    src.buffer.mapping(),
+                    src_offset,
+                    storage_bytes(src.size, src.stride)?,
+                ),
+                (
+                    dst.buffer.mapping(),
+                    dst_offset,
+                    footprint(dst.size, dst.stride)?,
+                ),
+            )?;
+            Some(External {
+                input: None,
+                read: if alias {
+                    None
+                } else {
+                    Some(src.buffer.image_read()?)
+                },
+                writer: Some(RenderWrite::reserve(dst.buffer)?),
+            })
+        } else {
+            None
+        };
+        let copied;
+        let wait;
+        let source;
+        let (views, deps) = if alias {
+            let pin = external.as_ref().and_then(|e| e.writer.clone());
+            copied = snapshot(self, src, src_offset, false, inputs, pin)?;
+            wait = [&copied.1];
+            (&copied.0, &wait[..])
+        } else {
+            source = views(self, src, src_offset, false)?;
+            (&source, inputs)
+        };
         let mut draws = Vec::new();
-        append(&mut draws, dst, &source, false)?;
+        append(&mut draws, dst, views, false)?;
         self.render_pass_inner(
             dst,
             dst_offset,
             ColorLoad::Clear([0; 4]),
             &draws,
             None,
-            inputs,
-            None,
+            deps,
+            external,
             mode,
         )
     }
@@ -319,6 +419,56 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disjoint_resolve_checks_full_four_sample_span_and_live_generation() {
+        let src = Mapping {
+            file: 1,
+            gpu_va: 0x02000000,
+            handle: 1,
+            generation: 7,
+            size: 8192,
+            reservation: 7,
+            bda: false,
+        };
+        let dst = Mapping {
+            gpu_va: 0x03000000,
+            handle: 2,
+            generation: 8,
+            reservation: 8,
+            ..src
+        };
+        let all = (src, 1024, 4096);
+        assert!(!resolve_alias(all, (dst, 1024, 1024)).unwrap());
+        assert!(resolve_alias(all, (src, 0, 1024)).unwrap());
+        assert!(resolve_alias(all, (src, 5120, 1024)).unwrap());
+        for output in [
+            (src, 64, 1024),
+            (src, 5056, 1024),
+            (src, 4096, 1024),
+            (src, 8192, 1),
+            (
+                Mapping {
+                    generation: 9,
+                    ..src
+                },
+                5120,
+                1024,
+            ),
+            (
+                Mapping {
+                    reservation: src.reservation,
+                    ..dst
+                },
+                0,
+                1024,
+            ),
+            (Mapping { file: 2, ..dst }, 0, 1024),
+        ] {
+            assert!(resolve_alias(all, output).is_err());
+        }
+        assert!(resolve_alias((src, 4160, 4096), (dst, 0, 1024)).is_err());
+    }
 
     #[test]
     fn padded_layers_cover_exactly_the_checked_subrange() {

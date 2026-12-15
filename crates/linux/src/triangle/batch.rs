@@ -482,9 +482,9 @@ impl Device {
         };
         all.extend([&fragment, dst]);
         all.extend(depth);
-        let usage = external
-            .as_mut()
-            .map_or(ImageUse::None, |p| ImageUse::Target(&mut p.writer));
+        let usage = external.as_mut().map_or(ImageUse::None, |p| {
+            ImageUse::Target(&mut p.writer, p.read.take())
+        });
         let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
         Ok(super::Submitted {
             geometry,

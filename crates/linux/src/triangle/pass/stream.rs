@@ -191,7 +191,7 @@ impl Device {
             inputs,
             |prev| prev.wait(Duration::from_secs(5)),
             |load, batch, keep_zs, deps| {
-                super::msaa::submit(self, dst, offset, load, batch, depth, keep_zs, deps)
+                super::msaa::submit(self, dst, offset, load, batch, depth, keep_zs, deps, None)
             },
         )
     }

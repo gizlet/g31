@@ -1,16 +1,17 @@
 //! JS1 compute transfers. The GPU reads both storage operands directly.
 //! vkCmdUpdateBuffer alone needs a private, immutable upload snapshot.
+use crate::submit::RenderWrite;
 use crate::{Buffer, Device, Fence, MemoryKind, invalid};
 use g31_bifrost::{
     COMPUTE_BYTES, JobHeader, JobType,
     blit::{Blit, CODE_BYTES, Source},
 };
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
-use std::io;
+use std::{io, sync::Arc};
 
 enum Access {
     Transfer,
-    RenderSnapshot,
+    RenderSnapshot(Option<Arc<RenderWrite>>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,6 +188,7 @@ impl Device {
         offset: u32,
         bytes: u32,
         deps: &[&Fence],
+        pin: Option<Arc<RenderWrite>>,
     ) -> io::Result<(Buffer, Fence)> {
         let target = self.allocate(bytes, MemoryKind::Data)?;
         let copied = self.blit(
@@ -198,7 +200,7 @@ impl Device {
             0,
             u64::from(bytes),
             deps,
-            Access::RenderSnapshot,
+            Access::RenderSnapshot(pin),
         )?;
         Ok((target, copied))
     }
@@ -254,7 +256,7 @@ impl Device {
         let source = src.map(|(b, _)| b).filter(|b| b.handle() != dst.handle());
         match access {
             Access::Transfer => self.submit_transfer(&checked, &job, &code, dst, source, deps),
-            Access::RenderSnapshot => {
+            Access::RenderSnapshot(pin) => {
                 // The source already belongs to this render pass, so taking a
                 // new image_read here would conflict with its own writer.
                 let src = source.ok_or(invalid("missing render snapshot source"))?;
@@ -263,7 +265,7 @@ impl Device {
                     &[&job, &code, dst, src],
                     deps,
                     crate::Stage::VertexTiler,
-                    crate::submit::ImageUse::Transfer(dst, None),
+                    crate::submit::ImageUse::Snapshot(dst, pin),
                 )
             }
         }

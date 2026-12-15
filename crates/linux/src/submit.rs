@@ -10,7 +10,7 @@ use std::{
     },
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -223,17 +223,45 @@ impl Drop for Permit {
     }
 }
 
+// JS1 may already be reading an exclusive destination for a Keep load
+// when later submission fails. Retain the lease on both jobs so that a
+// rejected JS0 does not expose mutable storage to that unfinished copy.
+pub(super) struct RenderWrite {
+    guard: Option<crate::ImageWrite>,
+    failed: AtomicBool,
+}
+impl RenderWrite {
+    pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            guard: Some(dst.begin_image_write(None)?),
+            failed: AtomicBool::new(false),
+        }))
+    }
+}
+impl Drop for RenderWrite {
+    fn drop(&mut self) {
+        if !*self.failed.get_mut()
+            && let Some(write) = self.guard.take()
+        {
+            write.complete();
+        }
+    }
+}
+
 pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Vertex(&'a Buffer),
-    Target(&'a mut Option<crate::ImageWrite>),
+    Target(&'a mut Option<Arc<RenderWrite>>, Option<crate::ImageRead>),
+    Snapshot(&'a Buffer, Option<Arc<RenderWrite>>),
 }
 
 #[derive(Default)]
 struct Leases {
     _read: Option<crate::ImageRead>,
     write: Option<crate::ImageWrite>,
+    target: Option<Arc<RenderWrite>>,
+    _snapshot: Option<Arc<RenderWrite>>,
 }
 
 impl ImageUse<'_> {
@@ -246,12 +274,19 @@ impl ImageUse<'_> {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
             }
-            Self::Target(reservation) => {
-                leases.write = Some(
-                    reservation
-                        .take()
-                        .ok_or(invalid("missing image reservation"))?,
-                );
+            Self::Target(reservation, read) => {
+                leases._read = read;
+                let target = reservation
+                    .take()
+                    .ok_or(invalid("missing image reservation"))?;
+                // Until retirement reports success (or an ioctl rejects
+                // the job), dropping an admitted writer fails closed.
+                target.failed.store(true, Ordering::Release);
+                leases.target = Some(target);
+            }
+            Self::Snapshot(dst, pin) => {
+                leases.write = Some(dst.begin_image_write(None)?);
+                leases._snapshot = pin;
             }
         }
         Ok(leases)
@@ -260,6 +295,9 @@ impl ImageUse<'_> {
 
 impl Leases {
     fn release(self, valid: bool) {
+        if valid && let Some(target) = &self.target {
+            target.failed.store(false, Ordering::Release);
+        }
         if valid && let Some(write) = self.write {
             write.complete();
         }
@@ -954,11 +992,11 @@ mod faults {
             let mut vt = pending(&d, vec![]);
             let mut fs = pending(&d, vec![vt.fence.clone()]);
             let target = fs.buffers[0].clone();
-            let mut reservation = Some(target.begin_image_write(None).unwrap());
+            let mut reservation = Some(RenderWrite::reserve(&target).unwrap());
             vt.leases = ImageUse::Vertex(&vt.buffers[0]).reserve().unwrap();
-            fs.leases = ImageUse::Target(&mut reservation).reserve().unwrap();
+            fs.leases = ImageUse::Target(&mut reservation, None).reserve().unwrap();
             assert!(reservation.is_none());
-            assert!(ImageUse::Target(&mut reservation).reserve().is_err());
+            assert!(ImageUse::Target(&mut reservation, None).reserve().is_err());
             assert!(!fs.advance_with(export, |_| Ok(Status::Success), ready));
             assert!(vt.buffers[0].begin_image_write(None).is_err());
             assert!(target.image_read().is_err());
@@ -968,6 +1006,61 @@ mod faults {
             assert!(fs.advance_with(export, |_| unreachable!(), ready));
             assert_eq!(fs.fence.status(), result);
             assert_eq!(target.image_failed(), result != Status::Success);
+        }
+    }
+
+    #[test]
+    fn resolve_keeps_source_readable_and_destination_exclusive_until_fragment_retirement() {
+        for status in [Status::Success, Status::Failed(libc::EIO)] {
+            let d = fixture();
+            let mut vt = pending(&d, vec![]);
+            let mut fs = pending(&d, vec![vt.fence.clone()]);
+            let src = vt.buffers[0].clone();
+            let dst = fs.buffers[0].clone();
+            let mut write = Some(RenderWrite::reserve(&dst).unwrap());
+            fs.leases = ImageUse::Target(&mut write, Some(src.image_read().unwrap()))
+                .reserve()
+                .unwrap();
+            fs.buffers.push(src.clone());
+            assert!(vt.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(src.image_read().is_ok());
+            assert!(src.begin_image_write(None).is_err());
+            assert!(dst.image_read().is_err());
+            assert!(!fs.advance_with(export, |_| Ok(Status::Active), ready));
+            assert!(src.begin_image_write(None).is_err());
+            assert!(fs.advance_with(export, |_| Ok(status), ready));
+            assert_eq!(fs.fence.status(), status);
+            assert_eq!(dst.image_failed(), status != Status::Success);
+            src.begin_image_write(None).unwrap().complete();
+        }
+    }
+
+    #[test]
+    fn aliased_snapshot_keeps_one_exclusive_reservation_on_later_rejection_or_failure() {
+        for accepted in [false, true] {
+            let d = fixture();
+            let mut copy = pending(&d, vec![]);
+            let mut draw = pending(&d, vec![copy.fence.clone()]);
+            let dst = draw.buffers[0].clone();
+            let mut write = Some(RenderWrite::reserve(&dst).unwrap());
+            copy.leases = ImageUse::Snapshot(&copy.buffers[0], write.clone())
+                .reserve()
+                .unwrap();
+            copy.buffers.push(dst.clone());
+            if accepted {
+                draw.leases = ImageUse::Target(&mut write, None).reserve().unwrap();
+            }
+            drop(write);
+            assert!(dst.image_read().is_err());
+            assert!(dst.begin_image_write(None).is_err());
+            assert!(copy.advance_with(export, |_| Ok(Status::Success), ready));
+            if accepted {
+                assert!(dst.image_read().is_err());
+                assert!(draw.advance_with(export, |_| Ok(Status::Failed(libc::EIO)), ready));
+                assert!(dst.image_failed());
+            } else {
+                assert!(dst.image_read().is_ok());
+            }
         }
     }
 

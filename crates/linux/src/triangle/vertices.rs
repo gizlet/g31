@@ -1,11 +1,15 @@
 //! A non-indexed triangle list sourced from one live RG32F vertex BO.
 //! Each JS1 record points at its own three strided elements. JS0 only
 //! consumes the GPU-produced positions and interpolators.
-use super::{Buffer, Device, Fence, GEOMETRY_BYTES, Mapping, Program, Triangle, invalid, ptr};
-use crate::{
-    BatchDraw, ColorAttachment, ColorLoad, ImageWrite, MAX_BATCH_DRAWS, RasterDraw, RenderOp,
+use super::{
+    Buffer, Device, Fence, GEOMETRY_BYTES, Mapping, Program, SampleMode, Triangle, invalid,
+    pass::msaa, ptr,
 };
-use std::io;
+use crate::{
+    BatchDraw, ColorAttachment, ColorLoad, ImageRead, MAX_BATCH_DRAWS, RasterDraw, RasterState,
+    RenderOp, submit::RenderWrite,
+};
+use std::{io, sync::Arc};
 
 #[derive(Clone, Copy)]
 pub struct VertexBatch<'a> {
@@ -53,6 +57,7 @@ pub(super) struct Fetch {
 }
 
 impl Stream {
+    #[cfg(test)]
     pub fn new(
         mapping: Mapping,
         target: Mapping,
@@ -61,9 +66,33 @@ impl Stream {
         count: u32,
         keep: bool,
     ) -> io::Result<Self> {
-        let first = if keep { 2 } else { 0 };
+        Self::with_mode(
+            mapping,
+            target,
+            offset,
+            stride,
+            count,
+            keep,
+            SampleMode::Single,
+        )
+    }
+    pub fn with_mode(
+        mapping: Mapping,
+        target: Mapping,
+        offset: u64,
+        stride: u32,
+        count: u32,
+        keep: bool,
+        mode: SampleMode,
+    ) -> io::Result<Self> {
+        let first = if keep {
+            2 * mode.color_planes() as usize
+        } else {
+            0
+        };
         if mapping.file != target.file
             || mapping.handle == target.handle
+            || mapping.reservation == target.reservation
             || !mapping.gpu_va.is_multiple_of(64)
             || !offset.is_multiple_of(4)
             || !stride.is_multiple_of(4)
@@ -147,15 +176,8 @@ impl Fetch {
 // transfers the guard to the kernel submission's retirement record.
 pub(super) struct External<'a> {
     pub input: Option<(&'a Buffer, Stream)>,
-    pub writer: Option<ImageWrite>,
-}
-
-impl Drop for External<'_> {
-    fn drop(&mut self) {
-        if let Some(write) = self.writer.take() {
-            write.complete();
-        }
-    }
+    pub writer: Option<Arc<RenderWrite>>,
+    pub read: Option<ImageRead>,
 }
 
 impl Device {
@@ -170,6 +192,63 @@ impl Device {
         vertices: Option<VertexBatch<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_stream_at(
+            dst,
+            offset,
+            clear,
+            vertices,
+            inputs,
+            SampleMode::Single,
+            RasterState::default(),
+        )
+    }
+
+    /// Render a GPU-resident triangle list to four separate sample planes.
+    /// The initial clear or full sample restore is independent of draw
+    /// coverage. JS1 retires the VBO, JS0 the exclusive destination lease.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Draw coverage extends render_vertices_at"
+    )]
+    pub fn render_vertices_msaa4_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        vertices: Option<VertexBatch<'_>>,
+        sample_mask: u16,
+        alpha_to_coverage: bool,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.render_stream_at(
+            dst,
+            offset,
+            clear,
+            vertices,
+            inputs,
+            SampleMode::Layered4,
+            RasterState {
+                sample_mask: sample_mask & 15,
+                alpha_to_coverage,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared single and layered draw validation"
+    )]
+    fn render_stream_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        vertices: Option<VertexBatch<'_>>,
+        inputs: &[&Fence],
+        mode: SampleMode,
+        state: RasterState,
+    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if !dst.buffer.transfer_data() || vertices.is_none() && clear.is_none() {
             return Err(invalid("invalid linear graphics pass"));
@@ -180,13 +259,14 @@ impl Device {
             if !v.buffer.transfer_data() {
                 return Err(invalid("ineligible vertex BO"));
             }
-            let stream = Stream::new(
+            let stream = Stream::with_mode(
                 v.buffer.mapping(),
                 dst.buffer.mapping(),
                 v.offset,
                 v.stride,
                 v.count,
                 clear.is_none(),
+                mode,
             )?;
             draws
                 .try_reserve_exact(stream.triangles)
@@ -208,7 +288,7 @@ impl Device {
                         },
                     },
                     texture: None,
-                    state: Default::default(),
+                    state,
                 }),
             );
             Some((v.buffer, stream))
@@ -216,20 +296,53 @@ impl Device {
             None
         };
         let load = clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
+        if mode == SampleMode::Layered4 {
+            msaa::validate(self, dst, offset, load, &draws, None)?;
+        }
         let pass = External {
             input,
-            writer: Some(dst.buffer.begin_image_write(None)?),
+            writer: Some(RenderWrite::reserve(dst.buffer)?),
+            read: None,
         };
-        self.render_pass_inner(
-            dst,
-            offset,
-            load,
-            &draws,
-            None,
-            inputs,
-            Some(pass),
-            super::SampleMode::Single,
-        )
+        if mode == SampleMode::Layered4 {
+            return msaa::submit(
+                self,
+                dst,
+                offset,
+                load,
+                &draws,
+                None,
+                false,
+                inputs,
+                Some(pass),
+            );
+        }
+        if clear.is_none() {
+            // Keep takes an exact private snapshot, just like a layered
+            // continuation. A failed later dispatch must not release the
+            // original image while JS1 is still copying it.
+            let bytes = dst
+                .stride
+                .checked_mul(dst.size[1])
+                .ok_or(invalid("invalid snapshot span"))?;
+            let (copy, ready) =
+                self.snapshot_writeback(dst.buffer, offset, bytes, inputs, pass.writer.clone())?;
+            let prior = ColorAttachment {
+                buffer: &copy,
+                ..dst
+            };
+            return self.render_pass_inner(
+                dst,
+                offset,
+                ColorLoad::From(prior),
+                &draws,
+                None,
+                &[&ready],
+                Some(pass),
+                mode,
+            );
+        }
+        self.render_pass_inner(dst, offset, load, &draws, None, inputs, Some(pass), mode)
     }
 }
 
@@ -246,6 +359,26 @@ mod tests {
             size: 168,
             bda: false,
         }
+    }
+
+    #[test]
+    fn layered_keeps_reserve_eight_restore_records_before_external_positions() {
+        let src = Mapping {
+            size: 1 << 24,
+            ..mapping(1)
+        };
+        let dst = mapping(2);
+        let stream = |n, keep| Stream::with_mode(src, dst, 60, 20, n, keep, SampleMode::Layered4);
+        let kept = stream(3048, true).unwrap();
+        assert!(kept.covers(1024));
+        assert!((0..8).all(|i| kept.fetch(i).is_none()));
+        let first = kept.fetch(8).unwrap();
+        assert_eq!((first.start, first.skip, first.size), (0, 60, 108));
+        let last = kept.fetch(1023).unwrap();
+        assert_eq!(last.start + u64::from(last.skip), 60 + 3045 * 20);
+        assert!(stream(3051, true).is_err());
+        assert!(stream(3072, false).unwrap().covers(1024));
+        assert!(stream(3075, false).is_err());
     }
 
     #[test]
