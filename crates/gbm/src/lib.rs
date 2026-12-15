@@ -2,6 +2,7 @@
 //! until their last BO/surface is destroyed. All GPU storage is owned and
 //! released via the resident core's versioned function table.
 mod layout;
+mod surface;
 mod transfer;
 use g31_abi::{self as abi, Api, Handle};
 #[cfg(test)]
