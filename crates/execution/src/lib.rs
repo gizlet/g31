@@ -1,7 +1,11 @@
 //! Device-independent recording, allocation and execution for the G31 driver.
 #![forbid(unsafe_code)]
 
+mod access;
 mod buffer;
+mod command;
+pub use access::{Access, Hazard, ImageRange, Mode, Stage};
+pub use command::{Commands, Descriptor, Instance, Recorder, Resolved, ViewId};
 mod chain;
 mod queue;
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
