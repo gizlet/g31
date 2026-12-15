@@ -1,0 +1,500 @@
+//! GBM C ABI. The caller owns the original DRM fd and keeps devices alive
+//! until their last BO/surface is destroyed. All GPU storage is owned and
+//! released via the resident core's versioned function table.
+mod layout;
+mod transfer;
+use g31_abi::{self as abi, Api, Handle};
+#[cfg(test)]
+use g31_core as _;
+use layout::Layout;
+use std::{
+    ffi::{c_char, c_void},
+    ptr::{null, null_mut},
+    sync::Mutex,
+};
+
+fn reject<T>(v: T, errno: i32) -> T {
+    #[cfg(target_os = "linux")]
+    // SAFETY: glibc returns writable errno storage for this thread.
+    unsafe {
+        *libc::__errno_location() = errno;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = errno;
+    v
+}
+
+struct Device {
+    fd: i32,
+    core: &'static Api,
+    render: Handle,
+}
+
+impl Device {
+    fn display(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: open provided this owned render handle.
+        unsafe {
+            (self.core.close)(self.render);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_create_device(fd: i32) -> *mut Device {
+    if fd < 0 {
+        return reject(null_mut(), libc::EBADF);
+    }
+    let Some(core) = abi::core(abi::LINEAR | abi::PRIME) else {
+        return reject(null_mut(), libc::ENOSYS);
+    };
+    // SAFETY: open validates the caller's borrowed DRM file and takes a duplicate.
+    let render = unsafe { (core.open)(fd) };
+    if render.is_null() {
+        return reject(null_mut(), libc::ENODEV);
+    }
+    abi::allocate(Device { fd, core, render })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_device_destroy(device: *mut Device) {
+    // SAFETY: final owner returns the exact pointer from gbm_create_device.
+    unsafe { abi::release(device) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_device_get_fd(device: *mut Device) -> i32 {
+    // SAFETY: borrowed live device for this call.
+    unsafe { device.as_ref() }.map_or(-1, |d| d.fd)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gbm_device_get_backend_name(device: *mut Device) -> *const c_char {
+    if device.is_null() {
+        null()
+    } else {
+        c"g31".as_ptr()
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_device_is_format_supported(
+    device: *mut Device,
+    format: u32,
+    flags: u32,
+) -> i32 {
+    // SAFETY: borrowed live device for this query.
+    i32::from(
+        unsafe { device.as_ref() }.is_some_and(|d| layout::supported(format, flags, d.display())),
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gbm_device_get_format_modifier_plane_count(
+    device: *mut Device,
+    format: u32,
+    modifier: u64,
+) -> i32 {
+    if !device.is_null() && layout::bpp(format).is_some() && modifier == 0 {
+        1
+    } else {
+        reject(-1, libc::EINVAL)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_format_get_name(format: u32, desc: *mut c_char) -> *mut c_char {
+    if desc.is_null() {
+        return reject(null_mut(), libc::EINVAL);
+    }
+    let [a, b, c, d] = layout::canonical(format).to_le_bytes();
+    // SAFETY: gbm_format_name_desc is exactly char name[5].
+    unsafe {
+        desc.cast::<[u8; 5]>().write([a, b, c, d, 0]);
+    }
+    desc
+}
+
+type Destructor = unsafe extern "C" fn(*mut Bo, *mut c_void);
+
+struct User {
+    data: *mut c_void,
+    destroy: Option<Destructor>,
+}
+
+struct Bo {
+    device: *mut Device,
+    core: &'static Api,
+    storage: Handle,
+    layout: Layout,
+    user: Mutex<User>,
+}
+
+impl Drop for Bo {
+    fn drop(&mut self) {
+        // SAFETY: only the module that created this opaque BO frees it.
+        unsafe {
+            (self.core.destroy)(self.storage);
+        }
+    }
+}
+
+#[repr(C)]
+union BoHandle {
+    ptr: *mut c_void,
+    u32: u32,
+    u64: u64,
+}
+
+unsafe fn allocate_bo(device: *mut Device, layout: Layout, fd: Option<i32>) -> *mut Bo {
+    // SAFETY: caller has validated this live device.
+    let dev = unsafe { &*device };
+    // SAFETY: caller owns any input fd for the call. Core validates the
+    // complete plane including stride and offset, and retains its own fd.
+    let storage = unsafe {
+        match fd {
+            Some(fd) => (dev.core.import)(
+                dev.render,
+                fd,
+                u64::from(layout.bytes) + u64::from(layout.offset),
+            ),
+            None => (dev.core.create)(dev.render, layout.bytes),
+        }
+    };
+    if storage.is_null() {
+        return reject(
+            null_mut(),
+            if fd.is_some() {
+                libc::EINVAL
+            } else {
+                libc::ENOMEM
+            },
+        );
+    }
+    abi::allocate(Bo {
+        device,
+        core: dev.core,
+        storage,
+        layout,
+        user: Mutex::new(User {
+            data: null_mut(),
+            destroy: None,
+        }),
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_create(
+    device: *mut Device,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+) -> *mut Bo {
+    // SAFETY: device is borrowed through allocation.
+    let Some(dev) = (unsafe { device.as_ref() }) else {
+        return reject(null_mut(), libc::EINVAL);
+    };
+    let Some(layout) = Layout::linear(width, height, format, flags, dev.display()) else {
+        return reject(null_mut(), libc::EINVAL);
+    };
+    // SAFETY: checked device and nonempty layout.
+    unsafe { allocate_bo(device, layout, None) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_create_with_modifiers(
+    device: *mut Device,
+    width: u32,
+    height: u32,
+    format: u32,
+    modifiers: *const u64,
+    count: u32,
+) -> *mut Bo {
+    // SAFETY: legacy modifiers API implies scanout. Same borrowed array.
+    unsafe {
+        gbm_bo_create_with_modifiers2(
+            device,
+            width,
+            height,
+            format,
+            modifiers,
+            count,
+            layout::SCANOUT,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_create_with_modifiers2(
+    device: *mut Device,
+    width: u32,
+    height: u32,
+    format: u32,
+    modifiers: *const u64,
+    count: u32,
+    flags: u32,
+) -> *mut Bo {
+    // SAFETY: GBM callers pass a live array for count values, or null and zero.
+    if !unsafe { layout::accepts_linear(modifiers, count, flags) } {
+        return reject(null_mut(), libc::EINVAL);
+    }
+    // SAFETY: forward the caller's borrowed device.
+    unsafe { gbm_bo_create(device, width, height, format, flags) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_import(
+    device: *mut Device,
+    kind: u32,
+    data: *mut c_void,
+    flags: u32,
+) -> *mut Bo {
+    // SAFETY: the device and matching C import record are borrowed.
+    let Some(dev) = (unsafe { device.as_ref() }) else {
+        return reject(null_mut(), libc::EINVAL);
+    };
+    let Some((layout, fd)) = (unsafe { Layout::imported(kind, data, flags, dev.display()) }) else {
+        return reject(null_mut(), libc::EINVAL);
+    };
+    // SAFETY: checked device, layout and nonnegative fd.
+    unsafe { allocate_bo(device, layout, Some(fd)) }
+}
+
+macro_rules! getter {
+    ($name:ident, $field:ident) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(bo: *mut Bo) -> u32 {
+            // SAFETY: read-only query on a borrowed BO.
+            unsafe { bo.as_ref() }.map_or(0, |b| b.layout.$field)
+        }
+    };
+}
+
+getter!(gbm_bo_get_width, width);
+getter!(gbm_bo_get_height, height);
+getter!(gbm_bo_get_stride, stride);
+getter!(gbm_bo_get_format, format);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_bpp(bo: *mut Bo) -> u32 {
+    // SAFETY: read-only query on a borrowed BO.
+    unsafe { bo.as_ref() }.map_or(0, |b| b.layout.cpp * 8)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_device(bo: *mut Bo) -> *mut Device {
+    // SAFETY: GBM device outlives all associated BOs.
+    unsafe { bo.as_ref() }.map_or(null_mut(), |b| b.device)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_stride_for_plane(bo: *mut Bo, plane: i32) -> u32 {
+    if plane != 0 {
+        return reject(0, libc::EINVAL);
+    }
+    // SAFETY: same borrowed BO.
+    unsafe { gbm_bo_get_stride(bo) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_offset(bo: *mut Bo, plane: i32) -> u32 {
+    if plane != 0 {
+        return reject(0, libc::EINVAL);
+    }
+    // SAFETY: read-only query on a borrowed BO.
+    unsafe { bo.as_ref() }.map_or(0, |b| b.layout.offset)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gbm_bo_get_modifier(bo: *mut Bo) -> u64 {
+    if bo.is_null() {
+        return reject(0x00ff_ffff_ffff_ffff, libc::EINVAL);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gbm_bo_get_plane_count(bo: *mut Bo) -> i32 {
+    i32::from(!bo.is_null())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_handle(bo: *mut Bo) -> BoHandle {
+    // SAFETY: same borrowed BO.
+    unsafe { gbm_bo_get_handle_for_plane(bo, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_handle_for_plane(bo: *mut Bo, plane: i32) -> BoHandle {
+    // SAFETY: query the live core storage borrowed from this BO.
+    let handle = unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
+        || reject(0, libc::EINVAL),
+        |b| unsafe { (b.core.handle)(b.storage) },
+    );
+    BoHandle { u64: handle.into() }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_fd(bo: *mut Bo) -> i32 {
+    // SAFETY: same borrowed BO.
+    unsafe { gbm_bo_get_fd_for_plane(bo, 0) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_fd_for_plane(bo: *mut Bo, plane: i32) -> i32 {
+    // SAFETY: core transfers ownership of a new fd to the C caller.
+    unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
+        || reject(-1, libc::EINVAL),
+        |b| unsafe { (b.core.export)(b.storage) },
+    )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_set_user_data(
+    bo: *mut Bo,
+    data: *mut c_void,
+    destroy: Option<Destructor>,
+) {
+    // SAFETY: the caller owns this data until destruction or replacement.
+    if let Some(b) = unsafe { bo.as_ref() } {
+        *b.user.lock().unwrap_or_else(|e| e.into_inner()) = User { data, destroy };
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_get_user_data(bo: *mut Bo) -> *mut c_void {
+    // SAFETY: user data is borrowed without taking ownership.
+    unsafe { bo.as_ref() }.map_or(null_mut(), |b| {
+        b.user.lock().unwrap_or_else(|e| e.into_inner()).data
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gbm_bo_destroy(bo: *mut Bo) {
+    // SAFETY: callers transfer the last owning pointer. Run the callback
+    // without locks while its BO, device and user data are still queryable.
+    let Some(b) = (unsafe { bo.as_ref() }) else {
+        return;
+    };
+    let (destroy, data) = {
+        let mut user = b.user.lock().unwrap_or_else(|e| e.into_inner());
+        (user.destroy.take(), user.data)
+    };
+    if let Some(destroy) = destroy {
+        unsafe { destroy(bo, data) }
+    }
+    unsafe { abi::release(bo) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layout::*;
+
+    #[test]
+    fn gbm_abi_and_aliases() {
+        assert_eq!(size_of::<BoHandle>(), 8);
+        assert_eq!(size_of::<Import>(), 20);
+        assert_eq!(size_of::<ImportModifier>(), 72);
+        assert_eq!(std::mem::offset_of!(ImportModifier, modifier), 64);
+        let mut name = [0u8; 5];
+        for (f, expected) in [(0, b"XR24\0"), (1, b"AR24\0")] {
+            // SAFETY: valid five-byte output.
+            unsafe {
+                gbm_format_get_name(f, name.as_mut_ptr().cast());
+            }
+            assert_eq!(&name, expected);
+        }
+        assert!(!supported(0, 1 << 5, false));
+        assert!(!supported(0, SCANOUT, false));
+        assert!(!supported(u32::from_le_bytes(*b"NV12"), RENDERING, true));
+        assert!(supported(1, SCANOUT | RENDERING, true));
+    }
+
+    #[test]
+    fn rejects_truncated_or_unknown_imports() {
+        let data = ImportModifier {
+            width: 17,
+            height: 4,
+            format: 0,
+            num_fds: 1,
+            fds: [7; 4],
+            strides: [128; 4],
+            offsets: [64; 4],
+            modifier: 0,
+        };
+        // SAFETY: import validation reads the record and never opens this fd.
+        let parse = |d: &ImportModifier| unsafe {
+            Layout::imported(FD_MODIFIER, std::ptr::from_ref(d).cast(), RENDERING, false)
+        };
+        let (l, fd) = parse(&data).unwrap();
+        assert_eq!((l.bytes, l.offset, l.stride, fd), (512, 64, 128, 7));
+        for invalid in [
+            ImportModifier { num_fds: 2, ..data },
+            ImportModifier {
+                modifier: u64::MAX,
+                ..data
+            },
+            ImportModifier {
+                fds: [-1; 4],
+                ..data
+            },
+            ImportModifier {
+                offsets: [-1; 4],
+                ..data
+            },
+            ImportModifier {
+                strides: [64; 4],
+                ..data
+            },
+            ImportModifier {
+                height: u32::MAX,
+                ..data
+            },
+            ImportModifier { width: 0, ..data },
+        ] {
+            assert!(parse(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn callback_observes_live_userdata_and_bo() {
+        // SAFETY: statically owned ABI table. Null BO storage is valid to destroy.
+        let core = unsafe { abi::resolve(g31_core::g31_get_api_v1, abi::LINEAR) }.unwrap();
+        let bo = abi::allocate(Bo {
+            device: null_mut(),
+            core,
+            storage: null_mut(),
+            layout: Layout::linear(7, 3, 1, 0, false).unwrap(),
+            user: Mutex::new(User {
+                data: null_mut(),
+                destroy: None,
+            }),
+        });
+        let mut result = 0u32;
+        let mut original = 0u32;
+        unsafe extern "C" fn callback(bo: *mut Bo, data: Handle) {
+            // SAFETY: test owns this output word through the callback.
+            unsafe {
+                if gbm_bo_get_user_data(bo) == data {
+                    data.cast::<u32>().write(gbm_bo_get_width(bo))
+                }
+            }
+        }
+        // SAFETY: locally owned BO and two valid u32 words.
+        unsafe {
+            gbm_bo_set_user_data(bo, std::ptr::from_mut(&mut original).cast(), Some(callback));
+            gbm_bo_set_user_data(bo, std::ptr::from_mut(&mut result).cast(), Some(callback));
+            assert_eq!(gbm_bo_get_fd_for_plane(bo, 1), -1);
+            assert_eq!(gbm_bo_get_handle_for_plane(bo, -1).u64, 0);
+            gbm_bo_destroy(bo);
+        }
+        assert_eq!((original, result), (0, 7));
+    }
+}
