@@ -2,6 +2,7 @@
 //! submission. A draw instance owns all writable state including its heap.
 pub(super) mod batch;
 pub(super) mod input;
+mod mixed;
 pub(super) mod raster;
 mod sampled;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
