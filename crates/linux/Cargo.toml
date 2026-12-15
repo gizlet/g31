@@ -6,5 +6,6 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+g31-bifrost = { path = "../bifrost" }
 g31-execution = { path = "../execution" }
 libc.workspace = true

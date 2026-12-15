@@ -1,6 +1,7 @@
 //! Panfrost job manager interface for Linux AArch64. Each opened render node
 //! owns a distinct handle space and GPU virtual address space.
 mod memory;
+mod probe;
 mod submit;
 mod uapi;
 pub use memory::{Buffer, MemoryKind};
