@@ -1,6 +1,6 @@
 //! A bounded chain of one-dimensional JS1 dispatches. Exact launch
 //! dimensions make every invocation useful, including a short final job.
-use crate::{COMPUTE_BYTES, Error, compute::compute_record, double, end, isa, word};
+use crate::{COMPUTE_BYTES, Dispatch1D, Error, compute::compute_record, double, end, isa, word};
 
 pub const CODE_BYTES: usize = 256;
 const _: () = assert!(7 * 16 + isa::PREFETCH_PADDING <= CODE_BYTES);
@@ -130,13 +130,7 @@ impl Blit {
             if i + 1 < count {
                 double(dest, 24, gpu + COMPUTE_BYTES as u64);
             }
-            let bits = |n: u32| u32::BITS - n.leading_zeros();
-            let x = bits(chunk.local - 1);
-            let y = x + bits(chunk.groups - 1);
-            word(dest, 32, (chunk.local - 1) | ((chunk.groups - 1) << x));
-            word(dest, 36, x | x << 5 | x << 10 | y << 16 | y << 22 | x << 28);
-            word(dest, 40, (bits(chunk.local) + 2) << 26);
-            word(dest, 240, (3 << 15) | (1 << 12));
+            Dispatch1D::new(chunk.groups, chunk.local)?.apply(dest);
         }
         Ok(())
     }

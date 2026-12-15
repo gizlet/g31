@@ -1,10 +1,69 @@
-//! One-invocation compute dispatch with a single scalar output. The command
+//! Scalar and one-dimensional compute dispatches. The command
 //! image owns the mutable header, RSD, TLS descriptor and push uniforms, so
 //! only the executable BO needs to be shared across concurrent submissions.
 
 use crate::{Error, JobType, double, end, isa, single, word};
 
 pub const COMPUTE_BYTES: usize = 576;
+
+/// A native X-only grid. A single JM descriptor encodes the exact group
+/// and local counts, including partial execution quads. No padded stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dispatch1D {
+    groups: u32,
+    local: u32,
+}
+impl Dispatch1D {
+    pub fn new(groups: u32, local: u32) -> Result<Self, Error> {
+        if !(1..=65535).contains(&groups) || !(1..=64).contains(&local) {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self { groups, local })
+    }
+    pub fn dimensions(self) -> (u32, u32) {
+        (self.groups, self.local)
+    }
+    pub fn output_bytes(self) -> u64 {
+        // Widen before the multiply. The constructor caps this at
+        // 65535 * 64 * 4 bytes, independent of the expression's u32 math.
+        u64::from(self.groups) * u64::from(self.local) * 4
+    }
+    pub fn encode(
+        self,
+        job_gpu: u64,
+        code_gpu: u64,
+        code_bytes: u64,
+        dst_gpu: u64,
+        inputs: &[u32],
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        let mut record = checked_record(
+            job_gpu,
+            code_gpu,
+            code_bytes,
+            dst_gpu,
+            inputs,
+            self.output_bytes(),
+        )?;
+        self.apply(&mut record);
+        Ok(record)
+    }
+    pub(crate) fn apply(self, record: &mut [u8; COMPUTE_BYTES]) {
+        // V7 invocation fields store (size - 1) with shifts delimiting
+        // local XYZ then group XYZ. The thread group split equals X's shift.
+        let bits = |n: u32| u32::BITS - n.leading_zeros();
+        let x = bits(self.local - 1);
+        let y = x + bits(self.groups - 1);
+        word(record, 32, (self.local - 1) | ((self.groups - 1) << x));
+        word(
+            record,
+            36,
+            x | x << 5 | x << 10 | y << 16 | y << 22 | x << 28,
+        );
+        word(record, 40, (bits(self.local) + 2) << 26);
+        // Enable global X in r60, preserving the FAU push-pair count.
+        record[241] |= 1 << 4;
+    }
+}
 
 /// The caller owns three resident allocations. The executable must include
 /// the final prefetch tail and lie in a single 16 MiB code segment. Inputs
@@ -16,12 +75,23 @@ pub fn encode_scalar_compute(
     dst_gpu: u64,
     inputs: &[u32],
 ) -> Result<[u8; COMPUTE_BYTES], Error> {
+    checked_record(job_gpu, code_gpu, code_bytes, dst_gpu, inputs, 4)
+}
+
+fn checked_record(
+    job_gpu: u64,
+    code_gpu: u64,
+    code_bytes: u64,
+    dst_gpu: u64,
+    inputs: &[u32],
+    output_bytes: u64,
+) -> Result<[u8; COMPUTE_BYTES], Error> {
     if inputs.len() > usize::from(isa::MAX_INPUT_WORDS) {
         return Err(Error::InvalidUniform);
     }
     let job = job_gpu..end(job_gpu, COMPUTE_BYTES as u64, 64)?;
     let code = code_gpu..end(code_gpu, code_bytes, 16)?;
-    let output = dst_gpu..end(dst_gpu, 4, 4)?;
+    let output = dst_gpu..end(dst_gpu, output_bytes, 4)?;
     if !code_bytes.is_multiple_of(16)
         || code_bytes < 32 + isa::PREFETCH_PADDING as u64
         || code.start >> 24 != (code.end - 1) >> 24

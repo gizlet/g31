@@ -8,6 +8,75 @@ fn words(clause: [u8; 16]) -> [u32; 4] {
 }
 
 #[test]
+fn indexed_store_clauses_use_global_x_without_clobbering_the_result() {
+    let sequence = isa::indexed_store_and_end(0).unwrap().map(words);
+    // MOV r1,r60. Double twice to scale by 4. Add u0.lo and serialize
+    // before STORE.i32 r0,[r1,u0.hi]. All are independent 128-bit clauses.
+    assert_eq!(
+        sequence,
+        [
+            [0xc0410049, 0x80cb404b, 0xc0076593, 0x00000008],
+            [0x1041004d, 0x80cb1868, 0xc0071803, 0x00000008],
+            [0x1041004d, 0x80cb1868, 0xc0071803, 0x00000008],
+            [0x1041804d, 0x80cb1868, 0xc0071883, 0x30000808],
+            [0x1000804b, 0x80cb1840, 0x0000b1a3, 0x01800000],
+        ]
+    );
+    for result in 1..16 {
+        let suffix = isa::indexed_store_and_end(result).unwrap().map(words);
+        assert_eq!(suffix[0], [0xc0000049, 0x80cb404b, 0xc0076593, 0x00000008]);
+        assert_eq!(suffix[4][0], 0x0000804b);
+        assert_eq!(suffix[4][3], 0x01800000 | u32::from(result) << 5);
+    }
+    assert_eq!(isa::indexed_store_and_end(16), Err(Error::InvalidRegister));
+    assert_eq!(
+        alu(16, Alu::GlobalInvocationX, false),
+        Err(Error::InvalidRegister)
+    );
+}
+
+#[test]
+fn indexed_grid_encodes_exact_non_power_of_two_and_maximum_workloads() {
+    for (groups, local, packed, shifts, split) in [
+        (1, 1, 0, 0, 0x0c000000),
+        (3, 5, 20, 0x31450c63, 0x14000000),
+        (7, 63, 446, 0x624918c6, 0x20000000),
+        (65535, 64, 4194239, 0x659618c6, 0x24000000),
+    ] {
+        let grid = Dispatch1D::new(groups, local).unwrap();
+        let top = (1u64 << 32) - grid.output_bytes();
+        let job = grid.encode(JOB, CODE, 256, top, &[1, 2, 3]).unwrap();
+        let at = |i: usize| u32::from_le_bytes(job[i..i + 4].try_into().unwrap());
+        assert_eq!((at(32), at(36), at(40)), (packed, shifts, split));
+        assert_eq!((at(240), at(320), at(324)), (0x19000, top as u32, 0));
+        assert_eq!(
+            grid.output_bytes(),
+            4 * u64::from(groups) * u64::from(local)
+        );
+        assert_eq!(
+            grid.encode(JOB, CODE, 256, top + 4, &[]),
+            Err(Error::InvalidAddress)
+        );
+    }
+    let grid = Dispatch1D::new(2, 3).unwrap();
+    assert_eq!(
+        grid.encode(JOB, CODE, 256, CODE - 20, &[]),
+        Err(Error::Overlap)
+    );
+    assert_eq!(
+        grid.encode(JOB + 64, CODE, 256, JOB + 60, &[]),
+        Err(Error::Overlap)
+    );
+    assert_eq!(
+        grid.encode(JOB, CODE, 256, DST + 2, &[]),
+        Err(Error::Misaligned)
+    );
+    for (groups, local) in [(0, 1), (1, 0), (1, 65), (65536, 1), (u32::MAX, u32::MAX)] {
+        assert_eq!(Dispatch1D::new(groups, local), Err(Error::InvalidExtent));
+    }
+}
+
+#[test]
 fn format_zero_vectors() {
     // One tuple per clause. Independent word assignments for:
     // MOV r0,u1.lo; IMUL r2,r0,r1; IADD r4,r2,r3; STORE r4,[u0].

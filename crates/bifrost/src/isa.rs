@@ -14,6 +14,7 @@ pub const PREFETCH_PADDING: usize = 112;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alu {
     Uniform(u8),
+    GlobalInvocationX,
     Add(u8, u8),
     Sub(u8, u8),
     Mul(u8, u8),
@@ -88,6 +89,12 @@ fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
 pub fn alu(dst: u8, op: Alu, before_store: bool) -> Result<[u8; 16], Error> {
     use Alu::*;
     let (regs, fma, add) = match op {
+        GlobalInvocationX => {
+            if dst >= 16 {
+                return Err(Error::InvalidRegister);
+            }
+            (global_x_ports(dst), 0x701968, ADD_NOP)
+        }
         Reciprocal(x) => {
             let (regs, src) = ports(dst, &[x], true)?;
             (regs, FMA_NOP, 0x66000 | src)
@@ -162,6 +169,44 @@ pub fn store_and_end(value: u8) -> Result<[u8; 16], Error> {
     Ok(clause(ports, FMA_NOP, store, header))
 }
 
+// Single read port r60, high bit in the disabled second read port.
+fn global_x_ports(dst: u8) -> u128 {
+    let d = u128::from(dst);
+    (d << 8) | (d << 14) | (28 << 20) | (37 << 25)
+}
+
+/// Finish a per-invocation expression by writing its low 32 bits at
+/// u0 + 4 * global_x. The descriptor validates the full write span below
+/// 2^32, so the low address addition cannot carry. No extra uniforms.
+pub fn indexed_store_and_end(value: u8) -> Result<[[u8; 16]; 5], Error> {
+    if value >= 16 {
+        return Err(Error::InvalidRegister);
+    }
+    // Every temporary except the result is dead. Reuse one low register.
+    let address = u8::from(value == 0);
+    let twice = alu(address, Alu::Add(address, address), false)?;
+    let (regs, _) = ports(address, &[address], true)?;
+    let add_base = clause(
+        regs | 0x80,
+        FMA_NOP,
+        0xbc620,
+        (3 << 11) | (1 << 16) | (1 << 24) | (STORE << 40),
+    );
+    let store = clause(
+        0x80 | (u128::from(address) << 20) | (32 << 25),
+        FMA_NOP,
+        0x62c68,
+        (u128::from(value) << 18) | STORE << 35,
+    );
+    Ok([
+        alu(address, Alu::GlobalInvocationX, false)?,
+        twice,
+        twice,
+        add_base,
+        store,
+    ])
+}
+
 /// One lane transfers one word or one byte. u0 is the destination, u1
 /// the source or pattern, u2.lo the element width. All VAs fit 32 bits
 /// on this GPU. Blit validates both *full* ranges before address addition.
@@ -176,7 +221,7 @@ pub(crate) fn blit_program(copy: bool, byte: bool) -> [u8; crate::blit::CODE_BYT
     };
     // MOV.i32 r0, r60 (global invocation X). The top bit of a single
     // read lives in the spare bit of the disabled second read port.
-    emit((28 << 20) | (37 << 25), 0x701968, ADD_NOP, NEXT);
+    emit(global_x_ports(0), 0x701968, ADD_NOP, NEXT);
     let write = |dst: u128| (dst << 8) | (dst << 14);
     // MOV r1,u2.lo; IMUL r0,r0,r1; IADD r1,r0,u0.lo
     emit(write(1) | 0x82 | (38 << 25), 0x70196c, ADD_NOP, NEXT);
@@ -435,7 +480,7 @@ impl GraphicsOp {
                 )
             }
             Arithmetic { dst, op } => {
-                if matches!(op, Alu::Uniform(_)) {
+                if matches!(op, Alu::Uniform(_) | Alu::GlobalInvocationX) {
                     return Err(Error::InvalidUniform);
                 }
                 let bits = u128::from_le_bytes(alu(dst, op, false)?);
