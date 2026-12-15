@@ -1,6 +1,11 @@
 //! Host microbenchmarks measure CPU work only. They never write board evidence.
 use crate::build::file_hash;
 use anyhow::{Context, Result, ensure};
+use g31_bifrost::{
+    blend::Advanced,
+    isa::{PREFETCH_PADDING, blend},
+    raster::{BlendMode, ColorState},
+};
 use g31_execution::Buffers;
 use serde_json::{Value, json};
 use std::{
@@ -130,6 +135,17 @@ fn workload(size: usize, pinned: bool, pairs: usize) -> Result<Value> {
     Ok(json!({"size":size,"pinned":pinned,"counters":counters,
         "comparison_ns_per_update":compare(&aa,&ab,false)?}))
 }
+fn distribution(samples: &[f64]) -> Result<Value> {
+    let (i, worst) = samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .context("missing samples")?;
+    Ok(json!({
+        "p50":quantile(samples,50)?,"p95":quantile(samples,95)?,"p99":quantile(samples,99)?,
+        "worst":worst,"worst_index":i,"raw_ns":samples
+    }))
+}
 fn compile_case() -> Result<Value> {
     let source = include_str!("../../../crates/compiler/tests/shaders/fused-es.comp");
     let mut samples = Vec::new();
@@ -147,17 +163,43 @@ fn compile_case() -> Result<Value> {
             "nondeterministic shader bytes"
         );
     }
-    let (i, worst) = samples
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .context("missing samples")?;
-    Ok(
-        json!({"case":"es320.fused","flags":"fresh compile","code_sha256":crate::build::digest(reference.code()),
-        "bytes":reference.code().len(),"clauses":reference.stats().clauses,"registers":reference.stats().peak_registers,
-        "p50":quantile(&samples,50)?,"p95":quantile(&samples,95)?,"p99":quantile(&samples,99)?,
-        "worst":worst,"worst_index":i,"raw_ns":samples}),
-    )
+    let mut result = distribution(&samples)?;
+    result["case"] = json!("es320.fused");
+    result["flags"] = json!("fresh compile");
+    result["code_sha256"] = json!(crate::build::digest(reference.code()));
+    result["bytes"] = json!(reference.code().len());
+    result["clauses"] = json!(reference.stats().clauses);
+    result["registers"] = json!(reference.stats().peak_registers);
+    Ok(result)
+}
+
+// Time only the tile program generator. Hashing, equality checks, image
+// allocation and the API shader front end are outside each timed sample.
+fn advanced_blends(iterations: usize) -> Result<Vec<Value>> {
+    let mut cases = Vec::with_capacity(Advanced::ALL.len() * 2);
+    for equation in Advanced::ALL {
+        let color = ColorState {
+            blend: BlendMode::Advanced(equation),
+            mask: 15,
+        };
+        for samples in [1, 4] {
+            let reference = blend::compile(0, color, false, samples == 4)?;
+            let mut times = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let bytes = blend::compile(0, black_box(color), false, black_box(samples == 4))?;
+                times.push(start.elapsed().as_nanos() as f64);
+                ensure!(bytes == reference, "unstable {equation:?} blend program");
+            }
+            cases.push(json!({
+                "equation": format!("{equation:?}"), "samples": samples,
+                "format":"RGBA8", "mask":color.mask, "bytes":reference.len(),
+                "prefetch_bytes":PREFETCH_PADDING, "code_sha256":crate::build::digest(&reference),
+                "compile_ns":distribution(&times)?
+            }));
+        }
+    }
+    Ok(cases)
 }
 pub fn host() -> Result<()> {
     let plan: toml::Value = toml::from_str(&fs::read_to_string("profiles/bench.toml")?)?;
@@ -172,7 +214,8 @@ pub fn host() -> Result<()> {
     let report = json!({"schema":1,"profile":"host","qualification":false,
         "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "debug":cfg!(debug_assertions),"source_sha256":crate::package::source_id()?,
-        "plan":file_hash("profiles/bench.toml")?,"uploads":rows,"compiler":compile_case()?});
+        "plan":file_hash("profiles/bench.toml")?,"uploads":rows,"compiler":compile_case()?,
+        "advanced_blends":advanced_blends(128)?});
     fs::create_dir_all("runs/host")?;
     let output = format!(
         "runs/host/bench-{}.json",
@@ -186,6 +229,25 @@ pub fn host() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_blend_programs_report_both_sample_counts_and_untrimmed_measurements() {
+        let cases = advanced_blends(3).unwrap();
+        assert_eq!(cases.len(), 30);
+        for (pair, mode) in cases.as_chunks::<2>().0.iter().zip(Advanced::ALL) {
+            for (case, count) in pair.iter().zip([1, 4]) {
+                assert_eq!(case["samples"], count);
+                assert_eq!(case["equation"], format!("{mode:?}"));
+                let bytes = case["bytes"].as_u64().unwrap() as usize;
+                assert!((PREFETCH_PADDING + 16..=blend::MAX_BYTES).contains(&bytes));
+                assert_eq!(case["prefetch_bytes"], PREFETCH_PADDING);
+                let values = case["compile_ns"]["raw_ns"].as_array().unwrap();
+                assert_eq!(values.len(), 3);
+                let worst = case["compile_ns"]["worst_index"].as_u64().unwrap() as usize;
+                assert_eq!(case["compile_ns"]["worst"], values[worst]);
+            }
+            assert_ne!(pair[0]["code_sha256"], pair[1]["code_sha256"]);
+        }
+    }
     #[test]
     fn degradation_is_paired_before_aggregation() {
         let aa = [[10., 10.]; 7];

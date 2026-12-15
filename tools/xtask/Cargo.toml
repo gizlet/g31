@@ -16,3 +16,4 @@ toml = "0.9"
 roxmltree = "0.21"
 g31-execution = { path = "../../crates/execution" }
 g31-compiler = { path = "../../crates/compiler" }
+g31-bifrost = { path = "../../crates/bifrost" }
