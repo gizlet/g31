@@ -85,6 +85,15 @@ impl Budget {
         self.blocks.iter().sum::<usize>() * size_of::<Block>() + self.scratch
     }
     pub fn with_packet(mut self, packet: &Packet, page: usize) -> Result<Self> {
+        if let Some(g) = &packet.generated {
+            self.output = self
+                .output
+                .checked_add(g.bytes)
+                .filter(|n| *n <= OUTPUT_LIMIT)
+                .ok_or(OUT_OF_MEMORY)?;
+            self.blocks[0] += 1;
+            return Ok(self);
+        }
         if !packet.raster.expands() {
             return Ok(self);
         }
@@ -139,6 +148,20 @@ impl<'a> Prepared<'a> {
         }
         let mut outstanding = 0;
         for (index, packet) in inputs.pending.iter().enumerate() {
+            if let Some(g) = &packet.generated {
+                let source = g
+                    .output
+                    .as_ref()
+                    .ok_or(INVALID_OPERATION)?
+                    .expanded(&packet.state.program)
+                    .map_err(error)?;
+                out.sides[0].push(Block {
+                    packet: index,
+                    range: 0..g.capacity,
+                    source,
+                });
+                continue;
+            }
             if !packet.raster.expands() {
                 continue;
             }
@@ -208,6 +231,9 @@ pub(super) fn state_for(
     size: [u32; 2],
     depth: bool,
 ) -> (RasterState, bool) {
+    if packet.generated.is_some() {
+        return (base, true);
+    }
     let (mut state, expansion) = packet.raster.polygon_pass(base, side, size, depth);
     state.primitive_id = (v % packet.per_instance) as u32;
     if expansion.is_some() {

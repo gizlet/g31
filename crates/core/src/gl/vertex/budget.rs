@@ -120,7 +120,11 @@ impl Inputs {
         Ok(())
     }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
-        let streams = packet.edges.bytes()
+        let streams = packet
+            .generated
+            .as_ref()
+            .map_or(0, |_| size_of::<geometry::Generated>())
+            + packet.edges.bytes()
             + allocation(&packet.state.values)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)
@@ -128,7 +132,7 @@ impl Inputs {
             + packet.uv.as_ref().map_or(0, allocation)
             + packet.colors.as_ref().map_or(0, allocation);
         let next = self.projected(
-            packet.vertices.len() * packet.raster.passes(),
+            packet.primitives() * packet.raster.passes(),
             streams,
             Entry::Draw,
             0,

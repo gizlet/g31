@@ -9,6 +9,14 @@ use expr::{Data, Ty};
 use stream::Stream;
 use syntax::{Header, identifier};
 
+/// The one active std430 SSBO, declared without an instance.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Counter {
+    pub block: String,
+    pub name: String,
+    pub binding: u32,
+}
+
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Shader {
@@ -22,6 +30,7 @@ pub struct Shader {
     pub flat: bool,
     pub writes_primitive_id: bool,
     pub writes_point_size: bool,
+    pub counter: Option<Counter>,
     pub kernel: Kernel,
 }
 
@@ -302,7 +311,7 @@ pub fn compile(source: &str) -> Result<Shader> {
     s.declare(h.name, Ty::Float(4), None, false, 1)?;
     s.declare("gl_PrimitiveID", Ty::Int, None, false, 1)?;
     s.declare("gl_PointSize", Ty::Float(1), None, !h.point_size, 1)?;
-    if let Some(counter) = h.counter {
+    if let Some((_, counter)) = h.counter {
         // Prevent shadowing or other uses of this storage member.
         s.declare(counter, Ty::Int, None, true, 1)?;
     }
@@ -317,7 +326,7 @@ pub fn compile(source: &str) -> Result<Shader> {
         budget: 8192,
     };
     reader.p.expect("{")?;
-    if let Some(counter) = reader.h.counter {
+    if let Some((_, counter)) = reader.h.counter {
         // First statement only. A return, branch or loop must never
         // suppress or duplicate this per-invocation side effect.
         reader.p.expect("atomicAdd")?;
@@ -358,6 +367,11 @@ pub fn compile(source: &str) -> Result<Shader> {
         flat: h.flat,
         writes_primitive_id: primitive,
         writes_point_size: size,
+        counter: h.counter.map(|(block, name)| Counter {
+            block: block.into(),
+            name: name.into(),
+            binding: 0,
+        }),
         kernel: b.finish().map_err(backend)?,
     })
 }

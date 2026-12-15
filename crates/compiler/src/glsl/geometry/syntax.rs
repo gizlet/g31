@@ -99,7 +99,7 @@ pub(super) struct Header<'a> {
     pub name: &'a str,
     pub flat: bool,
     pub point_size: bool,
-    pub counter: Option<&'a str>,
+    pub counter: Option<(&'a str, &'a str)>,
 }
 fn set(slot: &mut u32, n: u32, line: usize) -> Result<()> {
     if n == 0 || *slot != 0 {
@@ -219,7 +219,7 @@ pub(super) fn header<'a>(p: &mut Parser<'a>) -> Result<Header<'a>> {
                 if block == counter {
                     return Err(error(line, "counter conflicts with block name"));
                 }
-                h.counter = Some(counter);
+                h.counter = Some((block, counter));
                 p.expect(";")?;
                 p.expect("}")?;
                 p.expect(";")?;

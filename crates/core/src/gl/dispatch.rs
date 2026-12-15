@@ -166,6 +166,9 @@ extern "C" fn create_shader(stage: u32) -> u32 {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+        if stage == 0x8dd9 && !c.compatibility {
+            return lock(&c.objects).create_shader(ShaderKind::Geometry);
+        }
         if stage == compute::SHADER && c.client == Client::Es {
             return lock(&c.objects).create_shader(ShaderKind::Compute);
         }
@@ -333,6 +336,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
                 ShaderKind::Graphics(Stage::Vertex) => 0x8b31,
                 ShaderKind::Graphics(Stage::Fragment) => 0x8b30,
                 ShaderKind::Compute => compute::SHADER as i32,
+                ShaderKind::Geometry => 0x8dd9,
             },
             0x8b80 => shader.deleted.into(),
             0x8b81 => shader.compiled().into(),
@@ -343,6 +347,7 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
     } else {
         let program = t.program(name)?;
         match pname {
+            0x8916..=0x8918 | 0x887f => program.geometry_parameter(pname)?,
             0x8c7f | 0x8c83 | 0x8c76 => super::feedback_program::parameter(program, pname)?,
             0x8b80 => program.deleted.into(),
             0x8b82 => program.linked().into(),
@@ -371,6 +376,12 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
             return Err(INVALID_OPERATION);
         }
         let table = lock(&c.objects);
+        if !is_shader
+            && (pname == 0x887f && c.client != Client::Es
+                || matches!(pname, 0x8916..=0x8918) && c.compatibility)
+        {
+            return Err(INVALID_ENUM);
+        }
         if !is_shader && pname == compute::WORK_GROUP_SIZE && c.client == Client::Es {
             let local = table
                 .program(name)?
@@ -638,7 +649,16 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x0cf2..=0x0cf5 | 0x0d33 | 0x8b4d | 0x84e0 | 0x8069 | 0x8919 | 0x84fd => {
             super::texture::integer(c, name)?
         }
-        0x90db | 0x90dc if c.client == Client::Es => 1,
+        // Diagnostic geometry limits track the actual compiler. SSBO
+        // atomics are independent of the atomic counter buffer interface.
+        0x8de0 if !c.compatibility => 64,
+        0x9123 if !c.compatibility => 4,
+        0x9124 if !c.compatibility => 10,
+        0x8de1 if !c.compatibility => 64 * 10,
+        0x8ddf | 0x8a2c | 0x8c29 if !c.compatibility => 0,
+        0x8e5a if c.client == Client::Es => 32,
+        0x92cf | 0x92d5 | 0x90cd if c.client == Client::Es => 0,
+        0x90d7 | 0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
         0x8263 | 0x8266 if c.client == Client::Es => 62,
         0x8262 | 0x8264 | 0x8265 | 0x91bb..=0x91bd if c.client == Client::Es => 0,

@@ -1,7 +1,7 @@
 //! GLES program interfaces. Enumeration uses compact resource indices.
 //! Locations and SSBO binding points belong to a particular link and can
-//! have holes. A buffer variable is named with the block name, never the
-//! instance name (ES 3.2 §7.3).
+//! have holes. SSBO members use a block prefix only for an instanced
+//! block, never the instance name (ES 3.2 §7.3).
 use super::{
     compute::gl_type,
     dispatch::{current, string_output},
@@ -35,6 +35,9 @@ impl<'a> Interface<'a> {
         }
         Ok(Self { link, kind })
     }
+    fn counter(&self) -> Option<&'a g31_compiler::glsl::geometry::Counter> {
+        self.link.geometry_shader()?.counter.as_ref()
+    }
     fn variables(&self) -> impl Iterator<Item = Variable<'a>> {
         let link = self.link;
         let graphics = link.binary().ok();
@@ -56,19 +59,25 @@ impl<'a> Interface<'a> {
                 ty: 0x8b52,
                 index: usize::from(slot),
             });
-        let storage = compute.and_then(|p| match self.kind {
-            BLOCK => Some(Variable {
-                name: &p.block,
-                ty: 0,
-                index: 0,
-            }),
-            MEMBER => Some(Variable {
-                name: &p.member,
-                ty: gl_type(p.member_type),
-                index: 0,
-            }),
-            _ => None,
-        });
+        let storage = compute
+            .map(|p| (&p.block, &p.member, gl_type(p.member_type)))
+            .or_else(|| {
+                self.counter()
+                    .map(|counter| (&counter.block, &counter.name, 0x1405))
+            })
+            .and_then(|(block, member, ty)| match self.kind {
+                BLOCK => Some(Variable {
+                    name: block,
+                    ty: 0,
+                    index: 0,
+                }),
+                MEMBER => Some(Variable {
+                    name: member,
+                    ty,
+                    index: 0,
+                }),
+                _ => None,
+            });
         let feedback = (self.kind == FEEDBACK)
             .then_some(link)
             .into_iter()
@@ -113,7 +122,7 @@ impl<'a> Interface<'a> {
             0x92f6 if self.kind == ATOMIC => Err(INVALID_OPERATION),
             0x92f6 => Ok(interface::max_name(self.variables())),
             0x92f7 => match self.kind {
-                BLOCK => Ok(self.link.compute().is_some().into()),
+                BLOCK => Ok(self.variables().next().is_some().into()),
                 UNIFORM_BLOCK | ATOMIC => Ok(0),
                 _ => Err(INVALID_OPERATION),
             },
@@ -142,13 +151,17 @@ impl<'a> Interface<'a> {
                 }
             }
             0x9300 if matches!(kind, MEMBER | UNIFORM) => 0,
-            0x9302 if kind == BLOCK => compute.ok_or(INVALID_OPERATION)?.slot as i32,
+            0x9302 if kind == BLOCK => compute
+                .map(|p| p.slot)
+                .or_else(|| self.counter().map(|c| c.binding))
+                .ok_or(INVALID_OPERATION)? as i32,
             // Minimum std430 storage reserves one element of a trailing
             // runtime-sized array. Both supported scalar types are 4 bytes.
             0x9303 if kind == BLOCK => 4,
             0x9304 if kind == BLOCK => 1,
             0x9305 if kind == BLOCK => 0,
             0x9306..=0x930b if kind != FEEDBACK => match (key, kind) {
+                (0x9309, MEMBER | BLOCK) => self.counter().is_some().into(),
                 (0x930b, _) => compute.is_some().into(),
                 (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
                 (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {
@@ -511,6 +524,100 @@ mod tests {
             assert_eq!(values(p, INPUT, 0, [0x930e, 0x9306, 0x930a]), [4, 1, 0]);
             assert_eq!(values(p, OUTPUT, 0, [0x930e, 0x9306, 0x930a]), [0, 0, 1]);
             assert_eq!(values(p, UNIFORM, 0, [0x9306, 0x930a, 0x930b]), [0, 1, 0]);
+        })
+    }
+
+    #[test]
+    fn geometry_counter_uses_the_anonymous_member_name_and_actual_stage() {
+        bound(|| {
+            const VS: &str =
+                "#version 320 es\nlayout(location=0) in vec4 p;void main(){gl_Position=p;}";
+            const FS: &str = "#version 320 es\nprecision highp float;in vec4 shade;out vec4 result;void main(){result=shade;}";
+            const GS: &str = "#version 320 es
+                layout(points) in; layout(points,max_vertices=1) out;
+                layout(binding=0,std430) buffer Measurements { highp uint visits; };
+                out vec4 shade;
+                void main(){
+                    atomicAdd(visits,1u);
+                    gl_Position=gl_in[0].gl_Position;
+                    shade=vec4(1.0);
+                    EmitVertex();
+                }";
+            let linked = |gs: &str| {
+                program(&[
+                    (ShaderKind::Graphics(Stage::Vertex), VS),
+                    (ShaderKind::Geometry, gs),
+                    (ShaderKind::Graphics(Stage::Fragment), FS),
+                ])
+            };
+            let p = linked(GS);
+            let plain = linked(
+                &GS.replace(
+                    "layout(binding=0,std430) buffer Measurements { highp uint visits; };",
+                    "",
+                )
+                .replace("atomicAdd(visits,1u);", ""),
+            );
+            // SAFETY: property outputs are live scalar words and the name
+            // query has room for the complete string including its NUL.
+            unsafe {
+                for (kind, name) in [(BLOCK, c"Measurements"), (MEMBER, c"visits")] {
+                    let mut n = -1;
+                    interface_iv(p, kind, 0x92f5, &mut n);
+                    assert_eq!(n, 1);
+                    interface_iv(p, kind, 0x92f6, &mut n);
+                    assert_eq!(n, name.to_bytes_with_nul().len() as i32);
+                    assert_eq!(resource_index(p, kind, name.as_ptr()), 0);
+                    let mut buf = [0u8; 32];
+                    resource_name(
+                        p,
+                        kind,
+                        0,
+                        buf.len() as i32,
+                        &mut n,
+                        buf.as_mut_ptr().cast(),
+                    );
+                    assert_eq!(n, name.to_bytes().len() as i32);
+                    assert_eq!(CStr::from_bytes_until_nul(&buf).unwrap(), name);
+                    assert_eq!(
+                        values(p, kind, 0, [0x9306, 0x9307, 0x9308, 0x9309, 0x930a, 0x930b]),
+                        [0, 0, 0, 1, 0, 0]
+                    );
+                    interface_iv(plain, kind, 0x92f5, &mut n);
+                    assert_eq!(n, 0);
+                    assert_eq!(resource_index(plain, kind, name.as_ptr()), u32::MAX);
+                }
+                let mut n = -1;
+                interface_iv(p, BLOCK, 0x92f7, &mut n);
+                assert_eq!(n, 1);
+                interface_iv(plain, BLOCK, 0x92f7, &mut n);
+                assert_eq!(n, 0);
+                for kind in [UNIFORM, ATOMIC] {
+                    interface_iv(p, kind, 0x92f5, &mut n);
+                    assert_eq!(n, 0);
+                }
+                assert_eq!(
+                    resource_index(p, MEMBER, c"Measurements.visits".as_ptr()),
+                    u32::MAX
+                );
+            }
+            assert_eq!(
+                values(p, BLOCK, 0, [0x9302, 0x9303, 0x9304, 0x9305]),
+                [0, 4, 1, 0]
+            );
+            assert_eq!(
+                values(
+                    p,
+                    MEMBER,
+                    0,
+                    [
+                        0x92fa, 0x92fb, 0x92fc, 0x92fd, 0x92fe, 0x92ff, 0x9300, 0x930c, 0x930d
+                    ]
+                ),
+                [0x1405, 1, 0, 0, 0, 0, 0, 1, 0]
+            );
+            assert_eq!(values(p, INPUT, 0, [0x9306, 0x9309]), [1, 0]);
+            assert_eq!(values(p, OUTPUT, 0, [0x9309, 0x930a]), [0, 1]);
         })
     }
 }

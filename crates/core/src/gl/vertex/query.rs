@@ -31,6 +31,9 @@ struct Query {
 }
 
 impl Queries {
+    pub fn needs_generated(&self) -> bool {
+        self.active[0] != 0
+    }
     pub fn record(&mut self, generated: usize, written: usize) {
         debug_assert!(generated >= written);
         for (id, amount) in self.active.into_iter().zip([generated, written]) {

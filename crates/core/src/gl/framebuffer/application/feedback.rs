@@ -5,6 +5,8 @@ use super::*;
 
 #[path = "polygon.rs"]
 mod boundary;
+#[path = "geometry.rs"]
+mod geometry_cases;
 #[path = "primitives.rs"]
 mod primitives;
 

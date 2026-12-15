@@ -43,6 +43,7 @@ fn compile_stage(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShaderKind {
+    Geometry,
     Graphics(Stage),
     Compute,
 }
@@ -50,6 +51,7 @@ pub struct Shader {
     pub stage: ShaderKind,
     pub source: Arc<str>,
     compiled: Option<Arc<str>>,
+    geometry: Option<Arc<g31_compiler::glsl::geometry::Shader>>,
     refs: usize,
     pub deleted: bool,
     pub log: String,
@@ -63,7 +65,26 @@ impl Shader {
     }
     pub(super) fn compile_profile(&mut self, client: Client, compatibility: bool) {
         self.compiled = None;
+        self.geometry = None;
         self.log.clear();
+        if self.stage == ShaderKind::Geometry {
+            match g31_compiler::glsl::geometry::compile(&self.source) {
+                Ok(gs)
+                    if matches!(
+                        (client, gs.version),
+                        (Client::Es, 320) | (Client::Desktop, 330)
+                    ) && !compatibility =>
+                {
+                    self.compiled = Some(self.source.clone());
+                    self.geometry = Some(Arc::new(gs));
+                }
+                Ok(_) => self
+                    .log
+                    .push_str("geometry shader language or context mismatch"),
+                Err(e) => self.log = e.to_string(),
+            }
+            return;
+        }
         let ShaderKind::Graphics(stage) = self.stage else {
             if client != Client::Es {
                 self.log.push_str("compute requires a GLES context");
@@ -95,7 +116,26 @@ impl Shader {
         }
     }
 }
+pub(super) struct Geometry {
+    pub shader: Arc<g31_compiler::glsl::geometry::Shader>,
+    pub vertex: Program,
+}
+impl Geometry {
+    pub fn output_class(&self) -> u32 {
+        match self.shader.output_vertices {
+            1 => 0,
+            2 => 1,
+            _ => 4,
+        }
+    }
+}
+struct Stages {
+    program: Program,
+    sources: [Arc<str>; 2],
+    geometry: Option<Arc<Geometry>>,
+}
 struct Executable {
+    geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
@@ -120,6 +160,9 @@ impl Executable {
         };
         if self.program.vertex_only() || (mask == 0 && broadcast == 1) {
             return Ok(self.program.clone());
+        }
+        if self.geometry.is_some() {
+            return Err(INVALID_OPERATION);
         }
         let key = VariantKey {
             clip: mask,
@@ -213,6 +256,36 @@ impl Link {
     }
     pub fn shaders(&self) -> &[u32] {
         &self.attached
+    }
+    pub(super) fn geometry_shader(&self) -> Option<&g31_compiler::glsl::geometry::Shader> {
+        Some(
+            &self
+                .executable
+                .as_ref()?
+                .graphics()
+                .ok()?
+                .geometry
+                .as_ref()?
+                .shader,
+        )
+    }
+    pub(super) fn geometry_parameter(&self, pname: u32) -> Result<i32> {
+        let gs = self.geometry_shader().ok_or(INVALID_OPERATION)?;
+        Ok(match pname {
+            0x8916 => gs.max_vertices as i32,
+            0x8917 => match gs.input_vertices {
+                1 => 0,
+                2 => 1,
+                _ => 4,
+            },
+            0x8918 => match gs.output_vertices {
+                1 => 0,
+                2 => 3,
+                _ => 5,
+            },
+            0x887f => gs.invocations as i32,
+            _ => return Err(INVALID_OPERATION),
+        })
     }
     pub fn binary(&self) -> Result<&Program> {
         Ok(&self
@@ -359,6 +432,7 @@ impl Objects {
                 stage,
                 source: Arc::from(""),
                 compiled: None,
+                geometry: None,
                 refs: 0,
                 deleted: false,
                 log: String::new(),
@@ -482,14 +556,17 @@ impl Objects {
             }
         }
     }
-    fn link_stages(
-        &self,
-        p: u32,
-        compatibility: bool,
-    ) -> std::result::Result<(Program, [Arc<str>; 2]), String> {
+    fn link_stages(&self, p: u32, compatibility: bool) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
-        if ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
+        let gs = ids
+            .iter()
+            .map(|s| &self.shaders[s])
+            .find(|s| s.stage == ShaderKind::Geometry);
+        if gs.is_some() && ids.len() != 3 {
+            return Err("geometry programs need vertex, geometry and fragment stages".into());
+        }
+        if gs.is_none() && ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
             return Err("expected one vertex and one fragment shader".into());
         }
         let stage = |stage| {
@@ -507,6 +584,27 @@ impl Objects {
                 .map_err(|d| d.to_string())
         };
         let (vertex, a) = stage(Stage::Vertex)?;
+        if let Some(geometry) = gs {
+            let shader = geometry
+                .geometry
+                .clone()
+                .ok_or_else(|| "geometry shader is not compiled".to_owned())?;
+            let (fragment, b) = stage(Stage::Fragment)?;
+            let (vertex, program) = graphics::link_geometry(
+                &vertex,
+                &shader,
+                &fragment,
+                &self.programs[&p].outputs.requests()?,
+                &feedback.names()?,
+                !feedback.separate,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(Stages {
+                program,
+                sources: [a, b],
+                geometry: Some(Arc::new(Geometry { shader, vertex })),
+            });
+        }
         let fragment = (ids.len() == 2)
             .then(|| stage(Stage::Fragment))
             .transpose()?;
@@ -519,11 +617,10 @@ impl Objects {
             &feedback.names()?,
             !feedback.separate,
         )
-        .map(|program| {
-            (
-                program,
-                [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
-            )
+        .map(|program| Stages {
+            program,
+            sources: [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
+            geometry: None,
         })
         .map_err(|d| d.to_string())
     }
@@ -566,6 +663,9 @@ impl Binding {
     }
     pub fn current(&self) -> u32 {
         self.bound.as_ref().map_or(0, |v| v.0)
+    }
+    pub(super) fn geometry(&self) -> Option<Arc<Geometry>> {
+        self.bound.as_ref()?.1.graphics().ok()?.geometry.clone()
     }
     pub(super) fn compute_program(&self) -> Result<Arc<ComputeProgram>> {
         match &self.bound {
@@ -638,19 +738,27 @@ impl Binding {
         }
         let result = table
             .link_stages(name, self.compatibility)
-            .and_then(|(program, sources)| {
+            .and_then(|stages| {
+                let program = &stages.program;
                 // GLES 3.2 §7.3 requires both stages in a non-separable
                 // graphics program even if rasterization will be discarded.
                 if self.client == Client::Es && program.vertex_only() {
                     return Err("GLES graphics program lacks a fragment shader".into());
                 }
-                let locations = table.programs[&name].bindings.resolve(&program)?;
-                Ok((program, sources, locations))
+                let locations = table.programs[&name].bindings.resolve(program)?;
+                Ok((stages, locations))
             });
         let link = table.programs.get_mut(&name).unwrap();
         link.validated = false;
         match result {
-            Ok((program, sources, locations)) => {
+            Ok((
+                Stages {
+                    program,
+                    sources,
+                    geometry,
+                },
+                locations,
+            )) => {
                 let mut values = Vec::new();
                 values
                     .try_reserve_exact(program.uniform_words())
@@ -669,6 +777,7 @@ impl Binding {
                                 && compile_stage(Stage::Fragment, &sources[1], false).is_err())));
                 link.feedback_separate = link.feedback.separate;
                 let binary = Installed::Graphics(Arc::new(Executable {
+                    geometry,
                     builtin_mvp,
                     needs_compatibility,
                     program: Arc::new(program),

@@ -11,6 +11,7 @@ mod capture;
 #[path = "framebuffer/clear/tests.rs"]
 mod clears;
 mod feedback;
+mod geometry;
 mod polygon;
 mod query;
 mod storage;
@@ -194,6 +195,7 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
 }
 struct Packet {
+    generated: Option<Box<geometry::Generated>>,
     // Primitive restart does not reset the ID. Each new instance does.
     per_instance: usize,
     edges: polygon::Edges,
@@ -209,6 +211,11 @@ struct Packet {
     colors: Option<Vec<[[f32; 4]; 3]>>,
 }
 impl Packet {
+    fn primitives(&self) -> usize {
+        self.generated
+            .as_ref()
+            .map_or(self.vertices.len(), |g| g.capacity)
+    }
     fn triangle_state(
         &self,
         index: usize,
@@ -564,6 +571,7 @@ fn append(
         .with_secondary(state.program.dual_source())
         .routed(active);
     let packet = Packet {
+        generated: None,
         per_instance: vertices.len(),
         edges,
         blends: raster.blends(),
@@ -677,7 +685,15 @@ unsafe fn draw(
         let discard = c.inputs.discard();
         vao::require(c)?;
         c.validate_blend()?;
-        c.inputs.feedback.validate_mode(class)?;
+        let geometry = c.geometry();
+        if let Some(g) = &geometry
+            && g.shader.input_vertices as usize != width
+        {
+            return Err(INVALID_OPERATION);
+        }
+        c.inputs
+            .feedback
+            .validate_mode(geometry.as_ref().map_or(class, |g| g.output_class()))?;
         if primitives == 0 || instances == 0 {
             return Ok(());
         }
@@ -728,6 +744,13 @@ unsafe fn draw(
         let total = order.indices.len() * order.instances;
         if total == 0 {
             return Ok(());
+        }
+        if let Some(gs) = geometry {
+            c.inputs
+                .check_capture(total, order.indices.len(), scratch)?;
+            // SAFETY: each enabled attribute remains readable through Draw.
+            let vertices = unsafe { arrays.vertices(&order, &state)? };
+            return geometry::draw(c, gs, state, &vertices, instances, discard);
         }
         let plan = c.inputs.feedback.plan(class, total, &state.program)?;
         if discard {
@@ -1230,10 +1253,9 @@ fn submit_bound<'a>(
     let multi = count > 1
         || dst.opaque()
         || !c.inputs.barriers.is_empty()
-        || c.inputs
-            .pending
-            .iter()
-            .any(|p| p.raster.expands() || p.state.program.output_mask() & !1 != 0);
+        || c.inputs.pending.iter().any(|p| {
+            p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() & !1 != 0
+        });
     let target_for = |plane: &'a super::framebuffer::Plane| ColorAttachment {
         buffer: &plane.buffer,
         size: plane.size,
@@ -1344,7 +1366,12 @@ fn submit_bound<'a>(
         if !has_stencil {
             state.stencil = None
         }
-        for (v, points) in packet.vertices.iter().enumerate() {
+        for v in 0..packet.primitives() {
+            let points = if packet.generated.is_some() {
+                [[0.; 2]; 3]
+            } else {
+                packet.vertices[v]
+            };
             for side in 0..packet.raster.passes() {
                 let (native, external) =
                     polygon::state_for(packet, state, v, side, dst.size, has_depth);
@@ -1357,7 +1384,7 @@ fn submit_bound<'a>(
                         triangle: Triangle {
                             size: dst.size,
                             stride: dst.stride,
-                            points: *points,
+                            points,
                             clear: [0; 4],
                             color: [0; 4],
                         },

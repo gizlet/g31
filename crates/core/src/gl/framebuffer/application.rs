@@ -118,9 +118,15 @@ fn link_with_bindings(
     stages: impl IntoIterator<Item = [CString; 2]>,
     before_link: impl FnOnce(u32),
 ) -> u32 {
+    link_typed([0x8b31, 0x8b30].into_iter().zip(stages), before_link)
+}
+fn link_typed(
+    stages: impl IntoIterator<Item = (u32, [CString; 2])>,
+    before_link: impl FnOnce(u32),
+) -> u32 {
     let program = gl!(c"glCreateProgram", extern "C" fn() -> u32)();
     assert_ne!(program, 0);
-    for (stage, strings) in [0x8b31, 0x8b30].into_iter().zip(stages) {
+    for (stage, strings) in stages {
         let id = gl!(c"glCreateShader", extern "C" fn(u32) -> u32)(stage);
         assert_ne!(id, 0);
         let pointers = strings.each_ref().map(|s| s.as_ptr());

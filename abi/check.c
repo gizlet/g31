@@ -118,6 +118,41 @@ static int shaders(const struct g31_gl_api *gl) {
     if (get_error()!=0x502) return 85;
     use(0);
     del_program(p);
+
+    /* Link an ES geometry shader after retiring a compute program. The
+     * scalar counter belongs only to the geometry stage. A short scalar
+     * query must not overwrite either neighbor. */
+    const uint32_t stages[]={0x8b31,0x8dd9,0x8b30};
+    const char *bodies[]={
+        "layout(location=0) in vec4 p;void main(){gl_Position=p;}",
+        "layout(points) in;layout(invocations=2) in;layout(points,max_vertices=1) out;"
+        "layout(std430,binding=0) buffer Counters { uint calls; };out vec4 tint;"
+        "void main(){atomicAdd(calls,1u);if(gl_InvocationID==0)return;"
+        "gl_Position=gl_in[0].gl_Position;tint=vec4(1.0);EmitVertex();}",
+        "in vec4 tint;layout(location=0) out vec4 color;void main(){color=tint;}"
+    };
+    p=program();
+    for (int i=0;i<3;i++) {
+        const char *parts[]={"#version 320 es\nprecision highp float;\n",bodies[i]};
+        shader=make(stages[i]);
+        if (!shader) return 112;
+        source(shader,2,parts,NULL);
+        compile(shader);
+        attach(p,shader);
+        del_shader(shader);
+    }
+    link(p);
+    query(p,0x8b82,&success);
+    int invocations[3]={91,-1,37};
+    query(p,0x887f,invocations+1);
+    if (!success || invocations[0]!=91 || invocations[1]!=2 || invocations[2]!=37) return 113;
+    if (index(p,0x92e6,"Counters")!=0 || index(p,0x92e5,"calls")!=0) return 114;
+    const uint32_t properties[]={0x9306,0x9309,0x930a,0x930b};
+    props(p,0x92e5,0,4,properties,4,&written,info);
+    if (written!=4 || info[0] || info[1]!=1 || info[2] || info[3]) return 115;
+    use(p);
+    del_program(p);
+    use(0);
     if (get_error() || !gl->unbind(ctx) || gl->unbind(ctx)) return 8;
     gl->destroy(ctx);
     return 0;

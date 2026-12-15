@@ -34,6 +34,7 @@ fn producer(width: u32, maximum: u32, invocations: u32) -> Shader {
         flat: false,
         writes_primitive_id: true,
         writes_point_size: true,
+        counter: None,
         kernel: b.finish().unwrap(),
     }
 }

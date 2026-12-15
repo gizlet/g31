@@ -2,8 +2,10 @@
 //! interval. The shared GL store waits for it on first use. Dispatching
 //! contexts also retain the fence across deletion, orphaning and rebinding.
 use super::*;
+mod geometry;
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
+pub(super) use geometry::{GeometryJob, publish_geometry};
 use std::{
     ops::Range,
     sync::{MutexGuard, atomic::AtomicBool},
@@ -129,13 +131,14 @@ impl Drop for Charge {
 }
 
 pub(super) struct Write {
+    projection: Option<geometry::Projection>,
     target: Range<usize>,
     buffer: Buffer,
     fence: Fence,
     // A later readback can fail after glFinish retired the fence. Keep a
     // loss latch independent of queue membership and client buffer names.
     failed: Arc<AtomicBool>,
-    _charge: Charge,
+    _charge: Arc<Charge>,
 }
 impl Write {
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -166,7 +169,11 @@ impl Bytes {
                 .ok_or(INVALID_OPERATION)?;
             // The shader cannot read old bytes and writes a tightly packed
             // prefix. The CPU copy preserves both neighbors of that prefix.
-            if let Err(err) = write.buffer.read(0, dst) {
+            let copy = match &write.projection {
+                Some(projection) => projection.read(&write.buffer, dst),
+                None => write.buffer.read(0, dst),
+            };
+            if let Err(err) = copy {
                 if err.kind() == std::io::ErrorKind::OutOfMemory {
                     return Err(OUT_OF_MEMORY);
                 }
@@ -600,11 +607,12 @@ pub(in crate::gl) fn dispatch(
         code
     })?;
     let write = Arc::new(Write {
+        projection: None,
         buffer: output,
         target,
         fence,
         failed: buffers.failed.clone(),
-        _charge: charge,
+        _charge: Arc::new(charge),
     });
     // Discard a superseded readback only after the replacement has been
     // accepted. The dispatching context still observes every fence.
@@ -758,11 +766,12 @@ pub(super) fn capture(
     for (t, (buffer, charge)) in targets.iter().zip(outputs) {
         let bytes = &mut locked[which(t)];
         let w = Arc::new(Write {
+            projection: None,
             buffer,
             target: t.range.clone(),
             fence: fence.clone(),
             failed: buffers.failed.clone(),
-            _charge: charge,
+            _charge: Arc::new(charge),
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());

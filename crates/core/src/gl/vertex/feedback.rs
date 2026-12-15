@@ -288,6 +288,9 @@ extern "C" fn begin(mode: u32) {
         if !matches!(mode, 0 | 1 | TRIANGLES) {
             return Err(INVALID_ENUM);
         }
+        if c.geometry().is_some_and(|g| g.output_class() != mode) {
+            return Err(INVALID_OPERATION);
+        }
         let obj = c.inputs.feedback.object();
         if obj.run.is_some() {
             return Err(INVALID_OPERATION);
@@ -412,6 +415,13 @@ fn complete(
     Ok(count / width * width)
 }
 impl Bindings {
+    pub fn advance_geometry(&mut self, vertices: usize) -> Result<()> {
+        if vertices > 0 {
+            let run = self.object_mut().run.as_mut().ok_or(INVALID_OPERATION)?;
+            run.vertices = run.vertices.checked_add(vertices).ok_or(OUT_OF_MEMORY)?;
+        }
+        Ok(())
+    }
     pub fn validate_mode(&self, mode: u32) -> Result<()> {
         if self
             .object()
