@@ -196,7 +196,7 @@ impl<'a> Plan<'a> {
             }
             if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
-                let depth_pair = info.plane.is_some_and(|p| p.depth_pair);
+                let depth_pair = info.plane().is_some_and(|p| p.depth_pair);
                 if depth_pair != item.program.restores_depth()
                     || depth_pair
                         && (self.depth.is_none() || self.states[i] != RasterState::depth_restore())
@@ -377,16 +377,7 @@ impl Device {
         for (i, record) in draws.iter().enumerate() {
             plan.states[i] = record.state;
             if let Some(src) = record.texture {
-                if src.buffer.file_id() != self.id()
-                    || src.buffer.mapping() != src.info.mapping
-                    || src.source.as_ref().map(Buffer::mapping) != src.info.plane.map(|p| p.mapping)
-                    || src
-                        .source
-                        .as_ref()
-                        .is_some_and(|b| b.file_id() != self.id())
-                {
-                    return Err(invalid("foreign sampled texture"));
-                }
+                src.validate(self)?;
                 plan.textures[i] = Some(src.info);
                 for bo in std::iter::once(&src.buffer).chain(src.source.iter()) {
                     if !textures.iter().any(|old| old.handle() == bo.handle()) {
@@ -772,6 +763,74 @@ mod tests {
     }
 
     #[test]
+    fn two_samplers_share_only_the_original_upload_across_both_job_slots() {
+        use crate::{SamplerParams, Wrap, triangle::raster::TextureSource};
+        let program = crate::triangle::sampled::program().unwrap();
+        let draws = crate::triangle::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let binding = |handle: u32| Mapping {
+            handle,
+            generation: u64::from(handle),
+            reservation: u64::from(handle),
+            gpu_va: u64::from(handle + 1) << 24,
+            size: 4096,
+            ..map()[0]
+        };
+        let mut upload = TextureInfo::probe(binding(6));
+        upload.levels = 4;
+        let mut sampler = upload.sampler;
+        sampler.mip = Some(crate::Filter::Linear);
+        let old = upload.rebound(binding(7), sampler, SamplerParams::default());
+        let first = old.rebound(
+            binding(8),
+            sampler,
+            SamplerParams {
+                bias: -1.5,
+                ..Default::default()
+            },
+        );
+        sampler.wrap[0] = Wrap::Border;
+        let second = first.rebound(
+            binding(9),
+            sampler,
+            SamplerParams {
+                min_lod: 2.,
+                ..Default::default()
+            },
+        );
+        plan.textures.copy_from_slice(&[Some(first), Some(second)]);
+        let image = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&image, map()).unwrap();
+        assert_eq!(space.check(&vt).unwrap().handles(), &[1, 3, 4, 6, 8, 9]);
+        assert_eq!(
+            space.check(&fs).unwrap().handles(),
+            &[1, 2, 3, 4, 5, 6, 8, 9]
+        );
+        for source in [
+            map()[4],
+            binding(9),
+            Mapping {
+                file: 2,
+                ..binding(6)
+            },
+            Mapping {
+                generation: 99,
+                ..binding(6)
+            },
+            Mapping {
+                size: 1279,
+                ..binding(6)
+            },
+        ] {
+            plan.textures[1] = Some(TextureInfo {
+                source: TextureSource::Levels(source),
+                ..second
+            });
+            assert!(plan.graph(&image, map()).is_err());
+        }
+    }
+
+    #[test]
     fn depth_restore_checks_second_texture_header_and_shared_surface() {
         use crate::triangle::raster::Plane;
         let program = g31_compiler::graphics::depth_restore().unwrap();
@@ -791,7 +850,8 @@ mod tests {
             levels: 1,
             clamped: false,
             sampler: crate::Sampler::NEAREST,
-            plane: Some(Plane {
+            params: crate::SamplerParams::default(),
+            source: crate::triangle::raster::TextureSource::Plane(Plane {
                 depth_pair: true,
                 mapping: mapping(7),
                 offset: 0,
@@ -857,7 +917,7 @@ mod tests {
             ..map()[0]
         };
         let mut info = TextureInfo::probe(table);
-        info.plane = Some(Plane {
+        info.source = crate::triangle::raster::TextureSource::Plane(Plane {
             depth_pair: false,
             mapping: pixels,
             offset: 128,
@@ -879,7 +939,10 @@ mod tests {
             },
         ] {
             let mut bad = info;
-            bad.plane.as_mut().unwrap().mapping = m;
+            bad.source = crate::triangle::raster::TextureSource::Plane(Plane {
+                mapping: m,
+                ..info.plane().unwrap()
+            });
             plan.textures[1] = Some(bad);
             assert!(plan.graph(&image, map()).is_err());
         }

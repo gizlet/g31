@@ -271,7 +271,7 @@ fn batch_graph(
                 return Err(invalid("invalid texture binding"));
             }
             let bo = space.insert(m).map_err(io::Error::other)?;
-            let paired = info.plane.is_some_and(|p| p.depth_pair);
+            let paired = info.plane().is_some_and(|p| p.depth_pair);
             if program.is_some_and(Program::restores_depth) != paired
                 || paired && depth.is_none()
                 || ptr(g, 520) as u32 != if paired { 0x20001 } else { 0x10001 }
@@ -283,20 +283,20 @@ fn batch_graph(
             let sampler = Address::new(bo, table_size, 32);
             let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
             let bytes = info.descriptor()?;
-            let (source, offset) = if let Some(plane) = info.plane {
-                let source = plane.mapping.bo();
+            let source = if let Some(mapping) = info.separate_storage() {
+                let source = mapping.bo();
                 if [a, b, c, d, e, bo].contains(&source)
                     || depth.is_some_and(|z| z.mapping.bo() == source)
                 {
                     return Err(invalid("texture feedback or aliased output"));
                 }
-                (
-                    space.insert(plane.mapping).map_err(io::Error::other)?,
-                    u64::from(plane.offset),
-                )
+                space.insert(mapping).map_err(io::Error::other)?
             } else {
-                (bo, sampled::PIXELS as u64)
+                bo
             };
+            let offset = info
+                .plane()
+                .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
             first.reference(tiler, texture, ptr(g, 352));
             first.reference(tiler, sampler, ptr(g, 360));
             second.indirect(arena, texture);
@@ -308,7 +308,7 @@ fn batch_graph(
                 }
                 let mut base = offset;
                 for mip in 0..usize::from(info.levels) {
-                    let size = if let Some(plane) = info.plane {
+                    let size = if let Some(plane) = info.plane() {
                         u64::from(plane.stride) * u64::from(info.size[1])
                     } else {
                         u64::from(raster::level_layout(info.size, mip)?.1)
