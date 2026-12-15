@@ -2,17 +2,140 @@
 //! number of CPU-side raster slots. Only a query or feedback cursor needs
 //! to observe counts, and neither path re-executes user code.
 use super::*;
-use g31_compiler::geometry::Pipeline;
+use g31_compiler::{
+    geometry::{Arena, Pipeline},
+    tessellation::Pipeline as Patches,
+};
 use g31_linux::{GeometryOutput, Vertex};
+use std::ops::Range;
 
 pub(super) struct Generated {
     pub capacity: usize,
     pub bytes: usize,
-    pub output: Option<GeometryOutput>,
+    pub batches: usize,
+    pub outputs: Vec<GeometryOutput>,
+}
+
+pub(super) enum PipelineKind<'a> {
+    GS(Pipeline<'a>),
+    Patch(Arc<Patches>),
+}
+
+pub(super) struct Batch<'a> {
+    pub kind: PipelineKind<'a>,
+    pub vertices: Range<usize>,
+    pub first: u32,
+    pub capacity: usize,
+    pub segments: u32,
+    pub vertex_bytes: usize,
+    pub counter: bool,
+    bytes: usize,
+}
+
+impl<'a> Batch<'a> {
+    fn new(kind: PipelineKind<'a>, first: u32, page: usize) -> Result<Self> {
+        let mut bytes = 0;
+        let mut vertex_bytes = 0;
+        let mut add = |(arena, size): (Arena, u32)| {
+            bytes += (size as usize).next_multiple_of(page);
+            if arena == Arena::Vertices {
+                vertex_bytes = size as usize;
+            }
+        };
+        let (n, input, segments, capacity, counter) = match &kind {
+            PipelineKind::GS(p) => {
+                p.arenas().for_each(&mut add);
+                (
+                    p.primitives(),
+                    p.input_vertices(),
+                    p.segments(),
+                    p.capacity() / p.output_vertices(),
+                    p.uses_counter(),
+                )
+            }
+            PipelineKind::Patch(p) => {
+                p.arenas().for_each(&mut add);
+                (
+                    p.patches(),
+                    p.input_vertices(),
+                    p.segments(),
+                    p.capacity() / p.output_vertices(),
+                    p.uses_counter(),
+                )
+            }
+        };
+        if counter {
+            bytes += page;
+        }
+        Ok(Self {
+            kind,
+            vertices: (first * input) as usize..((first + n) * input) as usize,
+            first,
+            capacity: segments as usize * capacity as usize,
+            segments,
+            counter,
+            vertex_bytes,
+            bytes,
+        })
+    }
+}
+
+fn split<'a>(
+    g: &'a Geometry,
+    input: u32,
+    groups: u32,
+    per_instance: u32,
+    page: usize,
+) -> Result<Vec<Batch<'a>>> {
+    let mut out = Vec::new();
+    if let Some(tess) = &g.patches {
+        let base = tess.specialize(g.shader.as_deref(), input)?;
+        // Even before allocating the batch table, every reserved vertex
+        // needs storage both in a segment and in the compact list.
+        let minimum = u64::from(groups)
+            * u64::from(base.segments())
+            * u64::from(base.capacity())
+            * 2
+            * u64::from(g31_compiler::geometry::VERTEX);
+        if minimum > polygon::OUTPUT_LIMIT as u64 {
+            return Err(OUT_OF_MEMORY);
+        }
+        // Bound transient work without splitting a patch. A GS sees
+        // dense, per-instance IDs so its rank pass owns complete instances.
+        let units = if base.has_geometry() { per_instance } else { 1 };
+        let slots = base
+            .segments()
+            .checked_mul(units)
+            .filter(|n| *n <= 65535)
+            .ok_or(OUT_OF_MEMORY)?;
+        let size = (4096 / slots).max(1) * units;
+        let mut first = 0;
+        let mut cached: Option<Arc<Patches>> = None;
+        while first < groups {
+            let n = size.min(groups - first);
+            let p = if n == 1 {
+                base.clone()
+            } else if let Some(p) = cached.as_ref().filter(|p| p.patches() == n) {
+                (*p).clone()
+            } else {
+                let p = Arc::new(base.resized(n).map_err(|_| OUT_OF_MEMORY)?);
+                cached = Some(p.clone());
+                p
+            };
+            out.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+            out.push(Batch::new(PipelineKind::Patch(p), first, page)?);
+            first += n;
+        }
+    } else {
+        let gs = g.shader.as_ref().ok_or(INVALID_OPERATION)?;
+        let p = Pipeline::new(gs, groups).map_err(|_| OUT_OF_MEMORY)?;
+        out.push(Batch::new(PipelineKind::GS(p), 0, page)?);
+    }
+    Ok(out)
 }
 
 pub(super) struct Prepared<'a> {
-    pub(super) pipeline: Pipeline<'a>,
+    pub(super) batches: Vec<Batch<'a>>,
     pub(super) capture: feedback::Capture,
     pub(super) packet: Packet,
     pub(super) per_instance: u32,
@@ -26,8 +149,15 @@ pub(super) fn prepare<'a>(
     page: usize,
     discard: bool,
 ) -> Result<Prepared<'a>> {
-    let shader = &geometry.shader;
-    let input = shader.input_vertices as usize;
+    let input = if geometry.patches.is_some() {
+        c.patch_vertices as usize
+    } else {
+        geometry
+            .shader
+            .as_ref()
+            .ok_or(INVALID_OPERATION)?
+            .input_vertices as usize
+    };
     if total == 0
         || instances == 0
         || !total.is_multiple_of(input)
@@ -36,13 +166,13 @@ pub(super) fn prepare<'a>(
         return Err(INVALID_OPERATION);
     }
     let groups = u32::try_from(total / input).map_err(|_| OUT_OF_MEMORY)?;
-    let pipeline = Pipeline::new(shader, groups).map_err(|_| OUT_OF_MEMORY)?;
     let per_instance = (total / input / instances) as u32;
-    let capacity = pipeline.segments() as usize * shader.max_primitives as usize;
+    let batches = split(geometry, input as u32, groups, per_instance, page)?;
+    let capacity = batches.iter().map(|b| b.capacity).sum::<usize>();
     let class = geometry.output_class();
     let raster = c
         .raster
-        .for_primitive(c.client, class, shader.writes_point_size)?
+        .for_primitive(c.client, class, geometry.writes_point_size())?
         .with_secondary(state.program.dual_source())
         .routed(c.frames.draw_slots() & state.program.output_mask());
     if !discard {
@@ -53,28 +183,25 @@ pub(super) fn prepare<'a>(
     }
     let capture = c.inputs.feedback.plan(
         class,
-        capacity * shader.output_vertices as usize,
+        capacity * geometry.output_vertices() as usize,
         &state.program,
     )?;
     // Bound the whole generation before launching the user's GS, including
     // both scan temporaries, input capture and any padded final lanes.
-    let bytes = pipeline
-        .arenas()
-        .map(|(_, size)| (size as usize).next_multiple_of(page))
-        .sum::<usize>()
-        + if shader.kernel.uses_counter() {
-            page
-        } else {
-            0
-        };
+    let bytes = batches.iter().map(|b| b.bytes).sum::<usize>();
     if bytes > polygon::OUTPUT_LIMIT {
         return Err(OUT_OF_MEMORY);
     }
+    let mut outputs = Vec::new();
+    outputs
+        .try_reserve_exact(batches.len())
+        .map_err(|_| OUT_OF_MEMORY)?;
     let packet = Packet {
         generated: Some(Box::new(Generated {
             capacity,
             bytes,
-            output: None,
+            batches: batches.len(),
+            outputs,
         })),
         per_instance: per_instance as usize,
         edges: polygon::Edges::Uniform(7),
@@ -88,7 +215,7 @@ pub(super) fn prepare<'a>(
         colors: None,
     };
     Ok(Prepared {
-        pipeline,
+        batches,
         capture,
         packet,
         per_instance,
@@ -106,9 +233,9 @@ pub(super) fn draw(
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
     let page = device.info().page_size as usize;
     let Prepared {
-        pipeline,
+        batches,
         capture,
-        packet,
+        mut packet,
         per_instance,
     } = prepare(
         c,
@@ -120,46 +247,68 @@ pub(super) fn draw(
         discard,
     )?;
     let inputs = &mut c.inputs;
+    if batches.len() > 1 {
+        storage::preflight_geometry(&inputs.storage, &capture, &packet.state, batches[0].counter)?;
+    }
     let previous = inputs.budget;
-    let state = if discard {
-        &packet.state
+    // Retain the reserved vector in the packet during admission. The host
+    // budget charges its actual capacity, including the empty prefix.
+    let current = if discard {
+        &mut packet
     } else {
         inputs.push_packet(packet, page)?;
-        &inputs.pending.last().unwrap().state
+        inputs.pending.last_mut().ok_or(INVALID_OPERATION)?
     };
-    let job = storage::GeometryJob {
-        pipeline: &pipeline,
-        shader: &geometry,
-        state,
-        vertices,
-        per_instance,
-        capture,
-        query: inputs.queries.needs_generated(),
-    };
-    let publication = storage::publish_geometry(&mut inputs.storage, device, job);
-    let (output, generated, written) = match publication {
-        Ok(value) => value,
-        Err(error) => {
-            if !discard {
-                inputs.pending.pop();
-                inputs.budget = previous;
-            }
-            return Err(error);
+    let outputs = &mut current.generated.as_mut().ok_or(INVALID_OPERATION)?.outputs;
+    let state = &current.state;
+    let mut issued = false;
+    let generated = || -> Result<()> {
+        let mut previous_fence: Option<g31_linux::Fence> = None;
+        let mut whole = Some(capture);
+        for batch in &batches {
+            let inputs_list = previous_fence.as_ref();
+            let capture = if batches.len() == 1 {
+                whole.take().unwrap()
+            } else {
+                inputs.feedback.plan(
+                    geometry.output_class(),
+                    batch.capacity * geometry.output_vertices() as usize,
+                    &state.program,
+                )?
+            };
+            let job = storage::GeometryJob {
+                batch,
+                inputs: inputs_list.as_slice(),
+                shader: &geometry,
+                state,
+                vertices: &vertices[batch.vertices.clone()],
+                per_instance,
+                capture,
+                query: inputs.queries.needs_generated(),
+            };
+            let (output, produced, written) =
+                storage::publish_geometry(&mut inputs.storage, device, job)?;
+            issued = true;
+            inputs
+                .feedback
+                .advance_geometry(written * geometry.output_vertices() as usize)?;
+            inputs.queries.record(produced, written);
+            previous_fence = Some(output.indirect_fence().clone());
+            outputs.push(output);
         }
+        Ok(())
     };
-    if !discard {
-        inputs
-            .pending
-            .last_mut()
-            .unwrap()
-            .generated
-            .as_mut()
-            .unwrap()
-            .output = Some(output);
+    if let Err(error) = generated() {
+        if !discard {
+            inputs.pending.pop();
+            inputs.budget = previous;
+        }
+        // Side effects from an accepted prefix cannot be replayed.
+        if issued || error == 0x507 {
+            inputs.storage.fail_generated();
+            return Err(0x507);
+        }
+        return Err(error);
     }
-    inputs
-        .feedback
-        .advance_geometry(written * geometry.shader.output_vertices as usize)?;
-    inputs.queries.record(generated, written);
     Ok(())
 }

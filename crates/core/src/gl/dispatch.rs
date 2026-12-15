@@ -161,10 +161,32 @@ extern "C" fn get_error() -> u32 {
             .map_or(0, |b| std::mem::take(&mut lock(&b.0.state).error))
     })
 }
+extern "C" fn patch_parameter(key: u32, value: i32) {
+    current(|c| {
+        if c.legacy.in_begin() || c.client != Client::Es {
+            return Err(INVALID_OPERATION);
+        }
+        if key != 0x8e72 {
+            return Err(INVALID_ENUM);
+        }
+        if !(1..=32).contains(&value) {
+            return Err(INVALID_VALUE);
+        }
+        c.patch_vertices = value as u32;
+        Ok(())
+    });
+}
 extern "C" fn create_shader(stage: u32) -> u32 {
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
+        }
+        if matches!(stage, 0x8e87 | 0x8e88) && c.client == Client::Es {
+            return lock(&c.objects).create_shader(if stage == 0x8e88 {
+                ShaderKind::Control
+            } else {
+                ShaderKind::Evaluation
+            });
         }
         if stage == 0x8dd9 && !c.compatibility {
             return lock(&c.objects).create_shader(ShaderKind::Geometry);
@@ -337,6 +359,8 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
                 ShaderKind::Graphics(Stage::Fragment) => 0x8b30,
                 ShaderKind::Compute => compute::SHADER as i32,
                 ShaderKind::Geometry => 0x8dd9,
+                ShaderKind::Control => 0x8e88,
+                ShaderKind::Evaluation => 0x8e87,
             },
             0x8b80 => shader.deleted.into(),
             0x8b81 => shader.compiled().into(),
@@ -348,6 +372,10 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
         let program = t.program(name)?;
         match pname {
             0x8916..=0x8918 | 0x887f => program.geometry_parameter(pname)?,
+            0x8e75..=0x8e79 => program
+                .patches()
+                .ok_or(INVALID_OPERATION)?
+                .parameter(pname)?,
             0x8c7f | 0x8c83 | 0x8c76 => super::feedback_program::parameter(program, pname)?,
             0x8b80 => program.deleted.into(),
             0x8b82 => program.linked().into(),
@@ -377,7 +405,7 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
         }
         let table = lock(&c.objects);
         if !is_shader
-            && (pname == 0x887f && c.client != Client::Es
+            && (matches!(pname, 0x887f | 0x8e75..=0x8e79) && c.client != Client::Es
                 || matches!(pname, 0x8916..=0x8918) && c.compatibility)
         {
             return Err(INVALID_ENUM);
@@ -656,7 +684,28 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x9124 if !c.compatibility => 10,
         0x8de1 if !c.compatibility => 64 * 10,
         0x8ddf | 0x8a2c | 0x8c29 if !c.compatibility => 0,
-        0x8e5a if c.client == Client::Es => 32,
+        0x8e72 if c.client == Client::Es => c.patch_vertices as i32,
+        0x8e5a | 0x8e7d if c.client == Client::Es => 32,
+        0x8e7e if c.client == Client::Es => 64,
+        0x886c | 0x886d | 0x8e83 if c.client == Client::Es => 4,
+        0x8e86 if c.client == Client::Es => 9,
+        0x8e85 if c.client == Client::Es => 4 * 32 + 6,
+        0x8e84 if c.client == Client::Es => 6,
+        0x8e7f..=0x8e82
+        | 0x8e89
+        | 0x8e8a
+        | 0x92cd
+        | 0x92ce
+        | 0x92d3
+        | 0x92d4
+        | 0x90cb
+        | 0x90cc
+        | 0x90d9
+            if c.client == Client::Es =>
+        {
+            0
+        }
+        0x90d8 if c.client == Client::Es => 1,
         0x92cf | 0x92d5 | 0x90cd if c.client == Client::Es => 0,
         0x90d7 | 0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
@@ -761,6 +810,7 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
         b"glGetStringi"=>indexed_string,b"glGetIntegerv"=>get_integer,
         b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
         b"glUniformMatrix4fv"=>matrix4,
+        b"glPatchParameteri"=>patch_parameter,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,
         b"glIsShader"=>is_shader,b"glIsProgram"=>is_program,b"glDeleteShader"=>delete_shader,b"glDeleteProgram"=>delete_program,
         b"glAttachShader"=>attach,b"glDetachShader"=>detach,b"glShaderSource"=>source,b"glCompileShader"=>compile,

@@ -99,14 +99,14 @@ fn real_programs_capture_last_stage_outputs_and_only_budget_internal_draws() {
             current(|c| {
                 let g = c.geometry().unwrap();
                 assert_eq!(g.output_class(), mode);
-                assert_eq!(g.shader.kernel.uses_counter(), es);
+                assert_eq!(g.shader.as_ref().unwrap().kernel.uses_counter(), es);
                 assert_eq!(g.vertex.feedback().unwrap().strides(), [16]);
                 let state = c.record()?;
                 assert_eq!(state.program.feedback().unwrap().strides(), [32]);
                 let plan = geometry::prepare(c, &g, state, width * n, 1, 4096, false)?;
-                let cap = (n as u32 * lanes * g.shader.max_primitives) as usize;
+                let cap = (n as u32 * lanes * g.shader.as_ref().unwrap().max_primitives) as usize;
                 assert_eq!(plan.packet.primitives(), cap);
-                assert_eq!(plan.pipeline.segments(), n as u32 * lanes);
+                assert_eq!(plan.batches[0].segments, n as u32 * lanes);
                 assert_eq!(plan.capture.generated, cap);
                 assert_eq!(plan.capture.written, 1);
                 assert_eq!(plan.capture.targets[0].range, 12..12 + width * 32);

@@ -153,6 +153,64 @@ static int shaders(const struct g31_gl_api *gl) {
     use(p);
     del_program(p);
     use(0);
+
+    /* A patch program has two separate programmable tessellation stages.
+     * Setting the input size never overwrites the linked output size. */
+    void (*patch)(uint32_t,int)=gl->get_proc("glPatchParameteri");
+    void (*integer)(uint32_t,int *)=gl->get_proc("glGetIntegerv");
+    if (!patch || !integer || get_error()) return 116;
+    int size[3]={13,0,17};
+    integer(0x8e72,size+1);
+    if (size[1]!=3) return 117;
+    patch(0x8e72,4);
+    patch(0x8e72,0);
+    if (get_error()!=0x501) return 118;
+    integer(0x8e72,size+1);
+    if (size[0]!=13 || size[1]!=4 || size[2]!=17) return 119;
+    const uint32_t tess_stages[]={0x8b31,0x8e88,0x8e87,0x8b30};
+    const char *parts_tess[]={
+        bodies[0],
+        "layout(vertices=3) out;layout(std430,binding=0) buffer Calls {uint count;};"
+        "void main(){atomicAdd(count,1u);"
+        "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position;"
+        "if(gl_InvocationID==0){gl_TessLevelInner[0]=2.5;"
+        "gl_TessLevelOuter[0]=2.5;gl_TessLevelOuter[1]=2.5;gl_TessLevelOuter[2]=2.5;}}",
+        "layout(triangles,fractional_odd_spacing,cw) in;out vec4 tint;"
+        "void main(){gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+"
+        "gl_in[1].gl_Position*gl_TessCoord.y+gl_in[2].gl_Position*gl_TessCoord.z;"
+        "tint=vec4(gl_TessCoord,1.0);}",
+        bodies[2]
+    };
+    p=program();
+    for (int i=0;i<4;i++) {
+        const char *parts[]={"#version 320 es\nprecision highp float;\n",parts_tess[i]};
+        shader=make(tess_stages[i]);
+        if (!shader) return 120;
+        source(shader,2,parts,NULL);
+        compile(shader);
+        attach(p,shader);
+        del_shader(shader);
+        if (i==1) {
+            link(p);
+            query(p,0x8b82,&success);
+            if (success) return 121;
+        }
+    }
+    link(p);
+    query(p,0x8b82,&success);
+    if (!success || index(p,0x92e6,"Calls")!=0 || index(p,0x92e5,"count")!=0) return 122;
+    const int expected[]={3,4,0x8e7b,0x900,0};
+    for (int i=0;i<5;i++) {
+        size[1]=-1;
+        query(p,0x8e75+i,size+1);
+        if (size[0]!=13 || size[1]!=expected[i] || size[2]!=17) return 123;
+    }
+    const uint32_t referenced[]={0x9306,0x9307,0x9308,0x9309};
+    props(p,0x92e5,0,4,referenced,4,&written,info);
+    if (written!=4 || info[0] || info[1]!=1 || info[2] || info[3]) return 124;
+    use(p);
+    del_program(p);
+    use(0);
     if (get_error() || !gl->unbind(ctx) || gl->unbind(ctx)) return 8;
     gl->destroy(ctx);
     return 0;

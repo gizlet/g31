@@ -91,7 +91,7 @@ impl Budget {
                 .checked_add(g.bytes)
                 .filter(|n| *n <= OUTPUT_LIMIT)
                 .ok_or(OUT_OF_MEMORY)?;
-            self.blocks[0] += 1;
+            self.blocks[0] += g.batches;
             return Ok(self);
         }
         if !packet.raster.expands() {
@@ -149,17 +149,23 @@ impl<'a> Prepared<'a> {
         let mut outstanding = 0;
         for (index, packet) in inputs.pending.iter().enumerate() {
             if let Some(g) = &packet.generated {
-                let source = g
-                    .output
-                    .as_ref()
-                    .ok_or(INVALID_OPERATION)?
-                    .expanded(&packet.state.program)
-                    .map_err(error)?;
-                out.sides[0].push(Block {
-                    packet: index,
-                    range: 0..g.capacity,
-                    source,
-                });
+                if g.outputs.len() != g.batches {
+                    return Err(INVALID_OPERATION);
+                }
+                let mut start = 0;
+                for generation in &g.outputs {
+                    let stop = start + generation.primitive_capacity() as usize;
+                    let source = generation.expanded(&packet.state.program).map_err(error)?;
+                    out.sides[0].push(Block {
+                        packet: index,
+                        range: start..stop,
+                        source,
+                    });
+                    start = stop;
+                }
+                if start != g.capacity {
+                    return Err(INVALID_OPERATION);
+                }
                 continue;
             }
             if !packet.raster.expands() {

@@ -1,6 +1,7 @@
 //! A packed GS buffer stays GPU-resident for rendering and feedback.
 //! Materialize requested fields in the GL store only on a CPU access,
 //! at the same sync point as a normal transform-feedback Write.
+use super::super::geometry::{Batch, PipelineKind};
 use super::*;
 use g31_compiler::graphics::FeedbackProgram;
 use g31_linux::GeometryOutput;
@@ -119,8 +120,79 @@ fn counts(command: &[u8; 32], cap: usize, width: usize, invocations: usize) -> R
     Ok(produced)
 }
 
+fn destinations(
+    storage: &Bindings,
+    capture: &feedback::Capture,
+    state: &Recorded,
+    atomic: bool,
+) -> Result<Vec<Destination>> {
+    let mut targets = Vec::new();
+    let feedback_count = capture.targets.len();
+    if feedback_count > 0 {
+        let layout = state.program.feedback().ok_or(INVALID_OPERATION)?;
+        for (slot, t) in capture.targets.iter().enumerate() {
+            targets.push(Destination {
+                store: t.store.clone(),
+                span: t.range.clone(),
+                projection: Some(Projection::new(
+                    layout,
+                    slot,
+                    state.program.varying().ok_or(INVALID_OPERATION)?,
+                )?),
+            });
+        }
+    }
+    if atomic {
+        let binding = storage.slots[0].as_ref().ok_or(INVALID_OPERATION)?;
+        let span = binding.output(lock(&binding.store).data.len(), 4)?;
+        targets.push(Destination {
+            store: binding.store.clone(),
+            span,
+            projection: None,
+        });
+    }
+    for (i, t) in targets.iter().enumerate() {
+        if t.span.is_empty()
+            || targets[..i].iter().any(|prev| {
+                Arc::ptr_eq(&prev.store, &t.store)
+                    && prev.span.start < t.span.end
+                    && t.span.start < prev.span.end
+            })
+        {
+            return Err(INVALID_OPERATION);
+        }
+    }
+
+    Ok(targets)
+}
+
+/// A collision can be in the last batch even when the first batch fits.
+/// Validate the entire potential append range before any user work.
+pub(in crate::gl::vertex) fn preflight_geometry(
+    storage: &Bindings,
+    capture: &feedback::Capture,
+    state: &Recorded,
+    atomic: bool,
+) -> Result<()> {
+    for target in destinations(storage, capture, state, atomic)? {
+        let bytes = lock(&target.store);
+        if bytes.mapping.is_some() || target.span.end > bytes.data.len() {
+            return Err(INVALID_OPERATION);
+        }
+        if bytes
+            .writes
+            .iter()
+            .any(|w| w.failed.load(Ordering::Acquire))
+        {
+            return Err(CONTEXT_LOST);
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::gl::vertex) struct GeometryJob<'a> {
-    pub pipeline: &'a g31_compiler::geometry::Pipeline<'a>,
+    pub batch: &'a Batch<'a>,
+    pub inputs: &'a [&'a Fence],
     pub shader: &'a Geometry,
     pub state: &'a Recorded,
     pub vertices: &'a [g31_linux::Vertex],
@@ -137,7 +209,8 @@ pub(in crate::gl::vertex) fn publish_geometry(
     job: GeometryJob<'_>,
 ) -> Result<(GeometryOutput, usize, usize)> {
     let GeometryJob {
-        pipeline,
+        batch,
+        inputs,
         shader,
         state,
         vertices,
@@ -145,47 +218,19 @@ pub(in crate::gl::vertex) fn publish_geometry(
         capture,
         query,
     } = job;
-    let width = pipeline.output_vertices() as usize;
+    let width = shader.output_vertices() as usize;
     let capacity = capture.generated;
-    let mut targets = Vec::new();
     let feedback_count = capture.targets.len();
-    if feedback_count > 0 {
-        let layout = state.program.feedback().ok_or(INVALID_OPERATION)?;
-        for (slot, t) in capture.targets.into_iter().enumerate() {
-            targets.push(Destination {
-                store: t.store,
-                span: t.range,
-                projection: Some(Projection::new(layout, slot, &shader.shader.varying)?),
-            });
-        }
-    }
-    let atomic = shader.shader.kernel.uses_counter();
-    if atomic {
-        let binding = storage.slots[0].as_ref().ok_or(INVALID_OPERATION)?;
-        let span = binding.output(lock(&binding.store).data.len(), 4)?;
-        targets.push(Destination {
-            store: binding.store.clone(),
-            span,
-            projection: None,
-        });
-    }
+    let targets = destinations(storage, &capture, state, batch.counter)?;
     if storage.failed.load(Ordering::Acquire) || device.is_lost() {
         return Err(CONTEXT_LOST);
     }
     storage.poll(storage.pending.len() + targets.len() > MAX_PENDING)?;
-    let mut stores = Vec::new();
-    for (i, t) in targets.iter().enumerate() {
-        if t.span.is_empty()
-            || targets[..i].iter().any(|prev| {
-                Arc::ptr_eq(&prev.store, &t.store)
-                    && prev.span.start < t.span.end
-                    && t.span.start < prev.span.end
-            })
-        {
-            return Err(INVALID_OPERATION);
-        }
-        stores.push(t.store.clone());
-    }
+    storage
+        .generated
+        .try_reserve(1)
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let mut stores = targets.iter().map(|t| t.store.clone()).collect::<Vec<_>>();
     stores.sort_unstable_by_key(Arc::as_ptr);
     stores.dedup_by(|a, b| Arc::ptr_eq(a, b));
     let mut locked = Vec::new();
@@ -228,11 +273,7 @@ pub(in crate::gl::vertex) fn publish_geometry(
     let mut vertex_charge: Option<Arc<Charge>> = None;
     let mut initial = 0;
     let page = device.info().page_size as usize;
-    let vertex_size = pipeline
-        .arenas()
-        .find(|(a, _)| *a == g31_compiler::geometry::Arena::Vertices)
-        .ok_or(INVALID_OPERATION)?
-        .1;
+    let vertex_size = batch.vertex_bytes;
     for t in &targets {
         let b = &mut locked[which(t)];
         if t.span.end > b.data.len() {
@@ -247,7 +288,7 @@ pub(in crate::gl::vertex) fn publish_geometry(
             );
             4
         } else {
-            vertex_size as usize
+            vertex_size
         };
         // All XFB slots project the same dense VBO. Charge it once even
         // for separate stores and keep the reservation until the last
@@ -263,18 +304,30 @@ pub(in crate::gl::vertex) fn publish_geometry(
         .values
         .get(..shader.vertex.uniform_words())
         .ok_or(INVALID_OPERATION)?;
-    let output = device
-        .expand_geometry_with_counter(
+    let output = match &batch.kind {
+        PipelineKind::GS(p) => device.expand_geometry_with_counter(
             &shader.vertex,
             args,
             vertices,
-            pipeline,
-            0,
+            p,
+            batch.first,
             per_instance,
-            &[],
+            inputs,
             initial,
-        )
-        .map_err(|e| classify(device, e))?;
+        ),
+        PipelineKind::Patch(p) => device.expand_tessellation(
+            &shader.vertex,
+            args,
+            vertices,
+            p,
+            batch.first,
+            per_instance,
+            inputs,
+            initial,
+        ),
+    }
+    .map_err(|e| classify(device, e))?;
+    storage.generated.push_back(output.indirect_fence().clone());
     // Only an application counter or an append cursor needs this summary.
     // Raster submission never uses the number read here to pick a draw.
     let generated = if query || feedback_count != 0 {
@@ -284,7 +337,7 @@ pub(in crate::gl::vertex) fn publish_geometry(
             .indirect()
             .read(0, &mut data)
             .map_err(|_| CONTEXT_LOST)?;
-        counts(&data, capacity, width, pipeline.segments() as usize)?
+        counts(&data, capacity, width, batch.segments as usize)?
     } else {
         0
     };

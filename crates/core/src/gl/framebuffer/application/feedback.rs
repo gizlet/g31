@@ -9,6 +9,8 @@ mod boundary;
 mod geometry_cases;
 #[path = "primitives.rs"]
 mod primitives;
+#[path = "tessellation.rs"]
+mod tessellation_cases;
 
 const APP: &str = include_str!("../../../../../egl/tests/feedback.c");
 const BUFFER: u32 = 0x8c8e;

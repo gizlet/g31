@@ -279,6 +279,25 @@ pub(super) struct VertexOrder {
     pub(super) indices: Vec<usize>,
     pub(super) instances: usize,
 }
+// Drop incomplete patches independently on either side of a restart.
+// In-place compaction never reads beyond the captured element buffer.
+fn patch_indices(mut indices: Vec<usize>, width: usize) -> Result<Vec<usize>> {
+    if !(1..=32).contains(&width) {
+        return Err(INVALID_VALUE);
+    }
+    let mut end = 0;
+    let mut start = 0;
+    for i in 0..=indices.len() {
+        if i == indices.len() || indices[i] == usize::MAX {
+            let n = (i - start) / width * width;
+            indices.copy_within(start..start + n, end);
+            end += n;
+            start = i + 1;
+        }
+    }
+    indices.truncate(end);
+    Ok(indices)
+}
 impl VertexOrder {
     /// # Safety
     /// Count and the expanded triangle budget are validated by draw. Expand
@@ -304,6 +323,11 @@ impl VertexOrder {
         }
         let mut input =
             unsafe { Self::elements(arrays, first, count, index, instances, base, restart)? };
+        if mode == PATCHES {
+            input.width = c.patch_vertices as usize;
+            input.indices = patch_indices(input.indices, input.width)?;
+            return Ok(input);
+        }
         if c.raster.first_provoking() && matches!(mode, 5 | 6) && !c.inputs.discard() {
             // GL 3.3 table 2.14 selects the first non-center vertex of
             // a fan, and vertex i of a strip regardless of its winding.

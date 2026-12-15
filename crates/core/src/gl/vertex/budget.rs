@@ -120,11 +120,9 @@ impl Inputs {
         Ok(())
     }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
-        let streams = packet
-            .generated
-            .as_ref()
-            .map_or(0, |_| size_of::<geometry::Generated>())
-            + packet.edges.bytes()
+        let streams = packet.generated.as_ref().map_or(0, |g| {
+            size_of::<geometry::Generated>() + allocation(&g.outputs)
+        }) + packet.edges.bytes()
             + allocation(&packet.state.values)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)

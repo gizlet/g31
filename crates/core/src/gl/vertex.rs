@@ -31,6 +31,7 @@ pub(super) use storage::{dispatch, finish, indirect};
 
 const INVALID_ENUM: u32 = 0x500;
 const TRIANGLES: u32 = 4;
+const PATCHES: u32 = 0x000e;
 const ARRAY: u32 = 0x8892;
 const ELEMENT: u32 = 0x8893;
 const LIMIT: usize = 64 << 20;
@@ -676,6 +677,11 @@ unsafe fn draw(
             2 => (1, 2, if count >= 2 { count } else { 0 }),
             3 => (1, 2, count.saturating_sub(1)),
             TRIANGLES => (TRIANGLES, 3, count / 3),
+            PATCHES if c.client == Client::Es => (
+                PATCHES,
+                c.patch_vertices as usize,
+                count / c.patch_vertices as usize,
+            ),
             5 | 6 => (TRIANGLES, 3, count.saturating_sub(2)),
             7 if c.compatibility => (TRIANGLES, 3, count / 4 * 2),
             8 if c.compatibility => (TRIANGLES, 3, (count / 2).saturating_sub(1) * 2),
@@ -686,8 +692,12 @@ unsafe fn draw(
         vao::require(c)?;
         c.validate_blend()?;
         let geometry = c.geometry();
-        if let Some(g) = &geometry
-            && g.shader.input_vertices as usize != width
+        if geometry.as_ref().is_some_and(|g| g.patches.is_some()) != (mode == PATCHES)
+            || mode != PATCHES
+                && geometry
+                    .as_ref()
+                    .and_then(|g| g.shader.as_ref())
+                    .is_some_and(|s| s.input_vertices as usize != width)
         {
             return Err(INVALID_OPERATION);
         }
@@ -697,7 +707,7 @@ unsafe fn draw(
         if primitives == 0 || instances == 0 {
             return Ok(());
         }
-        let count = if !restart && matches!(mode, 1 | TRIANGLES) {
+        let count = if !restart && matches!(mode, 1 | TRIANGLES | PATCHES) {
             primitives * width
         } else {
             count
@@ -733,7 +743,7 @@ unsafe fn draw(
             } else {
                 0
             };
-        if !discard && !restart {
+        if !discard && !restart && mode != PATCHES {
             c.inputs.check_draw(&state, maximum, scratch)?
         }
         let arrays = &c.inputs.vaos;

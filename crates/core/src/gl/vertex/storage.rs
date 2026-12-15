@@ -5,7 +5,7 @@ use super::*;
 mod geometry;
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
-pub(super) use geometry::{GeometryJob, publish_geometry};
+pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
 use std::{
     ops::Range,
     sync::{MutexGuard, atomic::AtomicBool},
@@ -49,6 +49,9 @@ pub(super) struct Bindings {
     pub indirect: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
     pending: VecDeque<Arc<Write>>,
+    // A discarded raster packet and an unobserved output have no Write
+    // to retain their submission. Track each final JS1 fence separately.
+    generated: VecDeque<Fence>,
     issued: u64,
     last_feedback: u64,
     failed: Arc<AtomicBool>,
@@ -67,6 +70,11 @@ impl Bindings {
         }
     }
 
+    pub(super) fn fail_generated(&self) {
+        // Every published Write holds this same validity latch, even
+        // when its next reader lives in a different shared context.
+        self.failed.store(true, Ordering::Release)
+    }
     pub(super) fn feedback_sequence(&self) -> u64 {
         self.last_feedback
     }
@@ -88,10 +96,17 @@ impl Bindings {
         Ok(true)
     }
     fn poll(&mut self, drain: bool) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
         let start = Instant::now();
+        retire_generated(
+            &mut self.generated,
+            drain,
+            |f| f.status() == Status::Active,
+            |f| {
+                f.wait(TIMEOUT.saturating_sub(start.elapsed()))
+                    .map_err(|_| CONTEXT_LOST)
+            },
+        )
+        .inspect_err(|_| self.failed.store(true, Ordering::Release))?;
         while let Some(write) = self.pending.front() {
             if write.failed.load(Ordering::Acquire) {
                 return Err(CONTEXT_LOST);
@@ -105,6 +120,24 @@ impl Bindings {
         }
         Ok(())
     }
+}
+
+// Keep at most two complete generation chains in flight per context,
+// across calls and across clears. A full drain includes the newest one.
+fn retire_generated<T>(
+    queue: &mut VecDeque<T>,
+    drain: bool,
+    active: impl Fn(&T) -> bool,
+    mut wait: impl FnMut(&T) -> Result<()>,
+) -> Result<()> {
+    while let Some(fence) = queue.front() {
+        if !drain && queue.len() < 2 && active(fence) {
+            break;
+        }
+        wait(fence)?;
+        queue.pop_front();
+    }
+    Ok(())
 }
 
 struct Charge {
@@ -800,6 +833,46 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generation_fences_survive_clears_and_unobserved_draws_until_finish() {
+        let mut q = VecDeque::new();
+        let mut waited = Vec::new();
+        for value in 0..6 {
+            retire_generated(
+                &mut q,
+                false,
+                |_| true,
+                |f| {
+                    waited.push(*f);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            q.push_back(value);
+            assert!(q.len() <= 2);
+        }
+        assert_eq!(waited, [0, 1, 2, 3]);
+        assert_eq!(
+            retire_generated(&mut q, false, |_| true, |_| Err(CONTEXT_LOST)),
+            Err(CONTEXT_LOST)
+        );
+        assert_eq!(q, [4, 5]);
+        retire_generated(
+            &mut q,
+            true,
+            |_| true,
+            |f| {
+                waited.push(*f);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(waited, [0, 1, 2, 3, 4, 5]);
+        assert!(q.is_empty());
+        q.push_back(6);
+        retire_generated(&mut q, false, |_| false, |_| Ok(())).unwrap();
+        assert!(q.is_empty());
+    }
     use crate::gl::dispatch::table;
     use std::ptr::null_mut;
 

@@ -36,7 +36,10 @@ impl<'a> Interface<'a> {
         Ok(Self { link, kind })
     }
     fn counter(&self) -> Option<&'a g31_compiler::glsl::geometry::Counter> {
-        self.link.geometry_shader()?.counter.as_ref()
+        self.link
+            .patches()
+            .and_then(|p| p.control.counter.as_ref())
+            .or_else(|| self.link.geometry_shader()?.counter.as_ref())
     }
     fn variables(&self) -> impl Iterator<Item = Variable<'a>> {
         let link = self.link;
@@ -161,7 +164,16 @@ impl<'a> Interface<'a> {
             0x9304 if kind == BLOCK => 1,
             0x9305 if kind == BLOCK => 0,
             0x9306..=0x930b if kind != FEEDBACK => match (key, kind) {
-                (0x9309, MEMBER | BLOCK) => self.counter().is_some().into(),
+                (0x9307, MEMBER | BLOCK) => self
+                    .link
+                    .patches()
+                    .is_some_and(|p| p.control.counter.is_some())
+                    .into(),
+                (0x9309, MEMBER | BLOCK) => self
+                    .link
+                    .geometry_shader()
+                    .is_some_and(|s| s.counter.is_some())
+                    .into(),
                 (0x930b, _) => compute.is_some().into(),
                 (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
                 (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {

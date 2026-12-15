@@ -2,7 +2,10 @@
 //! relink invalidates the link status without revoking code already installed
 //! on a context. Uniform words are copied before recording work.
 use super::compute::ComputeProgram;
+mod patches;
+use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
+pub(super) use patches::Patches;
 use std::{
     collections::HashMap,
     sync::{
@@ -43,6 +46,8 @@ fn compile_stage(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ShaderKind {
+    Control,
+    Evaluation,
     Geometry,
     Graphics(Stage),
     Compute,
@@ -52,6 +57,8 @@ pub struct Shader {
     pub source: Arc<str>,
     compiled: Option<Arc<str>>,
     geometry: Option<Arc<g31_compiler::glsl::geometry::Shader>>,
+    control: Option<Arc<tessellation::Control>>,
+    evaluation: Option<Arc<tessellation::Evaluation>>,
     refs: usize,
     pub deleted: bool,
     pub log: String,
@@ -66,7 +73,27 @@ impl Shader {
     pub(super) fn compile_profile(&mut self, client: Client, compatibility: bool) {
         self.compiled = None;
         self.geometry = None;
+        self.control = None;
+        self.evaluation = None;
         self.log.clear();
+        if matches!(self.stage, ShaderKind::Control | ShaderKind::Evaluation) {
+            if client != Client::Es {
+                self.log.push_str("tessellation requires GLSL ES 320");
+                return;
+            }
+            let result = if self.stage == ShaderKind::Control {
+                tessellation::control(&self.source)
+                    .map(|shader| self.control = Some(Arc::new(shader)))
+            } else {
+                tessellation::evaluation(&self.source)
+                    .map(|shader| self.evaluation = Some(Arc::new(shader)))
+            };
+            match result {
+                Ok(()) => self.compiled = Some(self.source.clone()),
+                Err(e) => self.log = e.to_string(),
+            }
+            return;
+        }
         if self.stage == ShaderKind::Geometry {
             match g31_compiler::glsl::geometry::compile(&self.source) {
                 Ok(gs)
@@ -117,12 +144,29 @@ impl Shader {
     }
 }
 pub(super) struct Geometry {
-    pub shader: Arc<g31_compiler::glsl::geometry::Shader>,
+    pub shader: Option<Arc<g31_compiler::glsl::geometry::Shader>>,
+    pub patches: Option<Patches>,
     pub vertex: Program,
 }
 impl Geometry {
+    pub fn output_vertices(&self) -> u32 {
+        if let Some(gs) = &self.shader {
+            gs.output_vertices
+        } else {
+            g31_compiler::tessellation::primitive_width(
+                self.patches.as_ref().unwrap().evaluation.mode,
+            )
+        }
+    }
+    pub fn writes_point_size(&self) -> bool {
+        if let Some(gs) = &self.shader {
+            gs.writes_point_size
+        } else {
+            self.patches.as_ref().unwrap().evaluation.writes_point_size
+        }
+    }
     pub fn output_class(&self) -> u32 {
-        match self.shader.output_vertices {
+        match self.output_vertices() {
             1 => 0,
             2 => 1,
             _ => 4,
@@ -257,17 +301,19 @@ impl Link {
     pub fn shaders(&self) -> &[u32] {
         &self.attached
     }
+    fn generation(&self) -> Option<&Geometry> {
+        self.executable
+            .as_ref()?
+            .graphics()
+            .ok()?
+            .geometry
+            .as_deref()
+    }
+    pub(super) fn patches(&self) -> Option<&Patches> {
+        self.generation()?.patches.as_ref()
+    }
     pub(super) fn geometry_shader(&self) -> Option<&g31_compiler::glsl::geometry::Shader> {
-        Some(
-            &self
-                .executable
-                .as_ref()?
-                .graphics()
-                .ok()?
-                .geometry
-                .as_ref()?
-                .shader,
-        )
+        self.generation()?.shader.as_deref()
     }
     pub(super) fn geometry_parameter(&self, pname: u32) -> Result<i32> {
         let gs = self.geometry_shader().ok_or(INVALID_OPERATION)?;
@@ -433,6 +479,8 @@ impl Objects {
                 source: Arc::from(""),
                 compiled: None,
                 geometry: None,
+                control: None,
+                evaluation: None,
                 refs: 0,
                 deleted: false,
                 log: String::new(),
@@ -563,10 +611,21 @@ impl Objects {
             .iter()
             .map(|s| &self.shaders[s])
             .find(|s| s.stage == ShaderKind::Geometry);
-        if gs.is_some() && ids.len() != 3 {
+        let patches = ids.iter().any(|id| {
+            matches!(
+                self.shaders[id].stage,
+                ShaderKind::Control | ShaderKind::Evaluation
+            )
+        });
+        if patches && ids.len() != 4 + usize::from(gs.is_some()) {
+            return Err(
+                "tessellation requires vertex, control, evaluation and fragment stages".into(),
+            );
+        }
+        if !patches && gs.is_some() && ids.len() != 3 {
             return Err("geometry programs need vertex, geometry and fragment stages".into());
         }
-        if gs.is_none() && ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
+        if !patches && gs.is_none() && ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
             return Err("expected one vertex and one fragment shader".into());
         }
         let stage = |stage| {
@@ -584,25 +643,59 @@ impl Objects {
                 .map_err(|d| d.to_string())
         };
         let (vertex, a) = stage(Stage::Vertex)?;
-        if let Some(geometry) = gs {
-            let shader = geometry
-                .geometry
-                .clone()
-                .ok_or_else(|| "geometry shader is not compiled".to_owned())?;
+        if patches || gs.is_some() {
+            let shader = gs
+                .map(|g| {
+                    g.geometry
+                        .clone()
+                        .ok_or_else(|| "geometry shader is not compiled".to_owned())
+                })
+                .transpose()?;
+            let patches = if patches {
+                let control = ids
+                    .iter()
+                    .find_map(|id| self.shaders[id].control.clone())
+                    .ok_or("missing compiled tessellation control shader")?;
+                let evaluation = ids
+                    .iter()
+                    .find_map(|id| self.shaders[id].evaluation.clone())
+                    .ok_or("missing compiled tessellation evaluation shader")?;
+                Some(Patches::link(control, evaluation, shader.as_deref())?)
+            } else {
+                None
+            };
             let (fragment, b) = stage(Stage::Fragment)?;
-            let (vertex, program) = graphics::link_geometry(
-                &vertex,
-                &shader,
-                &fragment,
-                &self.programs[&p].outputs.requests()?,
-                &feedback.names()?,
-                !feedback.separate,
-            )
-            .map_err(|e| e.to_string())?;
+            let bindings = self.programs[&p].outputs.requests()?;
+            let names = feedback.names()?;
+            let (vertex, program) = if let Some(gs) = &shader {
+                graphics::link_geometry(
+                    &vertex,
+                    gs,
+                    &fragment,
+                    &bindings,
+                    &names,
+                    !feedback.separate,
+                )
+            } else {
+                let tess = patches.as_ref().ok_or("no post-vertex stage")?;
+                graphics::link_evaluation(
+                    &vertex,
+                    &tess.evaluation,
+                    &fragment,
+                    &bindings,
+                    &names,
+                    !feedback.separate,
+                )
+            }
+            .map_err(|d| d.to_string())?;
             return Ok(Stages {
                 program,
                 sources: [a, b],
-                geometry: Some(Arc::new(Geometry { shader, vertex })),
+                geometry: Some(Arc::new(Geometry {
+                    shader,
+                    patches,
+                    vertex,
+                })),
             });
         }
         let fragment = (ids.len() == 2)
@@ -637,6 +730,7 @@ pub struct Binding {
     pub(super) clip_mask: u8,
     pub objects: Group,
     pub client: Client,
+    pub(super) patch_vertices: u32,
     bound: Option<(u32, Installed)>,
 }
 pub struct Recorded {
@@ -656,6 +750,7 @@ impl Binding {
             frames: Default::default(),
             raster: Default::default(),
             clip_mask: 0,
+            patch_vertices: 3,
             client,
             objects,
             bound: None,
