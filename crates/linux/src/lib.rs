@@ -25,6 +25,7 @@ pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
 pub use triangle::batch::BatchDraw;
+pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
     MAX_BATCH_DRAWS, indexed_pairs, indexed_positions, vertex_pairs, vertex_positions,
 };

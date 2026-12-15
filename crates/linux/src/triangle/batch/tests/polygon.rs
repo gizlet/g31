@@ -255,6 +255,204 @@ fn expanded_vbo_lifetime_and_descriptor_bounds_in_mixed_batches() {
 }
 
 #[test]
+fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
+    use crate::{DepthBias, GeometryOutput, MrtOp, submit::faults};
+    let d = faults::fixture();
+    let vs = graphics::compile_shader(
+        Shader::Vertex,
+        "#version 330 core\nlayout(location=0)in vec4 p;void main(){gl_Position=p;}",
+    )
+    .unwrap();
+    let fs = graphics::compile_shader(
+        Shader::Fragment,
+        "#version 330 core\nin vec4 tint;out vec4 a;void main(){a=tint;}",
+    )
+    .unwrap();
+    let base = Addresses {
+        geometry: 0x08000000,
+        ..BASE
+    };
+    let mut maps = map().map(|mut m| {
+        m.file = d.id();
+        m.handle += 3;
+        m.generation += 3;
+        m.reservation += 3;
+        m
+    });
+    maps[0].gpu_va = base.geometry;
+    maps[0].size = 32 * GEOMETRY_BYTES as u64;
+    maps[2].size = 65536;
+    maps[4].size *= 4;
+    let mut frame = Frame {
+        extent: INPUT.size,
+        count: 1,
+        slots: [None; 8],
+    };
+    frame.slots[0] = Some(Plane {
+        mapping: maps[4],
+        offset: 0,
+        stride: INPUT.stride,
+        bgra: false,
+        opaque: false,
+        clear: INPUT.clear,
+    });
+    let route = frame.routes(1, [15; 8], [BlendMode::Replace; 8]);
+    for primitive in [Primitive::Points, Primitive::Lines, Primitive::Triangles] {
+        let width = primitive.vertices() as u32;
+        let kind = ["points", "line_strip", "triangle_strip"][width as usize - 1];
+        let gs=g31_compiler::glsl::geometry::compile(&format!("#version 330 core\nlayout(points)in;layout({kind},max_vertices=3)out;out vec4 tint;void main(){{for(int i=0;i<3;++i){{gl_Position=gl_in[0].gl_Position;gl_PointSize=2.;tint=vec4(float(i));EmitVertex();}} EndPrimitive();}}")).unwrap();
+        let (_, p) =
+            graphics::link_geometry(&vs, &gs, &fs, &[], &["gl_Position", "tint"], true).unwrap();
+        let slots = if width == 1 { 65 } else { 17 };
+        maps[0].size = u64::from(slots) * GEOMETRY_BYTES as u64;
+        let output = GeometryOutput::fixture(&d, width, slots);
+        let source = output.expanded(&p).unwrap();
+        let other = output.expanded(&p).unwrap();
+        assert_eq!(
+            source.indirect().unwrap().mapping(),
+            output.indirect().mapping()
+        );
+        assert_eq!(source.slots(), 1);
+        assert!(output.expanded(&clipped()).is_err());
+        let too_big = GeometryOutput::fixture(&d, width, 4096 / (48 * width) + 1);
+        assert!(too_big.expanded(&p).is_err());
+        let state = RasterState {
+            primitive,
+            primitive_size: if width == 3 { 1. } else { 3. },
+            programmable_point_size: width == 1,
+            depth_range: [0.75, 0.25],
+            depth_bias: (width == 3).then_some(DepthBias {
+                factor: 0.5,
+                units: -1.,
+            }),
+            ..Default::default()
+        };
+        let draw = RasterDraw {
+            draw: BatchDraw {
+                program: &p,
+                uniforms: &[],
+                triangle: INPUT,
+            },
+            texture: None,
+            state,
+        };
+        assert!(source.raster(draw, slots).is_err());
+        let mut commands = Vec::new();
+        let mut polygons = Default::default();
+        for triangle in 0..slots {
+            let op = MrtOp::Expanded {
+                source: if triangle % 2 == 0 { &source } else { &other },
+                triangle,
+                draw,
+                blend: &[BlendMode::Replace; 8],
+                masks: [15; 8],
+            };
+            op.append_draw(INPUT.clear, &mut commands, &mut polygons)
+                .unwrap();
+        }
+        assert_eq!(commands.len(), slots as usize);
+        assert_eq!(polygons.buffers().count(), 1);
+        assert_eq!(polygons.fences().count(), 1);
+        let batch = Batch {
+            frame,
+            routes: vec![route; commands.len()],
+            extra: vec![],
+            polygons,
+        };
+        let draws = commands.iter().map(|r| r.draw).collect::<Vec<_>>();
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.mrt = Some(&batch);
+        plan.mode = SampleMode::Layered4;
+        plan.states.fill(state);
+        plan.depth = Some(DepthInfo {
+            mapping: Mapping {
+                file: d.id(),
+                ..mapping(9, maps[4].size)
+            },
+            stride: 256,
+            depth: 1.,
+            stencil: 0,
+        });
+        plan.link_blends().unwrap();
+        let mut packet = plan.encode(base, 0x809).unwrap();
+        assert!(plan.graph(&packet, maps).is_err());
+        let schedule = indirect::Schedule::new(&plan, &packet).unwrap().unwrap();
+        for count in [0, 1, slots - 1, slots] {
+            let decoded = schedule.decode([
+                count * width,
+                1,
+                0,
+                0,
+                count * width,
+                count,
+                count * width,
+                slots,
+            ]);
+            assert_eq!(decoded.len(), slots as usize);
+            for (index, (push, g)) in decoded.iter().zip(&packet.draws).enumerate() {
+                for (i, value) in push[..10].iter().enumerate() {
+                    let at = triangle::VS_PUSH + 4 * i;
+                    let mut want = f32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+                    if index >= count as usize && (4..=5).contains(&i) {
+                        want = if i == 4 { 0. } else { 2. };
+                    }
+                    assert_eq!(value.to_bits(), want.to_bits());
+                }
+            }
+        }
+        let bank = Mapping {
+            file: d.id(),
+            ..mapping(10, u64::from(slots.div_ceil(64)) * 4096)
+        };
+        assert!(
+            schedule
+                .relocate(
+                    &mut packet,
+                    maps[0],
+                    Mapping {
+                        size: bank.size - 1,
+                        ..bank
+                    }
+                )
+                .is_err()
+        );
+        schedule.relocate(&mut packet, maps[0], bank).unwrap();
+        assert!(schedule.relocate(&mut packet, maps[0], bank).is_err());
+        let (space, first, last) = plan.graph(&packet, maps).unwrap();
+        assert_eq!(space.check(&first).unwrap().handles(), [1, 4, 6, 7, 10]);
+        assert_eq!(space.check(&last).unwrap().handles(), [4, 5, 6, 7, 8, 9]);
+        for (i, g) in packet.draws.iter().enumerate() {
+            let word = |off: usize| u32::from_le_bytes(g[off..off + 4].try_into().unwrap());
+            let at = i as u64 * u64::from(width) * 48;
+            assert_eq!(ptr(g, 112), bank.gpu_va + i as u64 * 64);
+            assert_eq!(ptr(g, 768), (output.vertices().gpu_va() + (at & !63)) | 1);
+            assert_eq!(word(776), 48);
+            assert_eq!(word(780), (at & 63) as u32 + width * 48);
+            assert_eq!(word(460) & 0xffff, 3);
+            assert_eq!(word(32), width - 1);
+            assert_eq!(word(720), 0.25f32.to_bits());
+            assert_eq!(word(724), 0.75f32.to_bits());
+            assert_eq!(word(536), if width == 3 { 0.5f32.to_bits() } else { 0 });
+        }
+        for at in [
+            112,
+            496,
+            triangle::VS_PUSH + 24,
+            triangle::EXTENDED_INPUT + 20,
+        ] {
+            packet.draws[16][at] ^= 64;
+            assert!(
+                plan.graph(&packet, maps).is_err(),
+                "corrupt indirect field {at}"
+            );
+            packet.draws[16][at] ^= 64;
+        }
+        packet.draws[16][triangle::EXTENDED_INPUT + 20] ^= 16;
+        assert!(plan.graph(&packet, maps).is_err());
+    }
+}
+
+#[test]
 fn fs_push_uses_original_primitive_id_across_expanded_slots_and_batch_restart() {
     use crate::{Expanded, MrtOp, Status, submit::faults};
     let device = faults::fixture();

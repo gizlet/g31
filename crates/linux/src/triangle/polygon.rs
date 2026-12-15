@@ -2,7 +2,7 @@
 //! the user's VS once, then runs the clip kernel into a private VBO.
 //! Only the layout, original program and completion fence are visible
 //! to CPU-side render planning; no vertex or edge count is mapped back.
-mod launch;
+pub(super) mod launch;
 mod stream;
 pub(in crate::triangle) use stream::{Fetch, Streams};
 
@@ -20,10 +20,15 @@ use std::{
 #[derive(Debug)]
 pub struct Expanded<'a> {
     program: &'a Program,
-    layout: Layout,
+    source: Source,
     groups: u32,
     buffer: Buffer,
     ready: Fence,
+}
+#[derive(Debug)]
+enum Source {
+    Polygon(Layout),
+    Geometry { width: u32, indirect: Buffer },
 }
 
 impl Expanded<'_> {
@@ -36,7 +41,7 @@ impl Expanded<'_> {
     ) -> Expanded<'a> {
         Expanded {
             program,
-            layout: layout(program, primitive).unwrap(),
+            source: Source::Polygon(layout(program, primitive).unwrap()),
             groups: 1,
             buffer: Buffer::retirement_fixture(device),
             ready: crate::submit::faults::test_fence(device, status),
@@ -46,6 +51,63 @@ impl Expanded<'_> {
     /// exact fence dependency themselves, including after a stream split.
     pub fn wait(&self, timeout: Duration) -> io::Result<()> {
         self.ready.wait(timeout)
+    }
+    /// A GPU-generated draw command is available only for compacted GS
+    /// lists. Ordinary polygon slots always keep their original schedule.
+    pub fn indirect(&self) -> Option<&Buffer> {
+        match &self.source {
+            Source::Geometry { indirect, .. } => Some(indirect),
+            Source::Polygon(_) => None,
+        }
+    }
+    pub(super) fn geometry<'a>(
+        program: &'a Program,
+        buffer: &Buffer,
+        indirect: &Buffer,
+        width: u32,
+        groups: u32,
+        ready: &Fence,
+    ) -> io::Result<Expanded<'a>> {
+        let p = program
+            .polygon()
+            .ok_or(invalid("missing geometry raster program"))?;
+        let raster = p.raster();
+        if !(1..=3).contains(&width)
+            || groups == 0
+            || p.clip_mask() != 0
+            || p.varyings() != 1
+            || !p.point_size()
+            || p.raster_stride() != 48
+            || p.raw_stride() != 48
+            || !raster.polygon_input()
+            || raster.position_components() != 4
+            || raster.reads_primitive_id()
+            || raster.clip_distance_mask() != 0
+            || raster.output_mask() != program.output_mask()
+            || raster.sampler() != program.sampler()
+            || raster.uniform_words() != program.uniform_words()
+            || buffer.file_id() != indirect.file_id()
+            || buffer.shares_image(indirect)
+            || !buffer.transfer_data()
+            || !indirect.transfer_data()
+            || indirect.size() < 32
+            || u64::from(groups) * u64::from(width) * 48 > buffer.size()
+        {
+            return Err(invalid(
+                "incompatible geometry shader stream or proxy program",
+            ));
+        }
+        super::interface::validate(raster)?;
+        Ok(Expanded {
+            program,
+            source: Source::Geometry {
+                width,
+                indirect: indirect.clone(),
+            },
+            groups,
+            buffer: buffer.clone(),
+            ready: ready.clone(),
+        })
     }
 }
 
@@ -143,16 +205,20 @@ impl Device {
         // capture. No submitted job depends on command-buffer CPU storage.
         let raw = self.allocate(plan.input_bytes, MemoryKind::Data)?;
         let buffer = self.allocate(plan.output_bytes, MemoryKind::Data)?;
-        let command = plan.prepare(self, &raw, &buffer)?;
+        let command = plan.prepare(self, &raw, &buffer, None)?;
         let capture = program
             .polygon()
             .ok_or(invalid("missing capture shader"))?
             .capture();
         let ready = self.transform_feedback(capture, values, vertices, &[&raw], inputs)?;
-        let ready = command.submit(self, &raw, &buffer, &ready)?;
+        let ready = command.submit(
+            self,
+            &ready,
+            crate::submit::ImageUse::Transfer(&buffer, None),
+        )?;
         Ok(Expanded {
             program,
-            layout,
+            source: Source::Polygon(layout),
             groups,
             buffer,
             ready,

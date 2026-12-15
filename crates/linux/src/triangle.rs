@@ -2,6 +2,7 @@
 //! submission. A draw instance owns all writable state including its heap.
 pub(super) mod batch;
 mod clip;
+pub(super) mod geometry;
 pub(super) mod input;
 mod interface;
 mod mixed;
@@ -49,6 +50,7 @@ fn graph(
         texture: None,
         fetch: None,
         polygon: None,
+        indirect: None,
         blends: [None; 8],
         vertices: 3,
         programmable: false,
@@ -73,6 +75,7 @@ struct Record<'a> {
     texture: Option<raster::TextureInfo>,
     fetch: Option<vertices::Fetch>,
     polygon: Option<polygon::Fetch>,
+    indirect: Option<(Mapping, u32)>,
     blends: batch::blends::Calls,
     vertices: usize,
     programmable: bool,
@@ -365,16 +368,21 @@ fn batch_graph(
             space.insert(m).map_err(io::Error::other)?;
             let table = triangle::EXTENDED_INPUT;
             let attrs: [u64; 4] = std::array::from_fn(|lane| ptr(g, table + 8 * lane));
-            first
-                .polygon_stream(
-                    geo(768, 32),
-                    m,
-                    fetch.first,
-                    fetch.vertices,
-                    descriptor(768),
-                    &attrs[..fetch.attributes as usize],
-                )
-                .map_err(io::Error::other)?;
+            let bind = if fetch.geometry {
+                Chain::geometry_stream
+            } else {
+                Chain::polygon_stream
+            };
+            bind(
+                &mut first,
+                geo(768, 32),
+                m,
+                fetch.first,
+                fetch.vertices,
+                descriptor(768),
+                &attrs[..fetch.attributes as usize],
+            )
+            .map_err(io::Error::other)?;
             (table as u64, None, u64::from(fetch.attributes))
         } else if let Some(fetch) = record.fetch {
             if [a, b, c, d].contains(&fetch.mapping.bo())
@@ -402,7 +410,26 @@ fn batch_graph(
                 geo(old, 16)
             }
         };
-        let vs_push = push(triangle::VS_PUSH, 864);
+        let vs_push = if let Some((bank, offset)) = record.indirect {
+            if !record.polygon.is_some_and(|fetch| fetch.geometry)
+                || !offset.is_multiple_of(64)
+                || u64::from(offset) + 64 > bank.size
+                || [geom, frag, code, heap, dst]
+                    .iter()
+                    .any(|m| m.bo() == bank.bo() || m.reservation == bank.reservation)
+                || record
+                    .polygon
+                    .is_some_and(|fetch| fetch.mapping.bo() == bank.bo())
+                || writes(bank.bo())
+                || depth.is_some_and(|z| z.mapping.bo() == bank.bo())
+            {
+                return Err(invalid("aliased or out-of-bounds indirect push"));
+            }
+            let key = space.insert(bank).map_err(io::Error::other)?;
+            Address::new(key, offset.into(), 64)
+        } else {
+            push(triangle::VS_PUSH, 864)
+        };
         let fs_push = push(triangle::FS_PUSH, 896);
         let has_fs_data = ptr(g, 560) & (127 << 15) != 0;
         if !has_fs_data && ptr(g, 368) != 0 {

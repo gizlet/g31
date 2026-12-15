@@ -60,9 +60,9 @@ fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
 }
 
 #[test]
-fn expanded_points_and_lines_check_every_attribute_and_aligned_prefix() {
+fn expanded_primitives_check_every_attribute_and_aligned_prefix() {
     let table = Address::new(mapping(1).bo(), 320, 32);
-    for n in [1, 2] {
+    for (n, gs) in [(1, false), (2, false), (1, true), (2, true), (3, true)] {
         for lanes in 1..=4 {
             let stride = lanes as u64 * 16;
             let first = 3 * n;
@@ -81,12 +81,27 @@ fn expanded_points_and_lines_check_every_attribute_and_aligned_prefix() {
             ];
             let check = |bo, base, count, desc, attrs: &[u64]| {
                 let mut chain = Chain::new(table);
-                chain.polygon_stream(table, bo, base, count, desc, attrs)?;
+                if gs {
+                    chain.geometry_stream(table, bo, base, count, desc, attrs)?;
+                } else {
+                    chain.polygon_stream(table, bo, base, count, desc, attrs)?;
+                }
                 Ok::<_, Error>(chain)
             };
+            if gs && lanes != 3 {
+                assert!(check(data, first, n, words, &attrs).is_err());
+                continue;
+            }
+            if n == 3 {
+                assert!(
+                    Chain::new(table)
+                        .polygon_stream(table, data, first, n, words, &attrs)
+                        .is_err()
+                );
+            }
             let chain = check(data, first, n, words, &attrs).unwrap();
             assert_eq!(space.check(&chain).unwrap().handles(), [1, 2]);
-            for count in [0, 3, u32::MAX] {
+            for count in [0, 4, u32::MAX] {
                 assert!(check(data, first, count, words, &attrs).is_err());
             }
             assert!(check(data, first - 1, n, words, &attrs).is_err());

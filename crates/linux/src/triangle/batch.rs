@@ -2,6 +2,7 @@
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
+mod indirect;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
 use super::vertices::{External, Stream};
@@ -42,6 +43,7 @@ struct Plan<'a> {
 struct Packet {
     draws: Vec<[u8; GEOMETRY_BYTES]>,
     fragment: [u8; g31_bifrost::MAX_CLEAR_BYTES],
+    indirect: Option<indirect::Relocations>,
 }
 
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
@@ -57,8 +59,7 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
     }
     state.validate_vertex_inputs().map_err(io::Error::other)?;
     if program.polygon_input() {
-        if state.primitive == crate::Primitive::Triangles
-            || state.position_z.is_some()
+        if state.position_z.is_some()
             || state.position_w.is_some()
             || state.uv.is_some()
             || state.colors.is_some()
@@ -357,7 +358,11 @@ impl<'a> Plan<'a> {
             draws.push(instance.geometry);
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
-        Ok(Packet { draws, fragment })
+        Ok(Packet {
+            draws,
+            fragment,
+            indirect: None,
+        })
     }
 
     fn graph(
@@ -375,7 +380,36 @@ impl<'a> Plan<'a> {
             .map_err(io::Error::other)?;
         for (i, geometry) in image.draws.iter().enumerate() {
             let (links, blends) = self.links(i, mappings[2].gpu_va)?;
-            if let Some(mrt) = self.mrt {
+            let program = self.draws[i].program;
+            let indirect = image.indirect.as_ref().and_then(|bank| bank.lookup(i));
+            if self.polygon(i).is_some_and(|fetch| fetch.geometry) != indirect.is_some() {
+                return Err(invalid("missing or unexpected indirect VS push"));
+            }
+            if let Some((bank, offset)) = indirect {
+                let mrt = self
+                    .mrt
+                    .ok_or(invalid("indirect draw requires a geometry stream"))?;
+                let push = bank
+                    .gpu_va
+                    .checked_add(offset.into())
+                    .ok_or(invalid("invalid indirect VS push VA"))?;
+                self.states[i]
+                    .validate_mrt_linked_with_push(
+                        geometry,
+                        &mrt.routes[i][..mrt.frame.count],
+                        &links,
+                        push,
+                    )
+                    .map_err(io::Error::other)?;
+                self.states[i]
+                    .validate_primitive_with_push(
+                        geometry,
+                        self.draws[i].triangle.size,
+                        program.writes_point_size(),
+                        push,
+                    )
+                    .map_err(io::Error::other)?;
+            } else if let Some(mrt) = self.mrt {
                 self.states[i]
                     .validate_mrt_linked(geometry, &mrt.routes[i][..mrt.frame.count], &links)
                     .map_err(io::Error::other)?;
@@ -387,14 +421,15 @@ impl<'a> Plan<'a> {
             self.states[i]
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
-            let program = self.draws[i].program;
-            self.states[i]
-                .validate_primitive(
-                    geometry,
-                    self.draws[i].triangle.size,
-                    program.writes_point_size(),
-                )
-                .map_err(io::Error::other)?;
+            if indirect.is_none() {
+                self.states[i]
+                    .validate_primitive(
+                        geometry,
+                        self.draws[i].triangle.size,
+                        program.writes_point_size(),
+                    )
+                    .map_err(io::Error::other)?;
+            }
             records.push(Record {
                 geometry,
                 program: Some(program),
@@ -403,6 +438,7 @@ impl<'a> Plan<'a> {
                 texture: self.textures[i],
                 fetch: self.stream.and_then(|s| s.fetch(i)),
                 polygon: self.polygon(i),
+                indirect,
                 blends,
                 vertices: self.states[i].primitive.vertices(),
                 programmable: self.states[i].programmable_point_size,
@@ -596,7 +632,7 @@ impl Device {
         let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
         let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
         let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
-        let image = plan.encode(
+        let mut image = plan.encode(
             Addresses {
                 geometry: geometry.gpu_va(),
                 fragment: fragment.gpu_va(),
@@ -607,6 +643,7 @@ impl Device {
             self.info().tiler_features,
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
+        let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
         let (space, first, second) = plan.graph(&image, mappings)?;
         let vt = space.check(&first).map_err(io::Error::other)?;
         let fs = space.check(&second).map_err(io::Error::other)?;
@@ -617,6 +654,7 @@ impl Device {
         all.try_reserve_exact(
             textures.len()
                 + 6
+                + usize::from(patches.is_some())
                 + plan
                     .mrt
                     .map_or(0, |m| m.extra.len() + m.polygons.sources.len()),
@@ -638,12 +676,20 @@ impl Device {
             // the consuming vertex work, even if a previous stream batch
             // already used other records from the same BO.
             let mut deps = Vec::new();
-            deps.try_reserve_exact(inputs.len() + mrt.polygons.sources.len())
-                .map_err(io::Error::other)?;
+            deps.try_reserve_exact(
+                inputs.len() + mrt.polygons.sources.len() + usize::from(patches.is_some()),
+            )
+            .map_err(io::Error::other)?;
             deps.extend_from_slice(inputs);
             deps.extend(mrt.polygons.fences());
             let fixed = all.len();
             all.extend(mrt.polygons.buffers());
+            let prepared;
+            if let Some(jobs) = patches.as_mut() {
+                prepared = jobs.submit(self)?;
+                all.push(&jobs.buffer);
+                deps.push(&prepared);
+            }
             let fence = self.submit_inner(&vt, &all, &deps, Stage::VertexTiler, ImageUse::None)?;
             all.truncate(fixed);
             fence

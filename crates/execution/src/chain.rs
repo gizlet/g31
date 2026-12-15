@@ -307,11 +307,39 @@ impl Chain {
         words: [u64; 2],
         attributes: &[u64],
     ) -> Result<(), Error> {
-        if !(1..=2).contains(&count)
-            || !first.is_multiple_of(count)
-            || !(1..=4).contains(&attributes.len())
-            || table.bytes != 32
-        {
+        if !(1..=2).contains(&count) || !(1..=4).contains(&attributes.len()) {
+            return Err(Error::InvalidRange);
+        }
+        self.expanded_stream(table, buffer, first, count, words, attributes)
+    }
+
+    /// A compact GS list has one additional topology but always exactly
+    /// three float4 attributes (position, varying and system values).
+    pub fn geometry_stream(
+        &mut self,
+        table: Address,
+        buffer: Mapping,
+        first: u32,
+        count: u32,
+        words: [u64; 2],
+        attributes: &[u64],
+    ) -> Result<(), Error> {
+        if !(1..=3).contains(&count) || attributes.len() != 3 {
+            return Err(Error::InvalidRange);
+        }
+        self.expanded_stream(table, buffer, first, count, words, attributes)
+    }
+
+    fn expanded_stream(
+        &mut self,
+        table: Address,
+        buffer: Mapping,
+        first: u32,
+        count: u32,
+        words: [u64; 2],
+        attributes: &[u64],
+    ) -> Result<(), Error> {
+        if !first.is_multiple_of(count) || table.bytes != 32 {
             return Err(Error::InvalidRange);
         }
         let stride = attributes.len() as u32 * 16;
