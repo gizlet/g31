@@ -140,7 +140,7 @@ fn attr(fmt: u32, on_window: bool, k: i32) -> st::Result<i32> {
 }
 extern "C" fn config_attrib(d: P, config: P, k: i32, out: *mut i32) -> Bool {
     integer(
-        display(d, |s| attr(s.format(config)?, s.native != 0, k)),
+        display(d, |s| attr(s.format(config)?, s.platform == st::GBM, k)),
         out,
     )
 }
@@ -166,7 +166,7 @@ unsafe extern "C" fn choose(d: P, p: *const i32, out: *mut P, n: i32, count: *mu
             // SAFETY: an EGLint key/value list provided by the caller.
             unsafe {
                 attrs(p, |k, v| {
-                    keep &= matches(k, v, attr(fmt, s.native != 0, k)?);
+                    keep &= matches(k, v, attr(fmt, s.platform == st::GBM, k)?);
                     Ok(())
                 })?;
             }
@@ -210,7 +210,7 @@ unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
 fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P {
     accept(display(d, |s| {
         let fmt = s.format(config)?;
-        if s.native == 0 || native.is_null() {
+        if s.platform != st::GBM || native.is_null() {
             return Err(BAD_NATIVE_WINDOW);
         }
         // SAFETY: caller selects i32 or pointer-sized elements per entry point.
@@ -294,7 +294,7 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
             3 => 64,
             _ => return Err(BAD_ATTRIBUTE),
         };
-        if attr(fmt, s.native != 0, RENDERABLE)? & flag == 0 {
+        if attr(fmt, s.platform == st::GBM, RENDERABLE)? & flag == 0 {
             return Err(BAD_MATCH);
         }
         let key = st::id()?;

@@ -1,5 +1,6 @@
 //! GLVND vendor handshake and per-thread client state. Driver entry points
 //! are returned to GLVND, never exported under application-facing GL names.
+mod device;
 mod dispatch;
 mod entry;
 mod gl;
@@ -56,14 +57,14 @@ extern "C" fn query_string(dpy: P, name: i32) -> *const c_char {
         return entry::query(dpy, name);
     }
     if name == EXTENSIONS {
-        c"EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless".as_ptr()
+        c"EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless EGL_EXT_device_query EGL_EXT_device_enumeration EGL_EXT_platform_device".as_ptr()
     } else {
         fail(BAD_DISPLAY, null())
     }
 }
 extern "C" fn get_vendor_string(name: i32) -> *const c_char {
     if name == 0 {
-        c"EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm".as_ptr()
+        c"EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm EGL_EXT_platform_device".as_ptr()
     } else {
         null()
     }
@@ -96,6 +97,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> Proc {
         b"eglQueryString" => query_string as Proc,
         b"eglReleaseThread" => release_thread as Proc,
         bytes => {
+            let p = device::proc(bytes);
+            if !p.is_null() {
+                return p;
+            }
             let p = image::proc(bytes);
             if p.is_null() { entry::proc(name) } else { p }
         }

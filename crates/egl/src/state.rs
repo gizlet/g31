@@ -46,6 +46,7 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub struct Display {
+    pub platform: u32,
     pub native: usize,
     pub generation: u64,
     pub render: Option<Arc<Render>>,
@@ -72,7 +73,9 @@ impl Display {
             return Ok(());
         }
         let api = api()?;
-        let handle = if self.native != 0 {
+        let handle = if self.platform == device::PLATFORM {
+            device::open(self.native as P)?
+        } else if self.native != 0 {
             (registry(api).pin_device)(self.native as P, self.generation)
         } else {
             (128..192)
@@ -129,6 +132,8 @@ pub fn display<T>(handle: P, f: impl FnOnce(&mut Display) -> Result<T>) -> Resul
 }
 pub fn get_display(platform: u32, native: P) -> Result<P> {
     let generation = match platform {
+        device::PLATFORM if device::valid(native) => 0,
+        device::PLATFORM => return Err(0x322b),
         SURFACELESS | NONE if native.is_null() => 0,
         SURFACELESS => return Err(BAD_PARAMETER),
         GBM | NONE if !native.is_null() => {
@@ -140,11 +145,15 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
         }
         _ => return Ok(null_mut()),
     };
+    let platform = if platform == NONE {
+        if native.is_null() { SURFACELESS } else { GBM }
+    } else {
+        platform
+    };
     let mut ds = lock(&DISPLAYS);
-    if let Some((handle, _)) = ds
-        .iter()
-        .find(|(_, d)| d.native == native as usize && d.generation == generation)
-    {
+    if let Some((handle, _)) = ds.iter().find(|(_, d)| {
+        d.platform == platform && d.native == native as usize && d.generation == generation
+    }) {
         return Ok(*handle as P);
     }
     let key = id()?;
@@ -152,6 +161,7 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
     ds.insert(
         key,
         Display {
+            platform,
             native: native as usize,
             generation,
             render: None,
@@ -346,6 +356,7 @@ mod tests {
         let reference = Arc::new(Mutex::new(Context::default()));
         let weak = Arc::downgrade(&reference);
         let mut d = Display {
+            platform: GBM,
             native: key,
             generation: 1,
             render: Some(Arc::new(Render {
