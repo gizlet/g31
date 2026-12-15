@@ -67,7 +67,9 @@ jobs:
       contents: read
     concurrency:
       group: ci-${{ needs.start.outputs.number || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref) || github.run_id }}
-      cancel-in-progress: ${{ needs.start.outputs.number != '' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
+      # Finish one cold ARM64 build while the next branch tip waits.
+      # PR checks still follow a specific authorized head.
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -80,7 +82,7 @@ jobs:
           test "$(uname -m)" = aarch64
           packages=(gcc libc6-dev binutils xz-utils pkg-config libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth)
           if [ "$GITHUB_JOB" = package ]; then
-            packages+=(mesa-vulkan-drivers vulkan-validationlayers)
+            packages+=(mesa-vulkan-drivers vulkan-validationlayers libxcb-present0 libxcb-dri3-0 libxshmfence1 libwayland-client0)
           fi
           if ! command -v cc || ! command -v xz || ! command -v objcopy || ! command -v pkg-config || ! dpkg-query -W "${packages[@]}"; then
             sudo apt-get -o Acquire::Retries=3 update -q
@@ -117,7 +119,16 @@ jobs:
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
       - name: Check Vulkan dispatch, transfers and draws at the core ABI boundary
         run: cargo test --offline --locked -p g31-vulkan loader_vk04_submit -- --ignored
-      - name: Check both Vulkan draw paths with Lavapipe and Khronos validation
+      - name: Exercise Vulkan swapchain ownership and private X11 events
+        run: cargo xtask probe-wsi
+      - name: Exercise Wayland dma-buf v3 and v4 on supported test hosts
+        run: |
+          if dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libwayland-client0)" ge 1.23; then
+            cargo xtask probe-wayland-wire
+          else
+            echo "::notice::Wayland protocol tests require libwayland-client 1.23 or newer"
+          fi
+      - name: Check Vulkan draw and XCB presentation with Lavapipe and Khronos validation
         run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity
