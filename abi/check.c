@@ -353,6 +353,41 @@ static int color_slots(const struct g31_gl_api *gl, uint32_t client) {
     return 0;
 }
 
+/* A barrier belongs to this command stream. With no render node the
+ * recorded clear must still be pending when the boundary is inserted. */
+static int advanced(const struct g31_gl_api *gl) {
+    typedef uint32_t U;
+    LOAD(U, glGetError, void);
+    LOAD(void, glBlendBarrier, void);
+    LOAD(void, glBlendEquation, U);
+    LOAD(void, glBlendEquationi, U, U);
+    LOAD(void, glBlendEquationSeparate, U, U);
+    LOAD(void, glGetIntegeri_v, U, U, int *);
+    void *ctx=gl->create(0x30a0,NULL);
+    if (!ctx || !gl->bind(ctx)) return 90;
+    const U modes[]={0x9294,0x9295,0x9296,0x9297,0x9298,0x9299,0x929a,0x929b,
+                     0x929c,0x929e,0x92a0,0x92ad,0x92ae,0x92af,0x92b0};
+    glBlendBarrier();
+    if (glGetError() || gl->pending()) return 91;
+    for (size_t i=0;i<sizeof(modes)/sizeof(*modes);i++) {
+        int eq[3]={0,0,0xabc};
+        glBlendEquation(modes[i]);
+        glBlendEquationi(7,0x8006);
+        glGetIntegeri_v(0x8009,0,eq);
+        glGetIntegeri_v(0x883d,7,eq+1);
+        if (glGetError() || eq[0]!=(int)modes[i] || eq[1]!=0x8006 || eq[2]!=0xabc) return 92;
+        glBlendEquationSeparate(modes[i],modes[i]);
+        if (glGetError()!=0x500) return 93;
+    }
+    gl->configure(8,8,false);
+    if (gl->clear_mask(0x4000,0xff008000u)) return 94;
+    glBlendBarrier();
+    glBlendBarrier();
+    if (!gl->pending() || glGetError() || !gl->unbind(ctx)) return 95;
+    gl->destroy(ctx);
+    return 0;
+}
+
 static int samplers(const struct g31_gl_api *gl, uint32_t client) {
     typedef uint32_t U;
     enum { TEX=0xde1, MAG=0x2800, BINDING=0x8919 };
@@ -565,6 +600,8 @@ int main(void) {
     result = color_slots(api->gl(), 0x30a0);
     if (result) return result;
     result = color_slots(api->gl(), 0x30a2);
+    if (result) return result;
+    result = advanced(api->gl());
     if (result) return result;
     result = samplers(api->gl(), 0x30a0);
     if (result) return result;

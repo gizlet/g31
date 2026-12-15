@@ -174,8 +174,41 @@ samples, logic operations, separate arithmetic, indexed ES state and both
 forms of desktop dual-source binding. The [instruction tests](../crates/bifrost/tests/blend_isa.rs)
 decode and evaluate emitted clauses independently on the host. Neither the
 host model nor a successful llvmpipe run qualifies the GPU. Real tile data,
-rounding and coverage need device checks. The ES advanced blend modes and
-their barrier semantics remain open.
+rounding and coverage need device checks.
+
+## Advanced ES blending
+
+The ES 3.2 diagnostic path implements the eleven separable and four HSL
+equations in [§15.1.5.3](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=407).
+The linked fragment shader retains its `blend_support_*` declarations.
+Enabling an advanced equation requires a matching declaration or
+`blend_support_all_equations`. Draw validation checks the selected buffers
+before filtering unattached images or masked components. Only output zero
+can be active. Separate RGB and alpha equation commands reject advanced modes.
+
+The [tile program](../crates/bifrost/src/isa/blend/advanced.rs) computes
+the intersection in premultiplied coordinates. It then adds the portions
+covered only by the source or destination. HSL modes retain all three
+input channels until the output mask can be applied. XR24 and XB24 use
+an implicit destination alpha of one. Each batch seeds that channel to
+one and each restore, draw or clear preserves it.
+
+`glBlendBarrier` records a position between complete operations. A clear
+can be the first operation, and a full load clear can precede position
+zero. Duplicate positions are coalesced. The
+[MRT stream](../crates/linux/src/triangle/mrt/stream.rs) ends the current
+batch at that position, waits for its fence before restoring all live
+samples, and keeps destination leases until the final fence. A trailing
+barrier never creates an extra batch. The implementation makes no claim
+of coherent blending across overlapping draws without a barrier.
+
+The [public application](../crates/egl/tests/advanced.c) checks
+premultiplied color pairs, transparent endpoints, an untouched column,
+a second overlapping blend and a pbuffer with zero alpha bits. Its
+llvmpipe reference uses double-precision straight colors. Separate
+[host tests](../crates/bifrost/tests/advanced.rs) decode the generated
+Bifrost clauses, including per-sample selection. Neither checks Mali
+rounding in silicon or the cost of splitting a frame on the target.
 
 ## GLES compute
 

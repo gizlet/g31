@@ -64,7 +64,8 @@ int main(int argc, char **argv) {
         "glEnablei","glDisablei","glIsEnabledi","glColorMaski",
         "glGetBooleani_v","glGetIntegeri_v","glGetFragDataLocation",
         "glLogicOp","glBlendColor","glGetFragDataIndex","glBindFragDataLocationIndexed",
-        "glBlendFunci","glBlendFuncSeparatei","glBlendEquationi","glBlendEquationSeparatei"
+        "glBlendFunci","glBlendFuncSeparatei","glBlendEquationi","glBlendEquationSeparatei",
+        "glBlendBarrier"
     };
     for(size_t i=0;i<sizeof(mrt)/sizeof(*mrt);i++) REQUIRE(lookup(mrt[i]));
     CreateExt legacy=(CreateExt)lookup("eglGetPlatformDisplayEXT");

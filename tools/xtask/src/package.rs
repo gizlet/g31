@@ -193,6 +193,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
         ("crates/egl/tests/mrt.c", "egl-mrt.c"),
         ("crates/egl/tests/blend.c", "egl-blend.c"),
+        ("crates/egl/tests/advanced.c", "egl-advanced.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -342,7 +343,7 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
-    for fixture in ["compute", "sampler", "msaa", "mrt", "blend"] {
+    for fixture in ["compute", "sampler", "msaa", "mrt", "blend", "advanced"] {
         let app = dir.join(fixture);
         let mut cc = Command::new("cc");
         cc.args([
@@ -355,15 +356,23 @@ pub fn gles_reference() -> Result<()> {
         ])
         .arg(inputs.join(format!("egl-{fixture}.c")))
         .arg("-lEGL");
-        if fixture != "compute" {
+        if !matches!(fixture, "compute" | "advanced") {
             cc.args(["-Wl,--no-as-needed", "-lOpenGL"]);
         }
-        run(cc.args(["-lGLESv2", "-lgbm", "-o"]).arg(&app))?;
+        cc.args(["-lGLESv2", "-lgbm"]);
+        if fixture == "advanced" {
+            cc.arg("-lm");
+        }
+        run(cc.arg("-o").arg(&app))?;
         let mut command = Command::new("timeout");
         command
             // The cold blend run compiles all sixteen logic operations
             // across eight outputs at both single and four-sample counts.
-            .arg(if fixture == "blend" { "240" } else { "60" })
+            .arg(if matches!(fixture, "blend" | "advanced") {
+                "240"
+            } else {
+                "60"
+            })
             .arg(app)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD")

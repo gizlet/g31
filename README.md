@@ -70,14 +70,15 @@ two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
 
-The GL and GLES software checks build five applications from the staged
+The GL and GLES software checks build six applications from the staged
 fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md#sampling-and-pixel-transfers),
 [multisample resolves](docs/architecture.md#multisample-framebuffers),
 [eight color outputs](docs/architecture.md#multiple-color-outputs),
-[tile blending](docs/architecture.md#tile-blending) and
+[tile blending](docs/architecture.md#tile-blending),
+[advanced ES equations and barriers](docs/architecture.md#advanced-es-blending) and
 the three [compute shaders](docs/architecture.md#gles-compute).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
-DRI driver and the system GBM library. The ARM64 build job runs all five.
+DRI driver and the system GBM library. The ARM64 build job runs all six.
 Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 `cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 
@@ -117,7 +118,10 @@ cargo xtask verdict --manifest dist/graphics.json --runs runs
 ```
 
 Host benchmark files under runs/host contain scalar shader compilation
-samples and paired upload measurements. They never count as board evidence.
+samples, paired upload measurements and per-equation blend compilation
+costs. Each advanced equation has a single-sample and four-sample
+record with a byte count, code hash and 128 fresh timings in nanoseconds.
+These measurements never count as board evidence.
 The verdict for a development package is expected to report incomplete.
 
 ## Acceptance

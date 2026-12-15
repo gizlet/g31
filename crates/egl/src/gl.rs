@@ -217,6 +217,7 @@ mod tests {
         for prefix in [
             include_str!("../tests/mrt.c"),
             include_str!("../tests/blend.c"),
+            include_str!("../tests/advanced.c"),
         ]
         .into_iter()
         .flat_map(|source| source.split('('))
@@ -233,6 +234,7 @@ mod tests {
         }
         assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
         assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
+        assert!(calls.contains("glBlendBarrier"));
         for name in calls {
             let symbol = std::ffi::CString::new(name).unwrap();
             assert!(!proc(&symbol).is_null(), "missing {name}");
