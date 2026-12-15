@@ -22,9 +22,14 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::DEVICE_PINS
     | g31_abi::SHADER_OBJECTS
     | g31_abi::CONDITIONAL_BIND
-    | g31_abi::LINEAR_DRAWS;
+    | g31_abi::LINEAR_DRAWS
+    | g31_abi::INTEROP;
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
+}
+pub fn interop() -> Result<&'static g31_abi::interop::Interop> {
+    // SAFETY: the negotiated INTEROP feature covers this resident table.
+    unsafe { (api()?.interop)().as_ref() }.ok_or(NOT_INITIALIZED)
 }
 pub fn dispatch() -> Result<&'static g31_abi::GlApi> {
     // SAFETY: negotiated an immutable table in the resident core.
@@ -45,6 +50,7 @@ pub struct Display {
     pub generation: u64,
     pub render: Option<Arc<Render>>,
     pub configs: [(usize, u32); 2],
+    pub images: HashMap<usize, image::Imported>,
     pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
     pub surfaces: HashMap<usize, Arc<Mutex<Surface>>>,
     windows: HashMap<(usize, u64), Weak<Mutex<Surface>>>,
@@ -90,6 +96,7 @@ impl Display {
     }
     pub fn terminate(&mut self) {
         self.contexts.clear();
+        self.images.clear();
         self.surfaces.clear();
         self.render = None;
     }
@@ -149,6 +156,7 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
             generation,
             render: None,
             configs: [(id()?, XR24), (id()?, AR24)],
+            images: HashMap::new(),
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             windows: HashMap::new(),
@@ -345,6 +353,7 @@ mod tests {
                 handle: null_mut(),
             })),
             configs: [(id().unwrap(), XR24), (id().unwrap(), AR24)],
+            images: HashMap::new(),
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             windows: HashMap::new(),

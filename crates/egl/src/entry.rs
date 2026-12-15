@@ -274,6 +274,9 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
         if !share.is_null() && !s.contexts.contains_key(&(share as usize)) {
             return Err(BAD_CONTEXT);
         }
+        if super::dispatch::client() != 0x30a0 {
+            return Err(BAD_MATCH);
+        }
         let mut major = 1;
         // SAFETY: caller supplies a terminated EGLint attribute array.
         unsafe {

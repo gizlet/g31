@@ -1,7 +1,9 @@
 //! GLVND vendor handshake and per-thread client state. Driver entry points
 //! are returned to GLVND, never exported under application-facing GL names.
+mod dispatch;
 mod entry;
 mod gl;
+mod image;
 mod state;
 mod surface;
 #[doc(hidden)]
@@ -93,14 +95,12 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> Proc {
         b"eglGetError" => get_error as Proc,
         b"eglQueryString" => query_string as Proc,
         b"eglReleaseThread" => release_thread as Proc,
-        _ => entry::proc(name),
+        bytes => {
+            let p = image::proc(bytes);
+            if p.is_null() { entry::proc(name) } else { p }
+        }
     }
 }
-// No vendor-specific EGL extension dispatchers until their implementations exist.
-extern "C" fn dispatch(_: *const c_char) -> Proc {
-    null()
-}
-extern "C" fn set_dispatch_index(_: *const c_char, _: i32) {}
 #[repr(C)]
 pub struct Imports {
     display: extern "C" fn(u32, P, *const isize) -> P,
@@ -108,7 +108,7 @@ pub struct Imports {
     vendor_string: extern "C" fn(i32) -> *const c_char,
     get_proc: GetProc,
     get_dispatch: GetProc,
-    set_dispatch_index: extern "C" fn(*const c_char, i32),
+    set_dispatch_index: unsafe extern "C" fn(*const c_char, i32),
     patch: [Proc; 4],
     find_platform: extern "C" fn(P) -> u32,
 }
@@ -118,8 +118,8 @@ fn imports() -> Imports {
         supports: supports_api,
         vendor_string: get_vendor_string,
         get_proc,
-        get_dispatch: dispatch,
-        set_dispatch_index,
+        get_dispatch: dispatch::address,
+        set_dispatch_index: dispatch::index,
         patch: [null(); 4],
         find_platform,
     }
@@ -140,6 +140,8 @@ pub unsafe extern "C" fn __egl_Main(
         || vendor.is_null()
         || out.is_null()
         || state::api().is_err()
+        // SAFETY: version and non-null checks above establish GLVND exports layout.
+        || !unsafe {dispatch::install(exports)}
     {
         return 0;
     }
