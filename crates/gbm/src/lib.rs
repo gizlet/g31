@@ -11,14 +11,14 @@ use g31_core as _;
 use layout::Layout;
 use std::{
     ffi::{c_char, c_void},
-    os::fd::{AsRawFd, BorrowedFd, IntoRawFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr::{null, null_mut},
     sync::Mutex,
 };
 
 // The initial 72-byte registry did not have device pins. Pin methods may
 // only be dereferenced after negotiating the extended table capability.
-const REQUIRED: u64 = abi::LINEAR | abi::PRIME | abi::SURFACES | abi::DEVICE_PINS;
+const REQUIRED: u64 = abi::LINEAR | abi::PRIME | abi::SURFACES | abi::DEVICE_PINS | abi::INTEROP;
 
 fn reject<T>(v: T, errno: i32) -> T {
     #[cfg(target_os = "linux")]
@@ -181,11 +181,23 @@ struct Bo {
     storage: Handle,
     scanout: Option<std::sync::Arc<display::Scanout>>,
     layout: Layout,
+    export_tag: Mutex<Option<usize>>,
     user: Mutex<User>,
 }
 
 impl Drop for Bo {
     fn drop(&mut self) {
+        if let Some(tag) = self
+            .export_tag
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            // SAFETY: core is resident, INTEROP is negotiated at device creation.
+            unsafe {
+                ((*(self.core.interop)()).untag_linear)(tag as Handle);
+            }
+        }
         // SAFETY: only the module that created this opaque BO frees it.
         unsafe {
             (self.core.destroy)(self.storage);
@@ -245,6 +257,7 @@ unsafe fn allocate_bo(device: *mut Device, layout: Layout, fd: Option<i32>) -> *
         );
     }
     abi::allocate(Bo {
+        export_tag: Mutex::default(),
         device,
         core: dev.core,
         storage,
@@ -328,6 +341,32 @@ unsafe extern "C" fn gbm_bo_import(
     let Some(dev) = (unsafe { device.as_ref() }) else {
         return reject(null_mut(), libc::EINVAL);
     };
+    if kind == 0x5502 {
+        // GBM_BO_IMPORT_EGL_IMAGE
+        // SAFETY: the image key itself is opaque. Core validates it before
+        // describing it. A successful export creates a new owned PRIME fd.
+        let api = unsafe { &*(dev.core.interop)() };
+        let mut desc = abi::interop::ImageDesc::default();
+        if !unsafe { (api.describe_image)(data, &mut desc) }
+            || desc.count != 1
+            || desc.planes[0].modifier != 0
+        {
+            return reject(null_mut(), libc::EINVAL);
+        }
+        let Some(layout) =
+            Layout::linear(desc.width, desc.height, desc.format, flags, dev.display())
+                .and_then(|l| l.with_pitch(desc.planes[0].stride, desc.planes[0].offset))
+        else {
+            return reject(null_mut(), libc::EINVAL);
+        };
+        let raw = (api.export_image)(data, 0);
+        if raw < 0 {
+            return reject(null_mut(), libc::EIO);
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: retain the exported fd through the independent BO import.
+        return unsafe { allocate_bo(device, layout, Some(fd.as_raw_fd())) };
+    }
     let Some((layout, fd)) = (unsafe { Layout::imported(kind, data, flags, dev.display()) }) else {
         return reject(null_mut(), libc::EINVAL);
     };
@@ -424,12 +463,39 @@ unsafe extern "C" fn gbm_bo_get_fd_for_plane(bo: *mut Bo, plane: i32) -> i32 {
     // SAFETY: core transfers ownership of a new fd to the C caller.
     unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
         || reject(-1, libc::EINVAL),
-        |b| match &b.scanout {
-            Some(scanout) => scanout.export().map_or_else(
-                |e| reject(-1, e.raw_os_error().unwrap_or(libc::EIO)),
-                IntoRawFd::into_raw_fd,
-            ),
-            None => unsafe { (b.core.export)(b.storage) },
+        |b| {
+            let fd = match &b.scanout {
+                Some(scanout) => scanout.export().map_or_else(
+                    |e| reject(-1, e.raw_os_error().unwrap_or(libc::EIO)),
+                    IntoRawFd::into_raw_fd,
+                ),
+                None => unsafe { (b.core.export)(b.storage) },
+            };
+            if fd >= 0 {
+                let mut tag = b.export_tag.lock().unwrap_or_else(|e| e.into_inner());
+                if tag.is_none() {
+                    let mut desc = abi::interop::ImageDesc {
+                        width: b.layout.width,
+                        height: b.layout.height,
+                        format: b.layout.format,
+                        count: 1,
+                        ..Default::default()
+                    };
+                    desc.planes[0] = abi::interop::Plane {
+                        offset: b.layout.offset,
+                        stride: b.layout.stride,
+                        modifier: 0,
+                        ..Default::default()
+                    };
+                    // SAFETY: tag_linear takes a separate file reference, and
+                    // never retains the borrow of this temporary descriptor.
+                    let key = unsafe { ((*(b.core.interop)()).tag_linear)(fd, &desc) };
+                    if !key.is_null() {
+                        *tag = Some(key as usize)
+                    }
+                }
+            }
+            fd
         },
     )
 }
@@ -556,6 +622,7 @@ mod tests {
         // SAFETY: statically owned ABI table. Null BO storage is valid to destroy.
         let core = unsafe { abi::resolve(g31_core::g31_get_api_v1, abi::LINEAR) }.unwrap();
         let bo = abi::allocate(Bo {
+            export_tag: Mutex::default(),
             device: null_mut(),
             core,
             storage: null_mut(),
