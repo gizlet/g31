@@ -36,6 +36,17 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
+    let addresses = fixture(
+        "device::tests::address_reference::software_address_reference",
+        false,
+        Some(&manifest),
+    )?;
+    ensure!(
+        addresses.lines().any(|line| line.ends_with(
+            "physical buffer pointers, table, shared storage and alias guards verified"
+        )),
+        "missing device-address readback and guards"
+    );
     let uniforms = fixture(
         "device::tests::uniform_reference::software_uniform_reference",
         false,
@@ -311,6 +322,8 @@ pub fn vk_commands() -> Result<()> {
     )?;
     ensure!(cache.contains("cross-process cache, application isolation, revision, corruption and memory fallback verified"),"missing pipeline cache recovery checks");
     for signal in [
+        "loader address closure verified for 2 direct, 3 publish and 4 indirect allocations",
+        "loader indirect dispatch, disjoint suballocations and surviving alias verified",
         "loader dynamic=false, sampled views, transfers and blits verified for 54 formats",
         "loader dynamic=true, sampled views, transfers and blits verified for 54 formats",
         "loader dynamic=false, sampled update after recording verified",

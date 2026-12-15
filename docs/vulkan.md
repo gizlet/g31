@@ -245,6 +245,60 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Buffer device addresses
+
+The diagnostic device accepts the core `bufferDeviceAddress` feature
+through the Vulkan 1.2 or the individual feature structure. Capture and
+replay of opaque addresses and multi-device addressing remain disabled.
+The new `G31_COMPUTE_ADDRESS` bit guards a tail after the existing
+96-byte compute and uniform table.
+
+Address queries require an address-capable buffer bound to an allocation
+created with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`. The returned GPU
+address includes the binding offset. Each logical device has an independent
+[registry](../crates/vulkan/src/device/address.rs) with up to 4,096 address
+allocations. A recording retains weak allocation identities for its explicit
+roots. Overlapping buffer aliases can cover the same address. Submission
+checks for a live covering range on the same allocation generation. Reuse
+of the same numerical VA by a replacement allocation fails that check.
+
+The [physical-storage compiler](../crates/compiler/src/address.rs)
+checks the SPIR-V type graph, push layout, memory operations and value
+flow. The current straight-line profile accepts three programs. Each has
+a dedicated [v7 instruction sequence](../crates/bifrost/src/address.rs).
+
+| Program | Work | Data references in the loader test |
+| --- | --- | --- |
+| Direct | Read and write one u32 per global X invocation with wrapping multiply and add | The two pushed data roots |
+| Publish | One invocation stores the source and destination pointers in a 16-byte table | The table and both address values |
+| Indirect | Load both 64-bit pointers from the table on the GPU and perform the indexed calculation | All four address-capable allocations, including one never bound to a buffer |
+
+A transfer or compute write can precede a dispatch. The ICD separately
+reads indirect **dispatch counts** after earlier commands retire.
+It never reads the pointer table to infer which allocations to keep.
+Table dispatches pin address-capable storage at admission. The worker
+also includes newly available allocations after timeline waits and freezes
+the list through kernel acceptance. Programs with only explicit roots can
+use the smaller verified set. The [Linux backend](../crates/linux/src/address.rs)
+adds the job and executable buffers to each submission, checks the final
+descriptor graph and holds all references through retirement. This protects
+the lifetime of legal targets. Applications remain responsible for the
+validity and synchronization of the addresses they put in GPU memory.
+
+The [reference workloads](../crates/vulkan/src/device/tests/address.rs)
+use nonzero binding and pointer offsets, a producer-to-consumer barrier,
+shared allocations and a short alias surviving destruction of an overlapping
+buffer. Lavapipe checks the table contents, every result and guard words.
+The G31 recorder checks the ABI parameters and exact allocation lists.
+The host timing tests below use synthetic allocations and CPU callbacks.
+The first includes command resolution and the recorder. The second encodes
+the job and checks the Linux address graph. Neither issues a render ioctl.
+
+```console
+cargo test --release --locked --offline -p g31-vulkan --lib -- --ignored --exact device::address::tests::execution::address_snapshot_profile --nocapture
+cargo test --release --locked --offline -p g31-linux --lib -- --ignored --exact address::tests::address_graph_profile --nocapture
+```
+
 ## Compute uniform inputs
 
 The compute [SPIR-V frontend](../crates/compiler/src/spirv.rs) reflects
@@ -317,11 +371,11 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`
 tests submit real work only on a selected G31 render node. The host
-workflow never runs these tests. Physical readback, device addresses,
+workflow never runs these tests. Physical readback, general pointer programs,
 full feature and limit coverage, native presentation qualification, display timing and CTS
 remain open. See the [P0 evidence rules](../profiles/README.md).
