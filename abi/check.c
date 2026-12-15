@@ -98,6 +98,134 @@ static int legacy(const struct g31_gl_api *gl) {
     return 0;
 }
 
+/* Record an indexed textured quad through the same public command names
+ * used by a GLES application. Pending work stops at the actual DRM boundary.
+ * The sources are arguments so an external compatibility check can also run
+ * the versions packaged by an engine through this sequence. */
+static int textured(const struct g31_gl_api *gl, uint32_t client,
+                    const char *vs, const char *fs) {
+    void *ctx = gl->create(client, NULL);
+    if (!ctx || !gl->bind(ctx)) return 20;
+    gl->configure(320, 240, false);
+    typedef const void *Data;
+    typedef uint32_t U;
+    typedef uint8_t B;
+#define LOAD(ret, name, ...) \
+    ret (*name)(__VA_ARGS__) = gl->get_proc(#name); \
+    if (!name) return 21
+    LOAD(U, glGetError, void);
+    LOAD(U, glCreateShader, U);
+    LOAD(U, glCreateProgram, void);
+    LOAD(void, glShaderSource, U, int, const char *const *, const int *);
+    LOAD(void, glCompileShader, U);
+    LOAD(void, glGetShaderiv, U, U, int *);
+    LOAD(void, glAttachShader, U, U);
+    LOAD(void, glDeleteShader, U);
+    LOAD(void, glLinkProgram, U);
+    LOAD(void, glBindAttribLocation, U, U, const char *);
+    LOAD(void, glGetProgramiv, U, U, int *);
+    LOAD(int, glGetAttribLocation, U, const char *);
+    LOAD(int, glGetUniformLocation, U, const char *);
+    LOAD(void, glUseProgram, U);
+    LOAD(void, glUniformMatrix4fv, int, int, B, const float *);
+    LOAD(void, glUniform4fv, int, int, const float *);
+    LOAD(void, glUniform1i, int, int);
+    LOAD(void, glGenTextures, int, U *);
+    LOAD(void, glBindTexture, U, U);
+    LOAD(void, glTexImage2D, U, int, int, int, int, int, U, U, Data);
+    LOAD(void, glTexParameteri, U, U, int);
+    LOAD(void, glGenVertexArrays, int, U *);
+    LOAD(void, glBindVertexArray, U);
+    LOAD(void, glGenBuffers, int, U *);
+    LOAD(void, glBindBuffer, U, U);
+    LOAD(void, glBufferData, U, ptrdiff_t, Data, U);
+    LOAD(void, glEnableVertexAttribArray, U);
+    LOAD(void, glVertexAttribPointer, U, int, U, B, int, Data);
+    LOAD(void, glDrawElements, U, int, U, Data);
+    LOAD(void, glFrontFace, U);
+    LOAD(void, glCullFace, U);
+    LOAD(void, glEnable, U);
+    LOAD(void, glBlendFunc, U, U);
+    LOAD(void, glDeleteBuffers, int, const U *);
+    LOAD(void, glDeleteTextures, int, const U *);
+    LOAD(void, glDeleteProgram, U);
+#undef LOAD
+    const U p = glCreateProgram();
+    for (int i=0; i<2; ++i) {
+        U s = glCreateShader(i ? 0x8b30 : 0x8b31);
+        glShaderSource(s, 1, i ? &fs : &vs, NULL);
+        glCompileShader(s);
+        int ok = 0;
+        glGetShaderiv(s, 0x8b81, &ok);
+        if (!ok) return 22 + i;
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    const char *names[] = {"vertexPosition", "vertexTexCoord", "vertexNormal", "vertexColor"};
+    for (U i=0; i<4; ++i) glBindAttribLocation(p, i, names[i]);
+    glLinkProgram(p);
+    int linked = 0, inputs = 0, uniforms = 0;
+    glGetProgramiv(p, 0x8b82, &linked);
+    glGetProgramiv(p, 0x8b89, &inputs);
+    glGetProgramiv(p, 0x8b86, &uniforms);
+    if (!linked || inputs != 3 || uniforms != 3 || glGetError()) return 24;
+    for (int i=0; i<4; ++i)
+        if (glGetAttribLocation(p, names[i]) != (i == 2 ? -1 : i)) return 25;
+    glUseProgram(p);
+    int matrix = glGetUniformLocation(p, "mvp");
+    int color = glGetUniformLocation(p, "colDiffuse");
+    int unit = glGetUniformLocation(p, "texture0");
+    if (matrix < 0 || color < 0 || unit < 0) return 26;
+    const float mvp[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    const float tint[4] = {1,.75f,1,.5f};
+    glUniformMatrix4fv(matrix, 1, 0, mvp);
+    glUniform4fv(color, 1, tint);
+    glUniform1i(unit, 0);
+    U texture = 0, vao = 0, buffers[2] = {0};
+    glGenTextures(1, &texture);
+    glBindTexture(0xde1, texture);
+    const B texels[8] = {255,128,32,255, 0,0,0,128};
+    glTexImage2D(0xde1, 0, 0x1908, 2, 1, 0, 0x1908, 0x1401, texels);
+    glTexParameteri(0xde1, 0x2801, 0x2600);
+    glFrontFace(0x901);
+    glCullFace(0x405);
+    glEnable(0xb44);
+    glBlendFunc(0x302, 0x303);
+    glEnable(0xbe2);
+    if (glGetError()) return 27;
+    struct Vertex { float xyz[3], uv[2]; B rgba[4]; };
+    const struct Vertex quad[] = {
+        {{-1,-1,0}, {0,0}, {255,255,255,255}},
+        {{ 1,-1,0}, {1,0}, {  0,255,255,255}},
+        {{ 1, 1,0}, {1,1}, {255,128,255,255}},
+        {{-1, 1,0}, {0,1}, {255,255,  0,128}},
+    };
+    const uint16_t order[] = {0,1,2,0,2,3};
+    glGenVertexArrays(1,&vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2,buffers);
+    glBindBuffer(0x8892,buffers[0]);
+    glBufferData(0x8892,sizeof(quad),quad,0x88e8);
+    glBindBuffer(0x8893,buffers[1]);
+    glBufferData(0x8893,sizeof(order),order,0x88e4);
+    glVertexAttribPointer(0,3,0x1406,0,sizeof(struct Vertex),NULL);
+    glVertexAttribPointer(1,2,0x1406,0,sizeof(struct Vertex),(Data)offsetof(struct Vertex,uv));
+    glVertexAttribPointer(3,4,0x1401,1,sizeof(struct Vertex),(Data)offsetof(struct Vertex,rgba));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glEnableVertexAttribArray(3);
+    if (glGetError() || gl->pending()) return 28;
+    glDrawElements(4,6,0x1403,NULL);
+    if (glGetError() || !gl->pending()) return 29;
+    glDeleteBuffers(2,buffers);
+    glDeleteTextures(1,&texture);
+    glDeleteProgram(p);
+    glUseProgram(0);
+    if (glGetError() || !gl->pending() || !gl->unbind(ctx)) return 30;
+    gl->destroy(ctx);
+    return 0;
+}
+
 int main(void) {
     const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
@@ -115,5 +243,14 @@ int main(void) {
     api->close(NULL);
     api->destroy(NULL);
     int result=shaders(api->gl());
-    return result ? result : legacy(api->gl());
+    if (result) return result;
+    result = legacy(api->gl());
+    if (result) return result;
+    return textured(api->gl(), 0x30a0,
+        "#version 300 es\nprecision highp float; in vec3 vertexPosition; in vec2 vertexTexCoord;"
+        "in vec4 vertexColor; uniform mat4 mvp; out vec4 c; out vec2 uv;"
+        "void main(){c=vertexColor; uv=vertexTexCoord; gl_Position=mvp*vec4(vertexPosition,1.0);}",
+        "#version 300 es\nprecision highp float; in vec2 uv; in vec4 c; out vec4 dst;"
+        "uniform sampler2D texture0; uniform vec4 colDiffuse;"
+        "void main(){vec4 t=texture(texture0,uv); dst=t*colDiffuse*c;}");
 }
