@@ -110,7 +110,11 @@ impl Matrix {
             ensure!(hash(&bench.policy_sha256), "invalid benchmark policy pin");
         }
         let mut digest = Sha256::new();
-        for text in [PLAN, BENCH].into_iter().chain(BOARDS) {
+        for text in [PLAN, BENCH]
+            .into_iter()
+            .chain(BOARDS)
+            .chain([crate::cts::LOCK])
+        {
             digest.update((text.len() as u64).to_le_bytes());
             digest.update(text.as_bytes());
         }
@@ -443,6 +447,8 @@ struct World {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cts {
+    #[serde(default)]
+    logs: Vec<crate::cts::Log>,
     suite_sha256: String,
     required: u64,
     pass: u64,
@@ -639,7 +645,12 @@ impl Report {
             "evidence index refers to another plan or candidate"
         );
         let mut files = BTreeSet::from(["index.json".to_string()]);
-        let mut read = |name: String, pin: &str| -> Result<Vec<u8>> {
+        fn read(
+            root: &Path,
+            files: &mut BTreeSet<String>,
+            name: String,
+            pin: &str,
+        ) -> Result<Vec<u8>> {
             ensure!(files.insert(name.clone()), "duplicate evidence file {name}");
             let data = fs::read(regular(root, &name)?)?;
             ensure!(
@@ -647,7 +658,7 @@ impl Report {
                 "raw file digest mismatch {name}"
             );
             Ok(data)
-        };
+        }
         let mut probes = BTreeMap::new();
         let mut seen_probes = BTreeSet::new();
         for reference in index.probes {
@@ -655,7 +666,12 @@ impl Report {
             let mut load = || -> Result<()> {
                 let profile = matrix.boards.get(board).context("undeclared board")?;
                 ensure!(seen_probes.insert(board.clone()), "duplicate probe");
-                let data = read(format!("raw/{board}/probe.json"), &reference.sha256)?;
+                let data = read(
+                    root,
+                    &mut files,
+                    format!("raw/{board}/probe.json"),
+                    &reference.sha256,
+                )?;
                 check_probe(&serde_json::from_slice(&data)?, profile, candidate, matrix)
             };
             match load() {
@@ -666,6 +682,7 @@ impl Report {
             }
         }
         let mut remaining = matrix.tasks.clone();
+        let mut seen_qpa = BTreeSet::new();
         for record in index.records {
             let key = (record.board.clone(), record.case.clone());
             let name = format!("{}/{}", record.board, record.case);
@@ -677,9 +694,34 @@ impl Report {
                 let probe = probes
                     .get(&record.board)
                     .context("no matching device probe")?;
-                let bytes = read(format!("raw/{name}.json"), &record.sha256)?;
+                let bytes = read(root, &mut files, format!("raw/{name}.json"), &record.sha256)?;
                 let capture: Capture = serde_json::from_slice(&bytes)?;
-                capture.check(&record, probe, candidate, matrix)
+                let result = capture.check(&record, probe, candidate, matrix)?;
+                if result == Outcome::Pass
+                    && let Some(cts) = &capture.cts
+                {
+                    let count = crate::cts::audit(&record.case, &cts.logs, |leaf| {
+                        let file = format!("raw/{}/cts/{}/{}", record.board, record.case, leaf);
+                        ensure!(
+                            files.insert(file.clone()),
+                            "duplicate CTS evidence file {file}"
+                        );
+                        regular(root, &file)
+                    })?;
+                    if count.code() == 1 {
+                        return Ok(Outcome::Fail);
+                    }
+                    ensure!(
+                        count.code() == 0
+                            && count.required == cts.required
+                            && count.pass == cts.pass,
+                        "CTS capture disagrees with the complete raw logs"
+                    );
+                    for log in &cts.logs {
+                        ensure!(seen_qpa.insert(log.qpa_sha256.clone()), "reused CTS log");
+                    }
+                }
+                Ok(result)
             };
             match load() {
                 Ok(Outcome::Pass) => self.passed += 1,

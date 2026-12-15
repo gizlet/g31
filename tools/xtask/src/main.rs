@@ -2,6 +2,7 @@
 mod accept;
 mod bench;
 mod build;
+mod cts;
 mod package;
 mod preflight;
 mod registry;
@@ -23,6 +24,7 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn verify() -> Result<()> {
+    cts::verify_lock()?;
     verdict::verify_plan()?;
     registry::check(false)?;
     replay::suite()?;
@@ -130,6 +132,12 @@ fn dispatch(args: &[String]) -> Result<()> {
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let report = match args.as_slice() {
+        [cmd] if cmd == "cts-inventory" => Some(cts::inventory()),
+        [cmd, key, id, input, list, output, log]
+            if cmd == "cts-check" && key == "--id" && input == "--list" && output == "--log" =>
+        {
+            Some(cts::evaluate(id, list.as_ref(), log.as_ref()))
+        }
         [cmd, opt, path] if cmd == "analyze" && opt == "--input" => {
             Some(stats::evaluate(path.as_ref()))
         }

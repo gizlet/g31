@@ -6,13 +6,48 @@ assertion failed. Exit 2 means the package, matrix or evidence is incomplete.
 Exit 0 requires complete support on every applicable device. The command never
 publishes, writes a release file, updates budgets or changes a baseline.
 
-The plan and the three board files are compiled into the verifier. Its plan
+The plans, board files and CTS catalog are compiled into the verifier. Its plan
 digest hashes the bytes of `p0.toml`, `bench.toml`, `boards/r36s.toml`,
-`boards/r36max2.toml` and `boards/h700.toml` in that order, each preceded by
+`boards/r36max2.toml`, `boards/h700.toml` and `cts.lock.json` in that order, each preceded by
 its little-endian u64 length. Any change requires matching evidence. Empty
 pins and the unset H700 panel mode are unresolved requirements. Obtain the
 hardware identity and freeze the authorized workloads, CTS revision, benchmark
 inputs and analysis policy before collecting release evidence.
+
+## CTS case lists and logs
+
+[cts.lock.json](cts.lock.json) records 114 groups from
+[VK-GL-CTS](https://github.com/KhronosGroup/VK-GL-CTS). The GL and ES tags
+`opengl-cts-4.6.8.1` and `opengl-es-cts-3.2.14.1` share one revision. Vulkan
+uses `vulkan-cts-1.3.10.0`. The root hashes cover the GL and ES
+`khronos_mustpass/main/mustpass.xml` files and Vulkan's
+`external/vulkancts/mustpass/main/vk-default.txt`, in that order.
+Each row contains the suite, group ID, upstream path, byte size, Git blob
+ID, required flags and the upstream first-EGL-config policy. Review the
+export against those roots before updating its digest in the verifier.
+
+Run a group from its working directory using the listed flags followed by
+`--deqp-caselist-file=<id>.txt --deqp-log-filename=<id>.qpa`. Use full QPA
+logs. This keeps the parameters in the header unambiguous. For example,
+verify an existing Vulkan depth log from the repository root with
+
+```console
+cargo xtask cts-inventory
+cargo xtask cts-check --id vk-5 --list /path/to/vk-5.txt --log /path/to/vk-5.qpa
+```
+
+For each capture, place both files in `raw/<board>/cts/<suite>/` and
+include one `cts.logs` entry per group with `id`, `list_sha256`,
+`qpa_sha256`, `arguments` (the full command line without the executable)
+and `first_config` (the catalog policy). Each required case must pass once
+per assigned group. The verifier rejects reused logs, missing cases, wrong
+parameters, incomplete sessions and mismatched result identities. It counts
+waivers, unsupported tests, crashes and failures separately.
+
+These checks cover the files submitted. They cannot establish the physical
+EGL configuration or the build provenance of the test executable. The
+separate `workloads.cts` pin for a reviewed ARM64 test bundle remains unset.
+Single-log checks never grant qualification or Khronos certification.
 
 ## Candidate and captures
 

@@ -94,3 +94,7 @@ builds and Linux loader checks and evaluates existing board evidence.
 Device dispatch, CTS and game automation are still incomplete. Missing
 inputs or evidence yield exit 2. An assertion failure yields exit 1.
 Neither command deploys a build, updates a baseline or publishes a release.
+
+Use `cargo xtask cts-inventory` to inspect the pinned suite revisions and
+[check an existing QPA log](profiles/README.md#cts-case-lists-and-logs)
+against a mandatory case list.
