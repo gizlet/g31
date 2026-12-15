@@ -19,6 +19,7 @@ struct Event {
 
 #[derive(Clone, Default)]
 struct Trace {
+    blits: Vec<images::blit::Call>,
     events: Vec<Event>,
     bos: usize,
     fences: usize,
@@ -114,6 +115,7 @@ fn callbacks(enabled: bool) -> &'static Api {
             create: create_bo,
             destroy: destroy_bo,
             transfer_buffer: submit,
+            graphics: images::blit::table,
             fence_status: poll,
             fence_destroy: destroy_fence,
             ..original

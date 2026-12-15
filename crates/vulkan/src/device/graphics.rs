@@ -1,6 +1,7 @@
 //! The Vulkan vertex and fragment stages go to the core as SPIR-V. Every
 //! draw snapshots its dynamic state, buffer offsets and attachment identity.
 //! Only accepted submissions hold strong references to device allocations.
+mod blit;
 mod compile;
 use super::*;
 use crate::queue::Render;
@@ -14,7 +15,10 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
         g31_abi::MAJOR,
         g31_abi::MINOR,
         g31_abi::API_BYTES,
-        g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+        g31_abi::GRAPHICS
+            | g31_abi::GRAPHICS_MSAA4
+            | g31_abi::GRAPHICS_RESOLVE_REGIONS
+            | g31_abi::GRAPHICS_SAMPLED,
     ) {
         return None;
     }
@@ -26,6 +30,8 @@ pub(super) struct Pipeline {
     pub(super) device: vk::Device,
     abi: &'static Graphics,
     raw: Token,
+    layout: Arc<pipeline::PipelineLayout>,
+    sampled: Option<usize>,
     format: vk::Format,
     samples: vk::SampleCountFlags,
     mask: u32,
@@ -49,6 +55,7 @@ impl Drop for Pipeline {
 #[derive(Default)]
 pub(super) struct State {
     pipeline: Weak<Pipeline>,
+    pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],
     input: Option<Input>,
     viewport: Option<[u32; 2]>,
     scissor: Option<[u32; 2]>,
@@ -89,7 +96,19 @@ impl Reference {
         }
     }
 }
+enum Texture {
+    Set(binding::Bound),
+    Blit {
+        source: Weak<image::Binding>,
+        mip: u32,
+        layout: vk::ImageLayout,
+        filter: vk::Filter,
+        region: g31_abi::GraphicsBlit,
+    },
+}
 pub(crate) struct Recorded {
+    texture: Option<Texture>,
+    target_mip: u32,
     target: Reference,
     resolve_src: Option<Reference>,
     region: Option<GraphicsRegion>,
@@ -97,6 +116,9 @@ pub(crate) struct Recorded {
     vertices: Option<Vertices<Weak<memory::Backing>, Weak<Pipeline>>>,
 }
 pub(crate) struct Invocation {
+    sample: Option<sampling::Resolved>,
+    blit: Option<g31_abi::GraphicsBlit>,
+    level: image::Level,
     target: Arc<image::Binding>,
     resolve_src: Option<Arc<image::Binding>>,
     region: Option<GraphicsRegion>,
@@ -111,6 +133,17 @@ pub(super) fn resolve_fits(
     target: &image::Binding,
     region: Option<GraphicsRegion>,
 ) -> bool {
+    resolve_fits_mip(read, target, region, 0)
+}
+pub(super) fn resolve_fits_mip(
+    read: &image::Binding,
+    target: &image::Binding,
+    region: Option<GraphicsRegion>,
+    mip: u32,
+) -> bool {
+    let Ok(level) = target.level(mip) else {
+        return false;
+    };
     use vk::{ImageUsageFlags as Usage, SampleCountFlags as Samples};
     if read.samples != Samples::TYPE_4
         || target.samples != Samples::TYPE_1
@@ -120,14 +153,15 @@ pub(super) fn resolve_fits(
     }
     if Arc::ptr_eq(&read.backing.memory, &target.backing.memory) {
         let a = read.range();
-        let b = target.range();
+        let start = target.backing.offset + level.offset;
+        let b = start..start + level.bytes;
         if a.start < b.end && b.start < a.end {
             return false;
         }
     }
     match region {
         None => {
-            read.size == target.size
+            read.size == level.size
                 && read.usage.contains(Usage::COLOR_ATTACHMENT)
                 && target.usage.contains(Usage::COLOR_ATTACHMENT)
         }
@@ -141,7 +175,7 @@ pub(super) fn resolve_fits(
                             .is_some_and(|end| end <= read.size[axis])
                         && r.dst[axis]
                             .checked_add(r.extent[axis])
-                            .is_some_and(|end| end <= target.size[axis])
+                            .is_some_and(|end| end <= level.size[axis])
                 })
         }
     }
@@ -149,6 +183,8 @@ pub(super) fn resolve_fits(
 impl Recorded {
     pub(super) fn finish(scope: &rendering::Scope) -> Self {
         Self {
+            texture: None,
+            target_mip: 0,
             target: Reference::Attachment(scope.capture()),
             resolve_src: None,
             region: None,
@@ -158,6 +194,8 @@ impl Recorded {
     }
     pub(super) fn resolve_color(source: rendering::Target, target: rendering::Target) -> Self {
         Self {
+            texture: None,
+            target_mip: 0,
             target: Reference::Attachment(target),
             resolve_src: Some(Reference::Attachment(source)),
             region: None,
@@ -165,12 +203,15 @@ impl Recorded {
             vertices: None,
         }
     }
-    pub(super) fn explicit_resolve(
+    pub(super) fn explicit_resolve_mip(
         source: &Arc<image::Binding>,
         target: &Arc<image::Binding>,
         region: GraphicsRegion,
+        target_mip: u32,
     ) -> Self {
         Self {
+            texture: None,
+            target_mip,
             target: Reference::Image(Arc::downgrade(target)),
             resolve_src: Some(Reference::Image(Arc::downgrade(source))),
             region: Some(region),
@@ -179,13 +220,25 @@ impl Recorded {
         }
     }
     pub(crate) fn resolve(&self) -> std::result::Result<Option<Invocation>, Error> {
+        self.resolve_for(true)
+    }
+    pub(crate) fn resolve_for(
+        &self,
+        admission: bool,
+    ) -> std::result::Result<Option<Invocation>, Error> {
         let target = self.target.resolve()?;
+        let level = target
+            .level(self.target_mip)
+            .map_err(|_| Error::InvalidRange)?;
         if let Some(source) = &self.resolve_src {
             let read = source.resolve()?;
-            if !resolve_fits(&read, &target, self.region) {
+            if !resolve_fits_mip(&read, &target, self.region, self.target_mip) {
                 return Err(Error::InvalidRange);
             }
             return Ok(Some(Invocation {
+                sample: None,
+                blit: None,
+                level,
                 target,
                 resolve_src: Some(read),
                 region: self.region,
@@ -201,9 +254,14 @@ impl Recorded {
                     .filter(|b| b.memory.live())
                     .ok_or(Error::StaleObject)?;
                 let pipeline = v.pipeline.upgrade().ok_or(Error::StaleObject)?;
-                // The v7 draw path requires separate vertex and framebuffer BOs.
                 if Arc::ptr_eq(&binding.memory, &target.backing.memory) {
-                    return Err(Error::InvalidRange);
+                    // Only the sampled draw ABI permits sharing an allocation.
+                    // The recorded offset includes vertex binding and firstVertex.
+                    let end = v.offset + u64::from(v.count - 1) * u64::from(pipeline.stride) + 8;
+                    let dst = target.backing.offset + level.offset;
+                    if pipeline.sampled.is_none() || (v.offset < dst + level.bytes && dst < end) {
+                        return Err(Error::InvalidRange);
+                    }
                 }
                 Some(Vertices {
                     buffer: binding.memory.clone(),
@@ -212,10 +270,62 @@ impl Recorded {
                     count: v.count,
                 })
             }
-            None if self.clear.is_none() => return Ok(None),
+            None if self.clear.is_none() && self.texture.is_none() => return Ok(None),
             None => None,
         };
+        let (sample, blit) = match &self.texture {
+            Some(Texture::Set(bound)) => {
+                let p = &vertices.as_ref().ok_or(Error::InvalidRange)?.pipeline;
+                let index = p.sampled.ok_or(Error::InvalidRange)?;
+                if !admission && bound.late() {
+                    if !bound.live(&p.layout, index) {
+                        return Err(Error::StaleObject);
+                    }
+                    (None, None)
+                } else {
+                    let s = bound
+                        .sampled(&p.layout, index)
+                        .map_err(|_| Error::StaleObject)?;
+                    (Some(s), None)
+                }
+            }
+            Some(Texture::Blit {
+                source,
+                mip,
+                layout,
+                filter,
+                region,
+            }) => {
+                let image = source
+                    .upgrade()
+                    .filter(|i| i.live())
+                    .ok_or(Error::StaleObject)?;
+                let sample = sampling::Resolved {
+                    image,
+                    first: *mip,
+                    count: 1,
+                    layout: *layout,
+                    settings: sampling::Settings::blit(*filter),
+                };
+                (Some(sample), Some(*region))
+            }
+            None => (None, None),
+        };
+        if let Some(sample) = &sample {
+            let start = target.backing.offset + level.offset;
+            let end = start + level.bytes;
+            let r = sample.range()?;
+            if Arc::ptr_eq(&target.backing.memory, &sample.image.backing.memory)
+                && r.start < end
+                && start < r.end
+            {
+                return Err(Error::InvalidRange);
+            }
+        }
         Ok(Some(Invocation {
+            sample,
+            blit,
+            level,
             target,
             resolve_src: None,
             region: None,
@@ -226,6 +336,32 @@ impl Recorded {
 }
 
 impl Invocation {
+    pub(crate) fn sampled_levels(
+        &self,
+    ) -> Option<(&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
+        self.sample
+            .as_ref()
+            .map(|s| (&s.image, s.first..s.first + s.count, s.layout))
+    }
+    pub(crate) fn sampled_access(&self) -> std::result::Result<Option<Access>, Error> {
+        let Some(s) = &self.sample else {
+            return Ok(None);
+        };
+        let id = Arc::as_ptr(&s.image.backing.memory) as u64;
+        Ok(Some(Access {
+            allocation: id,
+            reservation: id,
+            bytes: s.range()?,
+            image: None,
+            stage: if self.blit.is_some() {
+                Stage::Transfer
+            } else {
+                Stage::Fragment
+            },
+            mode: Mode::Read,
+            owner: Some(0),
+        }))
+    }
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         let same = |memory: &memory::Allocation| {
             memory
@@ -234,6 +370,10 @@ impl Invocation {
                 .is_some_and(|r| Arc::ptr_eq(r, render))
         };
         same(&self.target.backing.memory)
+            && self
+                .sample
+                .as_ref()
+                .is_none_or(|s| same(&s.image.backing.memory))
             && self.vertices.as_ref().is_none_or(|v| same(&v.buffer))
             && self
                 .resolve_src
@@ -253,7 +393,7 @@ impl Invocation {
                 owner: Some(0),
             }
         };
-        let stage = if self.region.is_some() {
+        let stage = if self.region.is_some() || self.blit.is_some() {
             Stage::Transfer
         } else {
             Stage::ColorOutput
@@ -273,13 +413,15 @@ impl Invocation {
         let b = &self.target.backing;
         let written = match self.region {
             Some(r) => {
-                let start =
-                    b.offset + u64::from(r.dst[1]) * self.target.stride + u64::from(r.dst[0]) * 4;
+                let start = b.offset
+                    + self.level.offset
+                    + u64::from(r.dst[1]) * self.level.stride
+                    + u64::from(r.dst[0]) * 4;
                 let len =
-                    u64::from(r.extent[1] - 1) * self.target.stride + u64::from(r.extent[0]) * 4;
+                    u64::from(r.extent[1] - 1) * self.level.stride + u64::from(r.extent[0]) * 4;
                 start..start + len
             }
-            None => self.target.range(),
+            None => b.offset + self.level.offset..b.offset + self.level.offset + self.level.bytes,
         };
         (
             src,
@@ -307,6 +449,14 @@ impl Invocation {
             return Err(Error::ForeignFile);
         }
         let ops = table(device).ok_or(Error::DeviceLost)?;
+        let dst = GraphicsTarget {
+            target: image.backing.memory.bo,
+            target_offset: image.backing.offset + self.level.offset,
+            row_pitch: self.level.stride as u32,
+            width: self.level.size[0],
+            height: self.level.size[1],
+            bgra: u32::from(image.format == vk::Format::B8G8R8A8_UNORM),
+        };
         if let Some(source) = &self.resolve_src {
             let desc = |i: &image::Binding| GraphicsTarget {
                 target: i.backing.memory.bo,
@@ -320,8 +470,8 @@ impl Invocation {
             // through the final fence. The temporary records are copied now.
             let fence = unsafe {
                 match &self.region {
-                    Some(r) => (ops.resolve_region4)(device.device, &desc(source), &desc(image), r),
-                    None => (ops.resolve4)(device.device, &desc(source), &desc(image)),
+                    Some(r) => (ops.resolve_region4)(device.device, &desc(source), &dst, r),
+                    None => (ops.resolve4)(device.device, &desc(source), &dst),
                 }
             };
             return if fence.is_null() {
@@ -337,11 +487,11 @@ impl Invocation {
             vertex_stride: 0,
             vertex_count: 0,
             target: image.backing.memory.bo,
-            target_offset: image.backing.offset,
-            row_pitch: image.stride as u32,
-            width: image.size[0],
-            height: image.size[1],
-            bgra: u32::from(image.format == vk::Format::B8G8R8A8_UNORM),
+            target_offset: dst.target_offset,
+            row_pitch: dst.row_pitch,
+            width: dst.width,
+            height: dst.height,
+            bgra: dst.bgra,
             clear: clear.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
         };
         let mut program = ptr::null_mut();
@@ -355,7 +505,17 @@ impl Invocation {
         // SAFETY: handles and immutable program stay live through retirement.
         // The optional clear array is borrowed only for this call.
         let fence = unsafe {
-            if image.samples == vk::SampleCountFlags::TYPE_4 {
+            if let Some(source) = &self.sample {
+                let mut levels = [g31_abi::GraphicsMip::default(); 15];
+                let (mask, alpha) = self.vertices.as_ref().map_or((1, 0), |v| {
+                    (v.pipeline.mask, u32::from(v.pipeline.alpha_to_coverage))
+                });
+                let s = source.descriptor(&mut levels, image.samples.as_raw(), mask, alpha)?;
+                match &self.blit {
+                    Some(region) => (ops.blit_sampled)(device.device, &s, &dst, region),
+                    None => (ops.submit_sampled)(device.device, program, &info, &s),
+                }
+            } else if image.samples == vk::SampleCountFlags::TYPE_4 {
                 let (mask, alpha) = self.vertices.as_ref().map_or((15, 0), |v| {
                     (v.pipeline.mask, u32::from(v.pipeline.alpha_to_coverage))
                 });
@@ -477,6 +637,18 @@ unsafe extern "system" fn draw(
             if instances != 1 || first_instance != 0 {
                 return Err(UNSUPPORTED);
             }
+            let bound = p
+                .sampled
+                .map(|idx| {
+                    state
+                        .sets
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .filter(|bound| bound.valid_for(&p.layout, idx))
+                        .cloned()
+                        .ok_or(INVALID)
+                })
+                .transpose()?;
             let input = state.input.as_ref().ok_or(INVALID)?;
             let count = count / 3 * 3;
             let stride = u64::from(p.stride);
@@ -505,6 +677,8 @@ unsafe extern "system" fn draw(
                 };
                 stream
                     .graphics(Recorded {
+                        texture: bound.clone().map(Texture::Set),
+                        target_mip: 0,
                         target: Reference::Attachment(scope.capture()),
                         resolve_src: None,
                         region: None,
@@ -520,6 +694,9 @@ unsafe extern "system" fn draw(
     }
 }
 pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    if let Some(ptr) = blit::lookup(name) {
+        return Some(ptr);
+    }
     match name {
         b"vkCreateGraphicsPipelines" => {
             entry!(compile::create_graphics, vk::PFN_vkCreateGraphicsPipelines)

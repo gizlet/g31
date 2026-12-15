@@ -271,6 +271,18 @@ impl Batch {
             match op {
                 Op::Graphics(packet) => {
                     if let Some(draw) = packet.resolve()? {
+                        // Validate the view selected at queue admission, including
+                        // update-after-bind replacements and every visible mip.
+                        if let Some((image, levels, layout)) = draw.sampled_levels() {
+                            for mip in levels {
+                                self.layouts.apply(&layouts::Transition::new(
+                                    image,
+                                    mip,
+                                    Some(layout),
+                                    None,
+                                ))?;
+                            }
+                        }
                         self.work.push(Work::Graphics(draw));
                     }
                 }
@@ -377,7 +389,7 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
-                Op::Graphics(packet) => packet.resolve().is_err(),
+                Op::Graphics(packet) => packet.resolve_for(false).is_err(),
                 Op::Clear(_) => false,
                 Op::Compute(packet) => !packet.live(),
                 Op::Event(event) => !event.live(),
@@ -438,12 +450,12 @@ impl Buffer {
     }
     pub(crate) fn graphics(&self, packet: crate::device::graphics::Recorded) -> Result<()> {
         let mut data = self.data.lock().unwrap();
-        if let Some(draw) = packet.resolve()? {
+        if let Some(draw) = packet.resolve_for(false)? {
             let (vertices, target) = draw.accesses();
-            if let Some(input) = vertices {
-                data.push(Op::Graphics(packet), &[input, target])
-            } else {
-                data.push(Op::Graphics(packet), &[target])
+            match (vertices, draw.sampled_access()?) {
+                (Some(v), Some(s)) => data.push(Op::Graphics(packet), &[v, s, target]),
+                (Some(v), None) | (None, Some(v)) => data.push(Op::Graphics(packet), &[v, target]),
+                (None, None) => data.push(Op::Graphics(packet), &[target]),
             }
         } else {
             data.push(Op::Graphics(packet), &[])
@@ -455,8 +467,21 @@ impl Buffer {
         before: Option<vk::ImageLayout>,
         after: Option<vk::ImageLayout>,
     ) -> Result<()> {
+        self.image_layout_at(image, 0, before, after)
+    }
+
+    pub(crate) fn image_layout_at(
+        &self,
+        image: &Arc<crate::device::image::Binding>,
+        mip: u32,
+        before: Option<vk::ImageLayout>,
+        after: Option<vk::ImageLayout>,
+    ) -> Result<()> {
+        if mip >= image.levels() {
+            return Err(Error::InvalidRange);
+        }
         self.data.lock().unwrap().push(
-            Op::Layout(layouts::Transition::new(image, before, after)),
+            Op::Layout(layouts::Transition::new(image, mip, before, after)),
             &[],
         )
     }

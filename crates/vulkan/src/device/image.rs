@@ -3,6 +3,8 @@
 //! the start of the image, never the start of its DeviceMemory.
 //! Optimal color attachments are opaque to the application. Each 4x
 //! image reserves four full, independently padded G31 sample planes.
+//! Single-sample optimal images are stored in mip order with a 64-byte
+//! pitch per block row, including at least one block in the final levels.
 use super::{
     memory::{Allocation, Backing},
     *,
@@ -23,72 +25,41 @@ const FORMATS: [F; 4] = [
 ];
 const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
-pub(crate) fn formats(format: F) -> vk::FormatProperties {
-    let mut result = vk::FormatProperties::default();
-    if FORMATS.contains(&format) {
-        result.linear_tiling_features =
-            vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
-    }
-    if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
-        result.linear_tiling_features |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-        result.optimal_tiling_features = result.linear_tiling_features;
-    }
-    if format == F::R32G32_SFLOAT {
-        result.buffer_features = vk::FormatFeatureFlags::VERTEX_BUFFER;
-    }
-    result
+mod format;
+pub(super) use format::Block;
+pub(crate) use format::{formats, properties, sampled};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Level {
+    pub(crate) size: [u32; 2],
+    /// Byte offset relative to VkImage. The memory binding is independent.
+    pub(crate) offset: u64,
+    pub(crate) stride: u64,
+    pub(crate) bytes: u64,
 }
 
-pub(crate) fn properties(
-    format: F,
-    ty: vk::ImageType,
-    tiling: vk::ImageTiling,
-    usage: Usage,
-    flags: vk::ImageCreateFlags,
-    max_bytes: u64,
-) -> Result<vk::ImageFormatProperties> {
-    let optimal = tiling == vk::ImageTiling::OPTIMAL;
-    let transfer = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
-    let mut supported = transfer;
-    if optimal {
-        supported |= Usage::TRANSIENT_ATTACHMENT;
+impl Level {
+    fn new(size: [u32; 2], offset: u64, block: Block, samples: vk::SampleCountFlags) -> Self {
+        // Creation bounds the dimensions to MAX_DIMENSION, samples to 1/4
+        // and the number of levels to 15. All products fit in 64 bits.
+        let stride = block.row_bytes(size[0]).next_multiple_of(ALIGNMENT);
+        let rows = size[1].div_ceil(block.height);
+        let bytes = stride * u64::from(rows) * u64::from(samples.as_raw());
+        Self {
+            size,
+            offset,
+            stride,
+            bytes,
+        }
     }
-    if formats(format)
-        .linear_tiling_features
-        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-    {
-        supported |= Usage::COLOR_ATTACHMENT;
+    fn next(self, block: Block) -> Self {
+        Self::new(
+            self.size.map(|n| (n / 2).max(1)),
+            self.offset + self.bytes,
+            block,
+            vk::SampleCountFlags::TYPE_1,
+        )
     }
-    if !FORMATS.contains(&format)
-        || ty != vk::ImageType::TYPE_2D
-        || !(tiling == vk::ImageTiling::LINEAR
-            || optimal && !formats(format).optimal_tiling_features.is_empty())
-        || usage.contains(Usage::TRANSIENT_ATTACHMENT)
-            && (!usage.contains(Usage::COLOR_ATTACHMENT) || usage.intersects(transfer))
-        || !flags.is_empty()
-        || usage.is_empty()
-        || !supported.contains(usage)
-        || max_bytes < ALIGNMENT
-    {
-        return Err(BAD_FORMAT);
-    }
-    // Individual dimensions and the product are independently limited.
-    let max_size = max_bytes.min(u64::from(MAX_DIMENSION).pow(2) * 4) & !(ALIGNMENT - 1);
-    Ok(vk::ImageFormatProperties {
-        max_extent: vk::Extent3D {
-            width: MAX_DIMENSION.min((max_size / 4) as u32),
-            height: MAX_DIMENSION.min((max_size / ALIGNMENT) as u32),
-            depth: 1,
-        },
-        max_mip_levels: 1,
-        max_array_layers: 1,
-        sample_counts: if optimal && max_size >= 4 * ALIGNMENT {
-            vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
-        } else {
-            vk::SampleCountFlags::TYPE_1
-        },
-        max_resource_size: max_size,
-    })
 }
 
 pub(crate) struct Binding {
@@ -100,6 +71,8 @@ pub(crate) struct Binding {
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
     pub(crate) layout: Mutex<Layout>,
+    base_bytes: u64,
+    tail: Vec<(Level, Mutex<Layout>)>,
     pub(crate) size: [u32; 2],
     pub(crate) stride: u64,
     pub(crate) format: F,
@@ -108,10 +81,37 @@ impl Binding {
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.backing.memory.live()
     }
+    pub(crate) fn levels(&self) -> u32 {
+        1 + self.tail.len() as u32
+    }
+    pub(crate) fn layout_at(&self, mip: u32) -> Option<&Mutex<Layout>> {
+        match mip {
+            0 => Some(&self.layout),
+            n => self.tail.get(n as usize - 1).map(|(_, layout)| layout),
+        }
+    }
+    pub(crate) fn level(&self, mip: u32) -> Result<Level> {
+        match mip {
+            0 => Ok(Level {
+                size: self.size,
+                offset: 0,
+                stride: self.stride,
+                bytes: self.base_bytes,
+            }),
+            n => self
+                .tail
+                .get(n as usize - 1)
+                .map(|(level, _)| *level)
+                .ok_or(INVALID),
+        }
+    }
     pub(crate) fn range(&self) -> std::ops::Range<u64> {
         let start = self.backing.offset;
         // creation and binding proved that the entire padded data store fits
-        let bytes = self.stride * u64::from(self.size[1]) * u64::from(self.samples.as_raw());
+        let bytes = self
+            .tail
+            .last()
+            .map_or(self.base_bytes, |(last, _)| last.offset + last.bytes);
         start..start + bytes
     }
 }
@@ -126,6 +126,7 @@ pub(super) struct Image {
     size: [u32; 2],
     stride: u64,
     bytes: u64,
+    mip_levels: u32,
     bound: OnceLock<Arc<Binding>>,
 }
 
@@ -157,6 +158,7 @@ impl Image {
             initial: Layout::UNDEFINED,
             size: frame.size,
             stride: u64::from(stride),
+            mip_levels: 1,
             bytes: u64::from(stride) * u64::from(frame.size[1]),
             bound: OnceLock::new(),
         };
@@ -170,6 +172,8 @@ impl Image {
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
             layout: Mutex::new(Layout::UNDEFINED),
+            base_bytes: image.bytes,
+            tail: Vec::new(),
         });
         image.bound.set(binding.clone()).map_err(|_| INVALID)?;
         Ok((image, binding))
@@ -199,6 +203,16 @@ impl Image {
         if self.device != device || self.bound.get().is_some() {
             return Err(INVALID);
         }
+        let block = Block::of(self.format)?;
+        let base = Level::new(self.size, 0, block, self.samples);
+        let mut level = base;
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(self.mip_levels as usize - 1)
+            .map_err(|_| OOM)?;
+        for _ in 1..self.mip_levels {
+            level = level.next(block);
+            tail.push((level, Mutex::new(self.initial)));
+        }
         Ok(Arc::new(Binding {
             live: AtomicBool::new(true),
             samples: self.samples,
@@ -206,6 +220,8 @@ impl Image {
             usage: self.usage,
             backing: Backing::bind(device, memory, offset, self.requirements())?,
             layout: Mutex::new(self.initial),
+            base_bytes: base.bytes,
+            tail,
             size: self.size,
             stride: self.stride,
             format: self.format,
@@ -234,7 +250,8 @@ unsafe extern "system" fn create_image(
                 info.initial_layout,
                 Layout::PREINITIALIZED | Layout::UNDEFINED
             )
-            || info.mip_levels != 1
+            || info.mip_levels == 0
+            || info.mip_levels > 1 && info.samples != vk::SampleCountFlags::TYPE_1
             || info.array_layers != 1
             || !matches!(
                 info.samples,
@@ -244,6 +261,15 @@ unsafe extern "system" fn create_image(
             return Err(UNSUPPORTED);
         }
         let d = device.get()?;
+        if !d.sampled
+            && (!FORMATS.contains(&info.format)
+                || info.usage.contains(Usage::SAMPLED)
+                || info.mip_levels > 1)
+            || !d.etc2 && (147..=156).contains(&info.format.as_raw())
+            || !d.astc && (157..=184).contains(&info.format.as_raw())
+        {
+            return Err(BAD_FORMAT);
+        }
         if d.queue.backend.render.as_ref().is_some_and(|r| {
             !r.api.header.supports(
                 g31_abi::MAJOR,
@@ -278,14 +304,20 @@ unsafe extern "system" fn create_image(
             depth,
         } = info.extent;
         if !limits.sample_counts.contains(info.samples)
+            || info.mip_levels > limits.max_mip_levels
             || depth != 1
             || !(1..=limits.max_extent.width).contains(&width)
             || !(1..=limits.max_extent.height).contains(&height)
         {
             return Err(BAD_FORMAT);
         }
-        let stride = (u64::from(width) * 4).next_multiple_of(ALIGNMENT);
-        let bytes = stride * u64::from(height) * u64::from(info.samples.as_raw());
+        if info.mip_levels > width.max(height).ilog2() + 1 {
+            return Err(BAD_FORMAT);
+        }
+        let block = Block::of(info.format)?;
+        let base = Level::new([width, height], 0, block, info.samples);
+        let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
+        let bytes = last.offset + last.bytes;
         if bytes > limits.max_resource_size {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
@@ -300,7 +332,8 @@ unsafe extern "system" fn create_image(
                 usage: info.usage,
                 initial: info.initial_layout,
                 size: [width, height],
-                stride,
+                stride: base.stride,
+                mip_levels: info.mip_levels,
                 bytes,
                 bound: OnceLock::new(),
             },
@@ -443,7 +476,12 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
 mod tests {
     use super::*;
 
+    mod sampling;
+
     fn device(max_bytes: u64) -> ash::Device {
+        features(max_bytes, true, true, true)
+    }
+    fn features(max_bytes: u64, sampled: bool, etc2: bool, astc: bool) -> ash::Device {
         // SAFETY: no hardware callbacks are made. The fixture exposes the
         // ordinary public functions through the driver's device PFN table.
         unsafe {
@@ -453,6 +491,9 @@ mod tests {
             )
             .unwrap();
             let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
+            logical.sampled = sampled;
+            logical.etc2 = etc2;
+            logical.astc = astc;
             logical.max_buffer_size = max_bytes;
             let d = vk::Device::new_handle(
                 logical,
@@ -494,16 +535,18 @@ mod tests {
                 let mut flags =
                     vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
                 if matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM) {
-                    flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                    flags |= vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::BLIT_SRC
+                        | vk::FormatFeatureFlags::BLIT_DST
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
                 }
                 assert!(supported.linear_tiling_features == flags);
                 assert!(
-                    supported.optimal_tiling_features
-                        == if flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
-                            flags
-                        } else {
-                            vk::FormatFeatureFlags::empty()
-                        }
+                    supported
+                        .optimal_tiling_features
+                        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+                        == flags.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
                 );
                 let limits = properties(
                     format,
@@ -723,7 +766,8 @@ mod tests {
             d.image_type(vk::ImageType::TYPE_3D),
             d.initial_layout(Layout::GENERAL),
             d.usage(Usage::empty()),
-            d.usage(Usage::TRANSFER_SRC | Usage::SAMPLED),
+            d.format(F::R8G8B8A8_UINT)
+                .usage(Usage::TRANSFER_SRC | Usage::SAMPLED),
             d.flags(vk::ImageCreateFlags::SPARSE_BINDING),
             d.sharing_mode(vk::SharingMode::CONCURRENT),
             d.extent(vk::Extent3D {
@@ -746,7 +790,9 @@ mod tests {
         }
         assert!(formats(F::R8_UNORM).linear_tiling_features.is_empty());
         unsafe {
-            let image = api.create_image(&d, None).unwrap();
+            let image = api
+                .create_image(&d.usage(Usage::TRANSFER_SRC | Usage::SAMPLED), None)
+                .unwrap();
             let bad = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::DEPTH);
             let mut result = vk::SubresourceLayout::default().offset(u64::MAX);
             (api.fp_v1_0().get_image_subresource_layout)(api.handle(), image, &bad, &mut result);

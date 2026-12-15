@@ -1,6 +1,7 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
 use super::*;
+mod sampled;
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -25,6 +26,7 @@ impl Image {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
+    Sample(sampled::Capture),
     Draw {
         vertex: u64,
         stride: u32,
@@ -151,7 +153,10 @@ pub(super) extern "C" fn table() -> *const Graphics {
     let Some(api) = (unsafe {
         g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+            g31_abi::GRAPHICS
+                | g31_abi::GRAPHICS_MSAA4
+                | g31_abi::GRAPHICS_RESOLVE_REGIONS
+                | g31_abi::GRAPHICS_SAMPLED,
         )
         .and_then(|root| (root.graphics)().as_ref())
     }) else {
@@ -164,6 +169,9 @@ pub(super) extern "C" fn table() -> *const Graphics {
         submit4,
         resolve4,
         resolve_region4,
+        sampled_binding: api.sampled_binding,
+        submit_sampled: sampled::submit,
+        blit_sampled: sampled::blit,
     })
 }
 
@@ -263,6 +271,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         });
         assert_eq!(got, [triangle(source, Some(msaa::PASSES[0])), a, b]);
     }
+    sampled::exercise(&api, dynamic);
     unsafe { api.destroy_device(None) };
     eprintln!("loader dynamic={dynamic}, 4x draw and resolve callbacks verified");
     let command = if dynamic {

@@ -372,7 +372,7 @@ unsafe fn compile(
             .layout
             .sets
             .get(set as usize)
-            .is_none_or(|s| s.binding != Some(binding))
+            .is_none_or(|s| s.sampled || s.binding != Some(binding))
     {
         return Err(INVALID);
     }

@@ -8,17 +8,20 @@ use vk::ImageLayout;
 
 pub(super) struct Transition {
     image: Weak<Binding>,
+    mip: u32,
     before: Option<ImageLayout>,
     after: Option<ImageLayout>,
 }
 impl Transition {
     pub(super) fn new(
         image: &Arc<Binding>,
+        mip: u32,
         before: Option<ImageLayout>,
         after: Option<ImageLayout>,
     ) -> Self {
         Self {
             image: Arc::downgrade(image),
+            mip,
             before,
             after,
         }
@@ -32,7 +35,7 @@ impl Transition {
 }
 
 #[derive(Default)]
-pub(super) struct Pending(HashMap<usize, (Arc<Binding>, ImageLayout)>);
+pub(super) struct Pending(HashMap<(usize, u32), (Arc<Binding>, ImageLayout)>);
 impl Pending {
     pub(super) fn apply(&mut self, t: &Transition) -> Result<()> {
         let image = t.resolve()?;
@@ -47,13 +50,20 @@ impl Pending {
             }
             _ => (),
         }
-        let id = Arc::as_ptr(&image) as usize;
+        let id = (Arc::as_ptr(&image) as usize, t.mip);
         self.0.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // The strong reference in each entry prevents pointer reuse.
-        let (_, layout) = self.0.entry(id).or_insert_with(|| {
-            let value = *image.layout.lock().unwrap();
-            (image, value)
-        });
+        let (_, layout) = match self.0.entry(id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let value = *image
+                    .layout_at(t.mip)
+                    .ok_or(Error::InvalidRange)?
+                    .lock()
+                    .unwrap();
+                e.insert((image, value))
+            }
+        };
         if t.before.is_some_and(|old| old != *layout) {
             return Err(Error::InvalidSync);
         }
@@ -63,8 +73,9 @@ impl Pending {
         Ok(())
     }
     pub(super) fn publish(self) {
-        for (image, layout) in self.0.into_values() {
-            *image.layout.lock().unwrap() = layout;
+        for ((_, mip), (image, layout)) in self.0 {
+            // Mip storage is immutable and the entry pins the binding.
+            *image.layout_at(mip).expect("validated mip").lock().unwrap() = layout;
         }
     }
 }

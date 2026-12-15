@@ -170,8 +170,19 @@ unsafe fn clear<T: Default>(out: *mut T) {
     }
 }
 
-unsafe extern "system" fn features(_: vk::PhysicalDevice, out: *mut vk::PhysicalDeviceFeatures) {
-    unsafe { clear(out) }
+fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
+    let sampled = physical.is_some_and(|p| p.graphics() && p.transfers());
+    vk::PhysicalDeviceFeatures::default()
+        .texture_compression_etc2(sampled)
+        .texture_compression_astc_ldr(sampled)
+}
+unsafe extern "system" fn features(
+    device: vk::PhysicalDevice,
+    out: *mut vk::PhysicalDeviceFeatures,
+) {
+    if !out.is_null() {
+        unsafe { out.write(base_features(get(device))) }
+    }
 }
 
 unsafe extern "system" fn features2(
@@ -181,8 +192,8 @@ unsafe extern "system" fn features2(
     let Some(out) = (unsafe { out.as_mut() }) else {
         return;
     };
-    out.features = vk::PhysicalDeviceFeatures::default();
     let physical = unsafe { get(device) };
+    out.features = base_features(physical);
     unsafe {
         super::device::features::report(
             out.p_next,
@@ -235,6 +246,15 @@ unsafe extern "system" fn properties(
     l.max_image_array_layers = 1;
     l.buffer_image_granularity = 64;
     if device.graphics() {
+        l.max_per_stage_descriptor_samplers = 1;
+        l.max_per_stage_descriptor_sampled_images = 1;
+        l.max_descriptor_set_samplers = 1;
+        l.max_descriptor_set_sampled_images = 1;
+        l.max_per_stage_resources = 1;
+        l.max_sampler_allocation_count = 4000;
+        l.max_sampler_lod_bias = 16.;
+        l.max_sampler_anisotropy = 1.;
+        l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
         l.max_vertex_input_attributes = 1;
         l.max_vertex_input_bindings = 1;
         l.max_vertex_input_attribute_offset = 2047;
@@ -269,7 +289,8 @@ unsafe extern "system" fn format_properties(
         let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
             let mut v = super::device::image::formats(format);
             if !dev.graphics() {
-                v.linear_tiling_features &= !vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+                v.linear_tiling_features &=
+                    vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
                 v.optimal_tiling_features = vk::FormatFeatureFlags::empty();
                 v.buffer_features = vk::FormatFeatureFlags::empty();
             }
@@ -314,7 +335,8 @@ unsafe extern "system" fn image_properties(
     let Some(device) = (unsafe { get(device) }).filter(|d| d.transfers()) else {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     };
-    if (tiling == vk::ImageTiling::OPTIMAL || usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT))
+    if (tiling == vk::ImageTiling::OPTIMAL
+        || usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED))
         && !device.graphics()
     {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;

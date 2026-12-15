@@ -35,6 +35,8 @@ pub const GL_FRAME_BLIT: u64 = 1 << 20;
 /// The graphics table has the four-sample draw and resolve tail.
 pub const GRAPHICS_MSAA4: u64 = 1 << 21;
 pub const GRAPHICS_RESOLVE_REGIONS: u64 = 1 << 22;
+/// A combined 2D image/sampler descriptor and sampled blits.
+pub const GRAPHICS_SAMPLED: u64 = 1 << 23;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -130,6 +132,65 @@ pub struct Graphics {
         *const GraphicsTarget,
         *const GraphicsRegion,
     ) -> Handle,
+    /// Returns 1 and writes both indices, 0 for an untextured program,
+    /// or -1 on invalid arguments. Borrowed handles remain caller-owned.
+    pub sampled_binding: unsafe extern "C" fn(Handle, *mut u32, *mut u32) -> i32,
+    pub submit_sampled: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const GraphicsDraw,
+        *const GraphicsSampling,
+    ) -> Handle,
+    pub blit_sampled: unsafe extern "C" fn(
+        Handle,
+        *const GraphicsSampling,
+        *const GraphicsTarget,
+        *const GraphicsBlit,
+    ) -> Handle,
+}
+
+/// Absolute suballocation offset and row pitch in bytes, both multiples
+/// of 64. Compressed levels use whole rows of blocks. Reserved must be 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsMip {
+    pub offset: u64,
+    pub row_pitch: u32,
+    pub reserved: u32,
+}
+
+/// Vulkan numeric enum values. The single-sample source is a 2D view
+/// with 1..=15 consecutive mip levels, largest first. All pointers are
+/// borrowed for this call. Coverage fields refer to the draw target.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsSampling {
+    pub source: Handle,
+    pub levels: *const GraphicsMip,
+    pub level_count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub mipmap_mode: u32,
+    pub address_mode_u: u32,
+    pub address_mode_v: u32,
+    pub border_color: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub mip_lod_bias: f32,
+    pub samples: u32,
+    pub sample_mask: u32,
+    pub alpha_to_coverage: u32,
+}
+
+/// Texel corners [x0,y0,x1,y1], independently reversible on each axis.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsBlit {
+    pub src: [i32; 4],
+    pub dst: [i32; 4],
 }
 
 #[repr(C)]
@@ -317,7 +378,16 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, submit4), 24);
         assert_eq!(std::mem::offset_of!(Graphics, resolve4), 32);
         assert_eq!(std::mem::offset_of!(Graphics, resolve_region4), 40);
-        assert_eq!(size_of::<Graphics>(), 48);
+        assert_eq!(std::mem::offset_of!(Graphics, sampled_binding), 48);
+        assert_eq!(std::mem::offset_of!(Graphics, submit_sampled), 56);
+        assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
+        assert_eq!(size_of::<Graphics>(), 72);
+        assert_eq!(size_of::<GraphicsMip>(), 16);
+        assert_eq!(size_of::<GraphicsSampling>(), 80);
+        assert_eq!(std::mem::offset_of!(GraphicsSampling, level_count), 16);
+        assert_eq!(std::mem::offset_of!(GraphicsSampling, min_lod), 56);
+        assert_eq!(std::mem::offset_of!(GraphicsSampling, samples), 68);
+        assert_eq!(size_of::<GraphicsBlit>(), 32);
         assert_eq!(size_of::<GraphicsRegion>(), 24);
         assert_eq!(size_of::<GraphicsTarget>(), 32);
         assert_eq!(std::mem::offset_of!(GraphicsTarget, row_pitch), 16);

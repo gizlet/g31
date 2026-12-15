@@ -1,8 +1,8 @@
-//! Single-subresource transfers. Four-sample images store four equally
+//! Mip-aware block and pixel transfers. Four-sample images store four equally
 //! pitched planes. Resolve regions stay in texels and run as GPU jobs.
 use super::*;
 use g31_abi::GraphicsRegion;
-use image::Binding;
+use image::{Binding, Block};
 use vk::{
     BufferUsageFlags as B, ImageLayout as L, ImageUsageFlags as U, SampleCountFlags as Samples,
 };
@@ -10,21 +10,31 @@ use vk::{
 #[cfg(test)]
 mod tests;
 
-fn range(r: vk::ImageSubresourceRange) -> Result {
+// A 2D 16K image has at most 15 levels. Collect them independently so a
+// many-region command never records duplicate layout assertions per row.
+fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<u32> {
+    let end = match r.level_count {
+        vk::REMAINING_MIP_LEVELS => image.levels(),
+        count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
+    };
     if r.aspect_mask != vk::ImageAspectFlags::COLOR
-        || r.base_mip_level != 0
         || r.base_array_layer != 0
-        || !matches!(r.level_count, 1 | vk::REMAINING_MIP_LEVELS)
         || !matches!(r.layer_count, 1 | vk::REMAINING_ARRAY_LAYERS)
+        || r.base_mip_level >= end
+        || end > image.levels()
     {
         return Err(INVALID);
     }
-    Ok(())
+    Ok((1u32 << end) - (1u32 << r.base_mip_level))
+}
+fn selected(mask: u32) -> impl Iterator<Item = u32> {
+    (0..u32::BITS - mask.leading_zeros()).filter(move |i| mask & (1 << i) != 0)
 }
 
 fn usage(layout: L) -> Result<U> {
     match layout {
         L::GENERAL | L::PRESENT_SRC_KHR => Ok(U::empty()),
+        L::SHADER_READ_ONLY_OPTIMAL | L::READ_ONLY_OPTIMAL => Ok(U::SAMPLED),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),
@@ -40,26 +50,32 @@ pub(super) unsafe fn transition(
     new: L,
     sync2: bool,
 ) -> Result {
-    range(r)?;
     let image = unsafe { handle.get()? };
-    if !sync2 && (old == L::ATTACHMENT_OPTIMAL || new == L::ATTACHMENT_OPTIMAL) {
+    if !sync2
+        && [old, new]
+            .iter()
+            .any(|&l| matches!(l, L::ATTACHMENT_OPTIMAL | L::READ_ONLY_OPTIMAL))
+    {
         return Err(UNSUPPORTED);
     }
     // With synchronization2, equal layout values express a pure memory
     // dependency. In particular, UNDEFINED -> UNDEFINED discards nothing.
-    if sync2 && old == new {
-        return stream
-            .image_layout(image.binding(device, U::empty())?, None, None)
-            .map_err(error);
-    }
-    let mut flags = usage(new)?;
-    if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
-        flags |= usage(old)?;
-    }
+    let (flags, before, after) = if sync2 && old == new {
+        (U::empty(), None, None)
+    } else {
+        let mut flags = usage(new)?;
+        if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
+            flags |= usage(old)?;
+        }
+        (flags, (old != L::UNDEFINED).then_some(old), Some(new))
+    };
     let image = image.binding(device, flags)?;
-    stream
-        .image_layout(image, (old != L::UNDEFINED).then_some(old), Some(new))
-        .map_err(error)
+    for mip in selected(range(image, r)?) {
+        stream
+            .image_layout_at(image, mip, before, after)
+            .map_err(error)?;
+    }
+    Ok(())
 }
 
 fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Arc<Binding>> {
@@ -69,10 +85,13 @@ fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Ar
     im.binding(d, access)
 }
 
-fn expect_layout(stream: &queue::Buffer, binding: &Arc<Binding>, layout: L) -> Result {
-    stream
-        .image_layout(binding, Some(layout), None)
-        .map_err(error)
+fn expect_layout(stream: &queue::Buffer, binding: &Arc<Binding>, mask: u32, layout: L) -> Result {
+    for mip in selected(mask) {
+        stream
+            .image_layout_at(binding, mip, Some(layout), None)
+            .map_err(error)?;
+    }
+    Ok(())
 }
 
 fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<u32> {
@@ -82,11 +101,22 @@ fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<u32> {
         match f {
             vk::Format::R8G8B8A8_UINT => v.uint32.map(|c| c.min(255) as u8),
             vk::Format::R8G8B8A8_SINT => v.int32.map(|c| c.clamp(-128, 127) as u8),
-            vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM => {
-                let mut rgba = v
-                    .float32
-                    .map(|x| (x.clamp(0., 1.) * 255.).round_ties_even() as u8);
-                if f == vk::Format::B8G8R8A8_UNORM {
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_SRGB => {
+                let mut components = v.float32.map(|x| x.clamp(0., 1.));
+                if matches!(f, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB) {
+                    for c in &mut components[..3] {
+                        *c = if *c <= 0.0031308 {
+                            12.92 * *c
+                        } else {
+                            1.055 * c.powf(1. / 2.4) - 0.055
+                        };
+                    }
+                }
+                let mut rgba = components.map(|x| (x * 255.).round_ties_even() as u8);
+                if matches!(f, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
                     rgba.swap(0, 2);
                 }
                 rgba
@@ -110,23 +140,35 @@ unsafe extern "system" fn clear(
             if n == 0 || n as usize > queue::MAX_OPS {
                 return Err(INVALID);
             }
-            for r in items(ranges, n)? {
-                range(*r)?
-            }
             let dst = require(cmd.get()?.device, image.get()?, layout, U::TRANSFER_DST)?;
+            let mut mask = 0;
+            for r in items(ranges, n)? {
+                mask |= range(dst, *r)?;
+            }
+            // VkCmdClearColorImage does not accept a compressed format.
             let word = color(dst.format, items(value, 1)?[0])?;
-            let bytes = 4 * u64::from(dst.size[0]);
-            let rows = u64::from(dst.size[1]) * u64::from(dst.samples.as_raw());
-            let offset = dst.backing.offset;
-            if bytes != dst.stride && rows >= queue::MAX_OPS as u64 {
-                return Err(OOM);
-            }
-            expect_layout(stream, dst, layout)?;
-            if bytes == dst.stride {
-                return transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word);
-            }
-            for y in 0..rows {
-                transfer::fill_span(stream, &dst.backing, offset + y * dst.stride, bytes, word)?;
+            expect_layout(stream, dst, mask, layout)?;
+            for mip in selected(mask) {
+                let level = dst.level(mip)?;
+                let bytes = 4 * u64::from(level.size[0]);
+                let rows = u64::from(level.size[1]) * u64::from(dst.samples.as_raw());
+                let offset = dst.backing.offset + level.offset;
+                if bytes == level.stride {
+                    transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word)?;
+                } else {
+                    if rows >= queue::MAX_OPS as u64 {
+                        return Err(OOM);
+                    }
+                    for y in 0..rows {
+                        transfer::fill_span(
+                            stream,
+                            &dst.backing,
+                            offset + y * level.stride,
+                            bytes,
+                            word,
+                        )?;
+                    }
+                }
             }
             Ok(())
         })
@@ -156,7 +198,6 @@ impl Plane {
         extent: vk::Extent3D,
     ) -> Result<Self> {
         if layers.aspect_mask != vk::ImageAspectFlags::COLOR
-            || layers.mip_level != 0
             || layers.base_array_layer != 0
             || layers.layer_count != 1
             || offset.z != 0
@@ -166,20 +207,27 @@ impl Plane {
         {
             return Err(INVALID);
         }
-        let x = u32::try_from(offset.x).map_err(|_| INVALID)?;
-        let y = u32::try_from(offset.y).map_err(|_| INVALID)?;
-        if x.checked_add(extent.width).is_none_or(|n| n > i.size[0])
-            || y.checked_add(extent.height).is_none_or(|n| n > i.size[1])
-        {
-            return Err(INVALID);
-        }
-        // Image extent, pitch and binding were bounded by the allocation.
+        let level = i.level(layers.mip_level)?;
+        let block = Block::of(i.format)?;
+        let axis = |start: i32, length: u32, limit: u32, unit: u32| -> Result<u64> {
+            let start = u32::try_from(start).map_err(|_| INVALID)?;
+            let end = start.checked_add(length).ok_or(INVALID)?;
+            if !start.is_multiple_of(unit)
+                || end > limit
+                || end != limit && !length.is_multiple_of(unit)
+            {
+                return Err(INVALID);
+            }
+            Ok(u64::from(start / unit))
+        };
+        let x = axis(offset.x, extent.width, level.size[0], block.width)?;
+        let y = axis(offset.y, extent.height, level.size[1], block.height)?;
         Ok(Self {
-            start: i.backing.offset + u64::from(y) * i.stride + u64::from(x) * 4,
-            pitch: i.stride,
+            start: i.backing.offset + level.offset + y * level.stride + x * block.bytes,
+            pitch: level.stride,
         })
     }
-    fn buffer(base: u64, size: u64, r: &vk::BufferImageCopy) -> Result<Self> {
+    fn buffer(base: u64, size: u64, r: &vk::BufferImageCopy, block: Block) -> Result<Self> {
         let e = r.image_extent;
         let row = if r.buffer_row_length == 0 {
             e.width
@@ -187,22 +235,24 @@ impl Plane {
             r.buffer_row_length
         };
         if row < e.width
+            || !r.buffer_row_length.is_multiple_of(block.width)
+            || !r.buffer_image_height.is_multiple_of(block.height)
             || (r.buffer_image_height != 0 && r.buffer_image_height < e.height)
-            || !r.buffer_offset.is_multiple_of(4)
+            || !r.buffer_offset.is_multiple_of(block.bytes)
             || e.height == 0
             || e.width == 0
         {
             return Err(INVALID);
         }
-        let pitch = u64::from(row) * 4;
+        let pitch = block.row_bytes(row);
         // VUID-...-bufferRowLength-09108 also applies to a single row,
         // where the last addressed byte alone cannot detect a bad pitch.
         if pitch > i32::MAX as u64 {
             return Err(INVALID);
         }
-        let last = u64::from(e.height - 1)
+        let last = u64::from(e.height.div_ceil(block.height) - 1)
             .checked_mul(pitch)
-            .and_then(|n| n.checked_add(u64::from(e.width) * 4))
+            .and_then(|n| n.checked_add(block.row_bytes(e.width)))
             .and_then(|n| n.checked_add(r.buffer_offset))
             .ok_or(INVALID)?;
         if last > size {
@@ -213,9 +263,9 @@ impl Plane {
             pitch,
         })
     }
-    fn rows(self, dst: Self, e: vk::Extent3D, list: &mut Spans) -> Result {
-        let width = u64::from(e.width) * 4;
-        let height = e.height as usize;
+    fn rows(self, dst: Self, e: vk::Extent3D, block: Block, list: &mut Spans) -> Result {
+        let width = block.row_bytes(e.width);
+        let height = e.height.div_ceil(block.height) as usize;
         let (count, len) = if self.pitch == width && dst.pitch == width {
             (1, width * height as u64)
         } else {
@@ -268,19 +318,22 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 },
             )?;
             let mut list = Vec::new();
+            let mut mask = 0;
+            let block = Block::of(i.format)?;
             for r in regions {
                 let r = r?;
                 let image = Plane::image(i, r.image_subresource, r.image_offset, r.image_extent)?;
-                let buf = Plane::buffer(binding.offset, buffer.size, &r)?;
+                let buf = Plane::buffer(binding.offset, buffer.size, &r, block)?;
+                mask |= 1 << r.image_subresource.mip_level;
                 let (src, dst) = if UPLOAD { (buf, image) } else { (image, buf) };
-                src.rows(dst, r.image_extent, &mut list)?;
+                src.rows(dst, r.image_extent, block, &mut list)?;
             }
             let (src, dst) = if UPLOAD {
                 (binding, &i.backing)
             } else {
                 (&i.backing, binding)
             };
-            expect_layout(stream, i, layout)?;
+            expect_layout(stream, i, mask, layout)?;
             transfer::copy_spans(stream, src, dst, list)
         })
     }
@@ -289,7 +342,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
 // Sweep the half-open destination rectangles. A source may be read more
 // than once, but no two writes may address the same texel in one command.
 // End events sort before start events at a shared edge.
-fn disjoint(regions: &[GraphicsRegion]) -> Result {
+fn disjoint(regions: &[(u32, GraphicsRegion)]) -> Result {
     if regions.len() < 2 {
         return Ok(());
     }
@@ -297,16 +350,16 @@ fn disjoint(regions: &[GraphicsRegion]) -> Result {
     edges
         .try_reserve_exact(2 * regions.len())
         .map_err(|_| OOM)?;
-    for r in regions {
+    for &(mip, r) in regions {
         let [x, y] = r.dst;
         let [w, h] = r.extent;
         // Plane::image validated both endpoints before this step.
-        edges.push((y, true, x, x + w));
-        edges.push((y + h, false, x, x + w));
+        edges.push((mip, y, true, x, x + w));
+        edges.push((mip, y + h, false, x, x + w));
     }
     edges.sort_unstable();
     let mut active = std::collections::BTreeMap::new();
-    for (_, start, left, right) in edges {
+    for (_, _, start, left, right) in edges {
         if start {
             if active
                 .range(..right)
@@ -339,59 +392,64 @@ unsafe fn image_copy<const RESOLVE: bool>(
             let d = cmd.get()?.device;
             let a = require(d, a.get()?, old, U::TRANSFER_SRC)?;
             let b = require(d, b.get()?, new, U::TRANSFER_DST)?;
-            if RESOLVE {
-                if a.samples != Samples::TYPE_4
-                    || b.samples != Samples::TYPE_1
-                    || a.format != b.format
-                    || !matches!(
-                        a.format,
-                        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
-                    )
-                {
-                    return Err(INVALID);
-                }
-                // The native path reduces all source samples, then copies
-                // only the requested bytes per row to the destination.
-                // Reject overlapping backing stores, including sample 3.
-                if Arc::ptr_eq(&a.backing.memory, &b.backing.memory)
-                    && a.range().start < b.range().end
-                    && b.range().start < a.range().end
-                {
-                    return Err(INVALID);
-                }
-            } else if a.samples != b.samples
-                || Arc::ptr_eq(a, b) && (old != L::GENERAL || new != L::GENERAL)
-            {
+            if !RESOLVE && a.samples != b.samples {
                 return Err(INVALID);
             }
+            let from = Block::of(a.format)?;
+            let to = Block::of(b.format)?;
+            // VUID 01548 requires size compatibility. VUID 09247 also
+            // requires matching compressed block extents. All uncompressed
+            // formats in this driver are 4-byte texels, compressed blocks
+            // are 8 or 16 bytes, so no mixed pair is size-compatible.
+            if from != to {
+                return Err(INVALID);
+            }
+            let mut source_mask = 0;
+            let mut target_mask = 0;
             let mut list = Vec::new();
             let mut rects = Vec::new();
             rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
             for region in regions {
                 let r = region?;
                 let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
-                let dst = Plane::image(b, r.dst_subresource, r.dst_offset, r.extent)?;
-                rects.push(GraphicsRegion {
+                let mip = r.dst_subresource.mip_level;
+                let extent = r.extent;
+                let dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
+                source_mask |= 1 << r.src_subresource.mip_level;
+                target_mask |= 1 << mip;
+                let region = GraphicsRegion {
                     src: [r.src_offset.x as u32, r.src_offset.y as u32],
                     dst: [r.dst_offset.x as u32, r.dst_offset.y as u32],
-                    extent: [r.extent.width, r.extent.height],
-                });
+                    extent: [extent.width, extent.height],
+                };
+                if RESOLVE && !graphics::resolve_fits_mip(a, b, Some(region), mip) {
+                    return Err(INVALID);
+                }
+                rects.push((mip, region));
                 if !RESOLVE {
                     for sample in 0..a.samples.as_raw() {
-                        src.sample(a, sample)
-                            .rows(dst.sample(b, sample), r.extent, &mut list)?;
+                        src.sample(a, sample).rows(
+                            dst.sample(b, sample),
+                            r.extent,
+                            from,
+                            &mut list,
+                        )?;
                     }
                 }
             }
             disjoint(&rects)?;
-            expect_layout(stream, a, old)?;
-            if !Arc::ptr_eq(a, b) {
-                expect_layout(stream, b, new)?;
+            if Arc::ptr_eq(a, b) && source_mask & target_mask != 0 {
+                if old != L::GENERAL || new != L::GENERAL {
+                    return Err(INVALID);
+                }
+                target_mask &= !source_mask;
             }
+            expect_layout(stream, a, source_mask, old)?;
+            expect_layout(stream, b, target_mask, new)?;
             if RESOLVE {
-                for r in rects {
+                for (mip, r) in rects {
                     stream
-                        .graphics(graphics::Recorded::explicit_resolve(a, b, r))
+                        .graphics(graphics::Recorded::explicit_resolve_mip(a, b, r, mip))
                         .map_err(error)?;
                 }
                 Ok(())

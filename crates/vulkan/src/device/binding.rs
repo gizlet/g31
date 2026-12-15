@@ -1,5 +1,5 @@
-//! Each compute kernel writes one storage descriptor. Empty intermediate sets
-//! preserve the SPIR-V set number. Dynamic bindings cannot be update-after-bind.
+//! A set holds a storage buffer or combined image sampler. Recordings
+//! retain its revision and capture dynamic offsets immediately.
 use super::{
     memory::{Descriptor, View},
     pipeline::PipelineLayout,
@@ -12,10 +12,19 @@ pub(super) struct Layout {
     pub binding: Option<u32>,
     pub dynamic: bool,
     pub late: bool,
+    pub sampled: bool,
+    stages: vk::ShaderStageFlags,
+    update_pool: bool,
+    // Identity is part of the layout definition. Sampling uses the
+    // captured settings and never dereferences this handle again.
+    sampler: vk::Sampler,
+    immutable: Option<sampling::Settings>,
 }
 impl Layout {
     fn ty(self) -> vk::DescriptorType {
-        if self.dynamic {
+        if self.sampled {
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+        } else if self.dynamic {
             vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
         } else {
             vk::DescriptorType::STORAGE_BUFFER
@@ -26,10 +35,15 @@ impl Object for vk::DescriptorSetLayout {
     type Data = Layout;
 }
 
+#[derive(Clone)]
+enum Value {
+    Storage(Descriptor),
+    Texture(sampling::Descriptor),
+}
 struct Contents {
     live: bool,
     revision: u64,
-    view: Option<Descriptor>,
+    view: Option<Value>,
 }
 
 pub(super) struct Set {
@@ -42,7 +56,8 @@ impl Object for vk::DescriptorSet {
 
 #[derive(Clone)]
 pub(super) struct Bound {
-    set: Arc<Set>,
+    // A disturbed slot keeps the disturbing layout, but no descriptors.
+    set: Option<Arc<Set>>,
     layout: Arc<PipelineLayout>,
     revision: u64,
     delta: u32,
@@ -69,11 +84,43 @@ impl Bound {
         }
         let revision = set.data.lock().unwrap().revision;
         Ok(Self {
-            set: set.clone(),
+            set: Some(set.clone()),
             layout: pipeline.clone(),
             revision,
             delta,
         })
+    }
+
+    fn compatible(&self, pipeline: &PipelineLayout, index: usize) -> bool {
+        self.layout.device == pipeline.device
+            && self.layout.push == pipeline.push
+            && self
+                .layout
+                .sets
+                .get(..=index)
+                .is_some_and(|prefix| pipeline.sets.get(..=index) == Some(prefix))
+    }
+
+    pub(super) fn install(self, slots: &mut [Option<Self>], index: usize) {
+        // Vulkan "Pipeline Layout Compatibility". Lower slots compare
+        // their own prefixes. Higher slots depend on what was at index,
+        // including poison left by a previous incompatible binding.
+        let higher = slots[index]
+            .as_ref()
+            .is_some_and(|prev| !prev.compatible(&self.layout, index));
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if let Some(prev) = slot
+                && (i < index && !prev.compatible(&self.layout, i) || i > index && higher)
+            {
+                prev.set = None;
+                prev.layout = self.layout.clone();
+            }
+        }
+        slots[index] = Some(self);
+    }
+
+    pub(super) fn valid_for(&self, pipeline: &PipelineLayout, index: usize) -> bool {
+        self.set.is_some() && self.compatible(pipeline, index)
     }
 
     fn contents(
@@ -82,15 +129,13 @@ impl Bound {
         index: usize,
     ) -> Result<std::sync::MutexGuard<'_, Contents>> {
         let expected = *pipeline.sets.get(index).ok_or(INVALID)?;
-        if self.layout.device != pipeline.device
-            || self.layout.push != pipeline.push
-            || self.layout.sets.get(..=index) != pipeline.sets.get(..=index)
-        {
+        let set = self.set.as_ref().ok_or(INVALID)?;
+        if !self.compatible(pipeline, index) {
             return Err(INVALID);
         }
-        let data = self.set.data.lock().unwrap();
+        let data = set.data.lock().unwrap();
         if !data.live
-            || expected != self.set.layout
+            || expected != set.layout
             || (!expected.late && data.revision != self.revision)
         {
             return Err(INVALID);
@@ -102,20 +147,32 @@ impl Bound {
         self.contents(pipeline, index).is_ok_and(|data| {
             // A late set must still exist, but its descriptor may be
             // missing or replaced right up to queue admission.
-            self.set.layout.late
-                || data
-                    .view
-                    .as_ref()
-                    .is_some_and(|view| view.shifted(self.delta).is_ok())
+            self.late()
+                || data.view.as_ref().is_some_and(|view| match view {
+                    Value::Storage(v) => v.shifted(self.delta).is_ok(),
+                    Value::Texture(v) => v.resolve().is_ok(),
+                })
         })
     }
 
     pub(super) fn resolve(&self, pipeline: &PipelineLayout, index: usize) -> Result<View> {
-        self.contents(pipeline, index)?
-            .view
-            .as_ref()
-            .ok_or(INVALID)?
-            .shifted(self.delta)
+        match &self.contents(pipeline, index)?.view {
+            Some(Value::Storage(v)) => v.shifted(self.delta),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn sampled(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+    ) -> Result<sampling::Resolved> {
+        match &self.contents(pipeline, index)?.view {
+            Some(Value::Texture(v)) => v.resolve(),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn late(&self) -> bool {
+        self.set.as_ref().is_some_and(|set| set.layout.late)
     }
 }
 
@@ -124,7 +181,7 @@ pub(super) struct Pool {
     allocator: Allocator,
     flags: vk::DescriptorPoolCreateFlags,
     limit: u32,
-    sizes: [u32; 2],
+    sizes: [u32; 3],
     sets: Mutex<Vec<vk::DescriptorSet>>,
 }
 impl Object for vk::DescriptorPool {
@@ -156,8 +213,32 @@ unsafe extern "system" fn create_layout(
     alloc: Alloc<'_>,
     out: *mut vk::DescriptorSetLayout,
 ) -> vk::Result {
-    status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
+    status(|| unsafe { create(out, alloc, parse_layout(device, info)?) })
+}
+
+// Query and creation must agree even when a feature was exposed by
+// the physical device but left disabled by this logical device.
+unsafe extern "system" fn layout_support(
+    device: vk::Device,
+    info: *const vk::DescriptorSetLayoutCreateInfo<'_>,
+    out: *mut vk::DescriptorSetLayoutSupport<'_>,
+) {
+    if !out.is_null() && out.is_aligned() {
+        // SAFETY: the application owns both structures during this call.
+        // Leave the caller's header and any unrecognized output chain intact.
+        unsafe { (*out).supported = parse_layout(device, info).is_ok().into() };
+    }
+}
+
+unsafe fn parse_layout(
+    device: vk::Device,
+    info: *const vk::DescriptorSetLayoutCreateInfo<'_>,
+) -> Result<Layout> {
+    unsafe {
+        let info = &items(info, 1)?[0];
+        if info.s_type != vk::StructureType::DESCRIPTOR_SET_LAYOUT_CREATE_INFO {
+            return Err(INVALID);
+        }
         let late_flag = vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL;
         if info.binding_count > 1 || !late_flag.contains(info.flags) {
             return Err(UNSUPPORTED);
@@ -167,15 +248,32 @@ unsafe extern "system" fn create_layout(
             binding: None,
             dynamic: false,
             late: false,
+            sampled: false,
+            stages: vk::ShaderStageFlags::empty(),
+            update_pool: info.flags.contains(late_flag),
+            sampler: vk::Sampler::null(),
+            immutable: None,
         };
         if let Some(b) = items(info.p_bindings, info.binding_count)?.first() {
             layout.binding = Some(b.binding);
             layout.dynamic = b.descriptor_type == vk::DescriptorType::STORAGE_BUFFER_DYNAMIC;
+            layout.sampled = b.descriptor_type == vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+            layout.stages = b.stage_flags;
+            let stage = if layout.sampled {
+                vk::ShaderStageFlags::FRAGMENT
+            } else {
+                vk::ShaderStageFlags::COMPUTE
+            };
             if b.descriptor_type != layout.ty()
                 || b.descriptor_count != 1
-                || !b.stage_flags.contains(vk::ShaderStageFlags::COMPUTE)
+                || !b.stage_flags.contains(stage)
+                || layout.sampled && !device.get()?.sampled
             {
                 return Err(UNSUPPORTED);
+            }
+            if layout.sampled && !b.p_immutable_samplers.is_null() {
+                layout.sampler = items(b.p_immutable_samplers, 1)?[0];
+                layout.immutable = Some(sampling::Sampler::immutable(device, layout.sampler)?);
             }
         }
         chain(info.p_next, |kind, ptr| {
@@ -185,7 +283,7 @@ unsafe extern "system" fn create_layout(
                     if flags.binding_count != info.binding_count {
                         return Err(INVALID);
                     }
-                    let flag = *flags.p_binding_flags.as_ref().ok_or(INVALID)?;
+                    let flag = items(flags.p_binding_flags, 1)?[0];
                     let late = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
                     if !late.contains(flag) {
                         return Err(UNSUPPORTED);
@@ -195,15 +293,16 @@ unsafe extern "system" fn create_layout(
             }
             Ok(())
         })?;
-        if layout.late
-            && (!device.get()?.update_after_bind
-                || !info.flags.contains(late_flag)
-                || layout.dynamic)
-        {
+        let enable = if layout.sampled {
+            device.get()?.sampled_update
+        } else {
+            device.get()?.update_after_bind
+        };
+        if layout.late && (!enable || !info.flags.contains(late_flag) || layout.dynamic) {
             return Err(UNSUPPORTED);
         }
-        create(out, alloc, layout)
-    })
+        Ok(layout)
+    }
 }
 
 unsafe extern "system" fn create_pool(
@@ -216,15 +315,18 @@ unsafe extern "system" fn create_pool(
         let info = info.as_ref().ok_or(INVALID)?;
         let update = vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND;
         if !(update | vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).contains(info.flags)
-            || (info.flags.contains(update) && !device.get()?.update_after_bind)
+            || (info.flags.contains(update)
+                && !device.get()?.update_after_bind
+                && !device.get()?.sampled_update)
         {
             return Err(UNSUPPORTED);
         }
-        let mut sizes = [0u32; 2];
+        let mut sizes = [0u32; 3];
         for size in items(info.p_pool_sizes, info.pool_size_count)? {
             let index = match size.ty {
                 vk::DescriptorType::STORAGE_BUFFER => 0,
                 vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => 1,
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER if device.get()?.sampled => 2,
                 _ => return Err(UNSUPPORTED),
             };
             sizes[index] = sizes[index].checked_add(size.descriptor_count).ok_or(OOM)?;
@@ -268,7 +370,7 @@ unsafe extern "system" fn allocate(
             if layout.device != device {
                 return Err(INVALID);
             }
-            if layout.late
+            if layout.update_pool
                 && !pool
                     .flags
                     .contains(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
@@ -276,7 +378,11 @@ unsafe extern "system" fn allocate(
                 return Err(INVALID);
             }
             if layout.binding.is_some() {
-                let amount = &mut remaining[usize::from(layout.dynamic)];
+                let amount = &mut remaining[if layout.sampled {
+                    2
+                } else {
+                    usize::from(layout.dynamic)
+                }];
                 *amount = amount.checked_sub(1).ok_or(full)?;
             }
             Ok(())
@@ -369,14 +475,24 @@ unsafe fn replace(
     device: vk::Device,
     handle: vk::DescriptorSet,
     binding: u32,
-    value: Option<Descriptor>,
+    value: Option<Value>,
 ) {
     if let Ok(set) = unsafe { handle.get() }
         && set.layout.device == device
     {
         let mut data = set.data.lock().unwrap();
         data.revision = data.revision.wrapping_add(1);
-        data.view = value.filter(|v| set.layout.binding == Some(binding) && v.device == device);
+        data.view = value
+            .filter(|_| set.layout.binding == Some(binding))
+            .and_then(|v| match v {
+                Value::Storage(d) if !set.layout.sampled && d.device == device => {
+                    Some(Value::Storage(d))
+                }
+                Value::Texture(d) if set.layout.sampled && d.device == device => {
+                    Some(Value::Texture(d.copy_for(set.layout.immutable)))
+                }
+                _ => None,
+            });
     }
 }
 
@@ -401,9 +517,19 @@ unsafe extern "system" fn update(
                 && w.descriptor_count == 1
                 && w.descriptor_type == set.layout.ty()
             {
-                items(w.p_buffer_info, 1)
-                    .ok()
-                    .and_then(|i| View::from_descriptor(&i[0]).ok())
+                if set.layout.sampled {
+                    items(w.p_image_info, 1)
+                        .ok()
+                        .and_then(|i| {
+                            sampling::Descriptor::read(device, &i[0], set.layout.immutable).ok()
+                        })
+                        .map(Value::Texture)
+                } else {
+                    items(w.p_buffer_info, 1)
+                        .ok()
+                        .and_then(|i| View::from_descriptor(&i[0]).ok())
+                        .map(Value::Storage)
+                }
             } else {
                 None
             };
@@ -435,6 +561,9 @@ unsafe extern "system" fn update(
 
 pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
     match cmd {
+        b"vkGetDescriptorSetLayoutSupport" => {
+            entry!(layout_support, vk::PFN_vkGetDescriptorSetLayoutSupport)
+        }
         b"vkCreateDescriptorSetLayout" => {
             entry!(create_layout, vk::PFN_vkCreateDescriptorSetLayout)
         }

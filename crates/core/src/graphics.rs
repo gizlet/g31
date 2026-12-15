@@ -7,6 +7,7 @@ use std::{
     ffi::{CStr, c_char},
     ptr::null_mut,
 };
+mod sampling;
 
 static TABLE: Graphics = Graphics {
     compile,
@@ -15,6 +16,9 @@ static TABLE: Graphics = Graphics {
     submit4,
     resolve4,
     resolve_region4,
+    sampled_binding: sampling::sampled_binding,
+    submit_sampled: sampling::submit_sampled,
+    blit_sampled: sampling::blit_sampled,
 };
 pub extern "C" fn table() -> *const Graphics {
     &TABLE
@@ -84,6 +88,9 @@ fn end(target: &GraphicsTarget, layers: u32) -> Option<u64> {
 }
 
 fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
+    valid_draw(draw, pipeline, layers, false)
+}
+fn valid_draw(draw: &GraphicsDraw, pipeline: bool, layers: u32, suballocated: bool) -> bool {
     let target = GraphicsTarget {
         target: draw.target,
         target_offset: draw.target_offset,
@@ -92,9 +99,12 @@ fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
         height: draw.height,
         bgra: draw.bgra,
     };
-    if end(&target, layers).is_none() {
+    if !matches!(layers, 1 | 4) {
         return false;
     }
+    let Some(write_end) = end(&target, layers) else {
+        return false;
+    };
     if !pipeline {
         return !draw.clear.is_null()
             && draw.vertices.is_null()
@@ -108,7 +118,6 @@ fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
         0
     };
     !draw.vertices.is_null()
-        && draw.vertices != draw.target
         && draw.vertex_count > 0
         && draw.vertex_count.is_multiple_of(3)
         && draw.vertex_count as usize / 3 <= g31_linux::MAX_BATCH_DRAWS - seed
@@ -118,7 +127,12 @@ fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
         && draw
             .vertex_offset
             .checked_add(u64::from(draw.vertex_count - 1) * u64::from(draw.vertex_stride) + 8)
-            .is_some_and(|end| end <= u64::from(u32::MAX))
+            .is_some_and(|end| {
+                end <= u64::from(u32::MAX)
+                    && (draw.vertices != draw.target
+                        || suballocated
+                            && (end <= draw.target_offset || draw.vertex_offset >= write_end))
+            })
 }
 
 unsafe extern "C" fn submit(device: Handle, pipeline: Handle, draw: *const GraphicsDraw) -> Handle {
@@ -331,7 +345,10 @@ mod tests {
         unsafe {
             let api = g31_abi::resolve(
                 crate::g31_get_api_v1,
-                g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+                g31_abi::GRAPHICS
+                    | g31_abi::GRAPHICS_MSAA4
+                    | g31_abi::GRAPHICS_RESOLVE_REGIONS
+                    | g31_abi::GRAPHICS_SAMPLED,
             )
             .unwrap();
             assert!(ptr::eq(
@@ -367,6 +384,9 @@ mod tests {
             vs.fill(0);
             fs.fill(0);
             let p = &*pipeline.cast::<Program>();
+            let (mut set, mut binding) = (7, 13);
+            assert_eq!((g.sampled_binding)(pipeline, &mut set, &mut binding), 0);
+            assert_eq!((set, binding), (7, 13));
             assert_eq!(p.position_components(), 2);
             assert_eq!(p.attribute_locations(), [Some(0), None, None]);
             assert_eq!(p.interpolator_count(), 1);

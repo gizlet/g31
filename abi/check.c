@@ -7,7 +7,16 @@ _Static_assert(offsetof(struct g31_api_v1,graphics) == 152, "graphics extension"
 _Static_assert(offsetof(struct g31_graphics,submit4)==24,"graphics prefix");
 _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
-_Static_assert(sizeof(struct g31_graphics)==48,"graphics callbacks");
+_Static_assert(sizeof(struct g31_graphics)==72,"graphics callbacks");
+_Static_assert(offsetof(struct g31_graphics,sampled_binding)==48,"sample reflection");
+_Static_assert(offsetof(struct g31_graphics,submit_sampled)==56,"sample submission");
+_Static_assert(offsetof(struct g31_graphics,blit_sampled)==64,"blit submission");
+_Static_assert(sizeof(struct g31_graphics_sampling)==80,"sample layout");
+_Static_assert(offsetof(struct g31_graphics_sampling,format)==28,"sample format");
+_Static_assert(offsetof(struct g31_graphics_sampling,min_lod)==56,"sample LOD");
+_Static_assert(offsetof(struct g31_graphics_sampling,samples)==68,"target samples");
+_Static_assert(sizeof(struct g31_graphics_mip)==16,"mip layout");
+_Static_assert(sizeof(struct g31_graphics_blit)==32,"blit corners");
 _Static_assert(sizeof(struct g31_graphics_region)==24,"resolve region");
 _Static_assert(sizeof(struct g31_graphics_target)==32 && offsetof(struct g31_graphics_target,row_pitch)==16,"resolve target");
 _Static_assert(sizeof(struct g31_graphics_draw) == 64, "graphics draw");
@@ -821,7 +830,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -830,7 +839,10 @@ int main(void) {
     if (graphics->compile(NULL,0,"main",NULL,0,"main") ||
         graphics->submit(NULL,NULL,NULL) || graphics->submit4(NULL,NULL,NULL,15,0)
         || graphics->resolve4(NULL,NULL,NULL)
-        || graphics->resolve_region4(NULL,NULL,NULL,NULL)) return 13;
+        || graphics->resolve_region4(NULL,NULL,NULL,NULL)
+        || graphics->sampled_binding(NULL,NULL,NULL) != -1
+        || graphics->submit_sampled(NULL,NULL,NULL,NULL)
+        || graphics->blit_sampled(NULL,NULL,NULL,NULL)) return 13;
     graphics->destroy(NULL);
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;

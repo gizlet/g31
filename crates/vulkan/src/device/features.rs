@@ -25,6 +25,9 @@ include!("../../../../registry/vulkan-features.inc");
 pub(super) struct Enabled {
     pub(super) timeline: bool,
     pub(super) update: bool,
+    pub(super) sampled_update: bool,
+    pub(super) etc2: bool,
+    pub(super) astc: bool,
     pub(super) synchronization2: bool,
     pub(super) dynamic_rendering: bool,
 }
@@ -33,6 +36,7 @@ impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
             "timelineSemaphore" => Some(&mut self.timeline),
+            "descriptorBindingSampledImageUpdateAfterBind" => Some(&mut self.sampled_update),
             "descriptorBindingStorageBufferUpdateAfterBind" => Some(&mut self.update),
             "synchronization2" => Some(&mut self.synchronization2),
             "dynamicRendering" => Some(&mut self.dynamic_rendering),
@@ -63,7 +67,10 @@ pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool, graphics: bool)
             for (i, name) in block.fields.iter().enumerate() {
                 let present = supported
                     && available.bit(name).is_some()
-                    && (*name != "dynamicRendering" || graphics);
+                    && (!matches!(
+                        *name,
+                        "dynamicRendering" | "descriptorBindingSampledImageUpdateAfterBind"
+                    ) || graphics);
                 unsafe { start.add(i).write(present.into()) };
             }
         }
@@ -116,15 +123,40 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
         })?
     };
     if !base.is_null() {
-        // The current scalar route needs no optional Vulkan 1.0 feature.
+        // Decode exactly the requested legacy bits, in either feature form.
+        // Support for individual BC formats does not enable the full family.
         let flags = unsafe {
             std::slice::from_raw_parts(
                 base.cast::<u32>(),
                 size_of::<vk::PhysicalDeviceFeatures>() / 4,
             )
         };
-        if flags.iter().any(|&f| f != vk::FALSE) {
-            return Err(UNSUPPORTED);
+        for (i, &value) in flags.iter().enumerate() {
+            if value == vk::FALSE {
+                continue;
+            }
+            if value != vk::TRUE {
+                return Err(INVALID);
+            }
+            match i * 4 {
+                n if n
+                    == std::mem::offset_of!(
+                        vk::PhysicalDeviceFeatures,
+                        texture_compression_etc2
+                    ) =>
+                {
+                    enabled.etc2 = true
+                }
+                n if n
+                    == std::mem::offset_of!(
+                        vk::PhysicalDeviceFeatures,
+                        texture_compression_astc_ldr
+                    ) =>
+                {
+                    enabled.astc = true
+                }
+                _ => return Err(UNSUPPORTED),
+            }
         }
     }
     Ok(enabled)
@@ -182,6 +214,9 @@ mod tests {
                         "dynamicRendering" => expected.dynamic_rendering = true,
                         "timelineSemaphore" => expected.timeline = true,
                         "descriptorBindingStorageBufferUpdateAfterBind" => expected.update = true,
+                        "descriptorBindingSampledImageUpdateAfterBind" => {
+                            expected.sampled_update = true
+                        }
                         _ => (),
                     }
                     if expected == Enabled::default() {
@@ -216,6 +251,7 @@ mod tests {
             update: true,
             synchronization2: true,
             dynamic_rendering: false,
+            ..Enabled::default()
         };
         assert_eq!(
             read(

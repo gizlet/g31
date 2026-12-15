@@ -26,6 +26,7 @@ enum { G31_GL_PIXEL_TRANSFER = 524288 };
 enum { G31_GL_FRAME_BLIT = 1048576 };
 enum { G31_GRAPHICS_MSAA4 = 2097152 };
 enum { G31_GRAPHICS_RESOLVE_REGIONS = 4194304 };
+enum { G31_GRAPHICS_SAMPLED = 8388608 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -123,6 +124,25 @@ struct g31_graphics_target {
 struct g31_graphics_region {
     uint32_t src[2], dst[2], extent[2];
 };
+/* A single-sample 2D source, 1..15 levels largest first. All offsets
+ * are absolute from the BO base. Offset and pitch are 64-byte aligned.
+ * Pitch measures bytes per row of texels or compression blocks. */
+struct g31_graphics_mip {
+    uint64_t offset;
+    uint32_t row_pitch, reserved; /* reserved must be zero */
+};
+struct g31_graphics_sampling {
+    void *source;
+    const struct g31_graphics_mip *levels;
+    uint32_t level_count, width, height, format; /* Vulkan VkFormat */
+    uint32_t min_filter, mag_filter, mipmap_mode; /* nearest=0, linear=1 */
+    uint32_t address_mode_u, address_mode_v, border_color; /* Vulkan enums */
+    float min_lod, max_lod, mip_lod_bias;
+    uint32_t samples, sample_mask, alpha_to_coverage; /* target coverage */
+};
+struct g31_graphics_blit {
+    int32_t src[4], dst[4]; /* x0, y0, x1, y1, including reversed axes */
+};
 struct g31_graphics {
     void *(*compile)(const uint32_t *vs, size_t vwords, const char *ventry,
                      const uint32_t *fs, size_t fwords, const char *fentry);
@@ -140,6 +160,21 @@ struct g31_graphics {
     void *(*resolve_region4)(void *device, const struct g31_graphics_target *src,
                             const struct g31_graphics_target *dst,
                             const struct g31_graphics_region *region);
+    /* Requires G31_GRAPHICS_SAMPLED. The query writes both indices for
+     * a sampled program (1), neither for a solid program (0) or error (-1).
+     * Submit and blit borrow all tokens and arrays until return and yield a
+     * fence or NULL. The queue must retire earlier writes first. Separate
+     * suballocations of one BO are allowed. Reads cannot overlap writeback.
+     * Blit takes one mip, matching min/mag filters, clamp-to-edge and one
+     * output sample. All rectangle endpoints must lie within the images.
+     * Equal source coordinates select a constant axis, including the edge. */
+    int32_t (*sampled_binding)(void *pipeline, uint32_t *set, uint32_t *binding);
+    void *(*submit_sampled)(void *device, void *pipeline,
+                           const struct g31_graphics_draw *draw,
+                           const struct g31_graphics_sampling *sampling);
+    void *(*blit_sampled)(void *device, const struct g31_graphics_sampling *source,
+                         const struct g31_graphics_target *dst,
+                         const struct g31_graphics_blit *region);
 };
 struct g31_api_v1 {
     struct g31_header header;

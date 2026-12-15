@@ -4,6 +4,9 @@ use super::{
     *,
 };
 
+#[cfg(test)]
+mod binding_tests;
+
 pub(super) struct Commands {
     device: vk::Device,
     synchronization2: bool,
@@ -326,15 +329,22 @@ unsafe extern "system" fn bind_sets(
         record(cmd, |_, state| {
             let layout = layout.get()?;
             let first = first as usize;
+            let bindings = match point {
+                vk::PipelineBindPoint::COMPUTE => &mut state.sets,
+                vk::PipelineBindPoint::GRAPHICS => &mut state.graphics.sets,
+                _ => return Err(UNSUPPORTED),
+            };
             if layout.device != cmd.get()?.device
-                || point != vk::PipelineBindPoint::COMPUTE
-                || first + count as usize > layout.sets.len()
+                || first
+                    .checked_add(count as usize)
+                    .is_none_or(|end| end > layout.sets.len() || end > bindings.len())
             {
                 return Err(INVALID);
             }
             let mut offsets = items(dynamic_offsets, dynamic_count)?;
             for (i, &set) in items(sets, count)?.iter().enumerate() {
-                state.sets[first + i] = Some(Bound::capture(set, layout, first + i, &mut offsets)?);
+                let index = first + i;
+                Bound::capture(set, layout, index, &mut offsets)?.install(bindings, index);
             }
             if !offsets.is_empty() {
                 return Err(INVALID);
@@ -396,7 +406,11 @@ impl Bindings {
         {
             return Err(INVALID);
         }
-        let binding = self.sets[kernel.set].as_ref().ok_or(INVALID)?.clone();
+        let binding = self.sets[kernel.set]
+            .as_ref()
+            .filter(|bound| bound.valid_for(&kernel.layout, kernel.set))
+            .ok_or(INVALID)?
+            .clone();
         let mut push = Vec::new();
         push.try_reserve_exact(kernel.bytes).map_err(|_| OOM)?;
         push.extend_from_slice(&self.bytes[..kernel.bytes]);

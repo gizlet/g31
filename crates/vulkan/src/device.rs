@@ -19,6 +19,7 @@ mod image_ops;
 mod memory;
 mod pipeline;
 pub(crate) mod rendering;
+mod sampling;
 pub(crate) use pipeline::{Invocation, Recorded};
 pub(crate) mod swapchain;
 mod sync;
@@ -183,6 +184,10 @@ struct Logical {
     max_buffer_size: u64,
     queue: Queue,
     update_after_bind: bool,
+    sampled_update: bool,
+    sampled: bool,
+    etc2: bool,
+    astc: bool,
     timeline: bool,
     synchronization2: bool,
     dynamic_rendering: bool,
@@ -237,7 +242,15 @@ impl Logical {
         update_after_bind: bool,
         timeline: bool,
     ) -> Self {
+        let sampled = backend
+            .render
+            .as_ref()
+            .is_some_and(|r| graphics::table(r).is_some());
         Self {
+            sampled,
+            sampled_update: false,
+            etc2: sampled,
+            astc: sampled,
             compute,
             max_buffer_size: u64::from(u32::MAX),
             queue: Queue {
@@ -315,7 +328,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
-        if enabled.dynamic_rendering && graphics::table(&physical.render).is_none() {
+        if (enabled.dynamic_rendering || enabled.etc2 || enabled.astc || enabled.sampled_update)
+            && graphics::table(&physical.render).is_none()
+        {
             return Err(UNSUPPORTED);
         }
         let queue = queue::Queue::from_render(physical.render.clone(), 64).map_err(error)?;
@@ -325,6 +340,9 @@ pub(super) unsafe extern "system" fn open(
             enabled.update,
             enabled.timeline,
         );
+        logical.sampled_update = enabled.sampled_update;
+        logical.etc2 = enabled.etc2;
+        logical.astc = enabled.astc;
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.max_buffer_size = physical.buffer_limit();
@@ -415,6 +433,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
             .or_else(|| image_ops::lookup(command))
             .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
+            .or_else(|| sampling::lookup(command))
             .or_else(|| pipeline::lookup(command))
             .or_else(|| command::lookup(command))
             .or_else(|| sync::lookup(command)),

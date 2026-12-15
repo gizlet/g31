@@ -1,5 +1,7 @@
 //! Black-box PFN tests for linear images. Observe only the final ABI
 //! transfer log and public submission results, never image internals.
+pub(super) mod blit;
+mod blocks;
 use super::*;
 use vk::{Format as F, ImageLayout as L, ImageUsageFlags as ImageUsage};
 

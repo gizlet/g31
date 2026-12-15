@@ -171,13 +171,32 @@ pub(crate) fn render() -> Option<Arc<Render>> {
     ) -> Handle {
         std::ptr::null_mut()
     }
+    unsafe extern "C" fn no_sample(
+        _: Handle,
+        _: Handle,
+        _: *const g31_abi::GraphicsDraw,
+        _: *const g31_abi::GraphicsSampling,
+    ) -> Handle {
+        std::ptr::null_mut()
+    }
+    unsafe extern "C" fn no_blit(
+        _: Handle,
+        _: *const g31_abi::GraphicsSampling,
+        _: *const g31_abi::GraphicsTarget,
+        _: *const g31_abi::GraphicsBlit,
+    ) -> Handle {
+        std::ptr::null_mut()
+    }
     extern "C" fn graphics() -> *const Graphics {
         static DISPATCH: std::sync::OnceLock<Graphics> = std::sync::OnceLock::new();
         DISPATCH.get_or_init(|| {
             let table = unsafe {
                 g31_abi::resolve(
                     g31_core::g31_get_api_v1,
-                    g31_abi::GRAPHICS | g31_abi::GRAPHICS_MSAA4 | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+                    g31_abi::GRAPHICS
+                        | g31_abi::GRAPHICS_MSAA4
+                        | g31_abi::GRAPHICS_RESOLVE_REGIONS
+                        | g31_abi::GRAPHICS_SAMPLED,
                 )
             }
             .unwrap();
@@ -189,6 +208,9 @@ pub(crate) fn render() -> Option<Arc<Render>> {
                 submit4: no_draw4,
                 resolve4: no_resolve4,
                 resolve_region4: no_region,
+                sampled_binding: original.sampled_binding,
+                submit_sampled: no_sample,
+                blit_sampled: no_blit,
             }
         })
     }

@@ -21,11 +21,19 @@ pub(super) unsafe extern "C" fn capture(
     pattern: u32,
     data: *const u8,
 ) -> Token {
-    if dst.is_null() || bytes == 0 || bytes > 256 || offset > 256 - bytes {
+    // SAFETY: the loader fixture's transfer callback owns only pinned
+    // Vec allocations from create_bo. Use the exact allocation bounds.
+    let fits = |token: Token, at: u64| {
+        !token.is_null()
+            && at
+                .checked_add(bytes)
+                .is_some_and(|end| end <= unsafe { (&*token.cast::<Vec<u8>>()).len() } as u64)
+    };
+    if bytes == 0 || !fits(dst, offset) {
         return ptr::null_mut();
     }
     let call = if !src.is_null() {
-        if !data.is_null() || start > 256 - bytes {
+        if !data.is_null() || !fits(src, start) {
             return ptr::null_mut();
         }
         Call::Copy(start, offset, bytes, src == dst)
@@ -41,6 +49,19 @@ pub(super) unsafe extern "C" fn capture(
     CALLS.lock().unwrap().push(call);
     LIVE.fetch_add(1, Ordering::SeqCst);
     Box::into_raw(Box::new(false)).cast()
+}
+
+pub(super) fn discard_checked() {
+    CALLS.lock().unwrap().clear();
+}
+pub(super) fn take_copies() -> Vec<(u64, u64, u64)> {
+    std::mem::take(&mut *CALLS.lock().unwrap())
+        .into_iter()
+        .map(|call| match call {
+            Call::Copy(src, dst, bytes, false) => (src, dst, bytes),
+            _ => panic!("unexpected image transfer {call:?}"),
+        })
+        .collect()
 }
 
 pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAddr) {

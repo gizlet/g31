@@ -212,10 +212,27 @@ unsafe fn compile(
         if raw.is_null() {
             return Err(UNSUPPORTED);
         }
+        let (mut set, mut binding) = (0u32, 0u32);
+        let sampled = match (abi.sampled_binding)(raw, &mut set, &mut binding) {
+            0 => None,
+            1 if layout
+                .sets
+                .get(set as usize)
+                .is_some_and(|l| l.sampled && l.binding == Some(binding)) =>
+            {
+                Some(set as usize)
+            }
+            _ => {
+                (abi.destroy)(raw);
+                return Err(INVALID);
+            }
+        };
         Ok(Arc::new(Pipeline {
             device,
             abi,
             raw,
+            layout: layout.clone(),
+            sampled,
             format,
             samples: count,
             mask,

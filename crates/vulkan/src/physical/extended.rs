@@ -81,6 +81,11 @@ unsafe extern "system" fn properties2(
                     max_timeline_semaphore_value_difference = u64::MAX,
                     max_update_after_bind_descriptors_in_all_pools = 1,
                     max_per_stage_descriptor_update_after_bind_storage_buffers = 1,
+                    max_per_stage_descriptor_update_after_bind_sampled_images =
+                        u32::from(dev.graphics()),
+                    max_per_stage_descriptor_update_after_bind_samplers = u32::from(dev.graphics()),
+                    max_descriptor_set_update_after_bind_samplers = u32::from(dev.graphics()),
+                    max_descriptor_set_update_after_bind_sampled_images = u32::from(dev.graphics()),
                     max_per_stage_update_after_bind_resources = 1,
                     max_descriptor_set_update_after_bind_storage_buffers = 1
                 ),
@@ -88,6 +93,11 @@ unsafe extern "system" fn properties2(
                     PhysicalDeviceDescriptorIndexingProperties,
                     max_update_after_bind_descriptors_in_all_pools = 1,
                     max_per_stage_descriptor_update_after_bind_storage_buffers = 1,
+                    max_per_stage_descriptor_update_after_bind_sampled_images =
+                        u32::from(dev.graphics()),
+                    max_per_stage_descriptor_update_after_bind_samplers = u32::from(dev.graphics()),
+                    max_descriptor_set_update_after_bind_samplers = u32::from(dev.graphics()),
+                    max_descriptor_set_update_after_bind_sampled_images = u32::from(dev.graphics()),
                     max_per_stage_update_after_bind_resources = 1,
                     max_descriptor_set_update_after_bind_storage_buffers = 1
                 ),

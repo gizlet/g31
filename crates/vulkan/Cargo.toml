@@ -19,4 +19,6 @@ ash = { version = "=0.38.0", default-features = false }
 g31-abi = { path = "../abi" }
 
 [dev-dependencies]
+g31-bifrost = { path = "../bifrost" }
+g31-blocks = { path = "../blocks" }
 g31-core = { path = "../core" }

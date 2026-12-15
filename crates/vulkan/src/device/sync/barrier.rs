@@ -19,6 +19,7 @@ pub(super) fn queue_stages(stages: Stage) -> Result {
         | Stage::ALL_TRANSFER
         | Stage::COPY
         | Stage::RESOLVE
+        | Stage::BLIT
         | Stage::CLEAR
         | Stage::ALL_COMMANDS;
     if !supported.contains(stages) {
@@ -52,10 +53,11 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
         valid |= Access::SHADER_READ
             | Access::SHADER_WRITE
             | Access::UNIFORM_READ
+            | Access::SHADER_SAMPLED_READ
             | Access::SHADER_STORAGE_READ
             | Access::SHADER_STORAGE_WRITE;
     }
-    if all || stage.intersects(Stage::ALL_TRANSFER | Stage::COPY | Stage::RESOLVE) {
+    if all || stage.intersects(Stage::ALL_TRANSFER | Stage::COPY | Stage::RESOLVE | Stage::BLIT) {
         valid |= Access::TRANSFER_READ | Access::TRANSFER_WRITE;
     }
     if stage.contains(Stage::CLEAR) {
@@ -173,16 +175,23 @@ pub(super) unsafe extern "system" fn record(
 mod tests {
     use super::*;
     #[test]
-    fn resolve_is_a_transfer_scope_and_does_not_enable_other_unimplemented_stages() {
+    fn resolve_and_blit_are_transfer_scopes_but_sampling_is_a_shader_access() {
         let reads = Access::TRANSFER_READ;
         let writes = Access::TRANSFER_WRITE;
-        for s in [Stage::RESOLVE, Stage::ALL_TRANSFER, Stage::ALL_COMMANDS] {
+        for s in [
+            Stage::RESOLVE,
+            Stage::BLIT,
+            Stage::ALL_TRANSFER,
+            Stage::ALL_COMMANDS,
+        ] {
             queue_stages(s).unwrap();
             barrier_scope(s, reads | writes).unwrap();
         }
         assert!(barrier_scope(Stage::RESOLVE, Access::SHADER_READ).is_err());
         assert!(barrier_scope(Stage::RESOLVE, Access::COLOR_ATTACHMENT_WRITE).is_err());
         assert!(barrier_scope(Stage::CLEAR, reads).is_err());
-        assert!(barrier_scope(Stage::BLIT, reads | writes).is_err());
+        assert!(barrier_scope(Stage::BLIT, Access::SHADER_SAMPLED_READ).is_err());
+        barrier_scope(Stage::FRAGMENT_SHADER, Access::SHADER_SAMPLED_READ).unwrap();
+        assert!(barrier_scope(Stage::FRAGMENT_SHADER, writes).is_err());
     }
 }

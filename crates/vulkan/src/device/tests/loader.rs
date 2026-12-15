@@ -266,12 +266,29 @@ fn loader_vk04_submit() {
             c"vkGetPhysicalDeviceFeatures2",
             PFN_vkGetPhysicalDeviceFeatures2
         );
+        let mut legacy = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true);
+        symbol!(
+            c"vkGetPhysicalDeviceFeatures",
+            PFN_vkGetPhysicalDeviceFeatures
+        )(physical, &mut legacy);
+        assert_eq!(
+            (
+                legacy.texture_compression_etc2,
+                legacy.texture_compression_astc_ldr,
+                legacy.texture_compression_bc
+            ),
+            (1, 1, 0)
+        );
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut f12)
             .push_next(&mut f13);
         get_features2(physical, &mut features);
+        assert_eq!(features.features.texture_compression_etc2, 1);
+        assert_eq!(features.features.texture_compression_astc_ldr, 1);
+        assert_eq!(features.features.texture_compression_bc, 0);
+        assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
         assert_eq!(f12.buffer_device_address, 0);
@@ -323,6 +340,10 @@ fn loader_vk04_submit() {
         assert!(
             format.format_properties.optimal_tiling_features
                 == vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+                    | vk::FormatFeatureFlags::BLIT_SRC
+                    | vk::FormatFeatureFlags::BLIT_DST
                     | vk::FormatFeatureFlags::TRANSFER_SRC
                     | vk::FormatFeatureFlags::TRANSFER_DST
         );
@@ -344,6 +365,10 @@ fn loader_vk04_submit() {
         assert!(
             props3.optimal_tiling_features
                 == vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags2::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR
+                    | vk::FormatFeatureFlags2::BLIT_SRC
+                    | vk::FormatFeatureFlags2::BLIT_DST
                     | vk::FormatFeatureFlags2::TRANSFER_SRC
                     | vk::FormatFeatureFlags2::TRANSFER_DST
         );
@@ -351,6 +376,73 @@ fn loader_vk04_submit() {
             c"vkGetPhysicalDeviceImageFormatProperties2",
             PFN_vkGetPhysicalDeviceImageFormatProperties2
         );
+        let legacy_format = symbol!(
+            c"vkGetPhysicalDeviceFormatProperties",
+            PFN_vkGetPhysicalDeviceFormatProperties
+        );
+        let query_format = symbol!(
+            c"vkGetPhysicalDeviceFormatProperties2",
+            PFN_vkGetPhysicalDeviceFormatProperties2
+        );
+        // Check every combination offered to the workload, including the
+        // four gaps in the BC enum range, through the system loader.
+        for fmt in super::draw::sampled::formats()
+            .into_iter()
+            .chain((143..=146).map(vk::Format::from_raw))
+        {
+            use vk::{FormatFeatureFlags as Mask, ImageUsageFlags as U};
+            let raw = fmt.as_raw();
+            let gap = (143..=146).contains(&raw);
+            let mut flags = Mask::TRANSFER_SRC
+                | Mask::TRANSFER_DST
+                | Mask::BLIT_SRC
+                | Mask::SAMPLED_IMAGE
+                | Mask::SAMPLED_IMAGE_FILTER_LINEAR;
+            if matches!(raw, 37 | 44) {
+                flags |= Mask::BLIT_DST | Mask::COLOR_ATTACHMENT;
+            }
+            if gap {
+                flags = Mask::empty();
+            }
+            let mut old = vk::FormatProperties::default();
+            legacy_format(physical, fmt, &mut old);
+            let mut wide = vk::FormatProperties3::default();
+            let mut pair = vk::FormatProperties2::default().push_next(&mut wide);
+            query_format(physical, fmt, &mut pair);
+            assert!(old.optimal_tiling_features == flags, "legacy format {raw}");
+            assert!(
+                pair.format_properties.optimal_tiling_features == flags,
+                "format2 {raw}"
+            );
+            assert_eq!(
+                wide.optimal_tiling_features.as_raw(),
+                u64::from(flags.as_raw()),
+                "format3 {raw}"
+            );
+            let request = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(fmt)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED);
+            let mut image = vk::ImageFormatProperties2::default();
+            let result = inspect(physical, &request, &mut image);
+            if !gap {
+                assert_eq!(result, vk::Result::SUCCESS, "image {raw}");
+                assert!(
+                    image.image_format_properties.sample_counts == vk::SampleCountFlags::TYPE_1
+                );
+                assert!(image.image_format_properties.max_mip_levels >= 2);
+            } else {
+                assert_eq!(result, vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+            if raw >= 131 {
+                let unsupported = request.usage(request.usage | U::COLOR_ATTACHMENT);
+                assert_eq!(
+                    inspect(physical, &unsupported, &mut image),
+                    vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+                );
+            }
+        }
         for (tiling, expected) in [
             (
                 vk::ImageTiling::OPTIMAL,
@@ -366,7 +458,14 @@ fn loader_vk04_submit() {
             let mut out = vk::ImageFormatProperties2::default();
             assert_eq!(inspect(physical, &input, &mut out), vk::Result::SUCCESS);
             assert!(out.image_format_properties.sample_counts == expected);
-            assert_eq!(out.image_format_properties.max_mip_levels, 1);
+            assert_eq!(
+                out.image_format_properties.max_mip_levels,
+                if tiling == vk::ImageTiling::OPTIMAL {
+                    11
+                } else {
+                    1
+                }
+            );
         }
         let bad_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(vk::Format::R8G8B8A8_UNORM)
@@ -387,6 +486,12 @@ fn loader_vk04_submit() {
             .push_next(&mut unsupported);
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
+        let bc = vk::PhysicalDeviceFeatures::default().texture_compression_bc(true);
+        let request = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&bc);
+        assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
+        assert_eq!(bad, vk::Device::null());
         let mut tt = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut ss = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let request = vk::DeviceCreateInfo::default()
@@ -405,8 +510,15 @@ fn loader_vk04_submit() {
                 .dynamic_rendering(dynamic)
                 .synchronization2(true);
             let mut d = vk::Device::null();
+            let base = vk::PhysicalDeviceFeatures::default()
+                .texture_compression_etc2(true)
+                .texture_compression_astc_ldr(true);
+            let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                .descriptor_binding_sampled_image_update_after_bind(true);
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
+                .enabled_features(&base)
+                .push_next(&mut indexing)
                 .push_next(&mut flags);
             assert_eq!(
                 open(physical, &info, ptr::null(), &mut d),

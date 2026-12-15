@@ -66,6 +66,7 @@ impl Client {
             )
             .unwrap();
             let mut logical = Logical::new(queue::host_fixture(), &*(abi.compute)(), false, false);
+            logical.sampled = true;
             logical.synchronization2 = true;
             logical.queue.synchronization2 = true;
             let device = vk::Device::new_handle(
@@ -109,11 +110,22 @@ impl Client {
         usage: U,
         offset: Option<u64>,
     ) -> vk::Image {
+        self.levels(samples, format, size, usage, offset, 1)
+    }
+    fn levels(
+        &mut self,
+        samples: Samples,
+        format: F,
+        size: [u32; 2],
+        usage: U,
+        offset: Option<u64>,
+        levels: u32,
+    ) -> vk::Image {
         let desc = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(extent(size[0], size[1]))
-            .mip_levels(1)
+            .mip_levels(levels)
             .array_layers(1)
             .samples(samples)
             .tiling(vk::ImageTiling::OPTIMAL)
@@ -596,5 +608,59 @@ fn neither_buffer_image_direction_can_address_a_multisample_image() {
             .is_err()
         );
         c.api.destroy_buffer(b, None);
+    }
+}
+
+#[test]
+fn resolve_uses_per_level_range_pitch_and_destination_overlap_checks() {
+    let mut c = Client::new();
+    let src = c.image(FOUR, RGBA, [17, 3], U::TRANSFER_SRC, Some(64));
+    let dst = c.levels(ONE, RGBA, [17, 5], U::TRANSFER_DST, Some(1600), 3);
+    let first = rect()
+        .dst_subresource(layers().mip_level(1))
+        .dst_offset(xy(0, 0))
+        .extent(extent(4, 1));
+    let second = first.dst_subresource(layers().mip_level(2));
+    for modern in [false, true] {
+        for bad in [
+            first,
+            second.dst_offset(xy(1, 0)),
+            second.dst_offset(xy(0, 1)),
+            second.dst_subresource(layers().mip_level(3)),
+        ] {
+            assert!(
+                c.record(|_, _| c.resolve(src, dst, modern, &[first, bad]))
+                    .is_err()
+            );
+        }
+        let barriers = [vk::ImageMemoryBarrier::default()
+            .old_layout(L::UNDEFINED)
+            .new_layout(WRITE)
+            .image(dst)
+            .subresource_range(whole().base_mip_level(1).level_count(2))];
+        c.record(|a, k| {
+            c.transition(src, READ);
+            unsafe {
+                a.cmd_pipeline_barrier(
+                    k,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+            }
+            c.resolve(src, dst, modern, &[first, second]);
+        })
+        .unwrap();
+        let jobs = queue::inspect_graphics(&c.stream()).unwrap();
+        assert_eq!(jobs.len(), 2);
+        // Mip 0 has five padded 128-byte rows, mip 1 has two 64-byte rows.
+        for (job, range) in jobs.iter().zip([2240..2256, 2368..2384]) {
+            let (read, write) = job.accesses();
+            assert_eq!(read.unwrap().bytes, 64..1600);
+            assert_eq!(write.bytes, range);
+        }
     }
 }

@@ -37,7 +37,8 @@ static TABLE: Api = Api {
             | g31_abi::BUFFER_TRANSFER
             | g31_abi::GRAPHICS
             | g31_abi::GRAPHICS_MSAA4
-            | g31_abi::GRAPHICS_RESOLVE_REGIONS,
+            | g31_abi::GRAPHICS_RESOLVE_REGIONS
+            | g31_abi::GRAPHICS_SAMPLED,
     ),
     open,
     close,

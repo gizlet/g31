@@ -223,6 +223,8 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "g31-abi",
+ "g31-bifrost",
+ "g31-blocks",
  "g31-core",
  "g31-execution",
  "libc",

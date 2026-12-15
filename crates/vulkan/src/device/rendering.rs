@@ -95,6 +95,8 @@ unsafe fn prepare<H: Handle>(device: vk::Device, out: *mut H) -> Result {
 }
 
 pub(super) struct View {
+    pub(super) first: u32,
+    pub(super) count: u32,
     device: vk::Device,
     image: Weak<image::Binding>,
 }
@@ -102,11 +104,25 @@ impl Object for vk::ImageView {
     type Data = Arc<View>;
 }
 impl View {
-    fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        if device != self.device {
+    pub(super) fn sample(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
+        if self.device != device
+            || !image.usage.contains(U::SAMPLED)
+            || image.samples != Samples::TYPE_1
+            || !image::sampled(image.format)
+        {
             return Err(INVALID);
         }
-        self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)
+        Ok(image)
+    }
+    fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        if self.device != device || self.first != 0 || self.count != 1 {
+            return Err(INVALID);
+        }
+        self.image
+            .upgrade()
+            .filter(|i| i.live() && i.usage.contains(U::COLOR_ATTACHMENT))
+            .ok_or(INVALID)
     }
 }
 
@@ -130,9 +146,7 @@ unsafe extern "system" fn create_view(
         }
         let r = info.subresource_range;
         if r.aspect_mask != vk::ImageAspectFlags::COLOR
-            || r.base_mip_level != 0
             || r.base_array_layer != 0
-            || !matches!(r.level_count, 1 | vk::REMAINING_MIP_LEVELS)
             || !matches!(r.layer_count, 1 | vk::REMAINING_ARRAY_LAYERS)
         {
             return Err(INVALID);
@@ -146,15 +160,33 @@ unsafe extern "system" fn create_view(
         {
             return Err(UNSUPPORTED);
         }
-        color_format(info.format)?;
-        let target = info.image.get()?.binding(d, U::COLOR_ATTACHMENT)?;
-        if info.format != target.format {
+        let target = info.image.get()?.binding(d, U::empty())?;
+        if info.format != target.format
+            || !target.usage.intersects(U::SAMPLED | U::COLOR_ATTACHMENT)
+        {
+            return Err(INVALID);
+        }
+        if !target.usage.contains(U::SAMPLED) {
+            color_format(info.format)?;
+        }
+        let remaining = target
+            .levels()
+            .checked_sub(r.base_mip_level)
+            .ok_or(INVALID)?;
+        let count = if r.level_count == vk::REMAINING_MIP_LEVELS {
+            remaining
+        } else {
+            r.level_count
+        };
+        if count == 0 || count > remaining {
             return Err(INVALID);
         }
         create(
             out,
             alloc,
             Arc::new(View {
+                first: r.base_mip_level,
+                count,
                 device: d,
                 image: Arc::downgrade(target),
             }),

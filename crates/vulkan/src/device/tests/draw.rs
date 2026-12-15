@@ -3,6 +3,7 @@
 pub(super) mod msaa;
 #[cfg(target_os = "linux")]
 pub(super) mod reference;
+pub(super) mod sampled;
 use super::*;
 #[cfg(target_os = "linux")]
 use vk::{AccessFlags2 as Access, ImageLayout as L, PipelineStageFlags2 as Stage};
@@ -170,6 +171,7 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
             g31_abi::GRAPHICS
                 | g31_abi::GRAPHICS_MSAA4
                 | g31_abi::GRAPHICS_RESOLVE_REGIONS
+                | g31_abi::GRAPHICS_SAMPLED
                 | g31_abi::COMPUTE
                 | g31_abi::COMPUTE_1D,
         )
@@ -558,17 +560,45 @@ fn hardware_msaa_readback() {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn hardware(work: impl Fn(&ash::Device, bool)) {
+    hardware_with_sampling(false, work)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn hardware_with_sampling(sampled: bool, work: impl Fn(&ash::Device, bool)) {
     let physical = crate::physical::diagnostic()
         .expect("set G31_DIAGNOSTIC and G31_RENDER_NODE on a real G31 board");
     let p = vk::PhysicalDevice::from_raw(ptr::from_ref(&physical).expose_provenance() as u64);
+    let mut request = vk::PhysicalDeviceFeatures::default();
+    if sampled {
+        let raw = crate::physical::lookup(b"vkGetPhysicalDeviceFeatures").unwrap();
+        let mut supported = vk::PhysicalDeviceFeatures::default();
+        // SAFETY: the registered Vulkan PFN operates on the diagnostic
+        // physical device. Its storage lives until all devices are closed.
+        unsafe {
+            let query = std::mem::transmute::<
+                unsafe extern "system" fn(),
+                vk::PFN_vkGetPhysicalDeviceFeatures,
+            >(raw);
+            query(p, &mut supported);
+        }
+        assert_eq!(supported.texture_compression_etc2, vk::TRUE);
+        assert_eq!(supported.texture_compression_astc_ldr, vk::TRUE);
+        request = request
+            .texture_compression_etc2(true)
+            .texture_compression_astc_ldr(true)
+            .texture_compression_bc(supported.texture_compression_bc != 0);
+    }
     for dynamic in [false, true] {
         let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(dynamic)
             .synchronization2(true);
-        let info = vk::DeviceCreateInfo::default()
+        let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features);
+        if sampled {
+            info = info.enabled_features(&request);
+        }
         unsafe {
             let mut d = vk::Device::null();
             assert_eq!(open(p, &info, ptr::null(), &mut d), vk::Result::SUCCESS);
