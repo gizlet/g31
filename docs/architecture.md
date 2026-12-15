@@ -58,6 +58,12 @@ descriptors. The sampler object never overrides texture base and maximum
 levels. The legacy path resolves texture names during list replay and
 retains the unpacked image data from compilation.
 
+An R8 or RG8 base contributes zero for each missing color component.
+Formats without alpha supply one. The same rule applies to the captured
+border, leaving the shared sampler's query values unchanged. For an LOD
+range wholly in magnification or minification the descriptor can select
+that filter even if the texture has just one level.
+
 Normalized 2D uploads cover R8, RG8, RGB8, RGBA8, SRGB8 and SRGB8_ALPHA8.
 The sRGB descriptor requests hardware decoding. Generated mip colors are
 averaged in linear light with independent alpha. A read from an uploaded
@@ -75,9 +81,10 @@ GL callback. The private C check injects a second-row failure against a
 real core pack buffer.
 
 The [sampler application](../crates/egl/tests/sampler.c) compares
-desktop GL 3.3 Core and GLES behavior on llvmpipe. It checks guarded
+desktop GL 3.3 Core and GLES 3.2 behavior on llvmpipe. It checks guarded
 framebuffer reads, mapped and undersized buffers, mip selection, sampler
-replacement, sRGB decoding and alpha. Core tests use the application's
+replacement, border channel defaults, forced filter selection on a
+one-level black and white image, sRGB decoding and alpha. Core tests use the application's
 shader sources to check linking and recording without a render file.
 Hardware filtering and render-to-texture results still need a board.
 Current limits include one sampled 2D input per shader, one color target,

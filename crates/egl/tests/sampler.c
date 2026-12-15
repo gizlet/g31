@@ -522,11 +522,77 @@ static bool srgb(struct scene *s)
     return true;
 }
 
+static bool borders(struct scene *s)
+{
+    const GLfloat color[] = {0.25f, 0.5f, 0.75f, 0.125f};
+    const GLint internal[] = {GL_R8, GL_RG8, GL_RGB8, GL_RGBA8};
+    const GLenum format[] = {GL_RED, GL_RG, GL_RGB, GL_RGBA};
+    const GLint expected[][4] = {{64,0,0,255}, {64,128,0,255},
+                                  {64,128,191,255}, {64,128,191,32}};
+    GLuint id = s->samplers[SMOOTH];
+    glBindSampler(UNIT, id);
+    TEST(configure(id, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_BORDER));
+    glSamplerParameterfv(id, GL_TEXTURE_BORDER_COLOR, color);
+    for (int i = 0; i < 4; ++i) {
+        const GLubyte zero[4] = {0};
+        GLubyte pixel[4] = {0};
+        glTexImage2D(GL_TEXTURE_2D, 0, internal[i], 1, 1, 0, format[i], GL_UNSIGNED_BYTE, zero);
+        TEST(draw(-1.0f, 0.5f, 0));
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        CHECK_GL();
+        for (int c = 0; c < 4; ++c) {
+            if (abs((int)pixel[c]-expected[i][c]) > 1) {
+                fprintf(stderr, "border 0x%x channel %d expected %d got %u\n",
+                        internal[i], c, expected[i][c], (unsigned)pixel[c]);
+                return false;
+            }
+        }
+        GLfloat got[4];
+        glGetSamplerParameterfv(id, GL_TEXTURE_BORDER_COLOR, got);
+        TEST(!memcmp(got, color, sizeof(got)));
+    }
+    glBindSampler(UNIT, 0);
+    return true;
+}
+
+/* One level still has two filters. These two samples see exactly the
+ * same pixels and coordinates, with the LOD bounds selecting a filter. */
+static bool filter_boundary(struct scene *s)
+{
+    const GLubyte black_white[8] = {0,0,0,255, 255,255,255,255};
+    const GLuint id = s->samplers[SMOOTH];
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black_white);
+    glBindSampler(UNIT, id);
+    TEST(configure(id, GL_NEAREST, GL_LINEAR, GL_CLAMP_TO_EDGE));
+    for (int lod = -1; lod <= 1; lod += 2) {
+        glSamplerParameterf(id, GL_TEXTURE_MIN_LOD, (GLfloat)lod);
+        glSamplerParameterf(id, GL_TEXTURE_MAX_LOD, (GLfloat)lod);
+        TEST(draw(0.375f, 0.5f, 0));
+        GLubyte pixel[4] = {0};
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        CHECK_GL();
+        const int want = lod < 0 ? 64 : 0;
+        for (int c = 0; c < 3; ++c) {
+            if (abs((int)pixel[c] - want) > 1) {
+                fprintf(stderr, "forced LOD %d channel %d expected %d got %u\n",
+                        lod, c, want, (unsigned)pixel[c]);
+                return false;
+            }
+        }
+        TEST(pixel[3] == 255);
+        TEST(parameter(id, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+        TEST(parameter(id, GL_TEXTURE_MAG_FILTER, GL_LINEAR));
+    }
+    glBindSampler(UNIT, 0);
+    return true;
+}
+
 static bool exercise(bool es)
 {
     struct scene s = {0};
     bool ok = prepare(&s, es) && upload(&s) && errors(s.samplers[POINT]) &&
-              filtering(&s) && mipmaps(s.samplers[MIP]) && transfers(&s) && srgb(&s);
+              filtering(&s) && mipmaps(s.samplers[MIP]) && transfers(&s) && srgb(&s) &&
+              borders(&s) && filter_boundary(&s);
     glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &s.framebuffer);
@@ -594,7 +660,7 @@ static int run(EGLDisplay display, bool reference, bool es)
         EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3,
         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE
     };
-    const EGLint gles[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    const EGLint gles[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
     EGLConfig config = NULL;
     EGLint n = 0, client = 0, major = 0;
     if (!eglBindAPI(api) || eglQueryAPI() != api ||
