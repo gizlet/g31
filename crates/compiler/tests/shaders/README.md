@@ -130,6 +130,34 @@ spirv-val --target-env vulkan1.0 vulkan-signed.frag.spv
 spirv-val --target-env vulkan1.3 vulkan-binding.frag.spv
 ```
 
+## Vulkan maintenance4 varying widths
+
+The vec3 pair supplies a middle width for checking leading-component
+matches. The vec3 vertex shader also feeds the sampler's vec2 input. The
+vec4 vertex shader above can supply either narrower input. These cases
+require the logical device to enable maintenance4.
+
+```console
+glslang -g0 -V --target-env vulkan1.3 -o vulkan-vec3.vert.spv vulkan-vec3.vert
+glslang -g0 -V --target-env vulkan1.3 -o vulkan-vec3.frag.spv vulkan-vec3.frag
+spirv-val --target-env vulkan1.3 vulkan-vec3.vert.spv
+spirv-val --target-env vulkan1.3 vulkan-vec3.frag.spv
+```
+
+## LocalSizeId
+
+The Vulkan compute fixture uses specialization ID 5 for the X workgroup
+size. The module without optimization includes a second specialization
+constant with the same ID and a composite workgroup size. Both variants
+use the same storage descriptor, index and push values.
+
+```console
+glslang -V -g0 -Os --target-env vulkan1.3 -o local-size-id.spv local-size-id.comp
+glslang -V -g0 --target-env vulkan1.3 -o local-size-id-raw.spv local-size-id.comp
+spirv-val --target-env vulkan1.3 local-size-id.spv
+spirv-val --target-env vulkan1.3 local-size-id-raw.spv
+```
+
 ## Indexed GLSL ES compute
 
 These std430 shaders store exactly one 32-bit word at each global X

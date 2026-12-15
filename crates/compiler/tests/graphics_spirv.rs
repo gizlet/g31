@@ -209,7 +209,11 @@ fn combined_sampler_interface_tracks_spirv_version_and_ignores_debug_names() {
             .sampled_binding(),
         None
     );
-    assert!(link_spirv(&color_vs, "main", &fs, "main").is_err());
+    // Maintenance4 permits a vec2 consumer to read the vec4 producer's
+    // XY prefix, but does not supply missing components in reverse.
+    let prefix = link_spirv(&color_vs, "main", &fs, "main").unwrap();
+    assert_eq!(prefix.sampled_binding(), Some((0, 0)));
+    assert_eq!(prefix.interpolator_count(), 1);
     assert!(link_spirv(&vs, "main", &color_fs, "main").is_err());
 }
 

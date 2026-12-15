@@ -289,7 +289,7 @@ impl<'a> Module<'a> {
                 Place::Sampler
             }
             (INPUT, Ty::Float(n), Some(Decoration::LocationZero))
-                if self.input.is_none() && (n == 2 || self.stage == Stage::Fragment && n == 4) =>
+                if self.input.is_none() && (n == 2 || self.stage == Stage::Fragment && n >= 2) =>
             {
                 let mut value = Value {
                     idx: [0; 16],
@@ -302,7 +302,7 @@ impl<'a> Module<'a> {
                 Place::Input
             }
             (OUTPUT, Ty::Float(n), Some(Decoration::LocationZero))
-                if !self.output_declared && (n == 4 || self.stage == Stage::Vertex && n == 2) =>
+                if !self.output_declared && (n == 4 || self.stage == Stage::Vertex && n >= 2) =>
             {
                 self.output_declared = true;
                 Place::Output
@@ -619,15 +619,25 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
 
 /// Compile and link a Vulkan 1.x graphics pair from native SPIR-V words.
 /// This profile accepts a single straight-line entry per stage and one
-/// optional smooth vec4 varying or a vec2 for an implicit-LOD sampler2D
-/// lookup. Diagnostic locations are word offsets.
+/// optional smooth float vector, including a vec2 for an implicit-LOD
+/// sampler2D lookup. The ICD checks maintenance4 before permitting a
+/// shorter fragment input. Diagnostic locations are word offsets.
 pub fn link_spirv(
     vertex: &[u32],
     vertex_entry: &str,
     fragment: &[u32],
     fragment_entry: &str,
 ) -> Result<Program> {
-    let vs = lower(Stage::Vertex, vertex, vertex_entry)?;
+    let mut vs = lower(Stage::Vertex, vertex, vertex_entry)?;
     let fs = lower(Stage::Fragment, fragment, fragment_entry)?;
+    // Both entries have a single location and their component types
+    // are already known to be f32. Match the prefix before liveness
+    // analysis so unused trailing components need no registers.
+    if let (Some(output), Some(value), Some(input)) = (&mut vs.output, &mut vs.varying, fs.input)
+        && output.width > input.width
+    {
+        output.width = input.width;
+        value.len = input.width;
+    }
     link(&vs, &fs)
 }

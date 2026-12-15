@@ -1171,10 +1171,18 @@ fn vulkan_sampling_uses_position_derived_uv_and_a_single_texture_message() {
     };
     let vs = words(include_bytes!("shaders/vulkan-sampled.vert.spv"));
     let flip = words(include_bytes!("shaders/vulkan-sampled-y.vert.spv"));
+    let wider = words(include_bytes!("shaders/vulkan.vert.spv"));
+    let three = words(include_bytes!("shaders/vulkan-vec3.vert.spv"));
+    let rgb = words(include_bytes!("shaders/vulkan-vec3.frag.spv"));
     let fs = words(include_bytes!("shaders/vulkan-sampled.frag.spv"));
     let signed = words(include_bytes!("shaders/vulkan-signed.frag.spv"));
     let numbered = words(include_bytes!("shaders/vulkan-binding.frag.spv"));
-    for (vertex, v) in [(&vs, 0.875), (&flip, 0.125)] {
+    for (vertex, v) in [
+        (&vs, 0.875),
+        (&flip, 0.125),
+        (&wider, 0.875),
+        (&three, 0.875),
+    ] {
         for (fragment, binding, remap) in [
             (&fs, (0, 0), false),
             (&signed, (0, 0), true),
@@ -1220,6 +1228,23 @@ fn vulkan_sampling_uses_position_derived_uv_and_a_single_texture_message() {
             }
         }
     }
+    for (producer, blue) in [(&three, 0.375), (&wider, 0.25)] {
+        let p = link_spirv(producer, "main", &rgb, "main").unwrap();
+        assert!(p.sampled_binding().is_none());
+        let (vcode, fcode) = p.code().split_at(p.fragment_entry());
+        let output = model(
+            vcode,
+            &p.push(Stage::Vertex, [64, 32], &[]).unwrap(),
+            [-0.5, 0.75, f32::NAN, f32::NAN],
+        );
+        let color = model(
+            fcode,
+            &p.push(Stage::Fragment, [64, 32], &[]).unwrap(),
+            output[1].unwrap(),
+        );
+        assert_eq!(color, [Some([0.25, 0.875, blue, 1.]), None]);
+    }
+    assert!(link_spirv(&vs, "main", &rgb, "main").is_err());
 }
 
 #[test]

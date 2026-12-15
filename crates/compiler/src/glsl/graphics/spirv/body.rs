@@ -133,7 +133,7 @@ impl Module<'_> {
 
     pub(super) fn valid_sampling(&self) -> bool {
         let Some(texel) = self.texel else {
-            return self.sampled_binding.is_none() && self.input.is_none_or(|v| v.len == 4);
+            return self.sampled_binding.is_none();
         };
         let (Some(uv), Some(out)) = (self.input, self.output) else {
             return false;
