@@ -13,9 +13,11 @@ pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, Surface, Targe
 pub mod isa;
 mod storage;
 mod tile;
+mod transfer;
 pub use decode::{ClearRgba8, WriteJob};
 pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
+pub use transfer::{Transfer, decode_transfers, encode_transfers, ticks_to_ns};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -32,6 +34,7 @@ pub enum Error {
     InvalidTarget,
     InvalidTiler,
     InvalidScratch,
+    InvalidClock,
     TileOverflow,
 }
 
