@@ -25,6 +25,9 @@ extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
     current(false, (), |c, _| c.color = color([r, g, b, a]))
 }
 extern "C" fn clear(mask: u32) {
+    if state::before_gpu().is_err() {
+        return current(false, (), |c, _| record(c, 0x507));
+    }
     current(false, (), |c, draw| {
         if mask & !(COLOR | DEPTH | STENCIL) != 0 {
             return record(c, INVALID_VALUE);
@@ -84,6 +87,20 @@ unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty
 extern "C" fn error() -> u32 {
     current(false, 0, |c, _| std::mem::take(&mut c.error))
 }
+extern "C" fn flush() {
+    if let Err(e) = state::flush_current() {
+        current(false, (), |c, _| {
+            record(
+                c,
+                if e == CONTEXT_LOST {
+                    0x507
+                } else {
+                    INVALID_OPERATION
+                },
+            )
+        })
+    }
+}
 pub(super) fn proc(name: &CStr) -> Proc {
     if let Ok(api) = state::dispatch() {
         // SAFETY: name is NUL terminated and retained by the caller.
@@ -95,6 +112,7 @@ pub(super) fn proc(name: &CStr) -> Proc {
     match name.to_bytes() {
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
+        b"glFlush" | b"glFinish" => flush as Proc,
         b"glReadPixels" => read_pixels as Proc,
         b"glGetError" => error as Proc,
         _ => null(),

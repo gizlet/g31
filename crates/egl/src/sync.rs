@@ -1,0 +1,316 @@
+//! Fence commands have two stages: publishing the submit and waiting for
+//! hardware completion. Imported SYNC_FD payloads are already published.
+use super::{
+    entry::accept,
+    state::{self, Result, display, lock},
+    *,
+};
+use g31_abi::interop::Interop;
+use std::{
+    os::fd::{FromRawFd, OwnedFd},
+    sync::{Arc, Condvar, Mutex, Weak},
+    time::{Duration, Instant},
+};
+
+const FENCE: u32 = 0x30f9;
+const NATIVE: u32 = 0x3144;
+const NATIVE_FD: i32 = 0x3145;
+const SIGNALED: i32 = 0x30f2;
+const UNSIGNALED: i32 = 0x30f3;
+const TIMEOUT: i32 = 0x30f5;
+const SATISFIED: i32 = 0x30f6;
+const FOREVER: u64 = u64::MAX;
+
+#[derive(Default)]
+struct Published {
+    ready: Mutex<bool>,
+    wake: Condvar,
+}
+impl Published {
+    fn publish(&self) {
+        *lock(&self.ready) = true;
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, ns: u64) -> Option<u64> {
+        let start = Instant::now();
+        let mut ready = lock(&self.ready);
+        let remaining =
+            || ns.saturating_sub(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        while !*ready {
+            if ns == FOREVER {
+                ready = self.wake.wait(ready).unwrap_or_else(|e| e.into_inner());
+            } else {
+                let left = remaining();
+                if left == 0 {
+                    return None;
+                }
+                ready = self
+                    .wake
+                    .wait_timeout(ready, Duration::from_nanos(left))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        Some(if ns == FOREVER { ns } else { remaining() })
+    }
+}
+
+pub struct Sync {
+    table: &'static Interop,
+    key: usize,
+    kind: u32,
+    original: Option<OwnedFd>,
+    submitted: Published,
+}
+
+impl Drop for Sync {
+    fn drop(&mut self) {
+        (self.table.destroy_fence)(self.key as P);
+    }
+}
+impl Sync {
+    fn wait(&self, ns: u64) -> Result<bool> {
+        let Some(left) = self.submitted.wait(ns) else {
+            return Ok(false);
+        };
+        match (self.table.wait_fence)(self.key as P, left) {
+            1 => Ok(true),
+            0 => Ok(false),
+            _ => Err(CONTEXT_LOST),
+        }
+    }
+    pub fn publish(&self) {
+        self.submitted.publish()
+    }
+    pub fn before_gpu(&self) -> Result<()> {
+        if self.wait(FOREVER)? {
+            Ok(())
+        } else {
+            Err(CONTEXT_LOST)
+        }
+    }
+}
+
+pub fn publish(markers: &mut Vec<Weak<Sync>>) {
+    for marker in markers.drain(..).filter_map(|w| w.upgrade()) {
+        marker.publish()
+    }
+}
+
+fn get(d: P, key: P) -> Result<Arc<Sync>> {
+    display(d, |s| {
+        s.ready()?;
+        s.syncs.get(&(key as usize)).cloned().ok_or(BAD_PARAMETER)
+    })
+}
+
+unsafe fn attributes<T: Copy + TryInto<i32>>(kind: u32, p: *const T) -> Result<i32> {
+    if !matches!(kind, FENCE | NATIVE) {
+        return Err(BAD_ATTRIBUTE);
+    }
+    let mut fd = None;
+    // SAFETY: EGL provides an array of the requested width terminated by EGL_NONE.
+    unsafe {
+        entry::attrs(p, |k, v| {
+            if kind != NATIVE || k != NATIVE_FD || v < -1 || fd.is_some() {
+                return Err(BAD_ATTRIBUTE);
+            }
+            fd = Some(v);
+            Ok(())
+        })
+    }?;
+    Ok(fd.unwrap_or(-1))
+}
+
+unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P {
+    let make = || -> Result<P> {
+        let device = display(d, |s| s.ready())?;
+        // SAFETY: typed EGLAttrib or EGLint list from the matching entry.
+        let fd = unsafe { attributes(kind, attrs) }?;
+        let context = state::bound(d)?;
+        let table = state::interop()?;
+        if fd < 0 {
+            // Core flush completes the entire prior render pass. Publish
+            // its native sync_file only at a subsequent client flush.
+            state::flush_current()?;
+            let mut state = lock(&context);
+            state.markers.retain(|m| m.strong_count() > 0);
+            state.markers.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+        }
+        display(d, |s| {
+            if !Arc::ptr_eq(&device, &s.ready()?) {
+                return Err(BAD_DISPLAY);
+            }
+            s.syncs.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+            // SAFETY: core duplicates and validates any input fd before
+            // we accept ownership of the caller's original descriptor.
+            let key = unsafe { (table.create_fence)(device.handle, fd) };
+            if key.is_null() {
+                return Err(if fd < 0 { BAD_ALLOC } else { BAD_ATTRIBUTE });
+            }
+            let original = if fd < 0 {
+                None
+            } else {
+                // SAFETY: the validated fd is transferred on success only.
+                Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            };
+            let sync = Arc::new(Sync {
+                table,
+                key: key as usize,
+                kind,
+                original,
+                submitted: Published::default(),
+            });
+            if fd < 0 {
+                lock(&context).markers.push(Arc::downgrade(&sync))
+            } else {
+                sync.publish()
+            }
+            s.syncs.insert(key as usize, sync);
+            Ok(key)
+        })
+    };
+    accept(make())
+}
+unsafe extern "C" fn create_khr(d: P, kind: u32, p: *const i32) -> P {
+    // SAFETY: KHR uses EGLint.
+    unsafe { create(d, kind, p) }
+}
+unsafe extern "C" fn create_core(d: P, kind: u32, p: *const isize) -> P {
+    // SAFETY: EGL 1.5 uses EGLAttrib.
+    unsafe { create(d, kind, p) }
+}
+
+extern "C" fn destroy(d: P, key: P) -> u32 {
+    accept(display(d, |s| {
+        s.ready()?;
+        s.syncs.remove(&(key as usize)).ok_or(BAD_PARAMETER)?;
+        Ok(1)
+    }))
+}
+extern "C" fn client_wait(d: P, key: P, flags: i32, timeout: u64) -> i32 {
+    accept(get(d, key).and_then(|sync| {
+        if flags & !1 != 0 {
+            return Err(BAD_PARAMETER);
+        }
+        if flags == 1 && !sync.wait(0)? && state::bound(d).is_ok() {
+            state::flush_current()?
+        }
+        Ok(if sync.wait(timeout)? {
+            SATISFIED
+        } else {
+            TIMEOUT
+        })
+    }))
+}
+extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
+    accept(get(d, key).and_then(|sync| {
+        if flags != 0 {
+            return Err(BAD_PARAMETER);
+        }
+        let ctx = state::bound(d)?;
+        // Seal preceding work and any local fence issued before this wait.
+        // Never call a blocking wait on the incoming fence at this entry.
+        if (state::dispatch()?.pending)() || !lock(&ctx).markers.is_empty() {
+            state::flush_current()?
+        }
+        if !sync.wait(0)? {
+            let mut context = lock(&ctx);
+            context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+            context.dependencies.push(sync);
+        }
+        Ok(1)
+    }))
+}
+fn query(d: P, key: P, field: i32) -> Result<i32> {
+    let sync = get(d, key)?;
+    match field {
+        0x30f7 => Ok(sync.kind as i32),
+        0x30f8 => Ok(if sync.original.is_some() {
+            0x3146
+        } else {
+            0x30f0
+        }),
+        0x30f1 => Ok(if sync.wait(0)? { SIGNALED } else { UNSIGNALED }),
+        _ => Err(BAD_ATTRIBUTE),
+    }
+}
+unsafe extern "C" fn query_khr(d: P, key: P, field: i32, out: *mut i32) -> u32 {
+    accept(query(d, key, field).and_then(|v| {
+        if out.is_null() {
+            return Err(BAD_PARAMETER);
+        }
+        // SAFETY: one writable EGLint from the caller.
+        unsafe { out.write(v) }
+        Ok(1)
+    }))
+}
+unsafe extern "C" fn query_core(d: P, key: P, field: i32, out: *mut isize) -> u32 {
+    accept(query(d, key, field).and_then(|v| {
+        if out.is_null() {
+            return Err(BAD_PARAMETER);
+        }
+        // SAFETY: one writable EGLAttrib from the caller.
+        unsafe { out.write(v as isize) }
+        Ok(1)
+    }))
+}
+extern "C" fn duplicate(d: P, key: P) -> i32 {
+    get(d, key)
+        .and_then(|sync| {
+            if sync.kind != NATIVE || !*lock(&sync.submitted.ready) {
+                return Err(BAD_PARAMETER);
+            }
+            let fd = (sync.table.export_fence)(sync.key as P);
+            if fd < 0 {
+                return Err(BAD_ALLOC);
+            }
+            Ok(fd)
+        })
+        .unwrap_or_else(|e| fail(e, -1))
+}
+pub fn proc(name: &[u8]) -> Proc {
+    match name {
+        b"eglCreateSync" => create_core as Proc,
+        b"eglCreateSyncKHR" => create_khr as Proc,
+        b"eglDestroySync" | b"eglDestroySyncKHR" => destroy as Proc,
+        b"eglGetSyncAttrib" => query_core as Proc,
+        b"eglGetSyncAttribKHR" => query_khr as Proc,
+        b"eglClientWaitSync" | b"eglClientWaitSyncKHR" => client_wait as Proc,
+        b"eglWaitSync" | b"eglWaitSyncKHR" => server_wait as Proc,
+        b"eglDupNativeFenceFDANDROID" => duplicate as Proc,
+        _ => null(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validate_native_fence_ownership_arguments() {
+        let arg = [NATIVE_FD, 0, NONE as i32];
+        // SAFETY: terminated EGLint and EGLAttrib test arrays.
+        unsafe {
+            assert_eq!(attributes(FENCE, arg.as_ptr()), Err(BAD_ATTRIBUTE));
+            assert_eq!(attributes(NATIVE, arg.as_ptr()), Ok(0));
+            let wide = arg.map(|n| n as isize);
+            assert_eq!(attributes(NATIVE, wide.as_ptr()), Ok(0));
+            assert_eq!(
+                attributes(NATIVE, [NATIVE_FD, -2, NONE as i32].as_ptr()),
+                Err(BAD_ATTRIBUTE)
+            );
+            assert_eq!(attributes(FENCE, null::<i32>()), Ok(-1));
+        }
+    }
+    #[test]
+    fn publication_is_monotonic_and_never_consumed_by_a_timeout() {
+        let fence = Arc::new(Published::default());
+        assert_eq!(fence.wait(0), None);
+        assert_eq!(fence.wait(1000), None);
+        let waiter = fence.clone();
+        let t = std::thread::spawn(move || waiter.wait(FOREVER));
+        fence.publish();
+        assert_eq!(t.join().unwrap(), Some(FOREVER));
+        assert_eq!(fence.wait(0), Some(0));
+    }
+}

@@ -52,6 +52,7 @@ pub struct Display {
     pub render: Option<Arc<Render>>,
     pub configs: [(usize, u32); 2],
     pub images: HashMap<usize, image::Imported>,
+    pub syncs: HashMap<usize, Arc<sync::Sync>>,
     pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
     pub surfaces: HashMap<usize, Arc<Mutex<Surface>>>,
     windows: HashMap<(usize, u64), Weak<Mutex<Surface>>>,
@@ -100,6 +101,7 @@ impl Display {
     pub fn terminate(&mut self) {
         self.contexts.clear();
         self.images.clear();
+        self.syncs.clear();
         self.surfaces.clear();
         self.render = None;
     }
@@ -167,6 +169,7 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
             render: None,
             configs: [(id()?, XR24), (id()?, AR24)],
             images: HashMap::new(),
+            syncs: HashMap::new(),
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             windows: HashMap::new(),
@@ -177,6 +180,8 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
 
 #[derive(Default)]
 pub struct Context {
+    pub dependencies: Vec<Arc<sync::Sync>>,
+    pub markers: Vec<Weak<sync::Sync>>,
     pub color: [u8; 4],
     pub error: u32,
     pub lost: bool,
@@ -226,10 +231,53 @@ thread_local! {
 fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
     Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
 }
+pub fn bound(display: P) -> Result<Arc<Mutex<Context>>> {
+    CURRENT.with_borrow(|slot| {
+        let current = slot
+            .as_ref()
+            .filter(|b| b.display == display as usize)
+            .ok_or(BAD_MATCH)?;
+        let guard = lock(&current.context);
+        let shader = guard.shader.as_ref().ok_or(BAD_MATCH)?;
+        // SAFETY: the context owns this handle under its lock.
+        if !unsafe { (shader.table.is_current)(shader.handle) } {
+            return Err(BAD_MATCH);
+        }
+        Ok(current.context.clone())
+    })
+}
+pub fn before_gpu() -> Result<()> {
+    CURRENT.with_borrow(|slot| {
+        let Some(c) = slot else { return Ok(()) };
+        let waits = {
+            let mut context = lock(&c.context);
+            if context.lost {
+                return Err(CONTEXT_LOST);
+            }
+            if let Some(shader)=&context.shader &&
+                // SAFETY: skip a newer GLX binding on the same thread.
+                !unsafe{(shader.table.is_current)(shader.handle)}
+            {
+                return Ok(());
+            }
+            std::mem::take(&mut context.dependencies)
+        };
+        // The display registry and context lock remain available to other
+        // threads, including the owner materializing an outstanding fence.
+        for wait in waits {
+            if let Err(e) = wait.before_gpu() {
+                lock(&c.context).lost = true;
+                return Err(e);
+            }
+        }
+        Ok(())
+    })
+}
 pub fn flush_current() -> Result<()> {
+    before_gpu()?;
     CURRENT.with_borrow(|slot| {
         let Some(current) = slot else { return Ok(()) };
-        let context = lock(&current.context);
+        let mut context = lock(&current.context);
         let Some(s) = &context.shader else {
             return Ok(());
         };
@@ -241,6 +289,7 @@ pub fn flush_current() -> Result<()> {
         if let Some(target) = &current.draw {
             lock(target).flush(s.table)?;
         }
+        sync::publish(&mut context.markers);
         Ok(())
     })
 }
@@ -365,6 +414,7 @@ mod tests {
             })),
             configs: [(id().unwrap(), XR24), (id().unwrap(), AR24)],
             images: HashMap::new(),
+            syncs: HashMap::new(),
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
             windows: HashMap::new(),

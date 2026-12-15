@@ -7,6 +7,7 @@ mod gl;
 mod image;
 mod state;
 mod surface;
+mod sync;
 #[doc(hidden)]
 pub mod wayland;
 const NOT_INITIALIZED: i32 = 0x3001;
@@ -97,6 +98,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> Proc {
         b"eglQueryString" => query_string as Proc,
         b"eglReleaseThread" => release_thread as Proc,
         bytes => {
+            let p = sync::proc(bytes);
+            if !p.is_null() {
+                return p;
+            }
             let p = device::proc(bytes);
             if !p.is_null() {
                 return p;

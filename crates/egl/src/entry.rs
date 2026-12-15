@@ -35,7 +35,7 @@ fn integer(result: st::Result<i32>, out: *mut i32) -> Bool {
 
 /// # Safety
 /// Caller supplies a terminated EGL attribute list or null.
-unsafe fn attrs<T: Copy + TryInto<i32>>(
+pub(super) unsafe fn attrs<T: Copy + TryInto<i32>>(
     p: *const T,
     mut visit: impl FnMut(i32, i32) -> st::Result<()>,
 ) -> st::Result<()> {
@@ -315,7 +315,7 @@ extern "C" fn query_context(d: P, ctx: P, _: i32, _: *mut i32) -> Bool {
     }))
 }
 extern "C" fn wait() -> Bool {
-    1
+    check(st::flush_current())
 }
 extern "C" fn wait_native(engine: i32) -> Bool {
     if engine == 0x305b {
