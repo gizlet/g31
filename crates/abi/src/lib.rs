@@ -43,6 +43,10 @@ pub const GRAPHICS_REVISION: u64 = 1 << 24;
 pub const COMPUTE_UNIFORMS: u64 = 1 << 25;
 pub const COMPUTE_ADDRESS: u64 = 1 << 26;
 pub const COMPUTE_VISIBILITY: u64 = 1 << 27;
+pub const COMPUTE_SUBGROUP: u64 = 1 << 28;
+pub const SUBGROUP_FEATURES: u64 = VISIBILITY_FEATURES | COMPUTE_SUBGROUP;
+pub const SUBGROUP_SIZE: u32 = 4;
+pub const SUBGROUP_STRIDE: u64 = 32;
 pub const VISIBILITY_FEATURES: u64 = ADDRESS_FEATURES | COMPUTE_VISIBILITY;
 pub const ADDRESS_FEATURES: u64 = COMPUTE | COMPUTE_1D | COMPUTE_UNIFORMS | COMPUTE_ADDRESS;
 pub const ADDRESS_PUBLISH: u32 = 1;
@@ -356,7 +360,48 @@ pub struct ComputeVisibility {
     pub submit_visibility:
         unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
 }
+/// One invocation writes five 32-bit values to a 32-byte storage record.
+/// The core derives the dispatch size from the reflected X dimension.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+}
+
+#[repr(C)]
+pub struct ComputeSubgroup {
+    pub base: ComputeVisibility,
+    pub compile_subgroup: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut SubgroupInfo,
+    ) -> Handle,
+    pub destroy_subgroup: unsafe extern "C" fn(Handle),
+    pub submit_subgroup: unsafe extern "C" fn(Handle, Handle, Handle, u64, u32, u64) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The feature bits must describe a stable repr(C) table for the
+    /// lifetime of this API. Do not inspect the tail before negotiation.
+    pub unsafe fn compute_subgroup(&self) -> Option<&ComputeSubgroup> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, SUBGROUP_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeSubgroup>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
     /// # Safety
     /// The root table must honor its feature mask and return a stable
     /// address for the extended compute table throughout its lifetime.
@@ -563,6 +608,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Compute, grid), 56);
         assert_eq!(size_of::<Compute>(), 80);
         assert_eq!(size_of::<ComputeAddress>(), 128);
+        assert_eq!(size_of::<SubgroupInfo>(), 12);
+        assert_eq!(size_of::<ComputeSubgroup>(), 176);
+        assert_eq!(std::mem::offset_of!(ComputeSubgroup, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeSubgroup, compile_subgroup), 152);
+        assert_eq!(std::mem::offset_of!(ComputeSubgroup, destroy_subgroup), 160);
+        assert_eq!(std::mem::offset_of!(ComputeSubgroup, submit_subgroup), 168);
         assert_eq!(size_of::<VisibilityInfo>(), 20);
         assert_eq!(size_of::<ComputeVisibility>(), 152);
         assert_eq!(std::mem::offset_of!(ComputeVisibility, base), 0);

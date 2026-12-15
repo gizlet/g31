@@ -31,6 +31,7 @@ enum { G31_GRAPHICS_REVISION = 16777216 };
 enum { G31_COMPUTE_UNIFORMS = 33554432 };
 enum { G31_COMPUTE_ADDRESS = 67108864 };
 enum { G31_COMPUTE_VISIBILITY = 134217728 };
+enum { G31_COMPUTE_SUBGROUP = 268435456, G31_SUBGROUP_SIZE = 4, G31_SUBGROUP_STRIDE = 32 };
 enum { G31_ADDRESS_PUBLISH = 1, G31_ADDRESS_DIRECT = 2, G31_ADDRESS_INDIRECT = 3 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
@@ -120,6 +121,18 @@ struct g31_compute_visibility {
     void *(*submit_visibility)(void *device, void *program, const uint8_t *push,
                                size_t bytes, void *bo, uint64_t offset,
                                uint32_t groups, uint64_t range);
+};
+struct g31_subgroup_info { uint32_t set, binding, local_x; };
+/* Requires G31_COMPUTE_SUBGROUP and the entire visibility prefix.
+ * Each invocation stores size, count, subgroup ID, lane and election
+ * flag as uint32_t, preserving the last three words of the record. */
+struct g31_compute_subgroup {
+    struct g31_compute_visibility base;
+    void *(*compile_subgroup)(const uint32_t *spirv, size_t words, const char *entry,
+                              const uint32_t *specs, size_t pairs, struct g31_subgroup_info *info);
+    void (*destroy_subgroup)(void *program);
+    void *(*submit_subgroup)(void *device, void *program, void *bo, uint64_t offset,
+                             uint32_t groups, uint64_t range);
 };
 struct g31_pixel_request {
     int32_t rect[4];
