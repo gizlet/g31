@@ -10,6 +10,7 @@ use std::ptr;
 use g31_core as _;
 
 mod physical;
+pub mod queue;
 #[cfg(test)]
 mod tests;
 

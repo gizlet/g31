@@ -1,0 +1,424 @@
+//! Internal Vulkan command-pool and queue lifecycle for transfer clears.
+//! Public device dispatch remains disabled until the full device is ready.
+//! A recording owns its image references, never application command pointers.
+
+mod render;
+#[cfg(test)]
+mod tests;
+pub use render::Image;
+use render::{Clear, Render};
+
+use ash::vk::{self, CommandBufferLevel as Level, CommandBufferUsageFlags as Usage};
+use g31_execution::{Commands, Device, Error, Recorder, Submit, Ticket};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Initial,
+    Recording,
+    Executable,
+    Pending,
+    Invalid,
+    Freed,
+}
+
+enum Op {
+    Clear(Clear),
+    Secondary(Arc<Buffer>, Arc<AtomicBool>),
+}
+
+enum Recording {
+    Initial,
+    Open(Recorder<Op>),
+    Sealed(Commands<Op>),
+    Invalid,
+    Freed,
+}
+
+struct Data {
+    recording: Recording,
+    usage: Usage,
+    pending: Vec<Ticket>,
+    // Resetting a secondary invalidates every primary referencing that version.
+    generation: Arc<AtomicBool>,
+    parents: Vec<Weak<AtomicBool>>,
+}
+
+impl Data {
+    fn new() -> Self {
+        Self {
+            recording: Recording::Initial,
+            usage: Usage::empty(),
+            pending: Vec::new(),
+            generation: Arc::new(AtomicBool::new(true)),
+            parents: Vec::new(),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation.store(false, Ordering::Release);
+        for parent in self.parents.drain(..).filter_map(|p| p.upgrade()) {
+            parent.store(false, Ordering::Release);
+        }
+        self.recording = Recording::Invalid;
+    }
+
+    fn reset(&mut self) {
+        self.invalidate();
+        *self = Self::new();
+    }
+
+    fn simultaneous(&self) -> bool {
+        self.usage.contains(Usage::SIMULTANEOUS_USE) && !self.usage.contains(Usage::ONE_TIME_SUBMIT)
+    }
+
+    fn state(&mut self) -> State {
+        if matches!(self.recording, Recording::Freed) {
+            return State::Freed;
+        }
+        let mut failed = false;
+        let completed = !self.pending.is_empty();
+        self.pending.retain(|ticket| match ticket.status() {
+            None => true,
+            Some(result) => {
+                failed |= result.is_err();
+                false
+            }
+        });
+        if failed {
+            self.generation.store(false, Ordering::Release);
+        }
+        if !self.pending.is_empty() {
+            return State::Pending;
+        }
+        if !self.generation.load(Ordering::Acquire)
+            || (completed && self.usage.contains(Usage::ONE_TIME_SUBMIT))
+        {
+            self.invalidate();
+        }
+        match self.recording {
+            Recording::Initial => State::Initial,
+            Recording::Open(_) => State::Recording,
+            Recording::Sealed(_) => State::Executable,
+            Recording::Invalid => State::Invalid,
+            Recording::Freed => State::Freed,
+        }
+    }
+}
+
+/// A single real queue family. The shared lock serializes pool mutations
+/// with atomic acceptance of primary and secondary recordings. Appending a
+/// regular command only requires the recording's own lock.
+pub struct Queue {
+    service: Device,
+    domain: Arc<Mutex<()>>,
+    render: Option<Arc<Render>>,
+}
+
+impl Queue {
+    pub fn open(node: std::os::fd::BorrowedFd<'_>, pending: usize) -> Result<Self> {
+        Ok(Self {
+            service: Device::new(pending, 1)?,
+            domain: Arc::new(Mutex::new(())),
+            render: Some(Render::open(node)?),
+        })
+    }
+
+    pub fn sync(&self) -> &Device {
+        &self.service
+    }
+
+    pub fn pool(&self, flags: vk::CommandPoolCreateFlags) -> Result<Pool> {
+        let allowed = vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER
+            | vk::CommandPoolCreateFlags::TRANSIENT;
+        if !allowed.contains(flags) {
+            return Err(Error::InvalidRange);
+        }
+        Ok(Pool {
+            domain: self.domain.clone(),
+            members: Vec::new(),
+            reset_buffer: flags.contains(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+        })
+    }
+
+    pub fn image(&self, width: u32, height: u32) -> Result<Arc<Image>> {
+        let device = self.render.as_ref().ok_or(Error::DeviceLost)?;
+        Image::new(device.clone(), self.domain.clone(), width, height)
+    }
+
+    /// Copy all command references at submit time. Timeline waits retain
+    /// only logical work. Hardware descriptors are private to each clear.
+    pub fn submit(&self, buffers: &[Arc<Buffer>], submit: Submit) -> Result<Ticket> {
+        if submit.queue != 0 {
+            return Err(Error::InvalidSync);
+        }
+        let _lock = self.domain.lock().unwrap();
+        let mut batch = Batch::default();
+        for buffer in buffers {
+            if !Arc::ptr_eq(&self.domain, &buffer.domain) || buffer.level != Level::PRIMARY {
+                return Err(Error::InvalidSync);
+            }
+            batch.collect(buffer)?;
+        }
+        let ticket = if batch.clears.is_empty() {
+            self.service.sync(submit)?
+        } else {
+            self.service
+                .submit(submit, move || render::execute(batch.clears))?
+        };
+        for buffer in batch.buffers {
+            buffer.data.lock().unwrap().pending.push(ticket.clone());
+        }
+        Ok(ticket)
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    buffers: Vec<Arc<Buffer>>,
+    clears: Vec<Clear>,
+}
+
+impl Batch {
+    fn collect(&mut self, buffer: &Arc<Buffer>) -> Result<()> {
+        let mut data = buffer.data.lock().unwrap();
+        let state = data.state();
+        let repeated = self.buffers.iter().any(|b| Arc::ptr_eq(b, buffer));
+        if state != State::Executable && state != State::Pending {
+            return Err(Error::InvalidSync);
+        }
+        if !data.simultaneous() && (state == State::Pending || repeated) {
+            return Err(Error::Busy);
+        }
+        if !repeated {
+            data.pending
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
+            self.buffers.push(buffer.clone());
+        }
+        let Recording::Sealed(stream) = &data.recording else {
+            return Err(Error::InvalidSync);
+        };
+        for (op, _) in stream.iter() {
+            match op {
+                Op::Clear(clear) => self.clears.push(clear.clone()),
+                Op::Secondary(child, generation) => {
+                    if !generation.load(Ordering::Acquire) {
+                        return Err(Error::StaleObject);
+                    }
+                    self.collect(child)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Pool {
+    domain: Arc<Mutex<()>>,
+    members: Vec<Weak<Buffer>>,
+    reset_buffer: bool,
+}
+
+impl Pool {
+    pub fn allocate(&mut self, level: Level) -> Result<Arc<Buffer>> {
+        if !matches!(level, Level::PRIMARY | Level::SECONDARY) {
+            return Err(Error::InvalidRange);
+        }
+        let buffer = Arc::new(Buffer {
+            domain: self.domain.clone(),
+            reset_buffer: self.reset_buffer,
+            level,
+            data: Mutex::new(Data::new()),
+        });
+        self.members.retain(|m| m.strong_count() > 0);
+        self.members.push(Arc::downgrade(&buffer));
+        Ok(buffer)
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        let _lock = self.domain.lock().unwrap();
+        let live = || self.members.iter().filter_map(Weak::upgrade);
+        if live().any(|b| b.data.lock().unwrap().state() == State::Pending) {
+            return Err(Error::Busy);
+        }
+        for buffer in live() {
+            buffer.data.lock().unwrap().reset();
+        }
+        Ok(())
+    }
+
+    pub fn free(&mut self, buffer: &Arc<Buffer>) -> Result<()> {
+        let _lock = self.domain.lock().unwrap();
+        let index = self
+            .members
+            .iter()
+            .position(|m| m.as_ptr() == Arc::as_ptr(buffer))
+            .ok_or(Error::StaleObject)?;
+        let mut data = buffer.data.lock().unwrap();
+        if data.state() == State::Pending {
+            return Err(Error::Busy);
+        }
+        data.invalidate();
+        data.recording = Recording::Freed;
+        self.members.swap_remove(index);
+        Ok(())
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let _lock = self.domain.lock().unwrap();
+        for buffer in self.members.iter().filter_map(Weak::upgrade) {
+            let mut data = buffer.data.lock().unwrap();
+            data.invalidate();
+            data.recording = Recording::Freed;
+        }
+    }
+}
+
+pub struct Buffer {
+    domain: Arc<Mutex<()>>,
+    reset_buffer: bool,
+    level: Level,
+    data: Mutex<Data>,
+}
+
+impl Buffer {
+    pub fn state(&self) -> State {
+        let _lock = self.domain.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
+        if let Recording::Sealed(stream) = &data.recording {
+            let invalid = stream.iter().any(|(op, _)| match op {
+                Op::Clear(_) => false,
+                Op::Secondary(child, generation) => {
+                    child.data.lock().unwrap().state();
+                    !generation.load(Ordering::Acquire)
+                }
+            });
+            if invalid {
+                data.generation.store(false, Ordering::Release);
+            }
+        }
+        data.state()
+    }
+
+    pub fn begin(&self, usage: Usage) -> Result<()> {
+        let allowed = Usage::ONE_TIME_SUBMIT | Usage::SIMULTANEOUS_USE;
+        // Only out-of-render-pass commands are implemented on this path.
+        if !allowed.contains(usage) || (self.level == Level::PRIMARY && usage.contains(allowed)) {
+            return Err(Error::InvalidSync);
+        }
+        let _lock = self.domain.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
+        match data.state() {
+            State::Initial => (),
+            State::Pending | State::Recording => return Err(Error::Busy),
+            State::Freed => return Err(Error::StaleObject),
+            _ if !self.reset_buffer => return Err(Error::InvalidSync),
+            _ => data.reset(),
+        }
+        data.usage = usage;
+        data.recording = Recording::Open(Recorder::new(0));
+        Ok(())
+    }
+
+    pub fn reset(&self) -> Result<()> {
+        if !self.reset_buffer {
+            return Err(Error::InvalidSync);
+        }
+        let _lock = self.domain.lock().unwrap();
+        let mut data = self.data.lock().unwrap();
+        match data.state() {
+            State::Pending => Err(Error::Busy),
+            State::Freed => Err(Error::StaleObject),
+            _ => {
+                data.reset();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn clear(&self, image: &Arc<Image>, rgba: [u8; 4]) -> Result<()> {
+        if !Arc::ptr_eq(&self.domain, &image.domain) {
+            return Err(Error::ForeignFile);
+        }
+        let mut data = self.data.lock().unwrap();
+        if data.state() != State::Recording {
+            return Err(Error::InvalidSync);
+        }
+        let Recording::Open(recorder) = &mut data.recording else {
+            return Err(Error::InvalidSync);
+        };
+        let clear = Clear {
+            image: image.clone(),
+            rgba: u32::from_le_bytes(rgba),
+        };
+        recorder.record(Op::Clear(clear), &[image.access()])
+    }
+
+    pub fn execute(&self, secondary: &Arc<Buffer>) -> Result<()> {
+        if self.level != Level::PRIMARY
+            || secondary.level != Level::SECONDARY
+            || !Arc::ptr_eq(&self.domain, &secondary.domain)
+        {
+            return Err(Error::InvalidSync);
+        }
+        let _lock = self.domain.lock().unwrap();
+        let mut parent = self.data.lock().unwrap();
+        if parent.state() != State::Recording {
+            return Err(Error::InvalidSync);
+        }
+        let mut child = secondary.data.lock().unwrap();
+        let state = child.state();
+        if !(state == State::Executable || state == State::Pending && child.simultaneous()) {
+            return Err(Error::InvalidSync);
+        }
+        child.parents.retain(|p| p.strong_count() > 0);
+        let same_parent = child
+            .parents
+            .iter()
+            .any(|p| p.as_ptr() == Arc::as_ptr(&parent.generation));
+        if !child.simultaneous() && same_parent {
+            return Err(Error::InvalidSync);
+        }
+        child
+            .parents
+            .try_reserve(1)
+            .map_err(|_| Error::OutOfMemory)?;
+        let Recording::Open(stream) = &mut parent.recording else {
+            return Err(Error::InvalidSync);
+        };
+        stream.record(
+            Op::Secondary(secondary.clone(), child.generation.clone()),
+            &[],
+        )?;
+        if !child.simultaneous() {
+            for parent in child.parents.drain(..).filter_map(|p| p.upgrade()) {
+                parent.store(false, Ordering::Release);
+            }
+        }
+        if !same_parent {
+            child.parents.push(Arc::downgrade(&parent.generation));
+        }
+        Ok(())
+    }
+
+    pub fn end(&self) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        if data.state() != State::Recording {
+            return Err(Error::InvalidSync);
+        }
+        let Recording::Open(recorder) = std::mem::replace(&mut data.recording, Recording::Invalid)
+        else {
+            return Err(Error::InvalidSync);
+        };
+        data.recording = Recording::Sealed(recorder.seal());
+        Ok(())
+    }
+}

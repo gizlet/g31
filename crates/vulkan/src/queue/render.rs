@@ -1,0 +1,201 @@
+//! Core ABI ownership for linear RGBA8 images. One clear is issued at a
+//! time on this queue. The backend allocates a fresh hardware chain per use.
+
+use super::Result;
+use g31_abi::{Api, Handle};
+use g31_execution::{Access, Error, Mode, Poll, Stage};
+use std::{
+    os::fd::{AsRawFd, BorrowedFd},
+    sync::{Arc, Mutex},
+};
+
+pub(super) struct Render {
+    api: &'static Api,
+    device: Handle,
+}
+
+// SAFETY: the core synchronizes device operations and Arc keeps the opaque
+// object alive while submitting from a different thread.
+unsafe impl Send for Render {}
+unsafe impl Sync for Render {}
+
+impl Render {
+    pub(super) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
+        let api = g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR).ok_or(Error::DeviceLost)?;
+        // SAFETY: the core duplicates a validated render fd.
+        let device = unsafe { (api.open)(node.as_raw_fd()) };
+        if device.is_null() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(Arc::new(Self { api, device }))
+    }
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        // SAFETY: last reference, paired with open.
+        unsafe { (self.api.close)(self.device) };
+    }
+}
+
+pub struct Image {
+    render: Arc<Render>,
+    pub(super) domain: Arc<Mutex<()>>,
+    bo: Handle,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bytes: u32,
+}
+
+// SAFETY: the core synchronizes CPU access and keeps its own references for
+// submitted work. Each immutable recording owns a strong reference.
+unsafe impl Send for Image {}
+unsafe impl Sync for Image {}
+
+impl Image {
+    pub(super) fn new(
+        render: Arc<Render>,
+        domain: Arc<Mutex<()>>,
+        width: u32,
+        height: u32,
+    ) -> Result<Arc<Self>> {
+        if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+            return Err(Error::InvalidRange);
+        }
+        let stride = width
+            .checked_mul(4)
+            .and_then(|n| n.checked_next_multiple_of(64))
+            .ok_or(Error::InvalidRange)?;
+        let bytes = height
+            .checked_mul(stride)
+            .filter(|n| *n != 0)
+            .ok_or(Error::InvalidRange)?;
+        // SAFETY: the borrowed device stays live during allocation.
+        let bo = unsafe { (render.api.create)(render.device, bytes) };
+        if bo.is_null() {
+            return Err(Error::OutOfMemory);
+        }
+        Ok(Arc::new(Self {
+            render,
+            domain,
+            bo,
+            width,
+            height,
+            stride,
+            bytes,
+        }))
+    }
+
+    pub(super) fn access(&self) -> Access {
+        // SAFETY: the BO belongs to this render file and is live.
+        let id = unsafe { (self.render.api.handle)(self.bo) } as u64;
+        Access {
+            allocation: id,
+            reservation: id,
+            bytes: 0..self.bytes.into(),
+            image: None,
+            stage: Stage::Transfer,
+            mode: Mode::Write,
+            owner: Some(0),
+        }
+    }
+
+    /// Query the complete row including its padding after the submit ticket
+    /// has succeeded. The caller is responsible for external synchronization.
+    pub fn read_row(&self, y: u32, data: &mut [u8]) -> Result<()> {
+        if y >= self.height || data.len() != self.stride as usize {
+            return Err(Error::InvalidRange);
+        }
+        let offset = u64::from(y) * u64::from(self.stride);
+        // SAFETY: the row is in bounds and the output borrow is exclusive.
+        let status = unsafe {
+            (self.render.api.transfer)(self.bo, offset, data.as_mut_ptr(), data.len(), false)
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: sole remaining BO owner; its device is still alive.
+        unsafe { (self.render.api.destroy)(self.bo) };
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Clear {
+    pub image: Arc<Image>,
+    pub rgba: u32,
+}
+
+struct Active {
+    image: Arc<Image>,
+    fence: Handle,
+}
+
+// SAFETY: the progress thread owns the fence exclusively. All access goes
+// through the core, which uses a mutex for the observable fence status.
+unsafe impl Send for Active {}
+
+impl Active {
+    fn begin(clear: Clear) -> Result<Self> {
+        let image = clear.image;
+        let device = &image.render;
+        // SAFETY: image owns both opaque objects through submission.
+        let fence = unsafe {
+            (device.api.clear_async)(
+                device.device,
+                image.bo,
+                image.width,
+                image.height,
+                image.stride,
+                clear.rgba,
+            )
+        };
+        if fence.is_null() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(Self { image, fence })
+    }
+
+    fn complete(&self) -> Result<bool> {
+        // SAFETY: fence is the live object returned by clear_async.
+        match unsafe { (self.image.render.api.fence_status)(self.fence) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            code @ -4095..=-1 => Err(Error::FenceFailed(code)),
+            _ => Err(Error::FenceUnknown),
+        }
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // SAFETY: the backend owns the independent retirement reference.
+        unsafe { (self.image.render.api.fence_destroy)(self.fence) }
+    }
+}
+
+pub(super) fn execute(clears: Vec<Clear>) -> Result<Poll> {
+    let mut rest = clears.into_iter();
+    let mut active = Active::begin(rest.next().ok_or(Error::InvalidRange)?)?;
+    Ok(Box::new(move || {
+        if !active.complete()? {
+            return Ok(false);
+        }
+        let Some(next) = rest.next() else {
+            return Ok(true);
+        };
+        active = Active::begin(next)?;
+        Ok(false)
+    }))
+}
