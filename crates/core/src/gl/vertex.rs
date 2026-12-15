@@ -108,6 +108,7 @@ pub(super) struct Inputs {
     uv: Attribute,
     clear: Option<u32>,
     load_dirty: bool,
+    reset_zs: bool,
     clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
     depth: f32,
     stencil: u8,
@@ -391,17 +392,20 @@ pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
         if let Err(e) = c.frames.require_draw() {
             return Ok(e);
         }
-        let zs = c.frames.zs();
-        let mask = if zs { mask } else { mask & 0x4000 };
+        let (depth, stencil) = c.frames.aspects();
+        let aspects = 0x4000 | if depth { 0x100 } else { 0 } | if stencil { 0x400 } else { 0 };
+        let zs = depth || stencil;
+        let mask = mask & aspects;
         if mask == 0 {
             return Ok(0);
         }
         if mask & 0x4000 != 0
             && c.raster.full_clear()
-            && (!zs || mask == 0x4500 && c.raster.valid_zs_clear(mask))
+            && (!zs || mask == aspects && c.raster.valid_zs_clear(mask))
         {
             c.inputs.clear = Some(color);
             c.inputs.load_dirty = true;
+            c.inputs.reset_zs = zs;
             c.inputs.pending.clear();
             c.inputs.clears.clear();
             (c.inputs.depth, c.inputs.stencil) = c.raster.ds_clear();
@@ -437,6 +441,30 @@ pub(super) unsafe extern "C" fn flush(
     stride: u32,
     format: u32,
 ) -> i32 {
+    // SAFETY: the caller borrows both handles for this synchronous flush.
+    unsafe {
+        flush_depth(
+            render,
+            storage,
+            width,
+            height,
+            stride,
+            format,
+            std::ptr::null_mut(),
+            false,
+        )
+    }
+}
+pub(super) unsafe extern "C" fn flush_depth(
+    render: Handle,
+    storage: Handle,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    aux: Handle,
+    preserve: bool,
+) -> i32 {
     if !pending() {
         return 0;
     }
@@ -456,8 +484,22 @@ pub(super) unsafe extern "C" fn flush(
         stride,
         format,
         offset: 0,
+        initialized: Arc::default(),
     };
-    flush_target(device, &target, None, true)
+    if width > 16384 || height > 16384 {
+        return g31_abi::INVALID_LAYOUT;
+    }
+    // SAFETY: optional D24S8 token is kept alive by the same surface.
+    let depth =
+        unsafe { aux.cast::<g31_linux::Buffer>().as_ref() }.map(|b| super::framebuffer::Plane {
+            buffer: b.clone(),
+            stride: (width * 4).next_multiple_of(64),
+            offset: 0,
+            size: [width, height],
+            format: 0x88f0,
+            initialized: Arc::new(std::sync::atomic::AtomicBool::new(preserve)),
+        });
+    flush_target(device, &target, depth.as_ref(), true)
 }
 pub(super) fn flush_target(
     device: &g31_linux::Device,
@@ -487,6 +529,7 @@ pub(super) fn flush_target(
         bgra: dst.bgra(),
     };
     let ready = current(|c| {
+        let (has_depth, has_stencil) = c.frames.aspects();
         let i = &mut c.inputs;
         let attached = if flip_y {
             c.frames.default_zs
@@ -556,6 +599,12 @@ pub(super) fn flush_target(
                 break;
             };
             let mut state = packet.raster.resolve(height, flip_y, attached)?;
+            if !has_depth {
+                state.depth = None
+            }
+            if !has_stencil {
+                state.stencil = None
+            }
             for (v, points) in packet.vertices.iter().enumerate() {
                 state.uv = packet.uv.as_ref().map(|uv| uv[v]);
                 ops.push(RenderOp::Draw(RasterDraw {
@@ -578,7 +627,12 @@ pub(super) fn flush_target(
         let load = i
             .clear
             .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
-        let submitted = device.render_pass_at(target, dst.offset, load, &ops, ds, &[]);
+        let restore = !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
+        let submitted = if let Some(existing) = ds.filter(|_| restore) {
+            device.render_pass_keep_depth(target, dst.offset, load, &ops, existing, &[])
+        } else {
+            device.render_pass_at(target, dst.offset, load, &ops, ds, &[])
+        };
         drop(ops);
         // A submitted or uncertain batch must never be replayed. Earlier
         // allocation/validation errors leave the recorded commands intact.
@@ -586,11 +640,15 @@ pub(super) fn flush_target(
         i.clears.clear();
         i.clear = None;
         i.load_dirty = false;
+        i.reset_zs = false;
         Ok(Some(submitted.map_err(|_| -1)))
     });
     match ready {
         Some(Ok(f)) => {
             if f.wait(std::time::Duration::from_secs(5)).is_ok() {
+                if let Some(zs) = depth {
+                    zs.initialized.store(true, Ordering::Release)
+                }
                 0
             } else {
                 -1
@@ -661,6 +719,47 @@ mod tests {
         drop(buf);
         assert_eq!(names.budget.load(Ordering::Acquire), 0);
     }
+    #[test]
+    fn attachment_preservation_and_clear_order_are_immutable() {
+        // SAFETY: no device is created, this only observes the sealed operations.
+        unsafe {
+            let t = &*table();
+            let context = (t.create)(0x30a0, null_mut());
+            assert!((t.bind)(context));
+            (t.configure)(64, 48, true);
+            assert_eq!(clear_mask(0x4500, 0xff11_2233), 0);
+            assert!(pending());
+            assert!(current(|c| Ok(c.inputs.reset_zs)));
+            let enable: extern "C" fn(u32) =
+                std::mem::transmute((t.get_proc)(c"glEnable".as_ptr()));
+            let scissor: extern "C" fn(i32, i32, i32, i32) =
+                std::mem::transmute((t.get_proc)(c"glScissor".as_ptr()));
+            enable(0x0c11);
+            scissor(2, 3, 7, 5);
+            assert_eq!(clear_mask(0x4000, 0x1122_3344), 0);
+            scissor(4, 8, 1, 2);
+            assert_eq!(clear_mask(0x500, 0), 0);
+            current(|c| {
+                assert_eq!(c.inputs.clears.len(), 2);
+                let (_, state, mask, color) = c.inputs.clears[0];
+                let first = state.rect_clear(48, true, true, mask, color)?;
+                assert_eq!(first.scissor, Some([2, 40, 7, 5]));
+                assert_eq!(first.color, [0x44, 0x33, 0x22, 0x11]);
+                assert_eq!(first.color_mask, 15);
+                assert!(first.depth.is_none() && first.stencil.is_none());
+                let (_, state, mask, color) = c.inputs.clears[1];
+                let second = state.rect_clear(48, false, true, mask, color)?;
+                assert_eq!(second.scissor, Some([4, 8, 1, 2]));
+                assert_eq!(second.depth, Some(1.));
+                assert_eq!(second.stencil, Some((0, 255)));
+                assert_eq!(second.color_mask, 0);
+                Ok(())
+            });
+            assert!((t.unbind)(context));
+            (t.destroy)(context);
+        }
+    }
+
     #[test]
     fn capture_survives_deletion_and_bad_flush_does_not_eat_work() {
         // SAFETY: use the private table for the lifetime of this context.

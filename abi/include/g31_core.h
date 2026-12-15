@@ -16,12 +16,15 @@ enum { G31_INTEROP = 512 };
 enum { G31_RASTER = 1024 };
 enum { G31_COMPUTE = 2048 };
 enum { G31_FRAMEBUFFER = 4096 };
+enum { G31_SURFACE_DEPTH = 8192 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
     int (*flush)(void);
     void (*read)(int x, int y, int width, int height, unsigned format, unsigned type, void *pixels);
     void (*bind)(unsigned target, unsigned framebuffer);
+    int (*flush_depth)(void *device, void *color, uint32_t width, uint32_t height,
+                       uint32_t stride, uint32_t format, void *depth, bool preserve);
 };
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,

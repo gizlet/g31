@@ -42,6 +42,7 @@ static API: FrameApi = FrameApi {
     flush,
     read,
     bind,
+    flush_depth: vertex::flush_depth,
 };
 pub(super) extern "C" fn table() -> *const FrameApi {
     &API
@@ -54,6 +55,7 @@ pub(super) struct Plane {
     pub stride: u32,
     pub size: [u32; 2],
     pub format: u32,
+    pub initialized: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
@@ -64,6 +66,7 @@ impl Plane {
             offset: 0,
             size,
             format: u32::from_le_bytes(*b"AB24"),
+            initialized: Arc::default(),
         })
     }
     pub fn imported(img: &interop::Image) -> Result<Self> {
@@ -89,6 +92,7 @@ impl Plane {
             stride: p.stride,
             size: [img.width, img.height],
             format: img.format,
+            initialized: Arc::default(),
         })
     }
     pub fn local(&self, device: &Device) -> Result<Self> {
@@ -259,12 +263,12 @@ impl Bindings {
             .and_then(Option::as_mut)
             .ok_or(INVALID_OPERATION)
     }
-    pub fn zs(&self) -> bool {
+    pub fn aspects(&self) -> (bool, bool) {
         if self.draw == 0 {
-            self.default_zs
+            (self.default_zs, self.default_zs)
         } else {
             self.frame(DRAW)
-                .is_ok_and(|f| f.depth.is_some() || f.stencil.is_some())
+                .map_or((false, false), |f| (f.depth.is_some(), f.stencil.is_some()))
         }
     }
     pub fn require_draw(&self) -> Result<()> {
@@ -636,6 +640,34 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn packed_storage_does_not_enable_the_missing_aspect() {
+        let mut state = Bindings::default();
+        let packed = Arc::new(Mutex::new(Renderbuffer {
+            format: D24S8,
+            size: [16, 16],
+            plane: None,
+        }));
+        state.names.map.insert(
+            1,
+            Some(Frame {
+                depth: Some(packed.clone()),
+                ..Frame::default()
+            }),
+        );
+        state.draw = 1;
+        assert_eq!(state.aspects(), (true, false));
+        let f = state.frame_mut(DRAW).unwrap();
+        f.stencil = Some(packed);
+        assert_eq!(state.aspects(), (true, true));
+        state.frame_mut(DRAW).unwrap().depth = None;
+        assert_eq!(state.aspects(), (false, true));
+        state.draw = 0;
+        assert_eq!(state.aspects(), (false, false));
+        state.default_zs = true;
+        assert_eq!(state.aspects(), (true, true));
+    }
+
     #[test]
     fn framebuffers_are_local_attachments_are_shared_and_checked() {
         let c = Context::create(null::<c_void>().cast_mut());

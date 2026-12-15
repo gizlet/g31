@@ -94,9 +94,22 @@ impl Layout {
         }
     }
 }
+struct DepthBuffer {
+    api: &'static Api,
+    token: P,
+    initialized: bool,
+    size: [u32; 2],
+}
+impl Drop for DepthBuffer {
+    fn drop(&mut self) {
+        // SAFETY: the surface owns this core-issued, optional BO.
+        unsafe { (self.api.destroy)(self.token) }
+    }
+}
 pub(crate) struct Surface {
     pub(crate) config_id: i32,
     pub(crate) depth_stencil: bool,
+    depth: Option<DepthBuffer>,
     target: Target,
     pub(crate) size: [u32; 2],
     layout: Layout,
@@ -131,6 +144,7 @@ impl Surface {
         Ok(Self {
             config_id: 0,
             depth_stencil: false,
+            depth: None,
             target: Target::Offscreen(Storage { render: device, bo }, stride),
             size,
             layout: Layout {
@@ -166,6 +180,7 @@ impl Surface {
         Ok(Self {
             config_id: 0,
             depth_stencil: false,
+            depth: None,
             target: Target::Native(
                 Window {
                     native,
@@ -192,6 +207,7 @@ impl Surface {
         Ok(Self {
             config_id: 0,
             depth_stencil: false,
+            depth: None,
             size,
             layout: Layout::from_fourcc(format).ok_or(BAD_MATCH)?,
             target: Target::Wayland(chain),
@@ -255,6 +271,43 @@ impl Surface {
             (false, true) => b"XB24",
             (false, false) => b"AB24",
         };
+        // Depth belongs to the logical surface. Retain it across color
+        // buffers and reads until a resize or final destruction.
+        if self.depth_stencil {
+            if self.depth.as_ref().is_none_or(|d| d.size != self.size) {
+                let api = state::api()?;
+                let (_, len) = linear_size(self.size[0], self.size[1]).ok_or(BAD_ALLOC)?;
+                // SAFETY: the native image keeps its render token alive.
+                let token = unsafe { (api.create)(img.render, len) };
+                if token.is_null() {
+                    return Err(BAD_ALLOC);
+                }
+                self.depth = Some(DepthBuffer {
+                    api,
+                    token,
+                    initialized: false,
+                    size: self.size,
+                });
+            }
+            let d = self.depth.as_mut().ok_or(BAD_ALLOC)?;
+            // SAFETY: surface lock excludes simultaneous use and destruction.
+            let rc = unsafe {
+                ((*((gl.framebuffer)())).flush_depth)(
+                    img.render,
+                    img.storage,
+                    self.size[0],
+                    self.size[1],
+                    img.stride,
+                    u32::from_le_bytes(*format),
+                    d.token,
+                    d.initialized,
+                )
+            };
+            if rc == 0 {
+                d.initialized = true;
+            }
+            return self.check(rc);
+        }
         // SAFETY: exclusive ownership of this frame pins the device and BO.
         let rc = unsafe {
             (gl.flush)(

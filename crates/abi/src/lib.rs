@@ -19,6 +19,7 @@ pub const INTEROP: u64 = 512;
 pub const RASTER: u64 = 1024;
 pub const COMPUTE: u64 = 2048;
 pub const FRAMEBUFFER: u64 = 4096;
+pub const SURFACE_DEPTH: u64 = 8192;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -94,6 +95,7 @@ pub struct FrameApi {
     pub flush: extern "C" fn() -> i32,
     pub read: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, Handle),
     pub bind: extern "C" fn(u32, u32),
+    pub flush_depth: unsafe extern "C" fn(Handle, Handle, u32, u32, u32, u32, Handle, bool) -> i32,
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -184,7 +186,7 @@ mod tests {
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);
         assert_eq!(size_of::<GlApi>(), 104);
-        assert_eq!(size_of::<FrameApi>(), 40);
+        assert_eq!(size_of::<FrameApi>(), 48);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         for args in [

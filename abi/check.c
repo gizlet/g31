@@ -10,7 +10,7 @@ _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
 _Static_assert(sizeof(struct g31_image_desc) == 128, "image description");
 _Static_assert(sizeof(struct g31_plane) == 24, "plane size");
 _Static_assert(sizeof(struct g31_gl_api) == 104, "GL callbacks");
-_Static_assert(sizeof(struct g31_frame_api) == 40, "framebuffer callbacks");
+_Static_assert(sizeof(struct g31_frame_api) == 48, "framebuffer callbacks");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
 _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
