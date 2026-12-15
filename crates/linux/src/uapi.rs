@@ -101,3 +101,47 @@ pub const SYNC_EXPORT: Request<SyncHandle> = Request::new(RW, DRM, 0xc1);
 pub const SYNC_IMPORT: Request<SyncHandle> = Request::new(RW, DRM, 0xc2);
 pub const SYNC_WAIT: Request<SyncWait> = Request::new(RW, DRM, 0xc3);
 pub const FILE_INFO: Request<FileInfo> = Request::new(RW, b'>', 4);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    // Mirrored by tests/uapi.c against the pinned kernel declarations.
+    #[test]
+    fn linux_lp64_commands() {
+        assert_eq!(VERSION.0, 0xc0406400);
+        assert_eq!(GET_CAP.0, 0xc010640c);
+        assert_eq!(CLOSE.0, 0x40086409);
+        assert_eq!(PRIME_EXPORT.0, 0xc00c642d);
+        assert_eq!(PRIME_IMPORT.0, 0xc00c642e);
+        assert_eq!(SUBMIT.0, 0x40306440);
+        assert_eq!(WAIT_BO.0, 0x40106441);
+        assert_eq!(CREATE_BO.0, 0xc0186442);
+        assert_eq!(MMAP_BO.0, 0xc0106443);
+        assert_eq!(GET_PARAM.0, 0xc0106444);
+        assert_eq!(GET_BO_OFFSET.0, 0xc0106445);
+        assert_eq!(SYNC_BO.0, 0xc010644c);
+        assert_eq!(QUERY_BO.0, 0xc010644d);
+        assert_eq!(SYNC_CREATE.0, 0xc00864bf);
+        assert_eq!(SYNC_DESTROY.0, 0xc00864c0);
+        assert_eq!(SYNC_EXPORT.0, 0xc01864c1);
+        assert_eq!(SYNC_IMPORT.0, 0xc01864c2);
+        assert_eq!(SYNC_WAIT.0, 0xc02864c3);
+        assert_eq!(FILE_INFO.0, 0xc0383e04);
+        assert_eq!(DMA_BUF_SYNC.0, 0x40086200);
+        assert_eq!(align_of::<Submit>(), 8);
+        assert_eq!(offset_of!(Version, name_len), 16);
+        assert_eq!(offset_of!(Submit, in_syncs), 8);
+        assert_eq!(offset_of!(Submit, in_sync_count), 16);
+        assert_eq!(offset_of!(Submit, out_sync), 20);
+        assert_eq!(offset_of!(Submit, bo_handles), 24);
+        assert_eq!(offset_of!(Submit, bo_handle_count), 32);
+        assert_eq!(offset_of!(Submit, requirements), 36);
+        assert_eq!(offset_of!(Submit, jm_ctx_handle), 40);
+        assert_eq!(offset_of!(CreateBo, offset), 16);
+        assert_eq!(offset_of!(QueryBo, flags), 8);
+        assert_eq!(offset_of!(SyncHandle, point), 16);
+        assert_eq!(offset_of!(FileInfo, fences), 48);
+    }
+}
