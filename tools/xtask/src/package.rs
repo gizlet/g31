@@ -191,6 +191,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
+        ("crates/egl/tests/mrt.c", "egl-mrt.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -340,7 +341,7 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
-    for fixture in ["compute", "sampler", "msaa"] {
+    for fixture in ["compute", "sampler", "msaa", "mrt"] {
         let app = dir.join(fixture);
         let mut cc = Command::new("cc");
         cc.args([

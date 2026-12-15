@@ -87,8 +87,8 @@ replacement, border channel defaults, forced filter selection on a
 one-level black and white image, sRGB decoding and alpha. Core tests use the application's
 shader sources to check linking and recording without a render file.
 Hardware filtering and render-to-texture results still need a board.
-Current limits include one sampled 2D input per shader, one color target
-and 8-bit color readback. sRGB texture uploads do not
+Current limits include one sampled 2D input per shader and 8-bit color
+readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
 
@@ -116,8 +116,38 @@ stencil, and resolves to a second texture with a protected border. It
 checks that the first result is unchanged and samples the results in
 order with blending. The software reference and host descriptor checks
 cannot establish correct hardware sample positions, coverage, depth
-restoration or throughput. Multisample texture objects, per-sample
-shading, multiple draw buffers and alpha-to-one remain unsupported.
+restoration or throughput. Multisample texture objects and per-sample
+shading remain unsupported.
+
+## Multiple color outputs
+
+The diagnostic GL and GLES paths can route up to eight `vec4` fragment
+outputs to equal-sized RGBA8 render targets. A framebuffer owns its read
+selector and the mapping from shader locations to attachments. Desktop
+GL allows a permutation. ES requires a matching location or `GL_NONE`.
+Recorded [draws and clears](../crates/core/src/gl/vertex.rs) retain their
+component masks. Changing a permutation flushes the previous mapping
+before installing the next one. Readback uses only the selected image.
+A color blit broadcasts to all enabled draw images.
+
+The [compiler](../crates/compiler/src/glsl/graphics/emit.rs) emits one
+alpha test and a sequence of blend operations for the active outputs.
+The [Linux pass](../crates/linux/src/triangle/mrt.rs) submits each
+application triangle once, even for sparse outputs. Colors have independent
+stores and blend state. The pass shares one depth/stencil attachment and
+holds every destination until the last fence. A pass with no color writes
+uses a temporary plane for the tiler. The supported blend factors remain
+limited to the fixed equations in [RasterState](../crates/bifrost/src/raster.rs).
+Secondary blend sources, advanced blend equations and logical operations
+remain outside this path.
+
+The [PIPE-17 application](../crates/egl/tests/mrt.c) compares all eight
+images after masked writes, a stencil increment, sparse draws and a
+scissored broadcast. It also tests four-sample resolves, desktop
+alpha-to-one and indexed ES blend factors. Host tests compile the same
+shader strings and inspect captured commands. The llvmpipe run checks
+the application's pixel expectations independently. Native writeback,
+sample restoration and stencil behavior still need board readback.
 
 ## GLES compute
 
