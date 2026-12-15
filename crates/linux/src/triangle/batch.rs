@@ -288,7 +288,7 @@ impl Device {
         plan.depth = depth.map(DepthInfo::from);
         let mut textures: Vec<&Buffer> = Vec::new();
         textures
-            .try_reserve_exact(draws.len())
+            .try_reserve_exact(draws.len() * 2)
             .map_err(io::Error::other)?;
         for (i, record) in draws.iter().enumerate() {
             plan.states[i] = record.state;
@@ -297,11 +297,10 @@ impl Device {
                     return Err(invalid("foreign sampled texture"));
                 }
                 plan.textures[i] = Some(src.info);
-                if !textures
-                    .iter()
-                    .any(|other| other.handle() == src.buffer.handle())
-                {
-                    textures.push(&src.buffer);
+                for bo in std::iter::once(&src.buffer).chain(src.source.iter()) {
+                    if !textures.iter().any(|old| old.handle() == bo.handle()) {
+                        textures.push(bo);
+                    }
                 }
             }
         }
@@ -533,6 +532,56 @@ mod tests {
             assert!(check_overlap(bgra.as_flattened(), reverse, StoreOrder::Bgra).is_err());
             image[9 * 64 + 9] = INPUT.clear;
             assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_view_retains_separate_descriptor_and_plane_on_both_slots() {
+        use crate::triangle::raster::Plane;
+        let program = crate::triangle::sampled::program().unwrap();
+        let draws = crate::triangle::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let table = Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 4096,
+            gpu_va: 0x07000000,
+            ..map()[0]
+        };
+        let pixels = Mapping {
+            handle: 7,
+            generation: 7,
+            reservation: 7,
+            size: 4096,
+            gpu_va: 0x08000000,
+            ..map()[0]
+        };
+        let mut info = TextureInfo::probe(table);
+        info.plane = Some(Plane {
+            mapping: pixels,
+            offset: 128,
+            stride: 128,
+            format: g31_bifrost::texture::Format::Bgra8,
+        });
+        plan.textures.fill(Some(info));
+        let image = plan.encode(BASE, 0x809).unwrap();
+        let (s, vt, fs) = plan.graph(&image, map()).unwrap();
+        assert_eq!(s.check(&vt).unwrap().handles(), &[1, 3, 4, 6, 7]);
+        assert_eq!(s.check(&fs).unwrap().handles(), &[1, 2, 3, 4, 5, 6, 7]);
+        for m in [
+            map()[4],
+            table,
+            Mapping { file: 2, ..pixels },
+            Mapping {
+                size: 1151,
+                ..pixels
+            },
+        ] {
+            let mut bad = info;
+            bad.plane.as_mut().unwrap().mapping = m;
+            plan.textures[1] = Some(bad);
+            assert!(plan.graph(&image, map()).is_err());
         }
     }
 

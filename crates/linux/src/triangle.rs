@@ -186,7 +186,21 @@ fn batch_graph(
             let sampler = Address::new(bo, 32, 32);
             let level = Address::new(bo, 64, 16);
             let bytes = info.descriptor()?;
-            let pixels = Address::new(bo, sampled::PIXELS as u64, ptr(&bytes, 72) >> 32);
+            let (source, offset) = if let Some(plane) = info.plane {
+                let source = plane.mapping.bo();
+                if [a, b, c, d, e, bo].contains(&source)
+                    || depth.is_some_and(|z| z.mapping.bo() == source)
+                {
+                    return Err(invalid("texture feedback or aliased output"));
+                }
+                (
+                    space.insert(plane.mapping).map_err(io::Error::other)?,
+                    u64::from(plane.offset),
+                )
+            } else {
+                (bo, sampled::PIXELS as u64)
+            };
+            let pixels = Address::new(source, offset, ptr(&bytes, 72) >> 32);
             first.reference(tiler, texture, ptr(g, 352));
             first.reference(tiler, sampler, ptr(g, 360));
             second.indirect(arena, texture);
