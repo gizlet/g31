@@ -1,5 +1,5 @@
 //! Typed straight-line SSA for scalar compute on Bifrost v7. The kernel
-//! evaluates one expression per dispatch and stores exactly one 32-bit word.
+//! evaluates one expression and stores one 32-bit word per invocation.
 //! Floating-point and integer source types are never implicitly converted.
 #![forbid(unsafe_code)]
 pub mod glsl;
@@ -8,7 +8,7 @@ pub mod spirv;
 
 pub use g31_bifrost::COMPUTE_BYTES;
 use g31_bifrost::{
-    encode_scalar_compute,
+    Dispatch1D, encode_scalar_compute,
     isa::{self, Alu},
 };
 use std::{collections::HashMap, fmt};
@@ -51,6 +51,8 @@ pub enum Type {
 /// A literal stores raw bits, including NaN payloads and signed zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Expr {
+    /// Hardware global invocation index, only in an indexed kernel.
+    GlobalInvocationX,
     Input(Type, u8),
     Literal(Type, u32),
     IAdd(usize, usize),
@@ -67,7 +69,7 @@ impl Expr {
         use Expr::*;
         match self {
             Input(t, _) | Literal(t, _) => t,
-            IAdd(..) | ISub(..) | IMul(..) => Type::U32,
+            GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) => Type::U32,
             FAdd(..) | FSub(..) | FMul(..) | Fma(..) => Type::F32,
         }
     }
@@ -76,7 +78,7 @@ impl Expr {
         use Expr::*;
         let mut src = [0; 3];
         let n = match self {
-            Input(..) | Literal(..) => 0,
+            GlobalInvocationX | Input(..) | Literal(..) => 0,
             IAdd(a, b) | ISub(a, b) | IMul(a, b) | FAdd(a, b) | FSub(a, b) | FMul(a, b) => {
                 src[..2].copy_from_slice(&[a, b]);
                 2
@@ -92,7 +94,7 @@ impl Expr {
     fn remap(self, map: &[usize]) -> Self {
         use Expr::*;
         match self {
-            Input(..) | Literal(..) => self,
+            GlobalInvocationX | Input(..) | Literal(..) => self,
             IAdd(a, b) => IAdd(map[a], map[b]),
             ISub(a, b) => ISub(map[a], map[b]),
             IMul(a, b) => IMul(map[a], map[b]),
@@ -139,6 +141,7 @@ pub struct ScalarKernel {
     code: Vec<u8>,
     stats: Stats,
     literals: [u32; isa::MAX_INPUT_WORDS as usize],
+    indexed: bool,
 }
 
 impl ScalarKernel {
@@ -148,6 +151,10 @@ impl ScalarKernel {
     }
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    pub fn indexed(&self) -> bool {
+        self.indexed
     }
 
     /// The first eight uniform bytes at offset 320 are the output GPU VA.
@@ -160,12 +167,51 @@ impl ScalarKernel {
         dst_gpu: u64,
         inputs: &[u32],
     ) -> Result<[u8; COMPUTE_BYTES], Error> {
-        if inputs.len() != usize::from(self.stats.input_words) {
+        self.record(job_gpu, code_gpu, dst_gpu, inputs, None)
+    }
+
+    /// One JS1 descriptor. The same executable runs on every invocation.
+    pub fn job_1d(
+        &self,
+        job_gpu: u64,
+        code_gpu: u64,
+        dst_gpu: u64,
+        inputs: &[u32],
+        groups_x: u32,
+        local_size_x: u32,
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        self.record(
+            job_gpu,
+            code_gpu,
+            dst_gpu,
+            inputs,
+            Some(Dispatch1D::new(groups_x, local_size_x)?),
+        )
+    }
+
+    fn record(
+        &self,
+        job_gpu: u64,
+        code_gpu: u64,
+        dst_gpu: u64,
+        inputs: &[u32],
+        grid: Option<Dispatch1D>,
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        if self.indexed != grid.is_some() || inputs.len() != usize::from(self.stats.input_words) {
             return Err(Error::InputLayout);
         }
         let mut words = self.literals;
         words[..inputs.len()].copy_from_slice(inputs);
         let len = inputs.len() + usize::from(self.stats.literal_words);
+        if let Some(dispatch) = grid {
+            return Ok(dispatch.encode(
+                job_gpu,
+                code_gpu,
+                self.code.len() as u64,
+                dst_gpu,
+                &words[..len],
+            )?);
+        }
         Ok(encode_scalar_compute(
             job_gpu,
             code_gpu,
@@ -185,6 +231,16 @@ fn reserve<T>(len: usize) -> Result<Vec<T>, Error> {
 /// Validate SSA type consistency and dominance before eliminating dead
 /// expressions. No AST recursion. The only side effect is the terminal STORE.
 pub fn compile(source: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
+    lower(source, output, false)
+}
+
+/// Write one word to out.value[gl_GlobalInvocationID.x]. The index is
+/// implicit in the store, even if the expression is a broadcast constant.
+pub fn compile_indexed(source: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
+    lower(source, output, true)
+}
+
+fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Error> {
     if source.len() > MAX_NODES {
         return Err(Error::TooManyNodes);
     }
@@ -198,6 +254,9 @@ pub fn compile(source: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
     seen.try_reserve(source.len())
         .map_err(|_| Error::OutOfMemory)?;
     for (i, &expr) in source.iter().enumerate() {
+        if !indexed && expr == Expr::GlobalInvocationX {
+            return Err(Error::InputLayout);
+        }
         if let Expr::Input(ty, slot) = expr {
             let t = inputs
                 .get_mut(usize::from(slot))
@@ -221,10 +280,10 @@ pub fn compile(source: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
         });
         map.push(canonical);
     }
-    emit(&nodes, map[output])
+    emit(&nodes, map[output], indexed)
 }
 
-fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
+fn emit(nodes: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Error> {
     let mut live = reserve(nodes.len())?;
     live.resize(nodes.len(), 0usize);
     live[output] = 1;
@@ -242,7 +301,8 @@ fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
     }
     let mut registers = reserve(nodes.len())?;
     registers.resize(nodes.len(), 0u8);
-    let mut code = reserve((nodes.len() + 1) * 16 + isa::PREFETCH_PADDING)?;
+    let suffix = if indexed { 5 } else { 1 };
+    let mut code = reserve((nodes.len() + suffix) * 16 + isa::PREFETCH_PADDING)?;
     let mut constants = [0; isa::MAX_INPUT_WORDS as usize];
     let mut next_uniform = inputs;
     let mut occupied = 0u16;
@@ -259,6 +319,7 @@ fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
         peak = peak.max(occupied.count_ones() as u8);
         let r = |index: usize| registers[index];
         let op = match expr {
+            Expr::GlobalInvocationX => Alu::GlobalInvocationX,
             Expr::Input(_, slot) => Alu::Uniform(slot),
             Expr::Literal(_, bits) => {
                 let slot = next_uniform;
@@ -276,7 +337,7 @@ fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
             Expr::FMul(a, b) => Alu::FMul(r(a), r(b)),
             Expr::Fma(a, b, c) => Alu::Fma(r(a), r(b), r(c)),
         };
-        code.extend_from_slice(&isa::alu(dst, op, i == output)?);
+        code.extend_from_slice(&isa::alu(dst, op, i == output && !indexed)?);
         // Do not overlap a three-read FMA's last read and its write.
         for source in expr.sources() {
             live[source] -= 1;
@@ -286,7 +347,12 @@ fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
         }
         registers[i] = dst;
     }
-    code.extend_from_slice(&isa::store_and_end(registers[output])?);
+    if indexed {
+        peak = peak.max(2);
+        code.extend_from_slice(isa::indexed_store_and_end(registers[output])?.as_flattened());
+    } else {
+        code.extend_from_slice(&isa::store_and_end(registers[output])?);
+    }
     let stats = Stats {
         clauses: code.len() / 16,
         peak_registers: peak,
@@ -299,6 +365,7 @@ fn emit(nodes: &[Expr], output: usize) -> Result<ScalarKernel, Error> {
         code,
         stats,
         literals: constants,
+        indexed,
     })
 }
 
@@ -316,4 +383,157 @@ pub fn probe_kernel() -> Result<ScalarKernel, Error> {
         ],
         4,
     )
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::{Expr::*, Type::*, *};
+    const JOB: u64 = 0x0200_0000;
+    const CODE: u64 = 0x0300_0000;
+    const BASE: u64 = 0xffff_0000;
+
+    fn word(b: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap())
+    }
+
+    // Test-only decoder of the MOV/IMUL/IADD/ISUB and STORE fields.
+    // Feed the physical r60 preload, then return the effective GPU address
+    // and raw staging value without performing any store on the host.
+    fn decode(kernel: &ScalarKernel, job: &[u8; COMPUTE_BYTES], id: u32) -> (u64, u32) {
+        let preload = word(job, 240);
+        assert_eq!(preload & 0x7fff, 1 << 12);
+        let mut reg = [None; 64];
+        reg[60] = Some(id);
+        let end = 16 * kernel.stats.clauses;
+        assert_eq!(&kernel.code()[end..], &[0; 112]);
+        for (i, packet) in kernel.code()[..end].as_chunks::<16>().0.iter().enumerate() {
+            let [a, b, c, d] = std::array::from_fn(|i| word(packet, 4 * i));
+            assert_eq!(a & 0xf8, 0x48);
+            let ctrl = b >> 7 & 15;
+            let r1 = b >> 1 & 63;
+            let mode = if ctrl == 0 { r1 >> 2 } else { ctrl };
+            let read = |sel: u32| match sel & 7 {
+                0 => {
+                    let low = a >> 28 | ((b & 1) << 4);
+                    let high = if ctrl == 0 { (r1 & 1) << 5 } else { 0 };
+                    reg[(low | high) as usize].unwrap()
+                }
+                1 => {
+                    assert_ne!(ctrl, 0);
+                    reg[r1 as usize].unwrap()
+                }
+                s @ (4 | 5) => {
+                    let pair = (a >> 8 & 255) - 128;
+                    assert!(pair < preload >> 15);
+                    word(job, 320 + 8 * pair as usize + 4 * (s - 4) as usize)
+                }
+                _ => panic!("unexpected register selector"),
+            };
+            let fma = (b >> 11) | ((c & 3) << 21);
+            let add = ((c >> 2) & 0x1ffff) | ((a & 7) << 17);
+            if i + 1 == kernel.stats.clauses {
+                assert_eq!((fma, add, mode), (0x701963, 0x62c68, 8));
+                assert_eq!(d & !(63 << 5), 6 << 22);
+                let address = u64::from(read(add)) | (u64::from(read(add >> 3)) << 32);
+                return (address, reg[(d >> 5 & 63) as usize].unwrap());
+            }
+            assert_eq!(
+                d,
+                if i + 2 == kernel.stats.clauses {
+                    0x30000808
+                } else {
+                    8
+                }
+            );
+            let value = match (mode, fma & !7, add & !63) {
+                (9, 0x701968, _) => read(fma),
+                (9, 0x73c0c8, _) => (u64::from(read(fma)) * u64::from(read(fma >> 3))) as u32,
+                (13, _, 0xbc600) => read(add).wrapping_add(read(add >> 3)),
+                (13, _, 0xbd600) => read(add).wrapping_sub(read(add >> 3)),
+                _ => panic!("unexpected instruction {mode} {fma:x} {add:x}"),
+            };
+            reg[(a >> 16 & 63) as usize] = Some(value);
+        }
+        panic!("missing indexed store")
+    }
+
+    #[test]
+    fn index_is_an_ssa_operand_and_the_address_not_a_uniform() {
+        let k = compile_indexed(
+            &[
+                GlobalInvocationX,
+                Input(U32, 0),
+                IMul(0, 1),
+                Literal(U32, 29),
+                IAdd(2, 3),
+                GlobalInvocationX,
+                ISub(4, 5),
+            ],
+            6,
+        )
+        .unwrap();
+        assert!(k.indexed());
+        assert_eq!(
+            (k.stats.input_words, k.stats.literal_words, k.stats.clauses),
+            (1, 1, 11)
+        );
+        let m = 0xffff_fff3;
+        let g = k.job_1d(JOB, CODE, BASE, &[m], 19, 37).unwrap();
+        assert_eq!((word(&g, 328), word(&g, 332)), (m, 29));
+        for i in [0, 1, 35, 36, 37, 38, 63, 64, 19 * 37 - 1] {
+            let (at, value) = decode(&k, &g, i);
+            assert_eq!(at, BASE + 4 * u64::from(i));
+            assert_eq!(value, i.wrapping_mul(m).wrapping_add(29).wrapping_sub(i));
+        }
+        let count = 65535u32 * 64;
+        let g = k
+            .job_1d(
+                JOB,
+                CODE,
+                (1u64 << 32) - 4 * u64::from(count),
+                &[m],
+                65535,
+                64,
+            )
+            .unwrap();
+        assert_eq!(decode(&k, &g, count - 1).0, 0xffff_fffc);
+    }
+
+    #[test]
+    fn broadcast_and_identity_do_not_change_the_declared_push_layout() {
+        let identity = compile_indexed(&[GlobalInvocationX], 0).unwrap();
+        let g = identity.job_1d(JOB, CODE, BASE, &[], 3, 5).unwrap();
+        assert_eq!(identity.stats.peak_registers, 2);
+        assert_eq!(word(&g, 240), 0x9000);
+        assert_eq!(decode(&identity, &g, 14), (BASE + 56, 14));
+        let float = compile_indexed(&[Input(F32, 61)], 0).unwrap();
+        let raw = 0x8000_0000;
+        let g = float.job_1d(JOB, CODE, BASE, &[raw; 62], 7, 9).unwrap();
+        assert_eq!(word(&g, 240), (32 << 15) | (1 << 12));
+        assert_eq!(decode(&float, &g, 62), (BASE + 248, raw));
+        assert!(float.job_1d(JOB, CODE, BASE, &[raw; 61], 1, 1).is_err());
+    }
+
+    #[test]
+    fn scalar_and_indexed_kernel_contracts_cannot_be_interchanged() {
+        assert_eq!(
+            compile(&[GlobalInvocationX], 0).unwrap_err(),
+            Error::InputLayout
+        );
+        assert_eq!(
+            compile(&[GlobalInvocationX, Literal(U32, 1)], 1).unwrap_err(),
+            Error::InputLayout
+        );
+        assert_eq!(
+            compile_indexed(&[GlobalInvocationX, Literal(F32, 0), FAdd(0, 1)], 2).unwrap_err(),
+            Error::TypeMismatch { node: 2 }
+        );
+        let k = compile_indexed(&[GlobalInvocationX], 0).unwrap();
+        assert!(k.job(JOB, CODE, BASE, &[]).is_err());
+        assert!(k.job_1d(JOB, CODE, BASE, &[], 1, 0).is_err());
+        assert!(k.job_1d(JOB, CODE, BASE, &[], 65535, 64).is_err());
+        let s = probe_kernel().unwrap();
+        assert!(!s.indexed());
+        assert!(s.job_1d(JOB, CODE, BASE, &[1, 2, 3], 1, 1).is_err());
+    }
 }
