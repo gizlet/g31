@@ -77,8 +77,37 @@ impl Ticket {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitMode {
+    Any,
+    All,
+}
+
+/// A binary semaphore has at most one unconsumed submitted producer.
+/// Reserving a wait is atomic with the enclosing submit. A subsequent signal
+/// must not execute until the consumer has finished using the old payload.
+#[derive(Clone)]
+pub struct Binary {
+    owner: Weak<Shared>,
+    slot: Arc<Mutex<Payload>>,
+}
+
+enum Payload {
+    Idle,
+    Signal(Ticket),
+    Wait(Ticket),
+}
+
+impl Binary {
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.slot, &other.slot)
+    }
+}
+
 #[derive(Default)]
 pub struct Submit {
+    pub binary_waits: Vec<Binary>,
+    pub binary_signals: Vec<Binary>,
     pub queue: u32,
     pub waits: Vec<Point>,
     pub signals: Vec<Point>,
@@ -88,6 +117,44 @@ pub struct Submit {
 }
 
 impl Submit {
+    // Both methods run with the owning device state locked. No slot is
+    // mutated until every validation and budget check has succeeded.
+    fn binary_dependencies(&mut self, owner: &Weak<Shared>) -> Result<(), Error> {
+        for (index, sem) in self.binary_waits.iter().enumerate() {
+            if !sem.owner.ptr_eq(owner) || self.binary_waits[..index].iter().any(|s| s.same(sem)) {
+                return Err(Error::InvalidSync);
+            }
+            let slot = sem.slot.lock().unwrap();
+            let Payload::Signal(producer) = &*slot else {
+                return Err(Error::InvalidSync);
+            };
+            self.after.push(producer.clone());
+        }
+        for (index, sem) in self.binary_signals.iter().enumerate() {
+            if !sem.owner.ptr_eq(owner) || self.binary_signals[..index].iter().any(|s| s.same(sem))
+            {
+                return Err(Error::InvalidSync);
+            }
+            match &*sem.slot.lock().unwrap() {
+                Payload::Wait(consumer) => self.after.push(consumer.clone()),
+                Payload::Signal(_) if !self.binary_waits.iter().any(|w| w.same(sem)) => {
+                    return Err(Error::InvalidSync);
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_binary(&self, ticket: &Ticket) {
+        for sem in &self.binary_waits {
+            *sem.slot.lock().unwrap() = Payload::Wait(ticket.clone());
+        }
+        for sem in &self.binary_signals {
+            *sem.slot.lock().unwrap() = Payload::Signal(ticket.clone());
+        }
+    }
+
     fn ready(&self) -> bool {
         self.waits.iter().all(|p| p.timeline.value() >= p.value)
             && self.after.iter().all(|t| t.status() == Some(Ok(())))
@@ -305,6 +372,42 @@ impl Device {
         }
     }
 
+    pub fn binary(&self) -> Binary {
+        Binary {
+            owner: Arc::downgrade(&self.shared),
+            slot: Arc::new(Mutex::new(Payload::Idle)),
+        }
+    }
+
+    /// Host-side wait for completed values. A successful query has acquire
+    /// semantics. Timing out neither consumes nor discards a pending signal.
+    pub fn wait(&self, points: &[Point], mode: WaitMode, timeout: Duration) -> Result<(), Error> {
+        let owner = Arc::downgrade(&self.shared);
+        if points.is_empty() || points.iter().any(|p| !p.timeline.owner.ptr_eq(&owner)) {
+            return Err(Error::InvalidSync);
+        }
+        let satisfied = || {
+            let mut ready = points.iter().map(|p| p.timeline.value() >= p.value);
+            match mode {
+                WaitMode::Any => ready.any(|v| v),
+                WaitMode::All => ready.all(|v| v),
+            }
+        };
+        let state = self.shared.state.lock().unwrap();
+        let (state, _) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, timeout, |s| s.stop.is_none() && !satisfied())
+            .unwrap();
+        if let Some(error) = state.stop {
+            Err(error)
+        } else if satisfied() {
+            Ok(())
+        } else {
+            Err(Error::Timeout)
+        }
+    }
+
     pub fn host_signal(&self, signal: Point) -> Result<(), Error> {
         let state = self.shared.state.lock().unwrap();
         if let Some(error) = state.stop {
@@ -351,6 +454,7 @@ impl Device {
         {
             return Err(Error::InvalidSync);
         }
+        submit.binary_dependencies(&owner)?;
         for (i, signal) in submit.signals.iter().enumerate() {
             let sem = &signal.timeline;
             if signal.value <= sem.value()
@@ -383,6 +487,7 @@ impl Device {
             owner,
             result: Arc::new(Outcome::default()),
         };
+        submit.reserve_binary(&ticket);
         state.jobs.push_back(Job {
             submit,
             ticket: ticket.clone(),

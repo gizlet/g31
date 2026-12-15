@@ -144,3 +144,23 @@ fn mem_16_code_range_checks_start_end_and_pc_limits() {
         Err(Error::InvalidRange)
     );
 }
+
+#[test]
+fn data_mapping_must_fit_the_render_address_space() {
+    let mut space = AddressSpace::new(4);
+    for gpu_va in [0, (32 << 20) - 1, (1 << 32) - 4095, u64::MAX] {
+        assert_eq!(
+            space.insert(Mapping {
+                gpu_va,
+                ..mapping(1)
+            }),
+            Err(Error::InvalidRange)
+        );
+    }
+    space
+        .insert(Mapping {
+            gpu_va: (1 << 32) - 4096,
+            ..mapping(1)
+        })
+        .unwrap();
+}

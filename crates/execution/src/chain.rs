@@ -108,7 +108,7 @@ impl AddressSpace {
             return Err(Error::ForeignFile);
         }
         let end = gpu_va.checked_add(size).ok_or(Error::InvalidRange)?;
-        if gpu_va == 0 || size == 0 || handle == 0 {
+        if gpu_va < 32 << 20 || end > 1 << 32 || size == 0 || handle == 0 {
             return Err(Error::InvalidRange);
         }
         if self.objects.get(&handle) == Some(&mapping) {

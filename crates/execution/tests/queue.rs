@@ -235,3 +235,89 @@ fn repeated_registration_and_signal_has_no_lost_wakeup() {
     }
     assert_eq!(dev.stats().pending, 0);
 }
+
+#[test]
+fn binary_submission_reservation_rolls_back_and_can_only_be_consumed_once() {
+    let dev = Device::new(1, 1).unwrap();
+    let blocked = dev.timeline(0);
+    let binary = dev.binary();
+    let wait = || Submit {
+        queue: 1,
+        binary_waits: vec![binary.clone()],
+        ..Submit::default()
+    };
+    let signal = || Submit {
+        binary_signals: vec![binary.clone()],
+        ..Submit::default()
+    };
+    assert!(matches!(dev.sync(wait()), Err(Error::InvalidSync)));
+    let producer = dev
+        .sync(Submit {
+            waits: vec![blocked.at(1)],
+            ..signal()
+        })
+        .unwrap();
+    assert!(matches!(dev.sync(signal()), Err(Error::InvalidSync)));
+    assert!(matches!(dev.sync(wait()), Err(Error::BudgetExceeded)));
+    dev.host_signal(blocked.at(1)).unwrap();
+    producer.wait(LIMIT).unwrap();
+    assert!(matches!(
+        dev.sync(Submit {
+            binary_waits: vec![binary.clone(), binary.clone()],
+            ..Submit::default()
+        }),
+        Err(Error::InvalidSync)
+    ));
+    dev.sync(wait()).unwrap().wait(LIMIT).unwrap();
+    assert!(matches!(dev.sync(wait()), Err(Error::InvalidSync)));
+    dev.sync(signal()).unwrap().wait(LIMIT).unwrap();
+    dev.sync(wait()).unwrap().wait(LIMIT).unwrap();
+}
+
+#[test]
+fn presentation_consumption_precedes_binary_signal_reuse() {
+    let dev = Device::new(6, 2).unwrap();
+    let release_image = dev.timeline(0);
+    let binary = dev.binary();
+    let signal = || Submit {
+        binary_signals: vec![binary.clone()],
+        ..Submit::default()
+    };
+    dev.sync(signal()).unwrap();
+    let present = dev
+        .sync(Submit {
+            binary_waits: vec![binary.clone()],
+            ..waiting(1, &release_image, 1)
+        })
+        .unwrap();
+    let reuse = dev.sync(signal()).unwrap();
+    assert_eq!(reuse.wait(Duration::ZERO), Err(Error::Timeout));
+    dev.host_signal(release_image.at(1)).unwrap();
+    reuse.wait(LIMIT).unwrap();
+    assert_eq!(present.status(), Some(Ok(())));
+}
+
+#[test]
+fn host_timeline_wait_any_all_loss_and_64_bit_thresholds() {
+    use g31_execution::WaitMode::{All, Any};
+    let dev = Device::new(1, 1).unwrap();
+    let a = dev.timeline(u64::from(u32::MAX));
+    let b = dev.timeline(0);
+    let points = [a.at(1 << 32), b.at(u64::MAX)];
+    assert_eq!(dev.wait(&points, Any, Duration::ZERO), Err(Error::Timeout));
+    dev.host_signal(a.at(1 << 32)).unwrap();
+    dev.wait(&points, Any, Duration::ZERO).unwrap();
+    assert_eq!(dev.wait(&points, All, Duration::ZERO), Err(Error::Timeout));
+    dev.sync(Submit {
+        signals: vec![b.at(u64::MAX)],
+        ..Submit::default()
+    })
+    .unwrap();
+    dev.wait(&points, All, LIMIT).unwrap();
+    assert_eq!(dev.wait(&[], Any, LIMIT), Err(Error::InvalidSync));
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| dev.wait(&[a.at(u64::MAX)], All, LIMIT));
+        dev.lose();
+        assert_eq!(waiter.join().unwrap(), Err(Error::DeviceLost));
+    });
+}
