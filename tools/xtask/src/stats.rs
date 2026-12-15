@@ -2,6 +2,13 @@
 //! round. Within each selected round we resample contiguous *input windows*
 //! in both arms together. Differing frame counts are expected. No part of
 //! this command edits a baseline, submits hardware work or issues a release.
+//!
+//! Use `cargo xtask analyze --input experiment.json`. See tests::synthetic
+//! for the JSON schema. A window contains the work counted off the VSync
+//! limit and its matching visible reference checkpoint. Its frames are in
+//! presentation order. The unwrapped KMS target of each subsequent frame
+//! is the previous actual flip plus the configured number of panel periods.
+//! Supply the same input timeline in A and B, even if their frame rates differ.
 
 use crate::build;
 use anyhow::{Result, ensure};
@@ -307,7 +314,7 @@ impl Random {
 fn median(v: &mut [f64]) -> f64 {
     v.sort_unstable_by(f64::total_cmp);
     let i = v.len() / 2;
-    (v[(v.len() - 1) / 2] + v[i]) * 0.5
+    v[(v.len() - 1) / 2].midpoint(v[i])
 }
 fn p99(values: &mut [u64]) -> u64 {
     let rank = values.len() - values.len() / 100;
@@ -330,9 +337,9 @@ struct Metrics {
     missed: f64,
 }
 
-fn metrics(windows: &[Window], positions: &[usize], throughput: bool) -> Metrics {
+fn metrics(windows: &[Window], positions: &[usize], plan: &Plan) -> Metrics {
     let mut work = vec![];
-    let mut missed = 0;
+    let mut missed = 0u128;
     let mut ns = 0.0;
     let mut units = 0.0;
     for &i in positions {
@@ -341,30 +348,34 @@ fn metrics(windows: &[Window], positions: &[usize], throughput: bool) -> Metrics
         units += window.units as f64;
         for f in &window.frames {
             work.push(f.work_ns);
-            if f.flip_sequence > f.target_sequence {
-                missed += 1usize;
-            }
+            missed += u128::from(f.missed(plan));
         }
     }
     Metrics {
-        primary: if throughput {
+        primary: if plan.throughput {
             units * 1e9 / ns
         } else {
             ns / units
         },
-        missed: missed as f64 / work.len() as f64,
+        missed: missed as f64 / (missed as f64 + work.len() as f64),
         tail: p99(&mut work),
     }
 }
 
-fn delta(pair: &Pair, positions: &[usize], throughput: bool) -> [f64; 3] {
-    let a = metrics(&pair.a, positions, throughput);
-    let b = metrics(&pair.b, positions, throughput);
+fn delta(pair: &Pair, positions: &[usize], plan: &Plan) -> [f64; 3] {
+    let a = metrics(&pair.a, positions, plan);
+    let b = metrics(&pair.b, positions, plan);
     [
-        (b.primary - a.primary) / a.primary * if throughput { -1. } else { 1. },
+        (b.primary - a.primary) / a.primary * if plan.throughput { -1. } else { 1. },
         (i128::from(b.tail) - i128::from(a.tail)) as f64,
         b.missed - a.missed,
     ]
+}
+
+impl Frame {
+    fn missed(&self, plan: &Plan) -> u64 {
+        (self.flip_sequence - self.target_sequence).div_ceil(u64::from(plan.target_periods))
+    }
 }
 
 fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
@@ -391,7 +402,8 @@ fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
             );
             if let Some(prev) = last {
                 ensure!(
-                    f.target_sequence > prev.target_sequence
+                    prev.flip_sequence.checked_add(u64::from(p.target_periods))
+                        == Some(f.target_sequence)
                         && f.flip_sequence > prev.flip_sequence
                         && f.flip_ns > prev.flip_ns
                         && f.frame_id >= prev.frame_id,
@@ -399,6 +411,7 @@ fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
                 );
                 repeats += u64::from(prev.frame_id == f.frame_id);
             }
+            let repeated = last.is_some_and(|prev| prev.frame_id == f.frame_id);
             last = Some(f);
             inputs[f.phase].push(f.flip_ns - f.input_ns);
             peak = peak.max(f.peak_bytes);
@@ -407,11 +420,13 @@ fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
             if f.work_ns > period {
                 over += 1;
             }
-            if f.flip_sequence > f.target_sequence {
-                missed += 1;
-                stall += 1;
-                longest = longest.max(stall).max(f.flip_sequence - f.target_sequence);
-            } else {
+            missed += f.missed(p);
+            stall += f.flip_sequence - f.target_sequence;
+            if repeated {
+                stall += u64::from(p.target_periods);
+            }
+            longest = longest.max(stall);
+            if !repeated {
                 stall = 0;
             }
         }
@@ -427,9 +442,15 @@ fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
         .map(|(i, x)| (i, *x))
         .unwrap();
     let tail = p99(&mut work);
-    let misses = missed as f64 / work.len() as f64;
+    let exposure = u128::from(missed) + work.len() as u128;
+    let misses = missed as f64 / exposure as f64;
     let over_ratio = over as f64 / work.len() as f64;
     let phase: Vec<_> = inputs.iter_mut().map(|v| p99(v)).collect();
+    let phase_counts: Vec<_> = inputs.iter().map(Vec::len).collect();
+    let phase_periods: Vec<_> = phase
+        .iter()
+        .map(|n| n.div_ceil(period / u64::from(p.target_periods)))
+        .collect();
     let ok = phase
         .iter()
         .zip(&p.max_input_by_phase_ns)
@@ -443,8 +464,8 @@ fn guards(windows: &[Window], p: &Plan, period: u64) -> Result<Value> {
         && inflight <= p.max_inflight;
     Ok(
         json!({"ok":ok, "p99_ns":tail,"nearest_rank":work.len()-work.len()/100,"worst_ns":worst,"worst_index":position,
-        "frames":work.len(),"missed":missed,"missed_ratio":misses,"over_budget_ratio":over_ratio,
-        "longest_stall_periods":longest,"repeats":repeats,"peak_bytes":peak,"inflight":inflight,"phase_p99_ns":phase}),
+        "frames":work.len(),"target_slots":exposure.to_string(),"missed":missed,"missed_ratio":misses,"over_budget_ratio":over_ratio,
+        "longest_stall_periods":longest,"repeats":repeats,"peak_bytes":peak,"inflight":inflight,"phase_p99_ns":phase, "phase_counts":phase_counts,"phase_p99_periods":phase_periods}),
     )
 }
 
@@ -496,7 +517,7 @@ fn analyze(series: &Series, p: &Plan, period: u64, rng: &mut Random) -> Result<A
             .all(|(a, b)| a.image_sha256 == b.image_sha256);
         failure |= !identical || b["ok"] != true;
         no_misses &= a["missed"] == 0 && b["missed"] == 0;
-        let diff = delta(pair, &(0..pair.a.len()).collect::<Vec<_>>(), p.throughput);
+        let diff = delta(pair, &(0..pair.a.len()).collect::<Vec<_>>(), p);
         primary.push(diff[0]);
         rounds.push(
             json!({"round":pair.id,"order":pair.order,"a":a,"b":b,"same_images":identical,
@@ -535,7 +556,7 @@ fn analyze(series: &Series, p: &Plan, period: u64, rng: &mut Random) -> Result<A
             for _ in &series.rounds {
                 let pair = &series.rounds[rng.index(series.rounds.len())];
                 let positions = blocks(pair.a.len(), length, rng);
-                let diff = delta(pair, &positions, p.throughput);
+                let diff = delta(pair, &positions, p);
                 for (values, x) in sampled.iter_mut().zip(diff) {
                     values.push(x);
                 }

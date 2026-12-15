@@ -148,3 +148,17 @@ fn reject_misaligned_or_missing_evidence_and_zero_control_points() {
     data.experiment.rounds[0].b[0].frames.clear();
     assert!(compute(&data).is_err());
 }
+
+#[test]
+fn one_late_flip_can_miss_multiple_refresh_slots() {
+    let mut data = sample();
+    let b = &mut data.experiment.rounds[0].b;
+    let last = b.last_mut().unwrap().frames.last_mut().unwrap();
+    last.flip_sequence += 4;
+    last.flip_ns += 400;
+    let result = guards(b, &data.plan, 100).unwrap();
+    assert_eq!(result["missed"], 4);
+    assert_eq!(result["missed_ratio"], 4.0 / 104.0);
+    assert_eq!(result["longest_stall_periods"], 4);
+    assert_eq!(result["ok"], false);
+}
