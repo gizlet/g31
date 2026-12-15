@@ -297,3 +297,42 @@ impl Triangle {
         })
     }
 }
+
+/// Join independently initialized draw records into a single JS1 chain.
+/// Vertex jobs use independent storage. Each tiler waits for that draw's
+/// vertex and for the preceding tiler, preserving order in one polygon list.
+/// Emit only the first record's fragment image after the complete JS1 chain.
+pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<(), Error> {
+    let count = records.len();
+    if count == 0 || count > usize::from(u16::MAX) / 2 {
+        return Err(Error::InvalidJob);
+    }
+    end(base, (count * GEOMETRY_BYTES) as u64, 64)?;
+    let context = base + CONTEXT as u64;
+    for (i, b) in records.iter_mut().enumerate() {
+        let previous = (i as u32) * 2;
+        word(
+            b,
+            16,
+            ((previous + 1) << 16) | ((JobType::Vertex as u32) << 1) | 1,
+        );
+        word(
+            b,
+            TILER_JOB + 16,
+            ((previous + 2) << 16) | ((JobType::Tiler as u32) << 1) | 1,
+        );
+        word(b, TILER_JOB + 20, (previous << 16) | (previous + 1));
+        let next = if i + 1 == count {
+            0
+        } else {
+            base + ((i + 1) * GEOMETRY_BYTES) as u64
+        };
+        double(b, TILER_JOB + 24, next);
+        double(b, TILER_JOB + 72, context);
+        if i > 0 {
+            // Only the first record owns this pass's mutable context.
+            b[CONTEXT..VS_PUSH].fill(0);
+        }
+    }
+    Ok(())
+}

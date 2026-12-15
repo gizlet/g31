@@ -1,5 +1,6 @@
 //! A linked vertex/tiler submission and a separate dependent fragment
 //! submission. A draw instance owns all writable state including its heap.
+pub(super) mod batch;
 pub(super) mod input;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
@@ -24,27 +25,38 @@ fn ptr(bytes: &[u8], offset: usize) -> u64 {
 }
 
 fn graph(
-    [geom, frag, code, heap, dst]: [Mapping; 5],
+    mappings: [Mapping; 5],
     image: &triangle::Jobs<impl AsRef<[u8]>>,
     output_bytes: u64,
     program: Option<&Program>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
-    let g = &image.geometry;
-    let f = &image.fragment;
-    let v = JobHeader::decode(g).map_err(io::Error::other)?;
-    let t = JobHeader::decode(&g[TILER_JOB..]).map_err(io::Error::other)?;
+    let data = Record {
+        geometry: &image.geometry,
+        program,
+        code_offset: 0,
+        code_bytes: image.code.as_ref().len() as u64,
+    };
+    batch_graph(mappings, &[data], &image.fragment, output_bytes)
+}
+
+struct Record<'a> {
+    geometry: &'a [u8; GEOMETRY_BYTES],
+    program: Option<&'a Program>,
+    code_offset: u64,
+    code_bytes: u64,
+}
+
+fn batch_graph(
+    [geom, frag, code, heap, dst]: [Mapping; 5],
+    records: &[Record<'_>],
+    f: &[u8; CLEAR_BYTES],
+    output_bytes: u64,
+) -> io::Result<(AddressSpace, Chain, Chain)> {
+    if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
+        return Err(invalid("triangle count out of range"));
+    }
     let p = JobHeader::decode(f).map_err(io::Error::other)?;
-    if v.kind != JobType::Vertex
-        || t.kind != JobType::Tiler
-        || p.kind != JobType::Fragment
-        || v.index != 1
-        || t.index != 2
-        || t.dependencies != [1, 0]
-        || p.index != 1
-        || t.next != 0
-        || p.next != 0
-        || ![v, t, p].into_iter().all(probe::fresh)
-    {
+    if p.kind != JobType::Fragment || p.index != 1 || p.next != 0 || !probe::fresh(p) {
         return Err(invalid("bad G31 draw header"));
     }
     let mut space = AddressSpace::new(geom.file);
@@ -53,73 +65,11 @@ fn graph(
     let c = space.insert(code).map_err(io::Error::other)?;
     let d = space.insert(heap).map_err(io::Error::other)?;
     let e = space.insert(dst).map_err(io::Error::other)?;
-    let geo = |at, len| Address::new(a, at, len);
     let pixel = |at, len| Address::new(b, at, len);
-    let code_bytes = image.code.as_ref().len() as u64;
-    let entry = program.map_or(FRAGMENT_ENTRY, Program::fragment_entry) as u64;
-    if entry >= code_bytes {
-        return Err(invalid("missing fragment program"));
-    }
-    let shader = |at| Address::new(c, at, if at == 0 { entry } else { code_bytes - entry });
-    let smooth = program.is_some_and(|p| p.varying().is_some());
-    let table = if smooth {
-        triangle::VARYING_BUFFERS
-    } else {
-        800
-    };
-    let table_range = geo(table as u64, if smooth { 48 } else { 32 });
-    let push = |linked: usize, old: u64| {
-        if program.is_some() {
-            geo(linked as u64, 256)
-        } else {
-            geo(old, 16)
-        }
-    };
-    let vs_push = push(triangle::VS_PUSH, 864);
-    let fs_push = push(triangle::FS_PUSH, 896);
-    let has_fs_data = ptr(g, 560) & (127 << 15) != 0;
-    if !has_fs_data && ptr(g, 368) != 0 {
-        return Err(invalid("nonempty unused FS push pointer"));
-    }
     let arena = Address::new(d, 0, u64::from(HEAP_BYTES));
-    let vertex = geo(0, 192);
-    let tiler = geo(192, 256);
-    let draw = geo(512, 80);
-    let storage = geo(640, 32);
-    let context = geo(1088, 192);
-    let cursor = geo(1280, 32);
-    let positions = geo(1024, 48);
-    let mut first = Chain::new(vertex);
-    first.reference(vertex, tiler, v.next);
-    for (field, target) in [
-        (112, vs_push),
-        (120, geo(448, 64)),
-        (128, geo(768, 32)),
-        (136, geo(832, 8)),
-        (144, table_range),
-        (152, geo(840, if smooth { 16 } else { 8 })),
-        (176, storage),
-    ] {
-        first.reference(vertex, target, ptr(g, field));
-    }
-    first.reference(geo(448, 64), shader(0), ptr(g, 448));
-    if ptr(g, 768) & 63 != 1 || ptr(g, table) & 63 != 1 {
-        return Err(invalid("invalid attribute buffer type"));
-    }
-    first.reference(geo(768, 32), geo(960, 48), ptr(g, 768) & !63);
-    first.reference(table_range, positions, ptr(g, table) & !63);
-    if has_fs_data {
-        first.reference(tiler, fs_push, ptr(g, 368));
-    }
-    for (field, target) in [
-        (264, context),
-        (336, positions),
-        (376, draw),
-        (416, geo(704, 32)),
-        (432, storage),
-    ] {
-        first.reference(tiler, target, ptr(g, field));
-    }
+    let context = Address::new(a, 1088, 192);
+    let cursor = Address::new(a, 1280, 32);
+    let mut first = Chain::new(Address::new(a, 0, 192));
     let fragment = pixel(0, 64);
     let fb = pixel(64, 192);
     let mut second = Chain::new(fragment);
@@ -130,45 +80,140 @@ fn graph(
     second.reference(fb, pixel(256, 256), ptr(f, 80));
     second.reference(fb, context, ptr(f, 120));
     second.reference(fb, Address::new(e, 0, output_bytes), ptr(f, 224));
-    // The tiler creates polygon lists in the heap. Their draw references
-    // are GPU-generated and remain live for the fragment chain.
-    for target in [draw, storage, positions, geo(704, 32)] {
-        second.indirect(arena, target);
-    }
-    if has_fs_data {
-        second.indirect(arena, fs_push);
-    }
-    if smooth {
-        let data = geo(triangle::VARYING_DATA as u64, 48);
-        let attribute = geo(848, 8);
-        let va = ptr(g, table + 16);
-        if va & 63 != 1 {
-            return Err(invalid("invalid smooth varying buffer type"));
-        }
-        first.reference(tiler, table_range, ptr(g, 400));
-        first.reference(tiler, attribute, ptr(g, 408));
-        first.reference(table_range, data, va & !63);
-        second.indirect(arena, table_range);
-        second.indirect(arena, attribute);
-        second.reference(table_range, data, va & !63);
-        second.reference(table_range, positions, ptr(g, table) & !63);
-    } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
-        return Err(invalid("unexpected fragment varying pointer"));
-    }
+    let base = records[0].geometry;
     let heap_top = heap
         .gpu_va
         .checked_add(u64::from(HEAP_BYTES))
         .ok_or(invalid("heap address overflow"))?;
-    if ptr(g, 1304) != heap_top {
+    if ptr(base, 1304) != heap_top {
         return Err(invalid("tiler heap end mismatch"));
     }
     for chain in [&mut first, &mut second] {
-        chain.reference(context, cursor, ptr(g, 1112));
-        chain.reference(cursor, arena, ptr(g, 1288));
-        chain.reference(cursor, arena, ptr(g, 1296));
-        chain.reference(draw, shader(entry), ptr(g, 512));
+        chain.reference(context, cursor, ptr(base, 1112));
+        chain.reference(cursor, arena, ptr(base, 1288));
+        chain.reference(cursor, arena, ptr(base, 1296));
     }
-    code.executable(0, code_bytes).map_err(io::Error::other)?;
+    for (i, record) in records.iter().enumerate() {
+        let g = record.geometry;
+        let program = record.program;
+        let code_bytes = record.code_bytes;
+        code.executable(record.code_offset, code_bytes)
+            .map_err(io::Error::other)?;
+        let v = JobHeader::decode(g).map_err(io::Error::other)?;
+        let t = JobHeader::decode(&g[TILER_JOB..]).map_err(io::Error::other)?;
+        let previous = 2 * i as u16;
+        if v.kind != JobType::Vertex
+            || t.kind != JobType::Tiler
+            || v.index != previous + 1
+            || t.index != previous + 2
+            || v.dependencies != [0, 0]
+            || t.dependencies != [v.index, previous]
+            || !probe::fresh(v)
+            || !probe::fresh(t)
+        {
+            return Err(invalid("invalid vertex or tiler dependencies"));
+        }
+        let geo = |at, len| Address::new(a, (i * GEOMETRY_BYTES) as u64 + at, len);
+        let entry = program.map_or(FRAGMENT_ENTRY, Program::fragment_entry) as u64;
+        if entry >= code_bytes {
+            return Err(invalid("missing fragment program"));
+        }
+        let shader = |at| {
+            Address::new(
+                c,
+                record.code_offset + at,
+                if at == 0 { entry } else { code_bytes - entry },
+            )
+        };
+        let smooth = program.is_some_and(|p| p.varying().is_some());
+        let table = if smooth {
+            triangle::VARYING_BUFFERS
+        } else {
+            800
+        };
+        let table_range = geo(table as u64, if smooth { 48 } else { 32 });
+        let push = |linked: usize, old: u64| {
+            if program.is_some() {
+                geo(linked as u64, 256)
+            } else {
+                geo(old, 16)
+            }
+        };
+        let vs_push = push(triangle::VS_PUSH, 864);
+        let fs_push = push(triangle::FS_PUSH, 896);
+        let has_fs_data = ptr(g, 560) & (127 << 15) != 0;
+        if !has_fs_data && ptr(g, 368) != 0 {
+            return Err(invalid("nonempty unused FS push pointer"));
+        }
+        let vertex = geo(0, 192);
+        let tiler = geo(192, 256);
+        let draw = geo(512, 80);
+        let storage = geo(640, 32);
+        let positions = geo(1024, 48);
+        first.reference(vertex, tiler, v.next);
+        if i + 1 < records.len() {
+            first.reference(tiler, geo(GEOMETRY_BYTES as u64, 192), t.next);
+        } else if t.next != 0 {
+            return Err(invalid("unterminated triangle chain"));
+        }
+        for (field, target) in [
+            (112, vs_push),
+            (120, geo(448, 64)),
+            (128, geo(768, 32)),
+            (136, geo(832, 8)),
+            (144, table_range),
+            (152, geo(840, if smooth { 16 } else { 8 })),
+            (176, storage),
+        ] {
+            first.reference(vertex, target, ptr(g, field));
+        }
+        first.reference(geo(448, 64), shader(0), ptr(g, 448));
+        if ptr(g, 768) & 63 != 1 || ptr(g, table) & 63 != 1 {
+            return Err(invalid("invalid attribute buffer type"));
+        }
+        first.reference(geo(768, 32), geo(960, 48), ptr(g, 768) & !63);
+        first.reference(table_range, positions, ptr(g, table) & !63);
+        if has_fs_data {
+            first.reference(tiler, fs_push, ptr(g, 368));
+        }
+        for (field, target) in [
+            (264, context),
+            (336, positions),
+            (376, draw),
+            (416, geo(704, 32)),
+            (432, storage),
+        ] {
+            first.reference(tiler, target, ptr(g, field));
+        }
+        // The tiler creates polygon lists in the heap. Their draw references
+        // are GPU-generated and remain live for the fragment chain.
+        for target in [draw, storage, positions, geo(704, 32)] {
+            second.indirect(arena, target);
+        }
+        if has_fs_data {
+            second.indirect(arena, fs_push);
+        }
+        if smooth {
+            let data = geo(triangle::VARYING_DATA as u64, 48);
+            let attribute = geo(848, 8);
+            let va = ptr(g, table + 16);
+            if va & 63 != 1 {
+                return Err(invalid("invalid smooth varying buffer type"));
+            }
+            first.reference(tiler, table_range, ptr(g, 400));
+            first.reference(tiler, attribute, ptr(g, 408));
+            first.reference(table_range, data, va & !63);
+            second.indirect(arena, table_range);
+            second.indirect(arena, attribute);
+            second.reference(table_range, data, va & !63);
+            second.reference(table_range, positions, ptr(g, table) & !63);
+        } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
+            return Err(invalid("unexpected fragment varying pointer"));
+        }
+        for chain in [&mut first, &mut second] {
+            chain.reference(draw, shader(entry), ptr(g, 512));
+        }
+    }
     Ok((space, first, second))
 }
 
