@@ -85,7 +85,7 @@ fn v7_sampler_matches_hand_packed_lod_and_logical_border_words() {
         assert_eq!(
             std::array::from_fn(|i| word(&bytes, 32 + i * 4)),
             [
-                0xd62b_c901,
+                0xc62b_c901, // min_lod > 0 forces linear minification
                 0x02c0_0040,
                 0x0000_fec0,
                 0,
@@ -101,7 +101,100 @@ fn v7_sampler_matches_hand_packed_lod_and_logical_border_words() {
         ..sampler
     };
     let bytes = mip_descriptor(Format::Rgba8, t, custom).unwrap();
-    assert_eq!(word(&bytes, 32), 0xd629_b901);
+    assert_eq!(word(&bytes, 32), 0xc629_b901);
+}
+
+#[test]
+fn one_level_filter_selection_survives_unsigned_lod_clamping() {
+    let texture = Texture2D {
+        size: [2, 1],
+        format: Format::Rgba8,
+        srgb: false,
+        mips: &[LEVEL],
+    };
+    // Independent ES 3.2 and desktop GL llvmpipe reference: a black/white
+    // 2x1 texture at (.375,.5) yielded R=64 for explicit textureLod
+    // with LINEAR (63 for implicit texture) and R=0 for NEAREST.
+    // Clamping lambda to +1/1024 still selects the min filter.
+    for mip in [None, Some(Filter::Nearest), Some(Filter::Linear)] {
+        for (min, mag, low, high) in [
+            (Filter::Nearest, Filter::Linear, 64, 0),
+            (Filter::Linear, Filter::Nearest, 0, 64),
+        ] {
+            let sampler = Sampler {
+                min,
+                mag,
+                mip,
+                ..Sampler::NEAREST
+            };
+            for (lo, hi, red) in [
+                (-1000., -1., low),
+                (-1., -1., low),
+                (0., 0., low),
+                (1. / 1024., 1. / 1024., high),
+                (1. / 1024., 1000., high),
+                (0.5, 0.5, high),
+                (1., 1., high),
+            ] {
+                let params = SamplerParams {
+                    min_lod: lo,
+                    max_lod: hi,
+                    ..Default::default()
+                };
+                let b = texture.encode_with_params(DESC, sampler, params).unwrap();
+                let flags = word(&b, 32);
+                // Both image filters must agree even if the hardware only
+                // sees the clipped level and chooses the other field.
+                assert_eq!(word(&b, 36), 0);
+                assert_eq!((flags >> 27) & 7, if red == 0 { 3 } else { 0 });
+                assert_eq!((flags >> 21) & 1, u32::from(red != 0));
+                assert_eq!(
+                    flags >> 30,
+                    match mip {
+                        None => 1,
+                        Some(Filter::Nearest) => 0,
+                        Some(Filter::Linear) => 3,
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_cutoff_and_half_level_mip_bounds_are_independent() {
+    for mip in [Filter::Nearest, Filter::Linear] {
+        let sampler = Sampler {
+            mag: Filter::Linear,
+            mip: Some(mip),
+            ..Sampler::NEAREST
+        };
+        for tick in [127, 128, 129, 383, 384, 385] {
+            let lod = tick as f32 / 256.;
+            let descriptor = |min_lod| {
+                mip_descriptor(
+                    Format::Rgba8,
+                    sampler,
+                    SamplerParams {
+                        min_lod,
+                        max_lod: lod,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let crossing = descriptor(0.);
+            // A range containing zero and positive LODs needs both
+            // filters. Bit 29 stays zero even for NEAREST_MIPMAP_*.
+            assert_eq!((word(&crossing, 32) >> 27) & 7, 1);
+            assert_eq!(word(&crossing, 36), tick << 16);
+            let fixed = descriptor(lod);
+            assert_eq!((word(&fixed, 32) >> 27) & 7, 3);
+            // Preserve exact half-level values. Selection between adjacent
+            // mips at a tie needs hardware readback, separate from cutoff.
+            assert_eq!(word(&fixed, 36), (tick << 16) | tick);
+        }
+    }
 }
 
 #[test]

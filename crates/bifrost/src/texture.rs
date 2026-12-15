@@ -81,9 +81,21 @@ impl Sampler {
         mip: None,
         wrap: [Wrap::Clamp; 2],
     };
-    fn first_word(self) -> u32 {
-        let nearest = self.min == Filter::Nearest;
-        let mag = self.mag == Filter::Nearest;
+    fn first_word(self, params: SamplerParams) -> u32 {
+        // ES 3.2 §8.14.1 requires a zero magnification cutoff. GL 3.3
+        // §3.8.12 also allows that choice for all filter combinations.
+        // A one-sided clamp fixes the image filter even on a single-level
+        // view, where both hardware LOD bounds collapse to zero. Decide
+        // before 5.8 rounding and leave bit 29 clear for crossing ranges.
+        let (min, mag) = if params.max_lod <= 0.0 {
+            (self.mag, self.mag)
+        } else if params.min_lod > 0.0 {
+            (self.min, self.min)
+        } else {
+            (self.min, self.mag)
+        };
+        let min_nearest = min == Filter::Nearest;
+        let mag_nearest = mag == Filter::Nearest;
         let mip_mode = match self.mip {
             None => 1,
             Some(Filter::Nearest) => 0,
@@ -93,11 +105,11 @@ impl Sampler {
         1 | (9 << 8)
             | ((self.wrap[1] as u32) << 12)
             | ((self.wrap[0] as u32) << 16)
-            | (u32::from(!nearest || !mag) << 21)
+            | (u32::from(!min_nearest || !mag_nearest) << 21)
             | (1 << 25)
             | (1 << 26)
-            | (u32::from(nearest) << 27)
-            | (u32::from(mag) << 28)
+            | (u32::from(min_nearest) << 27)
+            | (u32::from(mag_nearest) << 28)
             | (mip_mode << 30)
     }
 }
@@ -170,7 +182,7 @@ impl Texture2D<'_> {
         word(&mut image, 8, 0x688 | (layout << 12) | (max_level << 16));
         word(&mut image, 12, max_level << 24);
         double(&mut image, 16, gpu + 64);
-        word(&mut image, 32, sampler.first_word());
+        word(&mut image, 32, sampler.first_word(params));
         // V7 Sampler: two unsigned 5.8 values, separated by the compare
         // function, followed by signed 8.8 bias. Round ties away from zero.
         if sampler.mip.is_some() {

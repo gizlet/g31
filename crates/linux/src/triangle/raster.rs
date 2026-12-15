@@ -684,6 +684,37 @@ mod tests {
     }
 
     #[test]
+    fn fixed_lod_changes_only_effective_filters_of_the_rebound_view() {
+        let sampler = Sampler {
+            mag: Filter::Linear,
+            mip: Some(Filter::Nearest),
+            ..Sampler::NEAREST
+        };
+        let upload = TextureInfo {
+            clamped: true,
+            sampler,
+            ..TextureInfo::probe(SRC)
+        };
+        let original = upload.descriptor().unwrap();
+        for (lod, bits) in [(-1., 0), (0., 0), (1. / 1024., 3), (1., 3)] {
+            let params = SamplerParams {
+                min_lod: lod,
+                max_lod: lod,
+                ..Default::default()
+            };
+            let view = upload.rebound(BO, sampler, params);
+            let descriptor = view.descriptor().unwrap();
+            assert_eq!((read(&descriptor, 32) >> 27) & 3, bits);
+            assert_eq!(view.sampler, sampler);
+            assert_eq!(view.params, params);
+            assert_eq!(view.separate_storage(), Some(SRC));
+            assert_eq!(descriptor[64..], original[64..]);
+        }
+        assert_eq!((read(&original, 32) >> 27) & 3, 1);
+        assert_eq!(upload.descriptor().unwrap(), original);
+    }
+
+    #[test]
     fn srgb_is_an_owned_texture_attribute_and_does_not_rewrite_pixels() {
         let info = TextureInfo {
             size: [4, 2],
