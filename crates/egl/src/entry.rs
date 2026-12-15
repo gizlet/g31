@@ -141,7 +141,8 @@ fn attr(config: st::Config, on_window: bool, diagnostic: bool, k: i32) -> st::Re
 extern "C" fn config_attrib(d: P, config: P, k: i32, out: *mut i32) -> Bool {
     integer(
         display(d, |s| {
-            attr(s.config(config)?, s.platform == st::GBM, s.diagnostic, k)
+            let cfg = s.config(config)?;
+            attr(cfg, s.renders_window(cfg.format), s.diagnostic, k)
         }),
         out,
     )
@@ -171,7 +172,11 @@ unsafe extern "C" fn choose(d: P, p: *const i32, out: *mut P, n: i32, count: *mu
             // SAFETY: an EGLint key/value list provided by the caller.
             unsafe {
                 attrs(p, |k, v| {
-                    keep &= matches(k, v, attr(config, s.platform == st::GBM, s.diagnostic, k)?);
+                    keep &= matches(
+                        k,
+                        v,
+                        attr(config, s.renders_window(config.format), s.diagnostic, k)?,
+                    );
                     Ok(())
                 })?;
             }
@@ -217,7 +222,7 @@ unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
 fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P {
     accept(display(d, |s| {
         let cfg = s.config(config)?;
-        if s.platform != st::GBM || native.is_null() {
+        if !s.renders_window(cfg.format) || native.is_null() {
             return Err(BAD_NATIVE_WINDOW);
         }
         // SAFETY: caller selects i32 or pointer-sized elements per entry point.
@@ -227,8 +232,14 @@ fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P 
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
-        let mut surf =
-            surface::Surface::window(st::api()?, s.native as P, s.generation, native, cfg.format)?;
+        let mut surf = if let Some(session) = &s.wayland {
+            // SAFETY: only the explicit Wayland platform reaches this branch.
+            unsafe {
+                surface::Surface::wayland_window(session.clone(), s.ready()?, native, cfg.format)
+            }?
+        } else {
+            surface::Surface::window(st::api()?, s.native as P, s.generation, native, cfg.format)?
+        };
         surf.config_id = cfg.id;
         surf.depth_stencil = cfg.depth_stencil;
         s.add_surface(surf)
@@ -244,7 +255,8 @@ extern "C" fn query_surface(d: P, surface: P, k: i32, out: *mut i32) -> Bool {
     integer(
         display(d, |s| {
             s.ready()?;
-            let image = lock(s.surfaces.get(&(surface as usize)).ok_or(BAD_SURFACE)?);
+            let mut image = lock(s.surfaces.get(&(surface as usize)).ok_or(BAD_SURFACE)?);
+            image.dimensions()?;
             match k {
                 WIDTH => Ok(image.size[0] as i32),
                 HEIGHT => Ok(image.size[1] as i32),

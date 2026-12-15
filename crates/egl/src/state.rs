@@ -14,6 +14,7 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, i32>;
 pub const GBM: u32 = 0x31d7;
+pub const WAYLAND: u32 = 0x31d8;
 pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
 pub const AR24: u32 = u32::from_le_bytes(*b"AR24");
 pub const CAP: u64 = g31_abi::LINEAR
@@ -73,6 +74,7 @@ pub struct Display {
     pub render: Option<Arc<Render>>,
     pub configs: [Config; 4],
     pub diagnostic: bool,
+    pub wayland: Option<Arc<Mutex<wayland::Session>>>,
     pub images: HashMap<usize, image::Imported>,
     pub syncs: HashMap<usize, Arc<sync::Sync>>,
     pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
@@ -98,7 +100,7 @@ impl Display {
         let api = api()?;
         let handle = if self.platform == device::PLATFORM {
             device::open(self.native as P)?
-        } else if self.native != 0 {
+        } else if self.platform == GBM {
             (registry(api).pin_device)(self.native as P, self.generation)
         } else {
             (128..192)
@@ -117,7 +119,20 @@ impl Display {
         if handle.is_null() {
             return Err(NOT_INITIALIZED);
         }
-        self.render = Some(Arc::new(Render { api, handle }));
+        let render = Arc::new(Render { api, handle });
+        if self.platform == WAYLAND {
+            let timeout = std::time::Duration::from_secs(2);
+            let client = if self.native == 0 {
+                wayland::Session::connect_default(timeout)
+            } else {
+                // SAFETY: initialized only after explicit Wayland display selection.
+                // The application's wl_display must outlive the EGL display.
+                unsafe { wayland::Session::from_display(self.native as P, timeout) }
+            }
+            .map_err(|_| NOT_INITIALIZED)?;
+            self.wayland = Some(Arc::new(Mutex::new(client)));
+        }
+        self.render = Some(render);
         // This opt-in never synthesizes a render device or changes EGL_CONFORMANT.
         self.diagnostic =
             std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
@@ -129,7 +144,15 @@ impl Display {
         self.syncs.clear();
         self.surfaces.clear();
         self.render = None;
+        self.wayland = None;
         self.diagnostic = false;
+    }
+    pub fn renders_window(&self, format: u32) -> bool {
+        self.platform == GBM
+            || self
+                .wayland
+                .as_ref()
+                .is_some_and(|w| lock(w).formats().contains(&(format, 0)))
     }
     pub fn add_surface(&mut self, surface: Surface) -> Result<P> {
         // Destroying a handle does not end a current binding on another thread.
@@ -160,6 +183,7 @@ pub fn display<T>(handle: P, f: impl FnOnce(&mut Display) -> Result<T>) -> Resul
 }
 pub fn get_display(platform: u32, native: P) -> Result<P> {
     let generation = match platform {
+        WAYLAND => 0,
         device::PLATFORM if device::valid(native) => 0,
         device::PLATFORM => return Err(0x322b),
         SURFACELESS | NONE if native.is_null() => 0,
@@ -195,6 +219,7 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
             render: None,
             configs: Config::all()?,
             diagnostic: false,
+            wayland: None,
             images: HashMap::new(),
             syncs: HashMap::new(),
             contexts: HashMap::new(),
@@ -464,6 +489,7 @@ mod tests {
             })),
             configs: Config::all().unwrap(),
             diagnostic: false,
+            wayland: None,
             images: HashMap::new(),
             syncs: HashMap::new(),
             contexts: HashMap::new(),

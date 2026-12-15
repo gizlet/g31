@@ -68,6 +68,7 @@ impl Frame {
 
 struct Bound {
     native: Window,
+    owns_scale: bool,
     proxy: WlSurface,
     sync: Option<SurfaceSync>,
     pacing: Option<(u64, WlCallback)>,
@@ -145,6 +146,16 @@ impl Session {
         // SAFETY: the caller retains the display. Backend operates in guest mode.
         let backend = unsafe { Backend::from_foreign_display(display.cast()) };
         let connection = Connection::from_backend(backend);
+        Self::connect(connection, timeout)
+    }
+    pub fn connect_default(timeout: Duration) -> Result<Self, Error> {
+        if !wayland_sys::client::is_lib_available() {
+            return Err(Error::LibraryUnavailable);
+        }
+        let connection = Connection::connect_to_env().map_err(|_| Error::Disconnected)?;
+        Self::connect(connection, timeout)
+    }
+    fn connect(connection: Connection, timeout: Duration) -> Result<Self, Error> {
         let queue = connection.new_event_queue();
         let registry = connection.display().get_registry(&queue.handle(), ());
         let mut session = Self {
@@ -177,6 +188,65 @@ impl Session {
         &self.state.formats
     }
 
+    pub fn explicit_available(&self) -> bool {
+        self.state.explicit.is_some()
+    }
+    pub fn can_present(&self, id: usize) -> Result<bool, Error> {
+        let window = self
+            .state
+            .windows
+            .iter()
+            .find(|w| w.native.id() == id)
+            .ok_or(Error::BadWindow)?;
+        window.native.geometry()?;
+        Ok(window.pacing.is_none()
+            && !self
+                .state
+                .commits
+                .iter()
+                .any(|j| j.window == id && matches!(j.gate, Gate::Importing)))
+    }
+    fn cleanup(&mut self) {
+        self.state.windows.retain(|w| w.native.surface().is_ok());
+        self.state.commits.retain_mut(|j| {
+            if self.state.windows.iter().any(|w| w.native.id() == j.window) {
+                return true;
+            }
+            // Detached windows may still have compositor-owned images.
+            // Drop the PRIME reference only after an actual release.
+            let _ = j.gate.observe(status);
+            !matches!(j.gate, Gate::Reusable | Gate::Failed(_))
+        });
+    }
+
+    /// Complete asynchronous import and flush the actual surface commit.
+    /// A completed import is distinct from a render or release signal.
+    pub fn wait_commit(&mut self, id: u64, timeout: Duration) -> Result<(), Error> {
+        let start = Instant::now();
+        loop {
+            let job = self
+                .state
+                .commits
+                .iter()
+                .find(|j| j.id == id)
+                .ok_or(Error::Stale)?;
+            match job.gate {
+                Gate::Failed(reason) => return Err(reason),
+                Gate::Importing => (),
+                _ => match self.queue.flush() {
+                    Ok(()) => return Ok(()),
+                    Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                    Err(_) => return Err(Error::Disconnected),
+                },
+            }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Err(Error::Timeout);
+            }
+            self.pump(left.min(Duration::from_millis(8)))?;
+        }
+    }
+
     /// # Safety
     /// The application supplies a live v3 wl_egl_window for a configured
     /// wl_surface on this display. It must serialize native object operations
@@ -187,6 +257,7 @@ impl Session {
         scale: i32,
         explicit: bool,
     ) -> Result<usize, Error> {
+        self.cleanup();
         // SAFETY: only an explicit Wayland platform passes native windows here.
         let native = unsafe { Window::attach(window) }?;
         native.set_scale(scale)?;
@@ -219,6 +290,7 @@ impl Session {
         let id = native.id();
         self.state.windows.push(Bound {
             native,
+            owns_scale: scale != 1,
             proxy,
             sync,
             pacing: None,
@@ -242,13 +314,15 @@ impl Session {
         let w = self
             .state
             .windows
-            .iter()
+            .iter_mut()
             .find(|w| w.native.id() == id)
             .ok_or(Error::BadWindow)?;
         if w.proxy.version() < 3 && scale != 1 {
             return Err(Error::InvalidGeometry);
         }
-        w.native.set_scale(scale)
+        w.native.set_scale(scale)?;
+        w.owns_scale = true;
+        Ok(())
     }
 
     /// Transfer a genuine, render-complete or acquire-fenced core PRIME
@@ -338,6 +412,7 @@ impl Session {
     /// Dispatch only the private queue. Polling has a deadline and handles
     /// the socket's output back pressure without dispatching app callbacks.
     pub fn pump(&mut self, timeout: Duration) -> Result<usize, Error> {
+        self.cleanup();
         let n = self
             .queue
             .dispatch_pending(&mut self.state)
@@ -535,7 +610,9 @@ impl Dispatch<Params, u64> for State {
         let geometry = j.frame.geometry;
         let surface = &w.proxy;
         let [dx, dy] = geometry.offset;
-        if surface.version() >= 3 {
+        // An existing application's scale belongs to its wl_surface. The
+        // window dimensions already include any scale the caller selected.
+        if surface.version() >= 3 && w.owns_scale {
             surface.set_buffer_scale(geometry.scale)
         }
         if surface.version() >= 5 {

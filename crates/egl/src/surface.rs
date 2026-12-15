@@ -6,6 +6,7 @@ use g31_abi::{
     surface::{Image, SurfaceInfo, SurfaceRegistry},
 };
 use std::{slice, sync::Arc};
+mod wayland;
 
 pub(crate) fn registry(api: &'static Api) -> &'static SurfaceRegistry {
     // SAFETY: SURFACES negotiation guarantees a process-lifetime immutable table.
@@ -66,6 +67,7 @@ impl Drop for Lease {
 enum Target {
     Offscreen(Storage, u32),
     Native(Window, Option<Lease>),
+    Wayland(wayland::Chain),
 }
 #[derive(Clone, Copy)]
 struct Layout {
@@ -115,6 +117,7 @@ impl Surface {
     pub(crate) fn native_key(&self) -> Option<(usize, u64)> {
         match &self.target {
             Target::Native(w, _) => Some((w.native as usize, w.generation)),
+            Target::Wayland(w) => Some((w.native, w.id as u64)),
             _ => None,
         }
     }
@@ -177,11 +180,41 @@ impl Surface {
             failed: false,
         })
     }
+    pub(crate) unsafe fn wayland_window(
+        session: Arc<std::sync::Mutex<crate::wayland::Session>>,
+        render: Arc<Render>,
+        native: P,
+        format: u32,
+    ) -> Result<Self, i32> {
+        // SAFETY: explicit native platform, display and wl_egl_window from the EGL caller.
+        let chain = unsafe { wayland::Chain::create(session, render, native, format) }?;
+        let size = chain.size()?;
+        Ok(Self {
+            config_id: 0,
+            depth_stencil: false,
+            size,
+            layout: Layout::from_fourcc(format).ok_or(BAD_MATCH)?,
+            target: Target::Wayland(chain),
+            swaps: 0,
+            failed: false,
+        })
+    }
+    pub(crate) fn dimensions(&mut self) -> Result<[u32; 2], i32> {
+        if let Target::Wayland(chain) = &self.target {
+            self.size = chain.size()?
+        }
+        Ok(self.size)
+    }
+
     fn image(&mut self) -> Result<Image, i32> {
         if self.failed {
             return Err(BAD_SURFACE);
         }
         match &mut self.target {
+            Target::Wayland(w) => {
+                self.size = w.size()?;
+                w.image(self.size)
+            }
             Target::Offscreen(s, stride) => Ok(Image {
                 render: s.render.handle,
                 storage: s.bo,
@@ -281,6 +314,7 @@ impl Surface {
         data: *mut u8,
     ) -> Result<(), i32> {
         let [x, y, width, height] = rect;
+        self.dimensions()?;
         if width == 0 || height == 0 {
             return Ok(());
         }
@@ -315,6 +349,10 @@ impl Surface {
     pub(crate) fn swap(&mut self) -> Result<(), i32> {
         // A swap after no drawing is legal, but is never first-frame proof.
         self.image()?;
+        if let Target::Wayland(w) = &mut self.target {
+            w.swap()?;
+            self.swaps = self.swaps.wrapping_add(1);
+        }
         if let Target::Native(_, lease) = &mut self.target {
             let current = lease.take().ok_or(BAD_SURFACE)?;
             if !current.publish() {

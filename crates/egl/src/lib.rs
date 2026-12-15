@@ -58,14 +58,14 @@ extern "C" fn query_string(dpy: P, name: i32) -> *const c_char {
         return entry::query(dpy, name);
     }
     if name == EXTENSIONS {
-        c"EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless EGL_EXT_device_query EGL_EXT_device_enumeration EGL_EXT_platform_device".as_ptr()
+        c"EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless EGL_EXT_device_query EGL_EXT_device_enumeration EGL_EXT_platform_device EGL_KHR_platform_wayland EGL_EXT_platform_wayland".as_ptr()
     } else {
         fail(BAD_DISPLAY, null())
     }
 }
 extern "C" fn get_vendor_string(name: i32) -> *const c_char {
     if name == 0 {
-        c"EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm EGL_EXT_platform_device".as_ptr()
+        c"EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm EGL_EXT_platform_device EGL_KHR_platform_wayland EGL_EXT_platform_wayland".as_ptr()
     } else {
         null()
     }
