@@ -2,6 +2,7 @@
 //! render device. The opt-in Linux loader test records dispatches without
 //! executing a shader or writing an output word.
 use super::*;
+mod transfer_board;
 
 thread_local! {
     static LOADER: std::cell::Cell<Option<vk::PFN_vkGetDeviceProcAddr>> = const {std::cell::Cell::new(None)};
