@@ -9,9 +9,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) struct Render {
-    api: &'static Api,
-    device: Handle,
+pub(crate) struct Render {
+    pub(crate) api: &'static Api,
+    pub(crate) device: Handle,
 }
 
 // SAFETY: the core synchronizes device operations and Arc keeps the opaque
@@ -20,14 +20,24 @@ unsafe impl Send for Render {}
 unsafe impl Sync for Render {}
 
 impl Render {
-    pub(super) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
-        let api = g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR).ok_or(Error::DeviceLost)?;
+    pub(crate) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
+        let api = g31_abi::core(g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::COMPUTE)
+            .ok_or(Error::DeviceLost)?;
         // SAFETY: the core duplicates a validated render fd.
         let device = unsafe { (api.open)(node.as_raw_fd()) };
         if device.is_null() {
             return Err(Error::DeviceLost);
         }
+        if (api.compute)().is_null() {
+            unsafe { (api.close)(device) };
+            return Err(Error::DeviceLost);
+        }
         Ok(Arc::new(Self { api, device }))
+    }
+
+    pub(crate) fn compute(&self) -> &'static g31_abi::Compute {
+        // SAFETY: the matching, process-lifetime API was checked at open.
+        unsafe { &*(self.api.compute)() }
     }
 }
 
@@ -137,8 +147,14 @@ pub(super) struct Clear {
     pub rgba: u32,
 }
 
+pub(super) enum Work {
+    Clear(Clear),
+    Compute(crate::device::Invocation),
+}
+
 struct Active {
-    image: Arc<Image>,
+    api: &'static Api,
+    _work: Work,
     fence: Handle,
 }
 
@@ -147,29 +163,39 @@ struct Active {
 unsafe impl Send for Active {}
 
 impl Active {
-    fn begin(clear: Clear) -> Result<Self> {
-        let image = clear.image;
-        let device = &image.render;
-        // SAFETY: image owns both opaque objects through submission.
-        let fence = unsafe {
-            (device.api.clear_async)(
-                device.device,
-                image.bo,
-                image.width,
-                image.height,
-                image.stride,
-                clear.rgba,
-            )
+    fn begin(work: Work) -> Result<Self> {
+        let (api, fence) = match &work {
+            Work::Compute(dispatch) => dispatch.start()?,
+            Work::Clear(clear) => {
+                let image = &clear.image;
+                let device = &image.render;
+                // SAFETY: image owns both opaque objects through submission.
+                let fence = unsafe {
+                    (device.api.clear_async)(
+                        device.device,
+                        image.bo,
+                        image.width,
+                        image.height,
+                        image.stride,
+                        clear.rgba,
+                    )
+                };
+                (device.api, fence)
+            }
         };
         if fence.is_null() {
             return Err(Error::DeviceLost);
         }
-        Ok(Self { image, fence })
+        Ok(Self {
+            api,
+            fence,
+            _work: work,
+        })
     }
 
     fn complete(&self) -> Result<bool> {
         // SAFETY: fence is the live object returned by clear_async.
-        match unsafe { (self.image.render.api.fence_status)(self.fence) } {
+        match unsafe { (self.api.fence_status)(self.fence) } {
             0 => Ok(false),
             1 => Ok(true),
             code @ -4095..=-1 => Err(Error::FenceFailed(code)),
@@ -181,12 +207,12 @@ impl Active {
 impl Drop for Active {
     fn drop(&mut self) {
         // SAFETY: the backend owns the independent retirement reference.
-        unsafe { (self.image.render.api.fence_destroy)(self.fence) }
+        unsafe { (self.api.fence_destroy)(self.fence) }
     }
 }
 
-pub(super) fn execute(clears: Vec<Clear>) -> Result<Poll> {
-    let mut rest = clears.into_iter();
+pub(super) fn execute(work: Vec<Work>) -> Result<Poll> {
+    let mut rest = work.into_iter();
     let mut active = Active::begin(rest.next().ok_or(Error::InvalidRange)?)?;
     Ok(Box::new(move || {
         if !active.complete()? {

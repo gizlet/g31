@@ -1,0 +1,386 @@
+use super::{
+    binding::Bound,
+    pipeline::{Kernel, MAX_PUSH, MAX_SETS},
+    *,
+};
+
+pub(super) struct Commands {
+    allocator: Allocator,
+    pool: Mutex<queue::Pool>,
+    children: Mutex<Vec<vk::CommandBuffer>>,
+}
+
+impl Object for vk::CommandPool {
+    type Data = Commands;
+}
+
+impl Drop for Commands {
+    fn drop(&mut self) {
+        for h in self.children.get_mut().unwrap().drain(..) {
+            unsafe { h.release() };
+        }
+    }
+}
+
+struct Bindings {
+    pipeline: Option<Arc<Kernel>>,
+    sets: [Option<Bound>; MAX_SETS],
+    bytes: [u8; MAX_PUSH],
+    written: u64,
+    error: Option<vk::Result>,
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            sets: std::array::from_fn(|_| None),
+            bytes: [0; MAX_PUSH],
+            written: 0,
+            error: None,
+        }
+    }
+}
+
+pub(super) struct Command {
+    pub stream: Arc<queue::Buffer>,
+    state: Mutex<Bindings>,
+}
+impl Object for vk::CommandBuffer {
+    type Data = Command;
+}
+
+unsafe extern "system" fn pool(
+    device: vk::Device,
+    info: *const vk::CommandPoolCreateInfo<'_>,
+    alloc: Alloc<'_>,
+    out: *mut vk::CommandPool,
+) -> vk::Result {
+    status(|| unsafe {
+        let info = info.as_ref().ok_or(INVALID)?;
+        if info.queue_family_index != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let pool = device
+            .get()?
+            .queue
+            .backend
+            .pool(info.flags)
+            .map_err(error)?;
+        create(
+            out,
+            alloc,
+            Commands {
+                pool: Mutex::new(pool),
+                allocator: Allocator::copy(alloc)?,
+                children: Mutex::default(),
+            },
+        )
+    })
+}
+
+unsafe extern "system" fn allocate(
+    _: vk::Device,
+    info: *const vk::CommandBufferAllocateInfo<'_>,
+    out: *mut vk::CommandBuffer,
+) -> vk::Result {
+    status(|| unsafe {
+        let info = info.as_ref().ok_or(INVALID)?;
+        if out.is_null() {
+            return Err(INVALID);
+        }
+        let count = info.command_buffer_count as usize;
+        ptr::write_bytes(out, 0, count);
+        let owner = info.command_pool.get()?;
+        let mut pool = owner.pool.lock().unwrap();
+        let mut list = owner.children.lock().unwrap();
+        list.try_reserve(count).map_err(|_| OOM)?;
+        let old = list.len();
+        for _ in 0..count {
+            let result = pool.allocate(info.level).map_err(error).and_then(|stream| {
+                vk::CommandBuffer::new_handle(
+                    Command {
+                        stream,
+                        state: Mutex::default(),
+                    },
+                    owner.allocator,
+                    vk::SystemAllocationScope::OBJECT,
+                )
+            });
+            match result {
+                Ok(cmd) => list.push(cmd),
+                Err(e) => {
+                    for cmd in list.drain(old..) {
+                        cmd.release();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        ptr::copy_nonoverlapping(list[old..].as_ptr(), out, count);
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn free(
+    _: vk::Device,
+    pool: vk::CommandPool,
+    count: u32,
+    commands: *const vk::CommandBuffer,
+) {
+    unsafe {
+        let (Ok(owner), Ok(commands)) = (pool.get(), items(commands, count)) else {
+            return;
+        };
+        let mut pool = owner.pool.lock().unwrap();
+        let mut list = owner.children.lock().unwrap();
+        for &cmd in commands {
+            if let Some(index) = list.iter().position(|h| *h == cmd)
+                && let Ok(data) = cmd.get()
+                && pool.free(&data.stream).is_ok()
+            {
+                list.swap_remove(index);
+                cmd.release();
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn reset_pool(
+    _: vk::Device,
+    pool: vk::CommandPool,
+    _: vk::CommandPoolResetFlags,
+) -> vk::Result {
+    status(|| unsafe {
+        let owner = pool.get()?;
+        owner.pool.lock().unwrap().reset().map_err(error)?;
+        for handle in owner.children.lock().unwrap().iter() {
+            *handle.get()?.state.lock().unwrap() = Bindings::default();
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn begin(
+    cmd: vk::CommandBuffer,
+    info: *const vk::CommandBufferBeginInfo<'_>,
+) -> vk::Result {
+    status(|| unsafe {
+        let cmd = cmd.get()?;
+        cmd.stream
+            .begin(info.as_ref().ok_or(INVALID)?.flags)
+            .map_err(error)?;
+        *cmd.state.lock().unwrap() = Bindings::default();
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
+    status(|| unsafe {
+        let cmd = cmd.get()?;
+        let state = std::mem::take(&mut *cmd.state.lock().unwrap());
+        if let Some(e) = state.error {
+            cmd.stream.invalidate_recording();
+            return Err(e);
+        }
+        cmd.stream.end().map_err(error)
+    })
+}
+
+unsafe extern "system" fn reset(
+    cmd: vk::CommandBuffer,
+    _: vk::CommandBufferResetFlags,
+) -> vk::Result {
+    status(|| unsafe {
+        let cmd = cmd.get()?;
+        cmd.stream.reset().map_err(error)?;
+        *cmd.state.lock().unwrap() = Bindings::default();
+        Ok(())
+    })
+}
+
+unsafe fn record(cmd: vk::CommandBuffer, f: impl FnOnce(&queue::Buffer, &mut Bindings) -> Result) {
+    let Ok(cmd) = (unsafe { cmd.get() }) else {
+        return;
+    };
+    let mut state = cmd.state.lock().unwrap();
+    if state.error.is_none() {
+        state.error = f(&cmd.stream, &mut state).err();
+    }
+}
+
+unsafe extern "system" fn bind_pipeline(
+    cmd: vk::CommandBuffer,
+    point: vk::PipelineBindPoint,
+    pipeline: vk::Pipeline,
+) {
+    unsafe {
+        record(cmd, |_, state| {
+            if point != vk::PipelineBindPoint::COMPUTE {
+                return Err(UNSUPPORTED);
+            }
+            state.pipeline = Some(pipeline.get()?.clone());
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "system" fn bind_sets(
+    cmd: vk::CommandBuffer,
+    point: vk::PipelineBindPoint,
+    layout: vk::PipelineLayout,
+    first: u32,
+    count: u32,
+    sets: *const vk::DescriptorSet,
+    dynamic_count: u32,
+    dynamic_offsets: *const u32,
+) {
+    unsafe {
+        record(cmd, |_, state| {
+            let layout = layout.get()?;
+            let first = first as usize;
+            if point != vk::PipelineBindPoint::COMPUTE || first + count as usize > layout.sets.len()
+            {
+                return Err(INVALID);
+            }
+            let mut offsets = items(dynamic_offsets, dynamic_count)?;
+            for (i, &set) in items(sets, count)?.iter().enumerate() {
+                state.sets[first + i] =
+                    Some(Bound::capture(set, layout.sets[first + i], &mut offsets)?);
+            }
+            if !offsets.is_empty() {
+                return Err(INVALID);
+            }
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "system" fn push(
+    cmd: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    stage: vk::ShaderStageFlags,
+    offset: u32,
+    size: u32,
+    values: *const c_void,
+) {
+    unsafe {
+        record(cmd, |_, state| {
+            let start = offset as usize;
+            let end = start + size as usize;
+            if stage != vk::ShaderStageFlags::COMPUTE
+                || size == 0
+                || !size.is_multiple_of(4)
+                || !offset.is_multiple_of(4)
+                || end > layout.get()?.push
+            {
+                return Err(INVALID);
+            }
+            state.bytes[start..end].copy_from_slice(items(values.cast(), size)?);
+            state.written |= ((1u64 << (size / 4)) - 1) << (offset / 4);
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+    unsafe {
+        record(cmd, |stream, state| {
+            if [x, y, z].contains(&0) {
+                return Ok(());
+            }
+            if [x, y, z] != [1; 3] {
+                return Err(UNSUPPORTED);
+            }
+            let kernel = state.pipeline.as_ref().ok_or(INVALID)?.clone();
+            let required = (1u64 << (kernel.bytes / 4)) - 1;
+            if state.written & required != required {
+                return Err(INVALID);
+            }
+            let binding = state.sets[kernel.set].as_ref().ok_or(INVALID)?.clone();
+            stream
+                .dispatch(Recorded {
+                    push: state.bytes[..kernel.bytes].to_vec(),
+                    kernel,
+                    binding,
+                })
+                .map_err(error)
+        })
+    }
+}
+
+unsafe extern "system" fn execute(
+    cmd: vk::CommandBuffer,
+    count: u32,
+    secondary: *const vk::CommandBuffer,
+) {
+    unsafe {
+        record(cmd, |stream, state| {
+            for s in items(secondary, count)? {
+                stream.execute(&s.get()?.stream).map_err(error)?;
+            }
+            *state = Bindings::default();
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "system" fn barrier(
+    cmd: vk::CommandBuffer,
+    src: vk::PipelineStageFlags,
+    dst: vk::PipelineStageFlags,
+    flags: vk::DependencyFlags,
+    n: u32,
+    mem: *const vk::MemoryBarrier<'_>,
+    b: u32,
+    buffers: *const vk::BufferMemoryBarrier<'_>,
+    img: u32,
+    _: *const vk::ImageMemoryBarrier<'_>,
+) {
+    // Single queue, separately fenced jobs, write-only shader, coherent WC
+    // storage. The executor completes every job before starting its successor.
+    unsafe {
+        record(cmd, |_, _| {
+            if src.is_empty() || dst.is_empty() || !flags.is_empty() || img != 0 {
+                return Err(UNSUPPORTED);
+            }
+            let supported = vk::AccessFlags::HOST_READ
+                | vk::AccessFlags::HOST_WRITE
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::MEMORY_READ
+                | vk::AccessFlags::MEMORY_WRITE;
+            for m in items(mem, n)? {
+                if !supported.contains(m.src_access_mask | m.dst_access_mask) {
+                    return Err(UNSUPPORTED);
+                }
+            }
+            for m in items(buffers, b)? {
+                if !supported.contains(m.src_access_mask | m.dst_access_mask)
+                    || m.src_queue_family_index != m.dst_queue_family_index
+                {
+                    return Err(UNSUPPORTED);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
+    match cmd {
+        b"vkCreateCommandPool" => entry!(pool, vk::PFN_vkCreateCommandPool),
+        b"vkDestroyCommandPool" => entry!(destroy::<vk::CommandPool>, vk::PFN_vkDestroyCommandPool),
+        b"vkResetCommandPool" => entry!(reset_pool, vk::PFN_vkResetCommandPool),
+        b"vkAllocateCommandBuffers" => entry!(allocate, vk::PFN_vkAllocateCommandBuffers),
+        b"vkFreeCommandBuffers" => entry!(free, vk::PFN_vkFreeCommandBuffers),
+        b"vkBeginCommandBuffer" => entry!(begin, vk::PFN_vkBeginCommandBuffer),
+        b"vkEndCommandBuffer" => entry!(end, vk::PFN_vkEndCommandBuffer),
+        b"vkResetCommandBuffer" => entry!(reset, vk::PFN_vkResetCommandBuffer),
+        b"vkCmdBindPipeline" => entry!(bind_pipeline, vk::PFN_vkCmdBindPipeline),
+        b"vkCmdBindDescriptorSets" => entry!(bind_sets, vk::PFN_vkCmdBindDescriptorSets),
+        b"vkCmdPushConstants" => entry!(push, vk::PFN_vkCmdPushConstants),
+        b"vkCmdDispatch" => entry!(dispatch, vk::PFN_vkCmdDispatch),
+        b"vkCmdExecuteCommands" => entry!(execute, vk::PFN_vkCmdExecuteCommands),
+        b"vkCmdPipelineBarrier" => entry!(barrier, vk::PFN_vkCmdPipelineBarrier),
+        _ => None,
+    }
+}

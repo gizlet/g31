@@ -6,7 +6,8 @@ mod render;
 #[cfg(test)]
 mod tests;
 pub use render::Image;
-use render::{Clear, Render};
+pub(crate) use render::Render;
+use render::{Clear, Work};
 
 use ash::vk::{self, CommandBufferLevel as Level, CommandBufferUsageFlags as Usage};
 use g31_execution::{Commands, Device, Error, Recorder, Submit, Ticket};
@@ -29,6 +30,7 @@ pub enum State {
 
 enum Op {
     Clear(Clear),
+    Compute(crate::device::Recorded),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
 }
 
@@ -117,15 +119,18 @@ impl Data {
 pub struct Queue {
     service: Device,
     domain: Arc<Mutex<()>>,
-    render: Option<Arc<Render>>,
+    pub(crate) render: Option<Arc<Render>>,
 }
 
 impl Queue {
     pub fn open(node: std::os::fd::BorrowedFd<'_>, pending: usize) -> Result<Self> {
+        Self::from_render(Render::open(node)?, pending)
+    }
+    pub(crate) fn from_render(render: Arc<Render>, pending: usize) -> Result<Self> {
         Ok(Self {
             service: Device::new(pending, 1)?,
             domain: Arc::new(Mutex::new(())),
-            render: Some(Render::open(node)?),
+            render: Some(render),
         })
     }
 
@@ -165,11 +170,11 @@ impl Queue {
             }
             batch.collect(buffer)?;
         }
-        let ticket = if batch.clears.is_empty() {
+        let ticket = if batch.work.is_empty() {
             self.service.sync(submit)?
         } else {
             self.service
-                .submit(submit, move || render::execute(batch.clears))?
+                .submit(submit, move || render::execute(batch.work))?
         };
         for buffer in batch.buffers {
             buffer.data.lock().unwrap().pending.push(ticket.clone());
@@ -181,7 +186,7 @@ impl Queue {
 #[derive(Default)]
 struct Batch {
     buffers: Vec<Arc<Buffer>>,
-    clears: Vec<Clear>,
+    work: Vec<Work>,
 }
 
 impl Batch {
@@ -206,7 +211,8 @@ impl Batch {
         };
         for (op, _) in stream.iter() {
             match op {
-                Op::Clear(clear) => self.clears.push(clear.clone()),
+                Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
+                Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
                 Op::Secondary(child, generation) => {
                     if !generation.load(Ordering::Acquire) {
                         return Err(Error::StaleObject);
@@ -295,7 +301,7 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
-                Op::Clear(_) => false,
+                Op::Clear(_) | Op::Compute(_) => false,
                 Op::Secondary(child, generation) => {
                     child.data.lock().unwrap().state();
                     !generation.load(Ordering::Acquire)
@@ -341,6 +347,21 @@ impl Buffer {
                 data.reset();
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn dispatch(&self, operation: crate::device::Recorded) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let Recording::Open(recorder) = &mut data.recording else {
+            return Err(Error::InvalidSync);
+        };
+        recorder.record(Op::Compute(operation), &[])
+    }
+
+    pub(crate) fn invalidate_recording(&self) {
+        let mut data = self.data.lock().unwrap();
+        if matches!(data.recording, Recording::Open(_)) {
+            data.invalidate();
         }
     }
 
@@ -421,4 +442,28 @@ impl Buffer {
         data.recording = Recording::Sealed(recorder.seal());
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn host_fixture() -> Queue {
+    Queue {
+        service: Device::new(8, 1).unwrap(),
+        domain: Arc::new(Mutex::new(())),
+        render: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::device::Invocation>> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    batch
+        .work
+        .into_iter()
+        .map(|work| match work {
+            Work::Compute(cmd) => Ok(cmd),
+            Work::Clear(_) => Err(Error::InvalidSync),
+        })
+        .collect()
 }

@@ -1,6 +1,6 @@
 //! Vulkan ICD loader boundary. Only the three ICD symbols are exported.
-//! No physical device is published until its required features, commands
-//! and hardware tests are complete. The loader interface has its own version.
+//! By default no physical devices are published. Only the opt-in diagnostic
+//! path probes a render node. The loader interface has its own version.
 
 use ash::vk::{self, Handle as _};
 use std::ffi::{CStr, c_char, c_void};
@@ -9,6 +9,7 @@ use std::ptr;
 #[cfg(test)]
 use g31_core as _;
 
+mod device;
 mod physical;
 pub mod queue;
 #[cfg(test)]
@@ -24,6 +25,7 @@ struct Instance {
     dispatch: usize,
     user: *mut c_void,
     free: vk::PFN_vkFreeFunction,
+    physical: Option<physical::Physical>,
 }
 
 impl Instance {
@@ -36,6 +38,7 @@ impl Instance {
             dispatch: LOADER_MAGIC,
             user: ptr::null_mut(),
             free: None,
+            physical: physical::discover(),
         };
         let object = if let Some(cb) = callbacks {
             let (Some(allocate), Some(_), Some(free)) =
@@ -171,23 +174,33 @@ unsafe extern "system" fn enumerate_layers(
 unsafe extern "system" fn enumerate_devices(
     instance: vk::Instance,
     count: *mut u32,
-    _: *mut vk::PhysicalDevice,
+    output: *mut vk::PhysicalDevice,
 ) -> vk::Result {
     if instance == vk::Instance::null() {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    // SAFETY: no eligible device to publish. Leave the caller's array alone.
-    unsafe { empty(count) }
+    let Some(total) = (unsafe { count.as_mut() }) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let Some(device) = (unsafe { physical::for_instance(instance) }) else {
+        *total = 0;
+        return vk::Result::SUCCESS;
+    };
+    if !output.is_null() {
+        if *total == 0 {
+            return vk::Result::INCOMPLETE;
+        }
+        unsafe {
+            output.write(vk::PhysicalDevice::from_raw(
+                ptr::from_ref(device).expose_provenance() as u64,
+            ))
+        };
+    }
+    *total = 1;
+    vk::Result::SUCCESS
 }
 
-unsafe extern "system" fn device_proc_addr(
-    _: vk::Device,
-    _: *const c_char,
-) -> vk::PFN_vkVoidFunction {
-    // No VkDevice has yet been exposed.
-    None
-}
-
+use device::proc_addr as device_proc_addr;
 type Negotiate = unsafe extern "system" fn(*mut u32) -> vk::Result;
 
 /// # Safety
@@ -217,8 +230,8 @@ macro_rules! entry {
 use entry;
 
 /// # Safety
-/// A non-null name must be a NUL-terminated C string. The instance argument
-/// selects the lookup domain and is never dereferenced.
+/// A non-null name must be a NUL-terminated C string. A non-null instance
+/// must be a live instance returned by this driver.
 #[unsafe(export_name = "vk_icdGetInstanceProcAddr")]
 pub unsafe extern "system" fn instance_proc_addr(
     instance: vk::Instance,
@@ -249,7 +262,11 @@ pub unsafe extern "system" fn instance_proc_addr(
             entry!(enumerate_devices, vk::PFN_vkEnumeratePhysicalDevices)
         }
         b"vkGetDeviceProcAddr" => entry!(device_proc_addr, vk::PFN_vkGetDeviceProcAddr),
-        _ => physical::lookup(command),
+        _ => physical::lookup(command).or_else(|| {
+            let function = device::lookup(command)?;
+            unsafe { physical::for_instance(instance) }?;
+            Some(function)
+        }),
     }
 }
 

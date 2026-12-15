@@ -1,12 +1,84 @@
 //! Mandatory physical-device dispatch slots in the loader's ICD table.
-//! With no published physical devices these paths expose no capabilities.
+//! The experimental route has one scalar compute family and no version claim.
 
+use super::{Instance, LOADER_MAGIC, device::open as create_device, queue::Render};
 use super::{entry, enumerate_extensions};
-use ash::vk;
+use ash::vk::{self, Handle};
+use std::sync::Arc;
 use std::{ffi::c_char, ptr};
+
+#[repr(C)]
+pub(super) struct Physical {
+    dispatch: usize,
+    pub render: Arc<Render>,
+    gpu_id: u32,
+    heap_size: u64,
+}
+
+fn valid_node(path: &str) -> bool {
+    path.strip_prefix("/dev/dri/renderD")
+        .and_then(|n| n.parse::<u16>().ok())
+        .is_some_and(|n| (128..=191).contains(&n) && path == format!("/dev/dri/renderD{n}"))
+}
+
+pub(super) fn discover() -> Option<Physical> {
+    use std::{fs, os::fd::AsFd, os::unix::fs::FileTypeExt};
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64", not(test)))
+        || std::env::var_os("G31_DIAGNOSTIC").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return None;
+    }
+    let path = std::env::var("G31_RENDER_NODE").ok()?;
+    if !valid_node(&path)
+        || !fs::symlink_metadata(&path)
+            .ok()?
+            .file_type()
+            .is_char_device()
+    {
+        return None;
+    }
+    let file = fs::File::options().read(true).write(true).open(path).ok()?;
+    // The core validates the DRM file type, kernel interface, GPU, job slots
+    // and shader cores before exposing a device. Do not use sysfs names alone.
+    let render = Render::open(file.as_fd()).ok()?;
+    let gpu_id = unsafe { (render.compute().gpu_id)(render.device) };
+    if gpu_id > 0xffff || gpu_id & 0xf00f != 0x7003 {
+        return None;
+    }
+    let mem = fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = mem
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let heap_size = kb.checked_mul(1024)?.min((1u64 << 32) - (32 << 20));
+    if heap_size == 0 {
+        return None;
+    }
+    Some(Physical {
+        dispatch: LOADER_MAGIC,
+        render,
+        gpu_id,
+        heap_size,
+    })
+}
+
+pub(super) unsafe fn for_instance<'a>(handle: vk::Instance) -> Option<&'a Physical> {
+    let ptr = ptr::with_exposed_provenance::<Instance>(handle.as_raw() as usize);
+    // SAFETY: the opaque instance is live until the caller destroys it.
+    unsafe { ptr.as_ref() }?.physical.as_ref()
+}
+
+pub(super) unsafe fn get<'a>(handle: vk::PhysicalDevice) -> Option<&'a Physical> {
+    let ptr = ptr::with_exposed_provenance::<Physical>(handle.as_raw() as usize);
+    unsafe { ptr.as_ref() }
+}
 
 pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
     match command {
+        b"vkGetPhysicalDeviceFeatures2" => entry!(features2, vk::PFN_vkGetPhysicalDeviceFeatures2),
         b"vkGetPhysicalDeviceFeatures" => entry!(features, vk::PFN_vkGetPhysicalDeviceFeatures),
         b"vkGetPhysicalDeviceProperties" => {
             entry!(properties, vk::PFN_vkGetPhysicalDeviceProperties)
@@ -50,11 +122,77 @@ unsafe extern "system" fn features(_: vk::PhysicalDevice, out: *mut vk::Physical
     unsafe { clear(out) }
 }
 
+unsafe extern "system" fn features2(
+    device: vk::PhysicalDevice,
+    out: *mut vk::PhysicalDeviceFeatures2<'_>,
+) {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return;
+    };
+    out.features = vk::PhysicalDeviceFeatures::default();
+    let supported = unsafe { get(device) }.is_some();
+    let mut p = out.p_next;
+    for _ in 0..256 {
+        if p.is_null() {
+            return;
+        }
+        unsafe {
+            let head = &*p.cast::<vk::BaseOutStructure<'_>>();
+            let next = head.p_next.cast();
+            match head.s_type {
+                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
+                    (*p.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>())
+                        .timeline_semaphore = supported.into()
+                }
+                vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
+                    let flags = vk::PhysicalDeviceDescriptorIndexingFeatures {
+                        p_next: next,
+                        descriptor_binding_storage_buffer_update_after_bind: supported.into(),
+                        ..Default::default()
+                    };
+                    p.cast::<vk::PhysicalDeviceDescriptorIndexingFeatures<'_>>()
+                        .write(flags);
+                }
+                _ => (),
+            }
+            p = next;
+        }
+    }
+}
+
 unsafe extern "system" fn properties(
-    _: vk::PhysicalDevice,
+    device: vk::PhysicalDevice,
     out: *mut vk::PhysicalDeviceProperties,
 ) {
-    unsafe { clear(out) }
+    unsafe { clear(out) };
+    let (Some(device), Some(out)) = (unsafe { get(device) }, unsafe { out.as_mut() }) else {
+        return;
+    };
+    // Zero is deliberate. This diagnostic interface is not Vulkan conformant.
+    out.api_version = 0;
+    out.vendor_id = 0x13b5;
+    out.device_id = device.gpu_id;
+    out.device_type = vk::PhysicalDeviceType::INTEGRATED_GPU;
+    for (slot, b) in out
+        .device_name
+        .iter_mut()
+        .zip(b"Mali-G31 (Gizlet diagnostic compute)")
+    {
+        *slot = *b as c_char;
+    }
+    let l = &mut out.limits;
+    l.max_compute_work_group_count = [1; 3];
+    l.max_compute_work_group_size = [1; 3];
+    l.max_compute_work_group_invocations = 1;
+    l.max_bound_descriptor_sets = 8;
+    l.max_per_stage_descriptor_storage_buffers = 1;
+    l.max_descriptor_set_storage_buffers = 1;
+    l.max_descriptor_set_storage_buffers_dynamic = 1;
+    l.max_storage_buffer_range = u32::MAX;
+    l.max_push_constants_size = 248;
+    l.min_storage_buffer_offset_alignment = 4;
+    l.min_memory_map_alignment = 4096;
+    l.non_coherent_atom_size = 1;
 }
 
 unsafe extern "system" fn format_properties(
@@ -66,10 +204,20 @@ unsafe extern "system" fn format_properties(
 }
 
 unsafe extern "system" fn memory_properties(
-    _: vk::PhysicalDevice,
+    device: vk::PhysicalDevice,
     out: *mut vk::PhysicalDeviceMemoryProperties,
 ) {
-    unsafe { clear(out) }
+    unsafe { clear(out) };
+    let (Some(device), Some(out)) = (unsafe { get(device) }, unsafe { out.as_mut() }) else {
+        return;
+    };
+    out.memory_type_count = 1;
+    out.memory_heap_count = 1;
+    out.memory_heaps[0].size = device.heap_size;
+    out.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    out.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
 }
 
 unsafe extern "system" fn image_properties(
@@ -85,11 +233,30 @@ unsafe extern "system" fn image_properties(
 }
 
 unsafe extern "system" fn queue_properties(
-    _: vk::PhysicalDevice,
+    device: vk::PhysicalDevice,
     count: *mut u32,
-    _: *mut vk::QueueFamilyProperties,
+    out: *mut vk::QueueFamilyProperties,
 ) {
-    unsafe { clear(count) }
+    let Some(count) = (unsafe { count.as_mut() }) else {
+        return;
+    };
+    if unsafe { get(device) }.is_none() {
+        *count = 0;
+        return;
+    }
+    if !out.is_null() {
+        if *count == 0 {
+            return;
+        }
+        unsafe {
+            out.write(vk::QueueFamilyProperties {
+                queue_flags: vk::QueueFlags::COMPUTE,
+                queue_count: 1,
+                ..Default::default()
+            })
+        };
+    }
+    *count = 1;
 }
 
 unsafe extern "system" fn sparse_properties(
@@ -114,15 +281,21 @@ unsafe extern "system" fn extensions(
     unsafe { enumerate_extensions(layer, count, out) }
 }
 
-unsafe extern "system" fn create_device(
-    _: vk::PhysicalDevice,
-    _: *const vk::DeviceCreateInfo<'_>,
-    _: *const vk::AllocationCallbacks<'_>,
-    out: *mut vk::Device,
-) -> vk::Result {
-    if !out.is_null() {
-        // SAFETY: Vulkan requires an exclusive output pointer.
-        unsafe { ptr::write(out, vk::Device::null()) };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagnostic_discovery_never_runs_in_host_tests() {
+        assert!(discover().is_none());
+        assert!(valid_node("/dev/dri/renderD128"));
+        for bad in [
+            "/dev/dri/renderD127",
+            "/dev/dri/renderD192",
+            "/dev/dri/renderD0128",
+            "/dev/dri/card0",
+            "/dev/dri/renderD128/../card0",
+        ] {
+            assert!(!valid_node(bad));
+        }
     }
-    vk::Result::ERROR_INITIALIZATION_FAILED
 }
