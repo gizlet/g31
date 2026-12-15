@@ -21,7 +21,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::SURFACES
     | g31_abi::DEVICE_PINS
     | g31_abi::SHADER_OBJECTS
-    | g31_abi::CONDITIONAL_BIND;
+    | g31_abi::CONDITIONAL_BIND
+    | g31_abi::LINEAR_DRAWS;
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
 }
@@ -207,6 +208,24 @@ thread_local! {
 fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
     Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
 }
+pub fn flush_current() -> Result<()> {
+    CURRENT.with_borrow(|slot| {
+        let Some(current) = slot else { return Ok(()) };
+        let context = lock(&current.context);
+        let Some(s) = &context.shader else {
+            return Ok(());
+        };
+        // SAFETY: the binding keeps this exact token alive. Avoid flushing a
+        // newer GLX binding into an earlier EGL draw surface.
+        if !unsafe { (s.table.is_current)(s.handle) } {
+            return Ok(());
+        }
+        if let Some(target) = &current.draw {
+            lock(target).flush(s.table)?;
+        }
+        Ok(())
+    })
+}
 pub fn unbind() {
     CURRENT.with_borrow_mut(|b| {
         if let Some(prev) = b.as_ref()
@@ -222,6 +241,7 @@ pub fn unbind() {
     });
 }
 pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
+    flush_current()?;
     display(handle, |d| {
         if ctx.is_null() {
             if !draw.is_null() || !read.is_null() {
@@ -290,6 +310,7 @@ pub fn swap(handle: P, s: P) -> Result<()> {
     if !current {
         return Err(BAD_SURFACE);
     }
+    flush_current()?;
     lock(&surface).swap()
 }
 pub fn current<T>(

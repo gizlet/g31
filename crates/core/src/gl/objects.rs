@@ -77,6 +77,7 @@ impl Link {
 
 #[derive(Default)]
 pub struct Objects {
+    pub(super) buffers: super::vertex::Names,
     last: u32,
     shaders: HashMap<u32, Shader>,
     programs: HashMap<u32, Link>,
@@ -222,6 +223,7 @@ impl Objects {
 }
 pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
+    pub(super) inputs: super::vertex::Inputs,
     pub objects: Group,
     pub client: Client,
     bound: Option<(u32, Arc<Executable>)>,
@@ -233,6 +235,7 @@ pub struct Recorded {
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
         Self {
+            inputs: Default::default(),
             client,
             objects,
             bound: None,

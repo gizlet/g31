@@ -214,6 +214,38 @@ impl Surface {
                 u32::from_le_bytes(bytes),
             )
         };
+        self.check(rc)
+    }
+    pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi) -> Result<(), i32> {
+        if !(gl.pending)() {
+            // End the previous color pass even if it did not contain triangles.
+            // SAFETY: without packets core only drops the clear marker.
+            unsafe {
+                (gl.flush)(null_mut(), null_mut(), 0, 0, 0, 0);
+            }
+            return Ok(());
+        }
+        let img = self.image()?;
+        let format = match (self.layout.swap_rb, self.layout.opaque) {
+            (true, true) => b"XR24",
+            (true, false) => b"AR24",
+            (false, true) => b"XB24",
+            (false, false) => b"AB24",
+        };
+        // SAFETY: exclusive ownership of this frame pins the device and BO.
+        let rc = unsafe {
+            (gl.flush)(
+                img.render,
+                img.storage,
+                self.size[0],
+                self.size[1],
+                img.stride,
+                u32::from_le_bytes(*format),
+            )
+        };
+        self.check(rc)
+    }
+    fn check(&mut self, rc: i32) -> Result<(), i32> {
         if rc == g31_abi::BUSY {
             return Err(BAD_ACCESS);
         }

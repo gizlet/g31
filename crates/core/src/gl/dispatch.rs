@@ -33,6 +33,10 @@ static TABLE: GlApi = GlApi {
     get_proc,
     record_error,
     unbind,
+    begin: super::vertex::begin,
+    pending: super::vertex::pending,
+    flush: super::vertex::flush,
+    is_current,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
@@ -67,6 +71,13 @@ unsafe extern "C" fn destroy(ctx: Handle) {
     // SAFETY: transfer the external context handle. TLS retains bound state.
     unsafe { release(ctx.cast::<Arc<Session>>()) }
 }
+unsafe extern "C" fn is_current(expected: Handle) -> bool {
+    // SAFETY: the window system holds an external owner during the query.
+    let Some(expected) = (unsafe { expected.cast::<Arc<Session>>().as_ref() }) else {
+        return false;
+    };
+    CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)))
+}
 unsafe extern "C" fn unbind(expected: Handle) -> bool {
     // SAFETY: the window system retains the expected context until return.
     let Some(expected) = (unsafe { expected.cast::<Arc<Session>>().as_ref() }) else {
@@ -100,7 +111,7 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
         true
     })
 }
-fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     CURRENT.with_borrow(|bound| {
         let Some(ctx) = bound else {
             return T::default();
@@ -117,7 +128,7 @@ fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
         }
     })
 }
-extern "C" fn record_error(error: u32) {
+pub(super) extern "C" fn record_error(error: u32) {
     current::<()>(|_| Err(error))
 }
 extern "C" fn get_error() -> u32 {
@@ -333,6 +344,32 @@ unsafe extern "C" fn uniform_location(p: u32, name: *const c_char) -> i32 {
 unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
 }
+unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
+    current(|ctx| {
+        if count < 0 || (transpose != 0 && ctx.client == Client::Es) {
+            return Err(INVALID_VALUE);
+        }
+        if count == 0 || location == -1 {
+            return Ok(());
+        }
+        if count != 1 {
+            return Err(INVALID_OPERATION);
+        }
+        if data.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: the caller supplies one 4 by 4 float matrix for the call.
+        let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
+        if transpose != 0 {
+            for i in 0..4 {
+                for j in 0..i {
+                    value.swap(i * 4 + j, j * 4 + i);
+                }
+            }
+        }
+        ctx.uniform(location, &value)
+    })
+}
 unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if name.is_null() {
         return null();
@@ -340,9 +377,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
     macro_rules! commands{
-        ($($gl:literal=>$f:ident),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>null()}}
+        ($($gl:literal=>$f:ident),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>super::vertex::lookup(name)}}
     }
     commands! {
+        b"glUniformMatrix4fv"=>matrix4,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,
         b"glIsShader"=>is_shader,b"glIsProgram"=>is_program,b"glDeleteShader"=>delete_shader,b"glDeleteProgram"=>delete_program,
         b"glAttachShader"=>attach,b"glDetachShader"=>detach,b"glShaderSource"=>source,b"glCompileShader"=>compile,
@@ -363,6 +401,7 @@ mod tests {
             let egl = create(0x30a0, null_mut());
             let glx = create(0x30a2, null_mut());
             assert!(bind(egl) && bind(glx));
+            assert!(is_current(glx) && !is_current(egl));
             let s = create_shader(0x8b31);
             assert_ne!(s, 0);
             assert!(!unbind(egl));

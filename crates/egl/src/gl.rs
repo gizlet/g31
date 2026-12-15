@@ -42,10 +42,24 @@ extern "C" fn clear(mask: u32) {
         if let Err(e) = lock(s).clear(api, c.color) {
             c.lost = e == CONTEXT_LOST;
             record(c, if c.lost { 0x507 } else { INVALID_OPERATION });
+        } else if let Ok(table) = state::dispatch() {
+            (table.begin)(u32::from_le_bytes(c.color));
         }
     })
 }
 unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
+    if let Err(e) = state::flush_current() {
+        return current(false, (), |c, _| {
+            record(
+                c,
+                if e == CONTEXT_LOST {
+                    0x507
+                } else {
+                    INVALID_OPERATION
+                },
+            )
+        });
+    }
     current(true, (), |c, read| {
         if w < 0 || h < 0 {
             return record(c, INVALID_VALUE);
