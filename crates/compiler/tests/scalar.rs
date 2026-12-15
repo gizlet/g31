@@ -287,3 +287,110 @@ fn pressure_and_long_inputs_fail_or_compile_within_bounds() {
         (MAX_NODES * 3) as u32
     );
 }
+
+const MAD: &[u8] = include_bytes!("shaders/mad.spv");
+const FUSED: &[u8] = include_bytes!("shaders/fused.spv");
+
+#[test]
+fn khronos_glslang_modules() {
+    use spirv::compile_spirv;
+    for (specs, bias) in [(&[][..], 7), (&[(3, 0)][..], 0), (&[(3, 19001)][..], 19001)] {
+        let module = compile_spirv(MAD, "main", specs).unwrap();
+        assert_eq!((module.set, module.binding, module.push_bytes), (0, 0, 12));
+        let observed = run(&module.kernel, &[91, 37, 12]);
+        assert_eq!(observed, (91u32 * 37 + 12).wrapping_sub(bias));
+    }
+    let module = compile_spirv(FUSED, "main", &[]).unwrap();
+    assert_eq!((module.set, module.binding, module.push_bytes), (0, 0, 12));
+    let values = [1.0f32 + f32::EPSILON, 1.0f32 - f32::EPSILON, -1.0];
+    assert_eq!(
+        run(&module.kernel, &values.map(f32::to_bits)),
+        values[0].mul_add(values[1], values[2]).to_bits()
+    );
+}
+
+fn patch(original: &[u8], opcode: u16, nth: usize, at: usize, new: u32) -> Vec<u8> {
+    let mut b = original.to_vec();
+    let mut pc = 20;
+    let mut seen = 0;
+    while pc < b.len() {
+        let first = load(&b, pc);
+        if first as u16 == opcode {
+            if nth == seen {
+                let start = pc + 4 * at;
+                b[start..start + 4].copy_from_slice(&new.to_le_bytes());
+                return b;
+            }
+            seen += 1;
+        }
+        pc += (first >> 16) as usize * 4;
+    }
+    panic!("instruction missing")
+}
+
+#[test]
+fn malformed_spirv_is_not_executable() {
+    use spirv::{FrontendError, compile_spirv};
+    for (op, nth, at, new) in [
+        (17, 0, 0, 0),
+        (17, 0, 0, u32::MAX),
+        (17, 0, 1, 2), // length and capability
+        (14, 0, 1, 1),
+        (14, 0, 2, 3), // addressing and memory model
+        (15, 0, 1, 4),
+        (15, 0, 2, 0),
+        (16, 0, 3, 2), // entry and local size
+        (71, 0, 2, 0),
+        (71, 2, 2, 700),
+        (72, 2, 4, 12), // block layout
+        (21, 0, 2, 64),
+        (21, 1, 1, 6),
+        (30, 0, 2, 99), // type size, duplicate ID, reference
+        (65, 0, 4, 9),
+        (61, 0, 3, 29),
+        (132, 0, 4, u32::MAX), // invalid load and failed dominance
+        (65, 0, 4, 26),
+        (62, 0, 1, 16),
+        (62, 0, 2, 1), // dynamic struct index and output
+        (54, 0, 1, 6),
+        (56, 0, 0, 0x0001_00fd),
+    ] {
+        let modified = patch(MAD, op, nth, at, new);
+        assert!(
+            compile_spirv(&modified, "main", &[]).is_err(),
+            "op {op}, at {at}"
+        );
+    }
+    assert!(compile_spirv(&patch(FUSED, 15, 0, 6, 9), "main", &[]).is_err());
+    assert!(compile_spirv(&patch(FUSED, 12, 0, 4, 51), "main", &[]).is_err());
+    assert!(compile_spirv(MAD, "other", &[]).is_err());
+    assert_eq!(
+        compile_spirv(MAD, "main", &[(3, 1), (3, 2)]).unwrap_err(),
+        FrontendError::Specialization
+    );
+    assert_eq!(
+        compile_spirv(MAD, "main", &[(4, 1)]).unwrap_err(),
+        FrontendError::Specialization
+    );
+    for (i, w) in [(0, 0u32), (1, 0x0001_0700), (3, 0xffff_ffff), (4, 1)] {
+        let mut bad = MAD.to_vec();
+        bad[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        assert!(compile_spirv(&bad, "main", &[]).is_err());
+    }
+}
+
+#[test]
+fn every_spirv_truncation_and_extreme_word_is_bounded() {
+    for source in [MAD, FUSED] {
+        for end in 0..source.len() {
+            assert!(spirv::compile_spirv(&source[..end], "main", &[]).is_err());
+        }
+        for offset in (0..source.len()).step_by(4) {
+            let mut mutated = source.to_vec();
+            mutated[offset..offset + 4].fill(255);
+            // Some fields, e.g. generator ID or a u32 literal, can be
+            // legally changed. The parser must not panic or run unbounded.
+            let _ = spirv::compile_spirv(&mutated, "main", &[]);
+        }
+    }
+}

@@ -1,0 +1,15 @@
+#version 310 es
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Params {
+    highp uint a;
+    highp uint b;
+    highp uint c;
+} p;
+layout(set = 0, binding = 0, std430) writeonly buffer Result {
+    highp uint word;
+} result;
+layout(constant_id = 3) const highp uint bias = 7u;
+
+void main() {
+    result.word = p.a * p.b + p.c - bias;
+}

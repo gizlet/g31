@@ -2,6 +2,7 @@
 //! evaluates one expression per dispatch and stores exactly one 32-bit word.
 //! Floating-point and integer source types are never implicitly converted.
 #![forbid(unsafe_code)]
+pub mod spirv;
 
 pub use g31_bifrost::COMPUTE_BYTES;
 use g31_bifrost::{

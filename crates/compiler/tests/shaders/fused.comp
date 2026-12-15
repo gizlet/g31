@@ -1,0 +1,14 @@
+#version 320 es
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Params {
+    highp float a;
+    highp float b;
+    highp float c;
+} p;
+layout(set = 0, binding = 0, std430) writeonly buffer Result {
+    highp float word;
+} result;
+
+void main() {
+    result.word = fma(p.a, p.b, p.c);
+}
