@@ -1,0 +1,289 @@
+//! Independent host interpreter of the emitted single-tuple encoding.
+//! Intentionally uses physical word slices rather than the ISA packer's
+//! fields, and obtains inputs from the real job's uniform block.
+use g31_compiler::{Error, Expr::*, Type::*, *};
+
+const JOB: u64 = 0x0200_0000;
+const CODE: u64 = 0x0300_0000;
+const OUT: u64 = 0x0412_3450;
+
+fn load(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn run(k: &ScalarKernel, input: &[u32]) -> u32 {
+    let b = k.job(JOB, CODE, OUT, input).unwrap();
+    let count = load(&b, 240) >> 15;
+    let uniform = |pair: u32, half: u32| {
+        assert!(pair < count);
+        load(&b, 320 + 8 * (pair as usize) + 4 * (half as usize))
+    };
+    let mut reg = [None; 16];
+    let code = k.code();
+    let end = k.stats().clauses * 16;
+    assert_eq!(&code[end..], &[0; 112]);
+    for (i, clause) in code[..end].as_chunks::<16>().0.iter().enumerate() {
+        let [a, b, c, d] = std::array::from_fn(|j| load(clause, j * 4));
+        assert_eq!(a & 0xf8, 0x48);
+        let fau = (a >> 8) & 255;
+        let dst = (a >> 16) & 63;
+        let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
+        let ctrl = (b >> 7) & 15;
+        let mode = if ctrl == 0 { ports[1] >> 2 } else { ctrl };
+        if mode != 3 {
+            assert_eq!(ports[2], dst);
+        }
+        let fma = (b >> 11) | (c & 3) << 21;
+        let add = (c >> 2) & 0x1ffff | (a & 7) << 17;
+        let read = |selector: u32| match selector & 7 {
+            0 => {
+                assert!(ctrl != 0 || ports[1] & 2 == 0);
+                reg[ports[0] as usize].unwrap()
+            }
+            1 => {
+                assert!(ctrl != 0 && ports[0] < ports[1]);
+                reg[ports[1] as usize].unwrap()
+            }
+            2 => {
+                assert_eq!(mode, 3);
+                reg[ports[2] as usize].unwrap()
+            }
+            3 => 0,
+            half @ (4 | 5) => {
+                assert!(fau >= 128);
+                uniform(fau - 128, half - 4)
+            }
+            _ => panic!("unexpected forwarding selector"),
+        };
+        let header = u64::from(d) << 13 | u64::from(c >> 19);
+        if i + 1 == k.stats().clauses {
+            assert_eq!((fma, add & !63, mode), (0x701963, 0x62c40, 8));
+            let addr = u64::from(read(add)) | (u64::from(read(add >> 3)) << 32);
+            assert_eq!(addr, OUT);
+            assert_eq!(header & !(63 << 18), 6 << 35);
+            return reg[(header >> 18 & 63) as usize].unwrap();
+        }
+        let next_store = i + 2 == k.stats().clauses;
+        assert_eq!(
+            header,
+            if next_store {
+                (6 << 40) | (1 << 24) | 0x11800
+            } else {
+                0x11800
+            }
+        );
+        let value = if fma == 0x701963 {
+            assert_eq!(mode, 13);
+            let (a, b) = (read(add), read(add >> 3));
+            match add & !63 {
+                0xbc600 => a.wrapping_add(b),
+                0xbd600 => a.wrapping_sub(b),
+                _ => panic!("unexpected ADD pipe opcode"),
+            }
+        } else {
+            assert_eq!(add, 0x3d964);
+            assert!(matches!(mode, 3 | 9));
+            if fma & !7 == 0x701968 {
+                read(fma)
+            } else {
+                let (lhs, rhs) = (read(fma), read(fma >> 3));
+                let (x, y) = (f32::from_bits(lhs), f32::from_bits(rhs));
+                match fma & !63 {
+                    0x73c0c0 => lhs.wrapping_mul(rhs),
+                    0x2c0000 => (x + y).to_bits(),
+                    0x2c0100 => (x - y).to_bits(),
+                    _ => {
+                        assert_eq!(fma & !0x401ff, 0);
+                        let z = f32::from_bits(read(fma >> 6));
+                        x.mul_add(y, if fma & 0x40000 != 0 { -z } else { z })
+                            .to_bits()
+                    }
+                }
+            }
+        };
+        reg[dst as usize] = Some(value);
+    }
+    panic!("missing terminal store");
+}
+
+#[test]
+fn actual_probe_image() {
+    let k = probe_kernel().unwrap();
+    assert_eq!(k.code().len(), 208);
+    assert_eq!(
+        k.stats(),
+        Stats {
+            clauses: 6,
+            peak_registers: 4,
+            input_words: 3,
+            literal_words: 0,
+            output: U32
+        }
+    );
+    for [a, b, c] in [
+        [91u32, 37, 12],
+        [0, 0, 0],
+        [1, 2, 3],
+        [0xffff_ffff, 19, 7],
+        [0x55aa, 0xabcd, 0xcdef_7788],
+    ] {
+        assert_eq!(run(&k, &[a, b, c]), a.wrapping_mul(b).wrapping_add(c));
+    }
+}
+
+#[test]
+fn fold_cse_dce_preserve_dynamic_argument() {
+    let src = [
+        Input(U32, 0),
+        Literal(U32, u32::MAX),
+        Literal(U32, 2),
+        IAdd(1, 2),
+        IAdd(0, 3),
+        Input(U32, 0),
+        Literal(U32, 1),
+        IAdd(5, 6),
+        ISub(4, 7),
+        IMul(3, 7),
+    ];
+    let k = compile(&src, 8).unwrap();
+    assert_eq!(k.stats().literal_words, 1);
+    assert_eq!(k.stats().clauses, 5);
+    assert_eq!(run(&k, &[91]), 0);
+    assert_eq!(run(&compile(&src, 3).unwrap(), &[]), 1);
+    assert_eq!(run(&compile(&src, 9).unwrap(), &[20]), 21);
+}
+
+#[test]
+fn f32_contraction_is_explicit() {
+    let src = [
+        Input(F32, 0),
+        Input(F32, 1),
+        Input(F32, 2),
+        FMul(0, 1),
+        FAdd(3, 2),
+        Fma(0, 1, 2),
+        FSub(2, 1),
+        Fma(0, 0, 2),
+    ];
+    let x = 1.0f32 + f32::EPSILON;
+    let y = 1.0f32 - f32::EPSILON;
+    let z = -1.0f32;
+    let args = [x, y, z].map(f32::to_bits);
+    assert_ne!(x.mul_add(y, z), x * y + z);
+    for (output, expected) in [
+        (4, x * y + z),
+        (5, x.mul_add(y, z)),
+        (6, z - y),
+        (7, x.mul_add(x, z)),
+    ] {
+        assert_eq!(
+            run(&compile(&src, output).unwrap(), &args),
+            expected.to_bits()
+        );
+    }
+    let mul = compile(&src, 3).unwrap();
+    assert_eq!(
+        run(&mul, &[(-0.0f32).to_bits(), 1.0f32.to_bits()]),
+        (-0.0f32).to_bits()
+    );
+    assert!(f32::from_bits(run(&mul, &[f32::NAN.to_bits(), 1.0f32.to_bits()])).is_nan());
+}
+
+#[test]
+fn generated_arithmetic_programs() {
+    let mut state = 182734u32;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for _ in 0..128 {
+        let arg = random();
+        let mut src = vec![Input(U32, 0)];
+        let mut value = arg;
+        for _ in 0..50 {
+            let n = src.len();
+            let lit = random();
+            src.push(Literal(U32, lit));
+            match random() % 4 {
+                0 => {
+                    src.push(IAdd(n, n - 1));
+                    value = lit.wrapping_add(value);
+                }
+                1 => {
+                    src.push(IMul(n - 1, n));
+                    value = value.wrapping_mul(lit);
+                }
+                2 => {
+                    src.push(ISub(n, n - 1));
+                    value = lit.wrapping_sub(value);
+                }
+                _ => {
+                    src.push(ISub(n - 1, n));
+                    value = value.wrapping_sub(lit);
+                }
+            }
+        }
+        let k = compile(&src, src.len() - 1).unwrap();
+        assert_eq!(run(&k, &[arg]), value);
+    }
+}
+
+#[test]
+fn reject_bad_ir_including_dead_code() {
+    assert_eq!(compile(&[], 0).unwrap_err(), Error::BadOutput);
+    assert_eq!(
+        compile(&[Input(F32, 0); MAX_NODES + 1], 0).unwrap_err(),
+        Error::TooManyNodes
+    );
+    assert_eq!(
+        compile(&[Input(U32, 0), IMul(0, 1)], 0).unwrap_err(),
+        Error::InvalidReference {
+            node: 1,
+            reference: 1
+        }
+    );
+    assert_eq!(
+        compile(&[Input(U32, 0), FAdd(0, 0)], 1).unwrap_err(),
+        Error::TypeMismatch { node: 1 }
+    );
+    assert_eq!(
+        compile(&[Input(F32, 0), Input(U32, 0)], 1).unwrap_err(),
+        Error::TypeMismatch { node: 1 }
+    );
+    assert_eq!(
+        compile(&[Input(F32, 62)], 0).unwrap_err(),
+        Error::UniformLimit
+    );
+    assert_eq!(
+        compile(&[Input(F32, 61), Literal(F32, 0), FAdd(0, 1)], 2).unwrap_err(),
+        Error::UniformLimit
+    );
+    assert_eq!(
+        probe_kernel().unwrap().job(JOB, CODE, OUT, &[1, 2]),
+        Err(Error::InputLayout)
+    );
+}
+
+#[test]
+fn pressure_and_long_inputs_fail_or_compile_within_bounds() {
+    let mut src: Vec<_> = (0..17).map(|slot| Input(U32, slot)).collect();
+    let mut head = 0;
+    for i in 1..17 {
+        src.push(IAdd(head, i));
+        head = src.len() - 1;
+    }
+    assert_eq!(
+        compile(&src, head).unwrap_err(),
+        Error::RegisterPressure { node: 16 }
+    );
+    let mut src = vec![Input(U32, 0)];
+    for i in 1..MAX_NODES {
+        src.push(IAdd(i - 1, 0));
+    }
+    assert_eq!(
+        run(&compile(&src, MAX_NODES - 1).unwrap(), &[3]),
+        (MAX_NODES * 3) as u32
+    );
+}
