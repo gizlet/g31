@@ -123,11 +123,33 @@ pub fn manifest(entries: &std::collections::BTreeMap<String, String>) -> Result<
         )?;
         verify(&format!("sdk/lib/lib{lib}.so"), link(abi).as_bytes())?;
     }
-    for (sample, _) in SAMPLES {
-        ensure!(
-            entries.contains_key(&format!("sdk/examples/{sample}.c")),
-            "missing public example {sample}"
-        );
+    for (path, data) in [
+        (
+            "sdk/share/doc/g31/registry.lock",
+            include_bytes!("../../../../registry/sources.lock").as_slice(),
+        ),
+        (
+            "sdk/README.md",
+            include_bytes!("../../../../packaging/sdk/README.md"),
+        ),
+        (
+            "sdk/examples/egl-gles.c",
+            include_bytes!("../../../../packaging/sdk/examples/egl-gles.c"),
+        ),
+        (
+            "sdk/examples/glx.c",
+            include_bytes!("../../../../packaging/sdk/examples/glx.c"),
+        ),
+        (
+            "sdk/examples/vulkan.c",
+            include_bytes!("../../../../packaging/sdk/examples/vulkan.c"),
+        ),
+        (
+            "sdk/examples/check.c",
+            include_bytes!("../../../../abi/check.c"),
+        ),
+    ] {
+        verify(path, data)?;
     }
     Ok(())
 }
@@ -136,6 +158,9 @@ pub fn probe() -> Result<()> {
         build::native(),
         "Linux AArch64 is required for the public SDK probe"
     );
+    // Prevent a missing staged provider from passing via the system GBM.
+    // A present loose tree must match every entry of the reviewed archive.
+    crate::verdict::verify_package(Path::new("dist/graphics.json"))?;
     let sdk = Path::new("dist/sdk").canonicalize()?;
     let runtime = Path::new("dist/runtime/lib").canonicalize()?;
     let dir = Path::new("target/sdk-check");
@@ -167,13 +192,17 @@ pub fn probe() -> Result<()> {
             "wrong public library for {module}"
         );
     }
-    for (sample, modules) in SAMPLES {
+    for (sample, modules) in SAMPLES.into_iter().chain([("glx", ["gl"].as_slice())]) {
         let source = format!("examples/{sample}.c");
         ensure!(
             fs::read(sdk.join(&source))? == fs::read(Path::new("packaging/sdk").join(&source))?,
             "changed SDK example {sample}"
         );
-        let binary = dir.join(sample);
+        let binary = dir.join(if modules == ["gl"] {
+            "glx-legacy-link"
+        } else {
+            sample
+        });
         let mut cc = Command::new("cc");
         cc.args(["-std=c11", "-Werror", "-Wall", "-Wextra", "-I"])
             .arg(sdk.join("include"))
@@ -212,11 +241,33 @@ pub fn probe() -> Result<()> {
             "{sample} links the wrong ABI: {:?}",
             elf.libraries
         );
+        if sample == "egl-gles" {
+            let trace = Command::new(&binary)
+                .env("LD_TRACE_LOADED_OBJECTS", "1")
+                .env_remove("LD_PRELOAD")
+                .env("LD_LIBRARY_PATH", &runtime)
+                .output()?;
+            ensure!(
+                trace.status.success(),
+                "cannot inspect the SDK sample's load paths"
+            );
+            let paths = String::from_utf8(trace.stdout)?;
+            for soname in ["libgbm.so.1", "libg31_core.so.1"] {
+                let prefix = format!("{soname} => {} (", runtime.join(soname).display());
+                ensure!(
+                    paths
+                        .lines()
+                        .any(|line| line.trim_start().starts_with(&prefix)),
+                    "the SDK example did not load the staged {soname}"
+                );
+            }
+        }
         run(Command::new("timeout")
             .arg("20")
             .arg(&binary)
             .env("LD_LIBRARY_PATH", &runtime)
             .env("LD_BIND_NOW", "1")
+            .env_remove("LD_PRELOAD")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY"))?;
     }

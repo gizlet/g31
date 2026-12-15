@@ -336,7 +336,9 @@ pub(super) fn verify_archives(
         );
         seen.insert(name);
         let loose = root.join(part);
-        if loose.try_exists()? || loose.is_symlink() {
+        let expanded = loose.try_exists()? || loose.is_symlink();
+        let mut loose_members = BTreeSet::new();
+        if expanded {
             ensure!(
                 loose.is_dir() && !loose.is_symlink(),
                 "invalid loose tree {part}"
@@ -350,6 +352,7 @@ pub(super) fn verify_archives(
                     expected.get(key) == Some(&file_hash(&file)?),
                     "loose payload mismatch {key}"
                 );
+                loose_members.insert(key.to_owned());
             }
         }
         let mut tar = tar::Archive::new(fs::File::open(path)?);
@@ -364,6 +367,10 @@ pub(super) fn verify_archives(
                 "invalid archive member {rel}"
             );
             let key = format!("{part}/{rel}");
+            ensure!(
+                !expanded || loose_members.remove(&key),
+                "missing loose member {key}"
+            );
             ensure!(seen.insert(key.clone()), "duplicate archive member {key}");
             let digest = if matches!(part, "runtime" | "weston") && rel.starts_with("lib/") {
                 let mut data = Vec::new();
@@ -384,6 +391,7 @@ pub(super) fn verify_archives(
                 "archive member digest mismatch {key}"
             );
         }
+        ensure!(loose_members.is_empty(), "unmatched loose files in {part}");
     }
     ensure!(
         seen.len() == expected.len(),
@@ -533,6 +541,8 @@ mod tests {
         fs::remove_dir_all(&notes).unwrap();
 
         let dso = dist.join("runtime/lib/libgbm.so.1");
+        fs::remove_file(&dso).unwrap();
+        assert!(verify_archives(&dist, &inventory).is_err());
         fs::write(&dso, b"broken").unwrap();
         assert!(verify_archives(&dist, &inventory).is_err());
         assert!(install(&stage, &dist).is_err());

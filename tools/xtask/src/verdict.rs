@@ -231,6 +231,9 @@ struct Loaded {
     build_id: String,
 }
 
+pub fn verify_package(path: &Path) -> Result<()> {
+    Candidate::load(path).map(drop)
+}
 impl Candidate {
     fn load(path: &Path) -> Result<Self> {
         ensure!(
