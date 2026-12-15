@@ -38,6 +38,17 @@ pub fn encode_scalar_compute(
         }
     }
 
+    Ok(compute_record(job_gpu, code_gpu, dst_gpu, inputs))
+}
+
+/// Shared fields for a validated, private JM compute job image. Multi-
+/// invocation kernels replace the grid fields and enable their preloads.
+pub(crate) fn compute_record(
+    job_gpu: u64,
+    code_gpu: u64,
+    dst_gpu: u64,
+    inputs: &[u32],
+) -> [u8; COMPUTE_BYTES] {
     let mut b = [0; COMPUTE_BYTES];
     single(JobType::Compute, &mut b);
     // Match the JM compute barrier even for a single isolated dispatch.
@@ -58,5 +69,5 @@ pub fn encode_scalar_compute(
     for (i, &input) in inputs.iter().enumerate() {
         word(&mut b, 328 + i * 4, input);
     }
-    Ok(b)
+    b
 }

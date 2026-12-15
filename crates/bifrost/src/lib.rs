@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+pub mod blit;
 mod compute;
 mod decode;
 mod frame;
