@@ -134,6 +134,17 @@ impl Display {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         }
+        static FILES: g31_abi::open_file::Files<Kms> = g31_abi::open_file::Files::new();
+        let kms = FILES.get_or_open(
+            file,
+            |k| &k.file,
+            |file| {
+                Ok(Kms {
+                    file,
+                    handles: Mutex::default(),
+                })
+            },
+        )?;
         let mut selected: Handle = std::ptr::null_mut();
         for minor in 128..192 {
             use std::os::unix::fs::OpenOptionsExt;
@@ -164,13 +175,7 @@ impl Display {
         if selected.is_null() {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok((
-            Self(Arc::new(Kms {
-                file,
-                handles: Mutex::default(),
-            })),
-            selected,
-        ))
+        Ok((Self(kms), selected))
     }
 
     pub fn allocate(&self, layout: Layout) -> io::Result<(Arc<Scanout>, Layout)> {

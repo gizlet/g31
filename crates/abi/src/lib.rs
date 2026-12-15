@@ -1,4 +1,5 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
+pub mod open_file;
 pub mod surface;
 use std::ffi::c_void;
 use std::ptr;

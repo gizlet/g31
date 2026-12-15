@@ -128,7 +128,7 @@ impl Device {
         if kind == MemoryKind::Cached && self.info().drm_version[1] < 6 {
             return Err(unsupported("WB cache management needs Panfrost 1.6"));
         }
-        let (size, flags) = kind.layout(bytes, self.0.page)?;
+        let (size, flags) = kind.layout(bytes, self.0.info.page_size)?;
         let mut arg = drm::CreateBo {
             size,
             flags,
@@ -216,7 +216,7 @@ impl Device {
                     flags = info.flags;
                 }
             }
-            validate_va(a.va, a.size, flags, self.0.page)?;
+            validate_va(a.va, a.size, flags, self.0.info.page_size)?;
             Ok((next_id()?, flags))
         };
         let (generation, flags) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
@@ -415,7 +415,7 @@ impl Buffer {
         if !self.is_write_back() || self.0.device.info.coherent {
             return Ok(());
         }
-        let (offset, size) = cache_range(offset, len, self.0.device.page)?;
+        let (offset, size) = cache_range(offset, len, self.0.device.info.page_size)?;
         let op = drm::SyncOp {
             handle: self.handle(),
             op: u32::from(invalidate),

@@ -35,6 +35,9 @@ pub struct DeviceInfo {
     pub gpu_revision: u32,
     pub shader_present: u64,
     pub js_present: u64,
+    pub js_features: [u64; 16],
+    pub texture_features: [u64; 4],
+    pub page_size: u32,
     pub tiler_features: u64,
     pub thread_tls_alloc: u64,
     pub max_threads: u64,
@@ -56,7 +59,6 @@ struct Render {
     buffers: memory::Registry,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     lost: std::sync::atomic::AtomicBool,
-    page: u32,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -88,21 +90,23 @@ impl Device {
 
     fn from_file(fd: File) -> io::Result<Self> {
         validate_render(&fd)?;
-        let info = DeviceInfo::query(&fd)?;
-        // SAFETY: sysconf returns the immutable page size, without writing through pointers.
-        let page = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-            .ok()
-            .filter(|n| n.is_power_of_two())
-            .ok_or_else(|| unsupported("invalid page size"))?;
-        Ok(Self(Arc::new(Render {
-            fd,
-            id: next_id()?,
-            info,
-            buffers: Default::default(),
-            progress: Default::default(),
-            lost: Default::default(),
-            page,
-        })))
+        static FILES: g31_abi::open_file::Files<Render> = g31_abi::open_file::Files::new();
+        FILES
+            .get_or_open(
+                fd,
+                |d| &d.fd,
+                |fd| {
+                    Ok(Render {
+                        info: DeviceInfo::query(&fd)?,
+                        fd,
+                        id: next_id()?,
+                        buffers: Default::default(),
+                        progress: Default::default(),
+                        lost: Default::default(),
+                    })
+                },
+            )
+            .map(Self)
     }
 
     pub fn id(&self) -> u64 {
@@ -178,6 +182,14 @@ fn require_g31(id: u64, js: u64, shaders: u64) -> io::Result<()> {
 }
 
 impl DeviceInfo {
+    pub fn shader_count(&self) -> u32 {
+        self.shader_present.count_ones()
+    }
+    /// Number of per-core slots, including holes in a sparse SHADER_PRESENT mask.
+    pub fn shader_span(&self) -> u32 {
+        u64::BITS - self.shader_present.leading_zeros()
+    }
+
     fn query(fd: &File) -> io::Result<Self> {
         let mut name = [0u8; 64];
         let mut v = drm::Version {
@@ -201,6 +213,17 @@ impl DeviceInfo {
         let js_present = param(fd, 7)?;
         let shader_present = param(fd, 2)?;
         require_g31(gpu_id, js_present, shader_present)?;
+        let mut js_features = [0; 16];
+        for (index, features) in js_features.iter_mut().enumerate() {
+            if js_present & (1 << index) != 0 {
+                *features = param(fd, 22 + index as u32)?;
+            }
+        }
+        // SAFETY: sysconf returns the immutable page size, without writing through pointers.
+        let page_size = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|n| n.is_power_of_two())
+            .ok_or_else(|| unsupported("invalid page size"))?;
         let coherency = if v.minor < 6 {
             Coherency::Unknown
         } else {
@@ -219,6 +242,14 @@ impl DeviceInfo {
                 .map_err(|_| invalid("invalid GPU revision"))?,
             shader_present,
             js_present,
+            js_features,
+            texture_features: [
+                param(fd, 18)?,
+                param(fd, 19)?,
+                param(fd, 20)?,
+                param(fd, 21)?,
+            ],
+            page_size,
             tiler_features: param(fd, 10)?,
             thread_tls_alloc: param(fd, 39)?,
             max_threads: param(fd, 14)?,

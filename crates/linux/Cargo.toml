@@ -6,6 +6,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+g31-abi = { path = "../abi" }
 g31-compiler = { path = "../compiler" }
 g31-bifrost = { path = "../bifrost" }
 g31-execution = { path = "../execution" }
