@@ -7,6 +7,7 @@ use crate::{MAX_NODES, reserve};
 mod types;
 
 pub(crate) const INPUT: u32 = 1;
+pub(crate) const UNIFORM: u32 = 2;
 pub(crate) const FUNCTION: u32 = 7;
 pub(crate) const PUSH: u32 = 9;
 pub(crate) const STORAGE: u32 = 12;
@@ -17,6 +18,7 @@ pub(crate) enum Model {
     Logical,
     Subgroup,
     Ballot,
+    Dot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub(crate) enum Type<'a> {
     Int,
     Bool,
     Unsigned(u32),
+    Signed(u32),
     Half,
     Packed(u32, u32),
     Fixed(u32, u32),
@@ -53,6 +56,7 @@ pub(crate) enum Def<'a, V, P> {
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Decoration {
     block: bool,
+    buffer_block: bool,
     builtin: Option<u32>,
     stride: Option<u32>,
     spec: Option<u32>,
@@ -84,6 +88,9 @@ pub(crate) struct Parser<'a, V, P> {
     pub(crate) storage: Option<u32>,
     subgroup: [Option<u32>; 9],
     pub(crate) scalar_caps: u8,
+    pub(crate) dot_inputs: u8,
+    storage_class_extension: bool,
+    specialized_group: bool,
     pub(crate) size_id: bool,
     pub(crate) device_scope: bool,
     pub(crate) vulkan_memory: bool,
@@ -186,6 +193,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         const DEVICE: u8 = 8;
         const BASIC: u8 = 16;
         const BALLOT: u8 = 32;
+        const DOT: u8 = 64;
         let mut capabilities = 0;
         while self.peek()? == 17 {
             let (_, [cap]) = self.next()? else {
@@ -194,11 +202,23 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             let bit = match *cap {
                 1 => SHADER,
                 5347 if self.model == Model::Physical => ADDRESS,
-                5345 if self.model != Model::Ballot => VULKAN,
+                5345 if !matches!(self.model, Model::Ballot | Model::Dot) => VULKAN,
                 5346 if matches!(self.model, Model::Physical | Model::Logical) => DEVICE,
                 61 if matches!(self.model, Model::Subgroup | Model::Ballot) => BASIC,
                 64 if self.model == Model::Ballot => BALLOT,
-                w @ (9 | 11 | 22 | 39) if self.model == Model::Ballot => {
+                6019 if self.model == Model::Dot => DOT,
+                c @ 6016..=6018 if self.model == Model::Dot => {
+                    let flag = 1 << (c - 6016);
+                    if self.dot_inputs & flag != 0 {
+                        return None;
+                    }
+                    self.dot_inputs |= flag;
+                    continue;
+                }
+                w @ (9 | 11 | 22 | 39)
+                    if self.model == Model::Ballot
+                        || self.model == Model::Dot && matches!(w, 22 | 39) =>
+                {
                     let flag = 1 << [39, 22, 9, 11].iter().position(|&k| k == w)?;
                     if self.scalar_caps & flag != 0 {
                         return None;
@@ -219,6 +239,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 Model::Logical => VULKAN,
                 Model::Subgroup => BASIC,
                 Model::Ballot => BASIC | BALLOT,
+                Model::Dot => DOT,
             };
         self.device_scope = capabilities & DEVICE != 0;
         self.vulkan_memory = capabilities & VULKAN != 0;
@@ -234,8 +255,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             if self.vulkan_memory { 3 } else { 1 },
         ];
 
-        // Both features became core in SPIR-V 1.5. An older module using
-        // both must declare both extensions, in either order.
+        // Physical pointers and Vulkan memory semantics became core in
+        // SPIR-V 1.5, integer dot products in 1.6.
         let mut extensions = 0;
         while self.peek() == Some(10) {
             let text = self.next()?.1;
@@ -243,6 +264,15 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 ADDRESS
             } else if string_prefix(text, "SPV_KHR_vulkan_memory_model") == Some(&[][..]) {
                 VULKAN
+            } else if string_prefix(text, "SPV_KHR_integer_dot_product") == Some(&[][..]) {
+                DOT
+            } else if self.model == Model::Dot
+                && string_prefix(text, "SPV_KHR_storage_buffer_storage_class") == Some(&[][..])
+            {
+                if std::mem::replace(&mut self.storage_class_extension, true) {
+                    return None;
+                }
+                continue;
             } else {
                 return None;
             };
@@ -251,7 +281,10 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             }
             extensions |= bit;
         }
-        if self.code[1] < 0x10500 && extensions != capabilities & (ADDRESS | VULKAN) {
+        if self.code[1] < 0x10500
+            && extensions & (ADDRESS | VULKAN) != capabilities & (ADDRESS | VULKAN)
+            || self.code[1] < 0x10600 && capabilities & DOT != 0 && extensions & DOT == 0
+        {
             return None;
         }
         if self.peek() == Some(11) {
@@ -296,6 +329,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         }
         self.define(*id, Def::Function)?;
         self.size_id = mode == 331;
+        if self.size_id && self.version() < 0x10200 {
+            return None;
+        }
         let local = if self.size_id {
             [
                 self.integer(*x, true)?,
@@ -307,9 +343,12 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         };
         // With the legacy GLSL specialization form a decorated
         // WorkgroupSize composite takes precedence over literal LocalSize.
-        // Both subgroup dialects support this form. Other kernels retain
-        // their existing, stricter dimensions proof.
-        let effective = if matches!(self.model, Model::Subgroup | Model::Ballot) && mode == 16 {
+        // The dot dialect permits this override only for a specialization
+        // composite. Its plain literal dimensions must agree.
+        let effective = if (matches!(self.model, Model::Subgroup | Model::Ballot)
+            || self.specialized_group)
+            && mode == 16
+        {
             self.ids
                 .iter()
                 .find_map(|id| match id.def {
@@ -352,6 +391,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             if ty != Type::Uint
                 && !(self.model == Model::Ballot
                     && matches!(ty, Type::Bool | Type::Packed(..) | Type::Unsigned(64)))
+                && !(self.model == Model::Dot && matches!(ty, Type::Packed(..) | Type::Vector(_)))
             {
                 return None;
             }
@@ -371,7 +411,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         }
         let [
             0x0723_0203,
-            0x10300 | 0x10400 | 0x10500 | 0x10600,
+            0x10000 | 0x10100 | 0x10200 | 0x10300 | 0x10400 | 0x10500 | 0x10600,
             _,
             bound,
             0,
@@ -380,6 +420,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         else {
             return Err(Error::Header);
         };
+        if words[1] < 0x10300 && model != Model::Dot {
+            return Err(Error::Header);
+        }
         if !(2..=MAX_NODES as u32).contains(bound) {
             return Err(Error::ResourceLimit);
         }
@@ -397,6 +440,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             storage: None,
             subgroup: [None; 9],
             scalar_caps: 0,
+            dot_inputs: 0,
+            storage_class_extension: false,
+            specialized_group: false,
             size_id: false,
             device_scope: false,
             vulkan_memory: false,

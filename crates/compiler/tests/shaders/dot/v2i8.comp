@@ -1,0 +1,19 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x=7) in;
+struct Row { uint s,u,su,satS,satU,satSU,guard1,guard2; };
+layout(set=0,binding=0,std430) writeonly buffer Data { Row rows[]; } outp;
+layout(push_constant,std430) uniform Inputs { uint a0,b0,acc; } p;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    u8vec2 a=unpack8((p.a0 ^ x)).xy;
+    u8vec2 b=unpack8(p.b0).xy;
+    uint c=p.acc;
+    outp.rows[x].s=uint(dotEXT(i8vec2(a),i8vec2(b)));
+    outp.rows[x].u=dotEXT(a,b);
+    outp.rows[x].su=uint(dotEXT(i8vec2(a),b));
+    outp.rows[x].satS=uint(dotAccSatEXT(i8vec2(a),i8vec2(b),int(c)));
+    outp.rows[x].satU=dotAccSatEXT(a,b,c);
+    outp.rows[x].satSU=uint(dotAccSatEXT(i8vec2(a),b,int(c)));
+}

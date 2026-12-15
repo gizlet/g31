@@ -1,0 +1,18 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x=7) in;
+struct Row { uint s,u,su,satS,satU,satSU,guard1,guard2; };
+layout(set=0,binding=0,std430) writeonly buffer Data { Row rows[]; } outp;
+layout(push_constant,std430) uniform Inputs { uint a0,a1,a2,b0,b1,b2,acc; } p;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uvec3 a=uvec3((p.a0 ^ x),p.a1,p.a2);
+    uvec3 b=uvec3(p.b0,p.b1,p.b2);
+    uint c=p.acc;
+    outp.rows[x].s=uint(dotEXT(ivec3(a),ivec3(b)));
+    outp.rows[x].u=dotEXT(a,b);
+    outp.rows[x].su=uint(dotEXT(ivec3(a),b));
+    outp.rows[x].satS=uint(dotAccSatEXT(ivec3(a),ivec3(b),int(c)));
+    outp.rows[x].satU=dotAccSatEXT(a,b,c);
+    outp.rows[x].satSU=uint(dotAccSatEXT(ivec3(a),b,int(c)));
+}

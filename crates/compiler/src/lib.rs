@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub mod address;
 pub mod ballot;
+pub mod dot;
 pub mod geometry;
 pub mod glsl;
 pub mod polygon;
