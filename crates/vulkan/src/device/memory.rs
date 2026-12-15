@@ -143,15 +143,34 @@ pub(super) struct View {
 
 impl View {
     pub(super) unsafe fn from_descriptor(info: &vk::DescriptorBufferInfo) -> Result<Descriptor> {
+        unsafe { Self::descriptor(info, vk::BufferUsageFlags::STORAGE_BUFFER) }
+    }
+
+    pub(super) unsafe fn uniform(info: &vk::DescriptorBufferInfo) -> Result<Descriptor> {
+        let desc = unsafe { Self::descriptor(info, vk::BufferUsageFlags::UNIFORM_BUFFER)? };
+        if desc.range > super::binding::UNIFORM_RANGE {
+            return Err(INVALID);
+        }
+        Ok(desc)
+    }
+
+    unsafe fn descriptor(
+        info: &vk::DescriptorBufferInfo,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Descriptor> {
         let buffer = unsafe { info.buffer.get()? };
-        let binding = buffer.backing(buffer.device, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        let binding = buffer.backing(buffer.device, usage)?;
         let available = buffer.size.checked_sub(info.offset).ok_or(INVALID)?;
         let range = if info.range == vk::WHOLE_SIZE {
             available
         } else {
             info.range
         };
-        if !info.offset.is_multiple_of(4) || range < 4 || range > available {
+        if !info.offset.is_multiple_of(4)
+            || range == 0
+            || range > available
+            || (usage == vk::BufferUsageFlags::STORAGE_BUFFER && range < 4)
+        {
             return Err(INVALID);
         }
         Ok(Descriptor {
@@ -327,6 +346,7 @@ impl Buffer {
         info: &vk::BufferCreateInfo<'_>,
     ) -> Result<Self> {
         let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
             | vk::BufferUsageFlags::INDIRECT_BUFFER
             | vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC

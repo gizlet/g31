@@ -68,37 +68,43 @@ unsafe extern "system" fn properties2(
             match tag {
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => set!(
                     PhysicalDeviceVulkan11Properties,
-                    max_per_set_descriptors = 1,
+                    max_per_set_descriptors = 25,
                     max_memory_allocation_size = limit
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES => set!(
                     PhysicalDeviceMaintenance3Properties,
-                    max_per_set_descriptors = 1,
+                    max_per_set_descriptors = 25,
                     max_memory_allocation_size = limit
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => set!(
                     PhysicalDeviceVulkan12Properties,
                     max_timeline_semaphore_value_difference = u64::MAX,
-                    max_update_after_bind_descriptors_in_all_pools = 1,
+                    max_update_after_bind_descriptors_in_all_pools = 500000,
+                    max_per_stage_descriptor_update_after_bind_uniform_buffers = 12,
+                    max_descriptor_set_update_after_bind_uniform_buffers = 12,
+                    max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 8,
                     max_per_stage_descriptor_update_after_bind_storage_buffers = 1,
                     max_per_stage_descriptor_update_after_bind_sampled_images =
                         u32::from(dev.graphics()),
                     max_per_stage_descriptor_update_after_bind_samplers = u32::from(dev.graphics()),
                     max_descriptor_set_update_after_bind_samplers = u32::from(dev.graphics()),
                     max_descriptor_set_update_after_bind_sampled_images = u32::from(dev.graphics()),
-                    max_per_stage_update_after_bind_resources = 1,
+                    max_per_stage_update_after_bind_resources = 17,
                     max_descriptor_set_update_after_bind_storage_buffers = 1
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => set!(
                     PhysicalDeviceDescriptorIndexingProperties,
-                    max_update_after_bind_descriptors_in_all_pools = 1,
+                    max_update_after_bind_descriptors_in_all_pools = 500000,
+                    max_per_stage_descriptor_update_after_bind_uniform_buffers = 12,
+                    max_descriptor_set_update_after_bind_uniform_buffers = 12,
+                    max_descriptor_set_update_after_bind_uniform_buffers_dynamic = 8,
                     max_per_stage_descriptor_update_after_bind_storage_buffers = 1,
                     max_per_stage_descriptor_update_after_bind_sampled_images =
                         u32::from(dev.graphics()),
                     max_per_stage_descriptor_update_after_bind_samplers = u32::from(dev.graphics()),
                     max_descriptor_set_update_after_bind_samplers = u32::from(dev.graphics()),
                     max_descriptor_set_update_after_bind_sampled_images = u32::from(dev.graphics()),
-                    max_per_stage_update_after_bind_resources = 1,
+                    max_per_stage_update_after_bind_resources = 17,
                     max_descriptor_set_update_after_bind_storage_buffers = 1
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES => set!(
@@ -106,7 +112,16 @@ unsafe extern "system" fn properties2(
                     max_timeline_semaphore_value_difference = u64::MAX
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
-                    set!(PhysicalDeviceVulkan13Properties, max_buffer_size = limit)
+                    set!(
+                        PhysicalDeviceVulkan13Properties,
+                        max_buffer_size = limit,
+                        max_inline_uniform_total_size = 1024,
+                        max_inline_uniform_block_size = 256,
+                        max_per_stage_descriptor_inline_uniform_blocks = 4,
+                        max_per_stage_descriptor_update_after_bind_inline_uniform_blocks = 4,
+                        max_descriptor_set_inline_uniform_blocks = 4,
+                        max_descriptor_set_update_after_bind_inline_uniform_blocks = 4
+                    )
                 }
                 vk::StructureType::PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => set!(
                     PhysicalDeviceMaintenance4Properties,
@@ -119,7 +134,14 @@ unsafe extern "system" fn properties2(
                     set!(PhysicalDeviceSubgroupSizeControlProperties)
                 }
                 vk::StructureType::PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES => {
-                    set!(PhysicalDeviceInlineUniformBlockProperties)
+                    set!(
+                        PhysicalDeviceInlineUniformBlockProperties,
+                        max_inline_uniform_block_size = 256,
+                        max_per_stage_descriptor_inline_uniform_blocks = 4,
+                        max_per_stage_descriptor_update_after_bind_inline_uniform_blocks = 4,
+                        max_descriptor_set_inline_uniform_blocks = 4,
+                        max_descriptor_set_update_after_bind_inline_uniform_blocks = 4
+                    )
                 }
                 _ => (),
             }

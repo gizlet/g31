@@ -26,6 +26,7 @@ mod sampling;
 pub(crate) use pipeline::{Invocation, Recorded};
 pub(crate) mod swapchain;
 mod sync;
+mod template;
 pub(crate) use sync::event;
 #[cfg(test)]
 mod tests;
@@ -201,6 +202,10 @@ unsafe extern "system" fn destroy<H: Object>(_: vk::Device, h: H, _: Alloc<'_>) 
 struct Logical {
     compute: &'static g31_abi::Compute,
     private: private::State,
+    inline: bool,
+    inline_update: bool,
+    uniform_update: bool,
+    uniform_ops: Option<&'static g31_abi::ComputeUniforms>,
     cache_control: bool,
     maintenance4: bool,
     gpu_id: u32,
@@ -271,9 +276,29 @@ impl Logical {
             .render
             .as_ref()
             .is_some_and(|r| graphics::table(r).is_some());
+        // Query the optional tail only through the root ABI, including for
+        // test renderers which may provide a different compiler table.
+        let uniform_ops = backend
+            .render
+            .as_ref()
+            .and_then(|r| unsafe { r.api.compute_uniforms() });
+        #[cfg(test)]
+        let uniform_ops = if backend.render.is_none() {
+            unsafe {
+                g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE_UNIFORMS)
+                    .and_then(|api| api.compute_uniforms())
+                    .filter(|ops| ptr::eq(&ops.base, compute))
+            }
+        } else {
+            uniform_ops
+        };
         Self {
             sampled,
             private: private::State::default(),
+            inline: false,
+            inline_update: false,
+            uniform_update: false,
+            uniform_ops,
             cache_control: false,
             maintenance4: false,
             gpu_id: 0,
@@ -372,6 +397,9 @@ pub(super) unsafe extern "system" fn open(
             enabled.timeline,
         );
         logical.private = private::State::new(enabled.private_data, info)?;
+        logical.inline = enabled.inline;
+        logical.inline_update = enabled.inline_update;
+        logical.uniform_update = enabled.uniform_update;
         logical.cache_control = enabled.cache_control;
         logical.maintenance4 = enabled.maintenance4;
         logical.gpu_id = physical.gpu_id;
@@ -475,6 +503,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
             .or_else(|| image_ops::lookup(command))
             .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
+            .or_else(|| template::lookup(command))
             .or_else(|| sampling::lookup(command))
             .or_else(|| pipeline::lookup(command))
             .or_else(|| command::lookup(command))

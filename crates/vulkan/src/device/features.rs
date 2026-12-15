@@ -23,6 +23,9 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) inline: bool,
+    pub(super) inline_update: bool,
+    pub(super) uniform_update: bool,
     pub(super) private_data: bool,
     pub(super) maintenance4: bool,
     pub(super) cache_control: bool,
@@ -38,6 +41,9 @@ pub(super) struct Enabled {
 impl Enabled {
     fn bit(&mut self, name: &str) -> Option<&mut bool> {
         match name {
+            "inlineUniformBlock" => Some(&mut self.inline),
+            "descriptorBindingInlineUniformBlockUpdateAfterBind" => Some(&mut self.inline_update),
+            "descriptorBindingUniformBufferUpdateAfterBind" => Some(&mut self.uniform_update),
             "privateData" => Some(&mut self.private_data),
             "maintenance4" => Some(&mut self.maintenance4),
             "pipelineCreationCacheControl" => Some(&mut self.cache_control),
@@ -216,6 +222,13 @@ mod tests {
                     data.payload[i] = vk::TRUE;
                     let mut expected = Enabled::default();
                     match *field {
+                        "inlineUniformBlock" => expected.inline = true,
+                        "descriptorBindingInlineUniformBlockUpdateAfterBind" => {
+                            expected.inline_update = true
+                        }
+                        "descriptorBindingUniformBufferUpdateAfterBind" => {
+                            expected.uniform_update = true
+                        }
                         "privateData" => expected.private_data = true,
                         "maintenance4" => expected.maintenance4 = true,
                         "pipelineCreationCacheControl" => expected.cache_control = true,

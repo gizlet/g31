@@ -2,7 +2,7 @@
 //! Only the final allocation, map and submit callbacks are intercepted. The
 //! recorder never computes a shader result or writes the mapped bytes.
 use super::*;
-use g31_abi::{Api, Compute, Handle as Token};
+use g31_abi::{Api, Compute, ComputeUniforms, Handle as Token};
 use std::sync::{
     OnceLock,
     atomic::{AtomicUsize, Ordering},
@@ -19,6 +19,7 @@ static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod graphics;
 mod transfer;
+mod uniforms;
 
 unsafe extern "C" fn create_bo(_: Token, size: u32) -> Token {
     LIVE.fetch_add(1, Ordering::SeqCst);
@@ -114,29 +115,51 @@ fn core() -> &'static Api {
     unsafe {
         g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            g31_abi::COMPUTE | g31_abi::COMPUTE_1D | g31_abi::COMPUTE_UNIFORMS,
         )
     }
     .unwrap()
 }
 
+unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
+    if ptr.is_null() || out.is_null() || !offset.is_multiple_of(4) {
+        return false;
+    }
+    // SAFETY: storage belongs to a live fixture allocation.
+    let bytes = unsafe { &*ptr.cast::<Vec<u8>>() };
+    let Some(value) = bytes
+        .get(offset as usize..)
+        .and_then(|s| s.first_chunk::<4>())
+    else {
+        return false;
+    };
+    let word = uniforms::read(ptr, offset, *value);
+    unsafe { out.write_unaligned(word) };
+    true
+}
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<Compute> = OnceLock::new();
-    COMPUTE.get_or_init(|| {
-        let api = unsafe { &*(core().compute)() };
-        Compute {
-            compile: api.compile,
-            reflect: api.reflect,
-            destroy: api.destroy,
-            submit,
-            map,
-            unmap,
-            gpu_id: api.gpu_id,
-            grid: api.grid,
-            submit_1d,
-            read_dispatch,
+    static COMPUTE: OnceLock<ComputeUniforms> = OnceLock::new();
+    ptr::from_ref(COMPUTE.get_or_init(|| {
+        let ext = unsafe { core().compute_uniforms().unwrap() };
+        let api = &ext.base;
+        ComputeUniforms {
+            uniforms: ext.uniforms,
+            read_uniform,
+            base: Compute {
+                compile: api.compile,
+                reflect: api.reflect,
+                destroy: api.destroy,
+                submit,
+                map,
+                unmap,
+                gpu_id: api.gpu_id,
+                grid: api.grid,
+                submit_1d,
+                read_dispatch,
+            },
         }
-    })
+    }))
+    .cast()
 }
 
 pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
@@ -296,6 +319,12 @@ fn loader_vk04_submit() {
         assert_eq!(f12.timeline_semaphore, 1);
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
         assert_eq!(f12.buffer_device_address, 0);
+        assert_eq!(f13.inline_uniform_block, 1);
+        assert_eq!(
+            f13.descriptor_binding_inline_uniform_block_update_after_bind,
+            1
+        );
+        assert_eq!(f12.descriptor_binding_uniform_buffer_update_after_bind, 1);
         assert_eq!(f13.private_data, 1);
         assert_eq!(f13.maintenance4, 1);
         assert_eq!(f13.pipeline_creation_cache_control, 1);
@@ -313,6 +342,32 @@ fn loader_vk04_submit() {
         assert_eq!(p.properties.api_version, 0);
         assert_eq!(v12.max_timeline_semaphore_value_difference, u64::MAX);
         assert_eq!(v13.max_buffer_size, 4096);
+        assert_eq!(v13.max_inline_uniform_block_size, 256);
+        assert_eq!(v13.max_inline_uniform_total_size, 1024);
+        assert_eq!(v13.max_descriptor_set_inline_uniform_blocks, 4);
+        assert_eq!(
+            v13.max_per_stage_descriptor_update_after_bind_inline_uniform_blocks,
+            4
+        );
+        assert_eq!(v12.max_descriptor_set_update_after_bind_uniform_buffers, 12);
+        assert_eq!(props.limits.min_uniform_buffer_offset_alignment, 4);
+        assert_eq!(props.limits.max_uniform_buffer_range, 16384);
+        let mut inline = vk::PhysicalDeviceInlineUniformBlockProperties::default();
+        symbol!(
+            c"vkGetPhysicalDeviceProperties2",
+            PFN_vkGetPhysicalDeviceProperties2
+        )(
+            physical,
+            &mut vk::PhysicalDeviceProperties2::default().push_next(&mut inline),
+        );
+        assert_eq!(
+            inline.max_inline_uniform_block_size,
+            v13.max_inline_uniform_block_size
+        );
+        assert_eq!(
+            inline.max_descriptor_set_update_after_bind_inline_uniform_blocks,
+            4
+        );
         let mut heaps = vk::PhysicalDeviceMemoryProperties2::default();
         symbol!(
             c"vkGetPhysicalDeviceMemoryProperties2",
@@ -536,6 +591,24 @@ fn loader_vk04_submit() {
             ))
         );
         device.destroy_device(None);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        let mut i13 = vk::PhysicalDeviceInlineUniformBlockFeatures::default()
+            .inline_uniform_block(true)
+            .descriptor_binding_inline_uniform_block_update_after_bind(true);
+        let mut i12 = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+            .descriptor_binding_uniform_buffer_update_after_bind(true);
+        let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut sync)
+            .push_next(&mut i12)
+            .push_next(&mut i13);
+        let mut uniform_device = vk::Device::null();
+        assert_eq!(
+            open(physical, &info, ptr::null(), &mut uniform_device),
+            vk::Result::SUCCESS
+        );
+        uniforms::exercise(uniform_device, gpa);
         assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         let mut tt = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut ss = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);

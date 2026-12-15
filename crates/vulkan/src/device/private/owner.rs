@@ -114,6 +114,7 @@ child!(Framebuffer, v, v.device);
 child!(RenderPass, v, v.device);
 child!(SwapchainKHR, v, v.device);
 child!(DescriptorSetLayout, v, v.device);
+child!(DescriptorUpdateTemplate, v, v.device);
 child!(DescriptorPool, v, v.device);
 child!(DescriptorSet, v, v.layout.device);
 child!(PipelineLayout, v, v.device);

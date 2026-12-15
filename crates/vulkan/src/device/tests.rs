@@ -13,6 +13,10 @@ mod promotion;
 #[cfg(target_os = "linux")]
 mod requirements;
 mod transfer_board;
+#[cfg(target_os = "linux")]
+mod uniform;
+#[cfg(target_os = "linux")]
+mod uniform_reference;
 
 thread_local! {
     static LOADER: std::cell::Cell<Option<vk::PFN_vkGetDeviceProcAddr>> = const {std::cell::Cell::new(None)};

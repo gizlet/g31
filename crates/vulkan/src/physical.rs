@@ -248,6 +248,12 @@ unsafe extern "system" fn properties(
     l.max_compute_work_group_size = [64, 1, 1];
     l.max_compute_work_group_invocations = 64;
     l.max_bound_descriptor_sets = 8;
+    l.max_per_stage_descriptor_uniform_buffers = 12;
+    l.max_descriptor_set_uniform_buffers = 12;
+    l.max_descriptor_set_uniform_buffers_dynamic = 8;
+    l.max_uniform_buffer_range = 16384;
+    l.min_uniform_buffer_offset_alignment = 4;
+    l.max_per_stage_resources = 17;
     l.max_per_stage_descriptor_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
@@ -261,7 +267,6 @@ unsafe extern "system" fn properties(
         l.max_per_stage_descriptor_sampled_images = 1;
         l.max_descriptor_set_samplers = 1;
         l.max_descriptor_set_sampled_images = 1;
-        l.max_per_stage_resources = 1;
         l.max_sampler_allocation_count = 4000;
         l.max_sampler_lod_bias = 16.;
         l.max_sampler_anisotropy = 1.;

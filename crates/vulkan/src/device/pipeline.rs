@@ -1,5 +1,5 @@
 //! SPIR-V compilation is performed by the single linked core. Only the
-//! reflected storage descriptor and copied scalar push bytes reach execution.
+//! reflected descriptors and resolved scalar inputs reach execution.
 use super::{
     binding::{Bound, Layout},
     memory::View,
@@ -10,6 +10,7 @@ pub(super) mod creation;
 #[cfg(test)]
 mod indexed;
 mod interface;
+mod uniforms;
 pub(super) use interface::needs_maintenance4;
 
 pub(super) const MAX_PUSH: usize = 62 * 4;
@@ -36,6 +37,8 @@ pub(super) struct Kernel {
     pub layout: Arc<PipelineLayout>,
     pub set: usize,
     pub bytes: usize,
+    uniforms: Vec<g31_abi::UniformWord>,
+    buffer_words: usize,
     pub local_x: u32,
     pub indexed: bool,
     program: Arc<cache::Executable>,
@@ -53,6 +56,7 @@ pub(crate) struct Recorded {
     pub(super) kernel: Arc<Kernel>,
     pub(super) push: Vec<u8>,
     pub(super) binding: Bound,
+    pub(super) inputs: Vec<(usize, Bound)>,
     // Zero is exclusively the deferred size of an indirect dispatch. A
     // direct zero-work command never reaches the execution queue.
     pub(super) groups_x: u32,
@@ -62,6 +66,7 @@ pub(crate) struct Recorded {
 pub(crate) struct Invocation {
     kernel: Arc<Kernel>,
     pub(crate) push: Vec<u8>,
+    reads: Vec<(usize, View)>,
     output: View,
     pub(crate) groups_x: u32,
     indirect: Option<(Arc<memory::Allocation>, u64)>,
@@ -83,6 +88,7 @@ impl Recorded {
             .as_ref()
             .is_none_or(|(commands, _)| commands.upgrade().is_some_and(|b| b.memory.live()))
             && self.binding.live(&self.kernel.layout, self.kernel.set)
+            && self.check_inputs().is_ok()
     }
 
     fn output(&self) -> std::result::Result<View, Error> {
@@ -107,7 +113,7 @@ impl Recorded {
         if !self.kernel.layout.sets[self.kernel.set].late {
             self.output().map_err(error)?;
         }
-        Ok(())
+        self.check_inputs()
     }
 
     pub(crate) fn resolve(&self) -> std::result::Result<Invocation, Error> {
@@ -124,13 +130,11 @@ impl Recorded {
             }
             None => None,
         };
-        let mut push = Vec::new();
-        push.try_reserve_exact(self.push.len())
-            .map_err(|_| Error::OutOfMemory)?;
-        push.extend_from_slice(&self.push);
+        let uniforms::Parameters { push, reads } = self.inputs()?;
         Ok(Invocation {
             kernel: self.kernel.clone(),
             push,
+            reads,
             output,
             groups_x: self.groups_x,
             indirect,
@@ -145,6 +149,12 @@ impl Invocation {
             .render
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            && self.reads.iter().all(|(_, v)| {
+                v.memory
+                    .render
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            })
             && self.indirect.as_ref().is_none_or(|(mem, _)| {
                 mem.render
                     .as_ref()
@@ -188,6 +198,11 @@ impl Invocation {
         if self.kernel.required(groups_x)? > self.output.range {
             return Err(Error::InvalidRange);
         }
+        if !self.belongs_to(render) {
+            return Err(Error::ForeignFile);
+        }
+        let mut data = [0u8; MAX_PUSH];
+        let constants = self.constants(render, &mut data)?;
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
@@ -195,8 +210,8 @@ impl Invocation {
                 (self.kernel.ops.submit_1d)(
                     render.device,
                     self.kernel.program.raw,
-                    self.push.as_ptr(),
-                    self.push.len(),
+                    constants.as_ptr(),
+                    constants.len(),
                     mem.bo,
                     self.output.offset,
                     groups_x,
@@ -206,8 +221,8 @@ impl Invocation {
                 (self.kernel.ops.submit)(
                     render.device,
                     self.kernel.program.raw,
-                    self.push.as_ptr(),
-                    self.push.len(),
+                    constants.as_ptr(),
+                    constants.len(),
                     mem.bo,
                     self.output.offset,
                 )
@@ -244,8 +259,9 @@ unsafe extern "system" fn layout(
             if layout.device != device {
                 return Err(INVALID);
             }
-            sets.push(*layout);
+            sets.push(**layout);
         }
+        binding::validate_layouts(&sets)?;
         let push = if let Some(range) =
             items(info.p_push_constant_ranges, info.push_constant_range_count)?.first()
         {
@@ -363,6 +379,8 @@ unsafe fn compile(
         layout,
         set: 0,
         bytes: 0,
+        uniforms: Vec::new(),
+        buffer_words: 0,
         local_x: 0,
         indexed: false,
     };
@@ -385,6 +403,16 @@ unsafe fn compile(
     }
     kernel.set = set as usize;
     kernel.bytes = size as usize;
+    kernel.uniforms = uniforms::reflect(request.logical, raw, &kernel.layout, kernel.bytes)?;
+    kernel.buffer_words = kernel
+        .uniforms
+        .iter()
+        .filter(|w| {
+            kernel.layout.sets[w.set as usize]
+                .descriptor(w.binding)
+                .is_some_and(|(ty, ..)| ty != vk::DescriptorType::INLINE_UNIFORM_BLOCK)
+        })
+        .count();
     kernel.indexed = indexed != 0;
     Ok(Pipeline::Compute(Arc::new(kernel)))
 }

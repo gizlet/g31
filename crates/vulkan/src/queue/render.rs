@@ -22,7 +22,11 @@ unsafe impl Sync for Render {}
 impl Render {
     pub(crate) fn open(node: BorrowedFd<'_>) -> Result<Arc<Self>> {
         let api = g31_abi::core(
-            g31_abi::LINEAR | g31_abi::ASYNC_CLEAR | g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
+            g31_abi::LINEAR
+                | g31_abi::ASYNC_CLEAR
+                | g31_abi::COMPUTE
+                | g31_abi::COMPUTE_1D
+                | g31_abi::COMPUTE_UNIFORMS,
         )
         .ok_or(Error::DeviceLost)?;
         // SAFETY: the core duplicates a validated render fd.
@@ -30,7 +34,7 @@ impl Render {
         if device.is_null() {
             return Err(Error::DeviceLost);
         }
-        if (api.compute)().is_null() {
+        if unsafe { api.compute_uniforms() }.is_none() {
             unsafe { (api.close)(device) };
             return Err(Error::DeviceLost);
         }

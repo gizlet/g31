@@ -33,6 +33,7 @@ impl Budget {
     fn after(&self, op: &Op) -> Result<Self> {
         let extra = match op {
             Op::Transfer(t) => t.retained_bytes(),
+            Op::Compute(c) => c.retained_bytes(),
             Op::Event(e) => e.retained_bytes(),
             _ => 0,
         };

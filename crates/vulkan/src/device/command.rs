@@ -416,6 +416,7 @@ impl Bindings {
         push.try_reserve_exact(kernel.bytes).map_err(|_| OOM)?;
         push.extend_from_slice(&self.bytes[..kernel.bytes]);
         let packet = Recorded {
+            inputs: kernel.capture_uniforms(&self.sets)?,
             kernel,
             binding,
             push,
