@@ -107,7 +107,8 @@ pub(super) struct Inputs {
     attribute: Attribute,
     uv: Attribute,
     clear: Option<u32>,
-    zs: bool,
+    load_dirty: bool,
+    clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
@@ -313,10 +314,8 @@ fn draw(mode: u32, first: i32, count: i32, index: Option<(usize, usize)>) {
         if count == 0 {
             return Ok(());
         }
-        if c.inputs.clear.is_none() {
-            return Err(INVALID_OPERATION);
-        }
-        let queued: usize = c.inputs.pending.iter().map(|p| p.vertices.len()).sum();
+        c.frames.require_draw()?;
+        let queued = c.inputs.triangles();
         if queued + count / 3 > g31_linux::MAX_BATCH_DRAWS {
             return Err(OUT_OF_MEMORY);
         }
@@ -366,17 +365,19 @@ unsafe extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_v
 pub(super) extern "C" fn begin(color: u32) {
     current(|c| {
         c.inputs.pending.clear();
+        c.inputs.clears.clear();
         c.inputs.clear = Some(color);
+        c.inputs.load_dirty = false;
         Ok(())
     })
 }
 pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
     current(|c| {
-        if !c.inputs.pending.is_empty() {
+        if c.inputs.has_work() {
             return Err(INVALID_OPERATION);
         }
+        c.frames.default_zs = depth_stencil;
         c.raster.initialize(w, h);
-        c.inputs.zs = depth_stencil;
         c.inputs.depth = 1.;
         c.inputs.stencil = 0;
         Ok(())
@@ -387,33 +388,46 @@ pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
         if mask & !(0x4000 | 0x100 | 0x400) != 0 {
             return Ok(INVALID_VALUE);
         }
-        if mask & 0x4000 != 0 && !c.raster.full_clear() {
-            return Ok(INVALID_OPERATION);
+        if let Err(e) = c.frames.require_draw() {
+            return Ok(e);
         }
-        if c.inputs.zs {
-            if !c.inputs.pending.is_empty() && mask != 0x4500 {
-                return Ok(INVALID_OPERATION);
-            }
-            if !c.raster.valid_zs_clear(mask) {
-                return Ok(INVALID_OPERATION);
-            }
-            let (depth, stencil) = c.raster.ds_clear();
-            if mask & 0x100 != 0 {
-                c.inputs.depth = depth
-            }
-            if mask & 0x400 != 0 {
-                c.inputs.stencil = stencil
-            }
+        let zs = c.frames.zs();
+        let mask = if zs { mask } else { mask & 0x4000 };
+        if mask == 0 {
+            return Ok(0);
         }
-        if mask & 0x4000 != 0 {
-            c.inputs.pending.clear();
+        if mask & 0x4000 != 0
+            && c.raster.full_clear()
+            && (!zs || mask == 0x4500 && c.raster.valid_zs_clear(mask))
+        {
             c.inputs.clear = Some(color);
+            c.inputs.load_dirty = true;
+            c.inputs.pending.clear();
+            c.inputs.clears.clear();
+            (c.inputs.depth, c.inputs.stencil) = c.raster.ds_clear();
+            return Ok(0);
         }
+        let i = &mut c.inputs;
+        if i.triangles() + 2 > g31_linux::MAX_BATCH_DRAWS || i.clears.try_reserve(1).is_err() {
+            return Ok(OUT_OF_MEMORY);
+        }
+        i.clears
+            .push((i.pending.len(), c.raster, mask, color.to_le_bytes()));
         Ok(0)
     })
 }
+impl Inputs {
+    fn has_work(&self) -> bool {
+        self.load_dirty || !self.pending.is_empty() || !self.clears.is_empty()
+    }
+    fn triangles(&self) -> usize {
+        self.pending.iter().map(|p| p.vertices.len()).sum::<usize>()
+            + 2 * self.clears.len()
+            + if self.clear.is_none() { 2 } else { 0 }
+    }
+}
 pub(super) extern "C" fn pending() -> bool {
-    current(|c| Ok(!c.inputs.pending.is_empty()))
+    current(|c| Ok(c.inputs.has_work()))
 }
 pub(super) unsafe extern "C" fn flush(
     render: Handle,
@@ -423,136 +437,167 @@ pub(super) unsafe extern "C" fn flush(
     stride: u32,
     format: u32,
 ) -> i32 {
-    let count = current(|c| {
-        let count: usize = c.inputs.pending.iter().map(|p| p.vertices.len()).sum();
-        if count == 0 {
-            c.inputs.clear = None;
-        }
-        Ok(count)
-    });
-    if count == 0 {
+    if !pending() {
         return 0;
     }
-    // SAFETY: the caller pins both handles for the entire submission.
+    // SAFETY: the caller pins the destination and its render file through return.
     let (Some(device), Some(dst)) = (
         unsafe { render.cast::<g31_linux::Device>().as_ref() },
         unsafe { storage.cast::<g31_linux::Buffer>().as_ref() },
     ) else {
         return -1;
     };
-    let bgra = match &format.to_le_bytes() {
-        b"AR24" | b"XR24" => true,
-        b"AB24" | b"XB24" => false,
-        _ => return g31_abi::INVALID_LAYOUT,
-    };
-    let mut draws = Vec::new();
-    if draws.try_reserve_exact(count).is_err() {
-        return g31_abi::NO_MEMORY;
+    if !matches!(&format.to_le_bytes(), b"AB24" | b"XB24" | b"AR24" | b"XR24") {
+        return g31_abi::INVALID_LAYOUT;
     }
-    // Validate and reserve all host state before consuming packets. After
-    // this point a failed or uncertain submission must never be replayed.
+    let target = super::framebuffer::Plane {
+        buffer: dst.clone(),
+        size: [width, height],
+        stride,
+        format,
+        offset: 0,
+    };
+    flush_target(device, &target, None, true)
+}
+pub(super) fn flush_target(
+    device: &g31_linux::Device,
+    dst: &super::framebuffer::Plane,
+    depth: Option<&super::framebuffer::Plane>,
+    flip_y: bool,
+) -> i32 {
+    use g31_linux::{BatchDraw, ColorAttachment, ColorLoad, RasterDraw, RenderOp, Triangle};
+    let [width, height] = dst.size;
     if width == 0
         || height == 0
         || width > 16384
         || height > 16384
-        || stride < width * 4
-        || !stride.is_multiple_of(64)
-        || u64::from(height) * u64::from(stride) > dst.size()
-        || dst.file_id() != device.id()
-        || dst.is_heap()
+        || dst.stride < width * 4
+        || !dst.stride.is_multiple_of(64)
+        || !dst.offset.is_multiple_of(64)
+        || u64::from(dst.offset) + u64::from(height) * u64::from(dst.stride) > dst.buffer.size()
+        || dst.buffer.file_id() != device.id()
+        || dst.buffer.is_heap()
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    let mut images = Vec::new();
-    if images.try_reserve_exact(count).is_err() {
-        return g31_abi::NO_MEMORY;
-    }
-    let Some((depth, stencil, zs)) =
-        current(|c| Ok(Some((c.inputs.depth, c.inputs.stencil, c.inputs.zs))))
-    else {
-        return -1;
+    let target = ColorAttachment {
+        buffer: &dst.buffer,
+        size: dst.size,
+        stride: dst.stride,
+        bgra: dst.bgra(),
     };
-    let pitch = (width * 4).next_multiple_of(64);
-    let storage = if zs {
-        let Ok(depth) = device.allocate(pitch * height, g31_linux::MemoryKind::Data) else {
-            return g31_abi::NO_MEMORY;
+    let ready = current(|c| {
+        let i = &mut c.inputs;
+        let attached = if flip_y {
+            c.frames.default_zs
+        } else {
+            depth.is_some()
         };
-        Some(depth)
-    } else {
-        None
-    };
-    let depth = storage.as_ref().map(|buffer| g31_linux::DepthStencil {
-        buffer,
-        stride: pitch,
-        clear_depth: depth,
-        clear_stencil: stencil,
-    });
-    // Keep queued work recoverable on resource preparation failures. A
-    // submitted command is consumed only once, even on an unknown result.
-    let prepared = current(|c| {
-        for packet in &c.inputs.pending {
-            let sample = match packet
+        let mut images = Vec::new();
+        let mut ops = Vec::new();
+        if images.try_reserve_exact(i.pending.len()).is_err()
+            || ops.try_reserve_exact(i.triangles()).is_err()
+        {
+            return Ok(Some(Err(g31_abi::NO_MEMORY)));
+        }
+        let local;
+        let ds = if attached {
+            let p = if let Some(p) = depth {
+                p
+            } else {
+                let Ok(p) = super::framebuffer::Plane::allocate(device, dst.size) else {
+                    return Ok(Some(Err(g31_abi::NO_MEMORY)));
+                };
+                local = p;
+                &local
+            };
+            Some(g31_linux::DepthStencil {
+                buffer: &p.buffer,
+                stride: p.stride,
+                clear_depth: i.depth,
+                clear_stencil: i.stencil,
+            })
+        } else {
+            None
+        };
+        for packet in &i.pending {
+            match packet
                 .state
                 .texture
                 .as_ref()
                 .map(|s| s.prepare(device))
                 .transpose()
             {
-                Ok(t) => t,
+                Ok(t) => images.push(t),
                 Err(e) => {
-                    return Ok(Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
+                    return Ok(Some(Err(if e.kind() == std::io::ErrorKind::OutOfMemory {
                         g31_abi::NO_MEMORY
                     } else {
                         g31_abi::INVALID_LAYOUT
-                    }));
+                    })));
                 }
+            }
+        }
+        let mut clears = i.clears.iter().peekable();
+        for (index, image) in images
+            .iter()
+            .map(Option::as_ref)
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
+            while clears.peek().is_some_and(|v| v.0 == index) {
+                let Some((_, state, mask, color)) = clears.next() else {
+                    break;
+                };
+                let patch = state.rect_clear(height, flip_y, attached, *mask, *color)?;
+                ops.push(RenderOp::Clear(patch));
+            }
+            let Some(packet) = i.pending.get(index) else {
+                break;
             };
-            images.push(sample);
-        }
-        Ok(Some(0))
-    });
-    if prepared != Some(0) {
-        return prepared.unwrap_or(-1);
-    }
-    let Some((clear, commands)) = current(|c| {
-        Ok(c.inputs
-            .clear
-            .take()
-            .map(|bg| (bg, std::mem::take(&mut c.inputs.pending))))
-    }) else {
-        return -1;
-    };
-    for (packet, image) in commands.iter().zip(&images) {
-        let Ok(mut state) = packet.raster.resolve(height, true, zs) else {
-            return g31_abi::INVALID_LAYOUT;
-        };
-        for (i, points) in packet.vertices.iter().enumerate() {
-            state.uv = packet.uv.as_ref().map(|v| v[i]);
-            draws.push(g31_linux::RasterDraw {
-                state,
-                texture: image.as_ref(),
-                draw: g31_linux::BatchDraw {
-                    program: &packet.state.program,
-                    uniforms: &packet.state.values,
-                    triangle: g31_linux::Triangle {
-                        size: [width, height],
-                        stride,
-                        points: *points,
-                        clear: clear.to_le_bytes(),
-                        color: [0; 4],
+            let mut state = packet.raster.resolve(height, flip_y, attached)?;
+            for (v, points) in packet.vertices.iter().enumerate() {
+                state.uv = packet.uv.as_ref().map(|uv| uv[v]);
+                ops.push(RenderOp::Draw(RasterDraw {
+                    state,
+                    texture: image,
+                    draw: BatchDraw {
+                        program: &packet.state.program,
+                        uniforms: &packet.state.values,
+                        triangle: Triangle {
+                            size: dst.size,
+                            stride: dst.stride,
+                            points: *points,
+                            clear: [0; 4],
+                            color: [0; 4],
+                        },
                     },
-                },
-            });
+                }));
+            }
         }
-    }
-    let submitted = device.draw_raster_batch(&draws, dst, bgra, depth, &[]);
-    if submitted
-        .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
-        .is_ok()
-    {
-        0
-    } else {
-        -1
+        let load = i
+            .clear
+            .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
+        let submitted = device.render_pass_at(target, dst.offset, load, &ops, ds, &[]);
+        drop(ops);
+        // A submitted or uncertain batch must never be replayed. Earlier
+        // allocation/validation errors leave the recorded commands intact.
+        i.pending.clear();
+        i.clears.clear();
+        i.clear = None;
+        i.load_dirty = false;
+        Ok(Some(submitted.map_err(|_| -1)))
+    });
+    match ready {
+        Some(Ok(f)) => {
+            if f.wait(std::time::Duration::from_secs(5)).is_ok() {
+                0
+            } else {
+                -1
+            }
+        }
+        Some(Err(e)) => e,
+        None => -1,
     }
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {

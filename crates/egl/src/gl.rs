@@ -32,25 +32,15 @@ extern "C" fn clear(mask: u32) {
         if mask & !(COLOR | DEPTH | STENCIL) != 0 {
             return record(c, INVALID_VALUE);
         }
-        let Some(s) = draw else {
-            return record(c, INVALID_FRAMEBUFFER);
-        };
         let Ok(table) = state::dispatch() else {
             return record(c, INVALID_OPERATION);
         };
+        if draw.is_none() && !(state::frames(table).bound)(false) {
+            return record(c, INVALID_FRAMEBUFFER);
+        }
         let error = (table.clear_mask)(mask, u32::from_le_bytes(c.color));
         if error != 0 {
-            return record(c, error);
-        }
-        if mask & COLOR == 0 {
-            return;
-        }
-        let Ok(api) = api() else {
-            return record(c, INVALID_OPERATION);
-        };
-        if let Err(e) = lock(s).clear(api, c.color) {
-            c.lost = e == CONTEXT_LOST;
-            record(c, if c.lost { 0x507 } else { INVALID_OPERATION });
+            record(c, error);
         }
     })
 }
@@ -66,6 +56,12 @@ unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty
                 },
             )
         });
+    }
+    if let Ok(api) = state::dispatch()
+        && (state::frames(api).bound)(true)
+    {
+        // SAFETY: the FBO path has the same output contract as glReadPixels.
+        return unsafe { (state::frames(api).read)(x, y, w, h, format, ty, out) };
     }
     current(true, (), |c, read| {
         if w < 0 || h < 0 {
@@ -105,7 +101,22 @@ extern "C" fn flush() {
         })
     }
 }
+extern "C" fn bind_framebuffer(target: u32, name: u32) {
+    if let Ok(api) = state::dispatch() {
+        if state::flush_current().is_err() {
+            (api.record_error)(INVALID_OPERATION);
+            return;
+        }
+        (state::frames(api).bind)(target, name);
+    }
+}
 pub(super) fn proc(name: &CStr) -> Proc {
+    if matches!(
+        name.to_bytes(),
+        b"glBindFramebuffer" | b"glBindFramebufferEXT"
+    ) {
+        return bind_framebuffer as Proc;
+    }
     if let Ok(api) = state::dispatch() {
         // SAFETY: name is NUL terminated and retained by the caller.
         let f = unsafe { (api.get_proc)(name.as_ptr()) };

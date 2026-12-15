@@ -18,6 +18,7 @@ pub const LINEAR_DRAWS: u64 = 256;
 pub const INTEROP: u64 = 512;
 pub const RASTER: u64 = 1024;
 pub const COMPUTE: u64 = 2048;
+pub const FRAMEBUFFER: u64 = 4096;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -83,6 +84,16 @@ pub struct GlApi {
     pub is_current: unsafe extern "C" fn(Handle) -> bool,
     pub configure: extern "C" fn(u32, u32, bool),
     pub clear_mask: extern "C" fn(u32, u32) -> u32,
+    pub framebuffer: extern "C" fn() -> *const FrameApi,
+}
+
+#[repr(C)]
+pub struct FrameApi {
+    pub associate: unsafe extern "C" fn(Handle, Handle) -> bool,
+    pub bound: extern "C" fn(bool) -> bool,
+    pub flush: extern "C" fn() -> i32,
+    pub read: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, Handle),
+    pub bind: extern "C" fn(u32, u32),
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -172,7 +183,8 @@ mod tests {
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);
-        assert_eq!(size_of::<GlApi>(), 96);
+        assert_eq!(size_of::<GlApi>(), 104);
+        assert_eq!(size_of::<FrameApi>(), 40);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         for args in [

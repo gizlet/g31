@@ -1,6 +1,7 @@
 //! Per-share-group texture names and per-context units. A recording pins the
 //! selected image and sampler together. A subsequent upload may mutate a
 //! unique CPU store, but never an in-flight or externally owned generation.
+use super::framebuffer::{Plane, synchronize};
 use super::{dispatch::current, objects::*};
 use crate::interop::{self, Image};
 use g31_linux::{Device, Filter, SampledImage, Sampler, Wrap};
@@ -73,6 +74,7 @@ impl Drop for Pixels {
 enum Source {
     Owned(Pixels),
     External(Arc<Image>),
+    Rendered(Plane),
 }
 struct Level {
     size: [u32; 2],
@@ -103,6 +105,14 @@ impl Sample {
             return Ok(image.clone());
         }
         let result = match &level.source {
+            Source::Rendered(p) => device.sample_linear_with_sampler(
+                &p.buffer,
+                p.offset,
+                level.size,
+                p.stride,
+                p.format,
+                self.sampler,
+            )?,
             Source::Owned(pixels) => {
                 device.upload_rgba8_with_sampler(level.size, &pixels.bytes, self.sampler)?
             }
@@ -199,12 +209,35 @@ impl Params {
     }
 }
 #[derive(Default)]
-struct Texture {
+pub(super) struct Texture {
     params: Params,
     level: Option<Arc<Level>>,
     immutable: bool,
 }
-type Slot = Arc<Mutex<Texture>>;
+pub(super) type Slot = Arc<Mutex<Texture>>;
+pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
+    Some(lock(slot).level.as_ref()?.size)
+}
+pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
+    let mut tex = lock(slot);
+    let old = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
+    let size = old.size;
+    match &old.source {
+        Source::External(source) => Plane::imported(source)?.local(device),
+        Source::Rendered(plane) => plane.local(device),
+        Source::Owned(store) => {
+            let plane = Plane::allocate(device, size)?;
+            for (i, row) in store.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
+                plane
+                    .buffer
+                    .write(i as u64 * u64::from(plane.stride), row)
+                    .map_err(|_| INVALID_OPERATION)?;
+            }
+            tex.level = Some(Arc::new(Level::new(size, Source::Rendered(plane.clone()))));
+            Ok(plane)
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Names {
     names: HashMap<u32, Option<Slot>>,
@@ -212,6 +245,12 @@ pub(super) struct Names {
     budget: Arc<AtomicUsize>,
 }
 impl Names {
+    pub(super) fn lookup(&self, id: u32) -> Result<Slot> {
+        self.names
+            .get(&id)
+            .and_then(Clone::clone)
+            .ok_or(INVALID_OPERATION)
+    }
     fn generate(&mut self, n: usize) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -387,6 +426,9 @@ unsafe extern "C" fn generate(n: i32, out: *mut u32) {
     })
 }
 unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
+    if !synchronize() {
+        return;
+    }
     current(|c| {
         if n < 0 || (n > 0 && ptr.is_null()) {
             return Err(INVALID_VALUE);
@@ -396,6 +438,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             // SAFETY: caller supplies n readable names.
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
+                c.frames.forget_texture(&tex);
                 for slot in &mut c.textures.textures {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -488,6 +531,9 @@ unsafe extern "C" fn image(
     ty: u32,
     src: *const c_void,
 ) {
+    if !synchronize() {
+        return;
+    }
     current(|c| {
         let slot = c.textures.active(target)?;
         if level != 0 || border != 0 {
@@ -531,6 +577,9 @@ unsafe extern "C" fn sub(
     ty: u32,
     src: *const c_void,
 ) {
+    if !synchronize() {
+        return;
+    }
     current(|c| {
         if level != 0 || x < 0 || y < 0 {
             return Err(INVALID_VALUE);
@@ -538,6 +587,7 @@ unsafe extern "C" fn sub(
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
         let rows = c.textures.unpack.rows(size, format, ty)?;
+        let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(c.textures.active(target)?);
         let old = tex.level.as_mut().ok_or(INVALID_OPERATION)?;
         let full = old.size;
@@ -549,6 +599,20 @@ unsafe extern "C" fn sub(
         }
         if src.is_null() {
             return Err(INVALID_VALUE);
+        }
+        if let Source::Rendered(p) = &old.source {
+            let mut data = Pixels::new(&budget, size)?;
+            // SAFETY: validated rectangle and client rows, copied before any writes.
+            unsafe { rows.copy(src, size, &mut data.bytes, [0; 2], size[0]) }
+            for (i, bytes) in data.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
+                let offset = u64::from(p.offset)
+                    + (i as u64 + u64::from(at[1])) * u64::from(p.stride)
+                    + u64::from(at[0]) * 4;
+                p.buffer
+                    .write(offset, bytes)
+                    .map_err(|_| INVALID_OPERATION)?;
+            }
+            return Ok(());
         }
         let Source::Owned(store) = &old.source else {
             return Err(INVALID_OPERATION);
@@ -573,6 +637,9 @@ unsafe extern "C" fn sub(
     })
 }
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
+    if !synchronize() {
+        return;
+    }
     current(|c| {
         if levels != 1 || format != RGBA8 {
             return Err(INVALID_OPERATION);
@@ -581,11 +648,11 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if size.contains(&0) {
             return Err(INVALID_VALUE);
         }
-        let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(c.textures.active(target)?);
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
+        let budget = lock(&c.objects).textures.budget.clone();
         let store = Pixels::new(&budget, size)?;
         tex.level = Some(Arc::new(Level::new(size, Source::Owned(store))));
         tex.immutable = true;
@@ -593,6 +660,9 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     })
 }
 extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
+    if !synchronize() {
+        return;
+    }
     current(|c| {
         let slot = c.textures.active(target)?;
         let img = interop::image(key).ok_or(INVALID_VALUE)?;
@@ -670,7 +740,7 @@ mod tests {
     fn rgba(sample: &Sample) -> &[u8] {
         match &sample.level.source {
             Source::Owned(p) => &p.bytes,
-            _ => panic!("unexpected dma-buf"),
+            _ => panic!("unexpected GPU storage"),
         }
     }
     #[test]

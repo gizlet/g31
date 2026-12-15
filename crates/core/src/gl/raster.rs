@@ -149,6 +149,24 @@ impl State {
     pub(super) fn ds_clear(self) -> (f32, u8) {
         (self.clear_depth, self.clear_stencil)
     }
+    pub(super) fn rect_clear(
+        self,
+        height: u32,
+        flip: bool,
+        zs: bool,
+        mask: u32,
+        color: [u8; 4],
+    ) -> Result<g31_linux::RectClear> {
+        let scissor = self.resolve(height, flip, zs)?.scissor;
+        Ok(g31_linux::RectClear {
+            color,
+            color_mask: if mask & 0x4000 != 0 { self.color } else { 0 },
+            scissor,
+            depth: (zs && mask & 0x100 != 0 && self.depth_test.write).then_some(self.clear_depth),
+            stencil: (zs && mask & 0x400 != 0 && self.stencil_test.write_mask != 0)
+                .then_some((self.clear_stencil, self.stencil_test.write_mask)),
+        })
+    }
     pub(super) fn valid_zs_clear(self, mask: u32) -> bool {
         !self.scissor
             && (mask & 0x100 == 0 || self.depth_test.write)

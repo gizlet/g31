@@ -15,6 +15,14 @@ enum { G31_SHADER_OBJECTS = 64, G31_CONDITIONAL_BIND = 128, G31_LINEAR_DRAWS = 2
 enum { G31_INTEROP = 512 };
 enum { G31_RASTER = 1024 };
 enum { G31_COMPUTE = 2048 };
+enum { G31_FRAMEBUFFER = 4096 };
+struct g31_frame_api {
+    bool (*associate)(void *context, void *device);
+    bool (*bound)(bool read);
+    int (*flush)(void);
+    void (*read)(int x, int y, int width, int height, unsigned format, unsigned type, void *pixels);
+    void (*bind)(unsigned target, unsigned framebuffer);
+};
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,
                      const uint32_t *specialization, size_t pair_count);
@@ -39,6 +47,7 @@ struct g31_gl_api {
     bool (*is_current)(void *expected);
     void (*configure)(uint32_t width, uint32_t height, bool depth_stencil);
     uint32_t (*clear_mask)(uint32_t mask, uint32_t rgba);
+    const struct g31_frame_api *(*framebuffer)(void);
 };
 struct g31_api_v1 {
     struct g31_header header;

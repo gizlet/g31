@@ -239,22 +239,6 @@ impl Surface {
             }
         }
     }
-    pub(crate) fn clear(&mut self, api: &Api, mut bytes: [u8; 4]) -> Result<(), i32> {
-        let img = self.image()?;
-        self.layout.convert(&mut bytes);
-        // SAFETY: image is pinned by the native lease or by this pbuffer.
-        let rc = unsafe {
-            (api.clear)(
-                img.render,
-                img.storage,
-                self.size[0],
-                self.size[1],
-                img.stride,
-                u32::from_le_bytes(bytes),
-            )
-        };
-        self.check(rc)
-    }
     pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi) -> Result<(), i32> {
         if !(gl.pending)() {
             // End the previous color pass even if it did not contain triangles.

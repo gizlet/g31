@@ -184,6 +184,15 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         )?;
     }
     put(root, "sdk/examples/check.c", fs::read("abi/check.c")?)?;
+    for (source, name) in [
+        ("crates/egl/tests/board.c", "egl-board.c"),
+        ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
+        ("crates/glx/tests/loader.c", "glx-loader.c"),
+        ("crates/glx/tests/probe.c", "glx-vendor.c"),
+        ("abi/egl_loader.c", "egl-loader.c"),
+    ] {
+        put(root, &format!("fixtures/src/{name}"), fs::read(source)?)?;
+    }
     let parts = ["runtime", "weston", "sdk", "fixtures", "symbols"];
     let mut manifest = BTreeMap::new();
     for part in parts {
@@ -407,7 +416,29 @@ pub fn probe_egl() -> Result<()> {
             runtime.join("share/glvnd/egl_vendor.d"),
         )
         .env("LD_LIBRARY_PATH", runtime.join("lib"))
-        .arg(runtime.join("lib")))
+        .arg(runtime.join("lib")))?;
+    let interop = Path::new("target/g31-egl-interop");
+    run(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "crates/egl/tests/interop_loader.c",
+            "-lEGL",
+            "-o",
+        ])
+        .arg(interop))?;
+    for diagnostic in ["0", "1"] {
+        run(Command::new(interop)
+            .env("G31_DIAGNOSTIC", diagnostic)
+            .env(
+                "__EGL_VENDOR_LIBRARY_FILENAMES",
+                runtime.join("share/glvnd/egl_vendor.d/50_g31.json"),
+            )
+            .env("LD_LIBRARY_PATH", runtime.join("lib")))?;
+    }
+    Ok(())
 }
 
 /// Compare two clean builds, including stripped ELF files and debug indices.

@@ -25,7 +25,12 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::CONDITIONAL_BIND
     | g31_abi::LINEAR_DRAWS
     | g31_abi::INTEROP
-    | g31_abi::RASTER;
+    | g31_abi::RASTER
+    | g31_abi::FRAMEBUFFER;
+pub fn frames(table: &'static g31_abi::GlApi) -> &'static g31_abi::FrameApi {
+    // SAFETY: FRAMEBUFFER and the complete core table are checked at negotiation.
+    unsafe { &*(table.framebuffer)() }
+}
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
 }
@@ -352,8 +357,15 @@ pub fn flush_current() -> Result<()> {
         if !unsafe { (s.table.is_current)(s.handle) } {
             return Ok(());
         }
-        if let Some(target) = &current.draw {
+        let fbo = frames(s.table);
+        if (fbo.bound)(false) {
+            if (fbo.flush)() != 0 {
+                return Err(BAD_SURFACE);
+            }
+        } else if let Some(target) = &current.draw {
             lock(target).flush(s.table)?;
+        } else if (s.table.pending)() {
+            return Err(BAD_SURFACE);
         }
         sync::publish(&mut context.markers);
         Ok(())
@@ -417,6 +429,12 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                 bind(read)?
             };
             if let Some(shader) = &lock(c).shader {
+                let render = d.ready()?;
+                // SAFETY: both borrowed tokens remain live until the display
+                // guard is released. The core pins its own render file.
+                if !unsafe { (frames(shader.table).associate)(shader.handle, render.handle) } {
+                    return Err(BAD_MATCH);
+                }
                 // SAFETY: the display retains c until after the new binding is installed.
                 if !unsafe { (shader.table.bind)(shader.handle) } {
                     return Err(BAD_ACCESS);

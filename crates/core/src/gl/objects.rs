@@ -96,6 +96,7 @@ impl Link {
 pub struct Objects {
     pub(super) buffers: super::vertex::Names,
     pub(super) textures: super::texture::Names,
+    pub(super) renderbuffers: super::framebuffer::Buffers,
     last: u32,
     shaders: HashMap<u32, Shader>,
     programs: HashMap<u32, Link>,
@@ -243,6 +244,7 @@ pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
+    pub(super) frames: super::framebuffer::Bindings,
     pub(super) raster: super::raster::State,
     pub objects: Group,
     pub client: Client,
@@ -258,6 +260,7 @@ impl Binding {
         Self {
             inputs: Default::default(),
             textures: Default::default(),
+            frames: Default::default(),
             raster: Default::default(),
             client,
             objects,

@@ -1,0 +1,710 @@
+//! A framebuffer is a context-local set of strong references. Deleting the
+//! name of a texture or renderbuffer never redirects an old attachment to
+//! a new object, even if an application later recycles that name.
+use super::{
+    dispatch::{associate, current},
+    objects::*,
+    texture::{self, Slot},
+    vertex,
+};
+use crate::interop;
+use g31_abi::{FrameApi, Handle};
+use g31_linux::{Buffer, Device};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    os::fd::AsFd,
+    ptr::null,
+    sync::{Arc, Mutex},
+};
+const INVALID_ENUM: u32 = 0x500;
+const INVALID_FRAMEBUFFER: u32 = 0x506;
+const FBO: u32 = 0x8d40;
+const RBO: u32 = 0x8d41;
+const DRAW: u32 = 0x8ca9;
+const READ: u32 = 0x8ca8;
+const COLOR0: u32 = 0x8ce0;
+const DEPTH: u32 = 0x8d00;
+const STENCIL: u32 = 0x8d20;
+const DEPTH_STENCIL: u32 = 0x821a;
+const TEXTURE_2D: u32 = 0xde1;
+const RGBA8: u32 = 0x8058;
+const D24S8: u32 = 0x88f0;
+const DEPTH24: u32 = 0x81a6;
+const COMPLETE: u32 = 0x8cd5;
+const MISSING: u32 = 0x8cd7;
+const INCOMPLETE: u32 = 0x8cd6;
+const UNSUPPORTED: u32 = 0x8cdd;
+
+static API: FrameApi = FrameApi {
+    associate,
+    bound,
+    flush,
+    read,
+    bind,
+};
+pub(super) extern "C" fn table() -> *const FrameApi {
+    &API
+}
+
+#[derive(Clone)]
+pub(super) struct Plane {
+    pub buffer: Buffer,
+    pub offset: u32,
+    pub stride: u32,
+    pub size: [u32; 2],
+    pub format: u32,
+}
+impl Plane {
+    pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
+        let (buffer, stride) = device.allocate_color(size).map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self {
+            buffer,
+            stride,
+            offset: 0,
+            size,
+            format: u32::from_le_bytes(*b"AB24"),
+        })
+    }
+    pub fn imported(img: &interop::Image) -> Result<Self> {
+        if img.planes.len() != 1
+            || !matches!(
+                &img.format.to_le_bytes(),
+                b"AR24" | b"AB24" | b"XR24" | b"XB24"
+            )
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let p = &img.planes[0];
+        if p.modifier != 0
+            || !p.offset.is_multiple_of(64)
+            || !p.stride.is_multiple_of(64)
+            || u64::from(p.offset) + u64::from(p.stride) * u64::from(img.height) > p.buffer.size()
+        {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(Self {
+            buffer: p.buffer.clone(),
+            offset: p.offset,
+            stride: p.stride,
+            size: [img.width, img.height],
+            format: img.format,
+        })
+    }
+    pub fn local(&self, device: &Device) -> Result<Self> {
+        let mut plane = self.clone();
+        if device.id() != plane.buffer.file_id() {
+            let fd = plane.buffer.export().map_err(|_| INVALID_OPERATION)?;
+            plane.buffer = device.import(fd.as_fd()).map_err(|_| INVALID_OPERATION)?;
+        }
+        Ok(plane)
+    }
+    pub fn bgra(&self) -> bool {
+        self.format.to_le_bytes()[1] == b'R'
+    }
+}
+#[derive(Default)]
+struct Renderbuffer {
+    size: [u32; 2],
+    format: u32,
+    plane: Option<Plane>,
+}
+type Shared = Arc<Mutex<Renderbuffer>>;
+#[derive(Clone)]
+enum Attachment {
+    Texture(Slot),
+    Buffer(Shared),
+}
+impl Attachment {
+    fn describe(&self) -> Option<([u32; 2], u32)> {
+        let (size, format) = match self {
+            Self::Texture(tex) => (texture::dimensions(tex)?, RGBA8),
+            Self::Buffer(buf) => {
+                let b = lock(buf);
+                (b.size, b.format)
+            }
+        };
+        (!size.contains(&0)).then_some((size, format))
+    }
+    fn resolve(&self, device: &Device) -> Result<Plane> {
+        match self {
+            Self::Texture(tex) => texture::render_target(tex, device),
+            Self::Buffer(buf) => {
+                let mut b = lock(buf);
+                if b.plane.is_none() {
+                    b.plane = Some(Plane::allocate(device, b.size)?)
+                }
+                b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Frame {
+    color: Option<Attachment>,
+    depth: Option<Shared>,
+    stencil: Option<Shared>,
+}
+impl Frame {
+    fn status(&self) -> u32 {
+        let Some(color) = &self.color else {
+            return if self.depth.is_none() && self.stencil.is_none() {
+                MISSING
+            } else {
+                UNSUPPORTED
+            };
+        };
+        let Some((size, RGBA8)) = color.describe() else {
+            return INCOMPLETE;
+        };
+        for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
+            if let Some(buf) = other {
+                let b = lock(buf);
+                if b.size.contains(&0) || !(b.format == D24S8 || i == 0 && b.format == DEPTH24) {
+                    return INCOMPLETE;
+                }
+                if size != b.size {
+                    return UNSUPPORTED;
+                }
+            }
+        }
+        if let (Some(a), Some(b)) = (&self.depth, &self.stencil)
+            && !Arc::ptr_eq(a, b)
+        {
+            return UNSUPPORTED;
+        }
+        COMPLETE
+    }
+    fn resolve(&self, d: &Device) -> Result<Output> {
+        if self.status() != COMPLETE {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        let color = self.color.as_ref().ok_or(INVALID_FRAMEBUFFER)?.resolve(d)?;
+        let depth = self
+            .depth
+            .as_ref()
+            .or(self.stencil.as_ref())
+            .map(|r| Attachment::Buffer(r.clone()).resolve(d))
+            .transpose()?;
+        Ok(Output { color, depth })
+    }
+}
+pub(super) struct Output {
+    pub color: Plane,
+    pub depth: Option<Plane>,
+}
+
+#[derive(Default)]
+struct Names<T> {
+    map: HashMap<u32, Option<T>>,
+    last: u32,
+}
+impl<T> Names<T> {
+    fn reserve(&mut self, n: usize) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.map.len().saturating_add(n) > 65536 {
+            return Err(OUT_OF_MEMORY);
+        }
+        self.map.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+        let end = self.last.checked_add(n as u32).ok_or(OUT_OF_MEMORY)?;
+        let first = self.last + 1;
+        for i in first..=end {
+            self.map.insert(i, None);
+        }
+        self.last = end;
+        Ok(first)
+    }
+}
+#[derive(Default)]
+pub(super) struct Buffers(Names<Shared>);
+#[derive(Default)]
+pub(super) struct Bindings {
+    pub device: Option<Device>,
+    names: Names<Frame>,
+    draw: u32,
+    read: u32,
+    buffer: Option<(u32, Shared)>,
+    pub(super) default_zs: bool,
+}
+impl Bindings {
+    pub(super) fn query(&self, key: u32) -> Result<i32> {
+        Ok(match key {
+            0x8ca6 => self.draw,
+            0x8caa => self.read,
+            0x8ca7 => self.buffer.as_ref().map_or(0, |b| b.0),
+            _ => return Err(INVALID_ENUM),
+        } as i32)
+    }
+    fn id(&self, target: u32) -> Result<u32> {
+        match target {
+            FBO | DRAW => Ok(self.draw),
+            READ => Ok(self.read),
+            _ => Err(INVALID_ENUM),
+        }
+    }
+    fn frame(&self, target: u32) -> Result<&Frame> {
+        self.names
+            .map
+            .get(&self.id(target)?)
+            .and_then(Option::as_ref)
+            .ok_or(INVALID_OPERATION)
+    }
+    fn frame_mut(&mut self, target: u32) -> Result<&mut Frame> {
+        let key = self.id(target)?;
+        self.names
+            .map
+            .get_mut(&key)
+            .and_then(Option::as_mut)
+            .ok_or(INVALID_OPERATION)
+    }
+    pub fn zs(&self) -> bool {
+        if self.draw == 0 {
+            self.default_zs
+        } else {
+            self.frame(DRAW)
+                .is_ok_and(|f| f.depth.is_some() || f.stencil.is_some())
+        }
+    }
+    pub fn require_draw(&self) -> Result<()> {
+        if self.draw != 0 && self.frame(DRAW)?.status() != COMPLETE {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        Ok(())
+    }
+    pub fn forget_texture(&mut self, tex: &Slot) {
+        for id in [self.draw, self.read] {
+            if let Some(Some(f)) = self.names.map.get_mut(&id)
+                && matches!(&f.color,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,tex))
+            {
+                f.color = None
+            }
+        }
+    }
+    fn forget_buffer(&mut self, buf: &Shared) {
+        if self.buffer.as_ref().is_some_and(|b| Arc::ptr_eq(&b.1, buf)) {
+            self.buffer = None
+        }
+        for id in [self.draw, self.read] {
+            let Some(Some(f)) = self.names.map.get_mut(&id) else {
+                continue;
+            };
+            if matches!(&f.color,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
+                f.color = None;
+            }
+            for other in [&mut f.depth, &mut f.stencil] {
+                if other.as_ref().is_some_and(|b| Arc::ptr_eq(b, buf)) {
+                    *other = None
+                }
+            }
+        }
+    }
+    fn resolve(&self, target: u32) -> Result<(Device, Output)> {
+        let d = self.device.as_ref().ok_or(INVALID_OPERATION)?;
+        Ok((d.clone(), self.frame(target)?.resolve(d)?))
+    }
+}
+extern "C" fn bound(read: bool) -> bool {
+    current(|c| Ok(if read { c.frames.read } else { c.frames.draw } != 0))
+}
+extern "C" fn flush() -> i32 {
+    if !bound(false) || !vertex::pending() {
+        return 0;
+    }
+    let Some((device, out)) = current(|c| c.frames.resolve(DRAW).map(Some)) else {
+        return g31_abi::INVALID_LAYOUT;
+    };
+    vertex::flush_target(&device, &out.color, out.depth.as_ref(), false)
+}
+pub(super) fn synchronize() -> bool {
+    if !bound(false) {
+        return true;
+    }
+    if flush() == 0 {
+        return true;
+    }
+    super::dispatch::record_error(INVALID_OPERATION);
+    false
+}
+extern "C" fn bind(target: u32, name: u32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        c.frames.id(target)?;
+        if name != 0 {
+            c.frames
+                .names
+                .map
+                .get_mut(&name)
+                .ok_or(INVALID_OPERATION)?
+                .get_or_insert_with(Frame::default);
+        }
+        if target != READ {
+            c.frames.draw = name;
+        }
+        if target != DRAW {
+            c.frames.read = name;
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, pixels: Handle) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        let (_device, out) = c.frames.resolve(READ)?;
+        let plane = out.color;
+        if format != 0x1908 || ty != 0x1401 {
+            return Err(INVALID_ENUM);
+        }
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        if pixels.is_null()
+            || x < 0
+            || y < 0
+            || w < 0
+            || h < 0
+            || i64::from(x) + i64::from(w) > i64::from(plane.size[0])
+            || i64::from(y) + i64::from(h) > i64::from(plane.size[1])
+        {
+            return Err(INVALID_VALUE);
+        }
+        let row_len = w as usize * 4;
+        let mut row = Vec::new();
+        row.try_reserve_exact(row_len).map_err(|_| OUT_OF_MEMORY)?;
+        row.resize(row_len, 0);
+        for j in 0..h as usize {
+            let offset = u64::from(plane.offset)
+                + (y as u64 + j as u64) * u64::from(plane.stride)
+                + x as u64 * 4;
+            plane
+                .buffer
+                .read(offset, &mut row)
+                .map_err(|_| INVALID_OPERATION)?;
+            for p in row.as_chunks_mut::<4>().0 {
+                if plane.bgra() {
+                    p.swap(0, 2)
+                }
+                if plane.format.to_le_bytes()[0] == b'X' {
+                    p[3] = 255
+                }
+            }
+            // SAFETY: caller provides tightly packed w*h RGBA8 bytes. GL FBO
+            // storage starts at the lower-left texel, so no Y inversion here.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    row.as_ptr(),
+                    pixels.cast::<u8>().add(j * row_len),
+                    row_len,
+                );
+            }
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
+    current(|c| {
+        if n < 0 || n > 0 && out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let first = if FRAME {
+            c.frames.names.reserve(n as usize)?
+        } else {
+            lock(&c.objects).renderbuffers.0.reserve(n as usize)?
+        };
+        // SAFETY: the caller provides n GLuint output slots.
+        for i in 0..n as usize {
+            unsafe { out.add(i).write(first + i as u32) };
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn delete<const FRAME: bool>(n: i32, ids: *const u32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        if n < 0 || n > 0 && ids.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        for i in 0..n as usize {
+            // SAFETY: caller owns a readable array of n names.
+            let id = unsafe { ids.add(i).read() };
+            if id == 0 {
+                continue;
+            }
+            if FRAME {
+                if c.frames.draw == id {
+                    c.frames.draw = 0
+                }
+                if c.frames.read == id {
+                    c.frames.read = 0
+                }
+                c.frames.names.map.remove(&id);
+            } else if let Some(Some(buf)) = lock(&c.objects).renderbuffers.0.map.remove(&id) {
+                c.frames.forget_buffer(&buf);
+            }
+        }
+        Ok(())
+    })
+}
+extern "C" fn is_name<const FRAME: bool>(id: u32) -> u8 {
+    current(|c| {
+        let v = if FRAME {
+            c.frames.names.map.get(&id).is_some_and(Option::is_some)
+        } else {
+            lock(&c.objects)
+                .renderbuffers
+                .0
+                .map
+                .get(&id)
+                .is_some_and(Option::is_some)
+        };
+        Ok(v.into())
+    })
+}
+extern "C" fn bind_renderbuffer(target: u32, name: u32) {
+    current(|c| {
+        if target != RBO {
+            return Err(INVALID_ENUM);
+        }
+        c.frames.buffer = if name == 0 {
+            None
+        } else {
+            let mut group = lock(&c.objects);
+            let slot = group
+                .renderbuffers
+                .0
+                .map
+                .get_mut(&name)
+                .ok_or(INVALID_OPERATION)?;
+            Some((name, slot.get_or_insert_with(Shared::default).clone()))
+        };
+        Ok(())
+    })
+}
+extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24) {
+            return Err(INVALID_ENUM);
+        }
+        if !(0..=16384).contains(&w) || !(0..=16384).contains(&h) {
+            return Err(INVALID_VALUE);
+        }
+        let buf = &c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?.1;
+        *lock(buf) = Renderbuffer {
+            size: [w as u32, h as u32],
+            format,
+            plane: None,
+        };
+        Ok(())
+    })
+}
+extern "C" fn bind_image(target: u32, key: Handle) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        if target != RBO {
+            return Err(INVALID_ENUM);
+        }
+        let buf = &c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?.1;
+        let image = interop::image(key).ok_or(INVALID_VALUE)?;
+        let plane = Plane::imported(&image)?;
+        *lock(buf) = Renderbuffer {
+            size: plane.size,
+            format: RGBA8,
+            plane: Some(plane),
+        };
+        Ok(())
+    })
+}
+extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        if kind != RBO {
+            return Err(INVALID_ENUM);
+        }
+        let buf = if id == 0 {
+            None
+        } else {
+            Some(
+                lock(&c.objects)
+                    .renderbuffers
+                    .0
+                    .map
+                    .get(&id)
+                    .and_then(|v| v.clone())
+                    .ok_or(INVALID_OPERATION)?,
+            )
+        };
+        let f = c.frames.frame_mut(target)?;
+        match attachment {
+            COLOR0 => f.color = buf.map(Attachment::Buffer),
+            DEPTH => f.depth = buf,
+            STENCIL => f.stencil = buf,
+            DEPTH_STENCIL => {
+                f.depth = buf.clone();
+                f.stencil = buf
+            }
+            _ => return Err(INVALID_ENUM),
+        }
+        Ok(())
+    })
+}
+extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
+    if !synchronize() {
+        return;
+    }
+    current(|c| {
+        if kind != TEXTURE_2D || attachment != COLOR0 {
+            return Err(INVALID_ENUM);
+        }
+        if level != 0 {
+            return Err(INVALID_VALUE);
+        }
+        let slot = if id == 0 {
+            None
+        } else {
+            Some(Attachment::Texture(lock(&c.objects).textures.lookup(id)?))
+        };
+        c.frames.frame_mut(target)?.color = slot;
+        Ok(())
+    })
+}
+extern "C" fn check(target: u32) -> u32 {
+    current(|c| {
+        if c.frames.id(target)? == 0 {
+            Ok(COMPLETE)
+        } else {
+            Ok(c.frames.frame(target)?.status())
+        }
+    })
+}
+pub(super) fn lookup(n: &[u8]) -> *const c_void {
+    let n = n.strip_suffix(b"EXT").unwrap_or(n);
+    match n {
+        b"glGenFramebuffers" => generate::<true> as _,
+        b"glGenRenderbuffers" => generate::<false> as _,
+        b"glIsFramebuffer" => is_name::<true> as _,
+        b"glIsRenderbuffer" => is_name::<false> as _,
+        b"glDeleteFramebuffers" => delete::<true> as _,
+        b"glDeleteRenderbuffers" => delete::<false> as _,
+        b"glBindFramebuffer" => bind as _,
+        b"glBindRenderbuffer" => bind_renderbuffer as _,
+        b"glFramebufferTexture2D" => attach_texture as _,
+        b"glFramebufferRenderbuffer" => attach_buffer as _,
+        b"glRenderbufferStorage" => renderbuffer_storage as _,
+        b"glCheckFramebufferStatus" => check as _,
+        b"glEGLImageTargetRenderbufferStorageOES" => bind_image as _,
+        _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::dispatch::table;
+    use super::*;
+    struct Context(Handle);
+    impl Context {
+        fn create(share: Handle) -> Self {
+            // SAFETY: the supplied share token stays live across creation.
+            unsafe {
+                let t = &*table();
+                let ctx = (t.create)(0x30a0, share);
+                assert!(!ctx.is_null() && (t.bind)(ctx));
+                Self(ctx)
+            }
+        }
+    }
+    impl Drop for Context {
+        fn drop(&mut self) {
+            // SAFETY: return the token to the owner after conditional unbind.
+            unsafe {
+                let t = &*table();
+                (t.unbind)(self.0);
+                (t.destroy)(self.0)
+            }
+        }
+    }
+    #[test]
+    fn framebuffers_are_local_attachments_are_shared_and_checked() {
+        let c = Context::create(null::<c_void>().cast_mut());
+        let mut fb = [0; 2];
+        let mut rb = [0; 2];
+        // SAFETY: each output has the capacity for two names.
+        unsafe {
+            generate::<true>(2, fb.as_mut_ptr());
+            generate::<false>(2, rb.as_mut_ptr());
+        }
+        assert_eq!(is_name::<true>(fb[0]), 0);
+        bind(FBO, fb[0]);
+        assert_eq!(check(FBO), MISSING);
+        bind_renderbuffer(RBO, rb[0]);
+        attach_buffer(FBO, COLOR0, RBO, rb[0]);
+        assert_eq!(check(DRAW), INCOMPLETE);
+        renderbuffer_storage(RBO, RGBA8, 64, 48);
+        assert_eq!(check(READ), COMPLETE);
+        bind_renderbuffer(RBO, rb[1]);
+        renderbuffer_storage(RBO, D24S8, 63, 48);
+        attach_buffer(FBO, DEPTH_STENCIL, RBO, rb[1]);
+        assert_eq!(check(FBO), UNSUPPORTED);
+        renderbuffer_storage(RBO, D24S8, 64, 48);
+        assert_eq!(check(FBO), COMPLETE);
+        bind(READ, fb[1]);
+        assert_eq!(check(READ), MISSING);
+        assert_eq!(check(DRAW), COMPLETE);
+        {
+            let _sibling = Context::create(c.0);
+            assert_eq!(is_name::<true>(fb[0]), 0);
+            assert_eq!(is_name::<false>(rb[0]), 1);
+            // SAFETY: one returned GLuint. Existing sibling attachment stays live.
+            unsafe {
+                delete::<false>(1, rb.as_ptr());
+            }
+        }
+        // SAFETY: original external owner is still live.
+        assert!(unsafe { ((*table()).bind)(c.0) });
+        assert_eq!(is_name::<false>(rb[0]), 0);
+        assert_eq!(check(DRAW), COMPLETE);
+        // SAFETY: both names were returned in this context.
+        unsafe {
+            delete::<true>(2, fb.as_ptr());
+        }
+        assert!(!bound(false) && !bound(true));
+    }
+
+    #[test]
+    fn unknown_image_must_not_replace_valid_storage() {
+        let _c = Context::create(std::ptr::null_mut());
+        let mut fb = 0;
+        let mut rb = 0;
+        // SAFETY: both outputs are stack-owned GLuints.
+        unsafe {
+            generate::<true>(1, &mut fb);
+            generate::<false>(1, &mut rb);
+        }
+        bind(FBO, fb);
+        bind_renderbuffer(RBO, rb);
+        renderbuffer_storage(RBO, RGBA8, 16, 16);
+        attach_buffer(FBO, COLOR0, RBO, rb);
+        bind_image(RBO, std::ptr::dangling_mut::<u8>().cast());
+        assert_eq!(check(FBO), COMPLETE);
+        // SAFETY: one readable name from this context.
+        unsafe {
+            delete::<false>(1, &rb);
+        }
+        assert_eq!(check(FBO), MISSING);
+        assert_eq!(vertex::clear_mask(0x4000, u32::MAX), INVALID_FRAMEBUFFER);
+        assert!(!vertex::pending());
+    }
+}

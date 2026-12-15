@@ -39,9 +39,27 @@ static TABLE: GlApi = GlApi {
     is_current,
     configure: super::vertex::configure,
     clear_mask: super::vertex::clear_mask,
+    framebuffer: super::framebuffer::table,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
+}
+
+pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
+    // SAFETY: the vendor owns both core tokens until return. Retain the
+    // render file with the context even if its native display goes away.
+    let (Some(session), Some(device)) = (unsafe { ctx.cast::<Arc<Session>>().as_ref() }, unsafe {
+        device.cast::<g31_linux::Device>().as_ref()
+    }) else {
+        return false;
+    };
+    let mut data = lock(&session.state);
+    let slot = &mut data.binding.frames.device;
+    if let Some(previous) = slot {
+        return previous.id() == device.id();
+    }
+    *slot = Some(device.clone());
+    true
 }
 
 unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
@@ -410,9 +428,36 @@ extern "C" fn get_string(name: u32) -> *const u8 {
         0x1f00 => Ok(c"Gizlet".as_ptr().cast()),
         0x1f01 => Ok(c"Mali-G31 (Gizlet G31)".as_ptr().cast()),
         // No version claim can be inferred from the loader interface.
-        0x1f03 => Ok(c"".as_ptr().cast()),
+        0x1f03 => Ok(c"GL_OES_EGL_image".as_ptr().cast()),
         0x1f02 | 0x8b8c => Err(INVALID_OPERATION),
         _ => Err(INVALID_ENUM),
+    })
+}
+extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
+    current(|_| {
+        if name != 0x1f03 {
+            return Err(INVALID_ENUM);
+        }
+        if index != 0 {
+            return Err(INVALID_VALUE);
+        }
+        Ok(c"GL_OES_EGL_image".as_ptr().cast())
+    })
+}
+unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
+    current(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let value = match name {
+            0x821d => 1,
+            0x8b8d => c.current() as i32,
+            0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
+            _ => return Err(INVALID_ENUM),
+        };
+        // SAFETY: currently supported parameters all write exactly one GLint.
+        unsafe { out.write(value) };
+        Ok(())
     })
 }
 unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
@@ -421,6 +466,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     }
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let frame = super::framebuffer::lookup(name);
+    if !frame.is_null() {
+        return frame;
+    }
     let texture = super::texture::lookup(name);
     if !texture.is_null() {
         return texture;
@@ -434,6 +483,7 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     }
     commands! {
         b"glGetString"=>get_string,
+        b"glGetStringi"=>indexed_string,b"glGetIntegerv"=>get_integer,
         b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
         b"glUniformMatrix4fv"=>matrix4,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,

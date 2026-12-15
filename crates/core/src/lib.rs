@@ -25,7 +25,8 @@ static TABLE: Api = Api {
             | g31_abi::LINEAR_DRAWS
             | g31_abi::INTEROP
             | g31_abi::RASTER
-            | g31_abi::COMPUTE,
+            | g31_abi::COMPUTE
+            | g31_abi::FRAMEBUFFER,
     ),
     open,
     close,
