@@ -6,7 +6,10 @@ use std::{
     collections::HashMap,
     fs::File,
     io,
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::MetadataExt,
+    },
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -26,7 +29,7 @@ struct Pin {
     // Retain the actual file, so the inode cannot be reused while the
     // record is visible. A foreign fd surviving all local registrations
     // is outside this process's validity history.
-    _file: File,
+    _file: Arc<File>,
 }
 
 #[derive(Debug, Default)]
@@ -51,7 +54,7 @@ impl Drop for Access {
 impl Access {
     // Called only after PRIME has authenticated an import, or on the fd
     // returned by PRIME export. File metadata alone cannot admit a BO.
-    fn register(self: &Arc<Self>, file: &File) -> io::Result<Arc<Self>> {
+    fn register(self: &Arc<Self>, file: Arc<File>) -> io::Result<Arc<Self>> {
         let meta = file.metadata()?;
         let key = (meta.dev(), meta.ino());
         let mut table = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,27 +63,31 @@ impl Access {
         }
         table.try_reserve(1).map_err(io::Error::other)?;
         self.pin
-            .set(Pin {
-                key,
-                _file: file.try_clone()?,
-            })
+            .set(Pin { key, _file: file })
             .map_err(|_| io::Error::other("inconsistent PRIME object identity"))?;
         table.insert(key, Arc::downgrade(self));
         Ok(self.clone())
     }
 
-    pub(super) fn import(file: &File) -> io::Result<Arc<Self>> {
+    pub(super) fn import(file: Arc<File>) -> io::Result<Arc<Self>> {
         let shared = Arc::<Self>::default().register(file)?;
         shared.check_history()?;
         Ok(shared)
     }
-    pub(super) fn attach(self: &Arc<Self>, file: &File) -> io::Result<()> {
+    pub(super) fn attach(self: &Arc<Self>, file: Arc<File>) -> io::Result<()> {
         // Drop a conflicting strong reference only after releasing ALIASES.
         let alias = self.register(file)?;
         if !Arc::ptr_eq(&alias, self) {
             return Err(io::Error::other("conflicting PRIME image ownership"));
         }
         self.check_history()
+    }
+
+    pub(super) fn duplicate(self: &Arc<Self>, file: &File) -> io::Result<OwnedFd> {
+        let _read = self.read()?;
+        // The caller's Storage pairs this fd with the identity recorded at
+        // PRIME import. try_clone_to_owned sets CLOEXEC atomically.
+        file.as_fd().try_clone_to_owned()
     }
 
     // Importing a live writer may precede waiting on its acquire fence.
@@ -259,19 +266,19 @@ mod tests {
     // never enter Device::import or stand in for valid DRM devices.
     #[test]
     fn duplicate_fds_share_failure_but_recycled_fd_numbers_do_not() {
-        let first = File::open(std::env::current_exe().unwrap()).unwrap();
-        let duplicate = first.try_clone().unwrap();
+        let first = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());
+        let duplicate = Arc::new(first.try_clone().unwrap());
         let replacement = File::open(".").unwrap();
         let native = Arc::<Access>::default();
-        native.attach(&first).unwrap();
+        native.attach(first.clone()).unwrap();
         let identity = native.pin.get().unwrap().key;
         let write = native.write(None).unwrap();
-        let other = Access::import(&duplicate).unwrap();
+        let other = Access::import(duplicate.clone()).unwrap();
         assert!(Arc::ptr_eq(&native, &other));
         assert!(other.read().is_err());
         drop(write);
         drop(native);
-        assert!(Access::import(&first).is_err());
+        assert!(Access::import(first.clone()).is_err());
         assert!(other.read().is_err());
         let number = duplicate.as_raw_fd();
         // SAFETY: both open descriptors are owned exclusively by this test.
@@ -280,18 +287,44 @@ mod tests {
             unsafe { libc::dup2(replacement.as_raw_fd(), number) },
             number
         );
-        let fresh = Access::import(&duplicate).unwrap();
+        let fresh = Access::import(duplicate).unwrap();
         assert!(!Arc::ptr_eq(&other, &fresh));
         drop(fresh.read().unwrap());
-        assert!(Access::import(&first).is_err());
+        assert!(Access::import(first).is_err());
         drop(other);
         assert!(!ALIASES.lock().unwrap().contains_key(&identity));
     }
 
     #[test]
+    fn exported_descriptor_is_cloexec_and_outlives_the_original_file() {
+        use std::io::Read;
+        let file = Arc::new(File::open("/dev/zero").unwrap());
+        let access = Access::import(file.clone()).unwrap();
+        let key = access.pin.get().unwrap().key;
+        let write = access.write(None).unwrap();
+        assert!(access.duplicate(&file).is_err());
+        write.complete();
+        let mut output = File::from(access.duplicate(&file).unwrap());
+        assert_ne!(file.as_raw_fd(), output.as_raw_fd());
+        // SAFETY: F_GETFD only queries the flags of this live descriptor.
+        let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        drop(access.write(None).unwrap());
+        assert!(access.duplicate(&file).is_err());
+        drop(file);
+        drop(access);
+        assert!(!ALIASES.lock().unwrap().contains_key(&key));
+        let meta = output.metadata().unwrap();
+        assert_eq!((meta.dev(), meta.ino()), key);
+        let mut data = [0xff; 4];
+        output.read_exact(&mut data).unwrap();
+        assert_eq!(data, [0; 4]);
+    }
+
+    #[test]
     fn last_reader_pins_identity_and_reclaims_the_registry_entry_on_drop() {
-        let first = File::open("/dev/null").unwrap();
-        let access = Access::import(&first).unwrap();
+        let first = Arc::new(File::open("/dev/null").unwrap());
+        let access = Access::import(first.clone()).unwrap();
         let key = access.pin.get().unwrap().key;
         let pin = access.read().unwrap();
         drop(access);

@@ -97,7 +97,7 @@ pub(super) struct Storage {
     size: u32,
     va: u64,
     flags: u32,
-    dma_buf: Option<File>,
+    dma_buf: Option<Arc<File>>,
     map: Mutex<Option<Mapping>>,
     // A distinct VMA for a client using persistent WC host memory. Dropping
     // this mapping never revokes an internal transfer's pointer.
@@ -130,7 +130,7 @@ struct Allocation {
     size: u32,
     flags: u32,
     va: u64,
-    dma_buf: Option<File>,
+    dma_buf: Option<Arc<File>>,
 }
 
 impl Device {
@@ -160,7 +160,7 @@ impl Device {
 
     /// Retain our own fd reference, leaving ownership of the caller's fd intact.
     pub fn import(&self, fd: BorrowedFd<'_>) -> io::Result<Buffer> {
-        let dma_buf = File::from(fd.try_clone_to_owned()?);
+        let dma_buf = Arc::new(File::from(fd.try_clone_to_owned()?));
         let size = u32::try_from(dma_buf.metadata()?.len())
             .ok()
             .filter(|n| *n > 0)
@@ -179,7 +179,10 @@ impl Device {
                 .upgrade()
                 .map(Buffer)
                 .ok_or(io::ErrorKind::WouldBlock)?;
-            buffer.0.image.attach(&dma_buf)?;
+            // This may now be the last strong reference. On an identity
+            // error Storage::drop must be free to lock the handle table.
+            drop(table);
+            buffer.0.image.attach(dma_buf)?;
             return Ok(buffer);
         }
         let mut address = drm::MapBo {
@@ -230,7 +233,7 @@ impl Device {
             }
             validate_va(a.va, a.size, flags, self.0.info.page_size)?;
             let image = match &a.dma_buf {
-                Some(fd) => image::Access::import(fd)?,
+                Some(fd) => image::Access::import(fd.clone())?,
                 None => Arc::default(),
             };
             Ok((next_id()?, flags, image))
@@ -275,7 +278,7 @@ impl Drop for Mapping {
 impl Mapping {
     fn new(storage: &Storage) -> io::Result<Self> {
         let (file, offset) = if let Some(dma) = &storage.dma_buf {
-            (dma, 0)
+            (dma.as_ref(), 0)
         } else {
             let mut map = drm::MapBo {
                 handle: storage.handle,
@@ -400,10 +403,15 @@ impl Buffer {
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {
-        let _read = self.image_read()?;
         if self.is_heap() {
             return Err(invalid("tiler heaps cannot be exported"));
         }
+        if let Some(file) = &self.0.dma_buf {
+            // A scanout import retains the exact file the display supplied.
+            // Duplicate it without asking another DRM driver to re-export.
+            return self.0.image.duplicate(file);
+        }
+        let _read = self.image_read()?;
         let mut req = drm::Prime {
             handle: self.handle(),
             fd: -1,
@@ -415,7 +423,7 @@ impl Buffer {
         }
         // SAFETY: PRIME_HANDLE_TO_FD transferred a new fd on success.
         let file = unsafe { File::from_raw_fd(req.fd) };
-        self.0.image.attach(&file)?;
+        self.0.image.attach(Arc::new(file.try_clone()?))?;
         Ok(file.into())
     }
 

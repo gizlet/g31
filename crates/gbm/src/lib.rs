@@ -11,7 +11,7 @@ use g31_core as _;
 use layout::Layout;
 use std::{
     ffi::{c_char, c_void},
-    os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr::{null, null_mut},
     sync::Mutex,
 };
@@ -438,15 +438,25 @@ unsafe extern "C" fn gbm_bo_get_handle(bo: *mut Bo) -> BoHandle {
     unsafe { gbm_bo_get_handle_for_plane(bo, 0) }
 }
 
+fn visible_handle(render: u32, display: Option<u32>) -> u32 {
+    // A GEM name is meaningful only on its originating DRM file. A
+    // rejected render image must not escape via its other GEM name.
+    if render == 0 {
+        return reject(0, libc::EIO);
+    }
+    display.unwrap_or(render)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn gbm_bo_get_handle_for_plane(bo: *mut Bo, plane: i32) -> BoHandle {
     // SAFETY: query the live core storage borrowed from this BO.
     let handle = unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
         || reject(0, libc::EINVAL),
         |b| {
-            b.scanout
-                .as_ref()
-                .map_or_else(|| unsafe { (b.core.handle)(b.storage) }, |s| s.handle)
+            visible_handle(
+                unsafe { (b.core.handle)(b.storage) },
+                b.scanout.as_ref().map(|s| s.handle),
+            )
         },
     );
     BoHandle { u64: handle.into() }
@@ -464,35 +474,33 @@ unsafe extern "C" fn gbm_bo_get_fd_for_plane(bo: *mut Bo, plane: i32) -> i32 {
     unsafe { bo.as_ref() }.filter(|_| plane == 0).map_or_else(
         || reject(-1, libc::EINVAL),
         |b| {
-            let fd = match &b.scanout {
-                Some(scanout) => scanout.export().map_or_else(
-                    |e| reject(-1, e.raw_os_error().unwrap_or(libc::EIO)),
-                    IntoRawFd::into_raw_fd,
-                ),
-                None => unsafe { (b.core.export)(b.storage) },
-            };
-            if fd >= 0 {
-                let mut tag = b.export_tag.lock().unwrap_or_else(|e| e.into_inner());
-                if tag.is_none() {
-                    let mut desc = abi::interop::ImageDesc {
-                        width: b.layout.width,
-                        height: b.layout.height,
-                        format: b.layout.format,
-                        count: 1,
-                        ..Default::default()
-                    };
-                    desc.planes[0] = abi::interop::Plane {
-                        offset: b.layout.offset,
-                        stride: b.layout.stride,
-                        modifier: 0,
-                        ..Default::default()
-                    };
-                    // SAFETY: tag_linear takes a separate file reference, and
-                    // never retains the borrow of this temporary descriptor.
-                    let key = unsafe { ((*(b.core.interop)()).tag_linear)(fd, &desc) };
-                    if !key.is_null() {
-                        *tag = Some(key as usize)
-                    }
+            // allocate_bo imports the display's exact dma-buf fd into
+            // the core. Use its guarded duplicate for either allocation
+            // path, so a failed writer cannot be bypassed via KMS.
+            let fd = unsafe { (b.core.export)(b.storage) };
+            if fd < 0 {
+                return reject(-1, libc::EIO);
+            }
+            let mut tag = b.export_tag.lock().unwrap_or_else(|e| e.into_inner());
+            if tag.is_none() {
+                let mut desc = abi::interop::ImageDesc {
+                    width: b.layout.width,
+                    height: b.layout.height,
+                    format: b.layout.format,
+                    count: 1,
+                    ..Default::default()
+                };
+                desc.planes[0] = abi::interop::Plane {
+                    offset: b.layout.offset,
+                    stride: b.layout.stride,
+                    modifier: 0,
+                    ..Default::default()
+                };
+                // SAFETY: tag_linear takes a separate file reference, and
+                // never retains the borrow of this temporary descriptor.
+                let key = unsafe { ((*(b.core.interop)()).tag_linear)(fd, &desc) };
+                if !key.is_null() {
+                    *tag = Some(key as usize)
                 }
             }
             fd
@@ -615,6 +623,14 @@ mod tests {
         ] {
             assert!(parse(&invalid).is_none());
         }
+    }
+
+    #[test]
+    fn scanout_retains_display_namespace_only_for_live_images() {
+        assert_eq!(visible_handle(7, Some(42)), 42);
+        assert_eq!(visible_handle(7, None), 7);
+        assert_eq!(visible_handle(0, Some(42)), 0);
+        assert_eq!(visible_handle(0, None), 0);
     }
 
     #[test]
