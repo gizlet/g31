@@ -379,6 +379,34 @@ impl Device {
         }
     }
 
+    /// Publish a completed presentation-engine acquire outside the GPU
+    /// queue. A stalled timeline wait on that queue must not delay this
+    /// signal. The previous binary wait has to have completed first.
+    pub fn acquired(&self, semaphore: &Binary) -> Result<(), Error> {
+        let state = self.shared.state.lock().unwrap();
+        if let Some(error) = state.stop {
+            return Err(error);
+        }
+        let owner = Arc::downgrade(&self.shared);
+        if !semaphore.owner.ptr_eq(&owner) {
+            return Err(Error::InvalidSync);
+        }
+        let mut slot = semaphore.slot.lock().unwrap();
+        match &*slot {
+            Payload::Idle => (),
+            Payload::Wait(previous) if previous.status() == Some(Ok(())) => (),
+            _ => return Err(Error::InvalidSync),
+        }
+        let ticket = Ticket {
+            owner,
+            result: Arc::new(Outcome::default()),
+        };
+        ticket.finish(Ok(()));
+        *slot = Payload::Signal(ticket);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
     /// Host-side wait for completed values. A successful query has acquire
     /// semantics. Timing out neither consumes nor discards a pending signal.
     pub fn wait(&self, points: &[Point], mode: WaitMode, timeout: Duration) -> Result<(), Error> {
@@ -506,6 +534,43 @@ impl Device {
     pub fn lose(&self) {
         self.shared.stop(Error::DeviceLost);
     }
+}
+
+#[test]
+fn acquisition_does_not_wait_behind_an_unsatisfied_queue_or_overwrite_a_live_binary() {
+    let device = Device::new(8, 2).unwrap();
+    let gate = device.timeline(0);
+    let ready = device.binary();
+    let head = device
+        .sync(Submit {
+            waits: vec![gate.at(3)],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(device.acquired(&ready), Ok(()));
+    assert_eq!(device.acquired(&ready), Err(Error::InvalidSync));
+    let pending = device
+        .sync(Submit {
+            binary_waits: vec![ready.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(device.acquired(&ready), Err(Error::InvalidSync));
+    assert_eq!(head.status(), None);
+    device.host_signal(gate.at(3)).unwrap();
+    pending.wait(Duration::from_secs(2)).unwrap();
+    device.acquired(&ready).unwrap();
+    let consumer = device
+        .sync(Submit {
+            binary_waits: vec![ready.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    consumer.wait(Duration::from_secs(2)).unwrap();
+    let other = Device::new(1, 1).unwrap();
+    assert_eq!(other.acquired(&ready), Err(Error::InvalidSync));
+    device.lose();
+    assert_eq!(device.acquired(&ready), Err(Error::DeviceLost));
 }
 
 impl Drop for Device {
