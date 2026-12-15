@@ -283,6 +283,20 @@ fn matches_existing(out: &Path) -> Result<bool> {
     if content != fs::read_to_string(sums)? || inventory != actual {
         return Ok(false);
     }
+    // An untracked empty directory may also belong to the user.
+    let mut pending = vec![out.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = fs::read_dir(dir)?.peekable();
+        if entries.peek().is_none() {
+            return Ok(false);
+        }
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
     let libraries = verify_archives(out, &inventory)?;
     Ok(LIBS
         .iter()
@@ -424,6 +438,91 @@ pub fn reproduce() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repacking_protects_untracked_payloads_and_rejects_corrupt_archives() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("repack-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let dist = root.join("dist");
+        let stage = root.join("stage");
+        fs::create_dir(&dist).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(dist.join("SHA256SUMS"), "").unwrap();
+        assert!(install(&stage, &dist).is_err());
+        fs::remove_file(dist.join("SHA256SUMS")).unwrap();
+        for (name, soname, _) in LIBS {
+            let part = if name == "glx" { "weston" } else { "runtime" };
+            put(&dist, &format!("{part}/lib/{soname}"), soname).unwrap();
+        }
+        for part in ["runtime", "weston", "sdk", "fixtures", "symbols"] {
+            put(&dist, &format!("{part}/share/doc/g31/NOTICE"), b"test").unwrap();
+            arch(
+                &dist.join(part),
+                &dist.join(format!("g31-{part}-aarch64.tar")),
+            )
+            .unwrap();
+        }
+        let mut inventory = BTreeMap::new();
+        for path in files(&dist).unwrap() {
+            inventory.insert(
+                path.strip_prefix(&dist)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                file_hash(&path).unwrap(),
+            );
+        }
+        let doc = json!({"schema":1,"target":build::TARGET,"qualification":"development","files":inventory});
+        put(&dist, "graphics.json", serde_json::to_vec(&doc).unwrap()).unwrap();
+        let sums = files(&dist)
+            .unwrap()
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}  {}\n",
+                    file_hash(p).unwrap(),
+                    p.strip_prefix(&dist).unwrap().display()
+                )
+            })
+            .collect::<String>();
+        put(&dist, "SHA256SUMS", sums).unwrap();
+        assert!(matches_existing(&dist).unwrap());
+
+        let notes = dist.join("local-notes");
+        fs::create_dir(&notes).unwrap();
+        assert!(install(&stage, &dist).is_err());
+        fs::write(notes.join("object"), b"keep").unwrap();
+        assert!(install(&stage, &dist).is_err());
+        assert_eq!(fs::read(notes.join("object")).unwrap(), b"keep");
+        fs::remove_dir_all(&notes).unwrap();
+
+        let dso = dist.join("runtime/lib/libgbm.so.1");
+        fs::write(&dso, b"broken").unwrap();
+        assert!(verify_archives(&dist, &inventory).is_err());
+        assert!(install(&stage, &dist).is_err());
+        // A CI artifact only contains archives, checksums and the manifest.
+        for part in ["runtime", "weston", "sdk", "fixtures", "symbols"] {
+            fs::remove_dir_all(dist.join(part)).unwrap();
+        }
+        assert_eq!(verify_archives(&dist, &inventory).unwrap().len(), 5);
+        let mut corrupt = inventory.clone();
+        corrupt.insert("runtime/lib/libgbm.so.1".into(), build::digest(b"wrong"));
+        assert!(verify_archives(&dist, &corrupt).is_err());
+        let archive = dist.join("g31-runtime-aarch64.tar");
+        fs::write(&archive, b"truncated").unwrap();
+        assert!(verify_archives(&dist, &inventory).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&dist, &link).unwrap();
+            assert!(install(&stage, &link).is_err());
+            assert_eq!(fs::read(archive).unwrap(), b"truncated");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn archive_order_and_metadata_are_stable() {
         let base = env::current_dir()
