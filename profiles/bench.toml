@@ -1,0 +1,5 @@
+schema = 1
+minimum_pairs = 7
+# Freeze per-scene budgets, benchmark inputs and analysis policy before running.
+# An empty value cannot be filled by a candidate's evidence.
+policy_sha256 = ""

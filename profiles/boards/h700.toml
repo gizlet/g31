@@ -1,0 +1,7 @@
+id = "h700"
+soc = "h700"
+# The actual board, native panel mode and bootable host remain unselected.
+native = [0, 0]
+host = "independent-linux"
+host_bundle_sha256 = ""
+required = ["DE33-FORMATS", "DE33-SYNC", "HOST-ROLLBACK"]

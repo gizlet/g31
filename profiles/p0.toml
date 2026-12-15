@@ -1,0 +1,44 @@
+# Reviewed inputs to cargo xtask verdict. Never read a plan from a run bundle.
+schema = 1
+boards = ["r36s", "r36max2", "h700"]
+runtime = "//runtime:gizlet-runtime-1-g31-dev"
+benchmark = "bench.toml"
+
+# Empty pins deliberately block qualification until the exact inputs exist.
+[workloads]
+cts = ""
+minecraft_vanilla = ""
+minecraft_forge = ""
+forge_mods = ""
+
+# A case has one execution mode. Reports cannot substitute one for another.
+[required]
+gles32_kms = [
+  "PATH-10-ES", "CTS-ES32", "ES-TESS", "FMT-BLOCK", "BUF-01", "OBJ-02",
+  "PASS-03", "PIPE-17", "RAYLIB-60", "RAYLIB-62", "RAYUI", "SDL2-KMSDRM",
+  "OVEREATEN", "RUSTCRAFT", "UI-CLIP", "VIDEO-DIRECT",
+]
+gles32_wayland = ["FLUTTER-VIDEO", "IMG-07", "WESTON-20"]
+gl33_core_egl = ["CTS-GL33", "PATH-10-GL", "GL-09", "GL-LIMIT", "EGLIMAGE-CORE"]
+gl33_core_glx = ["GL-22", "XWL-21"]
+gl31_compat_egl = ["CTS-GL31-COMPAT", "EGLIMAGE-COMPAT"]
+gl31_compat_glx = ["GL-11", "LWJGL2", "GLSL-LEGACY"]
+minecraft_vanilla = ["MC-1710-VANILLA"]
+minecraft_forge = ["MC-1710-FORGE"]
+vk13_compute = ["CTS-VK13", "VK-REQ", "VK-04", "VK-QUEUE", "VK-ASYNC", "JM-15", "WAIT-12"]
+vk13_kms = ["PATH-10-VK", "WSI-06", "VK-KMS-RECOVER"]
+vk13_wayland = ["VK-WAYLAND", "VK-WAYLAND-RECOVER"]
+vk13_x11 = ["VK-X11", "VK-X11-RECOVER"]
+system = [
+  "ABI-18", "BO-LIFE", "CACHE-08", "CLOCK-23", "FENCE-14", "MEM-16", "PACK-FAIL",
+  "RES-13", "SYNC-05", "LAUNCHER", "SUSPEND", "MOUNT-NAMESPACE", "ROLLBACK",
+  "MIXED-GENERATION", "STRESS", "LEAKS", "THERMAL",
+]
+benchmark = ["CPU-COMMAND", "GPU-MEMORY", "END-TO-END"]
+
+[game]
+version = "1.7.10"
+vanilla_java = 17
+forge_java = 8
+stages = ["menu", "world", "chunks", "move", "turn", "transparency", "fog", "hud",
+          "inventory-open", "inventory-close", "save", "reenter", "exit"]

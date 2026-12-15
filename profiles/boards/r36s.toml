@@ -1,0 +1,5 @@
+id = "r36s"
+soc = "rk3326"
+native = [640, 480]
+host = "gizlet-os"
+required = ["OTA-19", "OTA-ROLLBACK"]

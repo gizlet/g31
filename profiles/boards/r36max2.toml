@@ -1,0 +1,5 @@
+id = "r36max2"
+soc = "rk3326"
+native = [1024, 768]
+host = "gizlet-os"
+required = ["OTA-19", "OTA-ROLLBACK", "HIGHRES-SCALE", "HIGHRES-MEMORY"]
