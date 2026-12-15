@@ -1,0 +1,301 @@
+//! Uploads embedded in compatibility display lists own unpacked pixels,
+//! not a pointer, a buffer offset or a texture name. Replay resolves the
+//! current binding. Immutable definitions share bytes until first write.
+use super::super::{framebuffer, legacy, vertex};
+use super::*;
+
+pub(in crate::gl) struct Upload(Command);
+enum Command {
+    Define {
+        i: i32,
+        image: Arc<Level>,
+    },
+    Patch {
+        i: i32,
+        at: [u32; 2],
+        size: [u32; 2],
+        data: Pixels,
+    },
+}
+
+impl Upload {
+    pub fn byte_len(&self) -> usize {
+        match &self.0 {
+            Command::Define { image, .. } => image.size[0] as usize * image.size[1] as usize * 4,
+            Command::Patch { data, .. } => data.bytes.len(),
+        }
+    }
+    pub fn apply(&self, c: &mut Binding) -> Result<()> {
+        let slot = c.textures.active(TARGET)?.clone();
+        match &self.0 {
+            Command::Define { i, image } => {
+                if lock(&slot).immutable {
+                    return Err(INVALID_OPERATION);
+                }
+                framebuffer::before_update(c, &slot, *i)?;
+                let mut tex = lock(&slot);
+                if tex.immutable {
+                    return Err(INVALID_OPERATION);
+                }
+                *tex.at_mut(*i)? = Some(image.clone());
+                tex.chain = None;
+                Ok(())
+            }
+            Command::Patch { i, at, size, data } => {
+                let rows = Unpack::default().rows(*size, RGBA, U8)?;
+                patch(c, *i, *at, *size, rows, Input::Saved(&data.bytes))
+            }
+        }
+    }
+}
+
+enum Input<'a> {
+    Client(*const c_void),
+    Saved(&'a [u8]),
+}
+impl Input<'_> {
+    fn access<T>(
+        &self,
+        c: &Binding,
+        bytes: usize,
+        f: impl FnOnce(*const c_void) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Client(src) => vertex::unpack(c, src.expose_provenance(), bytes, f),
+            Self::Saved(data) if bytes <= data.len() => f(data.as_ptr().cast()),
+            _ => Err(INVALID_OPERATION),
+        }
+    }
+}
+pub(super) unsafe extern "C" fn image(
+    target: u32,
+    level: i32,
+    internal: i32,
+    w: i32,
+    h: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let slot = c.textures.active(target)?;
+        if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
+            return Err(INVALID_VALUE);
+        }
+        let internal = internal as u32;
+        let accepted = matches!(
+            (internal, format),
+            (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
+                | (RGB | RGB8 | SRGB8, RGB)
+                | (RED | R8, RED)
+                | (RG | RG8, RG)
+        );
+        if !accepted
+            && !(c.client == Client::Desktop
+                && matches!(
+                    internal,
+                    RGB | RGBA | RED | RG | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8
+                ))
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let size = extent(w, h)?;
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let budget = lock(&c.objects).textures.budget.clone();
+        let record = legacy::recording_upload(c);
+        if !record && lock(slot).immutable {
+            return Err(INVALID_OPERATION);
+        }
+        let mut bytes = blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
+        vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+            if !source.is_null() {
+                // SAFETY: the helper checks a bound unpack buffer, otherwise
+                // the application supplies the validated row layout.
+                unsafe {
+                    rows.copy(
+                        source,
+                        size,
+                        &mut bytes.bytes,
+                        [0; 2],
+                        size[0],
+                        components(internal),
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        let upload = Upload(Command::Define {
+            i: level,
+            image: Arc::new(Level::new(size, internal, Source::Owned(bytes))),
+        });
+        if record {
+            legacy::upload(c, Arc::new(upload))
+        } else {
+            upload.apply(c)
+        }
+    })
+}
+pub(super) unsafe extern "C" fn sub(
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if !(0..=14).contains(&level) || x < 0 || y < 0 {
+            return Err(INVALID_VALUE);
+        }
+        let size = extent(w, h)?;
+        let at = [x as u32, y as u32];
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        c.textures.active(target)?;
+        if legacy::recording_upload(c) {
+            let budget = lock(&c.objects).textures.budget.clone();
+            let mut data = Pixels::new(&budget, size).map_err(|_| legacy::upload_oom(c))?;
+            vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                if source.is_null() && !size.contains(&0) {
+                    return Err(INVALID_VALUE);
+                }
+                // SAFETY: client bytes are captured with the unpack state
+                // active during list compilation, before any name changes.
+                unsafe {
+                    rows.copy(source, size, &mut data.bytes, [0; 2], size[0], 4);
+                }
+                Ok(())
+            })?;
+            return legacy::upload(
+                c,
+                Arc::new(Upload(Command::Patch {
+                    i: level,
+                    at,
+                    size,
+                    data,
+                })),
+            );
+        }
+        patch(c, level, at, size, rows, Input::Client(src))
+    })
+}
+
+fn patch(
+    c: &mut Binding,
+    level: i32,
+    at: [u32; 2],
+    size: [u32; 2],
+    rows: Rows,
+    input: Input<'_>,
+) -> Result<()> {
+    let slot = c.textures.active(TARGET)?.clone();
+    framebuffer::before_update(c, &slot, level)?;
+    let budget = lock(&c.objects).textures.budget.clone();
+    let mut tex = lock(&slot);
+    tex.chain = None;
+    let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
+    let full = old.size;
+    if (0..2).any(|i| at[i].checked_add(size[i]).is_none_or(|end| end > full[i])) {
+        return Err(INVALID_VALUE);
+    }
+    if size.contains(&0) {
+        return Ok(());
+    }
+    let channels = old.channels();
+    if let Source::Rendered(existing) = &old.source {
+        let mut data = Pixels::new(&budget, size)?;
+        input.access(c, rows.span, |source| {
+            if source.is_null() {
+                return Err(INVALID_VALUE);
+            }
+            // SAFETY: capture all rows before starting a framebuffer
+            // copy. The unpack buffer lock is released before the wait.
+            unsafe { rows.copy(source, size, &mut data.bytes, [0; 2], size[0], channels) };
+            Ok(())
+        })?;
+        // A draw on the default surface may sample this level even
+        // after unbinding the FBO that produced it. Preserve that BO.
+        let forked = Arc::strong_count(old) > 1;
+        let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+        let p = if forked {
+            let replacement = Plane::allocate(device, full)?;
+            if size != full {
+                let src = existing.local(device)?;
+                // Preserve a stable source until the snapshot copy's
+                // JS0 completion, even if another context draws to it.
+                let _read = src.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+                let target = g31_linux::ColorAttachment {
+                    buffer: &replacement.buffer,
+                    size: full,
+                    stride: replacement.stride,
+                    bgra: false,
+                };
+                let prior = g31_linux::ColorAttachment {
+                    buffer: &src.buffer,
+                    size: full,
+                    stride: src.stride,
+                    bgra: src.bgra(),
+                };
+                device
+                    .render_pass(
+                        target,
+                        g31_linux::ColorLoad::FromAt(prior, src.offset),
+                        &[],
+                        None,
+                        &[],
+                    )
+                    .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
+                    .map_err(|_| INVALID_OPERATION)?;
+            }
+            replacement
+        } else {
+            existing.local(device)?
+        };
+        for (i, bytes) in data.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
+            let offset = u64::from(p.offset)
+                + (i as u64 + u64::from(at[1])) * u64::from(p.stride)
+                + u64::from(at[0]) * 4;
+            p.buffer
+                .write(offset, bytes)
+                .map_err(|_| INVALID_OPERATION)?;
+        }
+        if forked {
+            *old = Arc::new(Level::new(full, old.internal, Source::Rendered(p)));
+        }
+        return Ok(());
+    }
+    input.access(c, rows.span, |source| {
+        let Source::Owned(store) = &old.source else {
+            return Err(INVALID_OPERATION);
+        };
+        if source.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        if Arc::strong_count(old) > 1 {
+            let mut replacement = Pixels::new(&store.budget, full)?;
+            if size != full {
+                replacement.bytes.copy_from_slice(&store.bytes);
+            }
+            *old = Arc::new(Level::new(full, old.internal, Source::Owned(replacement)));
+        }
+        let unique = Arc::get_mut(old).ok_or(INVALID_OPERATION)?;
+        *lock(&unique.gpu) = Cache::default();
+        let Source::Owned(store) = &mut unique.source else {
+            return Err(INVALID_OPERATION);
+        };
+        // SAFETY: the destination rectangle is inside the allocation and the source uses the checked unpack layout.
+        unsafe {
+            rows.copy(source, size, &mut store.bytes, at, full[0], channels);
+        }
+        Ok(())
+    })
+}

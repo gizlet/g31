@@ -1,6 +1,7 @@
 //! A framebuffer is a context-local set of strong references. Deleting the
 //! name of a texture or renderbuffer never redirects an old attachment to
 //! a new object, even if an application later recycles that name.
+mod query;
 use super::{
     dispatch::{associate, current},
     objects::*,
@@ -112,6 +113,7 @@ impl Plane {
 }
 #[derive(Default)]
 struct Renderbuffer {
+    name: u32,
     size: [u32; 2],
     format: u32,
     plane: Option<Plane>,
@@ -123,15 +125,17 @@ enum Attachment {
     Buffer(Shared),
 }
 impl Attachment {
-    fn describe(&self) -> Option<([u32; 2], u32)> {
-        let (size, format) = match self {
-            Self::Texture(tex) => (texture::dimensions(tex)?, RGBA8),
+    fn color_extent(&self) -> Option<[u32; 2]> {
+        let size = match self {
+            // Only return a size when the actual level is renderable.
+            // Sampling support alone does not qualify a color attachment.
+            Self::Texture(tex) => texture::dimensions(tex)?,
             Self::Buffer(buf) => {
                 let b = lock(buf);
-                (b.size, b.format)
+                (b.format == RGBA8).then_some(b.size)?
             }
         };
-        (!size.contains(&0)).then_some((size, format))
+        (!size.contains(&0)).then_some(size)
     }
     fn resolve(&self, device: &Device) -> Result<Plane> {
         match self {
@@ -161,7 +165,7 @@ impl Frame {
                 UNSUPPORTED
             };
         };
-        let Some((size, RGBA8)) = color.describe() else {
+        let Some(size) = color.color_extent() else {
             return INCOMPLETE;
         };
         for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
@@ -280,6 +284,12 @@ impl Bindings {
         }
         Ok(())
     }
+    pub(super) fn require_read(&self) -> Result<()> {
+        if self.read != 0 && self.frame(READ)?.status() != COMPLETE {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(())
+    }
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id)
@@ -334,6 +344,24 @@ pub(super) fn synchronize() -> bool {
     super::dispatch::record_error(INVALID_OPERATION);
     false
 }
+
+/// A texture upload from a display list can change the attachment after
+/// earlier draws were recorded. Flush only that case, without recursively
+/// borrowing the current GL context or keeping any texture locks held.
+pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
+    if level != 0 || !vertex::has_work(c) || c.frames.draw == 0 {
+        return Ok(());
+    }
+    if !matches!(&c.frames.frame(DRAW)?.color,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,slot)) {
+        return Ok(());
+    }
+    let (device, out) = c.frames.resolve(DRAW)?;
+    match vertex::flush_bound(c, &device, &out.color, out.depth.as_ref(), false) {
+        0 => Ok(()),
+        g31_abi::NO_MEMORY => Err(OUT_OF_MEMORY),
+        _ => Err(INVALID_OPERATION),
+    }
+}
 extern "C" fn bind(target: u32, name: u32) {
     if !synchronize() {
         return;
@@ -362,58 +390,38 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         return;
     }
     current(|c| {
+        let request = g31_abi::pixel::Request {
+            rect: [x, y, w, h],
+            format,
+            ty,
+            data: pixels,
+        };
+        let frame = c.frames.frame(READ)?;
+        if frame.status() != COMPLETE {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        if let Some(Attachment::Texture(tex)) = &frame.color {
+            // SAFETY: forward the same GL client/PBO destination contract.
+            return unsafe { texture::readback::attachment(c, request, tex) };
+        }
         let (_device, out) = c.frames.resolve(READ)?;
         let plane = out.color;
-        if format != 0x1908 || ty != 0x1401 {
-            return Err(INVALID_ENUM);
-        }
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
-        if pixels.is_null()
-            || x < 0
-            || y < 0
-            || w < 0
-            || h < 0
-            || i64::from(x) + i64::from(w) > i64::from(plane.size[0])
-            || i64::from(y) + i64::from(h) > i64::from(plane.size[1])
-        {
-            return Err(INVALID_VALUE);
-        }
-        // Exclude a shared writer for the entire readback, including
-        // gaps between the individually synchronized row transfers.
+        let source = g31_abi::pixel::Source {
+            size: plane.size,
+            stride: plane.stride,
+            offset: u64::from(plane.offset),
+            top_down: false,
+            bgra: plane.bgra(),
+            opaque: plane.format.to_le_bytes()[0] == b'X',
+        };
+        // Keep the same plane pinned across every transfer. Offscreen
+        // rendering writes the lower-left row first.
         let _read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
-        let row_len = w as usize * 4;
-        let mut row = Vec::new();
-        row.try_reserve_exact(row_len).map_err(|_| OUT_OF_MEMORY)?;
-        row.resize(row_len, 0);
-        for j in 0..h as usize {
-            let offset = u64::from(plane.offset)
-                + (y as u64 + j as u64) * u64::from(plane.stride)
-                + x as u64 * 4;
-            plane
-                .buffer
-                .read(offset, &mut row)
-                .map_err(|_| INVALID_OPERATION)?;
-            for p in row.as_chunks_mut::<4>().0 {
-                if plane.bgra() {
-                    p.swap(0, 2)
-                }
-                if plane.format.to_le_bytes()[0] == b'X' {
-                    p[3] = 255
-                }
-            }
-            // SAFETY: caller provides tightly packed w*h RGBA8 bytes. GL FBO
-            // storage starts at the lower-left texel, so no Y inversion here.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    pixels.cast::<u8>().add(j * row_len),
-                    row_len,
-                );
-            }
+        unsafe {
+            super::pack::read(c, request, source, |at, row| {
+                plane.buffer.read(at, row).map_err(|_| INVALID_OPERATION)
+            })
         }
-        Ok(())
     })
 }
 unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
@@ -492,7 +500,13 @@ extern "C" fn bind_renderbuffer(target: u32, name: u32) {
                 .map
                 .get_mut(&name)
                 .ok_or(INVALID_OPERATION)?;
-            Some((name, slot.get_or_insert_with(Shared::default).clone()))
+            let object = slot.get_or_insert_with(|| {
+                Arc::new(Mutex::new(Renderbuffer {
+                    name,
+                    ..Default::default()
+                }))
+            });
+            Some((name, object.clone()))
         };
         Ok(())
     })
@@ -508,8 +522,9 @@ extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
         if !(0..=16384).contains(&w) || !(0..=16384).contains(&h) {
             return Err(INVALID_VALUE);
         }
-        let buf = &c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?.1;
+        let (name, buf) = c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?;
         *lock(buf) = Renderbuffer {
+            name: *name,
             size: [w as u32, h as u32],
             format,
             plane: None,
@@ -525,10 +540,11 @@ extern "C" fn bind_image(target: u32, key: Handle) {
         if target != RBO {
             return Err(INVALID_ENUM);
         }
-        let buf = &c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?.1;
+        let (name, buf) = c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?;
         let image = interop::image(key).ok_or(INVALID_VALUE)?;
         let plane = Plane::imported(&image)?;
         *lock(buf) = Renderbuffer {
+            name: *name,
             size: plane.size,
             format: RGBA8,
             plane: Some(plane),
@@ -615,6 +631,8 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glFramebufferRenderbuffer" => attach_buffer as _,
         b"glRenderbufferStorage" => renderbuffer_storage as _,
         b"glCheckFramebufferStatus" => check as _,
+        b"glGetFramebufferAttachmentParameteriv" => query::attachment as _,
+        b"glGetRenderbufferParameteriv" => query::renderbuffer as _,
         b"glEGLImageTargetRenderbufferStorageOES" => bind_image as _,
         _ => null(),
     }
@@ -650,6 +668,7 @@ mod tests {
     fn packed_storage_does_not_enable_the_missing_aspect() {
         let mut state = Bindings::default();
         let packed = Arc::new(Mutex::new(Renderbuffer {
+            name: 1,
             format: D24S8,
             size: [16, 16],
             plane: None,

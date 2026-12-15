@@ -7,6 +7,7 @@ mod interface;
 mod legacy;
 mod legacy_draw;
 pub mod objects;
+mod pack;
 mod raster;
 mod resources;
 mod texture;

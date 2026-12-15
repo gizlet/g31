@@ -29,7 +29,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::FRAMEBUFFER
     | g31_abi::SURFACE_DEPTH
     | g31_abi::LEGACY_STATE
-    | g31_abi::GL_COMPUTE;
+    | g31_abi::GL_COMPUTE
+    | g31_abi::GL_PIXEL_TRANSFER;
 pub fn frames(table: &'static g31_abi::GlApi) -> &'static g31_abi::FrameApi {
     // SAFETY: FRAMEBUFFER and the complete core table are checked at negotiation.
     unsafe { &*(table.framebuffer)() }

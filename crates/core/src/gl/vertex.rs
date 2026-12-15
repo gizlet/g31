@@ -153,6 +153,8 @@ pub(super) struct Inputs {
     array: Option<Store>,
     copy_read: Option<Store>,
     copy_write: Option<Store>,
+    pixel_pack: Option<Store>,
+    pixel_unpack: Option<Store>,
     clear: Option<u32>,
     load_dirty: bool,
     reset_zs: bool,
@@ -190,6 +192,8 @@ impl Inputs {
             ELEMENT => Ok(&mut self.vaos.active_mut()?.element),
             0x8f36 => Ok(&mut self.copy_read),
             0x8f37 => Ok(&mut self.copy_write),
+            0x88eb => Ok(&mut self.pixel_pack),
+            0x88ec => Ok(&mut self.pixel_unpack),
             storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
             storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
             _ => Err(INVALID_ENUM),
@@ -204,6 +208,8 @@ impl Inputs {
         forget(&mut self.array);
         forget(&mut self.copy_read);
         forget(&mut self.copy_write);
+        forget(&mut self.pixel_pack);
+        forget(&mut self.pixel_unpack);
         self.storage.forget(store);
         if let Ok(array) = self.vaos.active_mut() {
             forget(&mut array.element);
@@ -241,9 +247,54 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8895 => Ok(number(&c.inputs.vaos.active()?.element)),
         0x8f36 => Ok(number(&c.inputs.copy_read)),
         0x8f37 => Ok(number(&c.inputs.copy_write)),
+        0x88ed => Ok(number(&c.inputs.pixel_pack)),
+        0x88ef => Ok(number(&c.inputs.pixel_unpack)),
         _ if c.client == Client::Es => storage::integer(c, name),
         _ if c.compatibility => vao::conventional::integer(c, name),
         _ => Err(INVALID_ENUM),
+    }
+}
+
+fn pixel_range<T>(
+    store: &Store,
+    offset: usize,
+    bytes: usize,
+    f: impl FnOnce(&mut [u8]) -> Result<T>,
+) -> Result<T> {
+    let mut storage = lock(store);
+    if storage.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let end = offset
+        .checked_add(bytes)
+        .filter(|v| *v <= storage.data.len())
+        .ok_or(INVALID_OPERATION)?;
+    storage.sync_range(offset..end)?;
+    f(&mut storage.data[offset..end])
+}
+
+pub(super) fn with_pack<T>(
+    c: &Binding,
+    f: impl FnOnce(Option<&mut [u8]>) -> Result<T>,
+) -> Result<T> {
+    let Some(store) = &c.inputs.pixel_pack else {
+        return f(None);
+    };
+    let mut bytes = storage::readable(store)?;
+    f(Some(&mut bytes.data))
+}
+
+/// Borrow a GL upload span through the texture copy. With no PBO the GL
+/// caller supplies the storage, including null for uninitialized images.
+pub(super) fn unpack<T>(
+    c: &Binding,
+    offset: usize,
+    bytes: usize,
+    f: impl FnOnce(*const c_void) -> Result<T>,
+) -> Result<T> {
+    match &c.inputs.pixel_unpack {
+        Some(store) => pixel_range(store, offset, bytes, |span| f(span.as_ptr().cast())),
+        None => f(std::ptr::with_exposed_provenance(offset)),
     }
 }
 
@@ -771,8 +822,11 @@ impl Inputs {
         self.submission_failed |= !success;
     }
 }
+pub(super) fn has_work(c: &Binding) -> bool {
+    c.inputs.has_work()
+}
 pub(super) extern "C" fn pending() -> bool {
-    current(|c| Ok(c.inputs.has_work()))
+    current(|c| Ok(has_work(c)))
 }
 pub(super) unsafe extern "C" fn flush(
     render: Handle,
@@ -842,180 +896,237 @@ pub(super) unsafe extern "C" fn flush_depth(
         });
     flush_target(device, &target, depth.as_ref(), true)
 }
+enum Flush {
+    Rejected(i32),
+    Active {
+        fence: g31_linux::Fence,
+        write: g31_linux::ImageWrite,
+        _reads: Vec<Option<super::texture::Prepared>>,
+    },
+}
+
+impl Flush {
+    // Keep both destination and sampled leases live through the last fence.
+    // The retirement worker only needs the Linux device and its BOs.
+    fn wait(self, depth: Option<&super::framebuffer::Plane>, lost: impl FnOnce()) -> i32 {
+        match self {
+            Self::Rejected(code) => code,
+            Self::Active {
+                fence,
+                write,
+                _reads,
+            } => {
+                if fence.wait(std::time::Duration::from_secs(5)).is_err() {
+                    lost();
+                    return -1;
+                }
+                if let Some(zs) = depth {
+                    zs.initialized.store(true, Ordering::Release)
+                }
+                write.complete();
+                0
+            }
+        }
+    }
+}
+
+fn valid_target(device: &g31_linux::Device, dst: &super::framebuffer::Plane) -> bool {
+    let [width, height] = dst.size;
+    (1..=16384).contains(&width)
+        && (1..=16384).contains(&height)
+        && dst.stride >= width * 4
+        && dst.stride.is_multiple_of(64)
+        && dst.offset.is_multiple_of(64)
+        && u64::from(dst.offset) + u64::from(height) * u64::from(dst.stride) <= dst.buffer.size()
+        && dst.buffer.file_id() == device.id()
+        && !dst.buffer.is_heap()
+}
+
 pub(super) fn flush_target(
     device: &g31_linux::Device,
     dst: &super::framebuffer::Plane,
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
 ) -> i32 {
-    use g31_linux::{BatchDraw, ColorAttachment, ColorLoad, RasterDraw, RenderOp, Triangle};
-    let [width, height] = dst.size;
-    if width == 0
-        || height == 0
-        || width > 16384
-        || height > 16384
-        || dst.stride < width * 4
-        || !dst.stride.is_multiple_of(64)
-        || !dst.offset.is_multiple_of(64)
-        || u64::from(dst.offset) + u64::from(height) * u64::from(dst.stride) > dst.buffer.size()
-        || dst.buffer.file_id() != device.id()
-        || dst.buffer.is_heap()
-    {
+    if !valid_target(device, dst) {
         return g31_abi::INVALID_LAYOUT;
     }
+    let Some(job) = current(|c| submit_bound(c, device, dst, depth, flip_y).map(Some)) else {
+        return -1;
+    };
+    // The public API releases the binding lock before the terminal wait.
+    job.wait(depth, || {
+        current(|c| {
+            c.inputs.submission_failed = true;
+            Ok(())
+        })
+    })
+}
+
+/// Flush from inside a current-binding operation. Do not retain shared
+/// object or texture locks while preparing a pass. No path reenters current.
+pub(super) fn flush_bound(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    dst: &super::framebuffer::Plane,
+    depth: Option<&super::framebuffer::Plane>,
+    flip_y: bool,
+) -> i32 {
+    if !has_work(c) {
+        return 0;
+    }
+    if !valid_target(device, dst) {
+        return g31_abi::INVALID_LAYOUT;
+    }
+    match submit_bound(c, device, dst, depth, flip_y) {
+        Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
+        Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
+        Err(_) => g31_abi::INVALID_LAYOUT,
+    }
+}
+
+fn submit_bound(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    dst: &super::framebuffer::Plane,
+    depth: Option<&super::framebuffer::Plane>,
+    flip_y: bool,
+) -> Result<Flush> {
+    use g31_linux::{BatchDraw, ColorAttachment, ColorLoad, RasterDraw, RenderOp, Triangle};
+    let height = dst.size[1];
     let target = ColorAttachment {
         buffer: &dst.buffer,
         size: dst.size,
         stride: dst.stride,
         bgra: dst.bgra(),
     };
-    let ready = current(|c| {
-        let (has_depth, has_stencil) = c.frames.aspects();
-        let i = &mut c.inputs;
-        if i.submission_failed {
-            return Ok(Some(Err(-1)));
-        }
-        let attached = if flip_y {
-            c.frames.default_zs
+    let (has_depth, has_stencil) = c.frames.aspects();
+    let i = &mut c.inputs;
+    if i.submission_failed {
+        return Ok(Flush::Rejected(-1));
+    }
+    let attached = if flip_y {
+        c.frames.default_zs
+    } else {
+        depth.is_some()
+    };
+    let mut images = Vec::new();
+    let mut ops = Vec::new();
+    if images.try_reserve_exact(i.pending.len()).is_err()
+        || ops.try_reserve_exact(i.operation_count()).is_err()
+    {
+        return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
+    }
+    let local;
+    let ds = if attached {
+        let p = if let Some(p) = depth {
+            p
         } else {
-            depth.is_some()
-        };
-        let mut images = Vec::new();
-        let mut ops = Vec::new();
-        if images.try_reserve_exact(i.pending.len()).is_err()
-            || ops.try_reserve_exact(i.operation_count()).is_err()
-        {
-            return Ok(Some(Err(g31_abi::NO_MEMORY)));
-        }
-        let local;
-        let ds = if attached {
-            let p = if let Some(p) = depth {
-                p
-            } else {
-                let Ok(p) = super::framebuffer::Plane::allocate(device, dst.size) else {
-                    return Ok(Some(Err(g31_abi::NO_MEMORY)));
-                };
-                local = p;
-                &local
+            let Ok(p) = super::framebuffer::Plane::allocate(device, dst.size) else {
+                return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
             };
-            Some(g31_linux::DepthStencil {
-                buffer: &p.buffer,
-                stride: p.stride,
-                clear_depth: i.depth,
-                clear_stencil: i.stencil,
-            })
-        } else {
-            None
+            local = p;
+            &local
         };
-        for packet in &i.pending {
-            match packet
-                .state
-                .texture
-                .as_ref()
-                .map(|s| s.prepare(device))
-                .transpose()
-            {
-                Ok(t) => images.push(t),
-                Err(e) => {
-                    return Ok(Some(Err(if e.kind() == std::io::ErrorKind::OutOfMemory {
+        Some(g31_linux::DepthStencil {
+            buffer: &p.buffer,
+            stride: p.stride,
+            clear_depth: i.depth,
+            clear_stencil: i.stencil,
+        })
+    } else {
+        None
+    };
+    for packet in &i.pending {
+        match packet
+            .state
+            .texture
+            .as_ref()
+            .map(|s| s.prepare(device))
+            .transpose()
+        {
+            Ok(t) => images.push(t),
+            Err(e) => {
+                return Ok(Flush::Rejected(
+                    if e.kind() == std::io::ErrorKind::OutOfMemory {
                         g31_abi::NO_MEMORY
                     } else {
                         g31_abi::INVALID_LAYOUT
-                    })));
-                }
+                    },
+                ));
             }
         }
-        let mut clears = i.clears.iter().peekable();
-        for (index, image) in images
-            .iter()
-            .map(|prepared| prepared.as_ref().map(|p| &p.image))
-            .chain(std::iter::once(None))
-            .enumerate()
-        {
-            while clears.peek().is_some_and(|v| v.0 == index) {
-                let Some((_, state, mask, color)) = clears.next() else {
-                    break;
-                };
-                let patch = state.rect_clear(height, flip_y, attached, *mask, *color)?;
-                ops.push(RenderOp::Clear(patch));
-            }
-            let Some(packet) = i.pending.get(index) else {
+    }
+    let mut clears = i.clears.iter().peekable();
+    for (index, image) in images
+        .iter()
+        .map(|prepared| prepared.as_ref().map(|p| &p.image))
+        .chain(std::iter::once(None))
+        .enumerate()
+    {
+        while clears.peek().is_some_and(|v| v.0 == index) {
+            let Some((_, state, mask, color)) = clears.next() else {
                 break;
             };
-            let mut state = packet.raster.resolve(height, flip_y, attached)?;
-            if !has_depth {
-                state.depth = None
-            }
-            if !has_stencil {
-                state.stencil = None
-            }
-            for (v, points) in packet.vertices.iter().enumerate() {
-                ops.push(RenderOp::Draw(RasterDraw {
-                    state: packet.triangle_state(v, state),
-                    texture: image,
-                    draw: BatchDraw {
-                        program: &packet.state.program,
-                        uniforms: &packet.state.values,
-                        triangle: Triangle {
-                            size: dst.size,
-                            stride: dst.stride,
-                            points: *points,
-                            clear: [0; 4],
-                            color: [0; 4],
-                        },
-                    },
-                }));
-            }
+            let patch = state.rect_clear(height, flip_y, attached, *mask, *color)?;
+            ops.push(RenderOp::Clear(patch));
         }
-        let load = i
-            .clear
-            .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
-        // Acquire only after preparing the sampled inputs. A busy alias
-        // fails without waiting under the context lock or changing storage.
-        let write = match dst.buffer.begin_image_write(ds.map(|z| z.buffer)) {
-            Ok(write) => write,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return Ok(Some(Err(g31_abi::BUSY)));
-            }
-            Err(_) => return Ok(Some(Err(g31_abi::INVALID_LAYOUT))),
+        let Some(packet) = i.pending.get(index) else {
+            break;
         };
-        let restore = ds.is_some()
-            && !i.reset_zs
-            && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
-        let submitted = device.render_pass_streamed(
-            target,
-            u64::from(dst.offset),
-            load,
-            &ops,
-            ds,
-            restore,
-            &[],
-        );
-        drop(ops);
-        // A submitted or uncertain batch must never be replayed. Earlier
-        // allocation/validation errors leave the recorded commands intact.
-        i.submitted(submitted.is_ok());
-        Ok(Some(submitted.map(|f| (f, write, images)).map_err(|_| -1)))
-    });
-    match ready {
-        Some(Ok((f, write, _reads))) => {
-            if f.wait(std::time::Duration::from_secs(5)).is_ok() {
-                if let Some(zs) = depth {
-                    zs.initialized.store(true, Ordering::Release)
-                }
-                write.complete();
-                0
-            } else {
-                current(|c| {
-                    c.inputs.submission_failed = true;
-                    Ok(())
-                });
-                -1
-            }
+        let mut state = packet.raster.resolve(height, flip_y, attached)?;
+        if !has_depth {
+            state.depth = None
         }
-        Some(Err(e)) => e,
-        None => -1,
+        if !has_stencil {
+            state.stencil = None
+        }
+        for (v, points) in packet.vertices.iter().enumerate() {
+            ops.push(RenderOp::Draw(RasterDraw {
+                state: packet.triangle_state(v, state),
+                texture: image,
+                draw: BatchDraw {
+                    program: &packet.state.program,
+                    uniforms: &packet.state.values,
+                    triangle: Triangle {
+                        size: dst.size,
+                        stride: dst.stride,
+                        points: *points,
+                        clear: [0; 4],
+                        color: [0; 4],
+                    },
+                },
+            }));
+        }
     }
+    let load = i
+        .clear
+        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
+    // Acquire only after preparing the sampled inputs. A busy alias
+    // fails without waiting under the context lock or changing storage.
+    let write = match dst.buffer.begin_image_write(ds.map(|z| z.buffer)) {
+        Ok(write) => write,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return Ok(Flush::Rejected(g31_abi::BUSY));
+        }
+        Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
+    };
+    let restore =
+        ds.is_some() && !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
+    let submitted =
+        device.render_pass_streamed(target, u64::from(dst.offset), load, &ops, ds, restore, &[]);
+    drop(ops);
+    // A submitted or uncertain batch must never be replayed. Earlier
+    // allocation/validation errors leave the recorded commands intact.
+    i.submitted(submitted.is_ok());
+    Ok(match submitted {
+        Ok(fence) => Flush::Active {
+            fence,
+            write,
+            _reads: images,
+        },
+        Err(_) => Flush::Rejected(-1),
+    })
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     let storage = storage::lookup(name);
@@ -1093,6 +1204,32 @@ mod tests {
         drop(buf);
         assert_eq!(names.budget.load(Ordering::Acquire), 0);
     }
+    #[test]
+    fn rejected_bound_flush_preserves_work_without_reentering_current() {
+        // SAFETY: the bound context owns only recorded, CPU-side state.
+        unsafe {
+            let api = &*table();
+            let ctx = (api.create)(0x30a0, null_mut());
+            assert!(!ctx.is_null() && (api.bind)(ctx));
+            (api.configure)(8, 8, false);
+            assert!(!pending());
+            assert_eq!(clear_mask(0x4000, 0x0102_0304), 0);
+            assert!(current(|c| {
+                assert!(has_work(c));
+                let code = Flush::Rejected(g31_abi::BUSY).wait(None, || {
+                    c.inputs.submission_failed = true;
+                });
+                assert_eq!(code, g31_abi::BUSY);
+                assert!(!c.inputs.submission_failed);
+                assert_eq!(c.inputs.clear, Some(0x0102_0304));
+                Ok(has_work(c))
+            }));
+            assert!(pending());
+            assert!((api.unbind)(ctx));
+            (api.destroy)(ctx);
+        }
+    }
+
     #[test]
     fn attachment_preservation_and_clear_order_are_immutable() {
         // SAFETY: no device is created, this only observes the sealed operations.

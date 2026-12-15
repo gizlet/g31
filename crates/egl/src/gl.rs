@@ -3,6 +3,7 @@
 use super::state::{api, current, lock};
 use super::*;
 use std::ffi::CStr;
+#[cfg(test)]
 const INVALID_ENUM: u32 = 0x500;
 const INVALID_VALUE: u32 = 0x501;
 const INVALID_OPERATION: u32 = 0x502;
@@ -45,42 +46,67 @@ extern "C" fn clear(mask: u32) {
     })
 }
 unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
-    if let Err(e) = state::flush_current() {
-        return current(false, (), |c, _| {
-            record(
-                c,
-                if e == CONTEXT_LOST {
-                    0x507
-                } else {
-                    INVALID_OPERATION
-                },
-            )
-        });
+    let request = g31_abi::pixel::Request {
+        rect: [x, y, w, h],
+        format,
+        ty,
+        data: out,
+    };
+    unsafe { read(request, None) }
+}
+unsafe extern "C" fn read_bounded(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    format: u32,
+    ty: u32,
+    capacity: i32,
+    out: P,
+) {
+    let request = g31_abi::pixel::Request {
+        rect: [x, y, w, h],
+        format,
+        ty,
+        data: out,
+    };
+    unsafe { read(request, Some(capacity)) }
+}
+unsafe fn read(request: g31_abi::pixel::Request, capacity: Option<i32>) {
+    let Some(es) = current(true, None, |c, _| Some(c.client == 0x30a0)) else {
+        return;
+    };
+    let Ok(gl) = state::dispatch() else {
+        return current(false, (), |c, _| record(c, INVALID_OPERATION));
+    };
+    let [x, y, w, h] = request.rect;
+    if w < 0 || h < 0 || capacity.is_some_and(|n| n < 0) {
+        return current(false, (), |c, _| record(c, INVALID_VALUE));
     }
-    if let Ok(api) = state::dispatch()
-        && (state::frames(api).bound)(true)
+    if let Some(limit) = capacity
+        && let Err(e) = unsafe { g31_abi::pixel::check_limit(gl, request, es, limit) }
     {
-        // SAFETY: the FBO path has the same output contract as glReadPixels.
-        return unsafe { (state::frames(api).read)(x, y, w, h, format, ty, out) };
+        return current(false, (), |c, _| record(c, e));
+    }
+    if !submitted(state::flush_current()) {
+        return;
+    }
+    if (state::frames(gl).bound)(true) {
+        // SAFETY: the same current GL context and pack state are used by
+        // the FBO path. The bounded variant was validated before dispatch.
+        return unsafe {
+            (state::frames(gl).read)(x, y, w, h, request.format, request.ty, request.data)
+        };
     }
     current(true, (), |c, read| {
-        if w < 0 || h < 0 {
-            return record(c, INVALID_VALUE);
-        }
-        if format != 0x1908 || ty != 0x1401 {
-            return record(c, INVALID_ENUM);
-        }
-        let Some(s) = read else {
+        let Some(surface) = read else {
             return record(c, INVALID_FRAMEBUFFER);
         };
         let Ok(api) = api() else {
             return record(c, INVALID_OPERATION);
         };
-        // SAFETY: GL supplies an exclusive packed w*h RGBA8 destination.
-        if unsafe { lock(s).read(api, [x as u32, y as u32, w as u32, h as u32], out.cast()) }
-            .is_err()
-        {
-            record(c, INVALID_OPERATION)
+        if let Err(error) = unsafe { lock(surface).read(api, gl, request, es) } {
+            record(c, error)
         }
     })
 }
@@ -167,6 +193,7 @@ pub(super) fn proc(name: &CStr) -> Proc {
         b"glFlush" => flush as Proc,
         b"glFinish" => finish as Proc,
         b"glReadPixels" => read_pixels as Proc,
+        b"glReadnPixels" => read_bounded as Proc,
         b"glGetError" => error as Proc,
         _ => null(),
     }

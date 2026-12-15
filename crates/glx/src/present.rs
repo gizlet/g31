@@ -338,34 +338,27 @@ impl Image {
         (status == 0).then_some(())
     }
 
-    fn read(&self, rect: [u32; 4], out: &mut [u8]) -> Option<()> {
-        let device = self.screen.render.as_ref()?;
-        let [x, y, w, h] = rect;
-        if x.checked_add(w)? > self.extent[0].into() || y.checked_add(h)? > self.extent[1].into() {
-            return None;
-        }
-        let bytes = w as usize * 4;
-        if bytes == 0 || out.len() != bytes * h as usize {
-            return None;
-        }
-        for (j, row) in out.chunks_mut(bytes).enumerate() {
-            let offset = (u64::from(self.extent[1]) - 1 - u64::from(y) - j as u64)
-                * u64::from(self.stride)
-                + u64::from(x) * 4;
-            // SAFETY: checked bounds and exclusive destination row.
-            if unsafe { (device.api.transfer)(self.bo, offset, row.as_mut_ptr(), row.len(), false) }
-                != 0
-            {
-                return None;
-            }
-            for pixel in row.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-                if self.depth == 24 {
-                    pixel[3] = 255
+    unsafe fn read(&self, gl: &abi::GlApi, request: abi::pixel::Request) -> Result<(), u32> {
+        let device = self.screen.render.as_ref().ok_or(0x502u32)?;
+        let source = abi::pixel::Source {
+            size: self.extent.map(u32::from),
+            offset: 0,
+            stride: self.stride,
+            top_down: true,
+            bgra: true,
+            opaque: self.depth == 24,
+        };
+        // SAFETY: the drawable mutex pins this image. The core holds the
+        // context and pack destination while fetching private source rows.
+        unsafe {
+            abi::pixel::read(gl, request, false, source, |at, row| {
+                if (device.api.transfer)(self.bo, at, row.as_mut_ptr(), row.len(), false) == 0 {
+                    Ok(())
+                } else {
+                    Err(0x502)
                 }
-            }
+            })
         }
-        Some(())
     }
 }
 
@@ -445,8 +438,16 @@ impl Drawable {
         back.as_ref()?
             .flush(gl, self.depth_stencil.then_some(depth))
     }
-    pub fn read(&mut self, c: &Arc<Client>, rect: [u32; 4], out: &mut [u8]) -> Option<()> {
-        self.image(c)?.read(rect, out)
+    /// # Safety
+    /// Without a bound PBO the application owns writable memory through
+    /// the last requested packed pixel.
+    pub unsafe fn read(
+        &mut self,
+        c: &Arc<Client>,
+        gl: &abi::GlApi,
+        request: abi::pixel::Request,
+    ) -> Result<(), u32> {
+        unsafe { self.image(c).ok_or(0x502u32)?.read(gl, request) }
     }
     pub fn swap(&mut self, c: &Arc<Client>) -> Option<()> {
         if !matches!(self.kind, Kind::Window | Kind::Native) {

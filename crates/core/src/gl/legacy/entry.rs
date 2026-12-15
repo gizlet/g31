@@ -141,8 +141,14 @@ unsafe fn matrix_input<T: Copy + Into<f64>>(ptr: *const T, multiply: bool, trans
     });
 }
 
-fn query(name: u32, mut write: impl FnMut(usize, f64)) {
-    immediate(|c| {
+fn query(name: u32, double: bool, mut write: impl FnMut(usize, f64)) {
+    current(|c| {
+        if c.legacy.in_begin() || (double && c.client == Client::Es) {
+            return Err(INVALID_OPERATION);
+        }
+        if !c.compatibility && matches!(name, 0x0ba6..=0x0ba8 | 0x0b00 | 0x0b02 | 0x0b03) {
+            return Err(INVALID_OPERATION);
+        }
         let state = &c.legacy;
         match name {
             0x0ba6..=0x0ba8 => {
@@ -160,7 +166,7 @@ fn query(name: u32, mut write: impl FnMut(usize, f64)) {
                     write(i, f64::from(v));
                 }
             }
-            _ => write(0, f64::from(state.integer(name)?)),
+            _ => write(0, f64::from(super::super::dispatch::integer(c, name)?)),
         }
         Ok(())
     });
@@ -196,9 +202,11 @@ macro_rules! matrices {
             }
             // SAFETY: caller provides one, three, four or sixteen writable
             // scalars according to pname. Query never retains the pointer.
-            query(name, |i, value| unsafe {
-                out.add(i).write_unaligned(value as $scalar)
-            });
+            query(
+                name,
+                size_of::<$scalar>() == size_of::<f64>(),
+                |i, value| unsafe { out.add(i).write_unaligned(value as $scalar) },
+            );
         }
     };
 }

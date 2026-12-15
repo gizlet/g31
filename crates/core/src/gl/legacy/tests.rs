@@ -495,6 +495,21 @@ fn gl11_list_rebinds_nonzero_texture_unit_and_rejects_a_second_stage() {
         assert_eq!(error(), 0);
         assert!((table.pending)());
         enable(target);
+        // Unit zero has no image yet. Unit one must still supply the
+        // coordinates, without involving a second shader sampler.
+        draw();
+        assert_eq!(error(), 0);
+        image(
+            target,
+            0,
+            0x1908,
+            1,
+            1,
+            0,
+            0x1908,
+            0x1401,
+            [255u8; 4].as_ptr().cast(),
+        );
         draw();
         assert_eq!(error(), INVALID_OPERATION);
         disable(target);
@@ -507,8 +522,16 @@ fn gl11_list_rebinds_nonzero_texture_unit_and_rejects_a_second_stage() {
         assert_eq!(value, 0);
         call(7);
         assert_eq!(is_texture(1), 1);
+        // A display list rebinds by name. The new, incomplete texture
+        // disables this fixed-function stage (GL 3.1 compatibility 3.9).
+        // The old queued samples must not make it appear complete.
+        current(|c| {
+            assert_eq!(c.legacy.texture_stage()?, Some(1));
+            assert!(c.textures.selected(1)?.is_none());
+            Ok(())
+        });
         draw();
-        assert_eq!(error(), INVALID_OPERATION); // recreated name is empty
+        assert_eq!(error(), 0);
         assert!((table.pending)()); // previous draws still own the old data
         assert!((table.unbind)(ctx));
         (table.destroy)(ctx);

@@ -5,7 +5,7 @@ use g31_abi::{
     Api,
     surface::{Image, SurfaceInfo, SurfaceRegistry},
 };
-use std::{slice, sync::Arc};
+use std::sync::Arc;
 mod wayland;
 
 pub(crate) fn registry(api: &'static Api) -> &'static SurfaceRegistry {
@@ -85,12 +85,14 @@ impl Layout {
             opaque: bytes[0] == b'X',
         })
     }
-    fn convert(self, rgba: &mut [u8]) {
-        if self.swap_rb {
-            rgba.swap(0, 2)
-        }
-        if self.opaque {
-            rgba[3] = 255
+    fn source(self, size: [u32; 2], image: &Image) -> g31_abi::pixel::Source {
+        g31_abi::pixel::Source {
+            size,
+            offset: u64::from(image.offset),
+            stride: image.stride,
+            top_down: true,
+            bgra: self.swap_rb,
+            opaque: self.opaque,
         }
     }
 }
@@ -343,45 +345,32 @@ impl Surface {
         Ok(())
     }
     /// # Safety
-    /// Caller supplies width * height * 4 writable bytes, packed RGBA8.
+    /// The active GL context owns any bound pixel pack buffer. Otherwise the
+    /// caller supplies writable client memory described by the pack state.
     pub(crate) unsafe fn read(
         &mut self,
         api: &Api,
-        rect: [u32; 4],
-        data: *mut u8,
-    ) -> Result<(), i32> {
-        let [x, y, width, height] = rect;
-        self.dimensions()?;
-        if width == 0 || height == 0 {
-            return Ok(());
+        gl: &g31_abi::GlApi,
+        request: g31_abi::pixel::Request,
+        es: bool,
+    ) -> Result<(), u32> {
+        let img = self.image().map_err(|e| match e {
+            BAD_ALLOC => 0x505u32,
+            CONTEXT_LOST => 0x507,
+            _ => 0x502,
+        })?;
+        let source = self.layout.source(self.size, &img);
+        // SAFETY: the current native lease pins the BO. The layout code
+        // supplies an exclusive staging row for each checked source offset.
+        unsafe {
+            g31_abi::pixel::read(gl, request, es, source, |at, row| {
+                if (api.transfer)(img.storage, at, row.as_mut_ptr(), row.len(), false) == 0 {
+                    Ok(())
+                } else {
+                    Err(0x502)
+                }
+            })
         }
-        if data.is_null()
-            || x.checked_add(width).is_none_or(|v| v > self.size[0])
-            || y.checked_add(height).is_none_or(|v| v > self.size[1])
-        {
-            return Err(BAD_PARAMETER);
-        }
-        let img = self.image()?;
-        let len = width as usize * 4;
-        for row in 0..height {
-            // GL's origin is the lower left. Display buffers have their origin at the top.
-            let offset =
-                u64::from(self.size[1] - 1 - y - row) * u64::from(img.stride) + u64::from(x) * 4;
-            // SAFETY: the row is within the output size promised by the caller.
-            let dst = unsafe { data.add(row as usize * len) };
-            // SAFETY: BO reference and exclusive output row are valid until return.
-            if unsafe { (api.transfer)(img.storage, offset, dst, len, false) } != 0 {
-                return Err(BAD_ACCESS);
-            }
-            // SAFETY: successful transfer initialized every byte in the row.
-            for pixel in unsafe { slice::from_raw_parts_mut(dst, len) }
-                .as_chunks_mut::<4>()
-                .0
-            {
-                self.layout.convert(pixel);
-            }
-        }
-        Ok(())
     }
     pub(crate) fn swap(&mut self) -> Result<(), i32> {
         // A swap after no drawing is legal, but is never first-frame proof.
@@ -412,14 +401,43 @@ mod tests {
         assert_eq!(linear_size(1, 0), None);
     }
     #[test]
-    fn drm_and_gl_byte_order_roundtrips() {
+    fn drm_and_gl_byte_order_and_display_row_origin() {
         for format in [b"XR24", b"AR24", b"XB24", b"AB24"] {
             let l = Layout::from_fourcc(u32::from_le_bytes(*format)).unwrap();
-            let mut p = [1, 2, 3, 4];
-            l.convert(&mut p);
+            let source = l.source(
+                [1, 2],
+                &Image {
+                    stride: 64,
+                    offset: 8,
+                    ..Default::default()
+                },
+            );
+            let mut p = [0u8; 4];
+            let req = g31_abi::pixel::Request {
+                rect: [0, 0, 1, 1],
+                format: 0x1908,
+                ty: 0x1401,
+                data: null_mut(),
+            };
+            // SAFETY: the four-byte output buffer is supplied explicitly.
+            unsafe {
+                g31_abi::pixel::read_locked(
+                    Default::default(),
+                    req,
+                    true,
+                    source,
+                    Some(&mut p),
+                    |at, row| {
+                        assert_eq!(at, 72);
+                        row.copy_from_slice(&[1, 2, 3, 4]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
             assert_eq!(p[0], if format[1] == b'R' { 3 } else { 1 });
-            l.convert(&mut p);
-            assert_eq!(p, [1, 2, 3, if format[0] == b'X' { 255 } else { 4 }]);
+            assert_eq!(p[2], if format[1] == b'R' { 1 } else { 3 });
+            assert_eq!(p[3], if format[0] == b'X' { 255 } else { 4 });
         }
         assert!(Layout::from_fourcc(u32::from_le_bytes(*b"NV12")).is_none());
     }

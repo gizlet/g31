@@ -17,7 +17,10 @@ _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
 _Static_assert(sizeof(struct g31_image_desc) == 128, "image description");
 _Static_assert(sizeof(struct g31_plane) == 24, "plane size");
 _Static_assert(offsetof(struct g31_gl_api,finish_compute) == 104, "GL prefix");
-_Static_assert(sizeof(struct g31_gl_api) == 112, "GL callbacks");
+_Static_assert(offsetof(struct g31_gl_api,read_pixels) == 112, "GL readback offset");
+_Static_assert(sizeof(struct g31_gl_api) == 120, "GL callbacks");
+_Static_assert(sizeof(struct g31_pixel_request)==32 && offsetof(struct g31_pixel_request,data)==24,"pack request");
+_Static_assert(sizeof(struct g31_pixel_source)==24 && offsetof(struct g31_pixel_source,top_down)==20,"pixel source");
 _Static_assert(sizeof(struct g31_frame_api) == 48, "framebuffer callbacks");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
@@ -145,6 +148,136 @@ static int legacy(const struct g31_gl_api *gl) {
     return 0;
 }
 
+#define LOAD(ret, name, ...) \
+    ret (*name)(__VA_ARGS__) = gl->get_proc(#name); \
+    if (!name) return 21
+
+/* Read two padded, top-down BGRA rows through the vendor callback. The
+ * destination is a PBO using a different pitch and component order. */
+struct rows { int count, fail; };
+static uint32_t fetch(void *opaque, uint64_t pos, uint8_t *out, size_t len) {
+    struct rows *r=opaque;
+    if (len!=8 || (pos!=80 && pos!=64)) return 0x501;
+    if (++r->count==r->fail) return 0x502;
+    const uint8_t source[2][8]={{39,29,19,49,131,121,111,141},{3,2,1,4,7,6,5,8}};
+    memcpy(out,source[pos==80],len);
+    return 0;
+}
+
+/* Desktop glGetTexImage must honor the same skips, row alignment and
+ * bounds with client memory and a nonzero pixel pack buffer offset. */
+static int packed_level(const struct g31_gl_api *gl) {
+    typedef uint32_t U;
+    enum { TEX=0xde1, PACK=0x88eb, RGBA=0x1908, U8=0x1401 };
+    LOAD(U, glGetError, void);
+    LOAD(void, glGetIntegerv, U, int *);
+    LOAD(void, glTexSubImage2D, U, int, int, int, int, int, U, U, const void *);
+    LOAD(void, glGetTexImage, U, int, U, U, void *);
+    LOAD(void, glPixelStorei, U, int);
+    LOAD(void, glGenBuffers, int, U *);
+    LOAD(void, glBindBuffer, U, U);
+    LOAD(void, glBufferData, U, ptrdiff_t, const void *, U);
+    LOAD(void *, glMapBufferRange, U, ptrdiff_t, ptrdiff_t, U);
+    LOAD(uint8_t, glUnmapBuffer, U);
+    LOAD(void, glDeleteBuffers, int, const U *);
+    const uint8_t pixels[16]={1,2,3,4, 5,6,7,8, 19,29,39,49, 111,121,131,141};
+    glTexSubImage2D(TEX,1,0,0,2,2,RGBA,U8,pixels);
+    glPixelStorei(0xd02,5); /* Five pixels, rounded up to 24 bytes. */
+    glPixelStorei(0xd03,1);
+    glPixelStorei(0xd04,2);
+    glPixelStorei(0xd05,8);
+    enum { OFFSET=12, FIRST=OFFSET+24+8, BYTES=96 };
+    uint8_t actual[BYTES], expected[BYTES];
+    memset(actual,0xa5,BYTES);
+    memcpy(expected,actual,BYTES);
+    memcpy(expected+FIRST,pixels,8);
+    memcpy(expected+FIRST+24,pixels+8,8);
+    glGetTexImage(TEX,1,RGBA,U8,actual+OFFSET);
+    if (glGetError() || memcmp(expected,actual,BYTES)) return 51;
+    U buffer=0;
+    int bound=0;
+    glGenBuffers(1,&buffer);
+    glBindBuffer(PACK,buffer);
+    glGetIntegerv(0x88ed,&bound);
+    memset(actual,0xa5,BYTES);
+    glBufferData(PACK,BYTES,actual,0x88e1);
+    if (!buffer || bound!=(int)buffer || glGetError()) return 52;
+    /* Offset 33 puts the final texel one byte past the store. */
+    glGetTexImage(TEX,1,RGBA,U8,(void *)(uintptr_t)33);
+    if (glGetError()!=0x502) return 53;
+    glGetTexImage(TEX,1,RGBA,U8,(void *)(uintptr_t)OFFSET);
+    const void *mapped=glMapBufferRange(PACK,0,BYTES,1);
+    if (!mapped || glGetError() || memcmp(expected,mapped,BYTES)) return 54;
+    if (!glUnmapBuffer(PACK)) return 55;
+    glBufferData(PACK,BYTES,actual,0x88e1);
+    struct g31_pixel_request q={{0,0,2,2},RGBA,U8,(void *)(uintptr_t)OFFSET};
+    struct g31_pixel_source src={{2,2},64,16,true,true,false};
+    struct rows reader={0,2};
+    if (!gl->read_pixels || gl->read_pixels(q,src,&reader,fetch)!=0x502 ||
+        reader.count!=2) return 57;
+    mapped=glMapBufferRange(PACK,0,BYTES,1);
+    if (!mapped || memcmp(actual,mapped,BYTES) || !glUnmapBuffer(PACK)) return 58;
+    reader=(struct rows){0,0};
+    if (gl->read_pixels(q,src,&reader,fetch) || reader.count!=2) return 59;
+    mapped=glMapBufferRange(PACK,0,BYTES,1);
+    if (!mapped || memcmp(expected,mapped,BYTES) || !glUnmapBuffer(PACK)) return 60;
+    glDeleteBuffers(1,&buffer);
+    glGetIntegerv(0x88ed,&bound);
+    return bound || glGetError() ? 56 : 0;
+}
+
+static int samplers(const struct g31_gl_api *gl, uint32_t client) {
+    typedef uint32_t U;
+    enum { TEX=0xde1, MAG=0x2800, BINDING=0x8919 };
+    LOAD(U, glGetError, void);
+    LOAD(void, glGetIntegerv, U, int *);
+    LOAD(void, glGenSamplers, int, U *);
+    LOAD(void, glBindSampler, U, U);
+    LOAD(void, glSamplerParameteri, U, U, int);
+    LOAD(void, glGetSamplerParameteriv, U, U, int *);
+    LOAD(uint8_t, glIsSampler, U);
+    LOAD(void, glDeleteSamplers, int, const U *);
+    LOAD(void, glGenTextures, int, U *);
+    LOAD(void, glBindTexture, U, U);
+    LOAD(void, glTexStorage2D, U, int, U, int, int);
+    LOAD(void, glGetTexLevelParameteriv, U, int, U, int *);
+    LOAD(void, glGetTexParameteriv, U, U, int *);
+    LOAD(void, glDeleteTextures, int, const U *);
+    void *ctx=gl->create(client,NULL);
+    if (!ctx || !gl->bind(ctx)) return 41;
+    U sampler=0, texture=0;
+    int value=-1, bound=-1, levels=-1, width=-1;
+    glGenSamplers(1,&sampler);
+    glBindSampler(0,sampler);
+    glSamplerParameteri(sampler,MAG,0x2600);
+    glGetIntegerv(BINDING,&bound);
+    if (!glIsSampler(sampler) || bound!=(int)sampler || glGetError()) return 42;
+    glSamplerParameteri(sampler,MAG,0x2700);
+    if (glGetError()!=0x500) return 43;
+    glGetSamplerParameteriv(sampler,MAG,&value);
+    if (value!=0x2600 || glGetError()) return 44;
+    glGenTextures(1,&texture);
+    glBindTexture(TEX,texture);
+    glTexStorage2D(TEX,3,0x8058,4,4);
+    glGetTexParameteriv(TEX,0x912f,&value);
+    glGetTexParameteriv(TEX,0x82df,&levels);
+    glGetTexLevelParameteriv(TEX,1,0x1000,&width);
+    if (!texture || value!=1 || levels!=3 || width!=2 || glGetError()) return 45;
+    glTexStorage2D(TEX,1,0x8058,1,1);
+    if (glGetError()!=0x502) return 46;
+    glGetTexParameteriv(TEX,MAG,&value);
+    if (value!=0x2601 || glGetError()) return 47;
+    glDeleteSamplers(1,&sampler);
+    glGetIntegerv(BINDING,&bound);
+    if (bound || glIsSampler(sampler) || glGetError()) return 48;
+    int result=client==0x30a2 ? packed_level(gl) : 0;
+    glDeleteTextures(1,&texture);
+    glGetIntegerv(0x8069,&bound);
+    if (bound || glGetError() || !gl->unbind(ctx)) return 49;
+    gl->destroy(ctx);
+    return result;
+}
+
 /* Record an indexed textured quad through the same public command names
  * used by a GLES application. Pending work stops at the actual DRM boundary.
  * The sources are arguments so an external compatibility check can also run
@@ -157,9 +290,6 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
     typedef const void *Data;
     typedef uint32_t U;
     typedef uint8_t B;
-#define LOAD(ret, name, ...) \
-    ret (*name)(__VA_ARGS__) = gl->get_proc(#name); \
-    if (!name) return 21
     LOAD(U, glGetError, void);
     LOAD(U, glCreateShader, U);
     LOAD(U, glCreateProgram, void);
@@ -274,7 +404,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -301,6 +431,10 @@ int main(void) {
     int result=shaders(api->gl());
     if (result) return result;
     result = legacy(api->gl());
+    if (result) return result;
+    result = samplers(api->gl(), 0x30a0);
+    if (result) return result;
+    result = samplers(api->gl(), 0x30a2);
     if (result) return result;
     return textured(api->gl(), 0x30a0,
         "#version 300 es\nprecision highp float; in vec3 vertexPosition; in vec2 vertexTexCoord;"

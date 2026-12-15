@@ -1,6 +1,7 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
 pub mod interop;
 pub mod open_file;
+pub mod pixel;
 pub mod surface;
 use std::ffi::c_void;
 use std::ptr;
@@ -27,6 +28,8 @@ pub const GRAPHICS: u64 = 65536;
 pub const GL_COMPUTE: u64 = 1 << 17;
 /// Appends kernel dimensions, range-checked submission and indirect reads.
 pub const COMPUTE_1D: u64 = 1 << 18;
+/// Appends synchronous packed framebuffer readback to the GL table.
+pub const GL_PIXEL_TRANSFER: u64 = 1 << 19;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -170,6 +173,8 @@ pub struct GlApi {
     pub clear_mask: extern "C" fn(u32, u32) -> u32,
     pub framebuffer: extern "C" fn() -> *const FrameApi,
     pub finish_compute: extern "C" fn() -> u32,
+    pub read_pixels:
+        unsafe extern "C" fn(pixel::Request, pixel::Source, Handle, pixel::Fetch) -> u32,
 }
 
 #[repr(C)]
@@ -279,7 +284,12 @@ mod tests {
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);
         assert_eq!(std::mem::offset_of!(GlApi, finish_compute), 104);
-        assert_eq!(size_of::<GlApi>(), 112);
+        assert_eq!(std::mem::offset_of!(GlApi, read_pixels), 112);
+        assert_eq!(size_of::<GlApi>(), 120);
+        assert_eq!(size_of::<pixel::Request>(), 32);
+        assert_eq!(size_of::<pixel::Source>(), 24);
+        assert_eq!(std::mem::offset_of!(pixel::Request, data), 24);
+        assert_eq!(std::mem::offset_of!(pixel::Source, top_down), 20);
         assert_eq!(size_of::<FrameApi>(), 48);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));

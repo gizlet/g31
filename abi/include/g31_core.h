@@ -22,6 +22,7 @@ enum { G31_BUFFER_TRANSFER = 32768 };
 enum { G31_GRAPHICS = 65536 };
 enum { G31_GL_COMPUTE = 131072 };
 enum { G31_COMPUTE_1D = 262144 };
+enum { G31_GL_PIXEL_TRANSFER = 524288 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -49,6 +50,18 @@ struct g31_compute {
                        void *bo, uint64_t offset, uint32_t groups_x, uint64_t range);
     bool (*read_dispatch)(void *device, void *bo, uint64_t offset, uint32_t groups[3]);
 };
+struct g31_pixel_request {
+    int32_t rect[4];
+    uint32_t format, type;
+    void *data;
+};
+struct g31_pixel_source {
+    uint32_t size[2];
+    uint64_t offset;
+    uint32_t stride;
+    bool top_down, bgra, opaque;
+};
+typedef uint32_t (*g31_fetch_row)(void *reader, uint64_t offset, uint8_t *row, size_t bytes);
 struct g31_gl_api {
     void *(*create)(uint32_t client,void *share);
     void (*destroy)(void *context);
@@ -65,6 +78,11 @@ struct g31_gl_api {
     const struct g31_frame_api *(*framebuffer)(void);
     /* Requires G31_GL_COMPUTE. Returns a GL error or zero. */
     unsigned (*finish_compute)(void);
+    /* G31_GL_PIXEL_TRANSFER. The caller lends reader and fetch for this
+     * invocation only. Do not re-enter GL from fetch. Both callbacks
+     * return a GL error or zero. Pack buffer offsets may be zero. */
+    uint32_t (*read_pixels)(struct g31_pixel_request, struct g31_pixel_source,
+                            void *reader, g31_fetch_row fetch);
 };
 /* Linear single-sample color. Byte offsets start at the bound BO's base.
  * vertices is a GPU buffer containing location 0 float pairs. Zero stride

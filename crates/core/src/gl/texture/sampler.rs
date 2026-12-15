@@ -1,0 +1,235 @@
+//! A name is shared by the GL share group, its binding by no other context.
+//! Recordings copy the parameter values, so they never follow later edits.
+use super::parameter::{
+    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_LOD, MIN_LOD, Value,
+    WRAP_R,
+};
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sampling {
+    pub min: i32,
+    mag: i32,
+    wrap: [i32; 3],
+    min_lod: f32,
+    max_lod: f32,
+    bias: f32,
+    compare: i32,
+    function: i32,
+    border: Color,
+}
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            min: 0x2702,
+            mag: LINEAR,
+            wrap: [REPEAT; 3],
+            min_lod: -1000.,
+            max_lod: 1000.,
+            bias: 0.,
+            compare: 0,
+            function: 0x0203,
+            border: Color::Float([0.; 4]),
+        }
+    }
+}
+impl Sampling {
+    pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
+        let checked = |valid: fn(i32) -> bool| {
+            let v = value.integer()?;
+            if valid(v) { Ok(v) } else { Err(INVALID_ENUM) }
+        };
+        match p {
+            MIN_FILTER => self.min = checked(|v| matches!(v, NEAREST | LINEAR | 0x2700..=0x2703))?,
+            MAG_FILTER => self.mag = checked(|v| matches!(v, NEAREST | LINEAR))?,
+            WRAP_S | WRAP_T | WRAP_R => {
+                let i = match p {
+                    WRAP_S => 0,
+                    WRAP_T => 1,
+                    _ => 2,
+                };
+                self.wrap[i] = checked(|v| matches!(v, REPEAT | CLAMP | MIRRORED | BORDER))?;
+            }
+            MIN_LOD => self.min_lod = value.float()?,
+            MAX_LOD => self.max_lod = value.float()?,
+            LOD_BIAS if client == Client::Desktop => self.bias = value.float()?,
+            COMPARE_MODE => self.compare = checked(|v| matches!(v, 0 | 0x884e))?,
+            COMPARE_FUNC => self.function = checked(|v| matches!(v, 0x0200..=0x0207))?,
+            BORDER_COLOR => self.border = value.color()?,
+            _ => return Err(INVALID_ENUM),
+        }
+        Ok(())
+    }
+    pub fn get(self, client: Client, p: u32) -> Result<Value> {
+        Ok(Value::Integer(match p {
+            MIN_FILTER => self.min,
+            MAG_FILTER => self.mag,
+            WRAP_S => self.wrap[0],
+            WRAP_T => self.wrap[1],
+            WRAP_R => self.wrap[2],
+            COMPARE_MODE => self.compare,
+            COMPARE_FUNC => self.function,
+            MIN_LOD => return Ok(Value::Float(self.min_lod)),
+            MAX_LOD => return Ok(Value::Float(self.max_lod)),
+            LOD_BIAS if client == Client::Desktop => return Ok(Value::Float(self.bias)),
+            BORDER_COLOR => return Ok(Value::Border(self.border)),
+            _ => return Err(INVALID_ENUM),
+        }))
+    }
+    pub fn sampler(self, mip: bool) -> Sampler {
+        let wrap = |v| match v {
+            CLAMP => Wrap::Clamp,
+            MIRRORED => Wrap::Mirrored,
+            BORDER => Wrap::Border,
+            _ => Wrap::Repeat,
+        };
+        Sampler {
+            min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
+                Filter::Nearest
+            } else {
+                Filter::Linear
+            },
+            mag: if self.mag == LINEAR {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            },
+            wrap: [wrap(self.wrap[0]), wrap(self.wrap[1])],
+            mip: mip.then_some(if self.min >= 0x2702 {
+                Filter::Linear
+            } else {
+                Filter::Nearest
+            }),
+        }
+    }
+    pub fn params(self) -> Result<SamplerParams> {
+        // Only normalized 2D color surfaces are supported. A shadow compare
+        // requires depth storage and an appropriate shader.
+        if self.compare != 0 || self.min_lod > self.max_lod {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(SamplerParams {
+            min_lod: self.min_lod,
+            max_lod: self.max_lod,
+            bias: self.bias,
+            border: self.border.normalized(),
+        })
+    }
+}
+
+pub(super) struct Object {
+    pub name: u32,
+    pub state: Mutex<Sampling>,
+}
+#[derive(Default)]
+pub(super) struct Names {
+    next: u32,
+    objects: HashMap<u32, Arc<Object>>,
+}
+impl Names {
+    fn reserve(&mut self, n: usize) -> Result<u32> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.objects.len().saturating_add(n) > 65536 {
+            return Err(OUT_OF_MEMORY);
+        }
+        let last = self.next.checked_add(n as u32).ok_or(OUT_OF_MEMORY)?;
+        self.objects.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+        let first = self.next + 1;
+        for name in first..=last {
+            self.objects.insert(
+                name,
+                Arc::new(Object {
+                    name,
+                    state: Mutex::default(),
+                }),
+            );
+        }
+        self.next = last;
+        Ok(first)
+    }
+    pub fn resolve(&self, name: u32) -> Result<Arc<Object>> {
+        self.objects.get(&name).cloned().ok_or(INVALID_OPERATION)
+    }
+}
+pub(super) fn checked(c: &Binding) -> Result<()> {
+    if c.compatibility || c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(())
+}
+unsafe extern "C" fn generate(n: i32, out: *mut u32) {
+    current(|c| {
+        checked(c)?;
+        if n < 0 || (n > 0 && out.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let first = lock(&c.objects).textures.samplers.reserve(n as usize)?;
+        // SAFETY: the caller supplies n writable GLuints. Publish names
+        // only after the complete batch was reserved.
+        for i in 0..n as usize {
+            unsafe { out.add(i).write_unaligned(first + i as u32) };
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn delete(n: i32, names: *const u32) {
+    current(|c| {
+        checked(c)?;
+        if n < 0 || (n > 0 && names.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let mut objects = lock(&c.objects);
+        for i in 0..n as usize {
+            // SAFETY: names points to n caller-owned GLuints.
+            let id = unsafe { names.add(i).read_unaligned() };
+            let Some(object) = objects.textures.samplers.objects.remove(&id) else {
+                continue;
+            };
+            for slot in &mut c.textures.samplers {
+                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &object)) {
+                    *slot = None;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+extern "C" fn is_sampler(name: u32) -> u8 {
+    current(|c| {
+        checked(c)?;
+        Ok(u8::from(
+            lock(&c.objects)
+                .textures
+                .samplers
+                .objects
+                .contains_key(&name),
+        ))
+    })
+}
+extern "C" fn bind(unit: u32, name: u32) {
+    current(|c| {
+        checked(c)?;
+        let dest = c
+            .textures
+            .samplers
+            .get_mut(unit as usize)
+            .ok_or(INVALID_VALUE)?;
+        *dest = if name == 0 {
+            None
+        } else {
+            Some(lock(&c.objects).textures.samplers.resolve(name)?)
+        };
+        Ok(())
+    })
+}
+pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    match name {
+        b"glGenSamplers" => generate as _,
+        b"glDeleteSamplers" => delete as _,
+        b"glIsSampler" => is_sampler as _,
+        b"glBindSampler" => bind as _,
+        _ => parameter::lookup(name),
+    }
+}

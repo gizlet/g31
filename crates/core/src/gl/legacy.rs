@@ -20,6 +20,8 @@ mod matrix;
 pub(super) use entry::lookup;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod texture_tests;
 
 const INVALID_ENUM: u32 = 0x500;
 const COMPILE: u32 = 0x1300;
@@ -46,7 +48,8 @@ enum Op {
     Color([f32; 4]),
     Texcoord(u32, [f32; 4]),
     ActiveTexture(u32),
-    TextureParameter(u32, u32, i32),
+    TextureParameter(u32, u32, texture::Value),
+    Upload(Arc<texture::Upload>),
     Normal([f32; 3]),
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
@@ -71,12 +74,15 @@ impl Drop for Body {
 
 impl Body {
     fn push(&mut self, op: &Op) -> Result<()> {
-        let bytes = size_of::<Op>()
-            + match op {
-                Op::Calls(names) => std::mem::size_of_val(names.as_ref()),
-                Op::Matrix(_) => size_of::<matrix::Op>(),
-                _ => 0,
-            };
+        let payload = match op {
+            Op::Calls(names) => std::mem::size_of_val(names.as_ref()),
+            Op::Matrix(_) => size_of::<matrix::Op>(),
+            Op::Upload(data) => size_of::<texture::Upload>()
+                .checked_add(data.byte_len())
+                .ok_or(OUT_OF_MEMORY)?,
+            _ => 0,
+        };
+        let bytes = size_of::<Op>().checked_add(payload).ok_or(OUT_OF_MEMORY)?;
         self.budget
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 v.checked_add(bytes).filter(|n| *n <= LIST_BYTES)
@@ -142,6 +148,7 @@ pub(super) struct State {
     matrices: matrix::Stacks,
     current: Vertex,
     enabled: u32,
+    primitive_units: Option<u32>,
     bindings: [u32; UNITS],
     other_coords: [[f32; 4]; UNITS - 1],
     primitive: Option<u32>,
@@ -162,6 +169,7 @@ impl Default for State {
                 normal: [0., 0., 1.],
             },
             enabled: 0,
+            primitive_units: None,
             bindings: [0; UNITS],
             other_coords: [[0., 0., 0., 1.]; UNITS - 1],
             primitive: None,
@@ -194,9 +202,10 @@ impl State {
     pub(super) fn texture_stage(&self) -> Result<Option<usize>> {
         // The current generated program implements a single texture stage.
         // Reject a multi-stage combination before appending any triangles.
-        match self.enabled.count_ones() {
+        let enabled = self.primitive_units.unwrap_or(self.enabled);
+        match enabled.count_ones() {
             0 => Ok(None),
-            1 => Ok(Some(self.enabled.trailing_zeros() as usize)),
+            1 => Ok(Some(enabled.trailing_zeros() as usize)),
             _ => Err(INVALID_OPERATION),
         }
     }
@@ -232,10 +241,11 @@ impl State {
             self.overflow = true;
             return Err(OUT_OF_MEMORY);
         }
-        let unit = if self.enabled == 0 {
+        let enabled = self.primitive_units.unwrap_or(self.enabled);
+        let unit = if enabled == 0 {
             0
         } else {
-            self.enabled.trailing_zeros() as usize
+            enabled.trailing_zeros() as usize
         };
         self.vertices.push(Vertex {
             position,
@@ -427,7 +437,11 @@ impl Execution {
                 _ => Err(INVALID_ENUM),
             },
             Op::Vertex(p) => c.legacy.append(*p),
-            Op::End => end(c, self.draw),
+            Op::End => {
+                let result = end(c, self.draw);
+                c.legacy.primitive_units = None;
+                result
+            }
             Op::Invalid(e) => Err(*e),
             Op::Call(0) => Err(INVALID_VALUE),
             Op::Call(name) => {
@@ -451,6 +465,23 @@ impl Execution {
             }
             _ if c.legacy.primitive.is_some() => Err(INVALID_OPERATION),
             Op::Begin(mode) if *mode <= 9 => {
+                // An incomplete fixed-function texture does not blend.
+                // Choose coordinates once per primitive, before appending
+                // vertices, so an incomplete lower unit cannot mask the
+                // actual stage. Multiple complete stages still need a
+                // multi-sample program and are rejected at submission.
+                let mut mask = c.legacy.enabled;
+                if mask.count_ones() > 1 {
+                    let mut pending = mask;
+                    while pending != 0 {
+                        let unit = pending.trailing_zeros();
+                        pending &= pending - 1;
+                        if matches!(c.textures.selected(unit as i32), Ok(None)) {
+                            mask &= !(1 << unit);
+                        }
+                    }
+                }
+                c.legacy.primitive_units = Some(mask);
                 c.legacy.primitive = Some(*mode);
                 Ok(())
             }
@@ -472,6 +503,19 @@ impl Execution {
             Op::ActiveTexture(unit) => texture::select(c, *unit),
             Op::TextureParameter(target, p, v) => texture::parameter(c, *target, *p, *v),
             Op::BindTexture(name) => texture::bind_name(c, *name),
+            Op::Upload(data) => {
+                // Nested calls can repeatedly reference the same payload.
+                // Bound copied bytes per top-level replay as well as the
+                // memory retained by all lists in this share group.
+                let cost = data.byte_len().div_ceil(LIST_BYTES / REPLAY_BUDGET);
+                if cost > self.left {
+                    self.left = 0;
+                    Err(OUT_OF_MEMORY)
+                } else {
+                    self.left -= cost;
+                    data.apply(c)
+                }
+            }
         };
         if let Err(e) = result {
             self.error.get_or_insert(e);
@@ -497,6 +541,7 @@ fn issue(c: &mut Binding, command: Op, draw: Draw) -> Result<()> {
             // An interrupted COMPILE_AND_EXECUTE sequence must not leave
             // the executing context permanently inside a primitive.
             c.legacy.primitive = None;
+            c.legacy.primitive_units = None;
             c.legacy.vertices.clear();
             c.legacy.overflow = false;
             return Err(OUT_OF_MEMORY);
@@ -543,6 +588,7 @@ pub(super) fn array_elements(
                 if mode.is_some() {
                     c.legacy.vertices.clear();
                     c.legacy.primitive = None;
+                    c.legacy.primitive_units = None;
                     c.legacy.overflow = false;
                 }
                 return Err(e);
@@ -555,6 +601,26 @@ pub(super) fn array_elements(
     Ok(())
 }
 
+pub(super) fn recording_upload(c: &Binding) -> bool {
+    c.compatibility && c.legacy.compiler.is_some()
+}
+
+/// Capturing client bytes may exhaust image storage before an opcode
+/// reaches Body::push. Keep the previous list definition in that case.
+pub(super) fn upload_oom(c: &mut Binding) -> u32 {
+    if let Some(builder) = &mut c.legacy.compiler {
+        builder.failed = true;
+    }
+    OUT_OF_MEMORY
+}
+
+pub(super) fn upload(c: &mut Binding, data: Arc<texture::Upload>) -> Result<()> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    issue(c, Op::Upload(data), super::legacy_draw::submit)
+}
+
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
     issue(c, Op::EnableTexture(enabled), super::legacy_draw::submit)
 }
@@ -565,7 +631,7 @@ pub(super) fn bind_texture(c: &mut Binding, name: u32) -> Result<()> {
 pub(super) fn active_texture(c: &mut Binding, unit: u32) -> Result<()> {
     issue(c, Op::ActiveTexture(unit), super::legacy_draw::submit)
 }
-pub(super) fn parameter(c: &mut Binding, target: u32, p: u32, v: i32) -> Result<()> {
+pub(super) fn parameter(c: &mut Binding, target: u32, p: u32, v: texture::Value) -> Result<()> {
     issue(
         c,
         Op::TextureParameter(target, p, v),

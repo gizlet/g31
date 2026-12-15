@@ -120,10 +120,11 @@ pub(super) fn submit(
         return Err(OUT_OF_MEMORY);
     }
     let stage = c.legacy.texture_stage()?;
-    let binary = program(stage.is_some())?;
     let sample = stage
-        .map(|unit| c.textures.capture(unit as i32))
-        .transpose()?;
+        .map(|unit| c.textures.selected(unit as i32))
+        .transpose()?
+        .flatten();
+    let binary = program(sample.is_some())?;
     let mut packets = Vec::new();
     packets
         .try_reserve_exact(vertices.len() / 3)

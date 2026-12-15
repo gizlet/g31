@@ -1,10 +1,16 @@
 //! Per-share-group texture names and per-context units. A recording pins the
 //! selected image and sampler together. A subsequent upload may mutate a
 //! unique CPU store, but never an in-flight or externally owned generation.
+mod parameter;
+pub(super) mod readback;
+mod sampler;
+mod srgb;
 use super::framebuffer::{Plane, synchronize};
 use super::{dispatch::current, objects::*};
 use crate::interop::{self, Image};
-use g31_linux::{Device, Filter, SampledImage, Sampler, Wrap};
+use g31_linux::{Device, Filter, SampledImage, Sampler, SamplerParams, Wrap};
+use parameter::Params;
+pub(super) use parameter::Value;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -21,6 +27,11 @@ pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
+const R8: u32 = 0x8229;
+const RG8: u32 = 0x822b;
+const RGB8: u32 = 0x8051;
+const SRGB8: u32 = 0x8c41;
+const SRGB8_ALPHA8: u32 = 0x8c43;
 const RGB: u32 = 0x1907;
 const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
@@ -87,27 +98,57 @@ impl Source {
 }
 struct Level {
     size: [u32; 2],
+    internal: u32,
     source: Source,
-    gpu: Mutex<Option<(u64, Sampler, SampledImage)>>,
+    gpu: Mutex<Cache>,
 }
 impl Level {
-    fn new(size: [u32; 2], source: Source) -> Self {
+    fn new(size: [u32; 2], internal: u32, source: Source) -> Self {
         Self {
             size,
+            internal,
             source,
-            gpu: Mutex::new(None),
+            gpu: Mutex::default(),
         }
     }
+    fn channels(&self) -> u32 {
+        components(self.internal)
+    }
+    fn srgb(&self) -> bool {
+        matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
+    }
+    fn renderable(&self) -> bool {
+        !self.srgb() && (self.channels() == 4 || matches!(self.source, Source::External(_)))
+    }
+}
+fn components(format: u32) -> u32 {
+    match format {
+        RED | R8 => 1,
+        RG | RG8 => 2,
+        RGB | RGB8 | SRGB8 => 3,
+        _ => 4,
+    }
+}
+fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
+    let mut pixels = Pixels::new(budget, size)?;
+    if components(internal) < 4 {
+        for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+    }
+    Ok(pixels)
 }
 #[derive(Clone)]
 pub(super) struct Sample {
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
     sampler: Sampler,
+    params: SamplerParams,
 }
 struct Mips {
+    first: usize,
     levels: Vec<Arc<Level>>,
-    gpu: Mutex<Option<(u64, Sampler, SampledImage)>>,
+    gpu: Mutex<Cache>,
 }
 /// Hold a shared source through submission and the terminal fragment wait.
 /// A descriptor cache entry itself must not keep a permanent read lease.
@@ -134,145 +175,105 @@ impl Sample {
     fn descriptor(&self, device: &Device) -> std::io::Result<SampledImage> {
         let level = &self.level;
         if let Some(mips) = &self.chain {
-            let mut gpu = lock(&mips.gpu);
-            if let Some((id, params, image)) = &*gpu
-                && *id == device.id()
-                && *params == self.sampler
-            {
-                return Ok(image.clone());
-            }
-            let mut src = [&[][..]; 15];
-            for (dst, level) in src.iter_mut().zip(&mips.levels) {
-                let Source::Owned(data) = &level.source else {
-                    return Err(std::io::ErrorKind::Unsupported.into());
-                };
-                *dst = &data.bytes;
-            }
-            let image = device.upload_levels_clamped(
-                level.size,
-                &src[..mips.levels.len()],
-                self.sampler,
-            )?;
-            *gpu = Some((device.id(), self.sampler, image.clone()));
-            return Ok(image);
+            return lock(&mips.gpu).resolve(device, self, || {
+                let mut src = [&[][..]; 15];
+                for (dst, level) in src.iter_mut().zip(&mips.levels) {
+                    let Source::Owned(data) = &level.source else {
+                        return Err(std::io::ErrorKind::Unsupported.into());
+                    };
+                    *dst = &data.bytes;
+                }
+                device.upload_levels_with_encoding(
+                    level.size,
+                    &src[..mips.levels.len()],
+                    self.sampler,
+                    self.params,
+                    level.srgb(),
+                )
+            });
         }
-        let mut cache = lock(&level.gpu);
-        if let Some((id, params, image)) = &*cache
-            && *id == device.id()
-            && *params == self.sampler
-        {
-            return Ok(image.clone());
-        }
-        let result = match &level.source {
-            Source::Rendered(p) => device.sample_linear_with_sampler(
-                &p.buffer,
-                p.offset,
-                level.size,
-                p.stride,
-                p.format,
-                self.sampler,
-            )?,
-            Source::Owned(pixels) => {
-                device.upload_rgba8_with_sampler(level.size, &pixels.bytes, self.sampler)?
-            }
-            Source::External(image) => {
-                let p = &image.planes[0];
-                device.sample_linear_with_sampler(
+        lock(&level.gpu).resolve(device, self, || {
+            let view = match &level.source {
+                Source::Owned(pixels) => {
+                    return device.upload_levels_with_encoding(
+                        level.size,
+                        &[&pixels.bytes],
+                        self.sampler,
+                        self.params,
+                        level.srgb(),
+                    );
+                }
+                Source::Rendered(p) => device.sample_linear_with_sampler(
                     &p.buffer,
                     p.offset,
                     level.size,
                     p.stride,
-                    image.format,
+                    p.format,
                     self.sampler,
-                )?
+                )?,
+                Source::External(image) => {
+                    let p = &image.planes[0];
+                    device.sample_linear_with_sampler(
+                        &p.buffer,
+                        p.offset,
+                        level.size,
+                        p.stride,
+                        image.format,
+                        self.sampler,
+                    )?
+                }
+            };
+            if self.params == SamplerParams::default() {
+                Ok(view)
+            } else {
+                device.resample(&view, self.sampler, self.params)
             }
-        };
-        *cache = Some((device.id(), self.sampler, result.clone()));
-        Ok(result)
+        })
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Params {
-    min: i32,
-    mag: i32,
-    s: i32,
-    t: i32,
-    max_level: i32,
+// A level or chain keeps two immutable sampler views. Alternating samplers
+// on the same pixels reuses both descriptors and their common backing BO.
+#[derive(Default)]
+struct Cache {
+    device: Option<u64>,
+    views: [Option<(Sampler, SamplerParams, SampledImage)>; 2],
 }
-impl Default for Params {
-    fn default() -> Self {
-        Self {
-            min: 0x2702,
-            mag: LINEAR,
-            s: REPEAT,
-            t: REPEAT,
-            max_level: 1000,
+impl Cache {
+    fn resolve(
+        &mut self,
+        device: &Device,
+        sample: &Sample,
+        upload: impl FnOnce() -> std::io::Result<SampledImage>,
+    ) -> std::io::Result<SampledImage> {
+        if self.device != Some(device.id()) {
+            *self = Self {
+                device: Some(device.id()),
+                ..Self::default()
+            };
         }
-    }
-}
-impl Params {
-    fn set(&mut self, p: u32, v: i32) -> Result<()> {
-        match p {
-            MIN_FILTER if matches!(v, NEAREST | LINEAR | 0x2700..=0x2703) => self.min = v,
-            MAG_FILTER if matches!(v, NEAREST | LINEAR) => self.mag = v,
-            WRAP_S | WRAP_T if matches!(v, REPEAT | CLAMP | MIRRORED) => {
-                if p == WRAP_S {
-                    self.s = v
-                } else {
-                    self.t = v
-                }
+        let image = match self.views.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|(s, p, _)| *s == sample.sampler && *p == sample.params)
+        }) {
+            Some(i) => {
+                self.views.swap(0, i);
+                return Ok(self.views[0].as_ref().unwrap().2.clone());
             }
-            BASE_LEVEL if v == 0 => {}
-            MAX_LEVEL if v >= 0 => self.max_level = v,
-            BASE_LEVEL | MAX_LEVEL => return Err(INVALID_VALUE),
-            _ => return Err(INVALID_ENUM),
-        }
-        Ok(())
-    }
-    fn get(self, p: u32) -> Result<i32> {
-        Ok(match p {
-            MIN_FILTER => self.min,
-            MAG_FILTER => self.mag,
-            WRAP_S => self.s,
-            WRAP_T => self.t,
-            MAX_LEVEL => self.max_level,
-            BASE_LEVEL => 0,
-            _ => return Err(INVALID_ENUM),
-        })
-    }
-    fn sampler(self, mip: bool) -> Sampler {
-        let wrap = |v| match v {
-            CLAMP => Wrap::Clamp,
-            MIRRORED => Wrap::Mirrored,
-            _ => Wrap::Repeat,
+            None => match &self.views[0] {
+                Some((_, _, v)) => device.resample(v, sample.sampler, sample.params)?,
+                None => upload()?,
+            },
         };
-        Sampler {
-            min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
-                Filter::Nearest
-            } else {
-                Filter::Linear
-            },
-            mag: if self.mag == LINEAR {
-                Filter::Linear
-            } else {
-                Filter::Nearest
-            },
-            wrap: [wrap(self.s), wrap(self.t)],
-            mip: if mip {
-                Some(if self.min >= 0x2702 {
-                    Filter::Linear
-                } else {
-                    Filter::Nearest
-                })
-            } else {
-                None
-            },
-        }
+        self.views[1] = self.views[0].take();
+        self.views[0] = Some((sample.sampler, sample.params, image.clone()));
+        Ok(image)
     }
 }
 #[derive(Default)]
 pub(super) struct Texture {
+    name: u32,
+    plane_budget: Option<Arc<AtomicUsize>>,
     params: Params,
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
@@ -297,56 +298,153 @@ impl Texture {
             .get_mut(index.wrapping_sub(1) as usize)
             .ok_or(INVALID_VALUE)
     }
-    fn snapshot(&mut self) -> Result<Sample> {
-        let base = self.level.as_ref().ok_or(INVALID_OPERATION)?;
-        if base.size.contains(&0) || base.source.buffer().is_some_and(|b| b.image_failed()) {
+    fn at(&self, index: usize) -> Option<&Arc<Level>> {
+        if index == 0 {
+            self.level.as_ref()
+        } else {
+            self.higher.get(index - 1)?.as_ref()
+        }
+    }
+
+    fn immutable_levels(&self) -> usize {
+        if self.immutable {
+            1 + self.higher.iter().take_while(|l| l.is_some()).count()
+        } else {
+            0
+        }
+    }
+
+    // The sampling window is relative to the effective base. The stored
+    // parameters remain unchanged by the immutable storage clamp.
+    fn window(&self) -> (usize, usize) {
+        let base = self.params.base_level as usize;
+        let max = self.params.max_level as usize;
+        if self.immutable {
+            let last = self.immutable_levels() - 1;
+            let base = base.min(last);
+            (base, max.clamp(base, last))
+        } else {
+            (base, max)
+        }
+    }
+    fn materialize(&self, image: &Arc<Level>) -> Result<Arc<Level>> {
+        let plane = match &image.source {
+            Source::Owned(_) => return Ok(image.clone()),
+            Source::Rendered(plane) => plane.clone(),
+            Source::External(external) => Plane::imported(external)?,
+        };
+        // A submitted render pass has retired before a mip chain can be
+        // generated or sampled. Prevent shared writers across the entire
+        // read and charge the resulting shadow to the share group.
+        let _pin = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
+        let pixels = readback::copy_plane(
+            budget,
+            plane.size,
+            plane.stride,
+            plane.offset,
+            plane.bgra(),
+            image.channels() < 4,
+            |offset, dst| {
+                plane
+                    .buffer
+                    .read(offset, dst)
+                    .map_err(|_| INVALID_OPERATION)
+            },
+        )?;
+        Ok(Arc::new(Level::new(
+            image.size,
+            image.internal,
+            Source::Owned(pixels),
+        )))
+    }
+
+    fn snapshot(&mut self, override_state: Option<sampler::Sampling>) -> Result<Option<Sample>> {
+        let sampling = override_state.unwrap_or(self.params.sampling);
+        let (first, last) = self.window();
+        let Some(base) = self.at(first).cloned() else {
+            return Ok(None);
+        };
+        if base.size.contains(&0) {
+            return Ok(None);
+        }
+        if base.source.buffer().is_some_and(|b| b.image_failed()) {
             return Err(INVALID_OPERATION);
         }
-        let mut n = levels_for(base.size).min(self.params.max_level as usize + 1);
-        if self.immutable {
-            n = n.min(1 + self.higher.iter().take_while(|l| l.is_some()).count());
+        let want_mips = sampling.min >= 0x2700;
+        if want_mips && first > last {
+            return Ok(None);
         }
-        let mip = self.params.min >= 0x2700 && n > 1;
+        let n = if want_mips {
+            levels_for(base.size).min(last - first + 1)
+        } else {
+            1
+        };
+        let mip = n > 1;
         if mip
-            && self
-                .chain
-                .as_ref()
-                .is_none_or(|chain| chain.levels.len() != n)
+            && self.chain.as_ref().is_none_or(|chain| {
+                chain.levels.len() != n
+                    || chain.first != first
+                    || matches!(base.source, Source::External(_))
+            })
         {
             let mut levels = Vec::new();
             levels.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
             for i in 0..n {
-                let level = if i == 0 {
-                    base
-                } else {
-                    self.higher[i - 1].as_ref().ok_or(INVALID_OPERATION)?
+                let Some(level) = self.at(first + i) else {
+                    return Ok(None);
                 };
                 if level.size != mip_extent(base.size, i)
-                    || !matches!(level.source, Source::Owned(_))
+                    || level.channels() != base.channels()
+                    || level.srgb() != base.srgb()
                 {
-                    return Err(INVALID_OPERATION);
+                    return Ok(None);
                 }
                 levels.push(level.clone());
             }
+            for level in &mut levels {
+                if !matches!(level.source, Source::Owned(_)) {
+                    *level = self.materialize(level)?;
+                }
+            }
             self.chain = Some(Arc::new(Mips {
+                first,
                 levels,
-                gpu: Mutex::new(None),
+                gpu: Mutex::default(),
             }));
         }
-        Ok(Sample {
-            level: base.clone(),
-            chain: if mip { self.chain.clone() } else { None },
-            sampler: self.params.sampler(mip),
-        })
+        let chain = if mip { self.chain.clone() } else { None };
+        Ok(Some(Sample {
+            level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
+            chain,
+            sampler: sampling.sampler(mip),
+            params: sampling.params()?,
+        }))
     }
 }
 pub(super) type Slot = Arc<Mutex<Texture>>;
+pub(super) fn name(slot: &Slot) -> u32 {
+    lock(slot).name
+}
+pub(super) fn info(slot: &Slot) -> Option<([u32; 2], u32)> {
+    let tex = lock(slot);
+    let base = tex.level.as_ref()?;
+    Some((base.size, base.internal))
+}
 pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
-    Some(lock(slot).level.as_ref()?.size)
+    let tex = lock(slot);
+    let base = tex.level.as_ref()?;
+    base.renderable().then_some(base.size)
 }
 pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
-    let old = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
+    // The next framebuffer write invalidates any uploaded version of the
+    // base contained in a mip chain. Already recorded draws keep their Arc.
+    tex.chain = None;
+    let old = tex.level.clone().ok_or(INVALID_OPERATION)?;
+    if !old.renderable() {
+        return Err(INVALID_OPERATION);
+    }
     let size = old.size;
     match &old.source {
         Source::External(source) => Plane::imported(source)?.local(device),
@@ -359,8 +457,12 @@ pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
                     .write(i as u64 * u64::from(plane.stride), row)
                     .map_err(|_| INVALID_OPERATION)?;
             }
-            tex.level = Some(Arc::new(Level::new(size, Source::Rendered(plane.clone()))));
-            tex.chain = None;
+            tex.plane_budget = Some(store.budget.clone());
+            tex.level = Some(Arc::new(Level::new(
+                size,
+                old.internal,
+                Source::Rendered(plane.clone()),
+            )));
             Ok(plane)
         }
     }
@@ -368,6 +470,7 @@ pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
 #[derive(Default)]
 pub(super) struct Names {
     names: HashMap<u32, Option<Slot>>,
+    samplers: sampler::Names,
     last: u32,
     budget: Arc<AtomicUsize>,
 }
@@ -414,7 +517,14 @@ impl Names {
             self.names.insert(key, None);
         }
         let slot = self.names.get_mut(&key).ok_or(INVALID_OPERATION)?;
-        Ok(slot.get_or_insert_with(Slot::default).clone())
+        Ok(slot
+            .get_or_insert_with(|| {
+                Arc::new(Mutex::new(Texture {
+                    name: key,
+                    ..Default::default()
+                }))
+            })
+            .clone())
     }
 }
 #[derive(Clone, Copy)]
@@ -435,6 +545,7 @@ impl Default for Unpack {
     }
 }
 struct Rows {
+    span: usize,
     start: usize,
     pitch: usize,
     row_bytes: usize,
@@ -468,7 +579,7 @@ impl Unpack {
             .and_then(|v| v.checked_add(self.skip_pixels.checked_mul(bpp)?))
             .ok_or(INVALID_VALUE)?;
         let row_bytes = w.checked_mul(bpp).ok_or(INVALID_VALUE)?;
-        start
+        let end = start
             .checked_add(
                 pitch
                     .checked_mul(h.saturating_sub(1))
@@ -478,6 +589,7 @@ impl Unpack {
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(INVALID_VALUE)?;
         Ok(Rows {
+            span: if size.contains(&0) { 0 } else { end },
             start,
             pitch,
             row_bytes,
@@ -495,6 +607,7 @@ impl Rows {
         dst: &mut [u8],
         at: [u32; 2],
         dst_width: u32,
+        channels: u32,
     ) {
         if size.contains(&0) {
             return;
@@ -507,7 +620,7 @@ impl Rows {
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            if self.format == RGBA {
+            if self.format == RGBA && channels == 4 {
                 output.copy_from_slice(row);
                 continue;
             }
@@ -517,9 +630,14 @@ impl Rows {
             {
                 *rgba = match self.format {
                     RGB => [p[0], p[1], p[2], 255],
+                    RGBA => [p[0], p[1], p[2], p[3]],
                     BGRA => [p[2], p[1], p[0], p[3]],
                     RED => [p[0], 0, 0, 255],
                     _ => [p[0], p[1], 0, 255],
+                };
+                if channels < 4 {
+                    rgba[channels as usize..3].fill(0);
+                    rgba[3] = 255;
                 }
             }
         }
@@ -529,6 +647,9 @@ impl Rows {
 #[derive(Default)]
 pub(super) struct Units {
     active: usize,
+    ids: [u32; UNITS],
+    samplers: [Option<Arc<sampler::Object>>; UNITS],
+    black: std::sync::OnceLock<Arc<Level>>,
     default_texture: Slot,
     textures: [Option<Slot>; UNITS],
     unpack: Unpack,
@@ -543,11 +664,35 @@ impl Units {
         }
         Ok(self.unit(self.active))
     }
-    pub(super) fn capture(&self, index: i32) -> Result<Sample> {
+    pub(super) fn selected(&self, index: i32) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {
             return Err(INVALID_OPERATION);
         }
-        lock(self.unit(index as usize)).snapshot()
+        let state = self.samplers[index as usize]
+            .as_ref()
+            .map(|s| *lock(&s.state));
+        lock(self.unit(index as usize)).snapshot(state)
+    }
+    pub(super) fn capture(&self, index: i32) -> Result<Sample> {
+        if let Some(sample) = self.selected(index)? {
+            return Ok(sample);
+        }
+        // Incomplete normalized sampler2D accesses return opaque black.
+        // Bind a constant 1x1 texture so the real fragment shader still
+        // executes all operations on that value.
+        if self.black.get().is_none() {
+            let mut data = Pixels::new(&Arc::default(), [1, 1])?;
+            data.bytes[3] = 255;
+            let _ = self
+                .black
+                .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
+        }
+        Ok(Sample {
+            level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
+            chain: None,
+            sampler: Sampler::NEAREST,
+            params: SamplerParams::default(),
+        })
     }
 }
 unsafe extern "C" fn generate(n: i32, out: *mut u32) {
@@ -580,6 +725,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                 for (unit, slot) in c.textures.textures.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
+                        c.textures.ids[unit] = 0;
                         if c.compatibility {
                             c.legacy.bound_texture(unit, 0);
                         }
@@ -617,6 +763,7 @@ pub(super) fn bind_name(c: &mut Binding, id: u32) -> Result<()> {
         Some(lock(&c.objects).textures.acquire(id, c.compatibility)?)
     };
     c.textures.textures[c.textures.active] = tex;
+    c.textures.ids[c.textures.active] = id;
     if c.compatibility {
         c.legacy.bound_texture(c.textures.active, id);
     }
@@ -644,6 +791,12 @@ extern "C" fn active(unit: u32) {
 }
 extern "C" fn pixel_store(name: u32, value: i32) {
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if matches!(name, 0x0d02..=0x0d05) {
+            return super::pack::set(c, name, value);
+        }
         let n = usize::try_from(value).map_err(|_| INVALID_VALUE)?;
         let unpack = &mut c.textures.unpack;
         match name {
@@ -657,30 +810,28 @@ extern "C" fn pixel_store(name: u32, value: i32) {
         Ok(())
     })
 }
-pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: i32) -> Result<()> {
-    lock(c.textures.active(target)?).params.set(p, v)
+pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
+    lock(c.textures.active(target)?).params.set(c.client, p, v)
 }
-extern "C" fn param(target: u32, p: u32, v: i32) {
-    current(|c| {
-        if c.compatibility {
-            super::legacy::parameter(c, target, p, v)
-        } else {
-            parameter(c, target, p, v)
-        }
-    })
+#[cfg(test)]
+fn param(target: u32, p: u32, v: i32) {
+    current(|c| parameter(c, target, p, Value::Integer(v)))
 }
-extern "C" fn paramf(target: u32, p: u32, v: f32) {
-    param(target, p, v.round() as i32)
-}
-unsafe extern "C" fn get_param(target: u32, p: u32, out: *mut i32) {
-    current(|c| {
-        if out.is_null() {
-            return Err(INVALID_VALUE);
-        }
-        let v = lock(c.textures.active(target)?).params.get(p)?;
-        // SAFETY: only scalar pnames are accepted.
-        unsafe { out.write(v) }
-        Ok(())
+pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
+    let units = &c.textures;
+    let active = units.active;
+    Ok(match p {
+        0x0cf2 => units.unpack.row_length as i32,
+        0x0cf3 => units.unpack.skip_rows as i32,
+        0x0cf4 => units.unpack.skip_pixels as i32,
+        0x0cf5 => units.unpack.alignment as i32,
+        0x0d33 => 16384,
+        0x8b4d => UNITS as i32,
+        0x84e0 => (UNIT0 + active as u32) as i32,
+        0x8069 => units.ids[active] as i32,
+        0x8919 if !c.compatibility => units.samplers[active].as_ref().map_or(0, |s| s.name as i32),
+        0x84fd => g31_linux::MAX_LOD_BIAS as i32,
+        _ => return Err(INVALID_ENUM),
     })
 }
 fn extent(width: i32, height: i32) -> Result<[u32; 2]> {
@@ -689,171 +840,15 @@ fn extent(width: i32, height: i32) -> Result<[u32; 2]> {
     }
     Ok([width as u32, height as u32])
 }
-unsafe extern "C" fn image(
-    target: u32,
-    level: i32,
-    internal: i32,
-    w: i32,
-    h: i32,
-    border: i32,
-    format: u32,
-    ty: u32,
-    src: *const c_void,
-) {
-    if !synchronize() {
-        return;
-    }
-    current(|c| {
-        let slot = c.textures.active(target)?;
-        if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
-            return Err(INVALID_VALUE);
-        }
-        if !matches!(
-            (internal as u32, format),
-            (RGBA | RGBA8, RGBA | BGRA)
-                | (RGB | 0x8051, RGB)
-                | (RED | 0x8229, RED)
-                | (RG | 0x822b, RG)
-        ) {
-            return Err(INVALID_OPERATION);
-        }
-        let size = extent(w, h)?;
-        let rows = c.textures.unpack.rows(size, format, ty)?;
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut texture = lock(slot);
-        if texture.immutable {
-            return Err(INVALID_OPERATION);
-        }
-        let mut bytes = Pixels::new(&budget, size)?;
-        if !src.is_null() {
-            // SAFETY: glTexImage2D owns no caller memory after this call.
-            unsafe {
-                rows.copy(src, size, &mut bytes.bytes, [0; 2], size[0]);
-            }
-        }
-        *texture.at_mut(level)? = Some(Arc::new(Level::new(size, Source::Owned(bytes))));
-        texture.chain = None;
-        Ok(())
-    })
-}
-unsafe extern "C" fn sub(
-    target: u32,
-    level: i32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    format: u32,
-    ty: u32,
-    src: *const c_void,
-) {
-    if !synchronize() {
-        return;
-    }
-    current(|c| {
-        if !(0..=14).contains(&level) || x < 0 || y < 0 {
-            return Err(INVALID_VALUE);
-        }
-        let size = extent(w, h)?;
-        let at = [x as u32, y as u32];
-        let rows = c.textures.unpack.rows(size, format, ty)?;
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut tex = lock(c.textures.active(target)?);
-        tex.chain = None;
-        let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
-        let full = old.size;
-        if (0..2).any(|i| at[i].checked_add(size[i]).is_none_or(|end| end > full[i])) {
-            return Err(INVALID_VALUE);
-        }
-        if size.contains(&0) {
-            return Ok(());
-        }
-        if src.is_null() {
-            return Err(INVALID_VALUE);
-        }
-        if let Source::Rendered(existing) = &old.source {
-            let mut data = Pixels::new(&budget, size)?;
-            // SAFETY: validated rectangle and client rows, copied before any writes.
-            unsafe { rows.copy(src, size, &mut data.bytes, [0; 2], size[0]) }
-            // A draw on the default surface may sample this level even
-            // after unbinding the FBO that produced it. Preserve that BO.
-            let forked = Arc::strong_count(old) > 1;
-            let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-            let p = if forked {
-                let replacement = Plane::allocate(device, full)?;
-                if size != full {
-                    let src = existing.local(device)?;
-                    // Preserve a stable source until the snapshot copy's
-                    // JS0 completion, even if another context draws to it.
-                    let _read = src.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
-                    let target = g31_linux::ColorAttachment {
-                        buffer: &replacement.buffer,
-                        size: full,
-                        stride: replacement.stride,
-                        bgra: false,
-                    };
-                    let prior = g31_linux::ColorAttachment {
-                        buffer: &src.buffer,
-                        size: full,
-                        stride: src.stride,
-                        bgra: src.bgra(),
-                    };
-                    device
-                        .render_pass(
-                            target,
-                            g31_linux::ColorLoad::FromAt(prior, src.offset),
-                            &[],
-                            None,
-                            &[],
-                        )
-                        .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
-                        .map_err(|_| INVALID_OPERATION)?;
-                }
-                replacement
-            } else {
-                existing.local(device)?
-            };
-            for (i, bytes) in data.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
-                let offset = u64::from(p.offset)
-                    + (i as u64 + u64::from(at[1])) * u64::from(p.stride)
-                    + u64::from(at[0]) * 4;
-                p.buffer
-                    .write(offset, bytes)
-                    .map_err(|_| INVALID_OPERATION)?;
-            }
-            if forked {
-                *old = Arc::new(Level::new(full, Source::Rendered(p)));
-            }
-            return Ok(());
-        }
-        let Source::Owned(store) = &old.source else {
-            return Err(INVALID_OPERATION);
-        };
-        if Arc::strong_count(old) > 1 {
-            let mut replacement = Pixels::new(&store.budget, full)?;
-            if size != full {
-                replacement.bytes.copy_from_slice(&store.bytes);
-            }
-            *old = Arc::new(Level::new(full, Source::Owned(replacement)));
-        }
-        let unique = Arc::get_mut(old).ok_or(INVALID_OPERATION)?;
-        *lock(&unique.gpu) = None;
-        let Source::Owned(store) = &mut unique.source else {
-            return Err(INVALID_OPERATION);
-        };
-        // SAFETY: the destination rectangle is inside the allocation and the source uses the checked unpack layout.
-        unsafe {
-            rows.copy(src, size, &mut store.bytes, at, full[0]);
-        }
-        Ok(())
-    })
-}
+mod upload;
+pub(super) use upload::Upload;
+use upload::{image, sub};
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     if !synchronize() {
         return;
     }
     current(|c| {
-        if format != RGBA8 {
+        if !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8) {
             return Err(INVALID_ENUM);
         }
         let size = extent(w, h)?;
@@ -870,14 +865,15 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         }
         // Commit the immutable store only after every allocation succeeded.
         let mut next = Texture {
+            name: tex.name,
             params: tex.params,
             immutable: true,
             ..Default::default()
         };
         for i in 0..levels {
             let shape = mip_extent(size, i as usize);
-            let store = Pixels::new(&budget, shape)?;
-            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, Source::Owned(store))));
+            let store = blank(&budget, shape, format)?;
+            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, Source::Owned(store))));
         }
         *tex = next;
         Ok(())
@@ -901,21 +897,27 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         {
             return Err(INVALID_OPERATION);
         }
+        let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(slot);
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
+        tex.plane_budget = Some(budget);
         tex.chain = None;
         tex.higher.fill(None);
         tex.level = Some(Arc::new(Level::new(
             [img.width, img.height],
+            if matches!(&img.format.to_le_bytes(), b"XR24" | b"XB24") {
+                0x8051
+            } else {
+                RGBA8
+            },
             Source::External(img),
         )));
         Ok(())
     })
 }
-// Build mip levels from an application upload in its original linear color
-// space. Each destination texel covers a rational rectangle of source
+// Average in linear light. Each destination texel covers a rational rectangle of source
 // texels. Exact area weights include the trailing row and column of NPOT
 // levels, and exactly one rounding step is used for each channel.
 fn shrink(source: &Level) -> Result<Arc<Level>> {
@@ -930,6 +932,7 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
     let [w, h] = source.size.map(|v| v as usize);
     let [nw, nh] = next.map(|v| v as usize);
     let total = (w * h) as u64;
+    let transfer = source.srgb().then(|| &*srgb::DECODE);
     for y in 0..nh {
         for x in 0..nw {
             let (x0, y0) = (x * w, y * h);
@@ -941,15 +944,30 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
                     let wx = x1.min((px + 1) * nw) - x0.max(px * nw);
                     let at = (py * w + px) * 4;
                     for (channel, v) in sum.iter_mut().enumerate() {
-                        *v += u64::from(pixels.bytes[at + channel]) * (wy * wx) as u64;
+                        let value = pixels.bytes[at + channel];
+                        let linear = match transfer {
+                            Some(lut) if channel < 3 => lut[value as usize],
+                            _ => u32::from(value),
+                        };
+                        *v += u64::from(linear) * (wy * wx) as u64;
                     }
                 }
             }
             let at = 4 * (y * nw + x);
-            dst.bytes[at..at + 4].copy_from_slice(&sum.map(|v| ((v + total / 2) / total) as u8));
+            for (channel, v) in sum.into_iter().enumerate() {
+                dst.bytes[at + channel] = if transfer.is_some() && channel < 3 {
+                    srgb::encode(v, total)
+                } else {
+                    ((v + total / 2) / total) as u8
+                };
+            }
         }
     }
-    Ok(Arc::new(Level::new(next, Source::Owned(dst))))
+    Ok(Arc::new(Level::new(
+        next,
+        source.internal,
+        Source::Owned(dst),
+    )))
 }
 extern "C" fn generate_mipmap(target: u32) {
     if !synchronize() {
@@ -957,13 +975,17 @@ extern "C" fn generate_mipmap(target: u32) {
     }
     current(|c| {
         let mut tex = lock(c.textures.active(target)?);
-        let base = tex.level.as_ref().ok_or(INVALID_OPERATION)?;
+        let (first, last) = tex.window();
+        let base = tex.at(first).ok_or(INVALID_OPERATION)?;
         let max = levels_for(base.size)
             .saturating_sub(1)
-            .min(tex.params.max_level as usize);
-        let mut previous = base.clone();
+            .min(last.saturating_sub(first));
+        if max == 0 {
+            return Ok(());
+        }
+        let mut previous = tex.materialize(base)?;
         let mut levels = tex.higher.clone();
-        for slot in levels.iter_mut().take(max) {
+        for slot in levels.iter_mut().skip(first).take(max) {
             if tex.immutable && slot.is_none() {
                 break;
             }
@@ -983,20 +1005,21 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glActiveTexture" | b"glActiveTextureARB" => active as _,
         b"glBindTexture" => bind as _,
         b"glPixelStorei" => pixel_store as _,
-        b"glTexParameteri" => param as _,
-        b"glTexParameterf" => paramf as _,
-        b"glGetTexParameteriv" => get_param as _,
+        b"glGetTexImage" => readback::get_image as _,
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
         b"glTexStorage2D" => storage as _,
         b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
-        _ => null(),
+        _ => sampler::lookup(name),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod application;
+    mod samplers;
+    mod uploads;
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;

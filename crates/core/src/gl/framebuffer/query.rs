@@ -1,0 +1,194 @@
+//! User framebuffer queries inspect bindings without resolving a render
+//! target, allocating storage, waiting for draws or reading any pixels.
+//! ES 3.2 §§9.2.3, 9.2.6 and GL 3.3 Core §§6.1.12–6.1.13.
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+const OBJECT_TYPE: u32 = 0x8cd0;
+const OBJECT_NAME: u32 = 0x8cd1;
+const TEXTURE_LEVEL: u32 = 0x8cd2;
+const CUBE_FACE: u32 = 0x8cd3;
+const TEXTURE_LAYER: u32 = 0x8cd4;
+const LAYERED: u32 = 0x8da7;
+const ENCODING: u32 = 0x8210;
+const COMPONENT_TYPE: u32 = 0x8211;
+const RED_SIZE: u32 = 0x8212;
+const STENCIL_SIZE: u32 = 0x8217;
+const COLOR1: u32 = COLOR0 + 1;
+const COLOR31: u32 = COLOR0 + 31;
+const TEXTURE: u32 = 0x1702;
+const LINEAR: u32 = 0x2601;
+const SRGB: u32 = 0x8c40;
+const SRGB8: u32 = 0x8c41;
+const SRGB8_ALPHA8: u32 = 0x8c43;
+const RGB8: u32 = 0x8051;
+const RGBA: u32 = 0x1908;
+const RGBA4: u32 = 0x8056;
+const UNORM: u32 = 0x8c17;
+
+const RB_WIDTH: u32 = 0x8d42;
+const RB_HEIGHT: u32 = 0x8d43;
+const RB_FORMAT: u32 = 0x8d44;
+const RB_SAMPLES: u32 = 0x8cab;
+const RB_RED: u32 = 0x8d50;
+const RB_STENCIL: u32 = 0x8d55;
+
+// Bits refer to the specified image, including a packed depth/stencil
+// image queried through either attachment point. An unallocated object
+// retains its identity but has no components.
+fn bits(format: u32) -> Result<[u32; 6]> {
+    Ok(match format {
+        0 => [0; 6],
+        0x1903 | 0x8229 => [8, 0, 0, 0, 0, 0],
+        0x8227 | 0x822b => [8, 8, 0, 0, 0, 0],
+        0x1907 | RGB8 | SRGB8 => [8, 8, 8, 0, 0, 0],
+        RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
+        DEPTH24 => [0, 0, 0, 0, 24, 0],
+        D24S8 => [0, 0, 0, 0, 24, 8],
+        _ => return Err(INVALID_OPERATION),
+    })
+}
+
+impl Renderbuffer {
+    fn image_format(&self) -> u32 {
+        // XR24/XB24 use four bytes of storage but have no alpha channel.
+        if self.format == RGBA8
+            && self
+                .plane
+                .as_ref()
+                .is_some_and(|p| p.format.to_le_bytes()[0] == b'X')
+        {
+            RGB8
+        } else {
+            self.format
+        }
+    }
+}
+
+struct Attached {
+    kind: u32,
+    name: u32,
+    format: u32,
+}
+impl Attached {
+    fn buffer(shared: &Shared) -> Self {
+        let b = lock(shared);
+        Self {
+            kind: RBO,
+            name: b.name,
+            format: b.image_format(),
+        }
+    }
+
+    fn at(frame: &Frame, point: u32) -> Result<Option<Self>> {
+        Ok(match point {
+            COLOR0 => frame.color.as_ref().map(|color| match color {
+                Attachment::Buffer(b) => Self::buffer(b),
+                Attachment::Texture(t) => Self {
+                    kind: TEXTURE,
+                    name: texture::name(t),
+                    format: texture::info(t).map_or(0, |(_, format)| format),
+                },
+            }),
+            DEPTH => frame.depth.as_ref().map(Self::buffer),
+            STENCIL => frame.stencil.as_ref().map(Self::buffer),
+            DEPTH_STENCIL => match (&frame.depth, &frame.stencil) {
+                (None, None) => None,
+                (Some(d), Some(s)) if Arc::ptr_eq(d, s) => Some(Self::buffer(d)),
+                _ => return Err(INVALID_OPERATION),
+            },
+            // This implementation exposes one user color attachment.
+            COLOR1..=COLOR31 => return Err(INVALID_OPERATION),
+            _ => return Err(INVALID_ENUM),
+        })
+    }
+}
+
+fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
+    // A default surface has no Frame record. Its native format, sample
+    // count and read/draw availability cannot be inferred from a user FBO.
+    let frame = c.frames.frame(target)?;
+    if !matches!(
+        pname,
+        OBJECT_TYPE
+            | OBJECT_NAME
+            | TEXTURE_LEVEL
+            | CUBE_FACE
+            | TEXTURE_LAYER
+            | LAYERED
+            | ENCODING
+            | COMPONENT_TYPE
+            | RED_SIZE..=STENCIL_SIZE
+    ) || pname == LAYERED && c.compatibility
+    {
+        return Err(INVALID_ENUM);
+    }
+    let Some(image) = Attached::at(frame, point)? else {
+        return match pname {
+            OBJECT_TYPE | OBJECT_NAME => Ok(0),
+            _ => Err(INVALID_OPERATION),
+        };
+    };
+    Ok(match pname {
+        OBJECT_TYPE => image.kind,
+        OBJECT_NAME => image.name,
+        // The only supported texture attachment is GL_TEXTURE_2D, level 0.
+        TEXTURE_LEVEL | CUBE_FACE | TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
+        RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
+        COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
+        COMPONENT_TYPE => {
+            if image.format == 0 {
+                0
+            } else {
+                UNORM
+            }
+        }
+        ENCODING if point == COLOR0 && matches!(image.format, SRGB8 | SRGB8_ALPHA8) => SRGB,
+        ENCODING => LINEAR,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+
+unsafe fn publish(c: &Binding, out: *mut i32, query: impl FnOnce() -> Result<u32>) -> Result<()> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    if out.is_null() {
+        return Err(INVALID_VALUE);
+    }
+    let value = query()?;
+    // SAFETY: the caller supplied one writable GLint. Leave it untouched on error.
+    unsafe { out.write_unaligned(value as i32) };
+    Ok(())
+}
+
+pub(super) unsafe extern "C" fn attachment(target: u32, point: u32, pname: u32, out: *mut i32) {
+    // SAFETY: the application owns the output slot until the call returns.
+    current(|c| unsafe { publish(c, out, || describe(c, target, point, pname)) })
+}
+
+pub(super) unsafe extern "C" fn renderbuffer(target: u32, pname: u32, out: *mut i32) {
+    // SAFETY: the application owns the output slot until the call returns.
+    current(|c| unsafe {
+        publish(c, out, || {
+            if target != RBO {
+                return Err(INVALID_ENUM);
+            }
+            let (_, object) = c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?;
+            let b = lock(object);
+            Ok(match pname {
+                RB_WIDTH => b.size[0],
+                RB_HEIGHT => b.size[1],
+                // Initial values in ES 3.2 table 21.17 and GL 3.3 table 6.26.
+                RB_FORMAT if b.format == 0 && c.client == Client::Es => RGBA4,
+                RB_FORMAT if b.format == 0 => RGBA,
+                RB_FORMAT => b.image_format(),
+                RB_SAMPLES => 0,
+                RB_RED..=RB_STENCIL => bits(b.image_format())?[(pname - RB_RED) as usize],
+                _ => return Err(INVALID_ENUM),
+            })
+        })
+    })
+}

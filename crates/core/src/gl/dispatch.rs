@@ -42,6 +42,7 @@ static TABLE: GlApi = GlApi {
     clear_mask: super::vertex::clear_mask,
     framebuffer: super::framebuffer::table,
     finish_compute: super::vertex::finish,
+    read_pixels: super::pack::read_pixels,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
@@ -617,6 +618,13 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     Ok(match name {
         0x821d => 1,
         0x8b8d => c.current() as i32,
+        0x8cdf | 0x8824 => 1,
+        0x84e8 => 16384,
+        0x8d57 => 0,
+        0x0d02..=0x0d05 | 0x8b9a | 0x8b9b => super::pack::get(c, name)?,
+        0x0cf2..=0x0cf5 | 0x0d33 | 0x8b4d | 0x84e0 | 0x8069 | 0x8919 | 0x84fd => {
+            super::texture::integer(c, name)?
+        }
         0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
         0x8263 | 0x8266 if c.client == Client::Es => 62,

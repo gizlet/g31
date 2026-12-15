@@ -24,7 +24,6 @@ use x11rb::{
 const RGBA_TYPE: u32 = 0x8014;
 const INVALID_OPERATION: u32 = 0x502;
 const INVALID_VALUE: u32 = 0x501;
-const INVALID_ENUM: u32 = 0x500;
 const COLOR_BUFFER_BIT: u32 = 0x4000;
 
 struct State {
@@ -589,26 +588,16 @@ unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty
         if w < 0 || h < 0 {
             return s.fail(INVALID_VALUE);
         }
-        if format != 0x1908 || ty != 0x1401 {
-            return s.fail(INVALID_ENUM);
-        }
-        if w == 0 || h == 0 {
-            return;
-        }
-        let mut read = lock(&current.read);
-        if out.is_null() || w > u16::MAX as i32 || h > u16::MAX as i32 {
-            return s.fail(INVALID_OPERATION);
-        }
-        // SAFETY: checked positive dimensions within LP64 and exclusively
-        // writable packed RGBA8 output supplied by the GL caller.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(out.cast::<u8>(), w as usize * h as usize * 4)
+        let request = g31_abi::pixel::Request {
+            rect: [x, y, w, h],
+            format,
+            ty,
+            data: out,
         };
-        if read
-            .read(c, [x as u32, y as u32, w as u32, h as u32], bytes)
-            .is_none()
+        // SAFETY: GL supplies an output array or a PBO byte offset.
+        if let Err(error) = unsafe { lock(&current.read).read(c, current.context.gl.api, request) }
         {
-            s.fail(INVALID_OPERATION)
+            s.fail(error)
         }
     })
 }
