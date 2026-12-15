@@ -22,6 +22,7 @@ struct Plan<'a> {
     offsets: Vec<u64>,
     output_bytes: u64,
     order: StoreOrder,
+    texture: Option<Mapping>,
 }
 
 struct Packet {
@@ -74,6 +75,7 @@ impl<'a> Plan<'a> {
             code,
             offsets,
             order: StoreOrder::Rgba,
+            texture: None,
         })
     }
 
@@ -97,7 +99,7 @@ impl<'a> Plan<'a> {
                 .geometry
                 .checked_add((i * GEOMETRY_BYTES) as u64)
                 .ok_or(invalid("job address overflow"))?;
-            let instance = item
+            let mut instance = item
                 .triangle
                 .encode_linked_with_order(
                     Addresses {
@@ -116,6 +118,14 @@ impl<'a> Plan<'a> {
                     self.order,
                 )
                 .map_err(io::Error::other)?;
+            if let Some(texture) = self.texture {
+                if item.program.sampler().is_none() {
+                    return Err(invalid("unexpected texture binding"));
+                }
+                instance.geometry[352..360].copy_from_slice(&texture.gpu_va.to_le_bytes());
+                instance.geometry[360..368].copy_from_slice(&(texture.gpu_va + 32).to_le_bytes());
+                instance.geometry[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
+            }
             if i == 0 {
                 fragment = instance.fragment;
             }
@@ -146,7 +156,13 @@ impl<'a> Plan<'a> {
                 code_offset: self.offsets[i],
             });
         }
-        batch_graph(mappings, &records, &image.fragment, self.output_bytes)
+        batch_graph(
+            mappings,
+            &records,
+            &image.fragment,
+            self.output_bytes,
+            self.texture,
+        )
     }
 }
 
@@ -161,7 +177,7 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_batch(draws, dst, inputs, StoreOrder::Rgba)
+        self.submit_batch(draws, dst, inputs, StoreOrder::Rgba, None)
             .map(|s| s.finish)
     }
 
@@ -173,19 +189,21 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_batch(draws, dst, inputs, StoreOrder::Bgra)
+        self.submit_batch(draws, dst, inputs, StoreOrder::Bgra, None)
             .map(|s| s.finish)
     }
 
-    fn submit_batch(
+    pub(super) fn submit_batch(
         &self,
         draws: &[BatchDraw<'_>],
         dst: &Buffer,
         inputs: &[&Fence],
         order: StoreOrder,
+        texture: Option<&Buffer>,
     ) -> io::Result<super::Submitted> {
         let mut plan = Plan::new(draws)?;
         plan.order = order;
+        plan.texture = texture.map(Buffer::mapping);
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < plan.output_bytes {
             return Err(invalid("invalid triangle destination"));
         }
@@ -210,13 +228,17 @@ impl Device {
         geometry.write(0, image.draws.as_flattened())?;
         fragment.write(0, &image.fragment)?;
         code.write(0, &plan.code)?;
-        let ready = self.submit(&vt, &[&geometry, &code, &heap], inputs, Stage::VertexTiler)?;
-        let finish = self.submit(
-            &fs,
-            &[&geometry, &fragment, &code, &heap, dst],
-            &[&ready],
-            Stage::Fragment,
-        )?;
+        let mut vt_buffers = [&geometry, &code, &heap, &heap];
+        let mut fs_buffers = [&geometry, &fragment, &code, &heap, dst, dst];
+        let (n, m) = if let Some(src) = texture {
+            vt_buffers[3] = src;
+            fs_buffers[5] = src;
+            (4, 6)
+        } else {
+            (3, 5)
+        };
+        let ready = self.submit(&vt, &vt_buffers[..n], inputs, Stage::VertexTiler)?;
+        let finish = self.submit(&fs, &fs_buffers[..m], &[&ready], Stage::Fragment)?;
         Ok(super::Submitted {
             geometry,
             fragment,
@@ -261,7 +283,7 @@ impl Device {
                 let draws = if reverse { [green, red] } else { [red, green] };
                 pixels.fill(0x73);
                 dst.write(0, &pixels)?;
-                let batch = self.submit_batch(&draws, &dst, &[], order)?;
+                let batch = self.submit_batch(&draws, &dst, &[], order, None)?;
                 batch.finish.wait(timeout.saturating_sub(start.elapsed()))?;
                 super::probe::completed(&batch.fragment)?;
                 let mut headers = [0u8; 32];
@@ -400,6 +422,47 @@ mod tests {
             image[9 * 64 + 9] = INPUT.clear;
             assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
         }
+    }
+
+    #[test]
+    fn sampled_shader_requires_live_bound_texture_in_both_chains() {
+        use crate::triangle::sampled;
+        let program = sampled::program().unwrap();
+        let draws = sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let unbound = plan.encode(BASE, 0x809).unwrap();
+        assert!(plan.graph(&unbound, map()).is_err());
+        let texture = Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 4096,
+            gpu_va: 0x7000000,
+            ..map()[0]
+        };
+        plan.texture = Some(texture);
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&image, map()).unwrap();
+        assert_eq!(space.check(&vt).unwrap().handles(), &[1, 3, 4, 6]);
+        assert_eq!(space.check(&fs).unwrap().handles(), &[1, 2, 3, 4, 5, 6]);
+        for i in 0..2 {
+            for offset in [352, 360, 520] {
+                image.draws[i][offset] ^= 32;
+                assert!(
+                    !plan
+                        .graph(&image, map())
+                        .is_ok_and(|(s, v, f)| s.check(&v).is_ok() && s.check(&f).is_ok())
+                );
+                image.draws[i][offset] ^= 32;
+            }
+        }
+        plan.texture = Some(Mapping {
+            size: 831,
+            ..texture
+        });
+        assert!(plan.graph(&image, map()).is_err());
+        plan.texture = Some(map()[4]);
+        assert!(plan.graph(&image, map()).is_err());
     }
 
     #[test]

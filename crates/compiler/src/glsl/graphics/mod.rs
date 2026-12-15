@@ -65,6 +65,7 @@ pub struct Shader<'a> {
     lines: Vec<usize>,
     main: Value,
     varying: Option<Value>,
+    sampler: Option<&'a str>,
 }
 
 impl Shader<'_> {
@@ -455,11 +456,12 @@ impl<'a> Reader<'a> {
             lines: self.p.lines,
             main,
             varying,
+            sampler: None,
         })
     }
 }
 
-pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
+fn preamble(source: &str) -> Result<(Parser<'_>, Language)> {
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
@@ -489,6 +491,11 @@ pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
     if p.tokens[p.at - 1].line != first || p.current().line == first {
         return Err(error(first, "malformed version directive"));
     }
+    Ok((p, language))
+}
+
+pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
+    let (p, language) = preamble(source)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
         p,
@@ -502,4 +509,79 @@ pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
         uniform_words: 0,
     }
     .parse()
+}
+
+/// Opt-in ES 3.00 nearest-sampling profile for hardware verification.
+/// The general GL path does not expose this until it can bind samplers.
+/// One vec2 input supplies normalized coordinates for one sampler2D.
+pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
+    let (mut p, language) = preamble(source)?;
+    if language != Language::Es(300) {
+        return Err(error(1, "expected GLSL ES 3.00"));
+    }
+    for t in ["precision", "highp", "float", ";", "in", "vec2"] {
+        p.expect(t)?;
+    }
+    let input = Decl {
+        name: p.name()?,
+        width: 2,
+        line: p.current().line,
+    };
+    for t in [";", "uniform", "highp", "sampler2D"] {
+        p.expect(t)?;
+    }
+    let sampler = p.name()?;
+    for t in [";", "layout", "(", "location", "=", "0", ")", "out", "vec4"] {
+        p.expect(t)?;
+    }
+    let output = Decl {
+        name: p.name()?,
+        width: 4,
+        line: p.current().line,
+    };
+    if input.name == sampler || input.name == output.name || sampler == output.name {
+        return Err(error(output.line, "duplicate sampled interface name"));
+    }
+    for t in [";", "void", "main", "(", ")", "{"] {
+        p.expect(t)?;
+    }
+    let line = p.current().line;
+    if p.name()? != output.name {
+        return Err(error(line, "unknown color output"));
+    }
+    for t in ["=", "texture", "("] {
+        p.expect(t)?;
+    }
+    if p.name()? != sampler {
+        return Err(error(line, "unknown sampler"));
+    }
+    p.expect(",")?;
+    if p.name()? != input.name {
+        return Err(error(line, "unknown texture coordinates"));
+    }
+    for t in [")", ";", "}"] {
+        p.expect(t)?;
+    }
+    if !p.current().text.is_empty() {
+        return Err(error(p.current().line, "unexpected tokens"));
+    }
+    let mut coords = Value {
+        idx: [0; 16],
+        len: 2,
+    };
+    for (i, component) in coords.idx[..2].iter_mut().enumerate() {
+        *component = p.push(Expr::Input(Type::F32, i as u8), line)?;
+    }
+    Ok(Shader {
+        stage: Stage::Fragment,
+        language,
+        uniforms: Vec::new(),
+        input: Some(input),
+        output: Some(output),
+        nodes: p.nodes,
+        lines: p.lines,
+        main: coords,
+        varying: None,
+        sampler: Some(sampler),
+    })
 }

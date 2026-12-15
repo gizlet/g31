@@ -32,6 +32,7 @@ pub struct Program {
     attribute_active: bool,
     target: Option<String>,
     varying: Option<String>,
+    sampler: Option<String>,
 }
 
 impl Program {
@@ -63,6 +64,9 @@ impl Program {
     /// index 0, both referencing one packed RGBA32F buffer (stride 16).
     pub fn varying(&self) -> Option<&str> {
         self.varying.as_deref()
+    }
+    pub fn sampler(&self) -> Option<&str> {
+        self.sampler.as_deref()
     }
 
     /// Return stage-local push words, padded to complete FAU register
@@ -288,7 +292,11 @@ impl Emitter<'_> {
                 if write_varying {
                     self.emit(Op::Interpolate)?;
                 }
-                self.pack_vector(self.shader.main)?;
+                if self.shader.sampler.is_some() {
+                    self.emit(Op::Sample2D)?;
+                } else {
+                    self.pack_vector(self.shader.main)?;
+                }
                 self.emit(Op::AlphaTest)?;
                 self.emit(Op::Blend)?;
             }
@@ -404,6 +412,9 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         return Err(error(1, "language version mismatch"));
     }
     for declared in &vertex.uniforms {
+        if Some(declared.name) == fragment.sampler {
+            return Err(error(declared.line, "sampler type mismatch"));
+        }
         if let Some(other) = fragment.uniforms.iter().find(|d| d.name == declared.name)
             && other.width != declared.width
         {
@@ -452,6 +463,7 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         attribute: owned(vertex.input.ok_or(error(1, "missing position"))?.name)?,
         attribute_active: live_inputs(vertex, varying.is_some()) & 15 != 0,
         target: fragment.output.map(|d| owned(d.name)).transpose()?,
+        sampler: fragment.sampler.map(owned).transpose()?,
         varying,
     })
 }

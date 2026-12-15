@@ -367,3 +367,30 @@ fn bounded_reciprocal_and_matrix_validation() {
     assert!(compile_shader(Stage::Vertex, &MVP.replace("mvp * vec4", "mvp.x * vec4")).is_err());
     assert!(compile_shader(Stage::Vertex, &MVP.replace("in vec2", "in mat4")).is_err());
 }
+
+#[test]
+fn opt_in_texture_shader_and_descriptor_contract() {
+    use g31_compiler::graphics::compile_sampled_fragment;
+    let source = include_str!("shaders/sampled.frag");
+    let vs = compile_shader(Stage::Vertex, include_str!("shaders/sampled.vert")).unwrap();
+    assert!(compile_shader(Stage::Fragment, source).is_err());
+    let fs = compile_sampled_fragment(source).unwrap();
+    let p = link(&vs, &fs).unwrap();
+    assert_eq!(p.sampler(), Some("source"));
+    assert_eq!(p.varying(), Some("uv"));
+    assert_eq!(p.uniform_words(), 0);
+    let frag = &p.code()[p.fragment_entry()..];
+    let ops: Vec<_> = frag[..frag.len() - 112]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|c| {
+            let hi = u32::from_le_bytes(c[8..12].try_into().unwrap());
+            ((u32::from(c[0]) & 7) << 17) | ((hi >> 2) & 0x1ffff)
+        })
+        .collect();
+    assert_eq!(ops, [0x50304, 0x58008, 0xc8f41, 0xca960]);
+    assert!(compile_sampled_fragment(&source.replace("source, uv", "other, uv")).is_err());
+    assert!(compile_sampled_fragment(&source.replace("source, uv", "source, uv.yx")).is_err());
+    assert!(link(&compile_shader(Stage::Vertex, VS).unwrap(), &fs).is_err());
+}

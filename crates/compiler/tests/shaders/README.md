@@ -47,3 +47,9 @@ matrix composition and row-vector multiplication. Clip space is mapped to
 window XYZ and reciprocal W before the SNAP4 write. See the Mali conventions
 in [viewport lowering](https://github.com/chaotic-cx/mesa-mirror/blob/mesa-26.2.8/src/compiler/nir/nir_lower_viewport_transform.c)
 and [Bifrost model flags](https://github.com/chaotic-cx/mesa-mirror/blob/mesa-26.2.8/src/panfrost/compiler/bifrost/bi_quirks.h).
+
+The explicit sampled probe pair is independently linked with
+`glslang -l sampled.vert sampled.frag`. It binds a single normalized
+2D texture and uses smooth UVs. Only the opt-in sampled frontend accepts
+this fragment shader. The generic GL parser rejects sampler uniforms
+until the GL binding implementation can supply their textures.

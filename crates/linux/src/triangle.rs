@@ -2,6 +2,7 @@
 //! submission. A draw instance owns all writable state including its heap.
 pub(super) mod batch;
 pub(super) mod input;
+mod sampled;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
     CLEAR_BYTES, JobHeader, JobType,
@@ -36,7 +37,7 @@ fn graph(
         code_offset: 0,
         code_bytes: image.code.as_ref().len() as u64,
     };
-    batch_graph(mappings, &[data], &image.fragment, output_bytes)
+    batch_graph(mappings, &[data], &image.fragment, output_bytes, None)
 }
 
 struct Record<'a> {
@@ -51,6 +52,7 @@ fn batch_graph(
     records: &[Record<'_>],
     f: &[u8; CLEAR_BYTES],
     output_bytes: u64,
+    texture: Option<Mapping>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -65,6 +67,14 @@ fn batch_graph(
     let c = space.insert(code).map_err(io::Error::other)?;
     let d = space.insert(heap).map_err(io::Error::other)?;
     let e = space.insert(dst).map_err(io::Error::other)?;
+    let texture = if let Some(m) = texture {
+        if m.size < sampled::BYTES as u64 || [a, b, c, d, e].contains(&m.bo()) {
+            return Err(invalid("invalid texture binding"));
+        }
+        Some((space.insert(m).map_err(io::Error::other)?, m.gpu_va))
+    } else {
+        None
+    };
     let pixel = |at, len| Address::new(b, at, len);
     let arena = Address::new(d, 0, u64::from(HEAP_BYTES));
     let context = Address::new(a, 1088, 192);
@@ -150,6 +160,27 @@ fn batch_graph(
         let draw = geo(512, 80);
         let storage = geo(640, 32);
         let positions = geo(1024, 48);
+        if program.is_some_and(|p| p.sampler().is_some()) {
+            let (bo, gpu) = texture.ok_or(invalid("missing sampled texture"))?;
+            if ptr(g, 520) as u32 != 0x10001 {
+                return Err(invalid("missing texture and sampler counts"));
+            }
+            let texture = Address::new(bo, 0, 32);
+            let sampler = Address::new(bo, 32, 32);
+            let level = Address::new(bo, 64, 16);
+            let pixels = Address::new(bo, sampled::PIXELS as u64, 512);
+            let bytes = sampled::descriptor(gpu)?;
+            first.reference(tiler, texture, ptr(g, 352));
+            first.reference(tiler, sampler, ptr(g, 360));
+            second.indirect(arena, texture);
+            second.indirect(arena, sampler);
+            for chain in [&mut first, &mut second] {
+                chain.reference(texture, level, ptr(&bytes, 16));
+                chain.reference(level, pixels, ptr(&bytes, 64));
+            }
+        } else if ptr(g, 352) != 0 || ptr(g, 360) != 0 || ptr(g, 520) as u32 != 0 {
+            return Err(invalid("unexpected texture references"));
+        }
         first.reference(vertex, tiler, v.next);
         if i + 1 < records.len() {
             first.reference(tiler, geo(GEOMETRY_BYTES as u64, 192), t.next);
