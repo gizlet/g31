@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+pub mod address;
 pub mod blend;
 pub mod blit;
 mod compute;
