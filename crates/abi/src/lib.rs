@@ -1,0 +1,140 @@
+//! Header-only types shared by the five DSOs. No device state lives here.
+use std::ffi::c_void;
+use std::ptr;
+
+pub const MAJOR: u16 = 1;
+pub const MINOR: u16 = 0;
+pub const LINEAR: u64 = 1;
+pub const PRIME: u64 = 2;
+pub type Handle = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub major: u16,
+    pub minor: u16,
+    pub bytes: u32,
+    pub features: u64,
+}
+#[repr(C)]
+pub struct Api {
+    pub header: Header,
+    pub open: unsafe extern "C" fn(i32) -> Handle,
+    pub close: unsafe extern "C" fn(Handle),
+    pub create: unsafe extern "C" fn(Handle, u32) -> Handle,
+    pub import: unsafe extern "C" fn(Handle, i32, u64) -> Handle,
+    pub destroy: unsafe extern "C" fn(Handle),
+    pub handle: unsafe extern "C" fn(Handle) -> u32,
+    pub export: unsafe extern "C" fn(Handle) -> i32,
+    pub transfer: unsafe extern "C" fn(Handle, u64, *mut u8, usize, bool) -> i32,
+}
+
+pub const API_BYTES: u32 = size_of::<Api>() as u32;
+impl Header {
+    pub const fn new(features: u64) -> Self {
+        Self {
+            major: MAJOR,
+            minor: MINOR,
+            bytes: API_BYTES,
+            features,
+        }
+    }
+    pub const fn supports(&self, major: u16, minor: u16, bytes: u32, features: u64) -> bool {
+        self.major == major
+            && self.minor >= minor
+            && bytes >= size_of::<Header>() as u32
+            && self.bytes >= bytes
+            && self.features & features == features
+    }
+}
+
+/// # Safety
+/// The provider must return an immutable, process-lifetime table containing at
+/// least a valid header. A positive size claim must cover that many valid bytes.
+pub unsafe fn resolve(
+    query: unsafe extern "C" fn(u16, u16, u32, u64) -> *const Header,
+    features: u64,
+) -> Option<&'static Api> {
+    // SAFETY: query only receives scalar requirements, the prefix is guaranteed above.
+    let p = unsafe { query(MAJOR, MINOR, API_BYTES, features) };
+    let h = unsafe { p.as_ref() }?;
+    if !h.supports(MAJOR, MINOR, API_BYTES, features) {
+        return None;
+    }
+    // SAFETY: full table size, version and feature mask checked before extending the view.
+    Some(unsafe { &*p.cast::<Api>() })
+}
+
+#[cfg(target_os = "linux")]
+pub fn core(features: u64) -> Option<&'static Api> {
+    unsafe extern "C" {
+        fn g31_get_api_v1(major: u16, minor: u16, bytes: u32, features: u64) -> *const Header;
+    }
+    // SAFETY: packaging links each consumer against the nodelete core.
+    unsafe { resolve(g31_get_api_v1, features) }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn core(_: u64) -> Option<&'static Api> {
+    None
+}
+
+/// Opaque objects are returned to the module that allocated them for disposal.
+/// Return null on allocation failure and immediately drop the supplied value.
+pub fn allocate<T>(value: T) -> *mut T {
+    if align_of::<T>() > align_of::<libc::max_align_t>() || size_of::<T>() == 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: checked malloc alignment for T, storage is initialized only on success.
+    let p = unsafe { libc::malloc(size_of::<T>()).cast::<T>() };
+    if !p.is_null() {
+        unsafe { p.write(value) }
+    }
+    p
+}
+/// # Safety
+/// The caller transfers sole ownership of a live pointer from allocate::<T>, or null.
+pub unsafe fn release<T>(p: *mut T) {
+    if !p.is_null() {
+        // SAFETY: last owner with no other pending users and matched allocator.
+        unsafe {
+            ptr::drop_in_place(p);
+            libc::free(p.cast());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn prefix_and_compatibility() {
+        assert_eq!(size_of::<Header>(), 16);
+        assert_eq!(std::mem::offset_of!(Api, open), 16);
+        assert_eq!(API_BYTES, 80);
+        let h = Header::new(PRIME);
+        assert!(h.supports(1, 0, 16, PRIME));
+        for args in [
+            (0, 0, 16, 0),
+            (1, 1, 16, 0),
+            (1, 0, 15, 0),
+            (1, 0, 81, 0),
+            (1, 0, 80, LINEAR),
+        ] {
+            assert!(!h.supports(args.0, args.1, args.2, args.3));
+        }
+    }
+    #[test]
+    fn truncated_table_is_never_dereferenced() {
+        unsafe extern "C" fn truncated(_: u16, _: u16, _: u32, _: u64) -> *const Header {
+            &Header {
+                major: 1,
+                minor: 0,
+                bytes: 16,
+                features: !0,
+            }
+        }
+        // SAFETY: the truncated table only promises a static header.
+        assert!(unsafe { resolve(truncated, 0) }.is_none());
+    }
+}

@@ -1,0 +1,26 @@
+#ifndef G31_CORE_H
+#define G31_CORE_H
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct g31_header { uint16_t major, minor; uint32_t bytes; uint64_t features; };
+enum { G31_LINEAR = 1, G31_PRIME = 2 };
+struct g31_api_v1 {
+    struct g31_header header;
+    void *(*open)(int fd);
+    void (*close)(void *device);
+    void *(*create)(void *device, uint32_t bytes);
+    void *(*import_fd)(void *device, int fd, uint64_t min_bytes);
+    void (*destroy)(void *bo);
+    uint32_t (*handle)(void *bo);
+    int (*export_fd)(void *bo);
+    int (*transfer)(void *bo, uint64_t offset, uint8_t *data, size_t bytes, bool write);
+};
+const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
+#ifdef __cplusplus
+}
+#endif
+#endif
