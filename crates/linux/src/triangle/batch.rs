@@ -10,7 +10,7 @@ use super::{
     Program, Record, ShaderStage, Stage, Triangle, batch_graph, input, invalid, triangle,
 };
 use crate::RasterState;
-use crate::submit::ImageUse;
+use crate::submit::{ImageUse, SampleReads};
 use g31_execution::{AddressSpace, Chain};
 use std::io;
 use triangle::{SampleMode, StoreOrder};
@@ -32,6 +32,7 @@ struct Plan<'a> {
     order: StoreOrder,
     mode: SampleMode,
     textures: Vec<Option<TextureInfo>>,
+    sampled_planes: Vec<&'a Buffer>,
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
     stream: Option<Stream>,
@@ -84,6 +85,25 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
 }
 
 impl<'a> Plan<'a> {
+    fn bind_texture(
+        &mut self,
+        index: usize,
+        src: &'a super::raster::SampledImage,
+    ) -> io::Result<()> {
+        if let Some(plane) = src.sampled_plane()
+            && !self
+                .sampled_planes
+                .iter()
+                .any(|old| old.shares_image(plane))
+        {
+            self.sampled_planes
+                .try_reserve(1)
+                .map_err(io::Error::other)?;
+            self.sampled_planes.push(plane);
+        }
+        self.textures[index] = Some(src.info);
+        Ok(())
+    }
     fn polygon(&self, index: usize) -> Option<super::polygon::Fetch> {
         self.mrt?.polygons.fetches.get(index).copied().flatten()
     }
@@ -146,6 +166,7 @@ impl<'a> Plan<'a> {
             order: StoreOrder::Rgba,
             mode: SampleMode::Single,
             textures,
+            sampled_planes: Vec::new(),
             states,
             depth: None,
             stream: None,
@@ -529,7 +550,7 @@ impl Device {
             plan.states[i] = record.state;
             if let Some(src) = record.texture {
                 src.validate(self)?;
-                plan.textures[i] = Some(src.info);
+                plan.bind_texture(i, src)?;
                 for bo in std::iter::once(&src.buffer).chain(src.source.iter()) {
                     if !textures.iter().any(|old| old.handle() == bo.handle()) {
                         textures.push(bo);
@@ -603,6 +624,7 @@ impl Device {
         .map_err(io::Error::other)?;
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
+        let samples = SampleReads::acquire(&plan.sampled_planes)?;
         let ready = if let Some((src, _)) = external.as_ref().and_then(|p| p.input) {
             all.push(src);
             let fence =
@@ -639,9 +661,10 @@ impl Device {
             all.extend_from_slice(&mrt.extra);
         }
         all.extend(depth);
-        let usage = external
-            .as_mut()
-            .map_or(ImageUse::None, |p| ImageUse::Target(&mut p.writer));
+        let usage = ImageUse::Fragment {
+            samples,
+            writer: external.as_mut().map(|p| &mut p.writer),
+        };
         let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
         Ok(super::Submitted {
             geometry,
@@ -785,6 +808,66 @@ mod tests {
             reservation: i as u64 + 1,
             bda: false,
         })
+    }
+
+    #[test]
+    fn sampled_views_share_one_transient_read_per_plane_but_attachment_loads_keep_their_owner() {
+        use crate::{
+            Sampler, SamplerParams,
+            submit::faults,
+            triangle::raster::{Plane, SampledImage, TextureSource},
+        };
+        use g31_bifrost::texture::Format;
+        let device = faults::fixture();
+        let source = Buffer::retirement_fixture(&device);
+        let descriptor = Buffer::retirement_fixture_at(&device, 2);
+        let tex = SampledImage {
+            source: Some(source.clone()),
+            buffer: descriptor.clone(),
+            attachment_load: false,
+            info: TextureInfo {
+                source: TextureSource::Plane(Plane {
+                    depth_pair: false,
+                    mapping: source.mapping(),
+                    offset: 0,
+                    stride: 64,
+                    format: Format::Rgba8,
+                }),
+                ..TextureInfo::probe(descriptor.mapping())
+            },
+        };
+        let mut other = tex.clone();
+        other.buffer = Buffer::retirement_fixture_at(&device, 3);
+        other.info = tex.info.rebound(
+            other.buffer.mapping(),
+            Sampler::NEAREST,
+            SamplerParams::default(),
+        );
+        tex.validate(&device).unwrap();
+        other.validate(&device).unwrap();
+        let program = super::super::sampled::program().unwrap();
+        let draws = super::super::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.bind_texture(0, &tex).unwrap();
+        plan.bind_texture(1, &other).unwrap();
+        assert_eq!(plan.sampled_planes.len(), 1);
+        // Neither a cached view nor a planned draw has submitted work.
+        let writer = source.begin_image_write(None).unwrap();
+        assert!(SampleReads::acquire(&plan.sampled_planes).is_err());
+        let mut load = tex.clone();
+        load.attachment_load = true;
+        let mut snapshot = Plan::new(&draws).unwrap();
+        snapshot.bind_texture(0, &load).unwrap();
+        assert!(snapshot.sampled_planes.is_empty());
+        drop(SampleReads::acquire(&snapshot.sampled_planes).unwrap());
+        assert!(source.image_read().is_err());
+        writer.complete();
+        let reads = SampleReads::acquire(&plan.sampled_planes).unwrap();
+        assert!(source.begin_image_write(None).is_err());
+        descriptor.begin_image_write(None).unwrap().complete();
+        drop(reads);
+        source.begin_image_write(None).unwrap().complete();
+        assert!(other.sampled_plane().unwrap().shares_image(&source));
     }
 
     #[test]

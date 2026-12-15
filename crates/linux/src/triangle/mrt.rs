@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     BlendMode, Buffer, ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS,
-    RasterDraw, RasterState, RectClear, SampledImage, Sampler,
+    RasterDraw, RasterState, RectClear, SampledImage,
 };
 pub(super) use frame::{Batch, Frame};
 use std::{io, sync::OnceLock, time::Duration};

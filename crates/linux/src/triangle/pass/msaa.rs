@@ -4,7 +4,7 @@
 mod region;
 use super::{
     ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MemoryKind, RasterState, RenderOp,
-    SampleMode, SampledImage, Sampler, copy_shader, footprint, invalid, quad, restore_shader,
+    SampleMode, SampledImage, copy_shader, footprint, invalid, quad, restore_shader,
     stream::attachment_offset,
 };
 use crate::{submit::RenderWrite, triangle::vertices::External};
@@ -103,7 +103,7 @@ fn views(device: &Device, src: ColorAttachment<'_>, offset: u32, depth: bool) ->
         if depth {
             device.depth_pair(src.buffer, at, src.size, src.stride)
         } else {
-            src.sample_at(device, at, Sampler::NEAREST)
+            src.load_view(device, at)
         }
     };
     Ok([view(a)?, view(b)?, view(c)?, view(d)?])

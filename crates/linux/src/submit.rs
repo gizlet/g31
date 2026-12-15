@@ -286,13 +286,37 @@ pub(super) enum ImageUse<'a> {
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Feedback(&'a [&'a Buffer]),
     Vertex(&'a Buffer),
+    Fragment {
+        samples: SampleReads,
+        writer: Option<&'a mut Option<Arc<RenderWrite>>>,
+    },
     Target(&'a mut Option<Arc<RenderWrite>>),
     Geometry(Arc<RenderWrite>),
     Snapshot(&'a Buffer, Option<Arc<RenderWrite>>),
 }
 
+/// Reserve each live plane before JS1 admission, then move these reads
+/// into JS0's retirement record. A later acquisition failure rolls back
+/// the prefix, without invalidating any source or taking a target writer.
+#[derive(Default)]
+pub(super) struct SampleReads(Vec<crate::ImageRead>);
+impl SampleReads {
+    pub(super) fn acquire(planes: &[&Buffer]) -> io::Result<Self> {
+        let mut reads = Self::default();
+        reads
+            .0
+            .try_reserve_exact(planes.len())
+            .map_err(io::Error::other)?;
+        for &plane in planes {
+            reads.0.push(plane.image_read()?);
+        }
+        Ok(reads)
+    }
+}
+
 #[derive(Default)]
 struct Leases {
+    _samples: SampleReads,
     _read: Option<crate::ImageRead>,
     write: Option<crate::ImageWrite>,
     target: Option<Arc<RenderWrite>>,
@@ -306,6 +330,12 @@ impl ImageUse<'_> {
         match self {
             Self::None => (),
             Self::Vertex(src) => leases._read = Some(src.image_read()?),
+            Self::Fragment { samples, writer } => {
+                if let Some(writer) = writer {
+                    leases = Self::Target(writer).reserve()?;
+                }
+                leases._samples = samples;
+            }
             Self::Transfer(dst, src) => {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
@@ -404,7 +434,7 @@ impl Pending {
                 self.export_attempts += 1;
             }
             self.observed = match self.file.as_ref().map(observe) {
-                Some(Ok(status)) => status,
+                Some(Ok(status)) if status != Status::Unknown => status,
                 Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => return false,
                 None if self.export_attempts < 3 => return false,
                 _ => {
@@ -1148,6 +1178,106 @@ pub(crate) mod faults {
     }
 
     #[test]
+    fn sampled_plane_stays_reserved_through_each_pending_fragment_and_its_dependencies() {
+        for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
+            let device = fixture();
+            let source = Buffer::retirement_fixture_at(&device, 2);
+            let caller = source.image_read().unwrap();
+            let mut vt = pending(&device, vec![]);
+            let mut first = pending(&device, vec![vt.fence.clone()]);
+            let mut last = pending(&device, vec![first.fence.clone()]);
+            first.buffers.push(source.clone());
+            last.buffers.push(source.clone());
+            let target = last.buffers[0].clone();
+            let mut writer = Some(RenderWrite::reserve(&target).unwrap());
+            first.leases = ImageUse::Fragment {
+                samples: SampleReads::acquire(&[&source]).unwrap(),
+                writer: None,
+            }
+            .reserve()
+            .unwrap();
+            last.leases = ImageUse::Fragment {
+                samples: SampleReads::acquire(&[&source]).unwrap(),
+                writer: Some(&mut writer),
+            }
+            .reserve()
+            .unwrap();
+            assert!(writer.is_none());
+            assert!(last.fence.wait(Duration::ZERO).is_err());
+            drop(caller);
+            assert!(source.begin_image_write(None).is_err());
+            assert!(!first.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(vt.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(first.advance_with(export, |_| unreachable!(), ready));
+            assert!(!last.advance_with(export, |_| Ok(Status::Active), ready));
+            assert!(source.begin_image_write(None).is_err());
+            assert!(target.image_read().is_err());
+            assert!(last.advance_with(export, |_| Ok(result), ready));
+            assert_eq!(last.fence.status(), result);
+            assert_eq!(target.image_failed(), result != Status::Success);
+            source.begin_image_write(None).unwrap().complete();
+        }
+    }
+
+    #[test]
+    fn unknown_sampled_plane_remains_pinned_until_the_kernel_has_stopped() {
+        for fail_export in [false, true] {
+            let device = fixture();
+            let mut job = pending(&device, vec![]);
+            let source = job.buffers[0].clone();
+            job.leases = ImageUse::Fragment {
+                samples: SampleReads::acquire(&[&source]).unwrap(),
+                writer: None,
+            }
+            .reserve()
+            .unwrap();
+            if fail_export {
+                for _ in 0..3 {
+                    assert!(!job.advance_with(exhaust, |_| unreachable!(), |_| false));
+                }
+            } else {
+                assert!(!job.advance_with(export, |_| Ok(Status::Unknown), |_| false));
+            }
+            assert_eq!(job.fence.status(), Status::Unknown);
+            assert!(job.fence.wait(Duration::ZERO).is_err());
+            assert!(source.begin_image_write(None).is_err());
+            assert!(!job.advance_with(|_| unreachable!(), |_| unreachable!(), |_| false));
+            assert!(source.begin_image_write(None).is_err());
+            assert!(job.advance_with(|_| unreachable!(), |_| unreachable!(), ready));
+            assert_eq!(job.fence.status(), Status::Unknown);
+            source.begin_image_write(None).unwrap().complete();
+        }
+    }
+
+    #[test]
+    fn failed_sample_admission_releases_the_prefix_and_never_poisons_sources() {
+        let d = fixture();
+        let a = Buffer::retirement_fixture(&d);
+        let b = Buffer::retirement_fixture(&d);
+        let write = b.begin_image_write(None).unwrap();
+        assert!(
+            matches!(SampleReads::acquire(&[&a,&b]),Err(e) if e.kind()==io::ErrorKind::WouldBlock)
+        );
+        a.begin_image_write(None).unwrap().complete();
+        write.complete();
+        let samples = SampleReads::acquire(&[&a, &b]).unwrap();
+        let leases = ImageUse::Fragment {
+            samples,
+            writer: None,
+        }
+        .reserve()
+        .unwrap();
+        assert!(b.begin_image_write(None).is_err());
+        // Same rollback path as a rejected DRM submit.
+        leases.release(true);
+        a.begin_image_write(None).unwrap().complete();
+        b.begin_image_write(None).unwrap().complete();
+        drop(b.begin_image_write(None).unwrap());
+        assert!(SampleReads::acquire(&[&a, &b]).is_err());
+        a.begin_image_write(None).unwrap().complete();
+    }
+
+    #[test]
     fn vertex_storage_and_color_publish_on_independent_job_retirement() {
         for result in [Status::Success, Status::Failed(libc::ECANCELED)] {
             let d = fixture();
@@ -1364,9 +1494,17 @@ pub(crate) mod faults {
         let d = fixture();
         let (service, rx) = manual_service(&d);
         let mut fences = vec![];
+        let source = Buffer::retirement_fixture_at(&d, 2);
         for _ in 0..MAX_PENDING {
             let mut job = pending(&d, vec![]);
             job._permit = Permit::take(&service.count).unwrap();
+            job.buffers.push(source.clone());
+            job.leases = ImageUse::Fragment {
+                samples: SampleReads::acquire(&[&source]).unwrap(),
+                writer: None,
+            }
+            .reserve()
+            .unwrap();
             fences.push(job.fence.clone());
             service.enqueue(job).unwrap();
         }
@@ -1378,7 +1516,10 @@ pub(crate) mod faults {
         assert!(Permit::take(&service.count).is_err());
         let mut jobs = service.quarantine.0.lock().unwrap();
         assert_eq!(jobs.len(), MAX_PENDING);
+        assert!(source.begin_image_write(None).is_err());
+        // No real submission occurred. Only a test may drop quarantined jobs.
         jobs.clear();
+        source.begin_image_write(None).unwrap().complete();
         assert_eq!(service.count.load(Ordering::Acquire), 0);
     }
 

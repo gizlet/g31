@@ -322,13 +322,17 @@ impl Mapping {
 impl Buffer {
     #[cfg(test)]
     pub(super) fn retirement_fixture(device: &Device) -> Self {
+        Self::retirement_fixture_at(device, 1)
+    }
+    #[cfg(test)]
+    pub(super) fn retirement_fixture_at(device: &Device, handle: u32) -> Self {
         Self(Arc::new(Storage {
             image: Arc::default(),
             device: device.0.clone(),
-            handle: 1,
-            generation: 1,
+            handle,
+            generation: handle.into(),
             size: 4096,
-            va: 32 << 20,
+            va: (32 << 20) + u64::from(handle - 1) * 4096,
             flags: NOEXEC,
             dma_buf: None,
             map: Mutex::new(None),

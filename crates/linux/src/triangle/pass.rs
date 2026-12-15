@@ -5,6 +5,8 @@
 pub(super) mod msaa;
 pub use msaa::ResolveRegion;
 mod probe;
+#[cfg(test)]
+mod snapshot_tests;
 mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
 use crate::{
@@ -22,6 +24,10 @@ pub struct ColorAttachment<'a> {
     pub bgra: bool,
 }
 
+/// Attachment loads use the pass owner's reservations. Callers keep each
+/// From/FromAt source stable through the last dependent GPU operation,
+/// including if a wait times out. They can already own a write reservation
+/// on the same image during an alias snapshot.
 #[derive(Clone, Copy, Debug)]
 pub enum ColorLoad<'a> {
     Clear([u8; 4]),
@@ -103,6 +109,14 @@ impl ColorAttachment<'_> {
             u32::from_le_bytes(format),
             sampler,
         )
+    }
+
+    // Includes the temporary copy of an aliased blit source. The owner
+    // can already hold the destination's exclusive lease during this read.
+    pub(super) fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
+        let mut view = self.sample_at(device, offset, Sampler::NEAREST)?;
+        view.attachment_load = true;
+        Ok(view)
     }
 }
 
@@ -249,6 +263,37 @@ impl Device {
         ))
     }
 
+    /// Copy a currently readable, single-sample texture to a new private
+    /// color plane before a partial upload. This is an external sample:
+    /// a timeout must not let another context overwrite the source.
+    pub fn snapshot_color(
+        &self,
+        src: ColorAttachment<'_>,
+        offset: u32,
+        dst: ColorAttachment<'_>,
+    ) -> io::Result<Fence> {
+        src.validate(self, offset)?;
+        dst.validate(self, 0)?;
+        if src.size != dst.size
+            || src.buffer.shares_image(dst.buffer)
+            || src.buffer.handle() == dst.buffer.handle()
+        {
+            return Err(invalid("texture snapshot needs a distinct matching plane"));
+        }
+        // Bridge descriptor construction to the batch's own read lease.
+        let _read = src.buffer.image_read()?;
+        let view = src.sample_at(self, offset, Sampler::NEAREST)?;
+        let copy = quad(
+            dst,
+            [0; 4],
+            copy_shader()?,
+            &[],
+            Some(&view),
+            RasterState::default(),
+        );
+        self.draw_raster_batch(&copy, dst.buffer, dst.bgra, None, &[])
+    }
+
     /// Submit a complete linear-color pass. The destination's dimensions
     /// and pitch are authoritative. D24S8 is initialized from DepthStencil
     /// on entry, and remains live through all operations in this pass.
@@ -366,7 +411,7 @@ impl Device {
                 {
                     return Err(invalid("invalid color load source or feedback"));
                 }
-                texture = src.sample_at(self, src_offset, Sampler::NEAREST)?;
+                texture = src.load_view(self, src_offset)?;
                 draws.extend(quad(
                     dst,
                     initial,
@@ -381,7 +426,7 @@ impl Device {
                 // The destination is read only by the snapshot pass, then
                 // written only by the final pass. Its last writer is an
                 // explicit predecessor of the sample, even across JM slots.
-                let previous = dst.sample_at(self, offset, Sampler::NEAREST)?;
+                let previous = dst.load_view(self, offset)?;
                 let (buffer, stride) = self.allocate_color(dst.size)?;
                 let scratch = ColorAttachment {
                     buffer: &buffer,
@@ -398,7 +443,7 @@ impl Device {
                     Some(&previous),
                     RasterState::default(),
                 );
-                texture = scratch.sample(self, Sampler::NEAREST)?;
+                texture = scratch.load_view(self, 0)?;
                 copied = self.draw_raster_batch(&seed, &buffer, false, None, inputs)?;
                 draws.extend(quad(
                     dst,

@@ -14,9 +14,21 @@ pub struct SampledImage {
     pub(super) buffer: Buffer,
     pub(super) source: Option<Buffer>,
     pub(super) info: TextureInfo,
+    // Pass-internal loads use an existing attachment reservation or an
+    // explicitly ordered private snapshot. They must not contend with
+    // their own writer. Never put a live lease in a cached descriptor.
+    pub(super) attachment_load: bool,
 }
 
 impl SampledImage {
+    pub(super) fn sampled_plane(&self) -> Option<&Buffer> {
+        if self.attachment_load || self.info.plane().is_none() {
+            None
+        } else {
+            self.source.as_ref()
+        }
+    }
+
     pub(super) fn validate(&self, device: &Device) -> io::Result<()> {
         if !self.buffer.transfer_data() || self.source.as_ref().is_some_and(|b| !b.transfer_data())
         {
@@ -526,6 +538,7 @@ impl Device {
             buffer,
             source: None,
             info,
+            attachment_load: false,
         })
     }
 
@@ -559,12 +572,15 @@ impl Device {
             buffer,
             source: Some(source),
             info,
+            attachment_load: image.attachment_load,
         })
     }
 
     /// Retain a linear color plane in this render file without mapping or
-    /// copying its contents. Callers must supply the producer fence on draw
-    /// and keep the image stable until the returned fence retires.
+    /// copying its contents. Supply the producer fence on draw. Sampling a
+    /// plane with an active local writer returns WouldBlock. The descriptor
+    /// stays idle between draws, with a read lease for each admitted JS0
+    /// job until its physical retirement.
     pub fn sample_linear(
         &self,
         bo: &Buffer,
@@ -622,6 +638,7 @@ impl Device {
             buffer,
             source: Some(local),
             info,
+            attachment_load: false,
         })
     }
     pub(super) fn depth_pair(
@@ -656,6 +673,7 @@ impl Device {
             buffer,
             source: Some(bo.clone()),
             info,
+            attachment_load: true,
         })
     }
 }

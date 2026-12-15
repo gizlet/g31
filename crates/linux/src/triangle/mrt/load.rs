@@ -65,7 +65,7 @@ impl Loads<'_> {
             let (program, image, mut raster) = if let Some(index) = slot {
                 (
                     program(index, true)?,
-                    snapshot.sample_at(self.device, offset, Sampler::NEAREST)?,
+                    snapshot.load_view(self.device, offset)?,
                     RasterState::default(),
                 )
             } else {
@@ -140,7 +140,7 @@ impl Pass<'_> {
                     };
                     loads.seeds.push(Seed {
                         program: program(slot, true)?,
-                        image: src.sample_at(d, at, Sampler::NEAREST)?,
+                        image: src.load_view(d, at)?,
                         raster: RasterState::default(),
                     });
                 }

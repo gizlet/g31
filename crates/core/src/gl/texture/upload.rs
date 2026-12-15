@@ -230,9 +230,6 @@ fn patch(
             let replacement = Plane::allocate(device, full)?;
             if size != full {
                 let src = existing.local(device)?;
-                // Preserve a stable source until the snapshot copy's
-                // JS0 completion, even if another context draws to it.
-                let _read = src.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
                 let target = g31_linux::ColorAttachment {
                     buffer: &replacement.buffer,
                     size: full,
@@ -246,13 +243,7 @@ fn patch(
                     bgra: src.bgra(),
                 };
                 device
-                    .render_pass(
-                        target,
-                        g31_linux::ColorLoad::FromAt(prior, src.offset),
-                        &[],
-                        None,
-                        &[],
-                    )
+                    .snapshot_color(prior, src.offset, target)
                     .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
                     .map_err(|_| INVALID_OPERATION)?;
             }

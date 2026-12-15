@@ -58,6 +58,15 @@ descriptors. The sampler object never overrides texture base and maximum
 levels. The legacy path resolves texture names during list replay and
 retains the unpacked image data from compilation.
 
+Before submitting geometry the [Linux batch](../crates/linux/src/triangle/batch.rs)
+reserves one shared read per distinct external sampled plane. Fragment
+jobs keep those reservations even after the application stops waiting.
+If the fence result is unknown, the [retirement queue](../crates/linux/src/submit.rs)
+waits for proof that the job has stopped before releasing the storage.
+Cached descriptors hold no read lock. Internal pass loads use their own
+ordering and attachment reservations to avoid reacquiring a writer's
+image as an external sampler.
+
 An R8 or RG8 base contributes zero for each missing color component.
 Formats without alpha supply one. The same rule applies to the captured
 border, leaving the shared sampler's query values unchanged. For an LOD
