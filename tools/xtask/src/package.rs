@@ -1,3 +1,4 @@
+mod notice;
 use crate::{
     build::{self, LIBS, file_hash},
     run,
@@ -6,8 +7,9 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -44,9 +46,10 @@ pub fn source_id() -> Result<String> {
         "registry",
     ] {
         let p = Path::new(name);
-        if name == "registry" && !p.exists() {
-            continue;
-        }
+        ensure!(
+            !p.is_symlink() && p.exists(),
+            "missing or symlinked source root {name}"
+        );
         for item in if p.is_dir() {
             files(p)?
         } else {
@@ -106,11 +109,15 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
     )?;
     let source = source_id()?;
     ensure!(stamp["source"] == source, "sources changed after build");
+    ensure!(
+        !staged.is_symlink() && !staged.join("built.json").is_symlink(),
+        "symlinked build inputs"
+    );
     let mut abi = vec![];
     for (name, soname, required) in LIBS {
         let src = staged.join(soname);
         ensure!(
-            stamp[soname] == file_hash(&src)?,
+            !src.is_symlink() && stamp[soname] == file_hash(&src)?,
             "stale build output {soname}"
         );
         let part = if name == "glx" { "weston" } else { "runtime" };
@@ -138,7 +145,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
     }
     let probe = staged.join("g31-probe");
     ensure!(
-        stamp["g31-probe"] == file_hash(&probe)?,
+        !probe.is_symlink() && stamp["g31-probe"] == file_hash(&probe)?,
         "stale board probe"
     );
     put(root, "fixtures/bin/g31-probe", fs::read(&probe)?)?;
@@ -160,11 +167,12 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         "runtime/share/vulkan/icd.d/g31_icd.json",
         fs::read("packaging/g31_icd.json")?,
     )?;
-    for part in ["runtime", "weston", "sdk", "fixtures"] {
+    let notice = notice::bundle(Path::new("."))?;
+    for part in ["runtime", "weston", "sdk", "fixtures", "symbols"] {
         put(
             root,
             &format!("{part}/share/doc/g31/NOTICE"),
-            fs::read("packaging/NOTICE")?,
+            notice.as_bytes(),
         )?;
     }
     for path in files(Path::new("abi/include"))? {
@@ -199,56 +207,163 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         .map(|(p, h)| format!("{h}  {}\n", p.display()))
         .collect::<String>();
     put(root, "SHA256SUMS", sums)?;
+    ensure!(source_id()? == source, "sources changed while packaging");
     Ok(())
 }
 pub fn package(staged: &Path, out: &Path) -> Result<()> {
-    // Never recursively delete an arbitrary output directory. Swap complete
-    // payloads only after all inputs and the stripped ABI have been checked.
     let parent = out.parent().context("invalid output")?;
     let tmp = parent.join(format!(".g31-stage-{}", std::process::id()));
     fs::create_dir(&tmp)?;
-    if let Err(e) = payload(staged, &tmp) {
-        fs::remove_dir_all(&tmp)?;
-        return Err(e);
+    let result = payload(staged, &tmp).and_then(|()| install(&tmp, out));
+    if result.is_err() && tmp.is_dir() {
+        fs::remove_dir_all(tmp)?;
     }
-    if out.exists() {
-        let old = parent.join(format!(".g31-old-{}", std::process::id()));
-        ensure!(
-            out.is_dir() && !out.is_symlink() && !old.exists(),
-            "invalid existing output"
-        );
-        ensure!(
-            matches_existing(out)?,
-            "refusing to replace unrecognized or modified package"
-        );
-        fs::rename(out, &old)?;
-        if let Err(e) = fs::rename(&tmp, out) {
-            fs::rename(old, out)?;
-            return Err(e.into());
-        }
-        fs::remove_dir_all(old)?;
-    } else {
+    result
+}
+
+fn install(tmp: &Path, out: &Path) -> Result<()> {
+    let old = tmp.with_file_name(format!(".g31-old-{}", std::process::id()));
+    ensure!(
+        !out.is_symlink() && !old.is_symlink() && !old.try_exists()?,
+        "invalid package destination"
+    );
+    if !out.try_exists()? {
         fs::rename(tmp, out)?;
+        return Ok(());
     }
+    ensure!(
+        matches_existing(out)?,
+        "refusing to replace unrecognized or modified package"
+    );
+    fs::rename(out, &old)?;
+    if let Err(e) = fs::rename(tmp, out) {
+        fs::rename(old, out)?;
+        return Err(e.into());
+    }
+    fs::remove_dir_all(old)?;
     Ok(())
 }
 
+// Even a valid SHA256SUMS alone does not authorize deleting unrelated data.
+// Require a complete, unmodified development package and its exact inventory.
 fn matches_existing(out: &Path) -> Result<bool> {
     let sums = out.join("SHA256SUMS");
-    if !sums.is_file() {
+    let manifest = out.join("graphics.json");
+    if !out.is_dir()
+        || out.is_symlink()
+        || !sums.is_file()
+        || !manifest.is_file()
+        || sums.is_symlink()
+        || manifest.is_symlink()
+    {
         return Ok(false);
     }
+    let doc: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    if doc["schema"] != 1 || doc["target"] != build::TARGET || doc["qualification"] != "development"
+    {
+        return Ok(false);
+    }
+    let inventory: BTreeMap<String, String> = serde_json::from_value(doc["files"].clone())?;
+    let mut actual = BTreeMap::new();
     let mut content = String::new();
-    for f in files(out)? {
-        if f != sums {
-            content.push_str(&format!(
-                "{}  {}\n",
-                file_hash(&f)?,
-                f.strip_prefix(out)?.display()
-            ));
+    for file in files(out)? {
+        if file == sums {
+            continue;
+        }
+        let relative = file
+            .strip_prefix(out)?
+            .to_str()
+            .context("non-UTF8 output")?;
+        let digest = file_hash(&file)?;
+        content.push_str(&format!("{digest}  {relative}\n"));
+        if file != manifest {
+            actual.insert(relative.to_owned(), digest);
         }
     }
-    Ok(content == fs::read_to_string(sums)?)
+    if content != fs::read_to_string(sums)? || inventory != actual {
+        return Ok(false);
+    }
+    let libraries = verify_archives(out, &inventory)?;
+    Ok(LIBS
+        .iter()
+        .all(|(_, soname, _)| libraries.contains_key(*soname)))
+}
+
+/// Verify both levels of the manifest using only the shipped tar archives.
+/// Optional loose copies in a local dist/ must describe exactly the same bytes.
+pub(super) fn verify_archives(
+    root: &Path,
+    expected: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut seen = BTreeSet::new();
+    let mut libraries = BTreeMap::new();
+    for part in ["runtime", "weston", "sdk", "fixtures", "symbols"] {
+        let name = format!("g31-{part}-aarch64.tar");
+        let path = root.join(&name);
+        ensure!(
+            !path.is_symlink() && path.is_file(),
+            "missing archive {name}"
+        );
+        ensure!(
+            expected.get(&name) == Some(&file_hash(&path)?),
+            "archive hash mismatch {name}"
+        );
+        seen.insert(name);
+        let loose = root.join(part);
+        if loose.try_exists()? || loose.is_symlink() {
+            ensure!(
+                loose.is_dir() && !loose.is_symlink(),
+                "invalid loose tree {part}"
+            );
+            for file in files(&loose)? {
+                let key = file
+                    .strip_prefix(root)?
+                    .to_str()
+                    .context("non-UTF8 payload")?;
+                ensure!(
+                    expected.get(key) == Some(&file_hash(&file)?),
+                    "loose payload mismatch {key}"
+                );
+            }
+        }
+        let mut tar = tar::Archive::new(fs::File::open(path)?);
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.into_owned();
+            let rel = path.to_str().context("non-UTF8 archive path")?;
+            ensure!(
+                entry.header().entry_type() == tar::EntryType::Regular
+                    && rel.split('/').all(|c| !matches!(c, "" | "." | ".."))
+                    && !rel.contains(['\\', '\r', '\n']),
+                "invalid archive member {rel}"
+            );
+            let key = format!("{part}/{rel}");
+            ensure!(seen.insert(key.clone()), "duplicate archive member {key}");
+            let digest = if matches!(part, "runtime" | "weston") && rel.starts_with("lib/") {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data)?;
+                let digest = build::digest(&data);
+                ensure!(
+                    libraries.insert(rel[4..].into(), data).is_none(),
+                    "duplicate DSO {rel}"
+                );
+                digest
+            } else {
+                let mut hash = Sha256::new();
+                std::io::copy(&mut entry, &mut hash)?;
+                format!("{:x}", hash.finalize())
+            };
+            ensure!(
+                expected.get(&key) == Some(&digest),
+                "archive member digest mismatch {key}"
+            );
+        }
+    }
+    ensure!(
+        seen.len() == expected.len(),
+        "manifest references missing members"
+    );
+    Ok(libraries)
 }
 
 pub fn probe_egl() -> Result<()> {

@@ -244,20 +244,11 @@ impl Candidate {
                 && hash(&doc.lock_sha256),
             "wrong manifest identity"
         );
-        for part in ["runtime", "weston", "sdk", "fixtures", "symbols"] {
-            ensure!(
-                doc.files.contains_key(&format!("g31-{part}-aarch64.tar")),
-                "missing archive {part}"
-            );
-        }
-        for (file, expected) in &doc.files {
-            let path = regular(root, file)
-                .with_context(|| format!("missing or invalid payload {file}"))?;
-            ensure!(
-                hash(expected) && build::file_hash(path)? == *expected,
-                "payload hash mismatch {file}"
-            );
-        }
+        let libraries = package::verify_archives(root, &doc.files)?;
+        ensure!(
+            libraries.len() == build::LIBS.len(),
+            "unexpected driver library set"
+        );
         for file in [
             "runtime/share/glvnd/egl_vendor.d/50_g31.json",
             "runtime/share/vulkan/icd.d/g31_icd.json",
@@ -275,7 +266,11 @@ impl Candidate {
                 .get(&relative)
                 .with_context(|| format!("unlisted {soname}"))?
                 .clone();
-            let actual = build::audit(&fs::read(root.join(relative))?, soname, symbols)?;
+            let elf = libraries
+                .get(soname)
+                .with_context(|| format!("missing {soname}"))?;
+            ensure!(build::digest(elf) == sha256, "wrong component {soname}");
+            let actual = build::audit(elf, soname, symbols)?;
             ensure!(doc.abi.contains(&actual), "ABI mismatch {soname}");
             abi.insert(
                 soname.to_owned(),
@@ -742,4 +737,174 @@ pub fn evaluate(manifest: &Path, runs: &Path) -> (u8, Value) {
         report.incomplete.push(format!("evidence: {e:#}"));
     }
     report.finish(&matrix, Some(&candidate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate() -> Candidate {
+        Candidate {
+            digest: build::digest(b"one generation"),
+            abi: BTreeMap::new(),
+            qualification: "development".into(),
+        }
+    }
+
+    #[test]
+    fn required_hardware_and_workloads_cannot_be_skipped() {
+        let matrix = Matrix::load().unwrap();
+        assert_eq!(matrix.tasks.len(), 210);
+        for board in ["r36s", "r36max2", "h700"] {
+            for case in [
+                "PATH-10-ES",
+                "PATH-10-GL",
+                "PATH-10-VK",
+                "GL-11",
+                "VK-04",
+                "BOOT-NEVER-ACCEPT",
+            ] {
+                assert_eq!(
+                    matrix.tasks.contains_key(&(board.into(), case.into())),
+                    case != "BOOT-NEVER-ACCEPT"
+                );
+            }
+        }
+        assert_ne!(
+            matrix.tasks[&("r36s".into(), "MC-1710-VANILLA".into())],
+            matrix.tasks[&("r36s".into(), "MC-1710-FORGE".into())]
+        );
+        assert!(!matrix.tasks.contains_key(&("h700".into(), "OTA-19".into())));
+        assert!(
+            matrix
+                .tasks
+                .contains_key(&("h700".into(), "HOST-ROLLBACK".into()))
+        );
+        assert!(!matrix.missing.is_empty());
+        let (code, report) = evaluate(Path::new("missing/graphics.json"), Path::new("missing"));
+        assert_eq!(code, 2);
+        assert_eq!(report["status"], "incomplete");
+    }
+
+    #[test]
+    fn measured_failure_wins_over_missing_while_unrelated_rows_are_rejected() {
+        let matrix = Matrix::load().unwrap();
+        let candidate = candidate();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("verdict-{}", std::process::id()));
+        let dir = root.join("raw/r36s");
+        fs::create_dir_all(&dir).unwrap();
+        let sha = build::digest(b"counter");
+        let probe = json!({
+            "board":"r36s","soc":"rk3326","host":"gizlet-os","native":[640,480],
+            "model":"test","revision":"V30","panel":"A","source":"hardware","gpu":"mali-g31",
+            "render_node":"/dev/dri/renderD128","kernel_sha256":sha,"dtb_sha256":sha,
+            "image_sha256":sha,"weston_sha256":sha,"runtime_id":"r1-1234abcd",
+            "manifest_sha256":candidate.digest,"plan_sha256":matrix.digest,"loaded":{}
+        });
+        let data = serde_json::to_vec(&probe).unwrap();
+        let probe_hash = build::digest(&data);
+        fs::write(dir.join("probe.json"), data).unwrap();
+        let capture = json!({
+            "board":"r36s","case":"BUF-01","mode":"gles32_kms","source":"hardware",
+            "result":"pass","probe_sha256":probe_hash,"manifest_sha256":candidate.digest,
+            "plan_sha256":matrix.digest,"checks":[{"name":"left","expected":1,"observed":2}]
+        });
+        let raw = serde_json::to_vec(&capture).unwrap();
+        let file = dir.join("BUF-01.json");
+        fs::write(&file, &raw).unwrap();
+        let row = json!({"board":"r36s","case":"BUF-01","mode":"gles32_kms","result":"pass","sha256":build::digest(&raw)});
+        let index = json!({"schema":1,"plan_sha256":matrix.digest,"manifest_sha256":candidate.digest,
+            "probes":[{"board":"r36s","sha256":probe_hash}],"records":[row,row]});
+        fs::write(root.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        fs::write(dir.join("orphan.json"), b"unclaimed").unwrap();
+        let verify = || {
+            let mut report = Report::default();
+            report.evidence(&root, &candidate, &matrix).unwrap();
+            report
+        };
+        let report = verify();
+        assert_eq!(report.failures, ["r36s/BUF-01"]);
+        assert!(report.incomplete.iter().any(|s| s.contains("duplicate")));
+        assert!(report.incomplete.iter().any(|s| s.contains("unclaimed")));
+        assert_eq!(report.finish(&matrix, Some(&candidate)).0, 1);
+        fs::write(&file, b"{}").unwrap();
+        let report = verify();
+        assert!(
+            report
+                .incomplete
+                .iter()
+                .any(|s| s.contains("digest mismatch"))
+        );
+        assert_eq!(report.finish(&matrix, Some(&candidate)).0, 2);
+        for (field, bad) in [
+            ("source", "qemu"),
+            ("source", "synthetic"),
+            ("case", "OBJ-02"),
+            ("mode", "minecraft_forge"),
+            ("manifest_sha256", "wrong"),
+            ("plan_sha256", "wrong"),
+            ("probe_sha256", "wrong"),
+        ] {
+            let mut forged = capture.clone();
+            forged[field] = json!(bad);
+            let forged: Capture = serde_json::from_value(forged).unwrap();
+            let row: Record = serde_json::from_value(row.clone()).unwrap();
+            assert!(
+                forged
+                    .check(&row, &probe_hash, &candidate, &matrix)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn game_requires_correct_runtime_complete_world_and_two_correlated_frames() {
+        let mut matrix = Matrix::load().unwrap();
+        let digest = build::digest(b"test workload");
+        matrix
+            .plan
+            .workloads
+            .insert("minecraft_vanilla".into(), digest.clone());
+        let candidate = candidate();
+        let row = Record {
+            board: "r36s".into(),
+            case: "MC-1710-VANILLA".into(),
+            mode: "minecraft_vanilla".into(),
+            result: Outcome::Pass,
+            sha256: digest.clone(),
+        };
+        let capture = json!({
+            "board":row.board,"case":row.case,"mode":row.mode,"result":"pass",
+            "manifest_sha256":candidate.digest,"plan_sha256":matrix.digest,"probe_sha256":digest,
+            "source":"hardware","checks":[{"name":"errors","observed":0,"expected":0}],
+            "frames":[
+                {"frame_id":1,"submit_id":11,"input_ns":1,"flip_ns":4,"readback_sha256":digest},
+                {"frame_id":2,"submit_id":12,"input_ns":2,"flip_ns":5,"readback_sha256":digest}
+            ],
+            "game":{"version":"1.7.10","java":17,"workload_sha256":digest,"mods_sha256":null,"stages":matrix.plan.game.stages}
+        });
+        let validate = |value| {
+            serde_json::from_value::<Capture>(value)
+                .unwrap()
+                .check(&row, &digest, &candidate, &matrix)
+        };
+        assert!(matches!(validate(capture.clone()), Ok(Outcome::Pass)));
+        for (pointer, bad) in [
+            ("/game/java", json!(8)),
+            ("/game/stages", json!(["menu"])),
+            ("/frames/1/submit_id", json!(11)),
+            ("/frames", json!([])),
+            ("/game/mods_sha256", json!(digest)),
+        ] {
+            let mut invalid = capture.clone();
+            *invalid
+                .pointer_mut(pointer)
+                .unwrap_or_else(|| unreachable!()) = bad;
+            assert!(validate(invalid).is_err());
+        }
+    }
 }
