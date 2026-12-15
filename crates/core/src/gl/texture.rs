@@ -76,6 +76,15 @@ enum Source {
     External(Arc<Image>),
     Rendered(Plane),
 }
+impl Source {
+    fn buffer(&self) -> Option<&g31_linux::Buffer> {
+        match self {
+            Self::Rendered(p) => Some(&p.buffer),
+            Self::External(img) => Some(&img.planes[0].buffer),
+            Self::Owned(_) => None,
+        }
+    }
+}
 struct Level {
     size: [u32; 2],
     source: Source,
@@ -110,11 +119,12 @@ impl Sample {
     pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
         // The same level can be recorded before another context fails
         // to finish writing it. Recheck even on a descriptor cache hit.
-        let pin = match &self.level.source {
-            Source::Rendered(p) => Some(p.buffer.image_read()?),
-            Source::External(img) => Some(img.planes[0].buffer.image_read()?),
-            Source::Owned(_) => None,
-        };
+        let pin = self
+            .level
+            .source
+            .buffer()
+            .map(|b| b.image_read())
+            .transpose()?;
         Ok(Prepared {
             image: self.descriptor(device)?,
             _read: pin,
@@ -289,7 +299,7 @@ impl Texture {
     }
     fn snapshot(&mut self) -> Result<Sample> {
         let base = self.level.as_ref().ok_or(INVALID_OPERATION)?;
-        if base.size.contains(&0) {
+        if base.size.contains(&0) || base.source.buffer().is_some_and(|b| b.image_failed()) {
             return Err(INVALID_OPERATION);
         }
         let mut n = levels_for(base.size).min(self.params.max_level as usize + 1);
@@ -773,6 +783,9 @@ unsafe extern "C" fn sub(
                 let replacement = Plane::allocate(device, full)?;
                 if size != full {
                     let src = existing.local(device)?;
+                    // Preserve a stable source until the snapshot copy's
+                    // JS0 completion, even if another context draws to it.
+                    let _read = src.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
                     let target = g31_linux::ColorAttachment {
                         buffer: &replacement.buffer,
                         size: full,

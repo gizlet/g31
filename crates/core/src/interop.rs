@@ -98,7 +98,9 @@ static FENCES: LazyLock<Registry<Fence>> = LazyLock::new(Registry::new);
 static LINEAR: LazyLock<Registry<Linear>> = LazyLock::new(Registry::new);
 
 pub fn image(key: Handle) -> Option<Arc<Image>> {
-    IMAGES.get(key)
+    IMAGES
+        .get(key)
+        .filter(|image| !image.planes.iter().any(|p| p.buffer.image_failed()))
 }
 
 unsafe extern "C" fn render_fd(device: Handle) -> i32 {

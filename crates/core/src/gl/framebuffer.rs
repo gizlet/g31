@@ -96,6 +96,9 @@ impl Plane {
         })
     }
     pub fn local(&self, device: &Device) -> Result<Self> {
+        if self.buffer.image_failed() {
+            return Err(INVALID_OPERATION);
+        }
         let mut plane = self.clone();
         if device.id() != plane.buffer.file_id() {
             let fd = plane.buffer.export().map_err(|_| INVALID_OPERATION)?;
@@ -377,6 +380,9 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         {
             return Err(INVALID_VALUE);
         }
+        // Exclude a shared writer for the entire readback, including
+        // gaps between the individually synchronized row transfers.
+        let _read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
         let row_len = w as usize * 4;
         let mut row = Vec::new();
         row.try_reserve_exact(row_len).map_err(|_| OUT_OF_MEMORY)?;

@@ -117,7 +117,9 @@ unsafe extern "C" fn destroy(bo: Handle) {
 }
 unsafe extern "C" fn handle(bo: Handle) -> u32 {
     // SAFETY: a valid BO is borrowed for the lifetime of the query.
-    unsafe { bo.cast::<Buffer>().as_ref() }.map_or(0, Buffer::handle)
+    unsafe { bo.cast::<Buffer>().as_ref() }
+        .filter(|b| !b.image_failed())
+        .map_or(0, Buffer::handle)
 }
 unsafe extern "C" fn export(bo: Handle) -> i32 {
     // SAFETY: a valid BO is borrowed and the exported fd is handed to the caller.
