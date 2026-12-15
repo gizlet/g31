@@ -1,6 +1,7 @@
 //! Several immutable program and uniform snapshots share one render pass.
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
+use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
 use super::vertices::{External, Stream};
 use super::{
@@ -32,11 +33,12 @@ struct Plan<'a> {
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
     stream: Option<Stream>,
+    mrt: Option<&'a mrt::Batch<'a>>,
 }
 
 struct Packet {
     draws: Vec<[u8; GEOMETRY_BYTES]>,
-    fragment: [u8; CLEAR_BYTES + 64],
+    fragment: [u8; g31_bifrost::MAX_CLEAR_BYTES],
 }
 
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
@@ -119,10 +121,19 @@ impl<'a> Plan<'a> {
             states,
             depth: None,
             stream: None,
+            mrt: None,
         })
     }
 
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
+        if let Some(mrt) = self.mrt
+            && (self.stream.is_some()
+                || !(1..=8).contains(&mrt.frame.count)
+                || mrt.routes.len() != self.draws.len()
+                || mrt.frame.extent != self.draws[0].triangle.size)
+        {
+            return Err(invalid("invalid MRT geometry contract"));
+        }
         if self.stream.is_some_and(|s| !s.covers(self.draws.len())) {
             return Err(invalid(
                 "direct vertex count does not cover all draw records",
@@ -139,7 +150,7 @@ impl<'a> Plan<'a> {
         draws
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
-        let mut fragment = [0; CLEAR_BYTES + 64];
+        let mut fragment = [0; g31_bifrost::MAX_CLEAR_BYTES];
         for (i, item) in self.draws.iter().enumerate() {
             let state = self.states[i];
             let program = item.program;
@@ -187,13 +198,39 @@ impl<'a> Plan<'a> {
                     .bind_smooth_streams(geometry, program.interpolator_count())
                     .map_err(io::Error::other)?;
             }
-            state
-                .apply(
-                    &mut instance.geometry,
-                    item.triangle.size,
-                    self.depth.is_some(),
-                )
-                .map_err(io::Error::other)?;
+            if let Some(mrt) = self.mrt {
+                let outputs = program.output_mask();
+                let routes = &mrt.routes[i];
+                if (u16::from(outputs) >> mrt.frame.count) != 0
+                    || routes.iter().enumerate().any(|(slot, color)| {
+                        color.is_some()
+                            && (mrt.frame.slots[slot].is_none() || outputs & (1 << slot) == 0)
+                    })
+                {
+                    return Err(invalid(
+                        "uncovered shader output or unattached blend descriptor",
+                    ));
+                }
+                state
+                    .apply_mrt(
+                        &mut instance.geometry,
+                        item.triangle.size,
+                        self.depth.is_some(),
+                        &routes[..mrt.frame.count],
+                    )
+                    .map_err(io::Error::other)?;
+            } else {
+                if program.output_mask() & !1 != 0 {
+                    return Err(invalid("multiple shader outputs require MRT routing"));
+                }
+                state
+                    .apply(
+                        &mut instance.geometry,
+                        item.triangle.size,
+                        self.depth.is_some(),
+                    )
+                    .map_err(io::Error::other)?;
+            }
             if let Some(fetch) = self.stream.and_then(|s| s.fetch(i)) {
                 fetch.encode(&mut instance.geometry);
             }
@@ -233,16 +270,13 @@ impl<'a> Plan<'a> {
                 instance.geometry[520..524].copy_from_slice(&count.to_le_bytes());
             }
             if i == 0 {
-                if let Some(depth) = self.depth {
-                    depth.frame(
-                        item.triangle,
-                        self.order,
-                        self.mode,
-                        addresses,
-                        &mut fragment,
-                    )?;
+                let part = &mut fragment[..self.fragment_bytes()];
+                if let Some(mrt) = self.mrt {
+                    mrt.frame.encode(addresses, self.depth, self.mode, part)?;
+                } else if let Some(depth) = self.depth {
+                    depth.frame(item.triangle, self.order, self.mode, addresses, part)?;
                 } else {
-                    fragment[..CLEAR_BYTES].copy_from_slice(&instance.fragment);
+                    part.copy_from_slice(&instance.fragment);
                 }
             }
             draws.push(instance.geometry);
@@ -264,6 +298,11 @@ impl<'a> Plan<'a> {
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
         for (i, geometry) in image.draws.iter().enumerate() {
+            if let Some(mrt) = self.mrt {
+                self.states[i]
+                    .validate_mrt(geometry, &mrt.routes[i][..mrt.frame.count])
+                    .map_err(io::Error::other)?;
+            }
             self.states[i]
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
@@ -285,10 +324,12 @@ impl<'a> Plan<'a> {
             self.output_bytes,
             self.depth,
             self.mode,
+            self.mrt.map(|m| &m.frame),
         )
     }
     fn fragment_bytes(&self) -> usize {
-        CLEAR_BYTES + if self.depth.is_some() { 64 } else { 0 }
+        CLEAR_BYTES
+            + 64 * (usize::from(self.depth.is_some()) + self.mrt.map_or(0, |m| m.frame.count - 1))
     }
 }
 
@@ -357,7 +398,17 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<super::Submitted> {
-        self.submit_raster_at(draws, dst, 0, bgra, depth, inputs, None, SampleMode::Single)
+        self.submit_raster_at(
+            draws,
+            dst,
+            0,
+            bgra,
+            depth,
+            inputs,
+            None,
+            SampleMode::Single,
+            None,
+        )
     }
 
     #[allow(
@@ -374,6 +425,7 @@ impl Device {
         inputs: &[&Fence],
         external: Option<External<'_>>,
         mode: SampleMode,
+        mrt: Option<&mrt::Batch<'_>>,
     ) -> io::Result<super::Submitted> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid render pass size"));
@@ -388,6 +440,7 @@ impl Device {
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
         plan.mode = mode;
+        plan.mrt = mrt;
         plan.stream = external
             .as_ref()
             .and_then(|p| p.input.map(|(_, stream)| stream));
@@ -467,7 +520,7 @@ impl Device {
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
         code.write(0, &plan.code)?;
         let mut all = Vec::new();
-        all.try_reserve_exact(textures.len() + 6)
+        all.try_reserve_exact(textures.len() + 6 + plan.mrt.map_or(0, |m| m.extra.len()))
             .map_err(io::Error::other)?;
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
@@ -487,6 +540,9 @@ impl Device {
             self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, pin)?
         };
         all.extend([&fragment, dst]);
+        if let Some(mrt) = plan.mrt {
+            all.extend_from_slice(&mrt.extra);
+        }
         all.extend(depth);
         let usage = external
             .as_mut()
@@ -603,6 +659,7 @@ fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u
 mod tests {
     use super::*;
     mod msaa;
+    mod outputs;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;
     const BASE: Addresses = Addresses {

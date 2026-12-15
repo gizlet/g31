@@ -4,6 +4,7 @@ pub(super) mod batch;
 mod clip;
 pub(super) mod input;
 mod mixed;
+pub(super) mod mrt;
 pub(super) mod pass;
 pub(super) mod raster;
 mod sampled;
@@ -54,6 +55,7 @@ fn graph(
         output_bytes,
         None,
         SampleMode::Single,
+        None,
     )
 }
 
@@ -113,6 +115,10 @@ fn vertex_layout(
     Ok((table as u64, data as u64, count as u64))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Validate both job chains and all render target metadata"
+)]
 fn batch_graph(
     [geom, frag, code, heap, dst]: [Mapping; 5],
     records: &[Record<'_>],
@@ -121,6 +127,7 @@ fn batch_graph(
     output_bytes: u64,
     depth: Option<raster::DepthInfo>,
     mode: SampleMode,
+    mrt: Option<&mrt::Frame>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -135,7 +142,11 @@ fn batch_graph(
     let c = space.insert(code).map_err(io::Error::other)?;
     let d = space.insert(heap).map_err(io::Error::other)?;
     let e = space.insert(dst).map_err(io::Error::other)?;
-    let extra = if depth.is_some() { 64 } else { 0 };
+    let count = mrt.map_or(1, |frame| frame.count);
+    if !(1..=8).contains(&count) {
+        return Err(invalid("invalid MRT slot count"));
+    }
+    let extra = 64 * (usize::from(depth.is_some()) + count - 1);
     if f.len() != CLEAR_BYTES + extra {
         return Err(invalid("unexpected attachment image length"));
     }
@@ -147,7 +158,8 @@ fn batch_graph(
     let fragment = pixel(0, 64);
     let fb = pixel(64, 192 + extra as u64);
     let mut second = Chain::new(fragment);
-    if ptr(f, 40) & 63 != (if depth.is_some() { 3 } else { 1 }) {
+    let tag = 1 | (u64::from(depth.is_some()) << 1) | (((count - 1) as u64) << 2);
+    if ptr(f, 40) & 63 != tag {
         return Err(invalid("invalid FBD tag"));
     }
     second.reference(fragment, fb, ptr(f, 40) & !63);
@@ -155,42 +167,58 @@ fn batch_graph(
     second.reference(fb, context, ptr(f, 120));
     let width = u64::from(u16::from_le_bytes([f[96], f[97]])) + 1;
     let height = u64::from(u16::from_le_bytes([f[98], f[99]])) + 1;
-    let pitch = ptr(f, 232 + extra) & 0xffff_ffff;
-    // Independently check JS0 writeback mode and sample locations. Frame
-    // stride always describes one layer, even when the BO must hold four.
-    let samples = mode.samples();
-    let writeback = match mode {
-        SampleMode::Single => 0,
-        SampleMode::Layered4 => 3,
-        SampleMode::Resolve4 => 1,
+    let writes = |bo| {
+        bo == e
+            || mrt.is_some_and(|frame| frame.slots.iter().flatten().any(|p| p.mapping.bo() == bo))
     };
+    let samples = mode.samples();
     let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
-    if word(108) & 0x0038_003f != (samples as u32).ilog2() | samples.pattern() << 3
-        || word(192 + extra) != 1 << 26
-        || word(196 + extra) & 0xffff != (writeback << 12) | 0x8299
-        || f[256 + extra..] != samples.locations()
-    {
-        return Err(invalid("inconsistent sample pattern or color writeback"));
+    if let Some(frame) = mrt {
+        frame.reference(
+            &mut space,
+            &mut second,
+            fb,
+            [geom, frag, code, heap, dst],
+            depth,
+            mode,
+            f,
+        )?;
+    } else {
+        let pitch = ptr(f, 232 + extra) & 0xffff_ffff;
+        // Independently check JS0 writeback mode and sample locations. Frame
+        // stride always describes one layer, even when the BO must hold four.
+        let writeback = match mode {
+            SampleMode::Single => 0,
+            SampleMode::Layered4 => 3,
+            SampleMode::Resolve4 => 1,
+        };
+        if word(108) & 0x0038_003f != (samples as u32).ilog2() | samples.pattern() << 3
+            || word(192 + extra) != 1 << 26
+            || word(196 + extra) & 0xffff != (writeback << 12) | 0x8299
+            || f[256 + extra..] != samples.locations()
+        {
+            return Err(invalid("inconsistent sample pattern or color writeback"));
+        }
+        if !output_offset.is_multiple_of(64)
+            || !pitch.is_multiple_of(64)
+            || pitch < width * 4
+            || pitch * height != output_bytes
+            || ptr(f, 232 + extra) >> 32 != output_bytes
+        {
+            return Err(invalid("mismatched linear attachment pitch or byte span"));
+        }
+        second.reference(
+            fb,
+            Address::new(
+                e,
+                u64::from(output_offset),
+                output_bytes * u64::from(mode.color_planes()),
+            ),
+            ptr(f, 224 + extra),
+        );
     }
-    if !output_offset.is_multiple_of(64)
-        || !pitch.is_multiple_of(64)
-        || pitch < width * 4
-        || pitch * height != output_bytes
-        || ptr(f, 232 + extra) >> 32 != output_bytes
-    {
-        return Err(invalid("mismatched linear attachment pitch or byte span"));
-    }
-    second.reference(
-        fb,
-        Address::new(
-            e,
-            u64::from(output_offset),
-            output_bytes * u64::from(mode.color_planes()),
-        ),
-        ptr(f, 224 + extra),
-    );
     if let Some(z) = depth {
-        if [a, b, c, d, e].contains(&z.mapping.bo()) {
+        if [a, b, c, d].contains(&z.mapping.bo()) || writes(z.mapping.bo()) {
             return Err(invalid("aliased depth attachment"));
         }
         let bo = space.insert(z.mapping).map_err(io::Error::other)?;
@@ -269,7 +297,9 @@ fn batch_graph(
         };
         let table_range = geo(table as u64, 16 * (streams + 2) as u64);
         let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.fetch {
-            if [a, b, c, d, e].contains(&fetch.mapping.bo())
+            if [a, b, c, d].contains(&fetch.mapping.bo())
+                || writes(fetch.mapping.bo())
+                || mrt.is_some()
                 || depth.is_some()
                 || record.texture.is_some()
             {
@@ -298,13 +328,22 @@ fn batch_graph(
         }
         let vertex = geo(0, 192);
         let tiler = geo(192, 256);
-        let draw = geo(512, 80);
-        let storage = geo(640, 32);
+        let draw = geo(512, 64 + 16 * count as u64);
+        let storage = geo(
+            if mrt.is_some() {
+                triangle::MRT_TLS as u64
+            } else {
+                640
+            },
+            32,
+        );
         let positions = geo(1024, 48);
         if program.is_some_and(|p| p.sampler().is_some()) {
             let info = record.texture.ok_or(invalid("missing sampled texture"))?;
             let m = info.mapping;
-            if [a, b, c, d, e].contains(&m.bo()) || depth.is_some_and(|z| z.mapping.bo() == m.bo())
+            if [a, b, c, d].contains(&m.bo())
+                || writes(m.bo())
+                || depth.is_some_and(|z| z.mapping.bo() == m.bo())
             {
                 return Err(invalid("invalid texture binding"));
             }
@@ -323,7 +362,8 @@ fn batch_graph(
             let bytes = info.descriptor()?;
             let source = if let Some(mapping) = info.separate_storage() {
                 let source = mapping.bo();
-                if [a, b, c, d, e, bo].contains(&source)
+                if [a, b, c, d, bo].contains(&source)
+                    || writes(source)
                     || depth.is_some_and(|z| z.mapping.bo() == source)
                 {
                     return Err(invalid("texture feedback or aliased output"));

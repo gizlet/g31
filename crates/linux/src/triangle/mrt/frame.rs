@@ -1,0 +1,199 @@
+//! The framebuffer metadata is shared by all draws in one chain. A hole
+//! consumes a hardware location, with no color BO or writeback address.
+use super::*;
+use crate::triangle::{Addresses, Mapping, ptr, raster::DepthInfo};
+use g31_bifrost::{
+    Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState,
+    triangle::CONTEXT,
+};
+use g31_execution::{Address, AddressSpace, Chain};
+
+#[derive(Clone, Copy)]
+pub(in crate::triangle) struct Plane {
+    pub mapping: Mapping,
+    pub offset: u32,
+    pub stride: u32,
+    pub bgra: bool,
+    pub clear: [u8; 4],
+}
+#[derive(Clone, Copy)]
+pub(in crate::triangle) struct Frame {
+    pub extent: [u32; 2],
+    pub slots: [Option<Plane>; 8],
+    pub count: usize,
+}
+pub(in crate::triangle) type Routes = [Option<ColorState>; 8];
+
+pub(in crate::triangle) struct Batch<'a> {
+    pub frame: Frame,
+    pub routes: Vec<Routes>,
+    pub extra: Vec<&'a Buffer>,
+}
+
+impl Plane {
+    fn span(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
+        let bytes = u64::from(footprint(size, self.stride)?) * u64::from(mode.color_planes());
+        if !self.offset.is_multiple_of(64) || u64::from(self.offset) + bytes > self.mapping.size {
+            return Err(invalid("color slot exceeds its BO"));
+        }
+        Ok(bytes)
+    }
+    fn target(self, size: [u32; 2], mode: SampleMode) -> io::Result<Target> {
+        let gpu = self
+            .mapping
+            .gpu_va
+            .checked_add(u64::from(self.offset))
+            .ok_or(invalid("MRT address overflow"))?;
+        Ok(Target {
+            surface: Surface {
+                gpu,
+                bytes: self.span(size, mode)?,
+                layout: Layout::Linear { pitch: self.stride },
+            },
+            clear: if self.bgra {
+                Color::Bgra8(self.clear)
+            } else {
+                Color::Rgba8(self.clear)
+            },
+            resolve: false,
+        })
+    }
+}
+
+impl Frame {
+    pub fn active(&self) -> u8 {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, v)| mask | (u8::from(v.is_some()) << i))
+    }
+    pub fn routes(&self, writes: u8, masks: [u8; 8], blend: [BlendMode; 8]) -> Routes {
+        let enabled = self.active() & writes;
+        std::array::from_fn(|i| {
+            (enabled & (1 << i) != 0 && masks[i] != 0).then_some(ColorState {
+                blend: blend[i],
+                mask: masks[i],
+            })
+        })
+    }
+
+    pub fn encode(
+        &self,
+        a: Addresses,
+        depth: Option<DepthInfo>,
+        mode: SampleMode,
+        out: &mut [u8],
+    ) -> io::Result<()> {
+        if !(1..=8).contains(&self.count)
+            || self.slots[self.count..].iter().any(Option::is_some)
+            || mode.resolve()
+        {
+            return Err(invalid("invalid MRT slot count or sample mode"));
+        }
+        let mut colors = [None; 8];
+        for (i, slot) in self.slots.iter().copied().enumerate() {
+            if let Some(plane) = slot {
+                colors[i] = Some(plane.target(self.extent, mode)?);
+            }
+        }
+        if colors
+            .iter()
+            .flatten()
+            .next()
+            .is_none_or(|target| target.surface.gpu != a.target)
+        {
+            return Err(invalid("MRT primary attachment mismatch"));
+        }
+        let zs = depth.map(|z| {
+            (
+                Surface {
+                    gpu: z.mapping.gpu_va,
+                    bytes: z.mapping.size,
+                    layout: Layout::Linear { pitch: z.stride },
+                },
+                Depth::D24S8(z.depth, z.stencil),
+            )
+        });
+        let tiler = a
+            .geometry
+            .checked_add(CONTEXT as u64)
+            .ok_or(invalid("MRT tiler address overflow"))?;
+        let n = MrtPass {
+            extent: self.extent,
+            samples: mode.samples(),
+            colors: &colors[..self.count],
+            depth: zs,
+        }
+        .encode_for_tiler(a.fragment, tiler, out)
+        .map_err(io::Error::other)?;
+        if n != out.len() {
+            return Err(invalid("incorrect MRT fragment job size"));
+        }
+        Ok(())
+    }
+
+    // Check the entire descriptor image (including disabled slots and tile
+    // locations), then independently add every live sample span to JS0.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Verify FBD bytes against both mapping identities and the attachment contract"
+    )]
+    pub fn reference(
+        &self,
+        space: &mut AddressSpace,
+        chain: &mut Chain,
+        fb: Address,
+        mappings: [Mapping; 5],
+        depth: Option<DepthInfo>,
+        mode: SampleMode,
+        image: &[u8],
+    ) -> io::Result<()> {
+        let [geom, frag, code, heap, dst] = mappings;
+        let mut slots = self.slots.iter().flatten();
+        let primary = slots.next().ok_or(invalid("empty MRT frame"))?;
+        if primary.mapping != dst || image.len() > MAX_CLEAR_BYTES {
+            return Err(invalid("invalid MRT primary BO"));
+        }
+        let mut expected = [0; MAX_CLEAR_BYTES];
+        let a = Addresses {
+            geometry: geom.gpu_va,
+            fragment: frag.gpu_va,
+            heap: heap.gpu_va,
+            code: code.gpu_va,
+            target: dst
+                .gpu_va
+                .checked_add(u64::from(primary.offset))
+                .ok_or(invalid("invalid MRT suballocation"))?,
+        };
+        self.encode(a, depth, mode, &mut expected[..image.len()])?;
+        if image != &expected[..image.len()] {
+            return Err(invalid("inconsistent MRT descriptor"));
+        }
+        let start = 224 + 64 * usize::from(depth.is_some());
+        for (i, slot) in self.slots.iter().copied().enumerate() {
+            if let Some(plane) = slot {
+                let m = plane.mapping;
+                if [geom, frag, code, heap]
+                    .iter()
+                    .any(|b| b.handle == m.handle)
+                    || self.slots[..i].iter().flatten().any(|b| {
+                        b.mapping.handle == m.handle || b.mapping.reservation == m.reservation
+                    })
+                    || depth.is_some_and(|z| {
+                        z.mapping.handle == m.handle || z.mapping.reservation == m.reservation
+                    })
+                {
+                    return Err(invalid("overlapping MRT resources"));
+                }
+                let key = space.insert(m).map_err(io::Error::other)?;
+                let span = plane.span(self.extent, mode)?;
+                chain.reference(
+                    fb,
+                    Address::new(key, u64::from(plane.offset), span),
+                    ptr(image, start + 64 * i),
+                );
+            }
+        }
+        Ok(())
+    }
+}

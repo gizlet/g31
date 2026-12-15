@@ -1,0 +1,404 @@
+//! Validate the full stream before taking a snapshot. Each split is an
+//! operation boundary and preserves every live color and depth sample.
+use super::*;
+use frame::Plane;
+
+#[derive(Clone, Copy)]
+struct Budget {
+    active: u8,
+    depth: bool,
+    first: usize,
+    next: usize,
+}
+const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 * 9 + 8));
+
+fn written(masks: [u8; 8]) -> u8 {
+    masks
+        .into_iter()
+        .enumerate()
+        .fold(0, |bits, (i, m)| bits | (u8::from(m != 0) << i))
+}
+
+impl Budget {
+    fn draws(self, op: &MrtOp<'_>) -> io::Result<usize> {
+        let masks = match op {
+            MrtOp::Draw { masks, .. } | MrtOp::Clear { masks, .. } => *masks,
+        };
+        if masks.iter().any(|m| *m > 15) {
+            return Err(invalid("invalid indexed color mask"));
+        }
+        match op {
+            MrtOp::Draw { draw, .. } => {
+                if !self.depth && (draw.state.depth.is_some() || draw.state.stencil.is_some()) {
+                    return Err(invalid("MRT draw requires depth/stencil storage"));
+                }
+                Ok(1)
+            }
+            MrtOp::Clear { clear, .. } => {
+                clear.state(self.depth)?;
+                let zs = clear.depth.is_some() || clear.stencil.is_some();
+                let writes = (written(masks) & self.active).count_ones() as usize;
+                Ok(2 * writes.max(usize::from(zs)))
+            }
+        }
+    }
+    fn run<F>(
+        self,
+        mut ops: &[MrtOp<'_>],
+        inputs: &[&F],
+        mut wait: impl FnMut(&F) -> io::Result<()>,
+        mut send: impl FnMut(&[MrtOp<'_>], bool, usize, &[&F]) -> io::Result<F>,
+    ) -> io::Result<F> {
+        let mut prior = None;
+        loop {
+            let mut draws = if prior.is_some() {
+                self.next
+            } else {
+                self.first
+            };
+            let mut end = 0;
+            for op in ops {
+                let cost = self.draws(op)?;
+                if draws + cost > MAX_BATCH_DRAWS {
+                    break;
+                }
+                draws += cost;
+                end += 1;
+                // Keep temporary uniforms bounded even on colorless clears.
+                if end == MAX_BATCH_DRAWS {
+                    break;
+                }
+            }
+            if end == 0 && !ops.is_empty() {
+                return Err(invalid("insufficient MRT batch space"));
+            }
+            let (batch, tail) = ops.split_at(end);
+            let ready = if let Some(previous) = &prior {
+                wait(previous)?;
+                send(batch, true, draws, &[previous])?
+            } else {
+                send(batch, false, draws, inputs)?
+            };
+            if tail.is_empty() {
+                return Ok(ready);
+            }
+            prior = Some(ready);
+            ops = tail;
+        }
+    }
+}
+
+pub(super) struct Pass<'a> {
+    pub colors: &'a [Option<MrtColor<'a>>],
+    pub primary: MrtColor<'a>,
+    pub depth: Option<DepthStencil<'a>>,
+    pub mode: SampleMode,
+    pub frame: Frame,
+    budget: Budget,
+}
+fn check(
+    device: &Device,
+    target: ColorAttachment<'_>,
+    at: u64,
+    mode: SampleMode,
+) -> io::Result<u32> {
+    let offset = u32::try_from(at).map_err(io::Error::other)?;
+    target.validate(device, offset)?;
+    let bytes = footprint(target.size, target.stride)?
+        .checked_mul(mode.color_planes())
+        .ok_or(invalid("MRT plane exceeds the GPU address space"))?;
+    if !target.buffer.transfer_data() || at + u64::from(bytes) > target.buffer.size() {
+        return Err(invalid("invalid MRT storage"));
+    }
+    Ok(offset)
+}
+
+impl<'a> Pass<'a> {
+    fn new(
+        device: &Device,
+        colors: &'a [Option<MrtColor<'a>>],
+        depth: Option<DepthStencil<'a>>,
+        restore: bool,
+        samples: u32,
+        ops: &[MrtOp<'_>],
+    ) -> io::Result<Self> {
+        if colors.len() > 8 || restore && depth.is_none() {
+            return Err(invalid("invalid MRT restore or slot count"));
+        }
+        let mode = match samples {
+            0 => SampleMode::Single,
+            4 => SampleMode::Layered4,
+            _ => return Err(invalid("unsupported MRT sample count")),
+        };
+        let n = mode.color_planes() as usize;
+        let primary = colors
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .ok_or(invalid("MRT requires a color attachment"))?;
+        let size = primary.target.size;
+        let mut frame = Frame {
+            extent: size,
+            count: colors.len(),
+            slots: [None; 8],
+        };
+        let feedback = |bo: &Buffer| {
+            colors
+                .iter()
+                .flatten()
+                .any(|c| c.target.buffer.handle() == bo.handle())
+                || depth.is_some_and(|z| z.buffer.handle() == bo.handle())
+        };
+        let mut seeds = n * usize::from(restore);
+        for (i, slot) in colors.iter().copied().enumerate() {
+            let Some(MrtColor {
+                target,
+                offset,
+                load,
+            }) = slot
+            else {
+                continue;
+            };
+            let offset = check(device, target, offset, mode)?;
+            let handle = target.buffer.handle();
+            if target.size != size
+                || colors[..i]
+                    .iter()
+                    .flatten()
+                    .any(|s| s.target.buffer.handle() == handle)
+                || depth.is_some_and(|z| z.buffer.handle() == handle)
+            {
+                return Err(invalid("incompatible or aliased MRT storage"));
+            }
+            let clear = match load {
+                ColorLoad::Clear(value) => value,
+                ColorLoad::Keep => {
+                    seeds += n;
+                    [0; 4]
+                }
+                ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
+                    let at = if let ColorLoad::FromAt(_, at) = load {
+                        at
+                    } else {
+                        0
+                    };
+                    check(device, src, u64::from(at), SampleMode::Single)?;
+                    if src.size != size || feedback(src.buffer) {
+                        return Err(invalid("MRT import feedback or extent"));
+                    }
+                    seeds += 1;
+                    [0; 4]
+                }
+            };
+            frame.slots[i] = Some(Plane {
+                mapping: target.buffer.mapping(),
+                offset,
+                stride: target.stride,
+                bgra: target.bgra,
+                clear,
+            });
+        }
+        if let Some(z) = depth {
+            if !(0.0..=1.0).contains(&z.clear_depth) {
+                return Err(invalid("invalid MRT depth clear"));
+            }
+            check(
+                device,
+                ColorAttachment {
+                    buffer: z.buffer,
+                    stride: z.stride,
+                    size,
+                    bgra: false,
+                },
+                0,
+                mode,
+            )?;
+        }
+        let active = frame.active();
+        let budget = Budget {
+            active,
+            depth: depth.is_some(),
+            first: 2 * seeds,
+            next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
+        };
+        for op in ops {
+            budget.draws(op)?;
+            if let MrtOp::Draw { draw, .. } = op {
+                let d = draw.draw;
+                let t = d.triangle;
+                if t.size != size
+                    || t.stride != primary.target.stride
+                    || t.points.iter().flatten().any(|v| !v.is_finite())
+                    || d.program.uniform_words() != d.uniforms.len()
+                    || d.program.sampler().is_some() != draw.texture.is_some()
+                    || d.program.restores_depth()
+                {
+                    return Err(invalid("incompatible MRT geometry or shader"));
+                }
+                vertex_bindings(d.program, &draw.state)?;
+                if let Some(image) = draw.texture {
+                    image.validate(device)?;
+                    if feedback(&image.buffer) || image.source.as_ref().is_some_and(feedback) {
+                        return Err(invalid("MRT attachment sampled by the same draw pass"));
+                    }
+                }
+                // A shader can still export an unbound trailing location.
+                // Allocate its disabled RSD slot and corresponding FBD hole.
+                frame.count = frame
+                    .count
+                    .max(8 - d.program.output_mask().leading_zeros() as usize);
+            }
+        }
+        Ok(Self {
+            colors,
+            primary,
+            depth,
+            mode,
+            frame,
+            budget,
+        })
+    }
+}
+
+impl Device {
+    /// Render up to eight logical RGBA outputs in a single geometry pass.
+    /// Slots retain their physical indices, including leading holes. A Keep
+    /// load preserves every layer while From/FromAt import one single plane.
+    /// Pass samples=0 for single-sample storage or 4 for layered attachments.
+    ///
+    /// Keep sources stable and all outputs exclusive until the final fence.
+    /// An error can follow an accepted prefix. Do not replay the stream.
+    pub fn render_pass_streamed_mrt(
+        &self,
+        colors: &[Option<MrtColor<'_>>],
+        ops: &[MrtOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        samples: u32,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        let pass = Pass::new(self, colors, depth, restore, samples, ops)?;
+        pass.budget.run(
+            ops,
+            inputs,
+            |f| f.wait(Duration::from_secs(5)),
+            |ops, continued, count, deps| {
+                pass.submit(
+                    self,
+                    ops,
+                    continued,
+                    restore || continued && depth.is_some(),
+                    count,
+                    deps,
+                )
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BatchDraw, triangle::INPUT};
+    fn operation(p: &Program) -> MrtOp<'_> {
+        MrtOp::Draw {
+            draw: RasterDraw {
+                draw: BatchDraw {
+                    program: p,
+                    uniforms: &[0.; 4],
+                    triangle: INPUT,
+                },
+                state: Default::default(),
+                texture: None,
+            },
+            blend: [BlendMode::Replace; 8],
+            masks: [15; 8],
+        }
+    }
+    #[test]
+    fn continuations_fit_all_nine_four_sample_restores_and_whole_masked_clears() {
+        let budget = Budget {
+            active: 255,
+            depth: true,
+            first: 0,
+            next: 72,
+        };
+        let p = g31_compiler::graphics::clear_target(3).unwrap();
+        let op = operation(&p);
+        let clear = MrtOp::Clear {
+            clear: RectClear {
+                depth: Some(0.25),
+                stencil: Some((0xaa, 0xf)),
+                ..Default::default()
+            },
+            masks: [7; 8],
+        };
+        let mut ops = vec![op; 1010];
+        ops.push(clear);
+        ops.extend(std::iter::repeat_n(op, 937));
+        let mut seen = Vec::new();
+        let mut waited = Vec::new();
+        budget
+            .run(
+                &ops,
+                &[&99],
+                |f| {
+                    waited.push(*f);
+                    Ok(())
+                },
+                |batch, keep, n, deps| {
+                    let previous = seen.len();
+                    assert_eq!(keep, previous != 0);
+                    assert_eq!(deps, [&if previous == 0 { 99 } else { previous }]);
+                    seen.push((batch.len(), n));
+                    Ok(previous + 1)
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, [(1010, 1010), (937, 1024), (1, 73)]);
+        assert_eq!(waited, [1, 2]);
+        assert_eq!(budget.draws(&clear).unwrap(), 16);
+        let sparse = Budget {
+            active: 0x84,
+            ..budget
+        };
+        assert_eq!(sparse.draws(&clear).unwrap(), 4);
+        let zs = MrtOp::Clear {
+            clear: RectClear {
+                depth: Some(0.5),
+                ..Default::default()
+            },
+            masks: [0; 8],
+        };
+        assert_eq!(sparse.draws(&zs).unwrap(), 2);
+        assert!(
+            Budget {
+                depth: false,
+                ..sparse
+            }
+            .draws(&zs)
+            .is_err()
+        );
+        assert!(
+            sparse
+                .draws(&MrtOp::Clear {
+                    clear: RectClear::default(),
+                    masks: [16; 8]
+                })
+                .is_err()
+        );
+        let mut calls = 0;
+        let failed = budget.run(
+            &ops,
+            &[] as &[&usize],
+            |_| Err(io::ErrorKind::TimedOut.into()),
+            |_, _, _, _| {
+                calls += 1;
+                Ok(calls)
+            },
+        );
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(calls, 1);
+    }
+}

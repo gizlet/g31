@@ -56,7 +56,7 @@ pub enum RenderOp<'a> {
     Clear(RectClear),
 }
 
-fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
+pub(super) fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
     if size.iter().any(|n| !(1..=16384).contains(n))
         || !stride.is_multiple_of(64)
         || stride < size[0] * 4
@@ -163,7 +163,7 @@ fn copy_shader() -> io::Result<&'static Program> {
     Ok(COPY.get_or_init(|| program))
 }
 
-fn restore_shader() -> io::Result<&'static Program> {
+pub(super) fn restore_shader() -> io::Result<&'static Program> {
     static RESTORE: OnceLock<Program> = OnceLock::new();
     if let Some(p) = RESTORE.get() {
         return Ok(p);
@@ -172,7 +172,7 @@ fn restore_shader() -> io::Result<&'static Program> {
     Ok(RESTORE.get_or_init(|| program))
 }
 
-fn quad<'a>(
+pub(super) fn quad<'a>(
     dst: ColorAttachment<'_>,
     initial: [u8; 4],
     program: &'a Program,
@@ -444,6 +444,7 @@ impl Device {
             dependencies,
             external,
             mode,
+            None,
         )
         .map(|batch| batch.finish)
     }

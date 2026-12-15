@@ -1,0 +1,287 @@
+//! Fullscreen copies and masked clears are ordinary linked, slot-addressed
+//! draws. No caller geometry is replayed per color target.
+use super::*;
+use stream::Pass;
+
+const REPLACE: [BlendMode; 8] = [BlendMode::Replace; 8];
+
+fn program(slot: usize, copy: bool) -> io::Result<&'static Program> {
+    static COPY: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
+    static CLEAR: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
+    let cache = if copy { &COPY[slot] } else { &CLEAR[slot] };
+    if let Some(p) = cache.get() {
+        return Ok(p);
+    }
+    let shader = if copy {
+        g31_compiler::graphics::copy_target(slot as u8)
+    } else {
+        g31_compiler::graphics::clear_target(slot as u8)
+    }
+    .map_err(io::Error::other)?;
+    Ok(cache.get_or_init(|| shader))
+}
+
+struct Seed {
+    program: &'static Program,
+    image: SampledImage,
+    raster: RasterState,
+}
+struct Loads<'a> {
+    device: &'a Device,
+    mode: SampleMode,
+    inputs: &'a [&'a Fence],
+    previous: Option<Fence>,
+    seeds: Vec<Seed>,
+}
+impl Loads<'_> {
+    fn restore(
+        &mut self,
+        slot: Option<usize>,
+        src: ColorAttachment<'_>,
+        offset: u32,
+    ) -> io::Result<()> {
+        let layers = self.mode.color_planes();
+        let step = footprint(src.size, src.stride)?;
+        let bytes = step
+            .checked_mul(layers)
+            .ok_or(invalid("MRT snapshot overflow"))?;
+        let parent;
+        let waits = if let Some(ready) = &self.previous {
+            parent = [ready];
+            &parent[..]
+        } else {
+            self.inputs
+        };
+        let (copy, ready) = self
+            .device
+            .snapshot_writeback(src.buffer, offset, bytes, waits, None)?;
+        self.previous = Some(ready);
+        let snapshot = ColorAttachment {
+            buffer: &copy,
+            ..src
+        };
+        for layer in 0..layers {
+            let offset = layer * step;
+            let (program, image, mut raster) = if let Some(index) = slot {
+                (
+                    program(index, true)?,
+                    snapshot.sample_at(self.device, offset, Sampler::NEAREST)?,
+                    RasterState::default(),
+                )
+            } else {
+                (
+                    restore_shader()?,
+                    self.device
+                        .depth_pair(&copy, offset, src.size, src.stride)?,
+                    RasterState::depth_restore(),
+                )
+            };
+            if layers == 4 {
+                raster.sample_mask = 1 << layer;
+            }
+            self.seeds.push(Seed {
+                program,
+                image,
+                raster,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Pass<'_> {
+    pub(super) fn submit(
+        &self,
+        d: &Device,
+        ops: &[MrtOp<'_>],
+        continued: bool,
+        restore: bool,
+        count: usize,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        let dst = self.primary.target;
+        let mut frame = self.frame;
+        let mut loads = Loads {
+            device: d,
+            inputs,
+            mode: self.mode,
+            previous: None,
+            seeds: Vec::new(),
+        };
+        loads
+            .seeds
+            .try_reserve_exact(36)
+            .map_err(io::Error::other)?;
+        let mut extra = Vec::new();
+        extra.try_reserve_exact(7).map_err(io::Error::other)?;
+        for (slot, c) in self.colors.iter().enumerate() {
+            let Some(color) = c else {
+                continue;
+            };
+            if color.target.buffer.handle() != dst.buffer.handle() {
+                extra.push(color.target.buffer);
+            }
+            let load = if continued {
+                if let Some(plane) = &mut frame.slots[slot] {
+                    plane.clear = [0; 4];
+                }
+                ColorLoad::Keep
+            } else {
+                color.load
+            };
+            match load {
+                ColorLoad::Clear(_) => (),
+                ColorLoad::Keep => loads.restore(Some(slot), color.target, color.offset as u32)?,
+                ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
+                    let at = if let ColorLoad::FromAt(_, at) = load {
+                        at
+                    } else {
+                        0
+                    };
+                    loads.seeds.push(Seed {
+                        program: program(slot, true)?,
+                        image: src.sample_at(d, at, Sampler::NEAREST)?,
+                        raster: RasterState::default(),
+                    });
+                }
+            }
+        }
+        if restore {
+            let z = self.depth.ok_or(invalid("missing MRT depth attachment"))?;
+            loads.restore(
+                None,
+                ColorAttachment {
+                    buffer: z.buffer,
+                    size: dst.size,
+                    stride: z.stride,
+                    bgra: false,
+                },
+                0,
+            )?;
+        }
+        let initial = frame
+            .slots
+            .iter()
+            .flatten()
+            .next()
+            .ok_or(invalid("no MRT color"))?
+            .clear;
+        let mut uniforms = Vec::new();
+        uniforms
+            .try_reserve_exact(ops.len())
+            .map_err(io::Error::other)?;
+        uniforms.extend(ops.iter().map(|op| match op {
+            MrtOp::Clear { clear, .. } => clear.color.map(|b| f32::from(b) / 255.),
+            _ => [0.; 4],
+        }));
+        let mut draws = Vec::new();
+        let mut routes = Vec::new();
+        draws
+            .try_reserve_exact(count.max(2))
+            .map_err(io::Error::other)?;
+        routes
+            .try_reserve_exact(count.max(2))
+            .map_err(io::Error::other)?;
+        for seed in &loads.seeds {
+            draws.extend(quad(
+                dst,
+                initial,
+                seed.program,
+                &[],
+                Some(&seed.image),
+                seed.raster,
+            ));
+            routes.extend([frame.routes(seed.program.output_mask(), [15; 8], REPLACE); 2]);
+        }
+        for (op, rgba) in ops.iter().zip(&uniforms) {
+            match op {
+                MrtOp::Draw { draw, blend, masks } => {
+                    let mut item = *draw;
+                    item.draw.triangle.clear = initial;
+                    draws.push(item);
+                    routes.push(frame.routes(item.draw.program.output_mask(), *masks, *blend));
+                }
+                MrtOp::Clear { clear, masks } => {
+                    let mut patch = *clear;
+                    let mut emitted = false;
+                    for (slot, mask) in masks.iter().copied().enumerate() {
+                        if frame.slots[slot].is_none() || mask == 0 {
+                            continue;
+                        }
+                        patch.color_mask = mask;
+                        let shader = program(slot, false)?;
+                        draws.extend(quad(
+                            dst,
+                            initial,
+                            shader,
+                            rgba,
+                            None,
+                            patch.state(self.depth.is_some())?,
+                        ));
+                        routes.extend([frame.routes(shader.output_mask(), *masks, REPLACE); 2]);
+                        // A clear affects depth/stencil once, irrespective of
+                        // how many outputs need a color-mask equation.
+                        patch.depth = None;
+                        patch.stencil = None;
+                        emitted = true;
+                    }
+                    if !emitted && (patch.depth.is_some() || patch.stencil.is_some()) {
+                        patch.color_mask = 0;
+                        draws.extend(quad(
+                            dst,
+                            initial,
+                            program(0, false)?,
+                            rgba,
+                            None,
+                            patch.state(true)?,
+                        ));
+                        routes.extend([[None; 8]; 2]);
+                    }
+                }
+            }
+        }
+        if draws.len() != count {
+            return Err(invalid("MRT draw budget does not match the job stream"));
+        }
+        if draws.is_empty() {
+            // Native clears are in the FBD. Geometry must still produce a
+            // valid tiler chain, without any secondary color or Z/S writes.
+            draws.extend(quad(
+                dst,
+                initial,
+                program(0, false)?,
+                &[0.; 4],
+                None,
+                RasterState {
+                    color_mask: 0,
+                    ..Default::default()
+                },
+            ));
+            routes.extend([[None; 8]; 2]);
+        }
+        let batch = Batch {
+            frame,
+            routes,
+            extra,
+        };
+        let wait;
+        let deps = if let Some(f) = &loads.previous {
+            wait = [f];
+            &wait[..]
+        } else {
+            inputs
+        };
+        d.submit_raster_at(
+            &draws,
+            dst.buffer,
+            self.primary.offset as u32,
+            dst.bgra,
+            self.depth,
+            deps,
+            None,
+            self.mode,
+            Some(&batch),
+        )
+        .map(|s| s.finish)
+    }
+}
