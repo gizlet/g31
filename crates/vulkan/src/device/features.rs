@@ -147,9 +147,15 @@ mod tests {
                 payload: [0xcacacaca; 64],
             };
             data.header.s_type = block.kind;
-            let mut unknown = vk::BaseOutStructure{s_type:vk::StructureType::from_raw(1_999_999_991),..Default::default()};
+            let mut unknown = vk::BaseOutStructure {
+                s_type: vk::StructureType::from_raw(1_999_999_991),
+                ..Default::default()
+            };
             let raw = ptr::from_mut(&mut data).cast();
-            let info = vk::DeviceCreateInfo{p_next:raw,..Default::default()};
+            let info = vk::DeviceCreateInfo {
+                p_next: raw,
+                ..Default::default()
+            };
             data.header.p_next = ptr::from_mut(&mut unknown);
             // SAFETY: both records are live throughout every query. The
             // feature storage is large enough for every generated block.
