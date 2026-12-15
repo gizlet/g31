@@ -30,7 +30,7 @@ enum { SIDE = 16, UNIT = 2 };
 enum { POINT, SMOOTH, MIP, COUNT };
 struct scene {
     GLuint program, vao, vbo, texture, framebuffer, color;
-    GLuint samplers[COUNT];
+    GLuint samplers[COUNT], pbo[2], srgb;
 };
 struct rgba { GLubyte r, g, b, a; };
 _Static_assert(sizeof(struct rgba) == 4, "RGBA8 texels");
@@ -370,19 +370,173 @@ static bool mipmaps(GLuint sampler)
     return true;
 }
 
+/* A PBO offset points at the start of the transfer, before the pixel-store
+ * skips. The one-byte overruns below include exactly the final texel and
+ * never charge a full trailing row of padding. */
+static bool pbo_upload(GLuint buffer)
+{
+    enum {
+        OFFSET = 12, STRIDE = 24, FIRST = OFFSET + 2 * STRIDE + 4,
+        END = FIRST + 3 * STRIDE + 16, BYTES = END + 24,
+        TOO_FAR = OFFSET + BYTES - END + 1
+    };
+    GLubyte source[BYTES];
+    memset(source, 0xc7, sizeof(source));
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            struct rgba color = texel(x, y);
+            memcpy(source + FIRST + y * STRIDE + x * 4, &color, sizeof(color));
+        }
+    }
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, BYTES, source, GL_STREAM_DRAW);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 8);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 5);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 2);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 1);
+    TEST(integer(GL_PIXEL_UNPACK_BUFFER_BINDING, (GLint)buffer));
+    TEST(integer(GL_UNPACK_ALIGNMENT, 8) && integer(GL_UNPACK_ROW_LENGTH, 5));
+    TEST(integer(GL_UNPACK_SKIP_ROWS, 2) && integer(GL_UNPACK_SKIP_PIXELS, 1));
+    const void *offset = (const void *)(uintptr_t)OFFSET;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, offset);
+    CHECK_GL();
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE,
+                    (const void *)(uintptr_t)TOO_FAR);
+    TEST(expect_error(GL_INVALID_OPERATION));
+    const void *map = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, BYTES, GL_MAP_READ_BIT);
+    TEST(map);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, offset);
+    bool rejected = expect_error(GL_INVALID_OPERATION);
+    bool intact = memcmp(map, source, BYTES) == 0;
+    TEST(glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE);
+    TEST(rejected && intact);
+
+    /* Reusing the source storage must not change this texture generation. */
+    memset(source, 0, sizeof(source));
+    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, BYTES, source);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    TEST(integer(GL_PIXEL_UNPACK_BUFFER_BINDING, 0) && integer(GL_UNPACK_ALIGNMENT, 4));
+    TEST(integer(GL_UNPACK_ROW_LENGTH, 0) && integer(GL_UNPACK_SKIP_ROWS, 0));
+    TEST(integer(GL_UNPACK_SKIP_PIXELS, 0));
+    return true;
+}
+
+static bool pbo_readback(GLuint buffer)
+{
+    enum {
+        OFFSET = 12, STRIDE = 80, FIRST = OFFSET + STRIDE + 2 * 4,
+        END = FIRST + (SIDE - 1) * STRIDE + SIDE * 4, BYTES = END + 28,
+        TOO_FAR = OFFSET + BYTES - END + 1
+    };
+    GLubyte expected[BYTES];
+    memset(expected, 0xa5, sizeof(expected));
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, BYTES, expected, GL_STREAM_READ);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 19);
+    TEST(integer(GL_PIXEL_PACK_BUFFER_BINDING, (GLint)buffer));
+    TEST(integer(GL_PACK_ROW_LENGTH, 19) && integer(GL_PACK_ALIGNMENT, 8));
+    TEST(integer(GL_PACK_SKIP_ROWS, 1) && integer(GL_PACK_SKIP_PIXELS, 2));
+    void *offset = (void *)(uintptr_t)OFFSET;
+    glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, (void *)(uintptr_t)TOO_FAR);
+    TEST(expect_error(GL_INVALID_OPERATION));
+    const GLubyte *map = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, BYTES, GL_MAP_READ_BIT);
+    TEST(map);
+    glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, offset);
+    bool rejected = expect_error(GL_INVALID_OPERATION);
+    bool intact = memcmp(map, expected, BYTES) == 0;
+    TEST(glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE);
+    TEST(rejected && intact);
+
+    glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, offset);
+    CHECK_GL();
+    for (int y = 0; y < SIDE; ++y) {
+        for (int x = 0; x < SIDE; ++x) {
+            struct rgba color = texel(x / 4, y / 4);
+            memcpy(expected + FIRST + y * STRIDE + x * 4, &color, sizeof(color));
+        }
+    }
+    map = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, BYTES, GL_MAP_READ_BIT);
+    TEST(map);
+    bool passed = true;
+    for (size_t i = 0; i < BYTES; ++i) {
+        if (map[i] != expected[i]) {
+            fprintf(stderr, "Pack buffer byte %zu expected %u got %u\n",
+                    i, (unsigned)expected[i], (unsigned)map[i]);
+            passed = false;
+            break;
+        }
+    }
+    TEST(glUnmapBuffer(GL_PIXEL_PACK_BUFFER) == GL_TRUE);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    TEST(integer(GL_PIXEL_PACK_BUFFER_BINDING, 0) && integer(GL_PACK_ALIGNMENT, 4));
+    TEST(integer(GL_PACK_ROW_LENGTH, 0) && integer(GL_PACK_SKIP_ROWS, 0));
+    TEST(integer(GL_PACK_SKIP_PIXELS, 0));
+    return passed;
+}
+
+static bool transfers(struct scene *s)
+{
+    glBindSampler(UNIT, 0);
+    glGenBuffers(2, s->pbo);
+    TEST(s->pbo[0] && s->pbo[1] && s->pbo[0] != s->pbo[1]);
+    TEST(pbo_upload(s->pbo[0]));
+    TEST(draw(0, 0, 1));
+    TEST(pbo_readback(s->pbo[1]));
+    return true;
+}
+
+static bool srgb(struct scene *s)
+{
+    /* Convert each RGB channel c above the sRGB toe with
+     * 255 * ((c / 255 + 0.055) / 1.055)^2.4. Alpha stays linear. */
+    const struct rgba encoded = {128, 96, 160, 109};
+    const GLint linear[] = {55, 30, 90};
+    glGenTextures(1, &s->srgb);
+    TEST(s->srgb);
+    glBindTexture(GL_TEXTURE_2D, s->srgb);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &encoded);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    TEST(configure(0, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE));
+    TEST(draw(0.5f, 0.5f, 0));
+    GLubyte pixels[3 * 3][4] = {{0}};
+    glReadPixels(3, 3, 3, 3, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK_GL();
+    for (size_t i = 0; i < 9; ++i) {
+        for (size_t c = 0; c < 3; ++c) {
+            if (abs((int)pixels[i][c] - linear[c]) > 1) {
+                fprintf(stderr, "sRGB pixel %zu channel %zu expected %d +/-1 got %u\n",
+                        i, c, linear[c], (unsigned)pixels[i][c]);
+                return false;
+            }
+        }
+        TEST(pixels[i][3] == encoded.a);
+    }
+    return true;
+}
+
 static bool exercise(bool es)
 {
     struct scene s = {0};
     bool ok = prepare(&s, es) && upload(&s) && errors(s.samplers[POINT]) &&
-              filtering(&s) && mipmaps(s.samplers[MIP]);
+              filtering(&s) && mipmaps(s.samplers[MIP]) && transfers(&s) && srgb(&s);
     glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(1, &s.framebuffer);
     glDeleteRenderbuffers(1, &s.color);
     glDeleteVertexArrays(1, &s.vao);
     glDeleteBuffers(1, &s.vbo);
+    glDeleteBuffers(2, s.pbo);
     glDeleteSamplers(COUNT, s.samplers);
     glDeleteTextures(1, &s.texture);
+    glDeleteTextures(1, &s.srgb);
     if (s.program)
         glDeleteProgram(s.program);
     CHECK_GL();

@@ -47,6 +47,44 @@ Implementation and test modules serve different parts of the pipeline.
    Normal enumeration exposes no physical devices. The opt-in diagnostic
    device reports API version zero.
 
+## Sampling and pixel transfers
+
+The [texture implementation](../crates/core/src/gl/texture.rs) keeps
+object names in a share group. Each context selects its own active unit,
+textures and sampler bindings. A draw captures the selected mip levels,
+filter, wrap, LOD range, border color and desktop bias. Two sampler views
+can share one pixel allocation while earlier draws retain their immutable
+descriptors. The sampler object never overrides texture base and maximum
+levels. The legacy path resolves texture names during list replay and
+retains the unpacked image data from compilation.
+
+Normalized 2D uploads cover R8, RG8, RGB8, RGBA8, SRGB8 and SRGB8_ALPHA8.
+The sRGB descriptor requests hardware decoding. Generated mip colors are
+averaged in linear light with independent alpha. A read from an uploaded
+texture through a user framebuffer keeps its data and mip chain intact.
+For a rendered base, regenerating or assembling a chain can require a
+synchronized CPU copy of the source rows. Its allocation counts against
+the texture storage budget.
+
+Pack and unpack buffers interpret the client argument as a byte offset.
+The [readback path](../crates/abi/src/pixel.rs) checks row skips, alignment,
+clipping and the final active byte before writing. It stages all source
+rows so that a failed transfer cannot publish a partial result. EGL and
+GLX negotiate `G31_GL_PIXEL_TRANSFER` before using the appended synchronous
+GL callback. The private C check injects a second-row failure against a
+real core pack buffer.
+
+The [sampler application](../crates/egl/tests/sampler.c) compares
+desktop GL 3.3 Core and GLES behavior on llvmpipe. It checks guarded
+framebuffer reads, mapped and undersized buffers, mip selection, sampler
+replacement, sRGB decoding and alpha. Core tests use the application's
+shader sources to check linking and recording without a render file.
+Hardware filtering and render-to-texture results still need a board.
+Current limits include one sampled 2D input per shader, one color target,
+8-bit color readback and no multisampling. sRGB texture uploads do not
+enable rendering to sRGB attachments. Attachment queries inspect user
+framebuffers and reject unsupported default framebuffer queries.
+
 ## GLES compute
 
 The [compute linker](../crates/core/src/gl/compute.rs) accepts a single

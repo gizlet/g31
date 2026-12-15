@@ -262,7 +262,11 @@ pub fn assess(command: &str) -> Result<Value> {
             if std::env::var_os("G31_TEST_GLES_REFERENCE").as_deref()
                 == Some(std::ffi::OsStr::new("1"))
             {
-                failed |= !step(&mut steps, "GLES CPU reference", package::gles_reference);
+                failed |= !step(
+                    &mut steps,
+                    "GL and GLES CPU reference",
+                    package::gles_reference,
+                );
             }
             failed |= !step(&mut steps, "Vulkan swapchain and X11 events", wsi);
             if std::env::var_os("G31_TEST_WAYLAND_WIRE").as_deref()

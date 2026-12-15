@@ -189,6 +189,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
     for (source, name) in [
         ("crates/egl/tests/board.c", "egl-board.c"),
         ("crates/egl/tests/compute.c", "egl-compute.c"),
+        ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -338,9 +339,10 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
-    let app = dir.join("compute");
-    run(Command::new("cc")
-        .args([
+    for fixture in ["compute", "sampler"] {
+        let app = dir.join(fixture);
+        let mut cc = Command::new("cc");
+        cc.args([
             "-std=c11",
             "-Wall",
             "-Wextra",
@@ -348,22 +350,31 @@ pub fn gles_reference() -> Result<()> {
             "-Idist/sdk/include",
             "-Ldist/sdk/lib",
         ])
-        .arg(inputs.join("egl-compute.c"))
-        .args(["-lEGL", "-lGLESv2", "-lgbm", "-o"])
-        .arg(&app))?;
-    run(Command::new("timeout")
-        .arg("60")
-        .arg(app)
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("LD_PRELOAD")
-        .env_remove("G31_DIAGNOSTIC")
-        .env("GALLIUM_DRIVER", "llvmpipe")
-        .env("LIBGL_ALWAYS_SOFTWARE", "1")
-        .env("EGL_PLATFORM", "surfaceless")
-        .env("LP_NUM_THREADS", "2")
-        .env("MESA_SHADER_CACHE_DISABLE", "true")
-        .arg("--reference")
-        .args(COMPUTE_INPUTS.map(|s| inputs.join(s))))
+        .arg(inputs.join(format!("egl-{fixture}.c")))
+        .arg("-lEGL");
+        if fixture == "sampler" {
+            cc.args(["-Wl,--no-as-needed", "-lOpenGL"]);
+        }
+        run(cc.args(["-lGLESv2", "-lgbm", "-o"]).arg(&app))?;
+        let mut command = Command::new("timeout");
+        command
+            .arg("60")
+            .arg(app)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .env_remove("G31_DIAGNOSTIC")
+            .env("GALLIUM_DRIVER", "llvmpipe")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            .env("EGL_PLATFORM", "surfaceless")
+            .env("LP_NUM_THREADS", "2")
+            .env("MESA_SHADER_CACHE_DISABLE", "true")
+            .arg("--reference");
+        if fixture == "compute" {
+            command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
+        }
+        run(&mut command)?;
+    }
+    Ok(())
 }
 
 /// Verify both levels of the manifest using only the shipped tar archives.
