@@ -9,6 +9,7 @@ mod tiled;
 mod timing;
 mod triangle;
 mod uapi;
+pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, MemoryKind};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;

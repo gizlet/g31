@@ -6,6 +6,7 @@ use g31_bifrost::{
     isa::{FRAGMENT_ENTRY, GRAPHICS_CODE_BYTES},
     triangle::{self, Addresses, GEOMETRY_BYTES, HEAP_BYTES, POSITIONS, TILER_JOB, Triangle},
 };
+use g31_compiler::graphics::{Program, Stage as ShaderStage, compile_shader, link};
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{io, time::Duration};
 
@@ -23,8 +24,9 @@ fn ptr(bytes: &[u8], offset: usize) -> u64 {
 
 fn graph(
     [geom, frag, code, heap, dst]: [Mapping; 5],
-    image: &triangle::Jobs,
+    image: &triangle::Jobs<impl AsRef<[u8]>>,
     output_bytes: u64,
+    program: Option<&Program>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     let g = &image.geometry;
     let f = &image.fragment;
@@ -52,7 +54,32 @@ fn graph(
     let e = space.insert(dst).map_err(io::Error::other)?;
     let geo = |at, len| Address::new(a, at, len);
     let pixel = |at, len| Address::new(b, at, len);
-    let shader = |at| Address::new(c, at, FRAGMENT_ENTRY as u64);
+    let code_bytes = image.code.as_ref().len() as u64;
+    let entry = program.map_or(FRAGMENT_ENTRY, Program::fragment_entry) as u64;
+    if entry >= code_bytes {
+        return Err(invalid("missing fragment program"));
+    }
+    let shader = |at| Address::new(c, at, if at == 0 { entry } else { code_bytes - entry });
+    let smooth = program.is_some_and(|p| p.varying().is_some());
+    let table = if smooth {
+        triangle::VARYING_BUFFERS
+    } else {
+        800
+    };
+    let table_range = geo(table as u64, if smooth { 48 } else { 32 });
+    let push = |linked: usize, old: u64| {
+        if program.is_some() {
+            geo(linked as u64, 256)
+        } else {
+            geo(old, 16)
+        }
+    };
+    let vs_push = push(triangle::VS_PUSH, 864);
+    let fs_push = push(triangle::FS_PUSH, 896);
+    let has_fs_data = ptr(g, 560) & (127 << 15) != 0;
+    if !has_fs_data && ptr(g, 368) != 0 {
+        return Err(invalid("nonempty unused FS push pointer"));
+    }
     let arena = Address::new(d, 0, u64::from(HEAP_BYTES));
     let vertex = geo(0, 192);
     let tiler = geo(192, 256);
@@ -64,26 +91,28 @@ fn graph(
     let mut first = Chain::new(vertex);
     first.reference(vertex, tiler, v.next);
     for (field, target) in [
-        (112, geo(864, 16)),
+        (112, vs_push),
         (120, geo(448, 64)),
         (128, geo(768, 32)),
         (136, geo(832, 8)),
-        (144, geo(800, 32)),
-        (152, geo(840, 8)),
+        (144, table_range),
+        (152, geo(840, if smooth { 16 } else { 8 })),
         (176, storage),
     ] {
         first.reference(vertex, target, ptr(g, field));
     }
     first.reference(geo(448, 64), shader(0), ptr(g, 448));
-    if ptr(g, 768) & 63 != 1 || ptr(g, 800) & 63 != 1 {
+    if ptr(g, 768) & 63 != 1 || ptr(g, table) & 63 != 1 {
         return Err(invalid("invalid attribute buffer type"));
     }
     first.reference(geo(768, 32), geo(960, 48), ptr(g, 768) & !63);
-    first.reference(geo(800, 32), positions, ptr(g, 800) & !63);
+    first.reference(table_range, positions, ptr(g, table) & !63);
+    if has_fs_data {
+        first.reference(tiler, fs_push, ptr(g, 368));
+    }
     for (field, target) in [
         (264, context),
         (336, positions),
-        (368, geo(896, 16)),
         (376, draw),
         (416, geo(704, 32)),
         (432, storage),
@@ -102,8 +131,28 @@ fn graph(
     second.reference(fb, Address::new(e, 0, output_bytes), ptr(f, 224));
     // The tiler creates polygon lists in the heap. Their draw references
     // are GPU-generated and remain live for the fragment chain.
-    for target in [draw, storage, positions, geo(704, 32), geo(896, 16)] {
+    for target in [draw, storage, positions, geo(704, 32)] {
         second.indirect(arena, target);
+    }
+    if has_fs_data {
+        second.indirect(arena, fs_push);
+    }
+    if smooth {
+        let data = geo(triangle::VARYING_DATA as u64, 48);
+        let attribute = geo(848, 8);
+        let va = ptr(g, table + 16);
+        if va & 63 != 1 {
+            return Err(invalid("invalid smooth varying buffer type"));
+        }
+        first.reference(tiler, table_range, ptr(g, 400));
+        first.reference(tiler, attribute, ptr(g, 408));
+        first.reference(table_range, data, va & !63);
+        second.indirect(arena, table_range);
+        second.indirect(arena, attribute);
+        second.reference(table_range, data, va & !63);
+        second.reference(table_range, positions, ptr(g, table) & !63);
+    } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
+        return Err(invalid("unexpected fragment varying pointer"));
     }
     let heap_top = heap
         .gpu_va
@@ -116,10 +165,9 @@ fn graph(
         chain.reference(context, cursor, ptr(g, 1112));
         chain.reference(cursor, arena, ptr(g, 1288));
         chain.reference(cursor, arena, ptr(g, 1296));
-        chain.reference(draw, shader(FRAGMENT_ENTRY as u64), ptr(g, 512));
+        chain.reference(draw, shader(entry), ptr(g, 512));
     }
-    code.executable(0, GRAPHICS_CODE_BYTES as u64)
-        .map_err(io::Error::other)?;
+    code.executable(0, code_bytes).map_err(io::Error::other)?;
     Ok((space, first, second))
 }
 
@@ -132,6 +180,7 @@ struct Submitted {
 impl Device {
     fn submit_triangle(
         &self,
+        linked: Option<(&Program, &[f32])>,
         draw: Triangle,
         dst: &Buffer,
         inputs: &[&Fence],
@@ -142,7 +191,13 @@ impl Device {
         }
         let geometry = self.allocate(GEOMETRY_BYTES as u32, MemoryKind::Data)?;
         let fragment = self.allocate(CLEAR_BYTES as u32, MemoryKind::Data)?;
-        let code = self.allocate(GRAPHICS_CODE_BYTES as u32, MemoryKind::Code)?;
+        let code_bytes = linked.map_or(GRAPHICS_CODE_BYTES, |(p, _)| p.code().len());
+        let code = self.allocate(
+            code_bytes
+                .try_into()
+                .map_err(|_| invalid("program too long"))?,
+            MemoryKind::Code,
+        )?;
         let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
         let addresses = Addresses {
             geometry: geometry.gpu_va(),
@@ -151,16 +206,44 @@ impl Device {
             heap: heap.gpu_va(),
             target: dst.gpu_va(),
         };
-        let image = draw
-            .encode(addresses, self.info().tiler_features)
-            .map_err(io::Error::other)?;
+        let fixed;
+        let image = if let Some((program, values)) = linked {
+            let vs = program
+                .push(ShaderStage::Vertex, draw.size, values)
+                .map_err(io::Error::other)?;
+            let fs = program
+                .push(ShaderStage::Fragment, draw.size, values)
+                .map_err(io::Error::other)?;
+            draw.encode_linked(
+                addresses,
+                self.info().tiler_features,
+                triangle::Stages {
+                    code: program.code(),
+                    fragment_entry: program.fragment_entry(),
+                    vertex_push: &vs,
+                    fragment_push: &fs,
+                    varying: program.varying().is_some(),
+                },
+            )
+            .map_err(io::Error::other)?
+        } else {
+            let packet = draw
+                .encode(addresses, self.info().tiler_features)
+                .map_err(io::Error::other)?;
+            fixed = packet.code;
+            triangle::Jobs {
+                geometry: packet.geometry,
+                fragment: packet.fragment,
+                code: fixed.as_slice(),
+            }
+        };
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
-        let (space, first, second) = graph(mappings, &image, output_bytes)?;
+        let (space, first, second) = graph(mappings, &image, output_bytes, linked.map(|x| x.0))?;
         let vt = space.check(&first).map_err(io::Error::other)?;
         let fs = space.check(&second).map_err(io::Error::other)?;
         geometry.write(0, &image.geometry)?;
         fragment.write(0, &image.fragment)?;
-        code.write(0, &image.code)?;
+        code.write(0, image.code)?;
         let produced = self.submit(&vt, &[&geometry, &code, &heap], inputs, Stage::VertexTiler)?;
         let finish = self.submit(
             &fs,
@@ -183,16 +266,45 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_triangle(draw, dst, inputs).map(|s| s.finish)
+        self.submit_triangle(None, draw, dst, inputs)
+            .map(|s| s.finish)
+    }
+
+    /// Execute a linked vec2-position pipeline. Uniform words follow
+    /// Program::uniforms(). The linked FS replaces the fixed draw color.
+    pub fn draw_program(
+        &self,
+        program: &Program,
+        uniforms: &[f32],
+        draw: Triangle,
+        dst: &Buffer,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.submit_triangle(Some((program, uniforms)), draw, dst, inputs)
+            .map(|s| s.finish)
     }
 
     /// Verify the transformed vertices in addition to all pixels and the
     /// three JM headers. Return the number of covered pixel centers.
     pub fn probe_triangle(&self, timeout: Duration) -> io::Result<u32> {
+        self.probe_draw(timeout, None)
+    }
+
+    /// Compile a real GLSL ES pair and verify the interpolated gradient.
+    pub fn probe_program(&self, timeout: Duration) -> io::Result<u32> {
+        let program = gradient()?;
+        self.probe_draw(timeout, Some((&program, &[1.0; 6])))
+    }
+
+    fn probe_draw(
+        &self,
+        timeout: Duration,
+        program: Option<(&Program, &[f32])>,
+    ) -> io::Result<u32> {
         let dst = self.allocate(64 * 64 * 4 + 64, MemoryKind::Data)?;
         let mut pixels = [0x39; 64 * 64 * 4 + 64];
         dst.write(0, &pixels)?;
-        let submitted = self.submit_triangle(INPUT, &dst, &[])?;
+        let submitted = self.submit_triangle(program, INPUT, &dst, &[])?;
         submitted.finish.wait(timeout)?;
         probe::completed(&submitted.geometry)?;
         probe::completed(&submitted.fragment)?;
@@ -217,15 +329,46 @@ impl Device {
                 }
             }
         }
+        if program.is_some() {
+            let mut vary = [0u8; 48];
+            submitted
+                .geometry
+                .read(triangle::VARYING_DATA as u64, &mut vary)?;
+            for (i, [x, y]) in INPUT.points.iter().copied().enumerate() {
+                for (j, v) in [x * 0.5 + 0.5, y * 0.5 + 0.5, 0.25, 1.0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let at = 16 * i + 4 * j;
+                    if vary[at..at + 4] != v.to_le_bytes() {
+                        return Err(invalid("G31 vertex varying mismatch"));
+                    }
+                }
+            }
+        }
         dst.read(0, &mut pixels)?;
         if pixels[64 * 64 * 4..] != [0x39; 64] {
             return Err(invalid("G31 triangle output overrun"));
         }
-        check_pixels(&pixels[..64 * 64 * 4])
+        check_pixels(&pixels[..64 * 64 * 4], program.is_some())
     }
 }
 
-fn check_pixels(bytes: &[u8]) -> io::Result<u32> {
+fn gradient() -> io::Result<Program> {
+    let vs = compile_shader(
+        ShaderStage::Vertex,
+        include_str!("../../compiler/tests/shaders/gradient.vert"),
+    )
+    .map_err(io::Error::other)?;
+    let fs = compile_shader(
+        ShaderStage::Fragment,
+        include_str!("../../compiler/tests/shaders/gradient.frag"),
+    )
+    .map_err(io::Error::other)?;
+    link(&vs, &fs).map_err(io::Error::other)
+}
+
+fn check_pixels(bytes: &[u8], smooth: bool) -> io::Result<u32> {
     if bytes.len() != 64 * 64 * 4 {
         return Err(invalid("wrong triangle image size"));
     }
@@ -238,7 +381,12 @@ fn check_pixels(bytes: &[u8]) -> io::Result<u32> {
         let inside = x >= 8 && y >= 8 && 2 * (2 * x + 1) + 3 * (2 * y + 1) < 272;
         let expected = if inside {
             count += 1;
-            INPUT.color
+            if smooth {
+                let unorm = |i: usize| (((i * 2 + 1) * 255 + 64) / 128) as u8;
+                [64, unorm(y), unorm(x), 255]
+            } else {
+                INPUT.color
+            }
         } else {
             INPUT.clear
         };
@@ -284,11 +432,11 @@ mod tests {
     #[test]
     fn verify_every_prepared_reference_in_each_slot() {
         let image = INPUT.encode(BASE, 0x809).unwrap();
-        let (space, a, b) = graph(map(), &image, 64 * 64 * 4).unwrap();
+        let (space, a, b) = graph(map(), &image, 64 * 64 * 4, None).unwrap();
         assert_eq!(space.check(&a).unwrap().handles(), &[1, 3, 4]);
         assert_eq!(space.check(&b).unwrap().handles(), &[1, 2, 3, 4, 5]);
         let accepts = |image: &triangle::Jobs| {
-            graph(map(), image, 64 * 64 * 4)
+            graph(map(), image, 64 * 64 * 4, None)
                 .is_ok_and(|(s, x, y)| s.check(&x).is_ok() && s.check(&y).is_ok())
         };
         for field in [
@@ -307,9 +455,74 @@ mod tests {
     }
 
     #[test]
+    fn linked_graph_binds_both_push_arrays_and_interpolated_storage() {
+        let p = gradient().unwrap();
+        let vs = p.push(ShaderStage::Vertex, [64, 64], &[1.0; 6]).unwrap();
+        let fs = p.push(ShaderStage::Fragment, [64, 64], &[1.0; 6]).unwrap();
+        let pack = || {
+            INPUT
+                .encode_linked(
+                    BASE,
+                    0x809,
+                    triangle::Stages {
+                        code: p.code(),
+                        fragment_entry: p.fragment_entry(),
+                        vertex_push: &vs,
+                        fragment_push: &fs,
+                        varying: true,
+                    },
+                )
+                .unwrap()
+        };
+        let image = pack();
+        let (s, a, b) = graph(map(), &image, 64 * 64 * 4, Some(&p)).unwrap();
+        assert_eq!(s.check(&a).unwrap().handles(), &[1, 3, 4]);
+        assert_eq!(s.check(&b).unwrap().handles(), &[1, 2, 3, 4, 5]);
+        let g = &image.geometry;
+        assert_eq!(ptr(g, 112), BASE.geometry + 1344);
+        assert_eq!(ptr(g, 368), BASE.geometry + 1600);
+        assert_eq!(ptr(g, 144), BASE.geometry + 1856);
+        assert_eq!(ptr(g, 400), ptr(g, 144));
+        assert_eq!(ptr(g, 408), BASE.geometry + 848);
+        assert_eq!(ptr(g, 1872), BASE.geometry + 1921);
+        assert_eq!(ptr(g, 512), BASE.code + p.fragment_entry() as u64);
+        assert_eq!(ptr(g, 496) >> 15, vs.len() as u64 / 2);
+        assert_eq!(ptr(g, 560) >> 15, fs.len() as u64 / 2);
+        for offset in [112, 144, 368, 400, 408, 512, 1856, 1872] {
+            let mut bad = pack();
+            bad.geometry[offset] ^= 64;
+            let accepted = graph(map(), &bad, 64 * 64 * 4, Some(&p))
+                .is_ok_and(|(s, a, b)| s.check(&a).is_ok() && s.check(&b).is_ok());
+            assert!(!accepted, "geometry pointer {offset}");
+        }
+    }
+
+    #[test]
+    fn interpolated_oracle_rejects_flat_fill_and_channel_swap() {
+        let mut image = [INPUT.clear; 4096];
+        for y in 8usize..40 {
+            for x in 8usize..56 {
+                let uv = |i: usize| (i as f32 + 0.5) / 64.0;
+                if (uv(x) - 0.125) / 0.75 + (uv(y) - 0.125) / 0.5 < 1.0 {
+                    image[y * 64 + x] = [
+                        64,
+                        (uv(y) * 255.).round() as u8,
+                        (uv(x) * 255.).round() as u8,
+                        255,
+                    ];
+                }
+            }
+        }
+        assert_eq!(check_pixels(image.as_flattened(), true).unwrap(), 768);
+        assert!(check_pixels(image.as_flattened(), false).is_err());
+        image[9 * 64 + 10].swap(1, 2);
+        assert!(check_pixels(image.as_flattened(), true).is_err());
+    }
+
+    #[test]
     fn independent_area_reference_and_negative_controls() {
         let mut image = [INPUT.clear; 4096];
-        assert!(check_pixels(image.as_flattened()).is_err());
+        assert!(check_pixels(image.as_flattened(), false).is_err());
         for y in 8..40 {
             for x in 8..56 {
                 let w = (x as f32 - 7.5) / 48.0 + (y as f32 - 7.5) / 32.0;
@@ -318,8 +531,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(check_pixels(image.as_flattened()).unwrap(), 768);
+        assert_eq!(check_pixels(image.as_flattened(), false).unwrap(), 768);
         image[8 * 64 + 8] = INPUT.clear;
-        assert!(check_pixels(image.as_flattened()).is_err());
+        assert!(check_pixels(image.as_flattened(), false).is_err());
     }
 }

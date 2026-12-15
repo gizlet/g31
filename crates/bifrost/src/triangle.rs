@@ -8,7 +8,11 @@ use crate::{
 /// Geometry image layout. Vertex and tiler headers, then aligned descriptors
 /// and the per-draw input/output area. The trailing tiler allocation includes
 /// the heap descriptor at CONTEXT + 192.
-pub const GEOMETRY_BYTES: usize = 1344;
+pub const GEOMETRY_BYTES: usize = 1984;
+pub const VS_PUSH: usize = 1344;
+pub const FS_PUSH: usize = 1600;
+pub const VARYING_BUFFERS: usize = 1856;
+pub const VARYING_DATA: usize = 1920;
 pub const TILER_JOB: usize = 192;
 pub const POSITIONS: usize = 1024;
 pub const CONTEXT: usize = 1088;
@@ -35,10 +39,10 @@ pub struct Addresses {
 }
 
 #[derive(Debug)]
-pub struct Jobs {
+pub struct Jobs<C = [u8; isa::GRAPHICS_CODE_BYTES]> {
     pub geometry: [u8; GEOMETRY_BYTES],
     pub fragment: [u8; CLEAR_BYTES],
-    pub code: [u8; isa::GRAPHICS_CODE_BYTES],
+    pub code: C,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,11 +56,11 @@ pub struct Triangle {
     pub clear: [u8; 4],
 }
 
-fn validate(a: Addresses, target_bytes: u64) -> Result<(), Error> {
+fn validate(a: Addresses, target_bytes: u64, code_bytes: u64) -> Result<(), Error> {
     let regions = [
         (a.geometry, GEOMETRY_BYTES as u64, 64),
         (a.fragment, CLEAR_BYTES as u64, 64),
-        (a.code, isa::GRAPHICS_CODE_BYTES as u64, 16),
+        (a.code, code_bytes, 16),
         (a.heap, u64::from(HEAP_BYTES), u64::from(HEAP_BYTES)),
         (a.target, target_bytes, 64),
     ];
@@ -69,7 +73,7 @@ fn validate(a: Addresses, target_bytes: u64) -> Result<(), Error> {
             return Err(Error::Overlap);
         }
     }
-    if a.code >> 24 != (a.code + isa::GRAPHICS_CODE_BYTES as u64 - 1) >> 24 {
+    if a.code >> 24 != (a.code + code_bytes - 1) >> 24 {
         return Err(Error::InvalidAddress);
     }
     Ok(())
@@ -96,7 +100,11 @@ impl Triangle {
             return Err(Error::InvalidExtent);
         }
         let mut fragment = encode_clear_rgba8(a.fragment, a.target, w, h, self.stride, self.clear)?;
-        validate(a, u64::from(self.stride) * u64::from(h))?;
+        validate(
+            a,
+            u64::from(self.stride) * u64::from(h),
+            isa::GRAPHICS_CODE_BYTES as u64,
+        )?;
         let addr = |offset: usize| a.geometry + offset as u64;
         let mut g = [0; GEOMETRY_BYTES];
         let b = &mut g[..];
@@ -190,13 +198,102 @@ impl Triangle {
             heap_gpu: a.heap,
             heap_bytes: HEAP_BYTES,
         };
-        b[CONTEXT..].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
+        b[CONTEXT..VS_PUSH].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
         // Enable bin traversal. The fragment-only clear form leaves this null.
         double(&mut fragment, 120, addr(CONTEXT));
         Ok(Jobs {
             geometry: g,
             fragment,
             code: isa::flat_shaders(),
+        })
+    }
+}
+
+/// Linked executable and instantiated push words. Push arrays contain
+/// complete 64-bit pairs. The vertex executable is always first.
+pub struct Stages<'a, 'p> {
+    pub code: &'a [u8],
+    pub fragment_entry: usize,
+    pub vertex_push: &'p [u32],
+    pub fragment_push: &'p [u32],
+    pub varying: bool,
+}
+
+impl Triangle {
+    pub fn encode_linked<'a>(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        stages: Stages<'a, '_>,
+    ) -> Result<Jobs<&'a [u8]>, Error> {
+        let Stages {
+            code,
+            fragment_entry,
+            vertex_push,
+            fragment_push,
+            varying,
+        } = stages;
+        if fragment_entry < 128
+            || !fragment_entry.is_multiple_of(16)
+            || !code.len().is_multiple_of(16)
+            || code.len().saturating_sub(fragment_entry) < 128
+            || code[fragment_entry - isa::PREFETCH_PADDING..fragment_entry]
+                .iter()
+                .any(|&x| x != 0)
+            || code[code.len() - isa::PREFETCH_PADDING..]
+                .iter()
+                .any(|&x| x != 0)
+        {
+            return Err(Error::InvalidJob);
+        }
+        if vertex_push.len() < 6
+            || [vertex_push, fragment_push]
+                .iter()
+                .any(|v| v.len() > 64 || !v.len().is_multiple_of(2))
+        {
+            return Err(Error::InvalidUniform);
+        }
+        validate(
+            a,
+            u64::from(self.stride) * u64::from(self.size[1]),
+            code.len() as u64,
+        )?;
+        let Jobs {
+            mut geometry,
+            fragment,
+            ..
+        } = self.encode(a, tiler_features)?;
+        let b = &mut geometry;
+        let addr = |pos: usize| a.geometry + pos as u64;
+        double(b, FS, a.code + fragment_entry as u64);
+        for (data, storage, pointer, rsd, preload) in [
+            (vertex_push, VS_PUSH, 112, VS, 3 << 13),
+            (fragment_push, FS_PUSH, 368, FS, 1 << 7),
+        ] {
+            double(b, pointer, if data.is_empty() { 0 } else { addr(storage) });
+            word(b, rsd + 48, preload | ((data.len() as u32 / 2) << 15));
+            for (i, &value) in data.iter().enumerate() {
+                word(b, storage + i * 4, value);
+            }
+        }
+        if varying {
+            // Position = VS output 0. Color = VS output 1 / FS input 0,
+            // backed by buffer 1 in the same terminated buffer array.
+            word(b, VS + 12, 0x20001);
+            word(b, FS + 12, 0x10000);
+            double(b, 144, addr(VARYING_BUFFERS));
+            double(b, 400, addr(VARYING_BUFFERS));
+            double(b, 408, addr(OUTPUT + 8));
+            word(b, OUTPUT + 8, (191 << 22) | 1);
+            b.copy_within(OUTPUT_BUFFER..OUTPUT_BUFFER + 16, VARYING_BUFFERS);
+            double(b, VARYING_BUFFERS + 16, addr(VARYING_DATA) | 1);
+            word(b, VARYING_BUFFERS + 24, 16);
+            word(b, VARYING_BUFFERS + 28, 48);
+        }
+        Ok(Jobs {
+            geometry,
+            fragment,
+            code,
         })
     }
 }
