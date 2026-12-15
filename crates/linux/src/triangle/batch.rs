@@ -1,10 +1,12 @@
 //! Several immutable program and uniform snapshots share one render pass.
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
+use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
 use super::{
     Addresses, Buffer, CLEAR_BYTES, Device, Fence, GEOMETRY_BYTES, HEAP_BYTES, Mapping, MemoryKind,
     Program, Record, ShaderStage, Stage, Triangle, batch_graph, input, invalid, triangle,
 };
+use crate::RasterState;
 use g31_execution::{AddressSpace, Chain};
 use std::io;
 use triangle::StoreOrder;
@@ -22,12 +24,14 @@ struct Plan<'a> {
     offsets: Vec<u64>,
     output_bytes: u64,
     order: StoreOrder,
-    texture: Option<Mapping>,
+    textures: Vec<Option<TextureInfo>>,
+    states: Vec<RasterState>,
+    depth: Option<DepthInfo>,
 }
 
 struct Packet {
     draws: Vec<[u8; GEOMETRY_BYTES]>,
-    fragment: [u8; CLEAR_BYTES],
+    fragment: [u8; CLEAR_BYTES + 64],
 }
 
 impl<'a> Plan<'a> {
@@ -69,13 +73,25 @@ impl<'a> Plan<'a> {
                 code.extend_from_slice(bytes);
             }
         }
+        let mut textures = Vec::new();
+        let mut states = Vec::new();
+        textures
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        states
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        textures.resize(draws.len(), None);
+        states.resize(draws.len(), RasterState::default());
         Ok(Self {
             draws,
             output_bytes,
             code,
             offsets,
             order: StoreOrder::Rgba,
-            texture: None,
+            textures,
+            states,
+            depth: None,
         })
     }
 
@@ -84,7 +100,7 @@ impl<'a> Plan<'a> {
         draws
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
-        let mut fragment = [0; CLEAR_BYTES];
+        let mut fragment = [0; CLEAR_BYTES + 64];
         for (i, item) in self.draws.iter().enumerate() {
             let push = |stage| {
                 item.program
@@ -118,16 +134,35 @@ impl<'a> Plan<'a> {
                     self.order,
                 )
                 .map_err(io::Error::other)?;
-            if let Some(texture) = self.texture {
+            if item.program.uv_attribute().is_some() != self.states[i].uv.is_some() {
+                return Err(invalid("UV binding and shader do not match"));
+            }
+            self.states[i]
+                .apply(
+                    &mut instance.geometry,
+                    item.triangle.size,
+                    self.depth.is_some(),
+                )
+                .map_err(io::Error::other)?;
+            if let Some(info) = self.textures[i] {
+                let texture = info.mapping;
                 if item.program.sampler().is_none() {
                     return Err(invalid("unexpected texture binding"));
                 }
                 instance.geometry[352..360].copy_from_slice(&texture.gpu_va.to_le_bytes());
-                instance.geometry[360..368].copy_from_slice(&(texture.gpu_va + 32).to_le_bytes());
+                let sampler = texture
+                    .gpu_va
+                    .checked_add(32)
+                    .ok_or(invalid("sampler pointer overflow"))?;
+                instance.geometry[360..368].copy_from_slice(&sampler.to_le_bytes());
                 instance.geometry[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
             }
             if i == 0 {
-                fragment = instance.fragment;
+                if let Some(depth) = self.depth {
+                    depth.frame(item.triangle, self.order, addresses, &mut fragment)?;
+                } else {
+                    fragment[..CLEAR_BYTES].copy_from_slice(&instance.fragment);
+                }
             }
             draws.push(instance.geometry);
         }
@@ -154,15 +189,19 @@ impl<'a> Plan<'a> {
                 program: Some(program),
                 code_bytes: program.code().len() as u64,
                 code_offset: self.offsets[i],
+                texture: self.textures[i],
             });
         }
         batch_graph(
             mappings,
             &records,
-            &image.fragment,
+            &image.fragment[..self.fragment_bytes()],
             self.output_bytes,
-            self.texture,
+            self.depth,
         )
+    }
+    fn fragment_bytes(&self) -> usize {
+        CLEAR_BYTES + if self.depth.is_some() { 64 } else { 0 }
     }
 }
 
@@ -203,12 +242,86 @@ impl Device {
     ) -> io::Result<super::Submitted> {
         let mut plan = Plan::new(draws)?;
         plan.order = order;
-        plan.texture = texture.map(Buffer::mapping);
+        plan.textures
+            .fill(texture.map(|t| TextureInfo::probe(t.mapping())));
+        self.execute(&plan, dst, inputs, texture.as_slice(), None)
+    }
+
+    /// Execute mixed textured and solid triangles in order. One full color
+    /// clear and an optional D24S8 clear apply to the entire pass. All
+    /// position, UV, texture and uniform references are captured per draw.
+    pub fn draw_raster_batch(
+        &self,
+        draws: &[RasterDraw<'_>],
+        dst: &Buffer,
+        bgra: bool,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.submit_raster(draws, dst, bgra, depth, inputs)
+            .map(|s| s.finish)
+    }
+
+    pub(super) fn submit_raster(
+        &self,
+        draws: &[RasterDraw<'_>],
+        dst: &Buffer,
+        bgra: bool,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<super::Submitted> {
+        if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
+            return Err(invalid("invalid render pass size"));
+        }
+        if depth.is_some_and(|d| d.buffer.is_heap() || d.buffer.file_id() != self.id()) {
+            return Err(invalid("invalid depth buffer"));
+        }
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        commands.extend(draws.iter().map(|item| item.draw));
+        let mut plan = Plan::new(&commands)?;
+        if bgra {
+            plan.order = StoreOrder::Bgra;
+        }
+        plan.depth = depth.map(DepthInfo::from);
+        let mut textures: Vec<&Buffer> = Vec::new();
+        textures
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        for (i, record) in draws.iter().enumerate() {
+            plan.states[i] = record.state;
+            if let Some(src) = record.texture {
+                if src.buffer.file_id() != self.id() {
+                    return Err(invalid("foreign sampled texture"));
+                }
+                plan.textures[i] = Some(src.info);
+                if !textures
+                    .iter()
+                    .any(|other| other.handle() == src.buffer.handle())
+                {
+                    textures.push(&src.buffer);
+                }
+            }
+        }
+        self.execute(&plan, dst, inputs, &textures, depth.map(|v| v.buffer))
+    }
+
+    fn execute(
+        &self,
+        plan: &Plan<'_>,
+        dst: &Buffer,
+        inputs: &[&Fence],
+        textures: &[&Buffer],
+        depth: Option<&Buffer>,
+    ) -> io::Result<super::Submitted> {
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < plan.output_bytes {
             return Err(invalid("invalid triangle destination"));
         }
-        let geometry = self.allocate((GEOMETRY_BYTES * draws.len()) as u32, MemoryKind::Data)?;
-        let fragment = self.allocate(CLEAR_BYTES as u32, MemoryKind::Data)?;
+        let geometry =
+            self.allocate((GEOMETRY_BYTES * plan.draws.len()) as u32, MemoryKind::Data)?;
+        let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
         let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
         let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
         let image = plan.encode(
@@ -226,19 +339,18 @@ impl Device {
         let vt = space.check(&first).map_err(io::Error::other)?;
         let fs = space.check(&second).map_err(io::Error::other)?;
         geometry.write(0, image.draws.as_flattened())?;
-        fragment.write(0, &image.fragment)?;
+        fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
         code.write(0, &plan.code)?;
-        let mut vt_buffers = [&geometry, &code, &heap, &heap];
-        let mut fs_buffers = [&geometry, &fragment, &code, &heap, dst, dst];
-        let (n, m) = if let Some(src) = texture {
-            vt_buffers[3] = src;
-            fs_buffers[5] = src;
-            (4, 6)
-        } else {
-            (3, 5)
-        };
-        let ready = self.submit(&vt, &vt_buffers[..n], inputs, Stage::VertexTiler)?;
-        let finish = self.submit(&fs, &fs_buffers[..m], &[&ready], Stage::Fragment)?;
+        let mut all = Vec::new();
+        all.try_reserve_exact(textures.len() + 6)
+            .map_err(io::Error::other)?;
+        all.extend([&geometry, &code, &heap]);
+        all.extend_from_slice(textures);
+        let js1 = all.len();
+        all.extend([&fragment, dst]);
+        all.extend(depth);
+        let ready = self.submit(&vt, &all[..js1], inputs, Stage::VertexTiler)?;
+        let finish = self.submit(&fs, &all, &[&ready], Stage::Fragment)?;
         Ok(super::Submitted {
             geometry,
             fragment,
@@ -425,6 +537,70 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pass_tracks_each_image_and_depth_plane_and_rejects_aliases() {
+        let textured = crate::triangle::sampled::program().unwrap();
+        let solid = gradient().unwrap();
+        let tex = BatchDraw {
+            program: &textured,
+            uniforms: &[],
+            triangle: INPUT,
+        };
+        let draws = [
+            tex,
+            BatchDraw {
+                program: &solid,
+                uniforms: &[1.; 6],
+                triangle: INPUT,
+            },
+            tex,
+        ];
+        let mut plan = Plan::new(&draws).unwrap();
+        let mapping = |id: u32| Mapping {
+            handle: id,
+            generation: id as u64,
+            reservation: id as u64,
+            size: 16384,
+            gpu_va: u64::from(id + 1) << 24,
+            ..map()[0]
+        };
+        plan.textures[0] = Some(TextureInfo::probe(mapping(6)));
+        plan.textures[2] = Some(TextureInfo::probe(mapping(7)));
+        plan.depth = Some(DepthInfo {
+            mapping: mapping(8),
+            stride: 256,
+            depth: 1.,
+            stencil: 22,
+        });
+        let mut packet = plan.encode(BASE, 0x809).unwrap();
+        let (s, vt, fs) = plan.graph(&packet, map()).unwrap();
+        assert_eq!(s.check(&vt).unwrap().handles(), &[1, 3, 4, 6, 7]);
+        assert_eq!(s.check(&fs).unwrap().handles(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        for (i, expected) in [mapping(6).gpu_va, 0, mapping(7).gpu_va]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ptr(&packet.draws[i], 352), expected);
+        }
+        assert_eq!(ptr(&packet.fragment, 40), BASE.fragment + 67);
+        assert_eq!(ptr(&packet.fragment, 80), BASE.fragment + 320);
+        assert_eq!(ptr(&packet.fragment, 208), mapping(8).gpu_va);
+        assert_eq!(ptr(&packet.fragment, 288), BASE.target);
+        for offset in [40, 80, 208, 216, 288] {
+            packet.fragment[offset] ^= 64;
+            assert!(
+                !plan
+                    .graph(&packet, map())
+                    .is_ok_and(|(s, _, f)| s.check(&f).is_ok())
+            );
+            packet.fragment[offset] ^= 64;
+        }
+        plan.textures[2] = Some(TextureInfo::probe(mapping(8)));
+        assert!(plan.graph(&packet, map()).is_err());
+        plan.depth.as_mut().unwrap().mapping.size -= 1;
+        assert!(plan.encode(BASE, 0x809).is_err());
+    }
+
+    #[test]
     fn sampled_shader_requires_live_bound_texture_in_both_chains() {
         use crate::triangle::sampled;
         let program = sampled::program().unwrap();
@@ -440,7 +616,7 @@ mod tests {
             gpu_va: 0x7000000,
             ..map()[0]
         };
-        plan.texture = Some(texture);
+        plan.textures.fill(Some(TextureInfo::probe(texture)));
         let mut image = plan.encode(BASE, 0x809).unwrap();
         let (space, vt, fs) = plan.graph(&image, map()).unwrap();
         assert_eq!(space.check(&vt).unwrap().handles(), &[1, 3, 4, 6]);
@@ -456,12 +632,12 @@ mod tests {
                 image.draws[i][offset] ^= 32;
             }
         }
-        plan.texture = Some(Mapping {
+        plan.textures.fill(Some(TextureInfo::probe(Mapping {
             size: 831,
             ..texture
-        });
+        })));
         assert!(plan.graph(&image, map()).is_err());
-        plan.texture = Some(map()[4]);
+        plan.textures.fill(Some(TextureInfo::probe(map()[4])));
         assert!(plan.graph(&image, map()).is_err());
     }
 

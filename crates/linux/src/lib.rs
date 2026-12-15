@@ -9,12 +9,14 @@ mod tiled;
 mod timing;
 mod triangle;
 mod uapi;
+pub use g31_bifrost::raster::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};
 pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, MemoryKind};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
 pub use triangle::batch::BatchDraw;
 pub use triangle::input::{MAX_BATCH_DRAWS, indexed_positions, vertex_positions};
+pub use triangle::raster::{DepthStencil, RasterDraw, SampledImage};
 
 use std::{
     fs::File,
