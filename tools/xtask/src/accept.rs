@@ -37,13 +37,18 @@ pub fn reference() -> Result<()> {
         "expected a Lavapipe manifest"
     );
     // Run in separate processes so LLVM's native vector width is fixed
-    // before the first device is created. Check the observed width too.
+    // before the first device is created. Lavapipe can reuse cached code
+    // compiled for a different forced width even across processes.
+    // Disable its disk cache here and check the observed width too.
     for (bits, width) in [("128", 4), ("256", 8)] {
         let subgroups = fixture_with_env(
             "device::tests::subgroups::reference::software_subgroup_reference",
             false,
             Some(&manifest),
-            &[("LP_NATIVE_VECTOR_WIDTH", bits)],
+            &[
+                ("LP_NATIVE_VECTOR_WIDTH", bits),
+                ("MESA_SHADER_CACHE_DISABLE", "true"),
+            ],
         )?;
         subgroup_workload(&subgroups, true, width)?;
     }

@@ -296,7 +296,9 @@ may reach submission. The [readback checks](../crates/vulkan/src/device/tests/su
 track unique lanes, the elected lane and all padding without assuming
 that the local X order is the physical lane order. The reference probe
 starts Lavapipe separately at 128 and 256 vector bits and checks that
-the observed subgroup sizes are four and eight respectively.
+the observed subgroup sizes are four and eight respectively. Each of
+these processes disables Mesa's shader disk cache to prevent a program
+compiled with one vector width from being reused with the other.
 
 Hardware scheduling of short workgroups, active masks, cache effects,
 and actual GPU results still require board verification. General subgroup
