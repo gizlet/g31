@@ -1,12 +1,14 @@
-//! Vulkan scalar compute frontend for logical GLSL450 SPIR-V 1.3–1.6.
-//! Accept one straight-line GLCompute entry, one output SSBO member,
-//! optional scalar push constants and scalar specialization constants.
+//! Vulkan compute frontend for logical GLSL450 SPIR-V 1.0–1.6.
+//! One straight-line GLCompute entry stores either a single scalar or
+//! one 32-bit word per invocation at the exact global X index.
 //! Unknown features, extra entry points and side effects are rejected.
 //! Opcode numbers follow Khronos' SPIR-V and GLSL.std.450 grammars.
-use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, reserve};
+use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, compile_indexed, reserve};
 use std::fmt;
 
 pub(crate) const MAX_WORDS: usize = MAX_NODES * 8;
+const INPUT: u32 = 1;
+const UNIFORM: u32 = 2;
 const PUSH: u32 = 9;
 const STORAGE: u32 = 12;
 
@@ -23,7 +25,7 @@ pub enum FrontendError {
 
 impl fmt::Display for FrontendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SPIR-V scalar compute: {self:?}")
+        write!(f, "SPIR-V compute: {self:?}")
     }
 }
 impl std::error::Error for FrontendError {}
@@ -33,6 +35,8 @@ pub struct Module {
     pub kernel: ScalarKernel,
     pub set: u32,
     pub binding: u32,
+    /// Reflected local workgroup shape in X/Y/Z order.
+    pub local_size: [u32; 3],
     /// Size of the declared push block. The kernel consumes words up to
     /// its last live member, including any gaps between declared offsets.
     pub push_bytes: u32,
@@ -49,6 +53,7 @@ enum Kind<'a> {
     SignedIndex,
     Scalar(Type),
     Vector3(u32),
+    RuntimeArray(u32),
     Struct(&'a [u32]),
     Pointer(u32, u32),
     Variable(u32, u32),
@@ -59,11 +64,11 @@ enum Kind<'a> {
         spec: bool,
     },
     Workgroup,
-    Access {
-        class: u32,
-        ty: u32,
-        offset: u32,
-    },
+    PushField(u32, u8),
+    GlobalXPointer(u32),
+    InvocationVector(u32),
+    ArrayPointer(u32, u32),
+    OutputPointer(u32),
     Value {
         ty: u32,
         node: usize,
@@ -73,6 +78,9 @@ enum Kind<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Decorations {
     block: bool,
+    buffer_block: bool,
+    global_id: bool,
+    array_stride: bool,
     non_readable: bool,
     spec_id: Option<u32>,
     set: Option<u32>,
@@ -93,17 +101,22 @@ impl Id<'_> {
         let mut d = self.decorations;
         match self.kind {
             Kind::Struct(fields) => {
-                if !d.block
+                if d.block == d.buffer_block
                     || d.members != ((1u64 << fields.len()) - 1)
                     || (d.unreadable_members & !d.members) != 0
                 {
                     return false;
                 }
                 d.block = false;
+                d.buffer_block = false;
                 d.members = 0;
                 d.unreadable_members = 0;
             }
-            Kind::Variable(STORAGE, _) => {
+            Kind::Variable(INPUT, _) if d.global_id => d.global_id = false,
+            Kind::Variable(INPUT, _) => return false,
+            Kind::RuntimeArray(_) if d.array_stride => d.array_stride = false,
+            Kind::RuntimeArray(_) => return false,
+            Kind::Variable(STORAGE | UNIFORM, _) => {
                 if d.set.take().is_none() || d.binding.take().is_none() {
                     return false;
                 }
@@ -166,7 +179,10 @@ fn decorate(ids: &mut [Id<'_>], op: u16, args: &[u32]) -> Option<()> {
     let d = &mut ids.get_mut(target as usize)?.decorations;
     match (op, payload) {
         (71, [1, n]) if d.spec_id.is_none() => d.spec_id = Some(*n),
-        (71, [2]) if !d.block => d.block = true,
+        (71, [2]) if !d.block && !d.buffer_block => d.block = true,
+        (71, [3]) if !d.block && !d.buffer_block => d.buffer_block = true,
+        (71, [6, 4]) if !d.array_stride => d.array_stride = true,
+        (71, [11, 28]) if !d.global_id => d.global_id = true,
         (71, [11, 25]) if !d.workgroup_size => d.workgroup_size = true,
         (71, [25]) if !d.non_readable => d.non_readable = true,
         (71, [33, n]) if d.binding.is_none() => d.binding = Some(*n),
@@ -205,7 +221,11 @@ struct Parser<'a> {
     phase: Phase,
     entry_id: u32,
     interfaces: &'a [u32],
-    variables: [Option<u32>; 2],
+    // SSBO, push block and GlobalInvocationId input, respectively.
+    variables: [Option<u32>; 3],
+    version: u32,
+    local_size: [u32; 3],
+    indexed: bool,
     push_bytes: u32,
     output: Option<usize>,
 }
@@ -238,7 +258,10 @@ impl<'a> Parser<'a> {
                 self.interfaces = string_prefix(name, entry)?;
                 self.phase = LocalSize;
             }
-            (LocalSize, 16, [n, 17, 1, 1, 1]) if *n == self.entry_id => self.phase = Decorations,
+            (LocalSize, 16, [n, 17, x @ 1..=64, 1, 1]) if *n == self.entry_id => {
+                self.local_size = [*x, 1, 1];
+                self.phase = Decorations;
+            }
             (Decorations, 71 | 72, _) => decorate(&mut self.ids, op, args)?,
             (Decorations | Declarations, 19..=59, _) => {
                 self.phase = Declarations;
@@ -248,55 +271,39 @@ impl<'a> Parser<'a> {
                 define(&mut self.ids, *n, Kind::Label)?;
                 self.phase = Body;
             }
-            (Body, 65, [ptr, n, base, index]) => {
-                let Variable(class, block) = id(&self.ids, *base)? else {
-                    return None;
-                };
-                let Struct(fields) = id(&self.ids, block)? else {
-                    return None;
-                };
-                let Constant {
-                    ty: it,
-                    word: i,
-                    spec: false,
-                    ..
-                } = id(&self.ids, *index)?
-                else {
-                    return None;
-                };
-                if !matches!(id(&self.ids, it)?, SignedIndex | Scalar(Type::U32)) {
-                    return None;
-                }
-                let ty = *fields.get(i as usize)?;
-                if id(&self.ids, *ptr)? != Pointer(class, ty) {
-                    return None;
-                }
-                define(
-                    &mut self.ids,
-                    *n,
-                    Access {
-                        class,
-                        ty,
-                        offset: i,
-                    },
-                )?;
+            (Body, 65 | 66, [ptr, n, base, indices @ ..]) => {
+                let access = self.access(*ptr, *base, indices)?;
+                define(&mut self.ids, *n, access)?;
             }
-            (Body, 61, [ty, n, p]) => {
-                let Access {
-                    class: PUSH,
-                    ty: field,
-                    offset,
-                } = id(&self.ids, *p)?
-                else {
-                    return None;
+            (Body, 61, [ty, n, ptr]) => {
+                let kind = match id(&self.ids, *ptr)? {
+                    PushField(field, offset) if field == *ty => {
+                        let Scalar(t) = id(&self.ids, field)? else {
+                            return None;
+                        };
+                        let node = self.push(Expr::Input(t, offset))?;
+                        Value { ty: field, node }
+                    }
+                    GlobalXPointer(field) if field == *ty => {
+                        let node = self.push(Expr::GlobalInvocationX)?;
+                        Value { ty: field, node }
+                    }
+                    Variable(INPUT, vector) if vector == *ty => {
+                        let Vector3(element) = id(&self.ids, vector)? else {
+                            return None;
+                        };
+                        InvocationVector(element)
+                    }
+                    _ => return None,
                 };
-                if field != *ty {
-                    return None;
-                }
-                let Scalar(t) = id(&self.ids, *ty)? else {
-                    return None;
-                };
-                let node = self.push(Expr::Input(t, offset as u8))?;
+                define(&mut self.ids, *n, kind)?;
+            }
+            (Body, 81, [ty, n, vector, 0]) if id(&self.ids, *vector)? == InvocationVector(*ty) => {
+                let node = self.push(Expr::GlobalInvocationX)?;
+                define(&mut self.ids, *n, Value { ty: *ty, node })?;
+            }
+            (Body, 83, [ty, n, source]) => {
+                let node = node(&self.ids, *source, *ty)?;
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
             }
             (Body, 128..=133, [ty, n, x, y]) => {
@@ -327,12 +334,7 @@ impl<'a> Parser<'a> {
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
             }
             (Body, 62, [p, v]) => {
-                let Access {
-                    class: STORAGE,
-                    ty,
-                    offset: 0,
-                } = id(&self.ids, *p)?
-                else {
+                let OutputPointer(ty) = id(&self.ids, *p)? else {
                     return None;
                 };
                 self.output = Some(node(&self.ids, *v, ty)?);
@@ -345,6 +347,77 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
+    fn member_index(&self, index: u32) -> Option<usize> {
+        let Kind::Constant {
+            ty,
+            word,
+            spec: false,
+            ..
+        } = id(&self.ids, index)?
+        else {
+            return None;
+        };
+        matches!(
+            id(&self.ids, ty)?,
+            Kind::SignedIndex | Kind::Scalar(Type::U32)
+        )
+        .then_some(word as usize)
+    }
+
+    fn global_x(&self, index: u32) -> Option<()> {
+        let Kind::Value { ty, node } = id(&self.ids, index)? else {
+            return None;
+        };
+        // The submitter bounds exactly groups_x * local_size_x words.
+        // Arithmetic on the index, even an apparent identity, is outside
+        // that proof. A typed OpCopyObject retains the original SSA node.
+        (id(&self.ids, ty)? == Kind::Scalar(Type::U32)
+            && self.nodes.get(node) == Some(&Expr::GlobalInvocationX))
+        .then_some(())
+    }
+
+    fn access(&self, ptr: u32, base: u32, indices: &[u32]) -> Option<Kind<'a>> {
+        use Kind::*;
+        let (class, pointee, access) = match (id(&self.ids, base)?, indices) {
+            (Variable(INPUT, vector), [index]) if self.member_index(*index)? == 0 => {
+                let Vector3(t) = id(&self.ids, vector)? else {
+                    return None;
+                };
+                (INPUT, t, GlobalXPointer(t))
+            }
+            (Variable(PUSH, block), [index]) => {
+                let Struct(fields) = id(&self.ids, block)? else {
+                    return None;
+                };
+                let i = self.member_index(*index)?;
+                let field = *fields.get(i)?;
+                (PUSH, field, PushField(field, i as u8))
+            }
+            (Variable(class @ (UNIFORM | STORAGE), block), [member, tail @ ..])
+                if self.member_index(*member)? == 0 =>
+            {
+                let Struct([field]) = id(&self.ids, block)? else {
+                    return None;
+                };
+                match (id(&self.ids, *field)?, tail) {
+                    (Scalar(_), []) => (class, *field, OutputPointer(*field)),
+                    (RuntimeArray(t), []) => (class, *field, ArrayPointer(class, t)),
+                    (RuntimeArray(t), [index]) => {
+                        self.global_x(*index)?;
+                        (class, t, OutputPointer(t))
+                    }
+                    _ => return None,
+                }
+            }
+            (ArrayPointer(class, t), [index]) => {
+                self.global_x(*index)?;
+                (class, t, OutputPointer(t))
+            }
+            _ => return None,
+        };
+        (id(&self.ids, ptr)? == Pointer(class, pointee)).then_some(access)
+    }
+
     fn declare(&mut self, op: u16, args: &'a [u32], specs: &[(u32, u32)]) -> Option<()> {
         use Kind::*;
         let table = &self.ids;
@@ -354,6 +427,10 @@ impl<'a> Parser<'a> {
             (21, [n, 32, 1]) => (*n, SignedIndex),
             (22, [n, 32]) => (*n, Scalar(Type::F32)),
             (23, [n, t, 3]) if id(table, *t)? == Scalar(Type::U32) => (*n, Vector3(*t)),
+            (29, [n, t]) if matches!(id(table, *t)?, Scalar(_)) => (*n, RuntimeArray(*t)),
+            (30, [n, field]) if matches!(id(table, *field)?, RuntimeArray(_)) => {
+                (*n, Struct(&args[1..]))
+            }
             (30, [n, fields @ ..])
                 if !fields.is_empty()
                     && fields.len() <= 62
@@ -363,9 +440,22 @@ impl<'a> Parser<'a> {
             {
                 (*n, Struct(fields))
             }
-            (32, [n, class @ (PUSH | STORAGE), p])
-                if matches!(id(table, *p)?, Struct(_) | Scalar(_)) =>
-            {
+            (32, [n, class, p]) => {
+                let ty = id(table, *p)?;
+                let valid = match *class {
+                    INPUT => matches!(ty, Vector3(_) | Scalar(Type::U32)),
+                    PUSH => matches!(ty, Struct(_) | Scalar(_)),
+                    STORAGE | UNIFORM
+                        if (*class == STORAGE && self.version >= 0x10300)
+                            || (*class == UNIFORM && self.version <= 0x10300) =>
+                    {
+                        matches!(ty, Struct(_) | Scalar(_) | RuntimeArray(_))
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return None;
+                }
                 (*n, Pointer(*class, *p))
             }
             (33, [n, t]) if id(table, *t)? == Void => (*n, FunctionType),
@@ -397,8 +487,9 @@ impl<'a> Parser<'a> {
                 let Vector3(t) = id(table, *ty)? else {
                     return None;
                 };
-                for &v in [x, y, z] {
-                    if !matches!(id(table,v)?,Constant{ty:et,word:1,spec:false,..} if et==t) {
+                for (&v, expected) in [x, y, z].into_iter().zip(self.local_size) {
+                    if !matches!(id(table,v)?,Constant{ty:et,word,spec:false,..} if et==t && word==expected)
+                    {
                         return None;
                     }
                 }
@@ -408,15 +499,26 @@ impl<'a> Parser<'a> {
                 let Pointer(c, block) = id(table, *ptr)? else {
                     return None;
                 };
-                let Struct(fields) = id(table, block)? else {
-                    return None;
-                };
                 if c != *class {
                     return None;
                 }
-                let slot = match c {
-                    STORAGE if fields.len() == 1 => 0,
-                    PUSH if table[block as usize].decorations.unreadable_members == 0 => {
+                let decorations = table.get(block as usize)?.decorations;
+                let slot = match (c, id(table, block)?) {
+                    (INPUT, Vector3(_)) => 2,
+                    (STORAGE | UNIFORM, Struct([field]))
+                        if (c == STORAGE && decorations.block)
+                            || (c == UNIFORM && decorations.buffer_block) =>
+                    {
+                        self.indexed = matches!(id(table, *field)?, RuntimeArray(_));
+                        0
+                    }
+                    (PUSH, Struct(fields))
+                        if decorations.block
+                            && decorations.unreadable_members == 0
+                            && fields
+                                .iter()
+                                .all(|&f| matches!(id(table, f), Some(Scalar(_)))) =>
+                    {
                         self.push_bytes = fields.len() as u32 * 4;
                         1
                     }
@@ -466,7 +568,7 @@ pub fn compile_spirv(
     );
     let [
         0x0723_0203,
-        version @ (0x10300 | 0x10400 | 0x10500 | 0x10600),
+        version @ (0x10000 | 0x10100 | 0x10200 | 0x10300 | 0x10400 | 0x10500 | 0x10600),
         _,
         bound,
         0,
@@ -492,7 +594,10 @@ pub fn compile_spirv(
         phase: Phase::Capability,
         interfaces: &[],
         entry_id: 0,
-        variables: [None; 2],
+        variables: [None; 3],
+        version,
+        local_size: [1; 3],
+        indexed: false,
         push_bytes: 0,
         output: None,
     };
@@ -514,16 +619,28 @@ pub fn compile_spirv(
     }
     let interfaces = parser.interfaces;
     let vars = parser.variables;
-    if version < 0x10400 {
-        if !interfaces.is_empty() {
-            return Err(Entry);
-        }
-    } else if interfaces.len() != vars.iter().flatten().count()
-        || !vars.iter().flatten().all(|n| interfaces.contains(n))
+    // SPIR-V 1.0–1.3 lists only Input/Output storage classes.
+    // From 1.4 onward also require the storage and push variables.
+    let expected = if version < 0x10400 {
+        &vars[2..]
+    } else {
+        &vars[..]
+    };
+    if interfaces.len() != expected.iter().flatten().count()
+        || !expected.iter().flatten().all(|n| interfaces.contains(n))
     {
         return Err(Entry);
     }
-    if !parser.ids.iter().all(Id::accepts_decorations) {
+    if parser.indexed != vars[2].is_some()
+        || (!parser.indexed && parser.local_size != [1; 3])
+        || parser
+            .ids
+            .iter()
+            .filter(|id| id.decorations.workgroup_size)
+            .count()
+            > 1
+        || !parser.ids.iter().all(Id::accepts_decorations)
+    {
         return Err(Layout);
     }
     for (i, &(key, _)) in specs.iter().enumerate() {
@@ -538,10 +655,16 @@ pub fn compile_spirv(
     }
     let ssbo = vars[0].ok_or(Layout)? as usize;
     let d = parser.ids[ssbo].decorations;
+    let lower = if parser.indexed {
+        compile_indexed
+    } else {
+        compile
+    };
     Ok(Module {
-        kernel: compile(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
+        kernel: lower(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
         set: d.set.ok_or(Layout)?,
         binding: d.binding.ok_or(Layout)?,
+        local_size: parser.local_size,
         push_bytes: parser.push_bytes,
     })
 }

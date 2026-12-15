@@ -1,0 +1,37 @@
+; Equivalent address proof with a vector load, X extraction, an SSA
+; copy and two access chains. The stored float does not use the index.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "store" %global
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %global BuiltIn GlobalInvocationId
+OpDecorate %array ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %dst DescriptorSet 1
+OpDecorate %dst Binding 3
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%xyz = OpTypeVector %uint 3
+%array = OpTypeRuntimeArray %float
+%block = OpTypeStruct %array
+%in_ptr = OpTypePointer Input %xyz
+%out_ptr = OpTypePointer StorageBuffer %block
+%array_ptr = OpTypePointer StorageBuffer %array
+%element_ptr = OpTypePointer StorageBuffer %float
+%global = OpVariable %in_ptr Input
+%dst = OpVariable %out_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%value = OpConstant %float 0.125
+%main = OpFunction %void None %fn
+%label = OpLabel
+%gid = OpLoad %xyz %global
+%x = OpCompositeExtract %uint %gid 0
+%index = OpCopyObject %uint %x
+%base = OpAccessChain %array_ptr %dst %zero
+%addr = OpInBoundsAccessChain %element_ptr %base %index
+OpStore %addr %value
+OpReturn
+OpFunctionEnd
