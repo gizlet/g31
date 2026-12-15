@@ -27,7 +27,7 @@ on:
 
 permissions: {}
 
-# A fresh ARM64 pod downloads distro packages, Rust and the registry locks.
+# A fresh ARM64 pod downloads distro packages, Rust and the locked crates.
 # Keep Cargo's offline compile/test phase separate from these cold fetches.
 env:
   CARGO_NET_RETRY: 4
@@ -95,7 +95,8 @@ jobs:
           toolchain: 1.100.0
           components: clippy,rustfmt
       - run: cargo fetch --locked
-      - run: cargo xtask fetch
+      - name: Verify and stage locked registry inputs offline
+        run: cargo xtask fetch
       - run: cargo xtask verify
       - run: cargo clippy --workspace --offline --locked --all-targets -- -D warnings
       - name: Compare two clean driver and package builds
@@ -131,7 +132,7 @@ jobs:
           else
             echo "::notice::Wayland protocol tests require libwayland-client 1.23 or newer"
           fi
-      - name: Check Vulkan draw and XCB presentation with Lavapipe and Khronos validation
+      - name: Validate Vulkan compute, drawing and XCB presentation on Lavapipe
         run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity
@@ -160,7 +161,8 @@ jobs:
       - *prerequisites
       - *rust
       - run: cargo fetch --locked
-      - run: cargo xtask fetch
+      - name: Verify and stage locked registry inputs offline
+        run: cargo xtask fetch
       - run: cargo xtask build --target aarch64-unknown-linux-gnu --release
       - run: cargo xtask package --manifest dist/graphics.json
       - name: Require byte-identical files

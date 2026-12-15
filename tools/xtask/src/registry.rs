@@ -1,9 +1,11 @@
 //! Deterministic registry inventory. A required entry is not a support claim.
+mod bundle;
 use crate::{
     build::{file_hash, native},
     run,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use bundle::pack;
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,12 +79,21 @@ fn sources<'a>(sdk: &'a str) -> Result<Vec<Source<'a>>> {
     Ok(list)
 }
 impl Source<'_> {
-    fn materialize(&self, network: bool) -> Result<()> {
+    fn cache_path(&self) -> Result<std::path::PathBuf> {
         let name = &self.file;
         let path = Path::new(CACHE).join(name);
         for p in path.ancestors() {
             ensure!(!p.is_symlink(), "symlink in registry cache path {name}");
         }
+        ensure!(
+            !path.try_exists()? || path.is_file(),
+            "non-regular registry input {name}"
+        );
+        Ok(path)
+    }
+    fn materialize(&self, network: bool) -> Result<()> {
+        let name = &self.file;
+        let path = self.cache_path()?;
         if !path.try_exists()? && network {
             fs::create_dir_all(path.parent().unwrap())?;
             let stage = path.with_extension(format!("part-{}", std::process::id()));
@@ -134,7 +145,7 @@ fn inputs(network: bool) -> Result<()> {
     if !network {
         return sources.iter().try_for_each(|s| s.materialize(false));
     }
-    // Cold runners can fetch independent pinned headers concurrently. No
+    // Only an explicit bundle refresh can contact upstream sources. No
     // worker may outlive this step or write another worker's destination.
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -170,7 +181,7 @@ pub fn public_sdk() -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(payload)
 }
 pub fn fetch() -> Result<()> {
-    inputs(true)
+    bundle::check(true)
 }
 pub fn check_sdk_manifest(entries: &BTreeMap<String, String>) -> Result<()> {
     for src in sources(SDK_LOCK)? {
@@ -440,6 +451,7 @@ fn vulkan_features(write: bool) -> Result<()> {
 }
 
 pub fn check(write: bool) -> Result<()> {
+    bundle::check(false)?;
     inputs(false)?;
     vulkan_features(write)?;
     let mut table = String::from("target\tcommand\tcanonical_prototype\n");

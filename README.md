@@ -7,7 +7,7 @@ images, OTA and application dependencies.
 
 ## Local checks
 
-Use rustup with the checked-in Rust 1.100.0 toolchain, a C11 compiler, curl and
+Use rustup with the checked-in Rust 1.100.0 toolchain, a C11 compiler, xz and
 the GNU Linux AArch64 Rust target. On macOS, install Zig for the Linux ABI
 checks. Cross-linking also uses cargo-zigbuild and llvm-objcopy. Set
 `OBJCOPY` if the cross tool is not on PATH.
@@ -20,11 +20,17 @@ cargo xtask replay --case tests/replay/fused-es
 cargo xtask replay --case tests/replay/short-spirv
 ```
 
-The two fetch commands populate Cargo's cache and SHA-256 verified registry
-and UAPI files under target/registry. Verification runs offline. It checks
+Cargo fetches the locked Rust dependencies. The second command reads
+[the bundled inputs](registry/inputs.tar.xz) offline and installs only the
+SHA-256 verified registry, UAPI and SDK files under `target/registry`.
+Verification also runs offline. It checks
 the generated API inventory, C and Rust layouts, replay signatures, format,
 workspace tests and Linux target compilation. Run `cargo xtask generate` only
-when intentionally changing registry pins. Review the diff in
+when intentionally changing registry pins. To refresh the inputs after
+reviewing a lock change, run `cargo xtask bundle-registry` with an empty
+`target/registry` cache and curl installed. This maintainer command fetches
+missing files from the pinned URLs. Check the upstream notices under
+`registry/licenses` and review the diff in
 [commands.tsv](registry/commands.tsv) before committing. That inventory lists
 interfaces to implement and validate. It does not describe conformance.
 

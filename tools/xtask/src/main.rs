@@ -106,6 +106,7 @@ fn dispatch(args: &[String]) -> Result<()> {
             bench::host()
         }
         [cmd] if cmd == "fetch" => registry::fetch(),
+        [cmd] if cmd == "bundle-registry" => registry::pack(),
         [cmd] if cmd == "generate" => registry::check(true),
         [cmd] if cmd == "registry" => registry::check(false),
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
