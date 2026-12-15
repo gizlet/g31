@@ -35,6 +35,18 @@ struct Packet {
     fragment: [u8; CLEAR_BYTES + 64],
 }
 
+pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
+    if program.position_components() != if state.position_z.is_some() { 3 } else { 2 }
+        || program.uv_attribute().is_some() != state.uv.is_some()
+        || program.color_attribute().is_some() != state.colors.is_some()
+        || state.colors.is_some()
+            && (program.clip_distance_mask() != 0 || program.interpolator_count() != 2)
+    {
+        return Err(invalid("vertex bindings and linked shader do not match"));
+    }
+    Ok(())
+}
+
 impl<'a> Plan<'a> {
     fn new(draws: &'a [BatchDraw<'a>]) -> io::Result<Self> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
@@ -113,14 +125,7 @@ impl<'a> Plan<'a> {
         for (i, item) in self.draws.iter().enumerate() {
             let state = self.states[i];
             let program = item.program;
-            if program.position_components() != if state.position_z.is_some() { 3 } else { 2 }
-                || program.uv_attribute().is_some() != state.uv.is_some()
-                || program.color_attribute().is_some() != state.colors.is_some()
-                || state.colors.is_some()
-                    && (program.clip_distance_mask() != 0 || program.interpolator_count() != 2)
-            {
-                return Err(invalid("vertex bindings and linked shader do not match"));
-            }
+            vertex_bindings(program, &state)?;
             let push = |stage| {
                 item.program
                     .push(stage, item.triangle.size, item.uniforms)

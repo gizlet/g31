@@ -3,6 +3,7 @@
 //! A same-image load snapshots through a separate GPU BO first, so no pass
 //! ever samples its own writeback target.
 mod probe;
+mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
 use crate::{
     BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
@@ -184,10 +185,9 @@ fn quad<'a>(
     })
 }
 
-fn pass_count(ops: &[RenderOp<'_>], seed: bool, depth: bool) -> io::Result<usize> {
-    let mut n = if seed { 2 } else { 0 };
-    for op in ops {
-        n += match op {
+impl RenderOp<'_> {
+    fn triangles(&self, depth: bool) -> io::Result<usize> {
+        Ok(match self {
             RenderOp::Draw(r) => {
                 if !depth && (r.state.depth.is_some() || r.state.stencil.is_some()) {
                     return Err(invalid("missing depth or stencil storage"));
@@ -198,7 +198,14 @@ fn pass_count(ops: &[RenderOp<'_>], seed: bool, depth: bool) -> io::Result<usize
                 c.state(depth)?;
                 2
             }
-        };
+        })
+    }
+}
+
+fn pass_count(ops: &[RenderOp<'_>], seed: bool, depth: bool) -> io::Result<usize> {
+    let mut n = if seed { 2 } else { 0 };
+    for op in ops {
+        n += op.triangles(depth)?;
         if n > MAX_BATCH_DRAWS {
             return Err(invalid(
                 "pass exceeds triangle limit including seed and clear primitives",

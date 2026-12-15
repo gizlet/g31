@@ -1,0 +1,377 @@
+//! Split only between operations. The caller retains the original command
+//! slice, while all temporary command copies are bounded by one JM batch.
+use super::{
+    ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS, RenderOp, invalid,
+};
+use std::{io, time::Duration};
+
+// A continuation can need a color copy, a depth restore and a whole
+// two-triangle clear. It must always be able to make forward progress.
+const _: () = assert!(MAX_BATCH_DRAWS >= 6);
+
+#[derive(Clone, Copy)]
+struct Pass {
+    size: [u32; 2],
+    stride: u32,
+    depth: bool,
+    restore: bool,
+}
+
+impl Pass {
+    fn validate(&self, ops: &[RenderOp<'_>]) -> io::Result<()> {
+        if self.restore && !self.depth {
+            return Err(invalid("cannot restore a missing depth attachment"));
+        }
+        // Check the whole command stream before any snapshot or write.
+        // Full descriptor and address validation still happens per batch.
+        for op in ops {
+            op.triangles(self.depth)?;
+            if let RenderOp::Draw(r) = op {
+                let t = r.draw.triangle;
+                let p = r.draw.program;
+                if t.size != self.size
+                    || t.stride != self.stride
+                    || t.points.iter().flatten().any(|v| !v.is_finite())
+                    || r.draw.uniforms.len() != p.uniform_words()
+                    || p.sampler().is_some() != r.texture.is_some()
+                {
+                    return Err(invalid("invalid streamed triangle bindings"));
+                }
+                super::super::batch::vertex_bindings(p, &r.state)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run<'a, F>(
+        self,
+        load: ColorLoad<'a>,
+        mut ops: &[RenderOp<'_>],
+        inputs: &[&F],
+        mut wait: impl FnMut(&F) -> io::Result<()>,
+        mut submit: impl FnMut(ColorLoad<'a>, &[RenderOp<'_>], bool, &[&F]) -> io::Result<F>,
+    ) -> io::Result<F> {
+        self.validate(ops)?;
+        let mut previous = None;
+        loop {
+            let load = if previous.is_some() {
+                ColorLoad::Keep
+            } else {
+                load
+            };
+            let restore = if previous.is_some() {
+                self.depth
+            } else {
+                self.restore
+            };
+            let seed = !matches!(load, ColorLoad::Clear(_));
+            let mut draws = 2 * (usize::from(seed) + usize::from(restore));
+            let mut end = 0;
+            for op in ops {
+                draws += op.triangles(self.depth)?;
+                if draws > MAX_BATCH_DRAWS {
+                    break;
+                }
+                end += 1;
+            }
+            // One clear consumes two triangles, which must stay together.
+            let (batch, tail) = ops.split_at(end);
+            let done = match previous.as_ref() {
+                None => submit(load, batch, restore, inputs)?,
+                Some(fence) => {
+                    // Backpressure at a complete color + D24S8 boundary.
+                    // Even after the wait, explicitly order the next copy
+                    // after the preceding JS0 writer on the DRM timeline.
+                    wait(fence)?;
+                    submit(load, batch, restore, &[fence])?
+                }
+            };
+            if tail.is_empty() {
+                return Ok(done);
+            }
+            previous = Some(done);
+            ops = tail;
+        }
+    }
+}
+
+fn attachment_offset(offset: u64) -> io::Result<u32> {
+    u32::try_from(offset)
+        .ok()
+        .filter(|n| n.is_multiple_of(64))
+        .ok_or(invalid("invalid streamed color plane offset"))
+}
+
+impl Device {
+    /// Submit in original order, keeping the previous color and D24S8
+    /// results across batch boundaries. Only the last batch remains
+    /// asynchronous. The input fences are dependencies of the first batch.
+    ///
+    /// An error can follow a partial submission. Stop using the target as
+    /// a completed frame and do not replay the stream. The per-device
+    /// retirement queue retains the BOs and fences of every accepted job,
+    /// including snapshots and a JS1 job whose JS0 submission failed.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Same attachment and dependency contract as render_pass_at, plus the initial D24S8 load mode"
+    )]
+    pub fn render_pass_streamed(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        let offset = attachment_offset(offset)?;
+        dst.validate(self, offset)?;
+        let pass = Pass {
+            size: dst.size,
+            stride: dst.stride,
+            depth: depth.is_some(),
+            restore,
+        };
+        pass.run(
+            load,
+            ops,
+            inputs,
+            |prev| prev.wait(Duration::from_secs(5)),
+            |load, batch, keep_zs, deps| {
+                if keep_zs {
+                    let zs = depth.ok_or(invalid("cannot restore a missing depth attachment"))?;
+                    self.render_pass_keep_depth(dst, offset, load, batch, zs, deps)
+                } else {
+                    self.render_pass_at(dst, offset, load, batch, depth, deps)
+                }
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BatchDraw, RasterDraw, RasterState, RectClear,
+        triangle::{INPUT, gradient},
+    };
+    use std::cell::Cell;
+
+    const ZS: Pass = Pass {
+        size: INPUT.size,
+        stride: INPUT.stride,
+        depth: true,
+        restore: true,
+    };
+    const PLAIN: Pass = Pass {
+        depth: false,
+        restore: false,
+        ..ZS
+    };
+    const CLEAR: ColorLoad<'static> = ColorLoad::Clear([9, 8, 7, 6]);
+
+    fn draw(program: &super::super::Program) -> RenderOp<'_> {
+        RenderOp::Draw(RasterDraw {
+            draw: BatchDraw {
+                triangle: INPUT,
+                program,
+                uniforms: &[1.; 6],
+            },
+            texture: None,
+            state: RasterState::default(),
+        })
+    }
+
+    // Run the real splitter and verify borrowed slices, dependencies and
+    // restoration choices independently of GPU allocation and ioctls.
+    fn trace(pass: Pass, load: ColorLoad<'_>, ops: &[RenderOp<'_>]) -> Vec<usize> {
+        let mut used = 0;
+        let mut counts = vec![];
+        let waited = Cell::new(0);
+        let done = pass
+            .run(
+                load,
+                ops,
+                &[&997, &998],
+                |&n| {
+                    assert_eq!(n, waited.get() + 1);
+                    waited.set(n);
+                    Ok(())
+                },
+                |next, batch, zs, deps| {
+                    assert!(std::ptr::eq(batch, &ops[used..used + batch.len()]));
+                    used += batch.len();
+                    if counts.is_empty() {
+                        assert_eq!(deps, &[&997, &998]);
+                        assert_eq!(zs, pass.restore);
+                        assert_eq!(
+                            matches!(next, ColorLoad::Keep),
+                            matches!(load, ColorLoad::Keep)
+                        );
+                    } else {
+                        assert_eq!(deps, &[&counts.len()]);
+                        assert_eq!(zs, pass.depth);
+                        assert!(matches!(next, ColorLoad::Keep));
+                    }
+                    assert_eq!(waited.get(), counts.len());
+                    let seed = !matches!(next, ColorLoad::Clear(_));
+                    let draws = super::super::pass_count(batch, seed, pass.depth)?;
+                    assert!(draws + 2 * usize::from(zs) <= MAX_BATCH_DRAWS);
+                    counts.push(batch.len());
+                    Ok(counts.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(done, counts.len());
+        assert_eq!(waited.get() + 1, done);
+        assert_eq!(used, ops.len());
+        counts
+    }
+
+    #[test]
+    fn streamed_triangle_limits_account_for_both_initial_and_continuation_loads() {
+        let program = gradient().unwrap();
+        let ops = vec![draw(&program); 4096];
+        assert_eq!(trace(ZS, ColorLoad::Keep, &ops[..1020]), [1020]);
+        assert_eq!(trace(ZS, ColorLoad::Keep, &ops[..1021]), [1020, 1]);
+        assert_eq!(
+            trace(ZS, ColorLoad::Keep, &ops),
+            [1020, 1020, 1020, 1020, 16]
+        );
+        assert_eq!(trace(ZS, CLEAR, &ops), [1022, 1020, 1020, 1020, 14]);
+        assert_eq!(
+            trace(
+                Pass {
+                    restore: false,
+                    ..ZS
+                },
+                CLEAR,
+                &ops
+            ),
+            [1024, 1020, 1020, 1020, 12]
+        );
+        assert_eq!(trace(PLAIN, CLEAR, &ops), [1024, 1022, 1022, 1022, 6]);
+        assert_eq!(
+            trace(PLAIN, ColorLoad::Keep, &ops),
+            [1022, 1022, 1022, 1022, 8]
+        );
+        // An empty stream still has the initial load or clear to execute.
+        assert_eq!(trace(PLAIN, CLEAR, &[]), [0]);
+        assert_eq!(trace(ZS, ColorLoad::Keep, &[]), [0]);
+    }
+
+    #[test]
+    fn adjacent_masked_clears_are_not_split_when_one_draw_slot_remains() {
+        let program = gradient().unwrap();
+        let triangle = draw(&program);
+        let clear = |v| {
+            RenderOp::Clear(RectClear {
+                color: [v; 4],
+                color_mask: 5,
+                depth: Some(0.25),
+                stencil: Some((v, 0xf0)),
+                ..Default::default()
+            })
+        };
+        let mut ops = vec![triangle; 1019];
+        ops.extend([clear(11), clear(22)]);
+        ops.extend(std::iter::repeat_n(triangle, 1017));
+        ops.extend([clear(33), triangle]);
+        assert_eq!(trace(ZS, ColorLoad::Keep, &ops), [1019, 1018, 3]);
+        let mut ops = vec![triangle; 1018];
+        ops.extend([clear(44), clear(55), triangle]);
+        assert_eq!(trace(ZS, ColorLoad::Keep, &ops), [1019, 2]);
+    }
+
+    #[test]
+    fn invalid_tail_and_restore_errors_are_detected_before_submission() {
+        let program = gradient().unwrap();
+        let mut ops = vec![draw(&program); 2049];
+        let reject = |pass: Pass, ops: &[RenderOp<'_>]| {
+            let error = pass
+                .run(
+                    CLEAR,
+                    ops,
+                    &[] as &[&u32],
+                    |_| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        };
+        reject(
+            Pass {
+                restore: true,
+                ..PLAIN
+            },
+            &ops,
+        );
+        if let RenderOp::Draw(r) = &mut ops[2048] {
+            r.draw.triangle.stride += 64;
+        }
+        reject(ZS, &ops);
+        for clear in [
+            RectClear {
+                depth: Some(0.5),
+                ..Default::default()
+            },
+            RectClear {
+                stencil: Some((1, 0xff)),
+                ..Default::default()
+            },
+            RectClear {
+                color_mask: 16,
+                ..Default::default()
+            },
+        ] {
+            ops[2048] = RenderOp::Clear(clear);
+            reject(PLAIN, &ops);
+        }
+        assert_eq!(attachment_offset(256).unwrap(), 256);
+        for bad in [1, 63, 65, 1 << 32, u64::MAX] {
+            assert!(attachment_offset(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn no_replay_after_timeout_or_partial_submit() {
+        let p = gradient().unwrap();
+        let ops = vec![draw(&p); 4096];
+        for timeout in [true, false] {
+            let mut submitted = 0;
+            let mut waited = 0;
+            let result = ZS.run(
+                ColorLoad::Keep,
+                &ops,
+                &[],
+                |&id| {
+                    waited += 1;
+                    assert_eq!(id, waited);
+                    if timeout && waited == 2 {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Ok(())
+                },
+                |_, batch, _, _| {
+                    assert_eq!(batch.as_ptr(), ops[submitted * 1020..].as_ptr());
+                    submitted += 1;
+                    if submitted == 3 {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    Ok(submitted)
+                },
+            );
+            let error = result.unwrap_err();
+            assert_eq!(waited, 2);
+            if timeout {
+                assert_eq!(submitted, 2);
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            } else {
+                assert_eq!(submitted, 3);
+                assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            }
+        }
+    }
+}
