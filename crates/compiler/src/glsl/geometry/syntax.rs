@@ -2,7 +2,7 @@
 //! and optional extension directives. Keep original token line numbers.
 use super::super::{MAX_SOURCE, MAX_TOKENS, Token, reserve};
 use super::*;
-pub(super) fn parse(source: &str) -> Result<Parser<'_>> {
+pub(in crate::glsl) fn parse(source: &str) -> Result<Parser<'_>> {
     if source.len() > MAX_SOURCE {
         return Err(error(1, "source size limit"));
     }
@@ -68,7 +68,7 @@ pub(super) fn parse(source: &str) -> Result<Parser<'_>> {
         .any(|op| s.starts_with(op))
         {
             n = 2;
-        } else if !b"#(){}[]=,;+*-./:<>!%".contains(&c) {
+        } else if !b"#(){}[]=,;+*-./:<>!%?".contains(&c) {
             return Err(error(line, "unsupported geometry token"));
         }
         if n > 128 {
@@ -108,7 +108,7 @@ fn set(slot: &mut u32, n: u32, line: usize) -> Result<()> {
     *slot = n;
     Ok(())
 }
-pub(super) fn identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
+pub(in crate::glsl) fn identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
     let line = p.current().line;
     let name = p.name()?;
     if matches!(

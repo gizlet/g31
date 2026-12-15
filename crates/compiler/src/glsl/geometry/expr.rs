@@ -1,9 +1,9 @@
 //! Typed scalar and vector expressions. Geometry IDs are represented by
 //! exact-valued floats, but retain their GLSL type through type checking.
 use super::*;
-use stream::{Quad, select_vec};
+use stream::select_vec;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ty {
+pub(in crate::glsl) enum Ty {
     Int,
     Bool,
     Float(usize),
@@ -26,32 +26,34 @@ impl Ty {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Data {
+pub(in crate::glsl) struct Data<W = V> {
     pub ty: Ty,
-    pub v: Quad,
+    pub v: [W; 4],
     pub number: Option<i32>,
 }
-impl Data {
-    pub fn int(b: &Builder, n: i32) -> Self {
+impl<W: Copy> Data<W> {
+    pub fn int(b: &impl Ops<W>, n: i32) -> Self {
         Self {
             ty: Ty::Int,
             v: [b.literal(n as f32); 4],
             number: Some(n),
         }
     }
-    fn scalar(ty: Ty, value: V) -> Self {
+    pub fn scalar(ty: Ty, value: W) -> Self {
         Self {
             ty,
             v: [value; 4],
             number: None,
         }
     }
-    pub fn condition(self, line: usize) -> Result<V> {
+    pub fn condition(self, line: usize) -> Result<W> {
         if self.ty != Ty::Bool {
             return Err(error(line, "expected boolean condition"));
         }
         Ok(self.v[0])
     }
+}
+impl Data<V> {
     pub fn merge(b: &Builder, condition: V, x: Self, y: Self) -> Self {
         Self {
             ty: x.ty,
@@ -60,19 +62,217 @@ impl Data {
         }
     }
 }
+
+// Shared typed expression lowering. Direct geometry programs emit native
+// values immediately. TCS/TES retain indices into an immutable graph that
+// can be instantiated with different patch layouts and coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::glsl) enum Alu<W> {
+    Literal(f32),
+    Add(W, W),
+    Sub(W, W),
+    Mul(W, W),
+    Min(W, W),
+    Max(W, W),
+    Rcp(W),
+    Eq(W, W, W, W),
+    Gt(W, W, W, W),
+    Ge(W, W, W, W),
+    Remainder(W, W),
+}
+impl<W: Copy> Alu<W> {
+    pub fn lower(self, b: &Builder, get: impl Fn(W) -> V) -> V {
+        match self {
+            Self::Literal(x) => b.literal(x),
+            Self::Add(x, y) => b.add(get(x), get(y)),
+            Self::Sub(x, y) => b.sub(get(x), get(y)),
+            Self::Mul(x, y) => b.mul(get(x), get(y)),
+            Self::Min(x, y) => b.min(get(x), get(y)),
+            Self::Max(x, y) => b.max(get(x), get(y)),
+            Self::Rcp(x) => b.rcp(get(x)),
+            Self::Eq(x, y, v, f) => b.eq(get(x), get(y), get(v), get(f)),
+            Self::Gt(x, y, v, f) => b.gt(get(x), get(y), get(v), get(f)),
+            Self::Ge(x, y, v, f) => b.ge(get(x), get(y), get(v), get(f)),
+            Self::Remainder(x, y) => stream::remainder(b, get(x), get(y)),
+        }
+    }
+}
+pub(in crate::glsl) trait Ops<W: Copy> {
+    fn op(&self, op: Alu<W>) -> W;
+    fn literal(&self, x: f32) -> W {
+        self.op(Alu::Literal(x))
+    }
+    fn add(&self, x: W, y: W) -> W {
+        self.op(Alu::Add(x, y))
+    }
+    fn sub(&self, x: W, y: W) -> W {
+        self.op(Alu::Sub(x, y))
+    }
+    fn mul(&self, x: W, y: W) -> W {
+        self.op(Alu::Mul(x, y))
+    }
+    fn min(&self, x: W, y: W) -> W {
+        self.op(Alu::Min(x, y))
+    }
+    fn max(&self, x: W, y: W) -> W {
+        self.op(Alu::Max(x, y))
+    }
+    fn rcp(&self, x: W) -> W {
+        self.op(Alu::Rcp(x))
+    }
+    fn eq(&self, x: W, y: W, a: W, d: W) -> W {
+        self.op(Alu::Eq(x, y, a, d))
+    }
+    fn ge(&self, x: W, y: W, a: W, d: W) -> W {
+        self.op(Alu::Ge(x, y, a, d))
+    }
+    fn gt(&self, x: W, y: W, a: W, d: W) -> W {
+        self.op(Alu::Gt(x, y, a, d))
+    }
+}
+impl Ops<V> for Builder {
+    fn op(&self, op: Alu<V>) -> V {
+        op.lower(self, |v| v)
+    }
+}
+
+pub(in crate::glsl) enum Access<'a, W> {
+    Position(Data<W>),
+    Length,
+    Level(bool, u32),
+    Name(&'a str),
+}
+pub(in crate::glsl) struct Expression<'a, 'src, W: Copy, B> {
+    pub p: &'a mut Parser<'src>,
+    pub b: &'a B,
+    pub budget: &'a mut usize,
+    pub resolve: &'a dyn Fn(Access<'src, W>, usize) -> Result<Data<W>>,
+}
+
 impl Reader<'_, '_> {
-    fn constructor(
-        &mut self,
-        state: &State<'_>,
-        ty: Ty,
-        depth: usize,
-        line: usize,
-    ) -> Result<Data> {
+    pub fn expr(&mut self, state: &State<'_>, min: u8, depth: usize) -> Result<Data> {
+        let b = self.b;
+        let input = self.h.input;
+        let invocations = self.h.invocations;
+        let version = self.p.version;
+        let stream = &self.stream;
+        let load = |i| {
+            b.load4(if self.tessellated {
+                16 + i * 48
+            } else {
+                i * 16
+            })
+        };
+        let resolve = |access: Access<'_, V>, line| {
+            Ok(match access {
+                Access::Name("gl_PrimitiveIDIn") => Data::scalar(Ty::Int, stream.id),
+                Access::Name("gl_InvocationID") if version == 320 => {
+                    Data::scalar(Ty::Int, stream.invocation)
+                }
+                Access::Name(name) => state
+                    .vars
+                    .iter()
+                    .rev()
+                    .find(|v| v.name == name)
+                    .and_then(|v| v.data)
+                    .ok_or(error(line, "undeclared or undefined geometry value"))?,
+                Access::Length => Data::int(b, input as i32),
+                Access::Level(..) => {
+                    return Err(error(
+                        line,
+                        "geometry shader cannot read tessellation levels",
+                    ));
+                }
+                Access::Position(x) => {
+                    let v = if let Some(i) = x.number.filter(|i| *i >= 0 && (*i as u32) < input) {
+                        load(i as u32)
+                    } else if x.ty == Ty::Int
+                        && version == 320
+                        && x.v[0] == stream.invocation
+                        && invocations <= input
+                    {
+                        let mut v = load(0);
+                        for i in 1..invocations {
+                            let next = load(i);
+                            let at = b.literal(i as f32);
+                            v = std::array::from_fn(|j| b.eq(x.v[0], at, next[j], v[j]));
+                        }
+                        v
+                    } else {
+                        return Err(error(line, "gl_in index is not statically in range"));
+                    };
+                    Data {
+                        ty: Ty::Float(4),
+                        v,
+                        number: None,
+                    }
+                }
+            })
+        };
+        Expression {
+            p: &mut self.p,
+            b,
+            budget: &mut self.budget,
+            resolve: &resolve,
+        }
+        .expr(min, depth)
+    }
+}
+
+impl<W: Copy, B: Ops<W>> Expression<'_, '_, W, B> {
+    fn step(&mut self, depth: usize) -> Result<()> {
+        if depth >= 32 || *self.budget == 0 {
+            return Err(error(
+                self.p.current().line,
+                "expression nesting or expansion limit",
+            ));
+        }
+        *self.budget -= 1;
+        Ok(())
+    }
+    fn builtin(&mut self, name: &str, depth: usize, line: usize) -> Result<Data<W>> {
+        let b = self.b;
+        self.p.expect("(")?;
+        let x = self.expr(0, depth + 1)?;
+        self.p.expect(",")?;
+        let y = self.expr(0, depth + 1)?;
+        let z = if matches!(name, "mix" | "clamp") {
+            self.p.expect(",")?;
+            self.expr(0, depth + 1)?
+        } else {
+            y
+        };
+        self.p.expect(")")?;
+        let Ty::Float(n) = x.ty else {
+            return Err(error(line, "expected floating-point argument"));
+        };
+        if !(y.ty == x.ty || y.ty == Ty::Float(1))
+            || !(z.ty == x.ty || z.ty == Ty::Float(1))
+            || name == "mix" && x.ty != y.ty
+            || name == "clamp" && y.ty != z.ty
+        {
+            return Err(error(line, "incompatible function arguments"));
+        }
+        let mut out = x;
+        for i in 0..n {
+            let a = x.v[i];
+            let d = y.v[if y.ty.width() == 1 { 0 } else { i }];
+            let w = z.v[if z.ty.width() == 1 { 0 } else { i }];
+            out.v[i] = match name {
+                "mix" => b.add(b.mul(a, b.sub(b.literal(1.), w)), b.mul(d, w)),
+                "clamp" => b.min(b.max(a, d), w),
+                "min" => b.min(a, d),
+                _ => b.max(a, d),
+            }
+        }
+        Ok(out)
+    }
+    fn constructor(&mut self, ty: Ty, depth: usize, line: usize) -> Result<Data<W>> {
         self.p.expect("(")?;
         let mut lanes = [self.b.literal(0.); 4];
         let mut used = 0;
         loop {
-            let arg = self.expr(state, 0, depth + 1)?;
+            let arg = self.expr(0, depth + 1)?;
             if !matches!(ty, Ty::Float(_)) || arg.ty == Ty::Bool || used >= ty.width() {
                 return Err(error(line, "invalid numeric constructor"));
             }
@@ -95,54 +295,38 @@ impl Reader<'_, '_> {
             number: None,
         })
     }
-    fn input(&mut self, state: &State<'_>, depth: usize, line: usize) -> Result<Data> {
-        if self.p.eat(".") {
-            self.p.expect("length")?;
-            self.p.expect("(")?;
-            self.p.expect(")")?;
-            return Ok(Data::int(self.b, self.h.input as i32));
-        }
-        self.p.expect("[")?;
-        let x = self.expr(state, 0, depth + 1)?;
-        self.p.expect("]")?;
-        self.p.expect(".")?;
-        self.p.expect("gl_Position")?;
-        let v = if let Some(i) = x.number.filter(|i| *i >= 0 && (*i as u32) < self.h.input) {
-            self.b.load4(i as u32 * 16)
-        } else if x.ty == Ty::Int
-            && self.p.version == 320
-            && x.v[0] == self.stream.invocation
-            && self.h.invocations <= self.h.input
-        {
-            let mut v = self.b.load4(0);
-            for i in 1..self.h.invocations {
-                let next = self.b.load4(i * 16);
-                let at = self.b.literal(i as f32);
-                v = std::array::from_fn(|j| self.b.eq(x.v[0], at, next[j], v[j]));
-            }
-            v
-        } else {
-            return Err(error(line, "gl_in index is not statically in range"));
-        };
-        Ok(Data {
-            ty: Ty::Float(4),
-            v,
-            number: None,
-        })
-    }
-    pub fn expr(&mut self, state: &State<'_>, min: u8, depth: usize) -> Result<Data> {
+    pub fn expr(&mut self, min: u8, depth: usize) -> Result<Data<W>> {
         self.step(depth)?;
         let t = self.p.take()?;
         let b = self.b;
         let mut lhs = match t.text {
-            "gl_in" => self.input(state, depth, t.line)?,
-            "gl_PrimitiveIDIn" => Data::scalar(Ty::Int, self.stream.id),
-            "gl_InvocationID" if self.p.version == 320 => {
-                Data::scalar(Ty::Int, self.stream.invocation)
+            "gl_in" => {
+                if self.p.eat(".") {
+                    self.p.expect("length")?;
+                    self.p.expect("(")?;
+                    self.p.expect(")")?;
+                    (self.resolve)(Access::Length, t.line)?
+                } else {
+                    self.p.expect("[")?;
+                    let index = self.expr(0, depth + 1)?;
+                    for token in ["]", ".", "gl_Position"] {
+                        self.p.expect(token)?;
+                    }
+                    (self.resolve)(Access::Position(index), t.line)?
+                }
+            }
+            "gl_TessLevelInner" | "gl_TessLevelOuter" => {
+                self.p.expect("[")?;
+                let i = self.p.decimal()?;
+                self.p.expect("]")?;
+                (self.resolve)(Access::Level(t.text == "gl_TessLevelOuter", i), t.line)?
+            }
+            name @ ("clamp" | "mix" | "min" | "max") if self.p.current().text == "(" => {
+                self.builtin(name, depth, t.line)?
             }
             "true" | "false" => Data::scalar(Ty::Bool, b.literal(f32::from(t.text == "true"))),
             "-" => {
-                let x = self.expr(state, 8, depth + 1)?;
+                let x = self.expr(8, depth + 1)?;
                 if x.ty == Ty::Bool {
                     return Err(error(t.line, "expected a number"));
                 }
@@ -153,16 +337,16 @@ impl Reader<'_, '_> {
                 }
             }
             "!" => {
-                let x = self.expr(state, 8, depth + 1)?.condition(t.line)?;
+                let x = self.expr(8, depth + 1)?.condition(t.line)?;
                 Data::scalar(Ty::Bool, b.sub(b.literal(1.), x))
             }
             "(" => {
-                let d = self.expr(state, 0, depth + 1)?;
+                let d = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
                 d
             }
             name if Ty::parse(name).is_some() => {
-                self.constructor(state, Ty::parse(name).unwrap(), depth, t.line)?
+                self.constructor(Ty::parse(name).unwrap(), depth, t.line)?
             }
             s if s.as_bytes()[0].is_ascii_digit() || s.starts_with('.') => {
                 if s.contains(['.', 'e', 'E']) {
@@ -181,13 +365,7 @@ impl Reader<'_, '_> {
                     Data::int(b, n)
                 }
             }
-            name => state
-                .vars
-                .iter()
-                .rev()
-                .find(|v| v.name == name)
-                .and_then(|v| v.data)
-                .ok_or(error(t.line, "undeclared or undefined geometry value"))?,
+            name => (self.resolve)(Access::Name(name), t.line)?,
         };
         while self.p.eat(".") {
             let sw = self.p.take()?;
@@ -223,13 +401,33 @@ impl Reader<'_, '_> {
                 break;
             }
             self.p.take()?;
-            let rhs = self.expr(state, level + 1, depth + 1)?;
+            let rhs = self.expr(level + 1, depth + 1)?;
             lhs = binary(b, op.text, lhs, rhs, op.line)?;
+        }
+        if min == 0 && self.p.eat("?") {
+            let test = lhs.condition(t.line)?;
+            let yes = self.expr(0, depth + 1)?;
+            self.p.expect(":")?;
+            let no = self.expr(0, depth + 1)?;
+            if yes.ty != no.ty {
+                return Err(error(t.line, "conditional expression type mismatch"));
+            }
+            lhs = Data {
+                ty: yes.ty,
+                v: std::array::from_fn(|i| b.gt(test, b.literal(0.), yes.v[i], no.v[i])),
+                number: yes.number.filter(|v| Some(*v) == no.number),
+            };
         }
         Ok(lhs)
     }
 }
-pub(super) fn binary(b: &Builder, op: &str, x: Data, y: Data, line: usize) -> Result<Data> {
+pub(in crate::glsl) fn binary<W: Copy>(
+    b: &impl Ops<W>,
+    op: &str,
+    x: Data<W>,
+    y: Data<W>,
+    line: usize,
+) -> Result<Data<W>> {
     let a = x.v[0];
     let d = y.v[0];
     let zero = b.literal(0.);
@@ -260,7 +458,7 @@ pub(super) fn binary(b: &Builder, op: &str, x: Data, y: Data, line: usize) -> Re
                 if !y.number.is_some_and(|v| v > 0) {
                     return Err(error(line, "expected positive integer modulo divisor"));
                 }
-                let z = stream::remainder(b, b.max(a, b.sub(zero, a)), d);
+                let z = b.op(Alu::Remainder(b.max(a, b.sub(zero, a)), d));
                 b.ge(a, zero, z, b.sub(zero, z))
             }
             _ => return Err(error(line, "unsupported integer operation")),

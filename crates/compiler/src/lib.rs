@@ -7,6 +7,7 @@ pub mod glsl;
 pub mod polygon;
 pub use glsl::graphics;
 pub mod spirv;
+pub mod tessellation;
 
 pub use g31_bifrost::COMPUTE_BYTES;
 use g31_bifrost::{

@@ -6,7 +6,7 @@ use super::{
 use crate::Expr;
 mod feedback;
 mod geometry;
-pub use geometry::link_geometry;
+pub use geometry::{link_evaluation, link_geometry};
 mod polygon;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};

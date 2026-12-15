@@ -2,9 +2,9 @@
 //! input primitive and each invocation owns a complete output segment.
 use super::{Diagnostic, Parser, Result, error};
 use g31_bifrost::polygon::{Builder, Kernel, Value as V};
-mod expr;
-mod stream;
-mod syntax;
+pub(super) mod expr;
+pub(super) mod stream;
+pub(super) mod syntax;
 use expr::{Data, Ty};
 use stream::Stream;
 use syntax::{Header, identifier};
@@ -32,6 +32,7 @@ pub struct Shader {
     pub writes_point_size: bool,
     pub counter: Option<Counter>,
     pub kernel: Kernel,
+    pub(crate) source: String,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +81,7 @@ struct Reader<'a, 'b> {
     size: bool,
     primitive: bool,
     budget: usize,
+    tessellated: bool,
 }
 
 impl<'a> Reader<'a, '_> {
@@ -287,6 +289,16 @@ impl<'a> Reader<'a, '_> {
 /// positive number of primitives per instance. Both must be exact f32
 /// integers, including the last primitive number of this batch.
 pub fn compile(source: &str) -> Result<Shader> {
+    lower(source, false)
+}
+impl Shader {
+    /// The primitive generator supplies [valid, primitive ID, 0, 0]
+    /// followed by one 48-byte evaluation result per input vertex.
+    pub fn tessellated_kernel(&self) -> Result<Kernel> {
+        lower(&self.source, true).map(|s| s.kernel)
+    }
+}
+fn lower(source: &str, tessellated: bool) -> Result<Shader> {
     let mut p = syntax::parse(source)?;
     let h = syntax::header(&mut p)?;
     let max_primitives = h.max.saturating_sub(h.output - 1).max(1);
@@ -297,14 +309,25 @@ pub fn compile(source: &str) -> Result<Shader> {
         lowering: Some(crate::Error::Encoding(e)),
     };
     let b = Builder::new(
-        h.input * 16,
+        if tessellated {
+            16 + 48 * h.input
+        } else {
+            h.input * 16
+        },
         16 + max_primitives * h.output * 48,
         h.invocations,
     )
     .map_err(backend)?;
+    let zero = b.literal(0.);
+    let one = b.literal(1.);
+    let live = if tessellated {
+        b.eq(b.load(0), one, one, zero)
+    } else {
+        one
+    };
     let mut s = State {
         vars: Vec::new(),
-        live: b.literal(1.),
+        live,
         emitted: 0,
     };
     s.declare("gl_Position", Ty::Float(4), None, false, 1)?;
@@ -315,7 +338,12 @@ pub fn compile(source: &str) -> Result<Shader> {
         // Prevent shadowing or other uses of this storage member.
         s.declare(counter, Ty::Int, None, true, 1)?;
     }
-    let stream = Stream::new(&b, h.output, max_primitives, h.max);
+    let id = if tessellated {
+        b.load(4)
+    } else {
+        stream::remainder(&b, b.add(b.group_x(), b.uniform(0)), b.uniform(1))
+    };
+    let stream = Stream::new(&b, h.output, max_primitives, h.max, id);
     let mut reader = Reader {
         p,
         h,
@@ -324,6 +352,7 @@ pub fn compile(source: &str) -> Result<Shader> {
         size: false,
         primitive: false,
         budget: 8192,
+        tessellated,
     };
     reader.p.expect("{")?;
     if let Some((_, counter)) = reader.h.counter {
@@ -337,7 +366,11 @@ pub fn compile(source: &str) -> Result<Shader> {
         for token in [",", "1u", ")", ";"] {
             reader.p.expect(token)?;
         }
-        b.atomic_increment();
+        if tessellated {
+            b.atomic_increment_if(live);
+        } else {
+            b.atomic_increment();
+        }
     }
     while !reader.p.eat("}") {
         reader.statement(&mut s, 1)?;
@@ -358,6 +391,7 @@ pub fn compile(source: &str) -> Result<Shader> {
     stream.finish();
     Ok(Shader {
         version,
+        source: source.into(),
         input_vertices: h.input,
         output_vertices: h.output,
         max_vertices: h.max,

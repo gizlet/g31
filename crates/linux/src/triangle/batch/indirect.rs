@@ -3,6 +3,8 @@
 //! It cannot modify a job pointer, count, shader, fetch range or dependency.
 //! The tiler records themselves remain immutable from upload to retirement.
 use super::{Buffer, Device, Fence, ImageUse, Mapping, MemoryKind, Packet, Plan, invalid, io};
+#[cfg(test)]
+use crate::triangle::decode;
 use crate::triangle::{polygon::launch, ptr};
 use g31_bifrost::{
     Error,
@@ -10,9 +12,6 @@ use g31_bifrost::{
     triangle::{GEOMETRY_BYTES, VS_PUSH},
 };
 use std::{sync::OnceLock, time::Duration};
-#[cfg(test)]
-#[path = "../../../../bifrost/tests/polygon/decode.rs"]
-mod decode;
 
 #[test]
 fn decoded_indirect_pushes_clip_zero_incomplete_and_corrupt_draw_commands() {

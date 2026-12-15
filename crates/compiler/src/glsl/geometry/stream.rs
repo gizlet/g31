@@ -26,7 +26,7 @@ fn choose(b: &Builder, active: V, yes: Vertex, no: Vertex) -> Vertex {
 /// Integer IDs are exactly represented through 2^24. Binary long
 /// division with an exact small integer divisor avoids approximate FRCP
 /// when a batch starts midway through an instance.
-pub(super) fn remainder(b: &Builder, x: V, divisor: V) -> V {
+pub(in crate::glsl) fn remainder(b: &Builder, x: V, divisor: V) -> V {
     let mut r = x;
     for i in (0..=24).rev() {
         let step = b.mul(divisor, b.literal((1u32 << i) as f32));
@@ -51,7 +51,7 @@ pub(super) struct Stream<'a> {
     work: usize,
 }
 impl<'a> Stream<'a> {
-    pub fn new(b: &'a Builder, width: u32, slots: u32, limit: u32) -> Self {
+    pub fn new(b: &'a Builder, width: u32, slots: u32, limit: u32, id: V) -> Self {
         let zero = b.literal(0.);
         let one = b.literal(1.);
         let dead = [
@@ -59,7 +59,6 @@ impl<'a> Stream<'a> {
             [zero; 4],
             [one, zero, zero, zero],
         ];
-        let id = remainder(b, b.add(b.group_x(), b.uniform(0)), b.uniform(1));
         Self {
             b,
             width: width as usize,

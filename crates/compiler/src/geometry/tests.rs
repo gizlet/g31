@@ -24,6 +24,7 @@ fn producer(width: u32, maximum: u32, invocations: u32) -> Shader {
         b.store4(at + 32, [b.literal(3.), b.group_x(), zero, zero]);
     }
     Shader {
+        source: String::new(),
         version: 320,
         input_vertices: 1,
         output_vertices: width,

@@ -8,7 +8,7 @@ use g31_bifrost::{
 use super::{HEADER, INDIRECT, VERTEX};
 
 /// [raw EmitVertex calls, complete primitives, list vertices, invocations].
-pub(super) fn counts(stride: u32, width: u32) -> Result<Kernel, Error> {
+pub(crate) fn counts(stride: u32, width: u32) -> Result<Kernel, Error> {
     let b = Builder::new(stride, HEADER, 1)?;
     let emits = b.load(0);
     let primitives = b.load(4);
@@ -19,7 +19,7 @@ pub(super) fn counts(stride: u32, width: u32) -> Result<Kernel, Error> {
 
 /// Hillis-Steele inclusive scan with a separate destination per pass.
 /// Threads to the left of the lookback distance copy their own record.
-pub(super) fn scan() -> Result<Kernel, Error> {
+pub(crate) fn scan() -> Result<Kernel, Error> {
     let b = Builder::new(HEADER, HEADER, 1)?;
     let previous = b.sub(b.group_x(), b.uniform(0));
     let zero = b.literal(0.);

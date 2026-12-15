@@ -6,6 +6,7 @@ mod compute;
 pub use compute::compile_compute;
 pub mod geometry;
 pub mod graphics;
+pub mod tessellation;
 
 const MAX_SOURCE: usize = 128 * 1024;
 const MAX_TOKENS: usize = 16 * 1024;

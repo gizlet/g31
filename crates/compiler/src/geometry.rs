@@ -2,7 +2,7 @@
 //! for each (input primitive, invocation) pair is followed by a scan of the
 //! actual counts and a stable gather into an independent primitive list.
 //! See OpenGL ES 3.2 sections 10.5, 11.3 and 12.
-mod kernels;
+pub(crate) mod kernels;
 #[cfg(test)]
 mod tests;
 use crate::glsl::geometry::Shader;
@@ -21,6 +21,11 @@ const MAX_STORAGE: u64 = 128 << 20;
 #[derive(Clone, Copy, Debug, Hash, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Arena {
     Input,
+    Control,
+    Evaluated,
+    RankA,
+    RankB,
+    Ranked,
     Segments,
     ScanA,
     ScanB,
@@ -34,7 +39,7 @@ pub struct Region {
     pub bytes: u32,
 }
 impl Region {
-    fn start(arena: Arena, bytes: u32) -> Self {
+    pub(crate) fn start(arena: Arena, bytes: u32) -> Self {
         Self {
             arena,
             offset: 0,
@@ -68,7 +73,7 @@ struct Shape {
 }
 
 #[derive(Debug)]
-struct Programs {
+pub(crate) struct Programs {
     shape: Shape,
     counts: Kernel,
     scan: Kernel,
@@ -78,6 +83,13 @@ struct Programs {
 impl Programs {
     // Only immutable, internal programs are shared. Compile outside the
     // lock and keep neither a user's GS nor any launch state in this cache.
+    pub(crate) fn shared(segments: u32, capacity: u32, width: u32) -> Result<Arc<Self>, Error> {
+        Self::get(Shape {
+            segments,
+            capacity,
+            width,
+        })
+    }
     fn get(shape: Shape) -> Result<Arc<Self>, Error> {
         static CACHE: Mutex<Vec<Arc<Programs>>> = Mutex::new(Vec::new());
         let lookup = |items: &mut Vec<Arc<Programs>>| {
@@ -167,6 +179,9 @@ impl<'a> Pipeline<'a> {
         }
         Ok(result)
     }
+    pub fn uses_counter(&self) -> bool {
+        self.shader.kernel.uses_counter()
+    }
     pub fn primitives(&self) -> u32 {
         self.primitives
     }
@@ -188,20 +203,8 @@ impl<'a> Pipeline<'a> {
 
     pub fn arenas(&self) -> impl Iterator<Item = (Arena, u32)> {
         use Arena::*;
-        let n = self.segments;
-        [
-            (Input, self.primitives * self.shader.kernel.input_stride()),
-            (Segments, n * (self.segment_stride() + HEADER)),
-            (ScanA, n * HEADER),
-            (ScanB, if n > 2 { n * HEADER } else { 0 }),
-            (
-                Vertices,
-                n * self.programs.compact.local() * self.programs.compact.output_stride(),
-            ),
-            (Indirect, INDIRECT),
-        ]
-        .into_iter()
-        .filter(|&(_, bytes)| bytes != 0)
+        std::iter::once((Input, self.primitives * self.shader.kernel.input_stride()))
+            .chain(self.programs.arenas())
     }
 
     /// Split draws pass their first original primitive index. Restart
@@ -211,73 +214,108 @@ impl<'a> Pipeline<'a> {
         if !(1..=EXACT).contains(&per_instance) || first_primitive > EXACT - self.primitives {
             return Err(Error::InvalidUniform);
         }
-        let n = self.segments;
-        let raw = Region::start(Input, self.primitives * self.shader.kernel.input_stride());
-        let records = Region::start(Segments, n * self.segment_stride());
-        let prefix = Region {
-            arena: Segments,
-            offset: records.bytes,
-            bytes: n * HEADER,
-        };
+        let mut stages = vec![Stage {
+            kernel: &self.shader.kernel,
+            uniforms: vec![first_primitive as f32, per_instance as f32],
+            groups: self.primitives,
+            input: Region::start(Input, self.primitives * self.shader.kernel.input_stride()),
+            output: Region::start(Segments, self.segments * self.segment_stride()),
+        }];
+        self.programs.append(&mut stages);
+        Ok(stages)
+    }
+}
+impl Programs {
+    pub(crate) fn arenas(&self) -> impl Iterator<Item = (Arena, u32)> {
+        use Arena::*;
+        let n = self.shape.segments;
+        [
+            (Segments, n * (self.counts.input_stride() + HEADER)),
+            (ScanA, n * HEADER),
+            (ScanB, if n > 2 { n * HEADER } else { 0 }),
+            (
+                Vertices,
+                n * self.compact.local() * self.compact.output_stride(),
+            ),
+            (Indirect, INDIRECT),
+        ]
+        .into_iter()
+        .filter(|&(_, size)| size != 0)
+    }
+    pub(crate) fn append<'a>(&'a self, stages: &mut Vec<Stage<'a>>) {
+        use Arena::*;
+        let n = self.shape.segments;
+        let records = Region::start(Segments, n * self.counts.input_stride());
+        let prefix = append_scan(stages, n, records, [ScanA, ScanB], &self.counts, &self.scan);
         let whole = Region::start(Segments, records.bytes + prefix.bytes);
-        let mut current = Region::start(ScanA, n * HEADER);
-        let mut stages = vec![
-            Stage {
-                kernel: &self.shader.kernel,
-                uniforms: vec![first_primitive as f32, per_instance as f32],
-                groups: self.primitives,
-                input: raw,
-                output: records,
-            },
-            Stage {
-                kernel: &self.programs.counts,
-                uniforms: vec![],
-                groups: n,
-                input: records,
-                output: current,
-            },
-        ];
-        let mut distance = 1;
-        loop {
-            let last = distance * 2 >= n;
-            let next = if last {
-                prefix
-            } else {
-                Region::start(
-                    if current.arena == ScanA { ScanB } else { ScanA },
-                    n * HEADER,
-                )
-            };
-            stages.push(Stage {
-                kernel: &self.programs.scan,
-                uniforms: vec![distance as f32],
-                groups: n,
-                input: current,
-                output: next,
-            });
-            if last {
-                break;
-            }
-            distance *= 2;
-            current = next;
-        }
         stages.push(Stage {
-            kernel: &self.programs.compact,
+            kernel: &self.compact,
             uniforms: vec![],
             groups: n,
             input: whole,
             output: Region::start(
                 Vertices,
-                n * self.programs.compact.local() * self.programs.compact.output_stride(),
+                n * self.compact.local() * self.compact.output_stride(),
             ),
         });
         stages.push(Stage {
-            kernel: &self.programs.indirect,
+            kernel: &self.indirect,
             uniforms: vec![],
             groups: 1,
             input: prefix,
             output: Region::start(Indirect, INDIRECT),
         });
-        Ok(stages)
     }
+}
+
+pub(crate) fn append_scan<'a>(
+    stages: &mut Vec<Stage<'a>>,
+    n: u32,
+    records: Region,
+    temps: [Arena; 2],
+    counts: &'a Kernel,
+    scan: &'a Kernel,
+) -> Region {
+    let prefix = Region {
+        arena: records.arena,
+        offset: records.bytes,
+        bytes: n * HEADER,
+    };
+    let mut current = Region::start(temps[0], n * HEADER);
+    stages.push(Stage {
+        kernel: counts,
+        uniforms: vec![],
+        groups: n,
+        input: records,
+        output: current,
+    });
+    let mut distance = 1;
+    loop {
+        let last = distance * 2 >= n;
+        let next = if last {
+            prefix
+        } else {
+            Region::start(
+                if current.arena == temps[0] {
+                    temps[1]
+                } else {
+                    temps[0]
+                },
+                n * HEADER,
+            )
+        };
+        stages.push(Stage {
+            kernel: scan,
+            uniforms: vec![distance as f32],
+            groups: n,
+            input: current,
+            output: next,
+        });
+        if last {
+            break;
+        }
+        distance *= 2;
+        current = next;
+    }
+    prefix
 }

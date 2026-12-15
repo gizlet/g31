@@ -11,7 +11,63 @@ pub fn link_geometry(
     names: &[&str],
     interleaved: bool,
 ) -> Result<(Program, Program)> {
-    let (language, header) = match gs.version {
+    link(
+        vertex,
+        Output {
+            version: gs.version,
+            name: &gs.varying,
+            flat: gs.flat,
+            point_size: gs.writes_point_size,
+        },
+        fragment,
+        bindings,
+        names,
+        interleaved,
+    )
+}
+
+pub fn link_evaluation(
+    vertex: &Shader<'_>,
+    evaluation: &crate::glsl::tessellation::Evaluation,
+    fragment: &Shader<'_>,
+    bindings: &[(&str, u32, u32)],
+    names: &[&str],
+    interleaved: bool,
+) -> Result<(Program, Program)> {
+    let name = evaluation
+        .varying
+        .as_deref()
+        .ok_or(error(1, "missing evaluation output"))?;
+    link(
+        vertex,
+        Output {
+            version: 320,
+            name,
+            flat: evaluation.flat,
+            point_size: evaluation.writes_point_size,
+        },
+        fragment,
+        bindings,
+        names,
+        interleaved,
+    )
+}
+
+struct Output<'a> {
+    version: u16,
+    name: &'a str,
+    flat: bool,
+    point_size: bool,
+}
+fn link(
+    vertex: &Shader<'_>,
+    output: Output<'_>,
+    fragment: &Shader<'_>,
+    bindings: &[(&str, u32, u32)],
+    names: &[&str],
+    interleaved: bool,
+) -> Result<(Program, Program)> {
+    let (language, header) = match output.version {
         330 => (Language::Desktop(330), "#version 330 core\n"),
         320 => (
             Language::Es(320),
@@ -26,7 +82,7 @@ pub fn link_geometry(
     if raw.uv.is_some() || raw.color.is_some() || raw.position_width != 4 || !raw.attribute_active {
         return Err(error(1, "geometry requires a vec4 position stream"));
     }
-    if !gs.writes_point_size && names.contains(&"gl_PointSize") {
+    if !output.point_size && names.contains(&"gl_PointSize") {
         return Err(error(
             1,
             "gl_PointSize was not assigned by the geometry stage",
@@ -36,8 +92,8 @@ pub fn link_geometry(
     // return PCs and feedback layout. Only the post-clip passthrough from
     // this recipe is executable. All three attribute slots come from the
     // packed GPU output, including point size even when it defaults to 1.
-    let name = &gs.varying;
-    let qualifier = if gs.flat { "flat " } else { "" };
+    let name = output.name;
+    let qualifier = if output.flat { "flat " } else { "" };
     let attr = if name == "g31Vertex" {
         "g31Point"
     } else {

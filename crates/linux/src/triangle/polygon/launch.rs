@@ -38,6 +38,7 @@ impl<'a> Plan<'a> {
     ) -> io::Result<Self> {
         if layout.varyings > 2
             || layout.flat_mask >> layout.varyings != 0
+            || kernel.groups_per_record() != 1
             || kernel.input_stride() != 3 * layout.raw_stride()
             || kernel.output_stride() != layout.vertex_count() * layout.raster_stride()
             || kernel.local() != layout.slots()
@@ -47,9 +48,9 @@ impl<'a> Plan<'a> {
         Self::compute(kernel, groups, uniforms, device, [0; 2])
     }
 
-    /// Each offset denotes the start of one complete workgroup array,
-    /// not a restriction on the total backing BO size. Gather limits are
-    /// relative to that array even when another stage shares the BO.
+    /// Each offset denotes the start of a logical array. A tessellation
+    /// control record can feed multiple physical workgroups. Gathering is
+    /// always bounded by the logical array, independently of output shape.
     pub(in crate::triangle) fn compute(
         kernel: &'a Kernel,
         groups: u32,
@@ -94,9 +95,14 @@ impl<'a> Plan<'a> {
         {
             return Err(invalid("invalid geometry compute kernel or uniforms"));
         }
-        let input_bytes = groups
-            .checked_mul(kernel.input_stride())
-            .ok_or(invalid("raw polygon span overflow"))?;
+        let sharing = kernel.groups_per_record();
+        let input_bytes = kernel.input_bytes(groups).map_err(io::Error::other)?;
+        if !sharing.is_power_of_two()
+            || !groups.is_multiple_of(sharing)
+            || (groups / sharing).checked_mul(kernel.input_stride()) != Some(input_bytes)
+        {
+            return Err(invalid("invalid workgroup to input record mapping"));
+        }
         let output_bytes = groups
             .checked_mul(kernel.local())
             .and_then(|n| n.checked_mul(kernel.output_stride()))
@@ -163,8 +169,8 @@ impl<'a> Plan<'a> {
             return Err(invalid("invalid polygon compute job header or TLS"));
         }
         // Decode the invocation shape independently of the encoder. The
-        // workgroup ID advances only the raw pointer. The global ID must
-        // advance by local (not its next power of two) records per group.
+        // group and global IDs use physical counts. The input pointer
+        // advances only after a complete run sharing a single record.
         let word = |off: usize| u32::from_le_bytes(image[off..off + 4].try_into().unwrap());
         let local = self.kernel.local();
         let x = local.next_power_of_two().ilog2();
@@ -172,7 +178,8 @@ impl<'a> Plan<'a> {
         let pairs = 2 + (self.kernel.push_words() as u32).div_ceil(2);
         let mut next = 336 + 4 * self.uniforms.len();
         if self.kernel.gathers_records() {
-            if word(next) != ((self.groups - 1) as f32).to_bits() {
+            let records = self.groups / self.kernel.groups_per_record();
+            if word(next) != ((records - 1) as f32).to_bits() {
                 return Err(invalid("invalid gather record bound"));
             }
             next += 4;
@@ -389,6 +396,33 @@ mod tests {
         }
     }
 
+    impl Plan<'_> {
+        /// Exercise the same encoder and complete reference graph used by
+        /// prepare(), with all graph-visible subranges supplied by a test.
+        pub(in crate::triangle) fn checked_image(
+            &self,
+            input: Mapping,
+            output: Mapping,
+            counter: Option<Mapping>,
+        ) -> io::Result<([u8; COMPUTE_BYTES], Vec<u32>)> {
+            let s = Storage {
+                job: mapping(1, COMPUTE_BYTES as u32),
+                code: mapping(2, self.kernel.code().len().next_power_of_two() as u32),
+                tls: (self.tls_bytes != 0).then(|| mapping(3, self.tls_bytes)),
+                raw: input,
+                output,
+                counter,
+            };
+            let image = self
+                .kernel
+                .encode_with_counter(self.launch(s)?, counter.map_or(0, |m| m.gpu_va))
+                .map_err(io::Error::other)?;
+            let (space, graph) = self.graph(s, &image)?;
+            let checked = space.check(&graph).map_err(io::Error::other)?;
+            Ok((image, checked.handles().to_vec()))
+        }
+    }
+
     #[test]
     fn geometry_jobs_bind_one_counter_and_keep_prefix_ranges_separate() {
         use g31_compiler::{
@@ -491,6 +525,146 @@ mod tests {
             }
         }
         assert!(tail);
+    }
+
+    #[test]
+    fn tessellation_domains_preserve_one_input_record_per_patch() {
+        use g31_compiler::{
+            glsl::tessellation::{Domain, Mode, Spacing},
+            tessellation::{slots, topology},
+        };
+        let mut info = faults::fixture().info().clone();
+        info.max_threads = 256;
+        let patches = 7;
+        for (domain, spacing, points, level) in [
+            (Domain::Triangles, Spacing::Equal, false, 1),
+            (Domain::Triangles, Spacing::Even, true, 10),
+            (Domain::Quads, Spacing::Odd, false, 64),
+            (Domain::Quads, Spacing::Even, true, 63),
+            (Domain::Isolines, Spacing::Equal, false, 11),
+            (Domain::Isolines, Spacing::Odd, true, 64),
+        ] {
+            let mode = Mode {
+                domain,
+                spacing,
+                points,
+                clockwise: false,
+            };
+            let capacity = slots(mode, level).unwrap();
+            let k = topology(mode, level).unwrap();
+            let groups = patches * k.groups_per_record();
+            let plan = Plan::compute(&k, groups, &[], &info, [0, 0]).unwrap();
+            assert_eq!(plan.input_bytes, patches * 48);
+            assert_eq!(plan.output_bytes, patches * capacity * 64);
+            let (image, handles) = plan
+                .checked_image(
+                    mapping(4, plan.input_bytes),
+                    mapping(5, plan.output_bytes),
+                    None,
+                )
+                .unwrap();
+            let bits = k.local().next_power_of_two().ilog2();
+            let inv = u32::from_le_bytes(image[32..36].try_into().unwrap());
+            assert_eq!(inv, (groups - 1) << bits | (k.local() - 1));
+            assert!(handles.contains(&4) && handles.contains(&5));
+            assert!(
+                plan.checked_image(
+                    mapping(4, plan.input_bytes - 1),
+                    mapping(5, plan.output_bytes),
+                    None
+                )
+                .is_err()
+            );
+            assert!(
+                plan.checked_image(
+                    mapping(4, plan.input_bytes),
+                    mapping(5, plan.output_bytes - 1),
+                    None
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_jobs_keep_input_gathers_logical_and_output_invocations_physical() {
+        use g31_bifrost::polygon::Builder;
+        let mut info = faults::fixture().info().clone();
+        info.thread_tls_alloc = 384;
+        for run in [1u32, 2, 4, 16, 128, 32768] {
+            let groups = 65535 / run * run;
+            let records = groups / run;
+            let b = Builder::new_grouped(96, 16, 7, run).unwrap();
+            let index = b.uniform(0);
+            b.atomic_increment_if(b.local_x());
+            b.store4(
+                0,
+                [
+                    b.gather(index, 92),
+                    b.gather_word(index),
+                    b.load(44),
+                    b.global_x(),
+                ],
+            );
+            let k = b.finish().unwrap();
+            let plan = Plan::compute(&k, groups, &[37.], &info, [48, 16]).unwrap();
+            assert_eq!(plan.input_bytes, records * 96);
+            assert_eq!(plan.output_bytes, groups * 7 * 16);
+            let counter = mapping(6, 4);
+            let s = Storage {
+                job: mapping(1, 576),
+                code: mapping(2, k.code().len().next_power_of_two() as u32),
+                raw: mapping(3, 48 + plan.input_bytes),
+                output: mapping(4, 16 + plan.output_bytes),
+                tls: (plan.tls_bytes != 0).then(|| mapping(5, plan.tls_bytes)),
+                counter: Some(counter),
+            };
+            let image = k
+                .encode_with_counter(plan.launch(s).unwrap(), counter.gpu_va)
+                .unwrap();
+            let word = |i: usize| u32::from_le_bytes(image[i..i + 4].try_into().unwrap());
+            assert_eq!(word(32), 6 | ((groups - 1) << 3));
+            assert_eq!(word(340), ((records - 1) as f32).to_bits());
+            assert_eq!(word(344), ((records * 24 - 1) as f32).to_bits());
+            assert_eq!(word(348), 0);
+            assert_eq!(word(352), counter.gpu_va as u32);
+            let (space, graph) = plan.graph(s, &image).unwrap();
+            assert!(space.check(&graph).unwrap().handles().contains(&6));
+            for i in [32, 36, 320, 328, 340, 344, 348, 352] {
+                let mut bad = image;
+                bad[i] ^= 1;
+                assert!(plan.graph(s, &bad).is_err());
+            }
+            assert!(
+                plan.graph(
+                    Storage {
+                        raw: Mapping {
+                            size: s.raw.size - 1,
+                            ..s.raw
+                        },
+                        ..s
+                    },
+                    &image
+                )
+                .is_err()
+            );
+            assert!(
+                plan.graph(
+                    Storage {
+                        output: Mapping {
+                            size: s.output.size - 1,
+                            ..s.output
+                        },
+                        ..s
+                    },
+                    &image
+                )
+                .is_err()
+            );
+            if run > 1 {
+                assert!(Plan::compute(&k, groups - 1, &[37.], &info, [0; 2]).is_err());
+            }
+        }
     }
 
     #[test]
