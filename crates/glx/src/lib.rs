@@ -133,6 +133,37 @@ pub unsafe extern "C" fn __glx_Main(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vendor_resolves_feedback_workload_before_any_display_is_opened() {
+        let mut calls = std::collections::BTreeSet::new();
+        for prefix in include_str!("../../egl/tests/feedback.c").split('(') {
+            let name = prefix
+                .trim_end()
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap();
+            if name.starts_with("gl") && name.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
+            {
+                calls.insert(name);
+            }
+        }
+        for name in [
+            "glBeginTransformFeedback",
+            "glGetQueryObjectuiv",
+            "glFinish",
+        ] {
+            assert!(calls.contains(name));
+        }
+        for name in calls {
+            let symbol = std::ffi::CString::new(name).unwrap();
+            // SAFETY: lookup borrows the NUL-terminated name only here.
+            assert!(
+                !unsafe { get_proc(symbol.as_ptr().cast()) }.is_null(),
+                "missing vendor entry {name}"
+            );
+        }
+    }
     #[test]
     fn screen_and_client_queries_are_separate() {
         assert_eq!(size_of::<Imports>(), 72);

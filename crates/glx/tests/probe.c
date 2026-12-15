@@ -51,6 +51,13 @@ int main(void) {
         "glEnablei","glDisablei","glIsEnabledi","glColorMaski","glGetBooleani_v",
         "glGetIntegeri_v","glBindFragDataLocation","glGetFragDataLocation",
         "glLogicOp","glBlendColor","glGetFragDataIndex","glBindFragDataLocationIndexed",
+        "glTransformFeedbackVaryings","glGetTransformFeedbackVarying",
+        "glBeginTransformFeedback","glEndTransformFeedback","glBindBufferBase","glBindBufferRange",
+        "glGetInteger64i_v","glGenQueries","glBeginQuery","glEndQuery","glGetQueryObjectuiv",
+        "glDrawArrays","glDrawArraysInstanced","glDrawArraysInstancedARB",
+        "glDrawElements","glDrawElementsInstanced","glDrawElementsInstancedARB",
+        "glDrawElementsBaseVertex","glDrawElementsInstancedBaseVertex",
+        "glPrimitiveRestartIndex","glMapBufferRange","glUnmapBuffer","glFlush","glFinish",
         "glXCreateContextAttribsARB","glBindFramebuffer","glBindFramebufferEXT",
         "glEGLImageTargetTexture2DOES","glEGLImageTargetRenderbufferStorageOES"
     };

@@ -776,6 +776,60 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_draw_consumes_the_server_wait_only_for_its_actual_egl_owner() {
+        type Draw = unsafe extern "C" fn(u32, i32, u32, Proc, i32);
+        // SAFETY: both core sessions are retained through their unbinds.
+        // The failed producer has no hardware object or native image.
+        unsafe {
+            let api = g31_abi::resolve(g31_core::g31_get_api_v1, CAP).unwrap();
+            let table = &*(api.gl)();
+            let owner = (table.create)(0x30a0, null_mut());
+            assert!(!owner.is_null() && (table.bind)(owner));
+            let context = Arc::new(Mutex::new(Context {
+                shader: Some(Shader {
+                    table,
+                    handle: owner,
+                }),
+                client: 0x30a0,
+                dependencies: vec![sync::failed_dependency(&*(api.interop)())],
+                ..Default::default()
+            }));
+            CURRENT.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Current {
+                    display: 0,
+                    context: context.clone(),
+                    draw: None,
+                    read: None,
+                });
+            });
+            let draw = super::super::gl::proc(c"glDrawElementsInstancedARB");
+            let error = (table.get_proc)(c"glGetError".as_ptr());
+            assert!(!draw.is_null() && !error.is_null());
+            let draw = std::mem::transmute::<Proc, Draw>(draw);
+            let error = std::mem::transmute::<Proc, extern "C" fn() -> u32>(error);
+            let other = (table.create)(0x30a2, null_mut());
+            assert!(!other.is_null() && (table.bind)(other));
+            // Invalid count ensures a forwarded call would report 0x501
+            // without ever dereferencing client indices.
+            draw(4, -1, 0x1403, null(), 1);
+            assert_eq!(error(), 0);
+            assert_eq!(lock(&context).dependencies.len(), 1);
+            assert!(!lock(&context).lost);
+            assert!((table.bind)(owner));
+            (table.destroy)(other);
+            draw(4, -1, 0x1403, null(), 1);
+            assert_eq!(error(), 0x507);
+            assert_eq!(error(), 0);
+            assert!(lock(&context).dependencies.is_empty());
+            assert!(lock(&context).lost);
+            assert!(!(table.pending)());
+            unbind();
+        }
+    }
+
     #[test]
     fn stale_egl_wrappers_leave_the_new_core_binding_and_both_error_slots_untouched() {
         use std::ffi::CStr;
@@ -825,10 +879,24 @@ mod tests {
                 c"glDispatchCompute",
             ));
             let finish = std::mem::transmute::<Proc, extern "C" fn()>(proc(c"glFinish"));
+            #[cfg(target_os = "linux")]
+            let draw = std::mem::transmute::<Proc, unsafe extern "C" fn(u32, i32, i32)>(proc(
+                c"glDrawArrays",
+            ));
             let error = std::mem::transmute::<Proc, extern "C" fn() -> u32>(core(c"glGetError"));
             let generate = std::mem::transmute::<Proc, unsafe extern "C" fn(i32, *mut u32)>(core(
                 c"glGenFramebuffers",
             ));
+            #[cfg(target_os = "linux")]
+            {
+                // An ordinary draw must not flush the preceding clear to a
+                // missing surface. The invalid count is diagnosed by core.
+                assert_eq!((table.clear_mask)(0x4000, 0), 0);
+                draw(4, 0, -1);
+                assert_eq!(error(), 0x501);
+                assert!((table.pending)());
+                (table.begin)(0);
+            }
             let newer = (table.create)(0x30a2, null_mut());
             assert!(!newer.is_null() && (table.bind)(newer));
             let mut fbo = 0;
@@ -840,6 +908,8 @@ mod tests {
             clear(0x4000);
             read(0, 0, 1, 1, 0x1908, 0x1401, pixel.as_mut_ptr().cast());
             compute(1, 1, 1);
+            #[cfg(target_os = "linux")]
+            draw(4, 0, -1);
             finish();
             assert_eq!(error(), 0);
             assert!(!(table.pending)());
@@ -854,6 +924,11 @@ mod tests {
             assert_eq!(error(), 0);
             assert!((table.bind)(handle));
             (table.destroy)(newer);
+            #[cfg(target_os = "linux")]
+            {
+                draw(4, 0, -1);
+                assert_eq!(error(), 0x507, "a lost context must stop before core draw");
+            }
             bind(0x8d40, 0);
             assert_eq!(error(), 0x507);
             assert_eq!(error(), 0);

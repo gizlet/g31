@@ -96,6 +96,21 @@ impl Sync {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn failed_dependency(table: &'static Interop) -> Arc<Sync> {
+    // A lost producer publishes failure before it has a native fence.
+    // Waiting stops at that publication, without calling into DRM.
+    let submitted = Arc::<Published>::default();
+    submitted.settle(Err(CONTEXT_LOST));
+    Arc::new(Sync {
+        table,
+        key: 0,
+        kind: FENCE,
+        original: None,
+        submitted,
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Markers(Vec<Weak<Published>>);
 impl Markers {

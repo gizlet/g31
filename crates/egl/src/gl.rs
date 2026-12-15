@@ -123,6 +123,63 @@ extern "C" fn flush() {
 extern "C" fn finish() {
     submitted(state::finish_current());
 }
+
+// Draws can submit transform feedback immediately, even when rasterization
+// is discarded. Do not wait with the EGL context mutex held, and do not
+// split ordinary tiler batches merely to check for an EGL server wait.
+fn before_draw() -> bool {
+    let Some(wait) = current(false, None, |c, _| {
+        c.gl().map(|_| c.lost || !c.dependencies.is_empty())
+    }) else {
+        return false;
+    };
+    !wait || submitted(state::before_gpu())
+}
+
+// Cache only the resident core procedure, never the TLS context. Resolve
+// the real symbol at vendor lookup time so a missing draw stays missing.
+macro_rules! draw_wrappers {
+    ($($entry:ident($($arg:ident: $ty:ty),+) => $name:literal $(| $alias:literal)*;)+) => {
+        $(mod $entry {
+            use super::*;
+            type Draw = unsafe extern "C" fn($($ty),+);
+            static CALL: std::sync::OnceLock<Draw> = std::sync::OnceLock::new();
+
+            pub(super) fn install(target: Proc) -> Proc {
+                // SAFETY: wrap_draw matches a non-null, resident symbol
+                // with exactly this GL ABI (and any identical ARB alias).
+                CALL.get_or_init(|| unsafe { std::mem::transmute::<Proc, Draw>(target) });
+                invoke as Proc
+            }
+            unsafe extern "C" fn invoke($($arg: $ty),+) {
+                if before_draw() && let Some(call) = CALL.get() {
+                    // SAFETY: forward the original client data and indices
+                    // while the GL caller's borrowed memory is still live.
+                    unsafe { call($($arg),+) }
+                }
+            }
+        })+
+        fn wrap_draw(name: &[u8], target: Proc) -> Proc {
+            match name {
+                $($name $(| $alias)* => $entry::install(target),)+
+                _ => target,
+            }
+        }
+    };
+}
+draw_wrappers! {
+    arrays(mode: u32, first: i32, count: i32) => b"glDrawArrays";
+    elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
+    base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
+        => b"glDrawElementsBaseVertex";
+    arrays_instanced(mode: u32, first: i32, count: i32, instances: i32)
+        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB";
+    elements_instanced(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32)
+        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB";
+    elements_instanced_base(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32, vertex: i32)
+        => b"glDrawElementsInstancedBaseVertex";
+}
+
 // Drain a recorded graphics pass and imported wait dependencies before
 // submitting compute. Back-to-back dispatches retain the core's GPU fences.
 fn compute(name: &CStr) -> Option<Proc> {
@@ -191,7 +248,7 @@ pub(super) fn proc(name: &CStr) -> Proc {
         // SAFETY: name is NUL terminated and retained by the caller.
         let f = unsafe { (api.get_proc)(name.as_ptr()) };
         if !f.is_null() {
-            return f;
+            return wrap_draw(name.to_bytes(), f);
         }
     }
     match name.to_bytes() {
@@ -210,7 +267,7 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     #[test]
-    fn vendor_resolves_color_output_apps_without_a_current_context() {
+    fn vendor_resolves_color_output_and_feedback_apps_without_a_current_context() {
         // GLVND can return a trampoline even when the vendor is missing
         // the target. Check the vendor lookup for every GL call as well.
         let mut calls = std::collections::BTreeSet::new();
@@ -218,6 +275,7 @@ mod tests {
             include_str!("../tests/mrt.c"),
             include_str!("../tests/blend.c"),
             include_str!("../tests/advanced.c"),
+            include_str!("../tests/feedback.c"),
         ]
         .into_iter()
         .flat_map(|source| source.split('('))
@@ -235,9 +293,37 @@ mod tests {
         assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
         assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
         assert!(calls.contains("glBlendBarrier"));
+        assert!(
+            calls.contains("glBeginTransformFeedback") && calls.contains("glGetQueryObjectuiv")
+        );
         for name in calls {
             let symbol = std::ffi::CString::new(name).unwrap();
             assert!(!proc(&symbol).is_null(), "missing {name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn all_draw_calls_and_arb_aliases_go_through_the_server_wait_check() {
+        let api = state::dispatch().unwrap();
+        for name in [
+            c"glDrawArrays",
+            c"glDrawElements",
+            c"glDrawElementsBaseVertex",
+            c"glDrawArraysInstanced",
+            c"glDrawElementsInstanced",
+            c"glDrawElementsInstancedBaseVertex",
+        ] {
+            // SAFETY: the borrowed name is a static NUL-terminated string.
+            let direct = unsafe { (api.get_proc)(name.as_ptr()) };
+            assert!(!direct.is_null() && !proc(name).is_null());
+            assert_ne!(proc(name), direct);
+        }
+        for (name, alias) in [
+            (c"glDrawArraysInstanced", c"glDrawArraysInstancedARB"),
+            (c"glDrawElementsInstanced", c"glDrawElementsInstancedARB"),
+        ] {
+            assert_eq!(proc(name), proc(alias));
         }
     }
 

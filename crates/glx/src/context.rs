@@ -33,10 +33,42 @@ struct State {
     record_error: extern "C" fn(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncPoint {
+    Flush,
+    Finish,
+    Switch,
+}
+
 impl State {
     fn fail(&mut self, error: u32) {
         self.lost |= error == CONTEXT_LOST;
         (self.record_error)(error)
+    }
+
+    /// Transform feedback submits its JS1 jobs immediately, even if raster
+    /// discard leaves no queued color work. Complete those jobs on an
+    /// explicit finish, a context switch, or before a dependent raster pass.
+    fn submit(
+        &mut self,
+        point: SyncPoint,
+        pending: bool,
+        storage: impl FnOnce() -> u32,
+        draw: impl FnOnce() -> Result<(), u32>,
+    ) -> bool {
+        if self.lost {
+            return point == SyncPoint::Switch;
+        }
+        if (point != SyncPoint::Flush || pending) && storage() != 0 {
+            self.fail(CONTEXT_LOST);
+        } else if pending && let Err(error) = draw() {
+            self.fail(error);
+        } else {
+            return true;
+        }
+        // Device loss is terminal, but must never pin the old binding
+        // forever. Recoverable errors leave it current for a later retry.
+        point == SyncPoint::Switch && self.lost
     }
 }
 
@@ -384,12 +416,8 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
         slot.as_ref().is_none_or(|current| {
             !current.context.gl.current()
                 || current.context.owner.upgrade().is_none_or(|owner| {
-                    // A lost binding must remain detachable.
                     let mut state = lock(&current.context.state);
-                    if state.lost {
-                        return true;
-                    }
-                    realize(&owner, current, &mut state) || state.lost
+                    realize(&owner, current, &mut state, SyncPoint::Switch)
                 })
         })
     }) {
@@ -492,20 +520,21 @@ fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -
     })
 }
 
-fn realize(c: &Arc<Client>, current: &Current, state: &mut State) -> bool {
+fn realize(c: &Arc<Client>, current: &Current, state: &mut State, point: SyncPoint) -> bool {
     let gl = &current.context.gl;
-    let fb = gl.frame();
-    let result = if (fb.bound)(false) {
-        super::present::flush_result((fb.flush)())
-    } else if (gl.api.pending)() {
-        lock(&current.draw).flush(c, gl.api)
-    } else {
-        Ok(())
-    };
-    if let Err(error) = result {
-        state.fail(error);
-    }
-    result.is_ok()
+    state.submit(
+        point,
+        (gl.api.pending)(),
+        || (gl.api.finish_compute)(),
+        || {
+            let fb = gl.frame();
+            if (fb.bound)(false) {
+                super::present::flush_result((fb.flush)())
+            } else {
+                lock(&current.draw).flush(c, gl.api)
+            }
+        },
+    )
 }
 
 extern "C" fn blit_framebuffer(
@@ -530,7 +559,7 @@ extern "C" fn blit_framebuffer(
         if let Err(error) = request.validate() {
             return state.fail(error);
         }
-        if request.mask == 0 || !realize(c, current, state) {
+        if request.mask == 0 || !realize(c, current, state, SyncPoint::Finish) {
             return;
         }
         let zs = mask & 0x500 != 0;
@@ -554,7 +583,7 @@ extern "C" fn blit_framebuffer(
 
 extern "C" fn bind_framebuffer(target: u32, id: u32) {
     with_current(|c, current, state| {
-        if !realize(c, current, state) {
+        if !realize(c, current, state, SyncPoint::Flush) {
             return;
         }
         (current.context.gl.frame().bind)(target, id)
@@ -563,7 +592,13 @@ extern "C" fn bind_framebuffer(target: u32, id: u32) {
 
 extern "C" fn flush() {
     with_current(|c, current, state| {
-        realize(c, current, state);
+        realize(c, current, state, SyncPoint::Flush);
+    })
+}
+
+extern "C" fn finish() {
+    with_current(|c, current, state| {
+        realize(c, current, state, SyncPoint::Finish);
     })
 }
 
@@ -573,7 +608,7 @@ extern "C" fn swap(d: P, xid: Xid) {
         if !Arc::ptr_eq(&c, owner) {
             return state.fail(INVALID_OPERATION);
         }
-        if !realize(&c, current, state) {
+        if !realize(&c, current, state, SyncPoint::Flush) {
             return;
         }
         let mut target = lock(&current.draw);
@@ -585,7 +620,7 @@ extern "C" fn swap(d: P, xid: Xid) {
 
 extern "C" fn wait_gl() {
     with_current(|c, current, state| {
-        if realize(c, current, state) && c.conn.flush().is_err() {
+        if realize(c, current, state, SyncPoint::Finish) && c.conn.flush().is_err() {
             state.fail(INVALID_OPERATION)
         }
     })
@@ -644,7 +679,7 @@ extern "C" fn clear(mask: u32) {
 }
 unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
     with_current(|c, current, s| {
-        if !realize(c, current, s) {
+        if !realize(c, current, s, SyncPoint::Flush) {
             return;
         }
         let fb = current.context.gl.frame();
@@ -686,7 +721,8 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glXWaitX" => wait_x as Proc,
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
-        b"glFlush" | b"glFinish" => flush as Proc,
+        b"glFlush" => flush as Proc,
+        b"glFinish" => finish as Proc,
         b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => blit_framebuffer as Proc,
         b"glBindFramebuffer" | b"glBindFramebufferEXT" => bind_framebuffer as Proc,
         b"glReadPixels" => read_pixels as Proc,
@@ -697,6 +733,88 @@ pub fn proc(name: &[u8]) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pure_feedback_flush_is_nonblocking_but_finish_wait_and_switch_drain() {
+        use std::cell::Cell;
+        assert_eq!(proc(b"glFlush"), flush as Proc);
+        assert_eq!(proc(b"glFinish"), finish as Proc);
+        assert_eq!(proc(b"glXWaitGL"), wait_gl as Proc);
+        extern "C" fn record(_: u32) {}
+        let mut state = State {
+            color: [0; 4],
+            lost: false,
+            record_error: record,
+        };
+        let jobs = Cell::new(0);
+        let retire = || {
+            jobs.set(jobs.get() + 1);
+            0
+        };
+        assert!(state.submit(SyncPoint::Flush, false, retire, || unreachable!()));
+        assert_eq!(jobs.get(), 0);
+        for point in [SyncPoint::Finish, SyncPoint::Switch] {
+            let before = jobs.get();
+            assert!(state.submit(point, false, retire, || unreachable!()));
+            assert_eq!(jobs.get(), before + 1);
+        }
+        let submitted = Cell::new(false);
+        assert!(state.submit(SyncPoint::Flush, true, retire, || {
+            assert_eq!(jobs.get(), 3);
+            submitted.set(true);
+            Ok(())
+        }));
+        assert!(submitted.get() && !state.lost);
+    }
+
+    #[test]
+    fn storage_fault_prevents_raster_and_x_wait_but_allows_detaching_lost_bindings() {
+        use std::cell::Cell;
+        thread_local! {static ERROR:Cell<u32>=const{Cell::new(0)};}
+        extern "C" fn record(error: u32) {
+            ERROR.set(error);
+        }
+        let mut state = State {
+            color: [0; 4],
+            lost: false,
+            record_error: record,
+        };
+        let x_wait = state.submit(SyncPoint::Finish, false, || CONTEXT_LOST, || unreachable!());
+        assert!(!x_wait && state.lost);
+        assert_eq!(ERROR.replace(0), CONTEXT_LOST);
+        assert!(!state.submit(
+            SyncPoint::Finish,
+            true,
+            || unreachable!(),
+            || unreachable!()
+        ));
+        assert!(state.submit(
+            SyncPoint::Switch,
+            true,
+            || unreachable!(),
+            || unreachable!()
+        ));
+        let mut old = State {
+            color: [0; 4],
+            lost: false,
+            record_error: record,
+        };
+        // A recoverable allocation error keeps the previous context bound.
+        assert!(!old.submit(
+            SyncPoint::Switch,
+            true,
+            || 0,
+            || super::super::present::flush_result(g31_abi::NO_MEMORY)
+        ));
+        assert!(!old.lost);
+        assert_eq!(ERROR.replace(0), 0x505);
+        // A later failed transform-feedback fence never flushes the draw or
+        // reuses its partial results while still permitting a new owner.
+        assert!(old.submit(SyncPoint::Switch, true, || CONTEXT_LOST, || unreachable!()));
+        assert!(old.lost);
+        assert_eq!(ERROR.get(), CONTEXT_LOST);
+    }
+
     #[test]
     fn blit_aliases_are_routed_before_core_only_procs_and_loss_is_sticky() {
         assert_eq!(proc(b"glBlitFramebuffer"), blit_framebuffer as Proc);
