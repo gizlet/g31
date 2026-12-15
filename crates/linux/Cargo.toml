@@ -6,4 +6,5 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+g31-execution = { path = "../execution" }
 libc.workspace = true

@@ -1,8 +1,10 @@
 //! Panfrost job manager interface for Linux AArch64. Each opened render node
 //! owns a distinct handle space and GPU virtual address space.
 mod memory;
+mod submit;
 mod uapi;
 pub use memory::{Buffer, MemoryKind};
+pub use submit::{Fence, Stage, Status};
 
 use std::{
     fs::File,
@@ -50,6 +52,8 @@ struct Render {
     id: u64,
     info: DeviceInfo,
     buffers: memory::Registry,
+    progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
+    lost: std::sync::atomic::AtomicBool,
     page: u32,
 }
 
@@ -93,6 +97,8 @@ impl Device {
             id: next_id()?,
             info,
             buffers: Default::default(),
+            progress: Default::default(),
+            lost: Default::default(),
             page,
         })))
     }
