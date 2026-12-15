@@ -2,6 +2,8 @@
 //! v7 job image, and the immutable mapping graph supplied to the ioctl.
 use super::*;
 use crate::{Status, submit::faults};
+mod ballot;
+mod templates;
 
 fn mapping(handle: u32) -> Mapping {
     Mapping {
