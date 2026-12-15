@@ -78,7 +78,7 @@ pub fn encode_scalar_compute(
     checked_record(job_gpu, code_gpu, code_bytes, dst_gpu, inputs, 4)
 }
 
-fn checked_record(
+pub(crate) fn checked_record(
     job_gpu: u64,
     code_gpu: u64,
     code_bytes: u64,
