@@ -81,7 +81,9 @@ unsafe extern "C" fn gbm_surface_create(
         width,
         height,
         format: layout::canonical(format),
-        flags,
+        // The legacy modifiers entry point implies scanout. All native
+        // window slots were explicitly created renderable above.
+        flags: flags | layout::RENDERING,
     };
     // SAFETY: all three BOs are live for registration. The core clones its
     // own resource pins and uses the opaque key only for equality checks.

@@ -158,6 +158,7 @@ struct Window {
     key: usize,
     generation: u64,
     device: usize,
+    device_generation: u64,
     width: u32,
     height: u32,
     format: u32,
@@ -193,6 +194,13 @@ unsafe extern "C" fn register(
     if desc.width == 0 || desc.height == 0 || desc.device.is_null() {
         return 0;
     }
+    let Some(device_generation) = devices()
+        .iter()
+        .find(|d| d.key == desc.device as usize && d.render.id() == device.id())
+        .map(|d| d.generation)
+    else {
+        return 0;
+    };
     let mut frames = Vec::<Frame>::new();
     if frames.try_reserve_exact(SLOTS).is_err() {
         return 0;
@@ -230,6 +238,7 @@ unsafe extern "C" fn register(
         key: key as usize,
         generation,
         device: desc.device as usize,
+        device_generation,
         width: desc.width,
         height: desc.height,
         format: desc.format,
@@ -259,6 +268,9 @@ unsafe extern "C" fn describe(key: Handle, out: *mut SurfaceInfo) -> bool {
     let Some(w) = windows.iter().find(|w| w.live && w.key == key as usize) else {
         return false;
     };
+    if device_generation(w.device as Handle) != w.device_generation {
+        return false;
+    }
     // SAFETY: EGL provides writable storage. Never dereference the opaque key.
     unsafe {
         out.write(SurfaceInfo {
@@ -284,6 +296,9 @@ unsafe extern "C" fn acquire(key: Handle, generation: u64, out: *mut Image) -> b
     else {
         return false;
     };
+    if device_generation(w.device as Handle) != w.device_generation {
+        return false;
+    }
     let Some(ticket) = serial() else { return false };
     let Some(i) = w.ring.begin(ticket) else {
         return false;
