@@ -235,6 +235,18 @@ struct Pending {
 
 impl Pending {
     fn advance(&mut self) -> bool {
+        self.advance_with(Fence::export, read_sync_file, Fence::stopped)
+    }
+
+    // Keep the same admission, propagation and retirement logic in the
+    // fault tests. The production observer always supplies these three
+    // kernel operations, with no fallback for a missing device.
+    fn advance_with(
+        &mut self,
+        export: impl FnOnce(&Fence) -> io::Result<OwnedFd>,
+        observe: impl FnOnce(&OwnedFd) -> io::Result<Status>,
+        stopped: impl FnOnce(&Fence) -> bool,
+    ) -> bool {
         let render = &self.fence.0.render;
         if render.lost.load(Ordering::Acquire) {
             self.fence.finish(Status::Failed(libc::ENODEV));
@@ -245,10 +257,10 @@ impl Pending {
         }
         if self.observed == Status::Active {
             if self.file.is_none() && self.export_attempts < 3 {
-                self.file = self.fence.export().ok();
+                self.file = export(&self.fence).ok();
                 self.export_attempts += 1;
             }
-            self.observed = match self.file.as_ref().map(read_sync_file) {
+            self.observed = match self.file.as_ref().map(observe) {
                 Some(Ok(status)) => status,
                 Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => return false,
                 None if self.export_attempts < 3 => return false,
@@ -258,7 +270,7 @@ impl Pending {
                     // A binary wait tells us when storage is safe to retire,
                     // but it can never prove success. Quarantine until stopped.
                     self.fence.finish(Status::Unknown);
-                    if !self.fence.stopped() {
+                    if !stopped(&self.fence) {
                         return false;
                     }
                     Status::Unknown
@@ -333,7 +345,15 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Pending>) {
             jobs.push(first);
         }
         jobs.extend(receiver.try_iter());
-        jobs.retain_mut(|job| !job.advance());
+        // Revisit a child whose predecessor finished later in the same
+        // pass. Such a child has no readable fd of its own left to wake us.
+        loop {
+            let pending = jobs.len();
+            jobs.retain_mut(|job| !job.advance());
+            if jobs.is_empty() || jobs.len() == pending {
+                break;
+            }
+        }
         if jobs.is_empty() {
             continue;
         }
@@ -626,5 +646,159 @@ mod tests {
         assert!(Permit::take(&count).is_ok());
         drop(permits);
         assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod faults {
+    use super::*;
+    use crate::{Coherency, DeviceInfo};
+
+    // Real reference counting and file lifetimes, but no GPU. The inert file
+    // is one end of an unconnected pair, never a DRM device.
+    fn fixture() -> Device {
+        let fd: OwnedFd = UnixStream::pair().unwrap().0.into();
+        Device(Arc::new(Render {
+            fd: fd.into(),
+            id: next_id().unwrap(),
+            buffers: Default::default(),
+            progress: Default::default(),
+            lost: Default::default(),
+            info: DeviceInfo {
+                drm_version: [1, 6, 0],
+                gpu_id: 0x7003,
+                gpu_revision: 0,
+                shader_present: 1,
+                js_present: 3,
+                js_features: [0; 16],
+                texture_features: [0; 4],
+                page_size: 4096,
+                tiler_features: 0,
+                thread_tls_alloc: 0,
+                max_threads: 0,
+                coherent: false,
+                coherency: Coherency::None,
+                syncobj: true,
+                timeline: false,
+                timestamp_frequency: None,
+            },
+        }))
+    }
+    fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
+        let id = next_id().unwrap();
+        let fence = Fence(Arc::new(Signal {
+            id,
+            render: device.0.clone(),
+            handle: id as u32,
+            status: Mutex::new(Status::Active),
+            wake: Condvar::new(),
+        }));
+        Pending {
+            _permit: Permit::take(&Arc::new(AtomicUsize::new(0))).unwrap(),
+            fence,
+            deps,
+            buffers: vec![Buffer::retirement_fixture(device)],
+            file: None,
+            observed: Status::Active,
+            export_attempts: 0,
+        }
+    }
+    fn export(_: &Fence) -> io::Result<OwnedFd> {
+        Ok(UnixStream::pair()?.0.into())
+    }
+    fn ready(_: &Fence) -> bool {
+        true
+    }
+    fn exhaust(_: &Fence) -> io::Result<OwnedFd> {
+        Err(io::Error::from_raw_os_error(libc::EMFILE))
+    }
+
+    #[test]
+    fn timeout_and_export_retries_preserve_one_sync_object() {
+        let d = fixture();
+        let mut job = pending(&d, vec![]);
+        let sig = job.fence.clone();
+        let pin = Arc::downgrade(&job.buffers[0].0);
+        assert_eq!(
+            sig.wait(Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        for _ in 0..2 {
+            assert!(!job.advance_with(
+                |f| {
+                    assert_eq!(f.id(), sig.id());
+                    exhaust(f)
+                },
+                |_| panic!(),
+                ready
+            ));
+            assert_eq!(sig.status(), Status::Active);
+            assert!(pin.upgrade().is_some());
+        }
+        assert!(!job.advance_with(export, |_| Ok(Status::Active), ready));
+        assert!(!job.advance_with(
+            |_| panic!(),
+            |_| Err(io::ErrorKind::Interrupted.into()),
+            ready
+        ));
+        assert!(job.file.is_some());
+        assert!(job.advance_with(|_| panic!(), |_| Ok(Status::Success), ready));
+        assert!(job.file.is_none());
+        drop(job);
+        assert!(pin.upgrade().is_none());
+        sig.wait(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn permanent_export_failure_wakes_waiters_but_quarantines_buffers() {
+        let d = fixture();
+        let mut job = pending(&d, vec![]);
+        let sig = job.fence.clone();
+        let pin = Arc::downgrade(&job.buffers[0].0);
+        for _ in 0..3 {
+            assert!(!job.advance_with(exhaust, |_| panic!(), |_| false));
+        }
+        assert_eq!(sig.status(), Status::Unknown);
+        assert!(sig.wait(Duration::ZERO).is_err());
+        assert!(pin.upgrade().is_some());
+        assert!(job.advance_with(|_| panic!(), |_| panic!(), ready));
+        drop(job);
+        assert!(pin.upgrade().is_none());
+        assert_eq!(sig.status(), Status::Unknown);
+    }
+
+    #[test]
+    fn successful_last_batch_retains_an_upstream_failure() {
+        let d = fixture();
+        let mut first = pending(&d, vec![]);
+        let mut last = pending(&d, vec![first.fence.clone()]);
+        assert!(!last.advance_with(export, |_| Ok(Status::Success), ready));
+        assert_eq!(last.fence.status(), Status::Active);
+        assert!(first.advance_with(export, |_| Status::parse(-libc::ECANCELED), ready));
+        assert!(last.advance_with(|_| panic!(), |_| panic!(), ready));
+        assert_eq!(last.fence.status(), Status::Failed(libc::ECANCELED));
+        assert!(!d.is_lost());
+    }
+
+    #[test]
+    fn device_loss_notifies_every_waiter_before_a_late_stop() {
+        let d = fixture();
+        let mut failed = pending(&d, vec![]);
+        let mut other = pending(&d, vec![]);
+        let waiter = other.fence.clone();
+        let thread = std::thread::spawn(move || waiter.wait(Duration::from_secs(2)));
+        assert!(failed.advance_with(export, |_| Status::parse(-libc::EIO), ready));
+        assert!(d.is_lost());
+        assert!(!other.advance_with(export, |_| Ok(Status::Active), ready));
+        assert_eq!(
+            thread.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        assert!(other.advance_with(|_| panic!(), |_| Ok(Status::Success), ready));
+        assert_eq!(other.fence.status(), Status::Failed(libc::ENODEV));
+        assert_eq!(
+            other.fence.into_poll()(),
+            Err(g31_execution::Error::DeviceLost)
+        );
     }
 }
