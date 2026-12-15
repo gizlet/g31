@@ -1,5 +1,7 @@
 //! GLX vendor ABI 1.0. A real X screen must pass DRI3 and Present discovery
 //! before this vendor can claim it. No process-global default X display.
+mod config;
+mod x11;
 #[cfg(test)]
 use g31_core as _;
 use std::{
@@ -19,12 +21,18 @@ pub struct Imports {
     patch: [Proc; 4],
 }
 
-extern "C" fn screen_supported(_: P, _: i32) -> i32 {
-    0
+extern "C" fn screen_supported(d: P, screen: i32) -> i32 {
+    i32::from(
+        screen >= 0
+            && x11::client(d)
+                .and_then(|c| c.screen(screen))
+                .is_some_and(|s| s.root != 0 && s.render.is_some()),
+    )
 }
 extern "C" fn client_string(_: P, name: i32) -> *const c_char {
     match name {
         1 => c"G31".as_ptr(),
+        2 => c"1.4 G31 development".as_ptr(),
         3 => c"".as_ptr(),
         _ => null(),
     }
@@ -36,7 +44,7 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
     // SAFETY: GLVND provides a borrowed NUL-terminated GLubyte string.
     match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
         b"glXGetClientString" => client_string as Proc,
-        _ => null(),
+        name => config::proc(name),
     }
 }
 extern "C" fn dispatch(_: *const u8) -> Proc {
