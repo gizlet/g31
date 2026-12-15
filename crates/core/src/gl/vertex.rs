@@ -4,11 +4,12 @@ mod budget;
 mod buffer;
 #[cfg(test)]
 mod capture;
+mod storage;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
 use g31_abi::Handle;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::c_void,
     ptr::null,
     sync::{
@@ -16,6 +17,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+pub(super) use storage::{dispatch, finish, indirect};
 
 const INVALID_ENUM: u32 = 0x500;
 const TRIANGLES: u32 = 4;
@@ -30,11 +32,17 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        f(c)
+        let result = f(c);
+        if matches!(result, Err(0x0507)) {
+            c.inputs.submission_failed = true;
+        }
+        result
     })
 }
 struct Bytes {
     mapping: Option<buffer::Mapping>,
+    writes: VecDeque<Arc<storage::Write>>,
+    gpu_budget: Arc<AtomicUsize>,
     name: u32,
     usage: u32,
     data: Vec<u8>,
@@ -75,6 +83,7 @@ pub(super) struct Names {
     buffers: HashMap<u32, Option<Store>>,
     last: u32,
     budget: Arc<AtomicUsize>,
+    gpu_budget: Arc<AtomicUsize>,
 }
 fn reserve_names<T>(map: &mut HashMap<u32, Option<T>>, cursor: &mut u32, n: usize) -> Result<u32> {
     if n == 0 {
@@ -122,6 +131,8 @@ impl Names {
             slot.get_or_insert_with(|| {
                 Arc::new(Mutex::new(Bytes {
                     mapping: None,
+                    writes: VecDeque::new(),
+                    gpu_budget: self.gpu_budget.clone(),
                     name: k,
                     usage: 0x88e4,
                     data: Vec::new(),
@@ -135,6 +146,7 @@ impl Names {
 #[derive(Default)]
 pub(super) struct Inputs {
     budget: budget::Usage,
+    storage: storage::Bindings,
     submission_failed: bool,
     client_unit: u32,
     vaos: vao::Arrays,
@@ -172,12 +184,14 @@ impl Packet {
     }
 }
 impl Inputs {
-    fn target(&mut self, target: u32) -> Result<&mut Option<Store>> {
+    fn target(&mut self, target: u32, client: Client) -> Result<&mut Option<Store>> {
         match target {
             ARRAY => Ok(&mut self.array),
             ELEMENT => Ok(&mut self.vaos.active_mut()?.element),
             0x8f36 => Ok(&mut self.copy_read),
             0x8f37 => Ok(&mut self.copy_write),
+            storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
+            storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
             _ => Err(INVALID_ENUM),
         }
     }
@@ -190,6 +204,7 @@ impl Inputs {
         forget(&mut self.array);
         forget(&mut self.copy_read);
         forget(&mut self.copy_write);
+        self.storage.forget(store);
         if let Ok(array) = self.vaos.active_mut() {
             forget(&mut array.element);
             for attribute in array
@@ -226,6 +241,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8895 => Ok(number(&c.inputs.vaos.active()?.element)),
         0x8f36 => Ok(number(&c.inputs.copy_read)),
         0x8f37 => Ok(number(&c.inputs.copy_write)),
+        _ if c.client == Client::Es => storage::integer(c, name),
         _ if c.compatibility => vao::conventional::integer(c, name),
         _ => Err(INVALID_ENUM),
     }
@@ -259,7 +275,7 @@ extern "C" fn bind_buffer(target: u32, name: u32) {
             vao::require(c)?
         }
         let implicit = c.client == Client::Es || c.compatibility;
-        let slot = c.inputs.target(target)?;
+        let slot = c.inputs.target(target, c.client)?;
         *slot = lock(&c.objects).buffers.bind(name, implicit)?;
         Ok(())
     })
@@ -301,8 +317,16 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             return Err(INVALID_ENUM);
         }
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock(c.inputs.target(target)?.as_ref().ok_or(INVALID_OPERATION)?);
+        let mut b = lock(
+            c.inputs
+                .target(target, c.client)?
+                .as_ref()
+                .ok_or(INVALID_OPERATION)?,
+        );
         b.resize(n)?;
+        // BufferData replaces all bytes. The dispatching context still
+        // retains any old output until glFinish or normal retirement.
+        b.writes.clear();
         b.usage = usage;
         if src.is_null() {
             b.data.fill(0)
@@ -319,18 +343,25 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
     command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock(c.inputs.target(target)?.as_ref().ok_or(INVALID_OPERATION)?);
+        let mut b = lock(
+            c.inputs
+                .target(target, c.client)?
+                .as_ref()
+                .ok_or(INVALID_OPERATION)?,
+        );
         if b.mapping.is_some() {
             return Err(INVALID_OPERATION);
         }
-        let dst = b
-            .data
-            .get_mut(from..from.checked_add(n).ok_or(INVALID_VALUE)?)
+        let end = from
+            .checked_add(n)
+            .filter(|end| *end <= b.data.len())
             .ok_or(INVALID_VALUE)?;
         if n > 0 {
             if src.is_null() {
                 return Err(INVALID_VALUE);
             }
+            b.sync_range(from..end)?;
+            let dst = &mut b.data[from..end];
             // SAFETY: both ranges have n bytes and no mapped pointers are exposed.
             unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
         }
@@ -987,6 +1018,10 @@ pub(super) fn flush_target(
     }
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    let storage = storage::lookup(name);
+    if !storage.is_null() {
+        return storage;
+    }
     let conventional = vao::conventional::lookup(name);
     if !conventional.is_null() {
         return conventional;

@@ -53,6 +53,23 @@ impl Program {
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
     }
+    /// Report stage membership from the live FAU words produced by the
+    /// linker, including uniforms shared by both stages.
+    pub fn uses_uniform(&self, stage: Stage, index: usize) -> bool {
+        let Some(uniform) = self.uniforms.get(index) else {
+            return index == self.uniforms.len()
+                && self.sampler.is_some()
+                && stage == Stage::Fragment;
+        };
+        let words = uniform.word..uniform.word + uniform.components;
+        let slots = match stage {
+            Stage::Vertex => &self.vertex_push,
+            Stage::Fragment => &self.fragment_push,
+        };
+        slots
+            .iter()
+            .any(|slot| matches!(slot,Push::Uniform(i) if words.contains(i)))
+    }
     pub fn uniform_words(&self) -> usize {
         self.words
     }

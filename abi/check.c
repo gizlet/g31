@@ -15,7 +15,8 @@ _Static_assert(offsetof(struct g31_api_v1,interop) == 128, "interop offset");
 _Static_assert(sizeof(struct g31_interop) == 88, "interop callbacks");
 _Static_assert(sizeof(struct g31_image_desc) == 128, "image description");
 _Static_assert(sizeof(struct g31_plane) == 24, "plane size");
-_Static_assert(sizeof(struct g31_gl_api) == 104, "GL callbacks");
+_Static_assert(offsetof(struct g31_gl_api,finish_compute) == 104, "GL prefix");
+_Static_assert(sizeof(struct g31_gl_api) == 112, "GL callbacks");
 _Static_assert(sizeof(struct g31_frame_api) == 48, "framebuffer callbacks");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
@@ -63,6 +64,45 @@ static int shaders(const struct g31_gl_api *gl) {
     use(p);
     del_program(p);
     use(0);
+    /* Compute reflection and validation use the very same resident DSO.
+     * A nonempty dispatch without a device must fail, never CPU-emulate. */
+    void (*dispatch)(uint32_t,uint32_t,uint32_t)=gl->get_proc("glDispatchCompute");
+    void (*set_uint)(int,uint32_t)=gl->get_proc("glUniform1ui");
+    void (*get_uint)(uint32_t,int,uint32_t *)=gl->get_proc("glGetUniformuiv");
+    uint32_t (*index)(uint32_t,uint32_t,const char*)=gl->get_proc("glGetProgramResourceIndex");
+    void (*props)(uint32_t,uint32_t,uint32_t,int,const uint32_t *,int,int *,int *)=
+        gl->get_proc("glGetProgramResourceiv");
+    if (!dispatch || !set_uint || !get_uint || !index || !props || !gl->finish_compute) return 81;
+    const char *cs="#version 310 es\nprecision highp int; layout(local_size_x=7) in;"
+        "layout(location=4) uniform uint base;"
+        "layout(std430,binding=2) writeonly buffer Result{uint data[];} dest;"
+        "void main(){dest.data[gl_GlobalInvocationID.x]=gl_GlobalInvocationID.x+base;}";
+    uint32_t shader=make(0x91b9);
+    p=program();
+    source(shader,1,&cs,NULL);
+    compile(shader);
+    attach(p,shader);
+    del_shader(shader);
+    link(p);
+    int local[4]={0,0,0,-1};
+    query(p,0x8b82,&success);
+    query(p,0x8267,local);
+    if (!success || local[0]!=7 || local[1]!=1 || local[2]!=1 || local[3]!=-1 ||
+        index(p,0x92e5,"Result.data[0]")!=0 || uniform(p,"base")!=4) return 82;
+    const uint32_t keys[]={0x92fa,0x92fb,0x92fe,0x930b};
+    int info[4]={0}, written=0;
+    props(p,0x92e5,0,4,keys,4,&written,info);
+    if (written!=4 || info[0]!=0x1405 || info[1]!=0 || info[2]!=4 || info[3]!=1) return 83;
+    use(p);
+    uint32_t base=0;
+    set_uint(4,0xabcdef01u);
+    get_uint(p,4,&base);
+    dispatch(0,1,1);
+    if (get_error() || base!=0xabcdef01u || gl->finish_compute()) return 84;
+    dispatch(1,1,1);
+    if (get_error()!=0x502) return 85;
+    use(0);
+    del_program(p);
     if (get_error() || !gl->unbind(ctx) || gl->unbind(ctx)) return 8;
     gl->destroy(ctx);
     return 0;
@@ -233,7 +273,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;

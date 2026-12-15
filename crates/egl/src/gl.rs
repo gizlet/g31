@@ -87,8 +87,8 @@ unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty
 extern "C" fn error() -> u32 {
     current(false, 0, |c, _| std::mem::take(&mut c.error))
 }
-extern "C" fn flush() {
-    if let Err(e) = state::flush_current() {
+fn submitted(result: state::Result<()>) -> bool {
+    if let Err(e) = result {
         current(false, (), |c, _| {
             record(
                 c,
@@ -98,7 +98,44 @@ extern "C" fn flush() {
                     INVALID_OPERATION
                 },
             )
-        })
+        });
+        return false;
+    }
+    true
+}
+extern "C" fn flush() {
+    submitted(state::flush_current());
+}
+extern "C" fn finish() {
+    submitted(state::finish_current());
+}
+// Drain a recorded graphics pass and imported wait dependencies before
+// submitting compute. Back-to-back dispatches retain the core's GPU fences.
+fn compute(name: &CStr) -> Option<Proc> {
+    let api = state::dispatch().ok()?;
+    if !submitted(state::flush_current()) {
+        return None;
+    }
+    // SAFETY: both names below are static C strings.
+    let f = unsafe { (api.get_proc)(name.as_ptr()) };
+    if f.is_null() {
+        (api.record_error)(INVALID_OPERATION);
+        return None;
+    }
+    Some(f)
+}
+extern "C" fn dispatch_compute(x: u32, y: u32, z: u32) {
+    if let Some(f) = compute(c"glDispatchCompute") {
+        // SAFETY: the negotiated core supplies the GLES direct signature.
+        let call = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32, u32, u32)>(f) };
+        call(x, y, z);
+    }
+}
+extern "C" fn dispatch_indirect(offset: isize) {
+    if let Some(f) = compute(c"glDispatchComputeIndirect") {
+        // SAFETY: GLintptr is pointer-sized in the negotiated GL ABI.
+        let call = unsafe { std::mem::transmute::<Proc, extern "C" fn(isize)>(f) };
+        call(offset);
     }
 }
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
@@ -111,11 +148,11 @@ extern "C" fn bind_framebuffer(target: u32, name: u32) {
     }
 }
 pub(super) fn proc(name: &CStr) -> Proc {
-    if matches!(
-        name.to_bytes(),
-        b"glBindFramebuffer" | b"glBindFramebufferEXT"
-    ) {
-        return bind_framebuffer as Proc;
+    match name.to_bytes() {
+        b"glBindFramebuffer" | b"glBindFramebufferEXT" => return bind_framebuffer as Proc,
+        b"glDispatchCompute" => return dispatch_compute as Proc,
+        b"glDispatchComputeIndirect" => return dispatch_indirect as Proc,
+        _ => {}
     }
     if let Ok(api) = state::dispatch() {
         // SAFETY: name is NUL terminated and retained by the caller.
@@ -127,7 +164,8 @@ pub(super) fn proc(name: &CStr) -> Proc {
     match name.to_bytes() {
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
-        b"glFlush" | b"glFinish" => flush as Proc,
+        b"glFlush" => flush as Proc,
+        b"glFinish" => finish as Proc,
         b"glReadPixels" => read_pixels as Proc,
         b"glGetError" => error as Proc,
         _ => null(),

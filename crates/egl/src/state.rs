@@ -28,7 +28,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::RASTER
     | g31_abi::FRAMEBUFFER
     | g31_abi::SURFACE_DEPTH
-    | g31_abi::LEGACY_STATE;
+    | g31_abi::LEGACY_STATE
+    | g31_abi::GL_COMPUTE;
 pub fn frames(table: &'static g31_abi::GlApi) -> &'static g31_abi::FrameApi {
     // SAFETY: FRAMEBUFFER and the complete core table are checked at negotiation.
     unsafe { &*(table.framebuffer)() }
@@ -243,7 +244,7 @@ pub struct Context {
     pub client: u32,
     pub requested_major: i32,
     pub dependencies: Vec<Arc<sync::Sync>>,
-    pub markers: Vec<Weak<sync::Sync>>,
+    pub(super) markers: sync::Markers,
     pub color: [u8; 4],
     pub error: u32,
     pub lost: bool,
@@ -263,6 +264,11 @@ impl Drop for Shader {
     }
 }
 impl Context {
+    pub(super) fn lose(&mut self) {
+        self.lost = true;
+        self.markers.settle(Err(CONTEXT_LOST));
+        self.dependencies.clear();
+    }
     pub fn new(
         client: u32,
         major: i32,
@@ -313,6 +319,9 @@ pub fn bound(display: P) -> Result<Arc<Mutex<Context>>> {
             .filter(|b| b.display == display as usize)
             .ok_or(BAD_MATCH)?;
         let guard = lock(&current.context);
+        if guard.lost {
+            return Err(CONTEXT_LOST);
+        }
         let shader = guard.shader.as_ref().ok_or(BAD_MATCH)?;
         // SAFETY: the context owns this handle under its lock.
         if !unsafe { (shader.table.is_current)(shader.handle) } {
@@ -341,7 +350,7 @@ pub fn before_gpu() -> Result<()> {
         // threads, including the owner materializing an outstanding fence.
         for wait in waits {
             if let Err(e) = wait.before_gpu() {
-                lock(&c.context).lost = true;
+                lock(&c.context).lose();
                 return Err(e);
             }
         }
@@ -349,6 +358,12 @@ pub fn before_gpu() -> Result<()> {
     })
 }
 pub fn flush_current() -> Result<()> {
+    submit(false)
+}
+pub fn finish_current() -> Result<()> {
+    submit(true)
+}
+fn submit(wait: bool) -> Result<()> {
     before_gpu()?;
     CURRENT.with_borrow(|slot| {
         let Some(current) = slot else { return Ok(()) };
@@ -361,17 +376,35 @@ pub fn flush_current() -> Result<()> {
         if !unsafe { (s.table.is_current)(s.handle) } {
             return Ok(());
         }
+        // Compute dispatches submit immediately. Drain them before a render
+        // pass or sync marker can signal completion of preceding commands.
+        if (wait || (s.table.pending)() || !context.markers.is_empty())
+            && (s.table.finish_compute)() != 0
+        {
+            context.lose();
+            return Err(CONTEXT_LOST);
+        }
         let fbo = frames(s.table);
         if (fbo.bound)(false) {
-            if (fbo.flush)() != 0 {
-                return Err(BAD_SURFACE);
+            match (fbo.flush)() {
+                0 => (),
+                -1 => {
+                    context.lose();
+                    return Err(CONTEXT_LOST);
+                }
+                _ => return Err(BAD_SURFACE),
             }
         } else if let Some(target) = &current.draw {
-            lock(target).flush(s.table)?;
+            if let Err(e) = lock(target).flush(s.table) {
+                if e == CONTEXT_LOST {
+                    context.lose();
+                }
+                return Err(e);
+            }
         } else if (s.table.pending)() {
             return Err(BAD_SURFACE);
         }
-        sync::publish(&mut context.markers);
+        context.markers.settle(Ok(()));
         Ok(())
     })
 }
@@ -390,15 +423,21 @@ pub fn unbind() {
     });
 }
 pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
+    if ctx.is_null() {
+        // Validate before touching the old binding. A lost context cannot
+        // flush again, but its owning thread must still be able to detach it.
+        display(handle, |_| Ok(()))?;
+        if !draw.is_null() || !read.is_null() {
+            return Err(BAD_MATCH);
+        }
+        let result = flush_current();
+        if result.is_ok() || result == Err(CONTEXT_LOST) {
+            unbind();
+        }
+        return result;
+    }
     flush_current()?;
     display(handle, |d| {
-        if ctx.is_null() {
-            if !draw.is_null() || !read.is_null() {
-                return Err(BAD_MATCH);
-            }
-            unbind();
-            return Ok(());
-        }
         d.ready()?;
         let c = d.contexts.get(&(ctx as usize)).ok_or(BAD_CONTEXT)?;
         if draw.is_null() != read.is_null() {
@@ -409,7 +448,13 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
             if busy(c, old.map(|b| &b.context)) {
                 return Err(BAD_ACCESS);
             }
-            let config_id = lock(c).config_id;
+            let config_id = {
+                let next = lock(c);
+                if next.lost {
+                    return Err(CONTEXT_LOST);
+                }
+                next.config_id
+            };
             let bind = |p: P| -> Result<Option<Arc<Mutex<Surface>>>> {
                 if p.is_null() {
                     return Ok(None);
@@ -474,7 +519,7 @@ pub fn swap(handle: P, s: P) -> Result<()> {
     if !current {
         return Err(BAD_SURFACE);
     }
-    flush_current()?;
+    finish_current()?;
     lock(&surface).swap()
 }
 pub fn current<T>(
@@ -543,6 +588,42 @@ mod tests {
         .unwrap();
         assert!(weak.upgrade().is_none());
         lock(&DISPLAYS).remove(&key);
+    }
+
+    #[test]
+    fn explicit_detach_validates_handles_then_releases_a_lost_core_binding() {
+        let display = get_display(SURFACELESS, null_mut()).unwrap();
+        // SAFETY: the CPU context needs no DRM file. Its owner remains
+        // live after detachment so we can check the core TLS token as well.
+        unsafe {
+            let api = g31_abi::resolve(g31_core::g31_get_api_v1, CAP).unwrap();
+            let table = &*(api.gl)();
+            let handle = (table.create)(0x30a0, null_mut());
+            assert!(!handle.is_null() && (table.bind)(handle));
+            let context = Arc::new(Mutex::new(Context {
+                shader: Some(Shader { table, handle }),
+                ..Context::default()
+            }));
+            CURRENT.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Current {
+                    display: display as usize,
+                    context: context.clone(),
+                    draw: None,
+                    read: None,
+                })
+            });
+            lock(&context).lose();
+            assert_eq!(finish_current(), Err(CONTEXT_LOST));
+            let none = null_mut();
+            assert_eq!(make_current(none, none, none, none), Err(BAD_DISPLAY));
+            assert_eq!(make_current(display, handle, none, none), Err(BAD_MATCH));
+            assert!((table.is_current)(handle));
+            assert_eq!(make_current(display, none, none, none), Err(CONTEXT_LOST));
+            assert!(!(table.is_current)(handle));
+            assert!(CURRENT.with_borrow(|slot| slot.is_none()));
+            assert_eq!(make_current(display, none, none, none), Ok(()));
+        }
     }
 
     #[test]

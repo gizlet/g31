@@ -23,6 +23,8 @@ pub const SURFACE_DEPTH: u64 = 8192;
 pub const LEGACY_STATE: u64 = 16384;
 pub const BUFFER_TRANSFER: u64 = 32768;
 pub const GRAPHICS: u64 = 65536;
+/// The GL dispatch table appends a wait for submitted SSBO writes.
+pub const GL_COMPUTE: u64 = 1 << 17;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -161,6 +163,7 @@ pub struct GlApi {
     pub configure: extern "C" fn(u32, u32, bool),
     pub clear_mask: extern "C" fn(u32, u32) -> u32,
     pub framebuffer: extern "C" fn() -> *const FrameApi,
+    pub finish_compute: extern "C" fn() -> u32,
 }
 
 #[repr(C)]
@@ -268,7 +271,8 @@ mod tests {
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
         assert_eq!(size_of::<interop::ImageDesc>(), 128);
-        assert_eq!(size_of::<GlApi>(), 104);
+        assert_eq!(std::mem::offset_of!(GlApi, finish_compute), 104);
+        assert_eq!(size_of::<GlApi>(), 112);
         assert_eq!(size_of::<FrameApi>(), 48);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));

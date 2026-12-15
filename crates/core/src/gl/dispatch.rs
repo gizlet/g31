@@ -1,6 +1,6 @@
 //! API-facing shader and program operations shared by EGL and GLX.
 mod arb;
-use super::{interface, objects::*};
+use super::{compute, interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
 use g31_compiler::graphics::Stage;
 use std::{
@@ -41,6 +41,7 @@ static TABLE: GlApi = GlApi {
     configure: super::vertex::configure,
     clear_mask: super::vertex::clear_mask,
     framebuffer: super::framebuffer::table,
+    finish_compute: super::vertex::finish,
 };
 pub extern "C" fn table() -> *const GlApi {
     &TABLE
@@ -161,6 +162,12 @@ extern "C" fn get_error() -> u32 {
 }
 extern "C" fn create_shader(stage: u32) -> u32 {
     current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if stage == compute::SHADER && c.client == Client::Es {
+            return lock(&c.objects).create_shader(ShaderKind::Compute);
+        }
         lock(&c.objects).new_shader(match stage {
             0x8b31 => Stage::Vertex,
             0x8b30 => Stage::Fragment,
@@ -321,13 +328,11 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
     let value = if is_shader {
         let shader = t.shader(name)?;
         match pname {
-            0x8b4f => {
-                if shader.stage == Stage::Vertex {
-                    0x8b31
-                } else {
-                    0x8b30
-                }
-            }
+            0x8b4f => match shader.stage {
+                ShaderKind::Graphics(Stage::Vertex) => 0x8b31,
+                ShaderKind::Graphics(Stage::Fragment) => 0x8b30,
+                ShaderKind::Compute => compute::SHADER as i32,
+            },
             0x8b80 => shader.deleted.into(),
             0x8b81 => shader.compiled().into(),
             0x8b84 => len(&shader.log),
@@ -342,12 +347,8 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
             0x8b83 => program.validated.into(),
             0x8b84 => len(&program.log),
             0x8b85 => program.shaders().len() as i32,
-            0x8b86 => program.binary().map_or(0, |p| {
-                p.uniforms().len() as i32 + i32::from(p.sampler().is_some())
-            }),
-            0x8b87 => program
-                .binary()
-                .map_or(0, |p| interface::max_name(interface::uniforms(p))),
+            0x8b86 => interface::linked_uniforms(program).count() as i32,
+            0x8b87 => interface::max_name(interface::linked_uniforms(program)),
             0x8b89 => program
                 .binary()
                 .map_or(0, |p| interface::attributes(p).count() as i32),
@@ -367,7 +368,21 @@ fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let value = parameter(&lock(&c.objects), name, pname, is_shader)?;
+        let table = lock(&c.objects);
+        if !is_shader && pname == compute::WORK_GROUP_SIZE && c.client == Client::Es {
+            let local = table
+                .program(name)?
+                .compute()
+                .ok_or(INVALID_OPERATION)?
+                .local;
+            // SAFETY: GL_COMPUTE_WORK_GROUP_SIZE has three GLint outputs.
+            unsafe {
+                out.cast::<[i32; 3]>()
+                    .write_unaligned(local.map(|v| v as i32))
+            }
+            return Ok(());
+        }
+        let value = parameter(&table, name, pname, is_shader)?;
         // SAFETY: these pnames always specify a single GLint result.
         unsafe { out.write(value) };
         Ok(())
@@ -384,7 +399,7 @@ unsafe extern "C" fn program_iv(s: u32, k: u32, out: *mut i32) {
         record_error(e)
     }
 }
-fn string_output(text: &str, size: i32, len: *mut i32, out: *mut c_char) -> Result<()> {
+pub(super) fn string_output(text: &str, size: i32, len: *mut i32, out: *mut c_char) -> Result<()> {
     if size < 0 || (size > 0 && out.is_null()) {
         return Err(INVALID_VALUE);
     }
@@ -442,11 +457,13 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
             return Err(INVALID_VALUE);
         }
         let table = lock(&c.objects);
-        let program = table.program(p)?.binary().map_err(|_| INVALID_VALUE)?;
+        let link = table.program(p)?;
         let var = if UNIFORM {
-            interface::uniforms(program).nth(index as usize)
+            interface::linked_uniforms(link).nth(index as usize)
         } else {
-            interface::attributes(program).nth(index as usize)
+            link.binary()
+                .ok()
+                .and_then(|program| interface::attributes(program).nth(index as usize))
         }
         .ok_or(INVALID_VALUE)?;
         string_output(var.name, capacity, length, name)?;
@@ -473,6 +490,8 @@ unsafe extern "C" fn get_uniform<const INTEGER: bool>(p: u32, location: i32, out
         // complete value. Preserve integer precision for sampler queries.
         unsafe {
             match value {
+                UniformValue::Uint(n) if INTEGER => out.cast::<i32>().write_unaligned(n as i32),
+                UniformValue::Uint(n) => out.cast::<f32>().write_unaligned(n as f32),
                 UniformValue::Sampler(n) if INTEGER => out.cast::<i32>().write_unaligned(n),
                 UniformValue::Sampler(n) => out.cast::<f32>().write_unaligned(n as f32),
                 UniformValue::Numeric(values, n) => {
@@ -502,6 +521,9 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         let name = unsafe { CStr::from_ptr(name) }.to_bytes();
         let t = lock(&c.objects);
         let link = t.program(p)?;
+        if let Some(bin) = link.compute() {
+            return Ok(if uniform { bin.location(name) } else { None });
+        }
         if name.starts_with(b"gl_") {
             link.binary()?;
             return Ok(None);
@@ -588,27 +610,34 @@ extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
         Ok(c"GL_OES_EGL_image".as_ptr().cast())
     })
 }
+pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(match name {
+        0x821d => 1,
+        0x8b8d => c.current() as i32,
+        0x90db | 0x90dc if c.client == Client::Es => 1,
+        0x90eb if c.client == Client::Es => 64,
+        0x8263 if c.client == Client::Es => 62,
+        0x8262 | 0x8264 | 0x8265 | 0x91bb..=0x91bd if c.client == Client::Es => 0,
+        0x0b44..=0x0b46 => c.raster.integer(name)?,
+        0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
+        _ => super::vertex::integer(c, name).or_else(|e| {
+            if e == INVALID_ENUM && c.compatibility {
+                c.legacy.integer(name)
+            } else {
+                Err(e)
+            }
+        })?,
+    })
+}
 unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
     current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
-        let value = match name {
-            0x821d => 1,
-            0x8b8d => c.current() as i32,
-            0x0b44..=0x0b46 => c.raster.integer(name)?,
-            0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
-            _ => super::vertex::integer(c, name).or_else(|e| {
-                if e == INVALID_ENUM && c.compatibility {
-                    c.legacy.integer(name)
-                } else {
-                    Err(e)
-                }
-            })?,
-        };
+        let value = integer(c, name)?;
         // SAFETY: currently supported parameters all write exactly one GLint.
         unsafe { out.write(value) };
         Ok(())
@@ -620,6 +649,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     }
     // SAFETY: caller provides a valid GL command name.
     let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let compute = compute::lookup(name);
+    if !compute.is_null() {
+        return compute;
+    }
     let arb = arb::lookup(name);
     if !arb.is_null() {
         return arb;

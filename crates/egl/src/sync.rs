@@ -23,27 +23,35 @@ const FOREVER: u64 = u64::MAX;
 
 #[derive(Default)]
 struct Published {
-    ready: Mutex<bool>,
+    // None until the producer either submits or loses its context.
+    result: Mutex<Option<Result<()>>>,
     wake: Condvar,
 }
 impl Published {
-    fn publish(&self) {
-        *lock(&self.ready) = true;
-        self.wake.notify_all();
+    fn settle(&self, result: Result<()>) {
+        let mut state = lock(&self.result);
+        if state.is_none() {
+            *state = Some(result);
+            self.wake.notify_all();
+        }
     }
 
-    fn wait(&self, ns: u64) -> Option<u64> {
+    fn wait(&self, ns: u64) -> Result<Option<u64>> {
         let start = Instant::now();
-        let mut ready = lock(&self.ready);
+        let mut ready = lock(&self.result);
         let remaining =
             || ns.saturating_sub(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        while !*ready {
+        loop {
+            if let Some(result) = *ready {
+                result?;
+                return Ok(Some(if ns == FOREVER { ns } else { remaining() }));
+            }
             if ns == FOREVER {
                 ready = self.wake.wait(ready).unwrap_or_else(|e| e.into_inner());
             } else {
                 let left = remaining();
                 if left == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 ready = self
                     .wake
@@ -52,7 +60,6 @@ impl Published {
                     .0;
             }
         }
-        Some(if ns == FOREVER { ns } else { remaining() })
     }
 }
 
@@ -61,7 +68,7 @@ pub struct Sync {
     key: usize,
     kind: u32,
     original: Option<OwnedFd>,
-    submitted: Published,
+    submitted: Arc<Published>,
 }
 
 impl Drop for Sync {
@@ -71,7 +78,7 @@ impl Drop for Sync {
 }
 impl Sync {
     fn wait(&self, ns: u64) -> Result<bool> {
-        let Some(left) = self.submitted.wait(ns) else {
+        let Some(left) = self.submitted.wait(ns)? else {
             return Ok(false);
         };
         match (self.table.wait_fence)(self.key as P, left) {
@@ -79,9 +86,6 @@ impl Sync {
             0 => Ok(false),
             _ => Err(CONTEXT_LOST),
         }
-    }
-    pub fn publish(&self) {
-        self.submitted.publish()
     }
     pub fn before_gpu(&self) -> Result<()> {
         if self.wait(FOREVER)? {
@@ -92,9 +96,23 @@ impl Sync {
     }
 }
 
-pub fn publish(markers: &mut Vec<Weak<Sync>>) {
-    for marker in markers.drain(..).filter_map(|w| w.upgrade()) {
-        marker.publish()
+#[derive(Default)]
+pub(super) struct Markers(Vec<Weak<Published>>);
+impl Markers {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn settle(&mut self, result: Result<()>) {
+        for marker in self.0.drain(..).filter_map(|w| w.upgrade()) {
+            marker.settle(result)
+        }
+    }
+}
+impl Drop for Markers {
+    fn drop(&mut self) {
+        // A waiter can outlive a deleted or terminated producer. Never
+        // leave that thread waiting on an unpublishable native fence.
+        self.settle(Err(CONTEXT_LOST));
     }
 }
 
@@ -131,12 +149,12 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
         let context = state::bound(d)?;
         let table = state::interop()?;
         if fd < 0 {
-            // Core flush completes the entire prior render pass. Publish
+            // Complete the prior render pass and compute writes. Publish
             // its native sync_file only at a subsequent client flush.
-            state::flush_current()?;
+            state::finish_current()?;
             let mut state = lock(&context);
-            state.markers.retain(|m| m.strong_count() > 0);
-            state.markers.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+            state.markers.0.retain(|m| m.strong_count() > 0);
+            state.markers.0.try_reserve(1).map_err(|_| BAD_ALLOC)?;
         }
         display(d, |s| {
             if !Arc::ptr_eq(&device, &s.ready()?) {
@@ -160,12 +178,15 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
                 key: key as usize,
                 kind,
                 original,
-                submitted: Published::default(),
+                submitted: Arc::default(),
             });
             if fd < 0 {
-                lock(&context).markers.push(Arc::downgrade(&sync))
+                lock(&context)
+                    .markers
+                    .0
+                    .push(Arc::downgrade(&sync.submitted))
             } else {
-                sync.publish()
+                sync.submitted.settle(Ok(()))
             }
             s.syncs.insert(key as usize, sync);
             Ok(key)
@@ -259,7 +280,7 @@ unsafe extern "C" fn query_core(d: P, key: P, field: i32, out: *mut isize) -> u3
 extern "C" fn duplicate(d: P, key: P) -> i32 {
     get(d, key)
         .and_then(|sync| {
-            if sync.kind != NATIVE || !*lock(&sync.submitted.ready) {
+            if sync.kind != NATIVE || sync.submitted.wait(0)?.is_none() {
                 return Err(BAD_PARAMETER);
             }
             let fd = (sync.table.export_fence)(sync.key as P);
@@ -305,12 +326,43 @@ mod tests {
     #[test]
     fn publication_is_monotonic_and_never_consumed_by_a_timeout() {
         let fence = Arc::new(Published::default());
-        assert_eq!(fence.wait(0), None);
-        assert_eq!(fence.wait(1000), None);
+        assert_eq!(fence.wait(0), Ok(None));
+        assert_eq!(fence.wait(1000), Ok(None));
         let waiter = fence.clone();
         let t = std::thread::spawn(move || waiter.wait(FOREVER));
-        fence.publish();
-        assert_eq!(t.join().unwrap(), Some(FOREVER));
-        assert_eq!(fence.wait(0), Some(0));
+        fence.settle(Ok(()));
+        fence.settle(Err(CONTEXT_LOST));
+        assert_eq!(t.join().unwrap(), Ok(Some(FOREVER)));
+        assert_eq!(fence.wait(0), Ok(Some(0)));
+    }
+
+    #[test]
+    fn producer_loss_or_destruction_wakes_all_unpublished_waiters() {
+        for destroy in [false, true] {
+            let mut context = state::Context::default();
+            let marker = Arc::new(Published::default());
+            context.markers.0.push(Arc::downgrade(&marker));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiters = [FOREVER, FOREVER].map(|timeout| {
+                let marker = marker.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || tx.send(marker.wait(timeout)).unwrap())
+            });
+            if destroy {
+                drop(context);
+            } else {
+                context.lose();
+                assert!(context.lost && context.markers.is_empty());
+            }
+            for waiter in waiters {
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(2)),
+                    Ok(Err(CONTEXT_LOST))
+                );
+                waiter.join().unwrap();
+            }
+            marker.settle(Ok(()));
+            assert_eq!(marker.wait(0), Err(CONTEXT_LOST));
+        }
     }
 }

@@ -116,3 +116,15 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
 pub(super) fn max_name<'a>(vars: impl Iterator<Item = Variable<'a>>) -> i32 {
     vars.map(|v| v.name.len() as i32 + 1).max().unwrap_or(0)
 }
+pub(super) fn linked_uniforms(link: &super::objects::Link) -> impl Iterator<Item = Variable<'_>> {
+    link.binary().into_iter().flat_map(uniforms).chain(
+        link.compute()
+            .into_iter()
+            .flat_map(|p| p.uniforms.iter())
+            .map(|u| Variable {
+                name: &u.name,
+                ty: super::compute::gl_type(u.ty),
+                index: usize::from(u.location),
+            }),
+    )
+}

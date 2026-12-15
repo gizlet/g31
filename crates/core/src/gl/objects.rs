@@ -1,6 +1,7 @@
 //! Shared shader namespace and per-context executable snapshots. A failed
 //! relink invalidates the link status without revoking code already installed
 //! on a context. Uniform words are copied before recording work.
+use super::compute::ComputeProgram;
 use g31_compiler::graphics::{self, Language, Program, Stage};
 use std::{
     collections::HashMap,
@@ -37,8 +38,13 @@ fn compile_stage(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShaderKind {
+    Graphics(Stage),
+    Compute,
+}
 pub struct Shader {
-    pub stage: Stage,
+    pub stage: ShaderKind,
     pub source: Arc<str>,
     compiled: Option<Arc<str>>,
     refs: usize,
@@ -55,8 +61,19 @@ impl Shader {
     pub(super) fn compile_profile(&mut self, client: Client, compatibility: bool) {
         self.compiled = None;
         self.log.clear();
+        let ShaderKind::Graphics(stage) = self.stage else {
+            if client != Client::Es {
+                self.log.push_str("compute requires a GLES context");
+                return;
+            }
+            match g31_compiler::glsl::compile_compute(&self.source) {
+                Ok(_) => self.compiled = Some(self.source.clone()),
+                Err(e) => self.log = e.to_string(),
+            }
+            return;
+        };
         match compile_stage(
-            self.stage,
+            stage,
             &self.source,
             compatibility && client == Client::Desktop,
         ) {
@@ -118,6 +135,19 @@ struct Values {
     numeric: Vec<f32>,
     sampler: i32,
 }
+#[derive(Clone)]
+enum Installed {
+    Graphics(Arc<Executable>),
+    Compute(Arc<ComputeProgram>),
+}
+impl Installed {
+    fn graphics(&self) -> Result<&Executable> {
+        match self {
+            Self::Graphics(bin) => Ok(bin),
+            Self::Compute(_) => Err(INVALID_OPERATION),
+        }
+    }
+}
 #[derive(Default)]
 pub struct Link {
     attached: Vec<u32>,
@@ -128,7 +158,7 @@ pub struct Link {
     installed: usize,
     pub deleted: bool,
     pub log: String,
-    executable: Option<Arc<Executable>>,
+    executable: Option<Installed>,
 }
 impl Link {
     pub fn linked(&self) -> bool {
@@ -138,16 +168,38 @@ impl Link {
         &self.attached
     }
     pub fn binary(&self) -> Result<&Program> {
-        Ok(&self.executable.as_ref().ok_or(INVALID_OPERATION)?.program)
+        Ok(&self
+            .executable
+            .as_ref()
+            .ok_or(INVALID_OPERATION)?
+            .graphics()?
+            .program)
+    }
+    pub(super) fn compute(&self) -> Option<&ComputeProgram> {
+        match &self.executable {
+            Some(Installed::Compute(bin)) => Some(bin),
+            _ => None,
+        }
     }
     pub fn attribute(&self, name: &[u8]) -> Result<Option<i32>> {
-        let executable = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
+        if self.compute().is_some() {
+            return Ok(None);
+        }
+        let executable = self
+            .executable
+            .as_ref()
+            .ok_or(INVALID_OPERATION)?
+            .graphics()?;
         Ok(super::interface::attributes(&executable.program)
             .find(|a| a.name.as_bytes() == name)
             .map(|a| executable.locations[a.index] as i32))
     }
     pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
-        let bin = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
+        let binary = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
+        if let Installed::Compute(bin) = binary {
+            return bin.value(location);
+        }
+        let bin = binary.graphics()?;
         let index = location as usize;
         let values = lock(&bin.values);
         if bin.program.sampler().is_some() && index == bin.program.uniforms().len() {
@@ -167,6 +219,7 @@ impl Link {
 pub(super) enum UniformValue {
     Numeric([f32; 16], usize),
     Sampler(i32),
+    Uint(u32),
 }
 
 #[derive(Default)]
@@ -212,6 +265,9 @@ impl Objects {
         })
     }
     pub fn new_shader(&mut self, stage: Stage) -> Result<u32> {
+        self.create_shader(ShaderKind::Graphics(stage))
+    }
+    pub(super) fn create_shader(&mut self, stage: ShaderKind) -> Result<u32> {
         self.shaders.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
         let id = self.name()?;
         self.shaders.insert(
@@ -248,7 +304,9 @@ impl Objects {
         // distinct sampler types can alias, but the selected unit must exist.
         p.validated = false;
         p.log.clear();
-        if let Some(bin) = &p.executable {
+        if p.compute().is_some() {
+            p.validated = true;
+        } else if let Some(Installed::Graphics(bin)) = &p.executable {
             if bin.program.sampler().is_some()
                 && (lock(&bin.values).sampler as usize) >= super::texture::UNITS
             {
@@ -340,7 +398,7 @@ impl Objects {
             let shader = ids
                 .iter()
                 .map(|s| &self.shaders[s])
-                .find(|s| s.stage == stage)
+                .find(|s| s.stage == ShaderKind::Graphics(stage))
                 .ok_or_else(|| format!("missing {stage:?} shader"))?;
             let source = shader
                 .compiled
@@ -368,7 +426,7 @@ pub struct Binding {
     pub(super) clip_mask: u8,
     pub objects: Group,
     pub client: Client,
-    bound: Option<(u32, Arc<Executable>)>,
+    bound: Option<(u32, Installed)>,
 }
 pub struct Recorded {
     pub program: Arc<Program>,
@@ -394,9 +452,47 @@ impl Binding {
     pub fn current(&self) -> u32 {
         self.bound.as_ref().map_or(0, |v| v.0)
     }
+    pub(super) fn compute_program(&self) -> Result<Arc<ComputeProgram>> {
+        match &self.bound {
+            Some((_, Installed::Compute(bin))) => Ok(bin.clone()),
+            _ => Err(INVALID_OPERATION),
+        }
+    }
     pub fn link(&mut self, name: u32) -> Result<()> {
         let mut table = lock(&self.objects);
-        table.program(name)?;
+        let attached = table.program(name)?.shaders();
+        if let Some(compute) = attached
+            .iter()
+            .map(|s| &table.shaders[s])
+            .find(|s| s.stage == ShaderKind::Compute)
+        {
+            let result = if attached.len() != 1 || self.client != Client::Es {
+                Err("a compute stage must be linked by itself in GLES".to_owned())
+            } else {
+                compute
+                    .compiled
+                    .as_ref()
+                    .ok_or_else(|| "compute shader is not compiled".to_owned())
+                    .and_then(|src| ComputeProgram::link(src))
+            };
+            let link = table.programs.get_mut(&name).unwrap();
+            link.validated = false;
+            match result {
+                Ok(bin) => {
+                    let binary = Installed::Compute(Arc::new(bin));
+                    link.log.clear();
+                    link.executable = Some(binary.clone());
+                    if self.current() == name {
+                        self.bound = Some((name, binary))
+                    }
+                }
+                Err(message) => {
+                    link.log = message;
+                    link.executable = None;
+                }
+            }
+            return Ok(());
+        }
         let result = table
             .link_stages(name, self.compatibility)
             .and_then(|(program, sources)| {
@@ -419,7 +515,7 @@ impl Binding {
                     .map(|u| usize::from(u.word));
                 let needs_compatibility = builtin_mvp.is_some()
                     || program.active_attribute() == Some(graphics::COMPAT_VERTEX);
-                let binary = Arc::new(Executable {
+                let binary = Installed::Graphics(Arc::new(Executable {
                     builtin_mvp,
                     needs_compatibility,
                     program: Arc::new(program),
@@ -430,7 +526,7 @@ impl Binding {
                         numeric: values,
                         sampler: 0,
                     }),
-                });
+                }));
                 link.log.clear();
                 link.executable = Some(binary.clone());
                 if self.current() == name {
@@ -455,7 +551,9 @@ impl Binding {
                 .as_ref()
                 .ok_or(INVALID_OPERATION)?
                 .clone();
-            if binary.needs_compatibility && !self.compatibility {
+            if matches!(&binary,Installed::Graphics(g) if g.needs_compatibility&&!self.compatibility)
+                || matches!(&binary,Installed::Compute(_) if self.client!=Client::Es)
+            {
                 return Err(INVALID_OPERATION);
             }
             table.programs.get_mut(&p).unwrap().installed += 1;
@@ -472,6 +570,13 @@ impl Binding {
         if location == -1 {
             return Ok(());
         }
+        if let Installed::Compute(program) = bin {
+            if values.len() != 1 {
+                return Err(INVALID_OPERATION);
+            }
+            return program.set(location, g31_compiler::Type::F32, values[0].to_bits());
+        }
+        let bin = bin.graphics()?;
         let u = bin
             .program
             .uniforms()
@@ -489,6 +594,7 @@ impl Binding {
         if location == -1 {
             return Ok(());
         }
+        let bin = bin.graphics()?;
         if bin.program.sampler().is_none() || location != bin.program.uniforms().len() as i32 {
             return Err(INVALID_OPERATION);
         }
@@ -497,6 +603,7 @@ impl Binding {
     }
     pub fn record(&self) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = bin.graphics()?;
         let program = bin.variant(self.clip_mask)?;
         let src = lock(&bin.values);
         let mut values = Vec::new();

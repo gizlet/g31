@@ -1,0 +1,796 @@
+//! Write-only SSBO kernels use a private GPU output for the exact written
+//! interval. The shared GL store waits for it on first use. Dispatching
+//! contexts also retain the fence across deletion, orphaning and rebinding.
+use super::*;
+use g31_compiler::ScalarKernel;
+use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
+use std::{
+    ops::Range,
+    sync::{MutexGuard, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+pub(super) const SHADER: u32 = 0x90d2;
+pub(super) const INDIRECT: u32 = 0x90ee;
+const BINDING: u32 = 0x90d3;
+const START: u32 = 0x90d4;
+const SIZE: u32 = 0x90d5;
+const MAX_BINDINGS: usize = 8;
+const ALIGN: usize = 4;
+const COUNTS: [u32; 3] = [65535, 1, 1];
+const LOCAL: [u32; 3] = [64, 1, 1];
+const CONTEXT_LOST: u32 = 0x0507;
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PENDING: usize = 32;
+
+struct Indexed {
+    store: Store,
+    // Base tracks resizes. Explicit ranges retain the exact query values,
+    // but never authorize accesses beyond the current store's byte length.
+    span: Option<Range<usize>>,
+}
+impl Indexed {
+    fn output(&self, capacity: usize, len: usize) -> Result<Range<usize>> {
+        let span = self.span.clone().unwrap_or(0..capacity);
+        let end = span
+            .start
+            .checked_add(len)
+            .filter(|end| *end <= span.end && *end <= capacity)
+            .ok_or(INVALID_OPERATION)?;
+        Ok(span.start..end)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Bindings {
+    pub generic: Option<Store>,
+    pub indirect: Option<Store>,
+    slots: [Option<Indexed>; MAX_BINDINGS],
+    pending: VecDeque<Arc<Write>>,
+    failed: Arc<AtomicBool>,
+}
+impl Bindings {
+    pub fn forget(&mut self, store: &Store) {
+        for slot in [&mut self.generic, &mut self.indirect] {
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, store)) {
+                *slot = None;
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.store, store)) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn poll(&mut self, drain: bool) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        while let Some(write) = self.pending.front() {
+            if write.failed.load(Ordering::Acquire) {
+                return Err(CONTEXT_LOST);
+            }
+            if !drain && self.pending.len() < MAX_PENDING && write.fence.status() == Status::Active
+            {
+                break;
+            }
+            write.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
+            self.pending.pop_front();
+        }
+        Ok(())
+    }
+}
+
+struct Charge {
+    budget: Arc<AtomicUsize>,
+    bytes: usize,
+}
+impl Charge {
+    fn reserve(budget: &Arc<AtomicUsize>, bytes: usize) -> Result<Self> {
+        budget
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                n.checked_add(bytes).filter(|n| *n <= LIMIT)
+            })
+            .map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self {
+            budget: budget.clone(),
+            bytes,
+        })
+    }
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+pub(super) struct Write {
+    target: Range<usize>,
+    buffer: Buffer,
+    fence: Fence,
+    // A later readback can fail after glFinish retired the fence. Keep a
+    // loss latch independent of queue membership and client buffer names.
+    failed: Arc<AtomicBool>,
+    _charge: Charge,
+}
+impl Write {
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) || self.fence.wait(timeout).is_err() {
+            self.failed.store(true, Ordering::Release);
+            return Err(CONTEXT_LOST);
+        }
+        Ok(())
+    }
+}
+
+impl Bytes {
+    pub(super) fn sync_range(&mut self, range: Range<usize>) -> Result<()> {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        // Resolve the prefix through the last overlapping write. This
+        // preserves program order for partially overlapping dispatches while
+        // independent CPU updates need not wait for another region's BO.
+        let count = prefix(self.writes.iter().map(|w| &w.target), range);
+        let start = Instant::now();
+        for _ in 0..count {
+            let write = self.writes.front().ok_or(INVALID_OPERATION)?;
+            write.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
+            let dst = self
+                .data
+                .get_mut(write.target.clone())
+                .ok_or(INVALID_OPERATION)?;
+            // The shader cannot read old bytes and writes a tightly packed
+            // prefix. The CPU copy preserves both neighbors of that prefix.
+            if let Err(err) = write.buffer.read(0, dst) {
+                if err.kind() == std::io::ErrorKind::OutOfMemory {
+                    return Err(OUT_OF_MEMORY);
+                }
+                write.failed.store(true, Ordering::Release);
+                return Err(CONTEXT_LOST);
+            }
+            self.writes.pop_front();
+        }
+        Ok(())
+    }
+}
+
+fn prefix<'a>(
+    writes: impl DoubleEndedIterator<Item = &'a Range<usize>> + ExactSizeIterator,
+    range: Range<usize>,
+) -> usize {
+    if range.is_empty() {
+        return 0;
+    }
+    let mut writes = writes;
+    writes
+        .rposition(|w| w.start < range.end && range.start < w.end)
+        .map_or(0, |i| i + 1)
+}
+
+fn covered(old: &Range<usize>, new: &Range<usize>) -> bool {
+    old.start >= new.start && old.end <= new.end
+}
+
+pub(super) fn readable(store: &Store) -> Result<MutexGuard<'_, Bytes>> {
+    let mut bytes = lock(store);
+    if bytes.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let n = bytes.data.len();
+    bytes.sync_range(0..n)?;
+    Ok(bytes)
+}
+
+fn progress(c: &mut Binding, all: bool) -> Result<()> {
+    if c.inputs.submission_failed
+        || c.inputs.storage.failed.load(Ordering::Acquire)
+        || c.frames.device.as_ref().is_some_and(Device::is_lost)
+        || c.inputs.storage.poll(all).is_err()
+    {
+        c.inputs.submission_failed = true;
+        return Err(CONTEXT_LOST);
+    }
+    Ok(())
+}
+
+pub(in crate::gl) extern "C" fn finish() -> u32 {
+    current(|c| Ok(progress(c, true).err().unwrap_or(0)))
+}
+
+fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {
+    command(|c| {
+        if c.client != Client::Es || target != SHADER {
+            return Err(INVALID_ENUM);
+        }
+        let slots = &mut c.inputs.storage;
+        let slot = slots.slots.get_mut(index as usize).ok_or(INVALID_VALUE)?;
+        let span = match range {
+            Some((offset, size)) if name != 0 => {
+                let start = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
+                if !start.is_multiple_of(ALIGN) || size <= 0 {
+                    return Err(INVALID_VALUE);
+                }
+                Some(start..start.checked_add(size as usize).ok_or(INVALID_VALUE)?)
+            }
+            _ => None,
+        };
+        let buffer = lock(&c.objects).buffers.bind(name, true)?;
+        slots.generic = buffer.clone();
+        *slot = buffer.map(|store| Indexed { store, span });
+        Ok(())
+    })
+}
+extern "C" fn base(target: u32, index: u32, name: u32) {
+    bind(target, index, name, None)
+}
+extern "C" fn range(target: u32, index: u32, name: u32, offset: isize, size: isize) {
+    bind(target, index, name, Some((offset, size)))
+}
+
+pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
+    match name {
+        BINDING => Ok(number(&c.inputs.storage.generic)),
+        0x90ef => Ok(number(&c.inputs.storage.indirect)),
+        0x90d6 | 0x90da => Ok(0),
+        0x90dd => Ok(MAX_BINDINGS as i32),
+        0x90de => Ok(LIMIT as i32),
+        0x90df => Ok(ALIGN as i32),
+        _ => Err(INVALID_ENUM),
+    }
+}
+
+fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
+    if c.client != Client::Es {
+        return Err(INVALID_ENUM);
+    }
+    let i = index as usize;
+    match name {
+        0x91be | 0x91bf => {
+            let dims = if name == 0x91be { COUNTS } else { LOCAL };
+            Ok(i64::from(*dims.get(i).ok_or(INVALID_VALUE)?))
+        }
+        BINDING | START | SIZE => {
+            let Some(b) = c.inputs.storage.slots.get(i).ok_or(INVALID_VALUE)? else {
+                return Ok(0);
+            };
+            // GLES 3.1 §6.7 returns zero for unspecified start/size
+            // (BindBufferBase), independent of the current allocation.
+            Ok(match name {
+                BINDING => i64::from(lock(&b.store).name),
+                START => b.span.as_ref().map_or(0, |r| r.start as i64),
+                _ => b.span.as_ref().map_or(0, |r| r.len() as i64),
+            })
+        }
+        _ => Err(INVALID_ENUM),
+    }
+}
+unsafe extern "C" fn query(name: u32, index: u32, out: *mut i32) {
+    command(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let v = indexed(c, name, index)?;
+        let value = if name == BINDING {
+            v as i32
+        } else {
+            i32::try_from(v).unwrap_or(i32::MAX)
+        };
+        // SAFETY: this API writes one caller-provided integer.
+        unsafe { out.write_unaligned(value) }
+        Ok(())
+    })
+}
+unsafe extern "C" fn query64(name: u32, index: u32, out: *mut i64) {
+    command(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let value = indexed(c, name, index)?;
+        unsafe { out.write_unaligned(value) }
+        Ok(())
+    })
+}
+unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
+    command(|c| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let value = super::super::dispatch::integer(c, name)?;
+        unsafe { out.write_unaligned(i64::from(value)) }
+        Ok(())
+    })
+}
+
+fn order(mask: u32, valid: u32) {
+    command(|c| {
+        if c.client != Client::Es {
+            return Err(INVALID_OPERATION);
+        }
+        if mask != u32::MAX && mask & !valid != 0 {
+            return Err(INVALID_VALUE);
+        }
+        // Submission already occurred. All supported consumers take the
+        // store lock and acquire its exact fence before reading. Poll only
+        // for faults and retirement here, without stalling unrelated BOs.
+        progress(c, false)
+    })
+}
+extern "C" fn barrier(mask: u32) {
+    order(mask, 0x3fef)
+}
+extern "C" fn by_region(mask: u32) {
+    order(mask, 0x342c)
+}
+
+pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
+    if c.client != Client::Es || c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    if c.inputs.submission_failed || c.inputs.storage.failed.load(Ordering::Acquire) {
+        return Err(CONTEXT_LOST);
+    }
+    let offset = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
+    if !offset.is_multiple_of(4) {
+        return Err(INVALID_VALUE);
+    }
+    let store = c
+        .inputs
+        .storage
+        .indirect
+        .as_ref()
+        .ok_or(INVALID_OPERATION)?;
+    let mut b = lock(store);
+    if b.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let end = offset
+        .checked_add(12)
+        .filter(|&n| n <= b.data.len())
+        .ok_or(INVALID_OPERATION)?;
+    b.sync_range(offset..end).inspect_err(|&code| {
+        if code == CONTEXT_LOST {
+            c.inputs.storage.failed.store(true, Ordering::Release);
+        }
+    })?;
+    let words = b.data[offset..end].as_chunks::<4>().0;
+    Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
+}
+
+fn output_bytes(indexed: bool, local: [u32; 3], groups: [u32; 3]) -> Result<usize> {
+    if groups.into_iter().zip(COUNTS).any(|(v, max)| v > max) {
+        return Err(INVALID_VALUE);
+    }
+    if local
+        .into_iter()
+        .zip(LOCAL)
+        .any(|(v, max)| !(1..=max).contains(&v))
+    {
+        return Err(INVALID_OPERATION);
+    }
+    if groups.contains(&0) {
+        return Ok(0);
+    }
+    if !indexed && (local != [1; 3] || groups != [1; 3]) {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(groups[0] as usize * local[0] as usize * 4)
+}
+
+fn classify(device: &Device, err: std::io::Error) -> u32 {
+    use std::io::ErrorKind::*;
+    if device.is_lost() {
+        return CONTEXT_LOST;
+    }
+    match err.kind() {
+        OutOfMemory | WouldBlock => OUT_OF_MEMORY,
+        InvalidInput | Unsupported => INVALID_OPERATION,
+        _ => CONTEXT_LOST,
+    }
+}
+
+pub(in crate::gl) fn dispatch(
+    c: &mut Binding,
+    slot: u32,
+    kernel: &ScalarKernel,
+    words: &[u32],
+    local: [u32; 3],
+    groups: [u32; 3],
+    indexed: bool,
+) -> Result<()> {
+    if c.client != Client::Es
+        || c.legacy.in_begin()
+        || indexed != kernel.indexed()
+        || words.len() != usize::from(kernel.stats().input_words)
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let len = output_bytes(indexed, local, groups)?;
+    progress(c, false)?;
+    if len == 0 {
+        return Ok(());
+    }
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    let buffers = &mut c.inputs.storage;
+    let binding = buffers
+        .slots
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .ok_or(INVALID_OPERATION)?;
+    let store = binding.store.clone();
+    let mut bytes = lock(&store);
+    if bytes.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let target = binding.output(bytes.data.len(), len)?;
+    if bytes
+        .writes
+        .iter()
+        .any(|w| w.failed.load(Ordering::Acquire))
+    {
+        c.inputs.submission_failed = true;
+        return Err(CONTEXT_LOST);
+    }
+    let capacity = bytes.data.len();
+    if bytes.writes.len() >= MAX_PENDING
+        || bytes
+            .writes
+            .back()
+            .is_some_and(|prev| prev.buffer.file_id() != device.id())
+    {
+        // Sync objects are file-local. A new device cannot import an
+        // internal dependency by reusing the old numeric sync handle.
+        bytes.sync_range(0..capacity)?;
+    }
+    bytes.writes.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+    buffers.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+    let size = len.next_multiple_of(device.info().page_size as usize);
+    let charge = match Charge::reserve(&bytes.gpu_budget, size) {
+        Ok(charge) => charge,
+        Err(_) => {
+            bytes.sync_range(0..capacity)?;
+            buffers.poll(true)?;
+            Charge::reserve(&bytes.gpu_budget, size)?
+        }
+    };
+    let output = device.allocate(len as u32, MemoryKind::Data).map_err(|e| {
+        let code = classify(device, e);
+        c.inputs.submission_failed |= code == CONTEXT_LOST;
+        code
+    })?;
+    // Each dispatch owns a new destination. No GEM buffer with an
+    // outstanding exclusive GPU write is reused as staging storage.
+    let previous = bytes.writes.back().map(|w| &w.fence);
+    let result = if indexed {
+        device.dispatch_1d_at(
+            kernel,
+            words,
+            &output,
+            0,
+            groups[0],
+            local[0],
+            previous.as_slice(),
+        )
+    } else {
+        device.dispatch_scalar_at(kernel, words, &output, 0, previous.as_slice())
+    };
+    let fence = result.map_err(|e| {
+        let code = classify(device, e);
+        c.inputs.submission_failed |= code == CONTEXT_LOST;
+        code
+    })?;
+    let write = Arc::new(Write {
+        buffer: output,
+        target,
+        fence,
+        failed: buffers.failed.clone(),
+        _charge: charge,
+    });
+    // Discard a superseded readback only after the replacement has been
+    // accepted. The dispatching context still observes every fence.
+    bytes
+        .writes
+        .retain(|old| !covered(&old.target, &write.target));
+    bytes.writes.push_back(write.clone());
+    buffers.pending.push_back(write);
+    Ok(())
+}
+
+pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    match name {
+        b"glBindBufferBase" => base as _,
+        b"glBindBufferRange" => range as _,
+        b"glGetIntegeri_v" => query as _,
+        b"glGetInteger64i_v" => query64 as _,
+        b"glGetInteger64v" => integer64 as _,
+        b"glMemoryBarrier" => barrier as _,
+        b"glMemoryBarrierByRegion" => by_region as _,
+        _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gl::dispatch::table;
+    use std::ptr::null_mut;
+
+    macro_rules! entry {
+        ($api:ident, $name:literal, $sig:ty) => {{
+            let addr = ($api.get_proc)($name.as_ptr());
+            assert!(!addr.is_null());
+            std::mem::transmute::<*const c_void, $sig>(addr)
+        }};
+    }
+
+    #[test]
+    fn indexed_ranges_are_transactional_and_base_tracks_reallocation() {
+        // SAFETY: ordinary GL commands against a CPU-only ES context.
+        unsafe {
+            let api = &*table();
+            let ctx = (api.create)(0x30a0, null_mut());
+            assert!((api.bind)(ctx));
+            let bind = entry!(
+                api,
+                c"glBindBufferRange",
+                extern "C" fn(u32, u32, u32, isize, isize)
+            );
+            let base = entry!(api, c"glBindBufferBase", extern "C" fn(u32, u32, u32));
+            let index = entry!(
+                api,
+                c"glGetIntegeri_v",
+                unsafe extern "C" fn(u32, u32, *mut i32)
+            );
+            let wide = entry!(
+                api,
+                c"glGetInteger64i_v",
+                unsafe extern "C" fn(u32, u32, *mut i64)
+            );
+            let error = entry!(api, c"glGetError", extern "C" fn() -> u32);
+            let mut names = [0; 2];
+            generate(2, names.as_mut_ptr());
+            // The range can be selected before its backing store exists.
+            bind(SHADER, 2, names[0], 4, 12);
+            data(SHADER, 24, null(), 0x88e8);
+            base(SHADER, 7, names[1]);
+            data(SHADER, 64, null(), 0x88e8);
+            assert_eq!(error(), 0);
+            let get = |key, i| {
+                let mut out = [-1i64; 2];
+                wide(key, i, out.as_mut_ptr());
+                assert_eq!(out[1], -1);
+                out[0]
+            };
+            assert_eq!(get(BINDING, 2), i64::from(names[0]));
+            assert_eq!([get(START, 2), get(SIZE, 2)], [4, 12]);
+            assert_eq!([get(START, 7), get(SIZE, 7)], [0, 0]);
+            for size in [64, 8] {
+                data(SHADER, size, null(), 0x88e8);
+                current(|c| {
+                    let slots = &c.inputs.storage.slots;
+                    let dynamic = slots[7].as_ref().unwrap();
+                    let len = lock(&dynamic.store).data.len();
+                    assert_eq!(len, size as usize);
+                    assert_eq!(dynamic.output(len, len), Ok(0..len));
+                    assert_eq!(dynamic.output(len, len + 1), Err(INVALID_OPERATION));
+                    let explicit = slots[2].as_ref().unwrap();
+                    assert_eq!(explicit.output(24, 12), Ok(4..16));
+                    assert_eq!(explicit.output(24, 16), Err(INVALID_OPERATION));
+                    assert_eq!(explicit.output(15, 12), Err(INVALID_OPERATION));
+                    Ok(())
+                });
+            }
+            for (slot, offset, len) in [(8, 0, 8), (2, 2, 12), (2, -4, 1), (2, 0, 0), (2, 4, -1)] {
+                bind(SHADER, slot, names[0], offset, len);
+                assert_eq!(error(), INVALID_VALUE);
+                assert_eq!([get(START, 2), get(SIZE, 2)], [4, 12]);
+                assert_eq!(current(|c| integer(c, BINDING)), names[1] as i32);
+            }
+            let mut limited = [-1i32; 2];
+            let large = (i32::MAX as isize) + 1;
+            bind(SHADER, 6, names[0], large, 4);
+            assert_eq!(get(START, 6), large as i64);
+            index(START, 6, limited.as_mut_ptr());
+            assert_eq!(limited, [i32::MAX, -1]);
+            assert_eq!(get(0x91be, 0), 65535);
+            assert_eq!([get(0x91bf, 0), get(0x91bf, 1), get(0x91bf, 2)], [64, 1, 1]);
+            assert_eq!(get(0x91be, 3), -1);
+            assert_eq!(error(), INVALID_VALUE);
+            bind(SHADER, 2, 0, -1, -1);
+            assert_eq!([get(BINDING, 2), get(START, 2), get(SIZE, 2)], [0, 0, 0]);
+            assert_eq!(current(|c| integer(c, BINDING)), 0);
+            delete(2, names.as_ptr());
+            assert_eq!(get(BINDING, 6), 0);
+            assert_eq!(get(BINDING, 7), 0);
+            assert_eq!(error(), 0);
+            assert!((api.unbind)(ctx));
+            (api.destroy)(ctx);
+        }
+    }
+
+    #[test]
+    fn shared_indirect_mapping_and_copy_survive_other_contexts_name_reuse() {
+        // SAFETY: the mapped pointers are used only until successful unmap.
+        unsafe {
+            let api = &*table();
+            let first = (api.create)(0x30a0, null_mut());
+            let second = (api.create)(0x30a0, first);
+            assert!((api.bind)(first));
+            let map = entry!(
+                api,
+                c"glMapBufferRange",
+                extern "C" fn(u32, isize, isize, u32) -> Handle
+            );
+            let unmap = entry!(api, c"glUnmapBuffer", extern "C" fn(u32) -> u8);
+            let copy = entry!(
+                api,
+                c"glCopyBufferSubData",
+                extern "C" fn(u32, u32, isize, isize, isize)
+            );
+            let error = entry!(api, c"glGetError", extern "C" fn() -> u32);
+            let mut name = 0;
+            generate(1, &mut name);
+            base(SHADER, 1, name);
+            bind_buffer(INDIRECT, name);
+            let seed = [0xffff_ffffu32, 23, 1, 1];
+            data(SHADER, 16, seed.as_ptr().cast(), 0x88e8);
+            let old = current(|c| Ok(Arc::downgrade(c.inputs.storage.indirect.as_ref().unwrap())));
+            assert!((api.bind)(second));
+            range(SHADER, 2, name, 4, 12);
+            bind_buffer(INDIRECT, name);
+            let captured = current(|c| indirect(c, 4));
+            assert_eq!(captured, [23, 1, 1]);
+            for (offset, code) in [
+                (-4, INVALID_VALUE),
+                (1, INVALID_VALUE),
+                (8, INVALID_OPERATION),
+                (isize::MAX - 3, INVALID_OPERATION),
+            ] {
+                current(|c| indirect(c, offset));
+                assert_eq!(error(), code);
+            }
+            assert!((api.bind)(first));
+            delete(1, &name);
+            assert_eq!(current(|c| integer(c, 0x90ef)), 0);
+            assert_eq!(current(|c| indexed(c, BINDING, 1)), 0);
+            let mut fresh = 0;
+            generate(1, &mut fresh);
+            assert_eq!(fresh, name);
+            bind_buffer(SHADER, fresh);
+            data(SHADER, 24, [0x55u8; 24].as_ptr().cast(), 0x88e4);
+            assert!((api.bind)(second));
+            assert!(old.upgrade().is_some());
+            let ptr = map(INDIRECT, 4, 12, 3).cast::<u32>();
+            assert!(!ptr.is_null());
+            ptr.write(17);
+            current(|c| indirect(c, 4));
+            assert_eq!(error(), INVALID_OPERATION);
+            assert_eq!(unmap(SHADER), 1);
+            assert_eq!(current(|c| indirect(c, 4)), [17, 1, 1]);
+            assert_eq!(captured, [23, 1, 1]);
+            bind_buffer(SHADER, fresh);
+            copy(INDIRECT, SHADER, 4, 8, 12);
+            let read = map(SHADER, 0, 24, 1).cast::<u32>();
+            assert!(!read.is_null());
+            assert_eq!(
+                std::slice::from_raw_parts(read, 6),
+                &[0x55555555, 0x55555555, 17, 1, 1, 0x55555555]
+            );
+            assert_eq!(unmap(SHADER), 1);
+            delete(1, &fresh);
+            // Same numeric name, different Arc. The original bindings stay live.
+            assert_eq!(current(|c| indexed(c, BINDING, 2)), i64::from(name));
+            assert_eq!(current(|c| indirect(c, 4)), [17, 1, 1]);
+            base(SHADER, 2, 0);
+            bind_buffer(INDIRECT, 0);
+            assert!(old.upgrade().is_none());
+            assert_eq!(error(), 0);
+            assert!((api.unbind)(second));
+            (api.destroy)(second);
+            (api.destroy)(first);
+        }
+    }
+
+    #[test]
+    fn dispatch_dimensions_ranges_and_missing_device_are_checked_before_any_write() {
+        assert_eq!(
+            output_bytes(true, [64, 1, 1], [65535, 1, 1]),
+            Ok(64 * 65535 * 4)
+        );
+        assert_eq!(output_bytes(true, [7, 1, 1], [3, 1, 1]), Ok(84));
+        assert_eq!(
+            output_bytes(true, [65, 1, 1], [1; 3]),
+            Err(INVALID_OPERATION)
+        );
+        assert_eq!(
+            output_bytes(true, [1; 3], [65536, 1, 1]),
+            Err(INVALID_VALUE)
+        );
+        assert_eq!(output_bytes(true, [1; 3], [1, 2, 1]), Err(INVALID_VALUE));
+        assert_eq!(
+            output_bytes(false, [1; 3], [2, 1, 1]),
+            Err(INVALID_OPERATION)
+        );
+        let mut c = Binding::new(Client::Es, Group::default());
+        let kernel = g31_compiler::probe_kernel().unwrap();
+        assert_eq!(
+            dispatch(&mut c, 0, &kernel, &[1, 2, 3], [1; 3], [0, 1, 1], false),
+            Ok(())
+        );
+        assert_eq!(
+            dispatch(&mut c, 0, &kernel, &[1, 2, 3], [1; 3], [1; 3], false),
+            Err(INVALID_OPERATION)
+        );
+        assert_eq!(
+            dispatch(&mut c, 0, &kernel, &[1, 2, 3], [1; 3], [1; 3], true),
+            Err(INVALID_OPERATION)
+        );
+        assert!(c.inputs.storage.pending.is_empty());
+        assert_eq!(indirect(&c, 0), Err(INVALID_OPERATION));
+    }
+
+    #[test]
+    fn disjoint_updates_do_not_require_stale_or_unrelated_bytes() {
+        let writes = [4..16, 24..32, 12..20, 60..64];
+        for (range, n) in [
+            (0..4, 0),
+            (4..8, 1),
+            (28..32, 2),
+            (8..16, 3),
+            (20..24, 0),
+            (60..64, 4),
+            (8..8, 0),
+        ] {
+            assert_eq!(prefix(writes.iter(), range), n);
+        }
+        assert!(!covered(&(4..16), &(12..20)));
+        assert!(covered(&(4..16), &(0..16)));
+        let budget = Arc::new(AtomicUsize::new(0));
+        let hold = Charge::reserve(&budget, LIMIT).unwrap();
+        assert!(Charge::reserve(&budget, 1).is_err());
+        assert_eq!(budget.load(Ordering::Acquire), LIMIT);
+        drop(hold);
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn barriers_and_new_buffer_targets_require_es_but_general_queries_still_work() {
+        unsafe {
+            let api = &*table();
+            for client in [0x30a2, g31_abi::DESKTOP_COMPAT, 0x30a0] {
+                let c = (api.create)(client, null_mut());
+                assert!((api.bind)(c));
+                let error = entry!(api, c"glGetError", extern "C" fn() -> u32);
+                let wide = entry!(api, c"glGetInteger64v", unsafe extern "C" fn(u32, *mut i64));
+                let memory = entry!(api, c"glMemoryBarrier", extern "C" fn(u32));
+                let region = entry!(api, c"glMemoryBarrierByRegion", extern "C" fn(u32));
+                let mut max = -1;
+                wide(0x8869, &mut max);
+                assert_eq!(max, MAX_ATTRIBS as i64);
+                let es = client == 0x30a0;
+                for target in [SHADER, INDIRECT] {
+                    bind_buffer(target, 0);
+                    assert_eq!(error(), if es { 0 } else { INVALID_ENUM });
+                }
+                memory(u32::MAX);
+                assert_eq!(error(), if es { 0 } else { INVALID_OPERATION });
+                if es {
+                    memory(0x2043);
+                    region(0x2000);
+                    assert_eq!(error(), 0);
+                    region(1);
+                    assert_eq!(error(), INVALID_VALUE);
+                    memory(0x10);
+                    assert_eq!(error(), INVALID_VALUE);
+                    wide(0x90de, &mut max);
+                    assert_eq!(max, LIMIT as i64);
+                    assert_eq!(finish(), 0);
+                }
+                assert!((api.unbind)(c));
+                (api.destroy)(c);
+            }
+        }
+    }
+}

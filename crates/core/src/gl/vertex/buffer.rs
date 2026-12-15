@@ -109,13 +109,17 @@ impl Bytes {
         Ok(r)
     }
     fn map(&mut self, r: Range<usize>, flags: u32) -> Result<Handle> {
+        self.sync_range(r.clone())?;
         let mapping = Mapping::new(self, r, flags)?;
         Ok(self.mapping.insert(mapping).pointer())
     }
 }
 
 fn bound(c: &mut Binding, target: u32) -> Result<Store> {
-    c.inputs.target(target)?.clone().ok_or(INVALID_OPERATION)
+    c.inputs
+        .target(target, c.client)?
+        .clone()
+        .ok_or(INVALID_OPERATION)
 }
 
 extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> Handle {
@@ -217,12 +221,13 @@ unsafe extern "C" fn readback(target: u32, offset: isize, len: isize, out: Handl
             return Err(INVALID_OPERATION);
         }
         let store = bound(c, target)?;
-        let b = lock(&store);
+        let mut b = lock(&store);
         let r = b.check_copy(range(offset, len, b.data.len())?)?;
         if !r.is_empty() {
             if out.is_null() {
                 return Err(INVALID_VALUE);
             }
+            b.sync_range(r.clone())?;
             // SAFETY: contiguous validated store bytes and a client-owned
             // destination of the requested length. An active map is rejected.
             unsafe {
@@ -246,11 +251,13 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             if from.start < to.end && to.start < from.end {
                 return Err(INVALID_VALUE);
             }
+            b.sync_range(from.clone())?;
+            b.sync_range(to.clone())?;
             b.data.copy_within(from, to.start);
         } else {
             // Other sharing contexts can perform the reverse copy. Lock
             // in one stable allocation order independent of the two names.
-            let (a, mut b) = if Arc::as_ptr(&src) < Arc::as_ptr(&dst) {
+            let (mut a, mut b) = if Arc::as_ptr(&src) < Arc::as_ptr(&dst) {
                 let a = lock(&src);
                 (a, lock(&dst))
             } else {
@@ -259,6 +266,8 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             };
             let from = a.check_copy(from)?;
             let to = b.check_copy(to)?;
+            a.sync_range(from.clone())?;
+            b.sync_range(to.clone())?;
             b.data[to].copy_from_slice(&a.data[from]);
         }
         Ok(())

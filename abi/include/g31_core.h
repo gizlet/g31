@@ -20,6 +20,7 @@ enum { G31_SURFACE_DEPTH = 8192 };
 enum { G31_LEGACY_STATE = 16384, G31_DESKTOP_COMPAT = 0x10030a2 };
 enum { G31_BUFFER_TRANSFER = 32768 };
 enum { G31_GRAPHICS = 65536 };
+enum { G31_GL_COMPUTE = 131072 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -54,6 +55,8 @@ struct g31_gl_api {
     void (*configure)(uint32_t width, uint32_t height, bool depth_stencil);
     uint32_t (*clear_mask)(uint32_t mask, uint32_t rgba);
     const struct g31_frame_api *(*framebuffer)(void);
+    /* Requires G31_GL_COMPUTE. Returns a GL error or zero. */
+    unsigned (*finish_compute)(void);
 };
 /* Linear single-sample color. Byte offsets start at the bound BO's base.
  * vertices is a GPU buffer containing location 0 float pairs. Zero stride

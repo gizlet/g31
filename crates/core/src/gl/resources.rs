@@ -1,0 +1,451 @@
+//! GLES program interfaces. Enumeration uses compact resource indices.
+//! Locations and SSBO binding points belong to a particular link and can
+//! have holes. A buffer variable is named with the block name, never the
+//! instance name (ES 3.2 §7.3).
+use super::{
+    compute::gl_type,
+    dispatch::{current, string_output},
+    interface::{self, Variable},
+    objects::*,
+};
+use g31_compiler::graphics::Stage;
+use std::ffi::{CStr, c_char, c_void};
+
+const INVALID_ENUM: u32 = 0x500;
+const UNIFORM: u32 = 0x92e1;
+const UNIFORM_BLOCK: u32 = 0x92e2;
+const INPUT: u32 = 0x92e3;
+const OUTPUT: u32 = 0x92e4;
+const MEMBER: u32 = 0x92e5;
+const BLOCK: u32 = 0x92e6;
+const FEEDBACK: u32 = 0x92f4;
+const ATOMIC: u32 = 0x92c0;
+
+struct Interface<'a> {
+    link: &'a Link,
+    kind: u32,
+}
+impl<'a> Interface<'a> {
+    fn new(link: &'a Link, kind: u32) -> Result<Self> {
+        if !matches!(
+            kind,
+            UNIFORM | UNIFORM_BLOCK | INPUT | OUTPUT | MEMBER | BLOCK | FEEDBACK | ATOMIC
+        ) {
+            return Err(INVALID_ENUM);
+        }
+        Ok(Self { link, kind })
+    }
+    fn variables(&self) -> impl Iterator<Item = Variable<'a>> {
+        let link = self.link;
+        let graphics = link.binary().ok();
+        let compute = link.compute();
+        let uniforms = (self.kind == UNIFORM)
+            .then_some(link)
+            .into_iter()
+            .flat_map(interface::linked_uniforms);
+        let inputs = graphics
+            .filter(|_| self.kind == INPUT)
+            .into_iter()
+            .flat_map(interface::attributes);
+        let output = graphics
+            .filter(|_| self.kind == OUTPUT)
+            .and_then(|p| p.target())
+            .map(|name| Variable {
+                name,
+                ty: 0x8b52,
+                index: 0,
+            });
+        let storage = compute.and_then(|p| match self.kind {
+            BLOCK => Some(Variable {
+                name: &p.block,
+                ty: 0,
+                index: 0,
+            }),
+            MEMBER => Some(Variable {
+                name: &p.member,
+                ty: gl_type(p.member_type),
+                index: 0,
+            }),
+            _ => None,
+        });
+        uniforms.chain(inputs).chain(output).chain(storage)
+    }
+    fn resource(&self, index: u32) -> Result<Variable<'a>> {
+        self.variables().nth(index as usize).ok_or(INVALID_VALUE)
+    }
+    fn find(&self, name: &[u8]) -> Result<Option<(usize, Variable<'a>)>> {
+        if self.kind == ATOMIC {
+            return Err(INVALID_ENUM);
+        }
+        Ok(self.variables().enumerate().find(|(_, v)| {
+            let key = v.name.as_bytes();
+            key == name || key.strip_suffix(b"[0]") == Some(name)
+        }))
+    }
+    fn location(&self, var: &Variable<'_>) -> Result<i32> {
+        match self.kind {
+            INPUT => self
+                .link
+                .attribute(var.name.as_bytes())?
+                .ok_or(INVALID_OPERATION),
+            UNIFORM | OUTPUT => Ok(var.index as i32),
+            _ => Err(INVALID_OPERATION),
+        }
+    }
+    fn interface_property(&self, key: u32) -> Result<i32> {
+        match key {
+            0x92f5 => Ok(self.variables().count() as i32),
+            0x92f6 if self.kind == ATOMIC => Err(INVALID_OPERATION),
+            0x92f6 => Ok(interface::max_name(self.variables())),
+            0x92f7 => match self.kind {
+                BLOCK => Ok(self.link.compute().is_some().into()),
+                UNIFORM_BLOCK | ATOMIC => Ok(0),
+                _ => Err(INVALID_OPERATION),
+            },
+            _ => Err(INVALID_ENUM),
+        }
+    }
+    fn property(&self, var: &Variable<'_>, key: u32) -> Result<i32> {
+        let kind = self.kind;
+        let compute = self.link.compute();
+        let array = kind == MEMBER && compute.is_some_and(|p| p.indexed);
+        let value = match key {
+            0x92f9 => var.name.len() as i32 + 1,
+            0x92fa if kind != BLOCK => var.ty as i32,
+            0x92fb if kind != BLOCK => i32::from(!array),
+            // Default-block uniforms have no buffer offset, stride or block.
+            0x92fc..=0x92ff | 0x9301 if kind == UNIFORM => -1,
+            0x92fc | 0x92fd | 0x92ff if kind == MEMBER => 0,
+            0x92fe if kind == MEMBER => {
+                if array {
+                    4
+                } else {
+                    0
+                }
+            }
+            0x9300 if matches!(kind, MEMBER | UNIFORM) => 0,
+            0x9302 if kind == BLOCK => compute.ok_or(INVALID_OPERATION)?.slot as i32,
+            // Minimum std430 storage reserves one element of a trailing
+            // runtime-sized array. Both supported scalar types are 4 bytes.
+            0x9303 if kind == BLOCK => 4,
+            0x9304 if kind == BLOCK => 1,
+            0x9305 if kind == BLOCK => 0,
+            0x9306..=0x930b => match (key, kind) {
+                (0x930b, _) => compute.is_some().into(),
+                (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
+                (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {
+                    let stage = if key == 0x9306 {
+                        Stage::Vertex
+                    } else {
+                        Stage::Fragment
+                    };
+                    self.link.binary()?.uses_uniform(stage, var.index).into()
+                }
+                _ => 0,
+            },
+            // None of our block members are arrays of aggregate types.
+            0x930c if kind == MEMBER => 1,
+            0x930d if kind == MEMBER => 0,
+            0x930e => self.location(var)?,
+            _ if (0x92f9..=0x930e).contains(&key) => return Err(INVALID_OPERATION),
+            _ => return Err(INVALID_ENUM),
+        };
+        Ok(value)
+    }
+}
+
+fn query<T: Default>(program: u32, kind: u32, call: impl FnOnce(Interface<'_>) -> Result<T>) -> T {
+    current(|c| {
+        if c.client != Client::Es || c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let table = lock(&c.objects);
+        call(Interface::new(table.program(program)?, kind)?)
+    })
+}
+
+unsafe extern "C" fn interface_iv(p: u32, kind: u32, key: u32, out: *mut i32) {
+    query(p, kind, |list| {
+        if out.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let value = list.interface_property(key)?;
+        // SAFETY: out is a required single GLint.
+        unsafe { out.write_unaligned(value) };
+        Ok(())
+    })
+}
+unsafe extern "C" fn resource_index(p: u32, kind: u32, name: *const c_char) -> u32 {
+    query(p, kind, |list| {
+        if name.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: the caller provides a NUL-terminated resource name.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        Ok(list.find(name)?.map(|(i, _)| i as u32))
+    })
+    .unwrap_or(u32::MAX)
+}
+unsafe extern "C" fn resource_location(p: u32, kind: u32, name: *const c_char) -> i32 {
+    query(p, kind, |list| {
+        if !matches!(kind, INPUT | OUTPUT | UNIFORM) {
+            return Err(INVALID_ENUM);
+        }
+        if !list.link.linked() {
+            return Err(INVALID_OPERATION);
+        }
+        if name.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: a non-null name remains valid through this call.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        if name.starts_with(b"gl_") {
+            return Ok(None);
+        }
+        list.find(name)?.map(|(_, v)| list.location(&v)).transpose()
+    })
+    .unwrap_or(-1)
+}
+unsafe extern "C" fn resource_name(
+    p: u32,
+    kind: u32,
+    index: u32,
+    size: i32,
+    len: *mut i32,
+    out: *mut c_char,
+) {
+    query(p, kind, |list| {
+        if kind == ATOMIC {
+            return Err(INVALID_ENUM);
+        }
+        string_output(list.resource(index)?.name, size, len, out)
+    })
+}
+unsafe extern "C" fn resource_iv(
+    p: u32,
+    kind: u32,
+    index: u32,
+    count: i32,
+    props: *const u32,
+    capacity: i32,
+    len: *mut i32,
+    out: *mut i32,
+) {
+    query(p, kind, |list| {
+        if count <= 0 || props.is_null() || capacity < 0 || (capacity > 0 && out.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let var = list.resource(index)?;
+        let written = count.min(capacity) as usize;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(written)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        for i in 0..count as usize {
+            // SAFETY: props contains count input enums. Validate the full
+            // list before publishing any output, even when it is truncated.
+            let key = unsafe { props.add(i).read_unaligned() };
+            let value = list.property(&var, key)?;
+            if i < written {
+                values.push(value);
+            }
+        }
+        // SAFETY: capacity counts GLint words. A non-null length points to
+        // one GLsizei. No input pointer is used after the first write.
+        unsafe {
+            for (i, v) in values.into_iter().enumerate() {
+                out.add(i).write_unaligned(v);
+            }
+            if !len.is_null() {
+                len.write_unaligned(written as i32);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    match name {
+        b"glGetProgramInterfaceiv" => interface_iv as _,
+        b"glGetProgramResourceIndex" => resource_index as _,
+        b"glGetProgramResourceLocation" => resource_location as _,
+        b"glGetProgramResourceName" => resource_name as _,
+        b"glGetProgramResourceiv" => resource_iv as _,
+        _ => std::ptr::null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn program(shaders: &[(ShaderKind, &str)]) -> u32 {
+        current(|c| {
+            let mut table = lock(&c.objects);
+            let p = table.new_program()?;
+            if shaders.len() == 2 {
+                table.bind_attribute(p, 4, b"pos")?;
+            }
+            for &(kind, source) in shaders {
+                let s = table.create_shader(kind)?;
+                let shader = table.shader_mut(s)?;
+                shader.source = source.into();
+                shader.compile(Client::Es);
+                assert!(shader.compiled(), "{}", shader.log);
+                table.attach(p, s, c.client)?;
+                table.delete_shader(s)?;
+            }
+            drop(table);
+            c.link(p)?;
+            let table = lock(&c.objects);
+            let link = table.program(p)?;
+            assert!(link.linked(), "{}", link.log);
+            Ok(p)
+        })
+    }
+    fn bound(f: impl FnOnce()) {
+        // SAFETY: one newly allocated context, retired on this thread.
+        unsafe {
+            let api = &*crate::gl::table();
+            let ctx = (api.create)(0x30a0, std::ptr::null_mut());
+            assert!(!ctx.is_null() && (api.bind)(ctx));
+            f();
+            assert!((api.unbind)(ctx));
+            (api.destroy)(ctx);
+        }
+    }
+    fn values<const N: usize>(p: u32, kind: u32, index: u32, keys: [u32; N]) -> [i32; N] {
+        let mut result = [-1; N];
+        let mut used = -1;
+        // SAFETY: counts match the two fixed-size arrays.
+        unsafe {
+            resource_iv(
+                p,
+                kind,
+                index,
+                N as i32,
+                keys.as_ptr(),
+                N as i32,
+                &mut used,
+                result.as_mut_ptr(),
+            )
+        };
+        assert_eq!(used, N as i32);
+        result
+    }
+    #[test]
+    fn block_instance_and_dense_uniform_indices() {
+        bound(|| {
+            let p = program(&[(
+                ShaderKind::Compute,
+                include_str!("../../../compiler/tests/shaders/indexed-es.comp"),
+            )]);
+            // SAFETY: all names are C strings. Output buffers remain live and
+            // have at least the specified number of words or bytes.
+            unsafe {
+                let mut size = -1;
+                interface_iv(p, BLOCK, 0x92f7, &mut size);
+                assert_eq!(size, 1);
+                interface_iv(p, UNIFORM, 0x92f5, &mut size);
+                assert_eq!(size, 2);
+                interface_iv(p, MEMBER, 0x92f6, &mut size);
+                assert_eq!(size, c"Output.value[0]".to_bytes_with_nul().len() as i32);
+                let idx = resource_index(p, UNIFORM, c"bias".as_ptr());
+                assert!(idx < 2);
+                assert_eq!(resource_location(p, UNIFORM, c"bias".as_ptr()), 4);
+                assert_eq!(
+                    values(p, UNIFORM, idx, [0x92fa, 0x930e, 0x92fd, 0x9306, 0x930b]),
+                    [0x1405, 4, -1, 0, 1]
+                );
+                assert_eq!(resource_index(p, BLOCK, c"Output".as_ptr()), 0);
+                assert_eq!(
+                    values(p, BLOCK, 0, [0x9302, 0x9303, 0x9304, 0x9305, 0x930b]),
+                    [2, 4, 1, 0, 1]
+                );
+                assert_eq!(resource_index(p, MEMBER, c"dst.value".as_ptr()), u32::MAX);
+                assert_eq!(resource_index(p, MEMBER, c"Output.value[0]".as_ptr()), 0);
+                assert_eq!(resource_index(p, MEMBER, c"Output.value".as_ptr()), 0);
+                assert_eq!(
+                    values(
+                        p,
+                        MEMBER,
+                        0,
+                        [
+                            0x92fa, 0x92fb, 0x92fc, 0x92fd, 0x92fe, 0x930b, 0x930c, 0x930d
+                        ]
+                    ),
+                    [0x1405, 0, 0, 0, 4, 1, 1, 0]
+                );
+                let mut name = [33u8; 6];
+                resource_name(p, MEMBER, 0, 5, &mut size, name.as_mut_ptr().cast());
+                assert_eq!((size, name), (4, *b"Outp\0!"));
+            }
+        })
+    }
+    #[test]
+    fn short_output_and_invalid_property_leave_sentinels() {
+        bound(|| {
+            let p = program(&[(
+                ShaderKind::Compute,
+                include_str!("../../../compiler/tests/shaders/indexed-fma-es.comp"),
+            )]);
+            // SAFETY: all queries fit their arrays. The two-word caller
+            // deliberately only authorizes writing its first slot.
+            unsafe {
+                let mut out = [71; 2];
+                let mut len = -1;
+                assert_eq!(resource_index(p, MEMBER, c"pixels".as_ptr()), 0);
+                resource_iv(
+                    p,
+                    MEMBER,
+                    0,
+                    2,
+                    [0x92fa, 0x930e].as_ptr(),
+                    1,
+                    &mut len,
+                    out.as_mut_ptr(),
+                );
+                assert_eq!((len, out), (-1, [71, 71]));
+                let api = &*crate::gl::table();
+                let get_error = std::mem::transmute::<*const c_void, extern "C" fn() -> u32>((api
+                    .get_proc)(
+                    c"glGetError".as_ptr(),
+                ));
+                assert_eq!(get_error(), INVALID_OPERATION);
+                resource_iv(
+                    p,
+                    MEMBER,
+                    0,
+                    2,
+                    [0x92fa, 0x92fb].as_ptr(),
+                    1,
+                    &mut len,
+                    out.as_mut_ptr(),
+                );
+                assert_eq!((len, out), (1, [0x1406, 71]));
+                resource_name(p, BLOCK, 1, 0, &mut len, std::ptr::null_mut());
+                assert_eq!(get_error(), INVALID_VALUE);
+                assert_eq!(resource_location(p, BLOCK, c"Results".as_ptr()), -1);
+                assert_eq!(get_error(), INVALID_ENUM);
+                assert_eq!(get_error(), 0);
+            }
+        })
+    }
+    #[test]
+    fn graphics_resources_report_resolved_slots_and_stage_use() {
+        bound(|| {
+            let p = program(&[
+                (
+                    ShaderKind::Graphics(Stage::Vertex),
+                    "#version 300 es\nin vec2 pos; void main(){gl_Position=vec4(pos,0.0,1.0);}",
+                ),
+                (
+                    ShaderKind::Graphics(Stage::Fragment),
+                    "#version 300 es\nprecision highp float; uniform vec4 gain; layout(location=0) out vec4 color; void main(){color=gain;}",
+                ),
+            ]);
+            assert_eq!(values(p, INPUT, 0, [0x930e, 0x9306, 0x930a]), [4, 1, 0]);
+            assert_eq!(values(p, OUTPUT, 0, [0x930e, 0x9306, 0x930a]), [0, 0, 1]);
+            assert_eq!(values(p, UNIFORM, 0, [0x9306, 0x930a, 0x930b]), [0, 1, 0]);
+        })
+    }
+}

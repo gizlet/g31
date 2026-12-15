@@ -375,7 +375,7 @@ extern "C" fn query_context(d: P, ctx: P, key: i32, out: *mut i32) -> Bool {
     )
 }
 extern "C" fn wait() -> Bool {
-    check(st::flush_current())
+    check(st::finish_current())
 }
 extern "C" fn wait_native(engine: i32) -> Bool {
     if engine == 0x305b {

@@ -164,7 +164,7 @@ unsafe fn capture(
         .try_reserve_exact(enabled)
         .map_err(|_| OUT_OF_MEMORY)?;
     for (&kind, attr) in attributes.iter().filter(|(_, a)| a.enabled) {
-        let bytes = attr.buffer.as_ref().map(|store| lock(store));
+        let bytes = attr.buffer.as_ref().map(storage::readable).transpose()?;
         if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
             || (bytes.is_none() && (arrays.bound != 0 || !attr.client))
         {

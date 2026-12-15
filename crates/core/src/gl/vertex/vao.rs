@@ -165,7 +165,7 @@ impl Arrays {
         if attr.integer {
             return Err(INVALID_OPERATION);
         } // all supported linked inputs are floating point
-        let bytes = attr.buffer.as_ref().map(|b| lock(b));
+        let bytes = attr.buffer.as_ref().map(storage::readable).transpose()?;
         if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
             || bytes.is_none() && (self.bound != 0 || !attr.client)
         {
@@ -277,7 +277,7 @@ impl VertexOrder {
                 return Err(INVALID_ENUM);
             }
             let len = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
-            let bytes = array.element.as_ref().map(|e| lock(e));
+            let bytes = array.element.as_ref().map(storage::readable).transpose()?;
             if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
                 || bytes.is_none() && arrays.bound != 0
             {
