@@ -28,6 +28,7 @@ fn reject<T>(v: T, errno: i32) -> T {
 }
 
 struct Device {
+    generation: u64,
     fd: i32,
     core: &'static Api,
     render: Handle,
@@ -42,6 +43,11 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.generation != 0 {
+            // SAFETY: a positive registration guarantees a resident table.
+            let registry = unsafe { &*(self.core.surfaces)() };
+            (registry.unregister_device)(std::ptr::from_mut(self).cast(), self.generation);
+        }
         // SAFETY: open provided this owned render handle.
         unsafe {
             (self.core.close)(self.render);
@@ -54,7 +60,7 @@ unsafe extern "C" fn gbm_create_device(fd: i32) -> *mut Device {
     if fd < 0 {
         return reject(null_mut(), libc::EBADF);
     }
-    let Some(core) = abi::core(abi::LINEAR | abi::PRIME) else {
+    let Some(core) = abi::core(abi::LINEAR | abi::PRIME | abi::SURFACES) else {
         return reject(null_mut(), libc::ENOSYS);
     };
     // SAFETY: open validates the caller's borrowed DRM file and takes a duplicate.
@@ -68,12 +74,33 @@ unsafe extern "C" fn gbm_create_device(fd: i32) -> *mut Device {
     } else {
         (render, None)
     };
-    abi::allocate(Device {
+    let dev = abi::allocate(Device {
+        generation: 0,
         fd,
         core,
         render,
         kms,
-    })
+    });
+    if dev.is_null() {
+        return reject(null_mut(), libc::ENOMEM);
+    }
+    // SAFETY: register only the new GBM identity. The resident core takes
+    // its own render pin before this device becomes externally visible.
+    let generation = unsafe {
+        (core.surfaces)()
+            .as_ref()
+            .map_or(0, |s| (s.register_device)(dev.cast(), render))
+    };
+    if generation == 0 {
+        // SAFETY: no registration or external references were published.
+        unsafe { abi::release(dev) }
+        return reject(null_mut(), libc::ENOMEM);
+    }
+    // SAFETY: still sole owner of the GBM object.
+    unsafe {
+        (*dev).generation = generation;
+    }
+    dev
 }
 
 #[unsafe(no_mangle)]

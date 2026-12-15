@@ -47,6 +47,11 @@ pub struct SurfaceRegistry {
     pub lock_front: extern "C" fn(Handle, u64) -> Handle,
     pub release: extern "C" fn(Handle, u64, Handle) -> bool,
     pub has_free: extern "C" fn(Handle, u64) -> bool,
+    pub register_device: unsafe extern "C" fn(Handle, Handle) -> u64,
+    pub unregister_device: extern "C" fn(Handle, u64),
+    /// The result is owned by the caller and must be released by Api.close.
+    pub pin_device: extern "C" fn(Handle, u64) -> Handle,
+    pub device_generation: extern "C" fn(Handle) -> u64,
 }
 
 #[cfg(test)]
@@ -57,6 +62,6 @@ mod tests {
         assert_eq!(size_of::<SurfaceInfo>(), 32);
         assert_eq!(size_of::<Slot>(), 24);
         assert_eq!(size_of::<Image>(), 32);
-        assert_eq!(size_of::<SurfaceRegistry>(), 72);
+        assert_eq!(size_of::<SurfaceRegistry>(), 104);
     }
 }

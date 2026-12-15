@@ -24,6 +24,10 @@ static REGISTRY: SurfaceRegistry = SurfaceRegistry {
     lock_front,
     release,
     has_free,
+    register_device,
+    unregister_device,
+    pin_device,
+    device_generation,
 };
 
 pub extern "C" fn registry() -> *const SurfaceRegistry {
@@ -35,6 +39,57 @@ fn serial() -> Option<u64> {
     SERIAL
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()
+}
+
+struct Registered {
+    key: usize,
+    generation: u64,
+    render: Device,
+}
+
+fn devices() -> MutexGuard<'static, Vec<Registered>> {
+    static DEVICES: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
+    DEVICES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe extern "C" fn register_device(key: Handle, render: Handle) -> u64 {
+    if key.is_null() {
+        return 0;
+    }
+    // SAFETY: GBM borrows this core-owned render handle for registration.
+    let Some(device) = (unsafe { render.cast::<Device>().as_ref() }) else {
+        return 0;
+    };
+    let mut devices = devices();
+    if devices.iter().any(|d| d.key == key as usize) || devices.try_reserve(1).is_err() {
+        return 0;
+    }
+    let Some(generation) = serial() else { return 0 };
+    devices.push(Registered {
+        key: key as usize,
+        generation,
+        render: device.clone(),
+    });
+    generation
+}
+
+extern "C" fn unregister_device(key: Handle, generation: u64) {
+    devices().retain(|d| d.key != key as usize || d.generation != generation);
+}
+
+extern "C" fn pin_device(key: Handle, generation: u64) -> Handle {
+    let render = devices()
+        .iter()
+        .find(|d| d.key == key as usize && (generation == 0 || d.generation == generation))
+        .map(|d| d.render.clone());
+    render.map_or(ptr::null_mut(), |r| g31_abi::allocate(r).cast())
+}
+
+extern "C" fn device_generation(key: Handle) -> u64 {
+    devices()
+        .iter()
+        .find(|d| d.key == key as usize)
+        .map_or(0, |d| d.generation)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +399,10 @@ mod tests {
     #[test]
     fn external_keys_are_not_dereferenced() {
         let key = ptr::dangling_mut::<u8>().cast();
+        assert_eq!(device_generation(key), 0);
+        assert!(pin_device(key, 0).is_null());
+        assert!(pin_device(key, 1).is_null());
+        unregister_device(key, 0);
         // SAFETY: key is an opaque comparison value. Outputs remain live.
         unsafe {
             assert!(!describe(key, &mut SurfaceInfo::default()));

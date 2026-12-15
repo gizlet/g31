@@ -5,7 +5,7 @@ _Static_assert(sizeof(struct g31_api_v1) == 120, "g31_api_v1 size");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
 _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
-_Static_assert(sizeof(struct g31_surface_registry) == 72, "surface callbacks");
+_Static_assert(sizeof(struct g31_surface_registry) == 104, "surface callbacks");
 _Static_assert(sizeof(struct g31_surface_image) == 32, "surface lease");
 
 int main(void) {

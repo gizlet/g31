@@ -31,6 +31,10 @@ struct g31_surface_registry {
     void *(*lock_front)(void *surface, uint64_t generation);
     bool (*release)(void *surface, uint64_t generation, void *bo);
     bool (*has_free)(void *surface, uint64_t generation);
+    uint64_t (*register_device)(void *key, void *render);
+    void (*unregister_device)(void *key, uint64_t generation);
+    void *(*pin_device)(void *key, uint64_t generation);
+    uint64_t (*device_generation)(void *key);
 };
 #ifdef __cplusplus
 }
