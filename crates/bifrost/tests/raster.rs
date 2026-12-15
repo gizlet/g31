@@ -13,6 +13,28 @@ fn state(s: RasterState) -> [u8; GEOMETRY_BYTES] {
 }
 
 #[test]
+fn tiler_winding_and_cull_mask_preserve_other_draw_flags() {
+    let mut b = [0; GEOMETRY_BYTES];
+    b[320..324].copy_from_slice(&0x1040_0003u32.to_le_bytes());
+    for flags in 0..8 {
+        let raster = RasterState {
+            front_ccw: flags & 1 != 0,
+            cull_front: flags & 2 != 0,
+            cull_back: flags & 4 != 0,
+            ..Default::default()
+        };
+        raster.apply(&mut b, [32, 32], false).unwrap();
+        assert_eq!(wd(&b, 320), 0x1040_0003 | flags << 5);
+        let empty = RasterState {
+            scissor: Some([0, 0, 0, 5]),
+            ..raster
+        };
+        empty.apply(&mut b, [32, 32], false).unwrap();
+        assert_eq!(wd(&b, 320), 0x1040_00c3 | flags << 5);
+    }
+}
+
+#[test]
 fn viewport_intersection_and_reversed_depth() {
     let b = state(RasterState {
         viewport: Some([-40, 20, 400, 300]),

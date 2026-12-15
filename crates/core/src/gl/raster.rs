@@ -9,6 +9,12 @@ const BLEND: u32 = 0x0be2;
 const SCISSOR: u32 = 0x0c11;
 const DEPTH: u32 = 0x0b71;
 const STENCIL: u32 = 0x0b90;
+const CULL: u32 = 0x0b44;
+const FRONT: u32 = 0x0404;
+const BACK: u32 = 0x0405;
+const BOTH: u32 = 0x0408;
+const CW: u32 = 0x0900;
+const CCW: u32 = 0x0901;
 const SRC_ALPHA: u32 = 0x302;
 const INV_ALPHA: u32 = 0x303;
 
@@ -16,6 +22,9 @@ const INV_ALPHA: u32 = 0x303;
 pub(super) struct State {
     viewport: Option<[i32; 4]>,
     clip: Option<[i32; 4]>,
+    cull: bool,
+    face: u32,
+    winding: u32,
     scissor: bool,
     blend: bool,
     factors: [u32; 4],
@@ -33,6 +42,9 @@ impl Default for State {
         Self {
             viewport: None,
             clip: None,
+            cull: false,
+            face: BACK,
+            winding: CCW,
             scissor: false,
             blend: false,
             factors: [1, 0, 1, 0],
@@ -99,8 +111,17 @@ fn stencil_op(x: u32) -> Result<StencilOp> {
     })
 }
 impl State {
+    pub(super) fn integer(&self, name: u32) -> Result<i32> {
+        Ok(match name {
+            CULL => self.cull.into(),
+            0x0b45 => self.face as i32,
+            0x0b46 => self.winding as i32,
+            _ => return Err(INVALID_ENUM),
+        })
+    }
     fn flag(&mut self, cap: u32) -> Result<&mut bool> {
         match cap {
+            CULL => Ok(&mut self.cull),
             BLEND => Ok(&mut self.blend),
             SCISSOR => Ok(&mut self.scissor),
             DEPTH => Ok(&mut self.depth),
@@ -118,6 +139,11 @@ impl State {
         };
         Ok(RasterState {
             viewport: self.viewport.map(convert),
+            // The tiler sees top-origin storage. A GL render-to-texture
+            // target stores row zero at the bottom, reversing its winding.
+            front_ccw: (self.winding == CCW) == flip_y,
+            cull_front: self.cull && matches!(self.face, FRONT | BOTH),
+            cull_back: self.cull && matches!(self.face, BACK | BOTH),
             scissor: if self.scissor {
                 self.clip.map(convert)
             } else {
@@ -208,6 +234,30 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
 }
 extern "C" fn enable(cap: u32) {
     current(|c| capability(c, cap, Some(true)).map(|_| ()))
+}
+extern "C" fn cull_face(mode: u32) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if !matches!(mode, FRONT | BACK | BOTH) {
+            return Err(INVALID_ENUM);
+        }
+        c.raster.face = mode;
+        Ok(())
+    })
+}
+extern "C" fn front_face(mode: u32) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if !matches!(mode, CW | CCW) {
+            return Err(INVALID_ENUM);
+        }
+        c.raster.winding = mode;
+        Ok(())
+    })
 }
 extern "C" fn disable(cap: u32) {
     current(|c| capability(c, cap, Some(false)).map(|_| ()))
@@ -329,6 +379,8 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glEnable" => enable as _,
         b"glDisable" => disable as _,
         b"glIsEnabled" => is_enabled as _,
+        b"glCullFace" => cull_face as _,
+        b"glFrontFace" => front_face as _,
         b"glScissor" => scissor as _,
         b"glViewport" => viewport as _,
         b"glBlendFunc" => blend_func as _,
@@ -353,6 +405,22 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn culling_resolves_per_draw_for_window_and_texture_targets() {
+        let mut gl = State::default();
+        let a = gl.resolve(60, true, false).unwrap();
+        assert!(a.front_ccw && !a.cull_back && !a.cull_front);
+        gl.cull = true;
+        let window = gl.resolve(60, true, false).unwrap();
+        let texture = gl.resolve(60, false, false).unwrap();
+        assert!(window.cull_back && !window.cull_front && window.front_ccw);
+        assert!(texture.cull_back && !texture.cull_front && !texture.front_ccw);
+        gl.winding = CW;
+        gl.face = BOTH;
+        let suppressed = gl.resolve(60, true, false).unwrap();
+        assert!(suppressed.cull_front && suppressed.cull_back && !suppressed.front_ccw);
+        assert!(window.front_ccw);
+    }
     #[test]
     fn transform_rects_and_disable_absent_attachments() {
         let state = State {

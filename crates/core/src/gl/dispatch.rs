@@ -550,6 +550,7 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         let value = match name {
             0x821d => 1,
             0x8b8d => c.current() as i32,
+            0x0b44..=0x0b46 => c.raster.integer(name)?,
             0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
             _ => super::vertex::integer(c, name).or_else(|e| {
                 if e == INVALID_ENUM && c.compatibility {

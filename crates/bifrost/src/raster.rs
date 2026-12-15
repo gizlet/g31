@@ -103,6 +103,10 @@ pub struct RasterState {
     /// Negate the viewport Y scale for top-origin presentation surfaces.
     /// Rectangle inputs and the viewport center remain in storage space.
     pub flip_y: bool,
+    /// Winding after accounting for the orientation of the framebuffer.
+    pub front_ccw: bool,
+    pub cull_front: bool,
+    pub cull_back: bool,
     pub scissor: Option<[i32; 4]>,
     pub depth_range: [f32; 2],
     pub blend: BlendMode,
@@ -122,6 +126,9 @@ impl Default for RasterState {
         Self {
             viewport: None,
             flip_y: false,
+            front_ccw: false,
+            cull_front: false,
+            cull_back: false,
             scissor: None,
             depth_range: [0., 1.],
             blend: BlendMode::Replace,
@@ -229,9 +236,14 @@ impl RasterState {
             word(b, VS_PUSH + i * 8, signed_scale.to_bits());
             word(b, VS_PUSH + i * 8 + 4, (vp[i] as f32 + scale).to_bits());
         }
+        // Tiler DRAW flags, including the descriptor's existing draw mode.
+        // An empty scissor must suppress both faces, even when GL culling
+        // is disabled. Never encode a wrapped zero-width scissor.
+        b[320] = (b[320] & !0xe0)
+            | (u8::from(self.front_ccw) << 5)
+            | (u8::from(self.cull_front || culled) << 6)
+            | (u8::from(self.cull_back || culled) << 7);
         if culled {
-            // Both face cull bits. Never encode a wrapped empty scissor.
-            word(b, 320, 0xc3);
             lo = 0;
             hi = 0;
         }
