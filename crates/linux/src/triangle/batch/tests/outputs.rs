@@ -34,6 +34,7 @@ fn plane(handle: u32, slot: u32, mode: SampleMode) -> Plane {
         offset,
         stride,
         bgra: !slot.is_multiple_of(2),
+        opaque: false,
         clear: [3 + slot as u8, 17, 55, 239],
     }
 }
@@ -226,6 +227,88 @@ fn color_restore_samples_only_the_chosen_slot_and_never_any_attachment() {
 }
 
 #[test]
+fn opaque_attachment_keeps_destination_alpha_one_without_modifying_fragment_alpha() {
+    let vs=graphics::compile_shader(Shader::Vertex,
+        "#version 300 es\nlayout(location=0)in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}").unwrap();
+    let fs=graphics::compile_shader(Shader::Fragment,
+        "#version 300 es\nprecision highp float; uniform vec4 source;layout(location=0)out vec4 left;layout(location=1)out vec4 right;void main(){left=source;right=source;}").unwrap();
+    let program = graphics::link(&vs, &fs).unwrap();
+    let uniforms = [0.125, 0.5, 0.75, 0.375];
+    let draws = [BatchDraw {
+        triangle: INPUT,
+        program: &program,
+        uniforms: &uniforms,
+    }];
+    for mode in [SampleMode::Single, SampleMode::Layered4] {
+        let mut frame = Frame {
+            extent: INPUT.size,
+            count: 2,
+            slots: [None; 8],
+        };
+        let x = Plane {
+            opaque: true,
+            clear: [51, 75, 97, 2],
+            ..plane(5, 0, mode)
+        };
+        let a = Plane {
+            clear: [17, 25, 131, 32],
+            ..plane(6, 1, mode)
+        };
+        frame.slots[0] = Some(x);
+        frame.slots[1] = Some(a);
+        let mut maps = map();
+        maps[4] = x.mapping;
+        let blend = [BlendMode::SrcOver; 8];
+        let alpha_only = frame.routes(3, [8; 8], blend);
+        assert!(alpha_only[0].is_none());
+        assert_eq!(alpha_only[1].unwrap().mask, 8);
+        let route = frame.routes(3, [15; 8], blend);
+        let mut batch = Batch {
+            frame,
+            routes: vec![route],
+            extra: vec![],
+        };
+        for continued in [false, true] {
+            if continued {
+                // A Keep pass has a zero clear followed by the seed quad.
+                for p in batch.frame.slots.iter_mut().flatten() {
+                    p.clear = [0; 4];
+                }
+            }
+            let mut plan = Plan::new(&draws).unwrap();
+            plan.output_offset = x.offset;
+            plan.mrt = Some(&batch);
+            plan.mode = mode;
+            let mut image = plan.encode(BASE, 0x809).unwrap();
+            assert!(valid(&plan, &image, maps));
+            let f = &image.fragment;
+            assert_eq!(
+                &f[240..244],
+                if continued {
+                    &[0, 0, 0, 255]
+                } else {
+                    &[51, 75, 97, 255]
+                }
+            );
+            assert_eq!(&f[304..308], if continued { &[0; 4] } else { &a.clear });
+            let g = &image.draws[0];
+            assert_eq!(word(g, 580), 0x70d3_2503);
+            assert_eq!(word(g, 596), 0xf0d3_2503);
+            assert_eq!(word(g, 576) & (1 << 8), 0);
+            let pushed = program
+                .push(Shader::Fragment, INPUT.size, &uniforms)
+                .unwrap();
+            assert!(pushed.contains(&0.375f32.to_bits()));
+            for (i, w) in pushed.into_iter().enumerate() {
+                assert_eq!(word(g, triangle::FS_PUSH + 4 * i), w);
+            }
+            image.fragment[243] = 0;
+            assert!(!valid(&plan, &image, maps));
+        }
+    }
+}
+
+#[test]
 fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
     use crate::triangle::{
         pass::msaa::layer_state,
@@ -242,6 +325,8 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         count: 8,
         slots: std::array::from_fn(|i| {
             Some(Plane {
+                // Mix X and alpha-bearing outputs in both channel orders.
+                opaque: i % 4 < 2,
                 clear: [0; 4],
                 ..plane(5 + i as u32, i as u32, mode)
             })
@@ -384,6 +469,12 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         let dst = dst.unwrap();
         let rt = 256 + slot * 64;
         assert_eq!(word(f, rt), 0x0400_0000 + 512 * slot as u32);
+        for lane in 0..4 {
+            assert_eq!(
+                word(f, rt + 48 + 4 * lane),
+                if dst.opaque { 0xff00_0000 } else { 0 }
+            );
+        }
         assert_eq!(
             word(f, rt + 4),
             if dst.bgra { 0x860a_b299 } else { 0x8688_b299 }
@@ -426,8 +517,13 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         for rt in 0..8 {
             let state = 576 + rt * 16;
             if slot == rt {
-                assert_eq!(word(g, state), 0xa00);
-                assert_eq!(word(g, state + 8), 0x19 | ((rt as u32) << 16));
+                let opaque = frame.slots[slot].unwrap().opaque;
+                assert_eq!(word(g, state), if opaque { 0xa01 } else { 0xa00 });
+                assert_eq!(word(g, state + 4) >> 28, if opaque { 7 } else { 15 });
+                assert_eq!(
+                    word(g, state + 8),
+                    (if opaque { 0x1a } else { 0x19 }) | ((rt as u32) << 16)
+                );
             } else {
                 assert_eq!((word(g, state), word(g, state + 8)), (0, 3));
             }

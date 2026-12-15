@@ -2,8 +2,8 @@
 //! are needed to convert GL's lower-left rectangles to storage coordinates.
 use super::{dispatch::current, objects::*};
 use g31_linux::{
-    Arithmetic, BlendMode, Channel, Compare, DepthTest, Equation, Factor, LogicOp, RasterState,
-    StencilOp, StencilTest,
+    Advanced, Arithmetic, BlendMode, Channel, Compare, DepthTest, Equation, Factor, LogicOp,
+    RasterState, StencilOp, StencilTest,
 };
 use std::{ffi::c_void, ptr::null};
 
@@ -25,6 +25,7 @@ pub(super) use indexed::ColorUpdate;
 #[derive(Clone, Copy)]
 struct Color {
     blend: bool,
+    advanced: Option<Advanced>,
     rgb: Channel,
     alpha: Channel,
     mask: u8,
@@ -40,6 +41,9 @@ impl Color {
         }
         if !self.blend {
             return BlendMode::Replace;
+        }
+        if let Some(mode) = self.advanced {
+            return BlendMode::Advanced(mode);
         }
         // These six combinations map directly to v7 A+B*C. Keep all
         // other equations in full precision until the tile store.
@@ -96,6 +100,7 @@ impl Default for State {
             winding: CCW,
             scissor: false,
             colors: [Color {
+                advanced: None,
                 blend: false,
                 rgb: Channel::default(),
                 alpha: Channel::default(),
@@ -189,6 +194,22 @@ impl State {
     }
     pub(super) fn blends(self) -> [BlendMode; 8] {
         self.colors.map(|slot| self.blend_mode(slot))
+    }
+    /// Validate routing against draw selectors before masking out missing
+    /// images or unwritten channels. GLES 3.2 15.1.5.3 permits only slot 0.
+    pub(super) fn advanced_blend(&self, selected: u8) -> Result<Option<Advanced>> {
+        for (i, slot) in self.colors.iter().enumerate() {
+            if selected & (1 << i) != 0
+                && slot.blend
+                && let Some(mode) = slot.advanced
+            {
+                if selected != 1 {
+                    return Err(INVALID_OPERATION);
+                }
+                return Ok(Some(mode));
+            }
+        }
+        Ok(None)
     }
     pub(super) fn dual_blend(&self) -> bool {
         !self.logic_enabled
@@ -531,6 +552,7 @@ mod tests {
             depth: true,
             stencil: true,
             colors: [Color {
+                advanced: None,
                 blend: true,
                 rgb: Channel {
                     src: Factor::SrcAlpha,

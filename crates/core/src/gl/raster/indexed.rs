@@ -1,6 +1,24 @@
 //! Blend and component masks are indexed by fragment location. Attachment
 //! remapping is framebuffer state and never moves the per-location state.
 use super::*;
+// Tokens in GLES 3.2 tables 15.3 and 15.4 are deliberately sparse.
+const ADVANCED: [(u32, Advanced); 15] = [
+    (0x9294, Advanced::Multiply),
+    (0x9295, Advanced::Screen),
+    (0x9296, Advanced::Overlay),
+    (0x9297, Advanced::Darken),
+    (0x9298, Advanced::Lighten),
+    (0x9299, Advanced::ColorDodge),
+    (0x929a, Advanced::ColorBurn),
+    (0x929b, Advanced::HardLight),
+    (0x929c, Advanced::SoftLight),
+    (0x929e, Advanced::Difference),
+    (0x92a0, Advanced::Exclusion),
+    (0x92ad, Advanced::HslHue),
+    (0x92ae, Advanced::HslSaturation),
+    (0x92af, Advanced::HslColor),
+    (0x92b0, Advanced::HslLuminosity),
+];
 const FACTORS: [(u32, Factor); 19] = {
     use Factor::*;
     [
@@ -57,6 +75,11 @@ impl State {
     }
     pub(in crate::gl) fn blend_param(&self, key: u32, i: u32) -> Result<i32> {
         let slot = self.slot(i)?;
+        if matches!(key, 0x8009 | 0x883d)
+            && let Some(mode) = slot.advanced
+        {
+            return Ok(self::key(&ADVANCED, mode)? as i32);
+        }
         Ok(match key {
             BLEND => u32::from(slot.blend),
             0x80c9 => self::key(&FACTORS, slot.rgb.src)?,
@@ -80,6 +103,7 @@ pub(in crate::gl) enum ColorUpdate {
     Constant([f32; 4]),
     Factors([u32; 4]),
     Equation(u32, u32),
+    Advanced(Advanced),
 }
 impl ColorUpdate {
     pub(super) fn issue(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
@@ -130,9 +154,15 @@ impl ColorUpdate {
                     [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
                 }
             }
+            Self::Advanced(mode) if c.client == Client::Es => {
+                for slot in selected {
+                    slot.advanced = Some(mode)
+                }
+            }
             Self::Equation(rgb, alpha) => {
                 let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
                 for slot in selected {
+                    slot.advanced = None;
                     [slot.rgb.equation, slot.alpha.equation] = pair
                 }
             }
@@ -186,14 +216,28 @@ extern "C" fn separate_i(i: u32, s: u32, d: u32, a: u32, b: u32) {
 fn check(index: Option<u32>, rgb: u32, alpha: u32) {
     current(|c| ColorUpdate::Equation(rgb, alpha).issue(c, index))
 }
+fn single(index: Option<u32>, mode: u32) {
+    // BlendEquationSeparate and its indexed form accept basic equations
+    // only, even when the two arguments happen to be identical.
+    if let Ok(advanced) = value(&ADVANCED, mode) {
+        current(|c| {
+            if c.client != Client::Es {
+                return Err(INVALID_ENUM);
+            }
+            ColorUpdate::Advanced(advanced).issue(c, index)
+        })
+    } else {
+        check(index, mode, mode)
+    }
+}
 extern "C" fn equation(mode: u32) {
-    check(None, mode, mode)
+    single(None, mode)
 }
 extern "C" fn equations(rgb: u32, a: u32) {
     check(None, rgb, a)
 }
 extern "C" fn equation_i(i: u32, mode: u32) {
-    check(Some(i), mode, mode)
+    single(Some(i), mode)
 }
 extern "C" fn equations_i(i: u32, rgb: u32, a: u32) {
     check(Some(i), rgb, a)

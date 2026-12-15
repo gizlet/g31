@@ -150,6 +150,7 @@ fn shared_blend_binary_returns_to_each_callers_actual_next_clause() {
         offset: 0,
         stride: 256,
         bgra: false,
+        opaque: false,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(plane);
@@ -200,6 +201,137 @@ fn shared_blend_binary_returns_to_each_callers_actual_next_clause() {
     assert!(!valid(&plan, &image, mappings));
     let mut image = plan.encode(BASE, 0x809).unwrap();
     image.draws[0][588 + 7 * 16..592 + 7 * 16].copy_from_slice(&pc.to_le_bytes());
+    assert!(!valid(&plan, &image, mappings));
+}
+
+#[test]
+fn each_advanced_equation_links_in_one_executable_bo_and_requires_its_qualifier() {
+    use crate::Advanced;
+    let vertex=compile_shader(Shader::Vertex,
+        "#version 320 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.,1.);}").unwrap();
+    let create = |qualifier: &str| {
+        let text = format!(
+            "#version 320 es\nprecision highp float; {qualifier} layout(location=0) out vec4 color;void main(){{color=vec4(0.25);}}"
+        );
+        link(&vertex, &compile_shader(Shader::Fragment, &text).unwrap()).unwrap()
+    };
+    let none = create("");
+    let hue = create("layout(blend_support_hsl_hue) out;");
+    let all = create("layout(blend_support_all_equations) out;");
+    let draws = [draw(&all); 15];
+    for mode in [SampleMode::Single, SampleMode::Layered4] {
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.mode = mode;
+        for (i, eq) in Advanced::ALL.into_iter().enumerate() {
+            let state = RasterState {
+                blend: BlendMode::Advanced(eq),
+                sample_mask: 9,
+                ..Default::default()
+            };
+            let colors = blends::single(&state);
+            assert!(blends::validate(&none, &colors, 1).is_err());
+            assert_eq!(
+                blends::validate(&hue, &colors, 1).is_ok(),
+                eq == Advanced::HslHue
+            );
+            assert!(blends::validate(&all, &colors, 3).is_err());
+            let mut wrong = [None; 8];
+            wrong[1] = colors[0];
+            assert!(blends::validate(&all, &wrong, 2).is_err());
+            plan.states[i] = state;
+        }
+        plan.link_blends().unwrap();
+        assert!(plan.code.len() <= all.code().len() + 15 * g31_bifrost::isa::blend::MAX_BYTES);
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        assert!(valid(&plan, &image, maps(mode)));
+        let mut offset = all.code().len();
+        for (i, g) in image.draws.iter().enumerate() {
+            let bytes = g31_bifrost::isa::blend::compile(
+                0,
+                ColorState {
+                    blend: plan.states[i].blend,
+                    mask: 15,
+                },
+                false,
+                mode != SampleMode::Single,
+            )
+            .unwrap();
+            assert_eq!(word(g, 584), 0);
+            assert_eq!(u64::from(word(g, 588)), BASE.code + offset as u64);
+            assert_eq!(&plan.code[offset..offset + bytes.len()], bytes.as_slice());
+            assert_eq!(word(g, 544) & (1 << 18) != 0, mode != SampleMode::Single);
+            offset += bytes.len();
+        }
+        assert_eq!(offset, plan.code.len());
+        // A PC that points at another valid but different mode is still invalid.
+        let other = word(&image.draws[0], 588);
+        image.draws[1][588..592].copy_from_slice(&other.to_le_bytes());
+        assert!(!valid(&plan, &image, maps(mode)));
+    }
+}
+
+#[test]
+fn inactive_high_exports_do_not_require_a_second_advanced_target() {
+    use crate::Advanced;
+    let v=compile_shader(Shader::Vertex,
+        "#version 320 es\nlayout(location=0)in vec2 position;void main(){gl_Position=vec4(position,0.,1.);}").unwrap();
+    let f=compile_shader(Shader::Fragment,
+        "#version 320 es\nprecision highp float;layout(blend_support_screen)out;layout(location=0)out vec4 a;layout(location=7)out vec4 b;void main(){a=vec4(0.25);b=vec4(0.5);}").unwrap();
+    let program = link(&v, &f).unwrap();
+    let draws = [draw(&program)];
+    let mode = SampleMode::Layered4;
+    let mappings = maps(mode);
+    let mut frame = Frame {
+        extent: INPUT.size,
+        slots: [None; 8],
+        count: 8,
+    };
+    frame.slots[0] = Some(Plane {
+        mapping: mappings[4],
+        offset: 0,
+        stride: 256,
+        bgra: false,
+        opaque: true,
+        clear: INPUT.clear,
+    });
+    let route = frame.routes(
+        program.output_mask(),
+        [15; 8],
+        [BlendMode::Advanced(Advanced::Screen); 8],
+    );
+    let batch = Batch {
+        frame,
+        routes: vec![route],
+        extra: vec![],
+    };
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mrt = Some(&batch);
+    plan.mode = mode;
+    plan.link_blends().unwrap();
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    assert!(valid(&plan, &image, mappings));
+    // XR24/XB24 preserve the one in the tile's destination alpha even
+    // when the user selected all four channels. Leave source alpha intact.
+    assert_eq!(word(&image.fragment, 240) >> 24, 255);
+    let bytes = g31_bifrost::isa::blend::compile(
+        0,
+        ColorState {
+            blend: BlendMode::Advanced(Advanced::Screen),
+            mask: 7,
+        },
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan.code[program.code().len()..], bytes);
+    assert_eq!(word(&image.draws[0], 576) & (1 << 8), 0);
+    assert!(program.blend_return(0) > program.fragment_entry());
+    assert_eq!(
+        u64::from(word(&image.draws[0], 584)),
+        BASE.code + program.blend_return(0) as u64
+    );
+    assert_eq!(ptr(&image.draws[0], 584 + 16 * 7), 3);
+    image.draws[0][584..588].fill(0);
     assert!(!valid(&plan, &image, mappings));
 }
 

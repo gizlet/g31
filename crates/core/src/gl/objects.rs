@@ -651,6 +651,19 @@ impl Binding {
         lock(&bin.values).sampler = value;
         Ok(())
     }
+    /// Blend declarations belong to the installed executable. A failed
+    /// relink and later changes to shader objects must not affect old draws.
+    pub(super) fn validate_blend(&self) -> Result<()> {
+        if self.client == Client::Es
+            && let Some(mode) = self.raster.advanced_blend(self.frames.selected_slots())?
+        {
+            let (_, installed) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+            if !installed.graphics()?.program.supports_blend(mode) {
+                return Err(INVALID_OPERATION);
+            }
+        }
+        Ok(())
+    }
     pub fn record(&self) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;

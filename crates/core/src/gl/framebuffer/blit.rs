@@ -9,6 +9,7 @@ use transfer::{Copy, LOST};
 const COLOR: u32 = 0x4000;
 const Z: u32 = 0x100;
 const S: u32 = 0x400;
+const RGB8: u32 = 0x8051;
 
 #[derive(Clone, Copy, Debug)]
 struct Info {
@@ -18,6 +19,18 @@ struct Info {
     depth: u32,
     stencil: bool,
     top_down: bool,
+}
+
+impl Info {
+    // Shared attachments can be redefined without changing dimensions.
+    // Retain the selected image's logical channel count as well.
+    fn check_color(self, opaque: bool) -> Result<()> {
+        let actual = if opaque { RGB8 } else { RGBA8 };
+        if self.color != actual {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        Ok(())
+    }
 }
 
 enum Side<'a> {
@@ -104,11 +117,7 @@ impl<'a> Side<'a> {
             Self::Default { color, depth } => Ok(Info {
                 size: color.size,
                 samples: 0,
-                color: if color.format.to_le_bytes()[0] == b'X' {
-                    0x8051
-                } else {
-                    RGBA8
-                },
+                color: if color.opaque() { RGB8 } else { RGBA8 },
                 depth: if depth.is_some() { D24S8 } else { 0 },
                 stencil: depth.is_some(),
                 top_down: true,
@@ -147,6 +156,8 @@ impl<'a> Side<'a> {
             // D24S8 uses little-endian Z24 in RGB and stencil in A. The
             // pass restore already uses this lossless raw-byte view.
             p.format = u32::from_le_bytes(*b"AB24");
+        } else {
+            info.check_color(p.opaque())?;
         }
         Ok(p)
     }
@@ -201,6 +212,7 @@ fn validate(client: Client, r: Request, src: Info, dst: Info) -> Result<(bool, u
 struct Selection {
     src: Info,
     dst: Info,
+    formats: [u32; 8],
     slots: u8,
     zs: u8,
     region: Region,
@@ -234,7 +246,8 @@ fn select(
     }
     // Validate every draw location before allocating storage or issuing
     // any work. A late format or alias error cannot write an earlier slot.
-    for slot in 0..8 {
+    let mut formats = [0; 8];
+    for (slot, format) in formats.iter_mut().enumerate() {
         if slots & (1 << slot) == 0 {
             continue;
         }
@@ -243,6 +256,7 @@ fn select(
             return Err(INVALID_FRAMEBUFFER);
         }
         validate(c.client, request, src, info)?;
+        *format = info.color;
         if c.client == Client::Es && source.same_image(destination, Some(slot)) {
             return Err(INVALID_OPERATION);
         }
@@ -267,6 +281,7 @@ fn select(
     Ok(Some(Selection {
         src,
         dst,
+        formats,
         slots,
         zs,
         region,
@@ -278,6 +293,7 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
     let Some(Selection {
         src,
         dst,
+        formats,
         slots,
         zs,
         region,
@@ -297,11 +313,11 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
         targets
             .try_reserve_exact(enabled.count_ones() as usize)
             .map_err(|_| OUT_OF_MEMORY)?;
-        for index in 0..8 {
+        for (index, color) in formats.into_iter().enumerate() {
             if enabled & (1 << index) == 0 {
                 continue;
             }
-            let b = destination.plane(d, depth, Some(index), dst)?;
+            let b = destination.plane(d, depth, Some(index), Info { color, ..dst })?;
             if a.buffer.handle() == b.buffer.handle() && c.client == Client::Es {
                 return Err(INVALID_OPERATION);
             }
@@ -490,6 +506,34 @@ mod tests {
         assert!(validate(Client::Desktop, huge, image(4), image(0)).is_ok());
     }
     #[test]
+    fn xrgb_and_rgba_blits_recheck_each_selected_alpha_layout() {
+        let request = Request {
+            mask: COLOR,
+            ..operation()
+        };
+        let rgba = image(0);
+        for top_down in [false, true] {
+            let rgb = Info {
+                color: RGB8,
+                top_down,
+                ..rgba
+            };
+            for client in [Client::Desktop, Client::Es] {
+                // Conversion between a single-sample RGB window or imported
+                // image and an RGBA attachment is valid in both directions.
+                assert_eq!(validate(client, request, rgb, rgba), Ok((true, 0)));
+                assert_eq!(validate(client, request, rgba, rgb), Ok((true, 0)));
+            }
+            let region = Region::clip(request, rgb.size, rgba.size, top_down, false, None).unwrap();
+            assert_eq!(region.uv[0][1], if top_down { 1. } else { 0. });
+            assert_eq!(region.uv[3][1], if top_down { 0. } else { 1. });
+            rgb.check_color(true).unwrap();
+            rgba.check_color(false).unwrap();
+            assert_eq!(rgb.check_color(false), Err(INVALID_FRAMEBUFFER));
+            assert_eq!(rgba.check_color(true), Err(INVALID_FRAMEBUFFER));
+        }
+    }
+    #[test]
     fn packed_depth_and_stencil_have_independent_write_masks() {
         let request = operation();
         let evaluate = |mask, src, dst| validate(Client::Es, Request { mask, ..request }, src, dst);
@@ -570,9 +614,11 @@ mod tests {
             };
             let both = selection();
             assert_eq!((both.slots, both.zs), (0b101, 15));
+            assert_eq!(both.formats, [RGBA8, 0, RGBA8, 0, 0, 0, 0, 0]);
             routing::read(0);
             let zs = selection();
             assert_eq!((zs.slots, zs.zs), (0, 15));
+            assert_eq!(zs.formats, [0; 8]);
             // Remove all colors: use the depth/stencil attachment's
             // dimensions, without looking up or resolving color zero.
             routing::draw(0);

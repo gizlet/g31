@@ -119,6 +119,15 @@ pub(in crate::triangle) fn validate(
             a.validate()
                 .map_err(|_| invalid("invalid blend constant"))?;
         }
+        // ES 3.2 §15.1.5.3: only draw buffer zero can receive an
+        // advanced blend. A linked shader may still declare other outputs.
+        if let crate::BlendMode::Advanced(mode) = color.blend
+            && (slot != 0 || active != 1 || !program.supports_blend(mode))
+        {
+            return Err(invalid(
+                "advanced blending requires one active target and a matching shader qualifier",
+            ));
+        }
         if color.blend.uses_src1() && (slot != 0 || active & !1 != 0 || !program.dual_source()) {
             return Err(invalid(
                 "secondary blend input requires one dual-source output at slot zero",

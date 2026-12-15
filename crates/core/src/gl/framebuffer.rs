@@ -130,6 +130,9 @@ impl Plane {
         }
         Ok(plane)
     }
+    pub fn opaque(&self) -> bool {
+        matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
+    }
     pub fn bgra(&self) -> bool {
         self.format.to_le_bytes()[1] == b'R'
     }
@@ -641,7 +644,7 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             offset: u64::from(plane.offset),
             top_down: false,
             bgra: plane.bgra(),
-            opaque: plane.format.to_le_bytes()[0] == b'X',
+            opaque: plane.opaque(),
         };
         // Keep the same plane pinned across every transfer. Offscreen
         // rendering writes the lower-left row first.

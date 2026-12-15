@@ -14,6 +14,7 @@ pub(in crate::triangle) struct Plane {
     pub offset: u32,
     pub stride: u32,
     pub bgra: bool,
+    pub opaque: bool,
     pub clear: [u8; 4],
 }
 #[derive(Clone, Copy)]
@@ -31,6 +32,13 @@ pub(in crate::triangle) struct Batch<'a> {
 }
 
 impl Plane {
+    pub(super) fn clear_color(self) -> [u8; 4] {
+        let mut color = self.clear;
+        if self.opaque {
+            color[3] = 255;
+        }
+        color
+    }
     fn span(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
         let bytes = u64::from(footprint(size, self.stride)?) * u64::from(mode.color_planes());
         if !self.offset.is_multiple_of(64) || u64::from(self.offset) + bytes > self.mapping.size {
@@ -51,9 +59,9 @@ impl Plane {
                 layout: Layout::Linear { pitch: self.stride },
             },
             clear: if self.bgra {
-                Color::Bgra8(self.clear)
+                Color::Bgra8(self.clear_color())
             } else {
-                Color::Rgba8(self.clear)
+                Color::Rgba8(self.clear_color())
             },
             resolve: false,
         })
@@ -61,6 +69,14 @@ impl Plane {
 }
 
 impl Frame {
+    pub(super) fn opaque(&self) -> u8 {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (slot, plane)| {
+                bits | (u8::from(plane.is_some_and(|p| p.opaque)) << slot)
+            })
+    }
     pub fn active(&self) -> u8 {
         self.slots
             .iter()
@@ -69,6 +85,7 @@ impl Frame {
     }
     pub fn routes(&self, writes: u8, masks: [u8; 8], blend: [BlendMode; 8]) -> Routes {
         let enabled = self.active() & writes;
+        let masks = writable(masks, self.opaque());
         std::array::from_fn(|i| {
             (enabled & (1 << i) != 0 && masks[i] != 0).then_some(ColorState {
                 blend: blend[i],

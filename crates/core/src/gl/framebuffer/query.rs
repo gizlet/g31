@@ -54,12 +54,7 @@ fn bits(format: u32) -> Result<[u32; 6]> {
 impl Renderbuffer {
     pub(super) fn image_format(&self) -> u32 {
         // XR24/XB24 use four bytes of storage but have no alpha channel.
-        if self.format == RGBA8
-            && self
-                .plane
-                .as_ref()
-                .is_some_and(|p| p.format.to_le_bytes()[0] == b'X')
-        {
+        if self.format == RGBA8 && self.plane.as_ref().is_some_and(Plane::opaque) {
             RGB8
         } else {
             self.format

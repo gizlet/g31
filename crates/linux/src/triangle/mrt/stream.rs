@@ -7,6 +7,7 @@ use frame::Plane;
 #[derive(Clone, Copy)]
 struct Budget {
     active: u8,
+    opaque: u8,
     depth: bool,
     first: usize,
     next: usize,
@@ -29,6 +30,7 @@ impl Budget {
         if masks.iter().any(|m| *m > 15) {
             return Err(invalid("invalid indexed color mask"));
         }
+        let masks = writable(masks, self.opaque);
         match op {
             MrtOp::Draw { draw, blend, .. } => {
                 let active = self.active & written(masks);
@@ -51,11 +53,18 @@ impl Budget {
         self,
         mut ops: &[MrtOp<'_>],
         inputs: &[&F],
+        mut barriers: &[usize],
         mut wait: impl FnMut(&F) -> io::Result<()>,
         mut send: impl FnMut(&[MrtOp<'_>], bool, usize, &[&F]) -> io::Result<F>,
     ) -> io::Result<F> {
         // The first send can already publish snapshot copies and write
         // all attachments. Reject an invalid tail before any such work.
+        let total = ops.len();
+        if barriers.last().is_some_and(|&end| end > total)
+            || barriers.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(invalid("invalid MRT blend barrier order or range"));
+        }
         for op in ops {
             self.draws(op)?;
         }
@@ -68,7 +77,11 @@ impl Budget {
             };
             let mut end = 0;
             let mut code = blends::CodeBudget::default();
-            for op in ops {
+            // Barrier positions count API operations, never the internal
+            // load geometry or triangles synthesized for partial clears.
+            let position = total - ops.len();
+            let limit = barriers.first().copied().unwrap_or(total) - position;
+            for op in &ops[..limit] {
                 let cost = self.draws(op)?;
                 if draws + cost > MAX_BATCH_DRAWS {
                     break;
@@ -76,7 +89,12 @@ impl Budget {
                 if let MrtOp::Draw { draw, blend, masks } = op
                     && !code.admit(
                         draw,
-                        blends::indexed(draw.draw.program, self.active, *masks, blend),
+                        blends::indexed(
+                            draw.draw.program,
+                            self.active,
+                            writable(*masks, self.opaque),
+                            blend,
+                        ),
                         self.mode,
                     )?
                 {
@@ -89,8 +107,11 @@ impl Budget {
                     break;
                 }
             }
-            if end == 0 && !ops.is_empty() {
+            if end == 0 && limit != 0 {
                 return Err(invalid("insufficient MRT batch space"));
+            }
+            if end == limit && !barriers.is_empty() {
+                barriers = &barriers[1..];
             }
             let (batch, tail) = ops.split_at(end);
             let ready = if let Some(previous) = &prior {
@@ -175,6 +196,7 @@ impl<'a> Pass<'a> {
             let Some(MrtColor {
                 target,
                 offset,
+                opaque,
                 load,
             }) = slot
             else {
@@ -216,6 +238,7 @@ impl<'a> Pass<'a> {
                 offset,
                 stride: target.stride,
                 bgra: target.bgra,
+                opaque,
                 clear,
             });
         }
@@ -238,6 +261,7 @@ impl<'a> Pass<'a> {
         let active = frame.active();
         let budget = Budget {
             active,
+            opaque: frame.opaque(),
             mode,
             depth: depth.is_some(),
             first: 2 * seeds,
@@ -298,10 +322,31 @@ impl Device {
         samples: u32,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_mrt_ordered(colors, ops, depth, restore, samples, inputs, &[])
+    }
+
+    /// Separate dependent blends at strictly increasing operation indices.
+    /// Zero seals the initial load and clear. A trailing position equal to
+    /// ops.len() uses the existing final fence and emits no empty tail.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Same MRT contract with explicit blend barriers"
+    )]
+    pub fn render_pass_streamed_mrt_ordered(
+        &self,
+        colors: &[Option<MrtColor<'_>>],
+        ops: &[MrtOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        samples: u32,
+        inputs: &[&Fence],
+        barriers: &[usize],
+    ) -> io::Result<Fence> {
         let pass = Pass::new(self, colors, depth, restore, samples, ops)?;
         pass.budget.run(
             ops,
             inputs,
+            barriers,
             |f| f.wait(Duration::from_secs(5)),
             |ops, continued, count, deps| {
                 pass.submit(
@@ -352,6 +397,7 @@ mod tests {
         assert_eq!(p.output_mask(), 255);
         let budget = Budget {
             active: 255,
+            opaque: 0,
             mode: SampleMode::Layered4,
             depth: true,
             first: 0,
@@ -391,6 +437,7 @@ mod tests {
                 .run(
                     ops,
                     &[] as &[&usize],
+                    &[],
                     |_| Ok(()),
                     |batch, keep, draws, _| {
                         assert_eq!(draws, batch.len() + if keep { 72 } else { 0 });
@@ -411,9 +458,183 @@ mod tests {
     }
 
     #[test]
+    fn blend_boundaries_preserve_each_sample_and_depth_across_capacity_splits() {
+        use std::cell::Cell;
+        let p = g31_compiler::graphics::clear_target(0).unwrap();
+        let ops = vec![operation(&p); 2100];
+        let budget = Budget {
+            active: 1,
+            opaque: 0,
+            depth: true,
+            mode: SampleMode::Layered4,
+            first: 0,
+            next: 16,
+        };
+        let trace = |n: usize, barriers: &[usize]| {
+            let completed = Cell::new(0usize);
+            let mut processed = 0;
+            let mut lengths = Vec::new();
+            let final_id = budget
+                .run(
+                    &ops[..n],
+                    &[&42usize],
+                    barriers,
+                    |id| {
+                        assert_eq!(*id, completed.get() + 1);
+                        completed.set(*id);
+                        Ok(())
+                    },
+                    |batch, restore, draws, deps| {
+                        assert_eq!(completed.get(), lengths.len());
+                        assert_eq!(restore, !lengths.is_empty());
+                        assert_eq!(deps, [&if restore { completed.get() } else { 42 }]);
+                        assert_eq!(draws, batch.len() + if restore { 16 } else { 0 });
+                        assert!(draws <= MAX_BATCH_DRAWS);
+                        assert!(std::ptr::eq(
+                            batch,
+                            &ops[processed..processed + batch.len()]
+                        ));
+                        processed += batch.len();
+                        lengths.push(batch.len());
+                        Ok(lengths.len())
+                    },
+                )
+                .unwrap();
+            assert_eq!(processed, n);
+            assert_eq!(final_id, lengths.len());
+            assert_eq!(completed.get() + 1, final_id);
+            lengths
+        };
+        assert_eq!(trace(0, &[]), [0]);
+        assert_eq!(trace(0, &[0]), [0]);
+        assert_eq!(trace(3, &[0, 1, 2, 3]), [0, 1, 1, 1]);
+        assert_eq!(trace(1024, &[1024]), [1024]);
+        assert_eq!(trace(1025, &[1024, 1025]), [1024, 1]);
+        assert_eq!(trace(2100, &[1023, 1025, 2035]), [1023, 2, 1008, 2, 65]);
+        assert_eq!(
+            trace(2100, &[0, 1007, 1008, 2015, 2100]),
+            [0, 1007, 1, 1007, 85]
+        );
+        let clear = MrtOp::Clear {
+            clear: RectClear {
+                depth: Some(0.25),
+                ..Default::default()
+            },
+            masks: [1; 8],
+        };
+        let mut seen = Vec::new();
+        budget
+            .run(
+                &[clear, ops[0], clear],
+                &[] as &[&usize],
+                &[1, 2],
+                |_| Ok(()),
+                |_, _, draws, _| {
+                    seen.push(draws);
+                    Ok(seen.len())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, [2, 17, 18]);
+    }
+
+    #[test]
+    fn malformed_blend_barriers_and_failed_prior_fences_never_publish_extra_batches() {
+        let budget = Budget {
+            active: 1,
+            opaque: 0,
+            depth: false,
+            mode: SampleMode::Single,
+            first: 0,
+            next: 2,
+        };
+        let p = g31_compiler::graphics::clear_target(0).unwrap();
+        let ops = [operation(&p); 3];
+        for barriers in [&[0, 0][..], &[2, 1], &[1, 2, 2], &[4], &[2, usize::MAX]] {
+            let result = budget.run(
+                &ops,
+                &[] as &[&u32],
+                barriers,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let mut calls = 0;
+        let result = budget.run(
+            &ops,
+            &[] as &[&u32],
+            &[0, 2],
+            |_| Err(io::ErrorKind::TimedOut.into()),
+            |batch, continued, _, _| {
+                assert!(batch.is_empty() && !continued);
+                calls += 1;
+                Ok(calls)
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn unsupported_equation_after_a_barrier_prevents_the_initial_clear() {
+        let p = g31_compiler::graphics::clear_target(0).unwrap();
+        let mut ops = vec![operation(&p); MAX_BATCH_DRAWS + 2];
+        let bad = [BlendMode::Advanced(crate::Advanced::Multiply); 8];
+        let MrtOp::Draw { blend, .. } = ops.last_mut().unwrap() else {
+            unreachable!()
+        };
+        *blend = &bad;
+        let budget = Budget {
+            active: 1,
+            opaque: 0,
+            depth: true,
+            mode: SampleMode::Layered4,
+            first: 0,
+            next: 16,
+        };
+        let result = budget.run(
+            &ops,
+            &[] as &[&u32],
+            &[0, 1, 1024],
+            |_| unreachable!(),
+            |_, _, _, _| panic!("invalid tail submitted work"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn opaque_alpha_only_clears_do_not_consume_draw_slots_or_duplicate_zs() {
+        let budget = Budget {
+            active: 3,
+            opaque: 1,
+            depth: true,
+            mode: SampleMode::Layered4,
+            first: 0,
+            next: 24,
+        };
+        let cost = |first, second, depth| {
+            budget
+                .draws(&MrtOp::Clear {
+                    clear: RectClear {
+                        depth,
+                        ..Default::default()
+                    },
+                    masks: [first, second, 0, 0, 0, 0, 0, 0],
+                })
+                .unwrap()
+        };
+        assert_eq!(cost(8, 0, None), 0);
+        assert_eq!(cost(8, 0, Some(0.25)), 2);
+        assert_eq!(cost(8, 8, Some(0.25)), 2);
+        assert_eq!(cost(9, 8, Some(0.25)), 4);
+    }
+
+    #[test]
     fn invalid_tail_never_publishes_a_prefix_or_starts_a_restore() {
         let budget = Budget {
             active: 255,
+            opaque: 0,
             mode: SampleMode::Layered4,
             depth: true,
             first: 0,
@@ -456,6 +677,7 @@ mod tests {
                 let result = Budget { first, ..budget }.run(
                     &ops,
                     &[&123u32],
+                    &[],
                     |_| panic!("unexpected wait"),
                     |_, _, _, _| panic!("prefix accepted before tail validation"),
                 );
@@ -468,6 +690,7 @@ mod tests {
     fn continuations_fit_all_nine_four_sample_restores_and_whole_masked_clears() {
         let budget = Budget {
             active: 255,
+            opaque: 0,
             mode: SampleMode::Layered4,
             depth: true,
             first: 0,
@@ -492,6 +715,7 @@ mod tests {
             .run(
                 &ops,
                 &[&99],
+                &[],
                 |f| {
                     waited.push(*f);
                     Ok(())
@@ -541,6 +765,7 @@ mod tests {
         let failed = budget.run(
             &ops,
             &[] as &[&usize],
+            &[],
             |_| Err(io::ErrorKind::TimedOut.into()),
             |_, _, _, _| {
                 calls += 1;

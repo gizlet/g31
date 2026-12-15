@@ -46,14 +46,23 @@ fn push<T>(queue: &mut Vec<T>, value: T) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Draw,
+    Clear,
+    Barrier,
+}
+
 impl Inputs {
     pub(super) fn operation_count(&self) -> usize {
         // A clear occupies one RenderOp but generates two GPU triangles.
         self.budget.triangles - self.clears.len()
     }
 
-    fn projected(&self, n: usize, streams: usize, clear: bool, scratch: usize) -> Result<Usage> {
+    fn projected(&self, n: usize, streams: usize, entry: Entry, scratch: usize) -> Result<Usage> {
         self.budget.check_count(n)?;
+        let draw = entry == Entry::Draw;
+        let clear = entry == Entry::Clear;
         let next = Usage {
             triangles: self.budget.triangles + n,
             streams: self
@@ -64,8 +73,10 @@ impl Inputs {
         };
         let ops = next.triangles - self.clears.len() - usize::from(clear);
         let deferred = ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
-            + (self.pending.len() + usize::from(!clear)) * size_of::<Option<Prepared>>();
-        let arrays = queue_space(&self.pending, !clear) + queue_space(&self.clears, clear);
+            + (self.pending.len() + usize::from(draw)) * size_of::<Option<Prepared>>();
+        let arrays = queue_space(&self.pending, draw)
+            + queue_space(&self.clears, clear)
+            + queue_space(&self.barriers, entry == Entry::Barrier);
         // The index scratch space has gone away by the time flush builds
         // its RenderOps. Neither can coexist with another GL call here.
         let overhead = arrays + deferred.max(scratch);
@@ -84,7 +95,7 @@ impl Inputs {
             + 4 * usize::from(state.program.color_attribute().is_some());
         let streams = allocation(&state.values) + n * 3 * lanes * size_of::<f32>();
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
-        self.projected(n, streams, false, scratch).map(|_| ())
+        self.projected(n, streams, Entry::Draw, scratch).map(|_| ())
     }
 
     pub(super) fn push_packet(&mut self, packet: Packet) -> Result<()> {
@@ -94,7 +105,7 @@ impl Inputs {
             + packet.position_w.as_ref().map_or(0, allocation)
             + packet.uv.as_ref().map_or(0, allocation)
             + packet.colors.as_ref().map_or(0, allocation);
-        let next = self.projected(packet.vertices.len(), streams, false, 0)?;
+        let next = self.projected(packet.vertices.len(), streams, Entry::Draw, 0)?;
         push(&mut self.pending, packet)?;
         self.budget = next;
         Ok(())
@@ -106,10 +117,21 @@ impl Inputs {
         mask: u32,
         color: [u8; 4],
     ) -> Result<()> {
-        let next = self.projected(2, 0, true, 0)?;
+        let next = self.projected(2, 0, Entry::Clear, 0)?;
         push(&mut self.clears, (self.pending.len(), state, mask, color))?;
         self.budget = next;
         Ok(())
+    }
+
+    pub(super) fn push_barrier(&mut self) -> Result<()> {
+        // The load clear is op zero. A masked clear occupies one position
+        // even though the Linux pass may expand it to several triangles.
+        let position = self.operation_count();
+        if self.barriers.last() == Some(&position) {
+            return Ok(());
+        }
+        self.projected(0, 0, Entry::Barrier, 0)?;
+        push(&mut self.barriers, position)
     }
 
     pub(super) fn discard_packets(&mut self) {
@@ -122,6 +144,7 @@ impl Inputs {
         }
         discard(&mut self.pending);
         discard(&mut self.clears);
+        discard(&mut self.barriers);
         self.budget = Usage::default();
     }
 }

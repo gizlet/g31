@@ -43,12 +43,16 @@ fn attachment(p: &Plane) -> ColorAttachment<'_> {
         bgra: p.bgra(),
     }
 }
-fn view_format(p: &Plane) -> u32 {
-    if matches!(p.format, 0x88f0 | 0x81a6) {
-        u32::from_le_bytes(*b"AB24")
-    } else {
-        p.format
-    }
+// An opaque plane must sample with the RGB1/BGR1 component order, even
+// when it shares a blit with destinations that have a real alpha channel.
+// Copying into private RGBA storage changes only the physical byte order.
+fn view_format(bgra: bool, opaque: bool) -> u32 {
+    u32::from_le_bytes(match (bgra, opaque) {
+        (false, false) => *b"AB24",
+        (false, true) => *b"XB24",
+        (true, false) => *b"AR24",
+        (true, true) => *b"XR24",
+    })
 }
 fn program(count: usize) -> Result<&'static Program> {
     static PROGRAMS: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
@@ -86,6 +90,18 @@ enum Route {
     Resolve,
     Copy,
     Draw,
+}
+impl Route {
+    fn for_views(self, src_opaque: bool, dst_opaque: bool, count: usize) -> Self {
+        // The direct four-plane jobs describe channel order only. A
+        // shader supplies source alpha one and honors each destination's
+        // alpha presence independently, including a single XRGB output.
+        if src_opaque || dst_opaque || count > 1 {
+            Self::Draw
+        } else {
+            self
+        }
+    }
 }
 fn route(
     region: Region,
@@ -169,7 +185,7 @@ impl Copy {
         {
             return Err(INVALID_OPERATION);
         }
-        let mut route = route(
+        let route = route(
             region,
             src.size,
             dst.size,
@@ -177,12 +193,8 @@ impl Copy {
             dst.samples,
             depth,
             channels,
-        );
-        // A broadcast reduction needs one private resolved image, shared
-        // by every destination. Avoid reducing the source once per slot.
-        if targets.len() > 1 {
-            route = Route::Draw;
-        }
+        )
+        .for_views(src.opaque(), dst.opaque(), targets.len());
         if route == Route::Draw {
             program(targets.len())?;
         }
@@ -228,9 +240,7 @@ impl Copy {
             })?;
             // ColorLoad transfers bytes in canonical RGBA order. Preserve
             // the original X channel rule when sampling an alias snapshot.
-            if src.format.to_le_bytes()[0] == b'X' {
-                temp.format = u32::from_le_bytes(*b"XB24");
-            }
+            temp.format = view_format(false, src.opaque());
             src = temp;
         }
         let mut textures = Vec::new();
@@ -252,7 +262,7 @@ impl Copy {
                         offset,
                         src.size,
                         src.stride,
-                        view_format(&src),
+                        view_format(src.bgra(), src.opaque()),
                         sampler,
                     )
                     .map_err(error)?;
@@ -321,6 +331,7 @@ impl Copy {
             *slot = Some(MrtColor {
                 target: attachment(image),
                 offset: image.offset.into(),
+                opaque: image.opaque(),
                 load,
             });
         }
@@ -422,6 +433,40 @@ mod tests {
             route(full(), [64, 48], [32, 24], 4, 0, false, 15),
             Route::Draw
         );
+    }
+    #[test]
+    fn xrgb_views_and_broadcasts_require_typed_color_conversions() {
+        for (bgra, opaque, direct, snapshot) in [
+            (true, true, b"XR24", b"XB24"),
+            (false, true, b"XB24", b"XB24"),
+            (true, false, b"AR24", b"AB24"),
+            (false, false, b"AB24", b"AB24"),
+        ] {
+            // The destination's format cannot change the source sampler.
+            // A snapshot lives in canonical RGBA channel order.
+            assert_eq!(&view_format(bgra, opaque).to_le_bytes(), direct);
+            assert_eq!(&view_format(false, opaque).to_le_bytes(), snapshot);
+            for to in [0, 4] {
+                let simple = route(full(), [32, 24], [32, 24], 0, to, false, 15);
+                let ms = route(full(), [32, 24], [32, 24], 4, to, false, 15);
+                for dst_opaque in [false, true] {
+                    assert_eq!(simple.for_views(opaque, dst_opaque, 1), Route::Draw);
+                    assert_eq!(
+                        ms.for_views(opaque, dst_opaque, 1),
+                        if opaque || dst_opaque {
+                            Route::Draw
+                        } else if to == 0 {
+                            Route::Resolve
+                        } else {
+                            Route::Copy
+                        }
+                    );
+                    for count in [2, 8] {
+                        assert_eq!(ms.for_views(opaque, dst_opaque, count), Route::Draw);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn broadcast_shader_exports_the_one_sample_to_every_compacted_slot() {

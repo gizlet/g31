@@ -101,6 +101,13 @@ impl Bindings {
                 .is_ok_and(|f| f.read_attachment().is_some())
         }
     }
+    pub(in crate::gl) fn selected_slots(&self) -> u8 {
+        if self.draw == 0 {
+            u8::from(self.default_draw != Some(NONE))
+        } else {
+            self.frame(DRAW).map_or(0, |f| f.routes.active)
+        }
+    }
     pub(in crate::gl) fn draw_slots(&self) -> u8 {
         if self.draw == 0 {
             u8::from(self.default_draw != Some(NONE))

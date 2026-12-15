@@ -165,7 +165,7 @@ impl Pass<'_> {
             .flatten()
             .next()
             .ok_or(invalid("no MRT color"))?
-            .clear;
+            .clear_color();
         let mut uniforms = Vec::new();
         uniforms
             .try_reserve_exact(ops.len())
@@ -202,6 +202,7 @@ impl Pass<'_> {
                     routes.push(frame.routes(item.draw.program.output_mask(), *masks, **blend));
                 }
                 MrtOp::Clear { clear, masks } => {
+                    let masks = writable(*masks, frame.opaque());
                     let mut patch = *clear;
                     let mut emitted = false;
                     for (slot, mask) in masks.iter().copied().enumerate() {
@@ -218,7 +219,7 @@ impl Pass<'_> {
                             None,
                             patch.state(self.depth.is_some())?,
                         ));
-                        routes.extend([frame.routes(shader.output_mask(), *masks, REPLACE); 2]);
+                        routes.extend([frame.routes(shader.output_mask(), masks, REPLACE); 2]);
                         // A clear affects depth/stencil once, irrespective of
                         // how many outputs need a color-mask equation.
                         patch.depth = None;

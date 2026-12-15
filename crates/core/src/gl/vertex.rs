@@ -168,6 +168,7 @@ pub(super) struct Inputs {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
+    barriers: Vec<usize>,
 }
 struct Packet {
     // A materialized blend equation can carry four full float constants.
@@ -459,7 +460,7 @@ fn admit(c: &Binding, n: usize) -> Result<()> {
         return Err(INVALID_OPERATION);
     }
     c.frames.require_draw()?;
-    if c.raster.dual_blend() && c.frames.draw_slots() & !1 != 0 {
+    if c.raster.dual_blend() && c.frames.selected_slots() & !1 != 0 {
         return Err(INVALID_OPERATION);
     }
     c.inputs.budget.check_count(n)
@@ -609,6 +610,7 @@ unsafe fn draw(
             _ => return Err(INVALID_ENUM),
         };
         vao::require(c)?;
+        c.validate_blend()?;
         if triangles == 0 || instances == 0 {
             return Ok(());
         }
@@ -762,6 +764,23 @@ unsafe extern "C" fn instanced_base_elements(
     base: i32,
 ) {
     unsafe { indexed(mode, count, ty, offset, instances, base) }
+}
+
+/// A pass boundary is part of the deferred stream. Both window surfaces
+/// and user FBOs can keep recording without forcing a CPU wait here.
+extern "C" fn blend_barrier() {
+    current(|c| {
+        if c.client != Client::Es || c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if lost(c) {
+            return Err(0x507);
+        }
+        if has_work(c) {
+            c.inputs.push_barrier()?
+        }
+        Ok(())
+    })
 }
 
 pub(super) extern "C" fn begin(color: u32) {
@@ -1082,7 +1101,11 @@ fn submit_bound<'a>(
         .rposition(Option::is_some)
         .ok_or(INVALID_OPERATION)?
         + 1;
+    // The indexed pass keeps an implicit destination alpha of one for X
+    // formats even when no other draw buffer is selected.
     let multi = count > 1
+        || dst.opaque()
+        || !c.inputs.barriers.is_empty()
         || c.inputs
             .pending
             .iter()
@@ -1240,12 +1263,21 @@ fn submit_bound<'a>(
     let submitted = if multi {
         let targets = colors.each_ref().map(|p| {
             p.as_ref().map(|plane| MrtColor {
+                opaque: plane.opaque(),
                 target: target_for(plane),
                 offset: u64::from(plane.offset),
                 load,
             })
         });
-        device.render_pass_streamed_mrt(&targets[..count], &mrt, ds, restore, dst.samples, &[])
+        device.render_pass_streamed_mrt_ordered(
+            &targets[..count],
+            &mrt,
+            ds,
+            restore,
+            dst.samples,
+            &[],
+            &i.barriers,
+        )
     } else if dst.samples == 4 {
         device.render_pass_streamed_msaa4(
             target,
@@ -1287,6 +1319,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         return mapped;
     }
     match name {
+        b"glBlendBarrier" => blend_barrier as _,
         b"glGenBuffers" | b"glGenBuffersARB" => generate as _,
         b"glBindBuffer" | b"glBindBufferARB" => bind_buffer as _,
         b"glDeleteBuffers" | b"glDeleteBuffersARB" => delete as _,

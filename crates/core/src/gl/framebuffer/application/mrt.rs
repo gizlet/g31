@@ -2,6 +2,8 @@
 //! indexed blend and component state in device-less GL and ES sessions.
 use super::*;
 use g31_linux::BlendMode;
+#[path = "advanced.rs"]
+mod advanced;
 #[path = "blend.rs"]
 mod blend;
 
@@ -66,6 +68,10 @@ fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
         .unwrap()
         .0;
     let (gles, desktop) = versions.split_once(" : ").unwrap();
+    let version = if es { gles } else { desktop };
+    literal_stages(app, version, fragment)
+}
+fn literal_stages(app: &str, version: &str, fragment: &str) -> [[CString; 2]; 2] {
     let decode = |s: &str| {
         s.trim()
             .strip_prefix('"')
@@ -74,7 +80,7 @@ fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
             .unwrap()
             .replace(r"\n", "\n")
     };
-    let version = decode(if es { gles } else { desktop });
+    let version = decode(version);
     ["vertex", fragment].map(|stage| {
         let key = format!("static const char {stage}[] =");
         let body = app.split_once(&key).unwrap().1.split_once("\";").unwrap().0;

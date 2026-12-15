@@ -20,8 +20,20 @@ use std::{io, sync::OnceLock, time::Duration};
 #[derive(Clone, Copy, Debug)]
 pub struct MrtColor<'a> {
     pub target: ColorAttachment<'a>,
+    /// XR24/XB24 have no alpha channel. Seed the tile destination alpha
+    /// with one and leave it unchanged on all draws, including restores.
+    pub opaque: bool,
     pub offset: u64,
     pub load: ColorLoad<'a>,
+}
+
+fn writable(mut masks: [u8; 8], opaque: u8) -> [u8; 8] {
+    for (index, mask) in masks.iter_mut().enumerate() {
+        if opaque & (1 << index) != 0 {
+            *mask &= 7;
+        }
+    }
+    masks
 }
 
 /// Color masks and blend operations are indexed by physical target slot.
