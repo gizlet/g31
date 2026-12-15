@@ -1,0 +1,505 @@
+//! Native GEM and PRIME buffer ownership. A handle names one object in one
+//! open DRM file. PRIME can return an existing handle without adding a ref.
+use super::{Device, Render, drm, invalid, next_id, unsupported};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io,
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    ptr::NonNull,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+};
+
+const NOEXEC: u32 = 1;
+const HEAP: u32 = 2;
+const WB: u32 = 4;
+const HEAP_PAGE: u32 = 2 << 20;
+const PC_SEGMENT: u64 = 16 << 20;
+const DMA_BUF_READ: u64 = 1;
+const DMA_BUF_WRITE: u64 = 2;
+const DMA_BUF_END: u64 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryKind {
+    /// Non-executable, normally write-combined on RK3326.
+    Data,
+    /// Request native write-back memory with explicit cache maintenance.
+    Cached,
+    /// A single power-of-two block constrained by the 24-bit instruction PC.
+    Code,
+    /// VA reservation with 2 MiB on-demand backing and no CPU mapping.
+    TilerHeap,
+}
+
+impl MemoryKind {
+    fn layout(self, bytes: u32, page: u32) -> io::Result<(u32, u32)> {
+        if bytes == 0 || !page.is_power_of_two() {
+            return Err(invalid("empty buffer or invalid page size"));
+        }
+        let (align, flags) = match self {
+            Self::Data => (page, NOEXEC),
+            Self::Cached => (page, NOEXEC | WB),
+            Self::Code => {
+                let size = bytes
+                    .max(page)
+                    .checked_next_power_of_two()
+                    .filter(|size| u64::from(*size) < PC_SEGMENT)
+                    .ok_or_else(|| invalid("code BO must be smaller than a 16 MiB PC segment"))?;
+                return Ok((size, 0));
+            }
+            Self::TilerHeap => (HEAP_PAGE, NOEXEC | HEAP),
+        };
+        let size = bytes
+            .checked_next_multiple_of(align)
+            .ok_or_else(|| invalid("page aligned BO size overflow"))?;
+        Ok((size, flags))
+    }
+}
+
+fn validate_va(va: u64, size: u32, flags: u32, page: u32) -> io::Result<()> {
+    let end = va
+        .checked_add(u64::from(size))
+        .ok_or_else(|| invalid("VA overflow"))?;
+    if size == 0 || va < 32 << 20 || end > 1 << 32 || !va.is_multiple_of(u64::from(page)) {
+        return Err(invalid("outside Panfrost GPU VA range"));
+    }
+    if flags & NOEXEC == 0
+        && (!size.is_power_of_two()
+            || u64::from(size) >= PC_SEGMENT
+            || !va.is_multiple_of(u64::from(size))
+            || va / PC_SEGMENT != (end - 1) / PC_SEGMENT)
+    {
+        return Err(invalid("invalid Bifrost executable placement"));
+    }
+    if flags & HEAP != 0
+        && (!va.is_multiple_of(u64::from(HEAP_PAGE))
+            || !size.is_multiple_of(HEAP_PAGE)
+            || flags & NOEXEC == 0)
+    {
+        return Err(invalid("invalid tiler heap placement"));
+    }
+    Ok(())
+}
+
+pub(super) type Registry = Mutex<HashMap<u32, Weak<Storage>>>;
+
+#[derive(Debug, Clone)]
+pub struct Buffer(pub(super) Arc<Storage>);
+
+#[derive(Debug)]
+pub(super) struct Storage {
+    device: Arc<Render>,
+    handle: u32,
+    generation: u64,
+    size: u32,
+    va: u64,
+    flags: u32,
+    dma_buf: Option<File>,
+    map: Mutex<Option<Mapping>>,
+}
+
+fn close(fd: &File, handle: u32) {
+    let _ = drm::CLOSE.call(fd, &mut drm::Handle { handle, flags: 0 });
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        let mut table = self
+            .device
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.remove(&self.handle);
+        close(&self.device.fd, self.handle);
+    }
+}
+
+struct Allocation {
+    handle: u32,
+    size: u32,
+    flags: u32,
+    va: u64,
+    dma_buf: Option<File>,
+}
+
+impl Device {
+    pub fn allocate(&self, bytes: u32, kind: MemoryKind) -> io::Result<Buffer> {
+        if kind == MemoryKind::Cached && self.info().drm_version[1] < 6 {
+            return Err(unsupported("WB cache management needs Panfrost 1.6"));
+        }
+        let (size, flags) = kind.layout(bytes, self.0.page)?;
+        let mut arg = drm::CreateBo {
+            size,
+            flags,
+            ..Default::default()
+        };
+        let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
+        self.register(
+            &mut table,
+            Allocation {
+                handle: arg.handle,
+                size,
+                flags,
+                va: arg.offset,
+                dma_buf: None,
+            },
+        )
+    }
+
+    /// Retain our own fd reference, leaving ownership of the caller's fd intact.
+    pub fn import(&self, fd: BorrowedFd<'_>) -> io::Result<Buffer> {
+        let dma_buf = File::from(fd.try_clone_to_owned()?);
+        let size = u32::try_from(dma_buf.metadata()?.len())
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("invalid dma-buf size"))?;
+        let mut arg = drm::Prime {
+            fd: dma_buf.as_raw_fd(),
+            ..Default::default()
+        };
+        let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        drm::PRIME_IMPORT.call(&self.0.fd, &mut arg)?;
+        let handle = arg.handle;
+        if let Some(entry) = table.get(&handle) {
+            // The last strong ref might already be gone with Drop blocked
+            // behind this lock. Never close a GEM handle owned by that Drop.
+            return entry
+                .upgrade()
+                .map(Buffer)
+                .ok_or(io::ErrorKind::WouldBlock.into());
+        }
+        let mut address = drm::MapBo {
+            handle,
+            ..Default::default()
+        };
+        if let Err(e) = drm::GET_BO_OFFSET.call(&self.0.fd, &mut address) {
+            close(&self.0.fd, handle);
+            return Err(e);
+        }
+        self.register(
+            &mut table,
+            Allocation {
+                handle,
+                size,
+                flags: NOEXEC,
+                va: address.offset,
+                dma_buf: Some(dma_buf),
+            },
+        )
+    }
+
+    fn register(
+        &self,
+        table: &mut HashMap<u32, Weak<Storage>>,
+        a: Allocation,
+    ) -> io::Result<Buffer> {
+        if a.handle == 0 || table.contains_key(&a.handle) {
+            return Err(invalid("invalid GEM handle returned"));
+        }
+        let create = || {
+            let mut flags = a.flags;
+            if self.info().drm_version[1] >= 6 {
+                let mut info = drm::QueryBo {
+                    handle: a.handle,
+                    ..Default::default()
+                };
+                drm::QUERY_BO.call(&self.0.fd, &mut info)?;
+                if a.dma_buf.is_none() {
+                    if info.extra != 0
+                        || (info.flags & (HEAP | NOEXEC)) != (a.flags & (HEAP | NOEXEC))
+                        || (a.flags & WB != 0 && info.flags & WB == 0)
+                    {
+                        return Err(invalid("unexpected effective Panfrost BO flags"));
+                    }
+                    flags = info.flags;
+                }
+            }
+            validate_va(a.va, a.size, flags, self.0.page)?;
+            Ok((next_id()?, flags))
+        };
+        let (generation, flags) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
+        let storage = Arc::new(Storage {
+            device: self.0.clone(),
+            handle: a.handle,
+            generation,
+            size: a.size,
+            flags,
+            va: a.va,
+            dma_buf: a.dma_buf,
+            map: Mutex::new(None),
+        });
+        table.insert(a.handle, Arc::downgrade(&storage));
+        Ok(Buffer(storage))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Mapping {
+    ptr: NonNull<u8>,
+    size: usize,
+}
+
+// SAFETY: This is an owned, shared OS mapping, only accessed under Storage.map.
+// No references into the mapping escape the lock.
+unsafe impl Send for Mapping {}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: Mapping::new owns this mapping exactly once.
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.size);
+        }
+    }
+}
+
+impl Mapping {
+    fn new(storage: &Storage) -> io::Result<Self> {
+        let (file, offset) = if let Some(dma) = &storage.dma_buf {
+            (dma, 0)
+        } else {
+            let mut map = drm::MapBo {
+                handle: storage.handle,
+                ..Default::default()
+            };
+            drm::MMAP_BO.call(&storage.device.fd, &mut map)?;
+            (
+                &storage.device.fd,
+                map.offset
+                    .try_into()
+                    .map_err(|_| invalid("invalid mmap offset"))?,
+            )
+        };
+        let size = storage.size as usize;
+        // SAFETY: No fixed address, nonempty length, owned fd. Check MAP_FAILED
+        // and reject zero to preserve Rust's pointer validity requirement.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let Some(ptr) = NonNull::new(raw.cast::<u8>()) else {
+            // SAFETY: mmap returned success at address zero.
+            unsafe {
+                libc::munmap(raw, size);
+            }
+            return Err(io::Error::other("zero-address mapping"));
+        };
+        Ok(Self { ptr, size })
+    }
+}
+
+impl Buffer {
+    pub fn handle(&self) -> u32 {
+        self.0.handle
+    }
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+    pub fn file_id(&self) -> u64 {
+        self.0.device.id
+    }
+    pub fn gpu_va(&self) -> u64 {
+        self.0.va
+    }
+    pub fn size(&self) -> u64 {
+        self.0.size.into()
+    }
+    pub fn is_heap(&self) -> bool {
+        self.0.flags & HEAP != 0
+    }
+    pub fn is_imported(&self) -> bool {
+        self.0.dma_buf.is_some()
+    }
+    pub fn is_write_back(&self) -> bool {
+        self.0.flags & WB != 0 && !self.is_heap()
+    }
+
+    pub fn export(&self) -> io::Result<OwnedFd> {
+        if self.is_heap() {
+            return Err(invalid("tiler heaps cannot be exported"));
+        }
+        let mut req = drm::Prime {
+            handle: self.handle(),
+            fd: -1,
+            flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+        };
+        drm::PRIME_EXPORT.call(&self.0.device.fd, &mut req)?;
+        if req.fd < 0 {
+            return Err(io::Error::other("DRM PRIME failed to return an fd"));
+        }
+        // SAFETY: PRIME_HANDLE_TO_FD transferred a new fd on success.
+        Ok(unsafe { OwnedFd::from_raw_fd(req.fd) })
+    }
+
+    pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, Option<Mapping>>> {
+        self.0
+            .map
+            .lock()
+            .map_err(|_| io::Error::other("buffer map poisoned"))
+    }
+
+    /// Caller resolves explicit dependencies first. WAIT_BO additionally
+    /// refuses pending implicit GPU accesses without stalling a worker.
+    pub fn write(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        self.access(offset, src.len(), true, |ptr| {
+            // SAFETY: checked mapping range; no other host view is exposed.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) }
+        })
+    }
+
+    pub fn read(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        self.access(offset, dst.len(), false, |ptr| {
+            // SAFETY: dst is uniquely borrowed and source is within the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) }
+        })
+    }
+
+    fn access(
+        &self,
+        offset: u64,
+        len: usize,
+        write: bool,
+        copy: impl FnOnce(*mut u8),
+    ) -> io::Result<()> {
+        if self.is_heap()
+            || offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.size())
+        {
+            return Err(invalid("unmappable BO range"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let mut guard = self.lock()?;
+        let mut wait = drm::WaitBo {
+            handle: self.handle(),
+            ..Default::default()
+        };
+        drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
+        let map = match &*guard {
+            Some(map) => map,
+            None => guard.insert(Mapping::new(&self.0)?),
+        };
+        let direction = if write { DMA_BUF_WRITE } else { DMA_BUF_READ };
+        if let Some(file) = &self.0.dma_buf {
+            dma_sync(file, direction)?;
+        } else if !write {
+            self.sync_native(offset as u32, len as u32, true)?;
+        }
+        memory_barrier();
+        // SAFETY: verified nonempty access fits map, held until after copy.
+        copy(unsafe { map.ptr.as_ptr().add(offset as usize) });
+        memory_barrier();
+        if let Some(file) = &self.0.dma_buf {
+            dma_sync(file, direction | DMA_BUF_END)?;
+        } else if write {
+            self.sync_native(offset as u32, len as u32, false)?;
+        }
+        Ok(())
+    }
+
+    fn sync_native(&self, offset: u32, len: u32, invalidate: bool) -> io::Result<()> {
+        if !self.is_write_back() || self.0.device.info.coherent {
+            return Ok(());
+        }
+        let (offset, size) = cache_range(offset, len, self.0.device.page)?;
+        let op = drm::SyncOp {
+            handle: self.handle(),
+            op: u32::from(invalidate),
+            offset,
+            size,
+        };
+        drm::SYNC_BO.call(
+            &self.0.device.fd,
+            &mut drm::SyncBo {
+                ops: std::ptr::from_ref(&op) as u64,
+                count: 1,
+                pad: 0,
+            },
+        )
+    }
+}
+
+fn cache_range(offset: u32, len: u32, page: u32) -> io::Result<(u32, u32)> {
+    // Whole-page isolation also covers devices with different cache line
+    // lengths. Access to the entire BO is serialized until the copy completes.
+    let end = offset
+        .checked_add(len)
+        .and_then(|n| n.checked_next_multiple_of(page))
+        .ok_or_else(|| invalid("cache maintenance range overflow"))?;
+    let start = offset & !(page - 1);
+    Ok((start, end - start))
+}
+
+fn dma_sync(file: &File, flags: u64) -> io::Result<()> {
+    let mut req = drm::DmaBufSync { flags };
+    loop {
+        match drm::DMA_BUF_SYNC.call(file, &mut req) {
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn memory_barrier() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: dmb osh orders mapped CPU and DMA accesses across outer-shareable devices.
+    unsafe {
+        std::arch::asm!("dmb osh", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn heap_and_code_are_distinct() {
+        assert_eq!(
+            MemoryKind::TilerHeap.layout(1, 4096).unwrap(),
+            (HEAP_PAGE, HEAP | NOEXEC)
+        );
+        assert_eq!(MemoryKind::Data.layout(1, 4096).unwrap(), (4096, NOEXEC));
+        assert_eq!(
+            MemoryKind::Cached.layout(8193, 4096).unwrap(),
+            (12288, NOEXEC | WB)
+        );
+        assert_eq!(MemoryKind::Code.layout(5000, 4096).unwrap(), (8192, 0));
+        assert!(MemoryKind::Data.layout(0, 4096).is_err());
+        assert!(MemoryKind::Code.layout(8 * 1024 * 1024 + 1, 4096).is_err());
+        assert!(MemoryKind::TilerHeap.layout(u32::MAX, 4096).is_err());
+    }
+    #[test]
+    fn va_constraints_cover_last_byte() {
+        assert!(validate_va(32 << 20, 4096, NOEXEC, 4096).is_ok());
+        assert!(validate_va(0xffff_f000, 4096, NOEXEC, 4096).is_ok());
+        assert!(validate_va(0xffff_f000, 8192, NOEXEC, 4096).is_err());
+        assert!(validate_va(0x02ff_f000, 8192, 0, 4096).is_err());
+        assert!(validate_va(0x0280_0000, 8 << 20, 0, 4096).is_ok());
+        assert!(validate_va(0x0210_0000, HEAP_PAGE, NOEXEC | HEAP, 4096).is_err());
+        assert!(validate_va(u64::MAX, 4096, NOEXEC, 4096).is_err());
+    }
+    #[test]
+    fn cache_ranges_cover_both_ends() {
+        assert_eq!(cache_range(4095, 2, 4096).unwrap(), (0, 8192));
+        assert_eq!(cache_range(4096, 4096, 4096).unwrap(), (4096, 4096));
+        assert!(cache_range(u32::MAX, 1, 4096).is_err());
+    }
+}

@@ -1,6 +1,8 @@
 //! Panfrost job manager interface for Linux AArch64. Each opened render node
 //! owns a distinct handle space and GPU virtual address space.
+mod memory;
 mod uapi;
+pub use memory::{Buffer, MemoryKind};
 
 use std::{
     fs::File,
@@ -47,6 +49,8 @@ struct Render {
     fd: File,
     id: u64,
     info: DeviceInfo,
+    buffers: memory::Registry,
+    page: u32,
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -79,10 +83,17 @@ impl Device {
     fn from_file(fd: File) -> io::Result<Self> {
         validate_render(&fd)?;
         let info = DeviceInfo::query(&fd)?;
+        // SAFETY: sysconf returns the immutable page size, without writing through pointers.
+        let page = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|n| n.is_power_of_two())
+            .ok_or_else(|| unsupported("invalid page size"))?;
         Ok(Self(Arc::new(Render {
             fd,
             id: next_id()?,
             info,
+            buffers: Default::default(),
+            page,
         })))
     }
 
