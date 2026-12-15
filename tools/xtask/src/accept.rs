@@ -60,6 +60,13 @@ pub fn reference() -> Result<()> {
         )?;
         subgroup_workload(&subgroups, true, width)?;
     }
+    let arithmetic = fixture_with_env(
+        "device::tests::compute_cases::reference::software_arithmetic_reference",
+        false,
+        Some(&manifest),
+        &[("MESA_SHADER_CACHE_DISABLE", "true")],
+    )?;
+    arithmetic_workload(&arithmetic, true)?;
     let visibility = fixture(
         "device::tests::visibility::software_visibility_reference",
         false,
@@ -336,6 +343,54 @@ fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     Ok(())
 }
 
+fn arithmetic_workload(log: &str, reference: bool) -> Result<()> {
+    let proof = |mode: String, software: &str, loader: &str| -> Result<()> {
+        let done = if reference {
+            let suffix = format!(", {mode} {software} verified");
+            log.lines()
+                .any(|line| line.starts_with("software ") && line.ends_with(&suffix))
+        } else {
+            let signal = format!("loader {mode} {loader} verified");
+            log.lines().any(|line| line == signal)
+        };
+        ensure!(done, "missing Vulkan arithmetic check for {mode}");
+        Ok(())
+    };
+    // The scalar-only controls are for reference drivers exposing that
+    // optional feature. Neither the ICD nor its acceptance gate requires it.
+    for (profile, count) in [("Extended", 138), ("Standard", 216)] {
+        for input in ["Buffer", "Dynamic", "Inline"] {
+            proof(
+                format!("layout={profile} input={input} dispatches={count}"),
+                "values and guards",
+                "uniform values and ranges",
+            )?;
+        }
+    }
+    for (shape, count) in [
+        ("Packed", 128),
+        ("Byte", 192),
+        ("Half", 192),
+        ("Word", 192),
+        ("Specialized", 4096),
+    ] {
+        proof(
+            format!("dot={shape} dispatches={count}"),
+            "integer results and guards",
+            "shapes, parameters and ranges",
+        )?;
+    }
+    if !reference {
+        ensure!(
+            log.lines()
+                .any(|s| s
+                    == "loader layout and dot features, 30 scalar acceleration flags verified"),
+            "missing promoted and standalone integer dot properties"
+        );
+    }
+    Ok(())
+}
+
 fn ballot_workload(log: &str, reference: bool, width: u32) -> Result<()> {
     ensure!(
         width == 4 || reference && width == 8,
@@ -423,6 +478,7 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    arithmetic_workload(&proof, false)?;
     ballot_workload(&proof, false, 4)?;
     subgroup_workload(&proof, false, 4)?;
     visibility_workload(&proof, false)?;
@@ -581,6 +637,49 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arithmetic_evidence_needs_every_input_grid_and_its_own_backend() {
+        for reference in [false, true] {
+            let mut lines = Vec::new();
+            for (profile, n) in [("Extended", 138), ("Standard", 216)] {
+                for input in ["Buffer", "Inline", "Dynamic"] {
+                    let mode = format!("layout={profile} input={input} dispatches={n}");
+                    lines.push(if reference {
+                        format!("software llvmpipe, {mode} values and guards verified")
+                    } else {
+                        format!("loader {mode} uniform values and ranges verified")
+                    });
+                }
+            }
+            for (shape, n) in [
+                ("Packed", 128),
+                ("Byte", 192),
+                ("Half", 192),
+                ("Word", 192),
+                ("Specialized", 4096),
+            ] {
+                let mode = format!("dot={shape} dispatches={n}");
+                lines.push(if reference {
+                    format!("software llvmpipe, {mode} integer results and guards verified")
+                } else {
+                    format!("loader {mode} shapes, parameters and ranges verified")
+                });
+            }
+            if !reference {
+                lines.push(
+                    "loader layout and dot features, 30 scalar acceleration flags verified".into(),
+                );
+            }
+            let log = lines.join("\n");
+            arithmetic_workload(&log, reference).unwrap();
+            assert!(arithmetic_workload(&log, !reference).is_err());
+            for line in lines {
+                assert!(arithmetic_workload(&log.replace(&line, ""), reference).is_err());
+            }
+            assert!(arithmetic_workload(&log.replace("4096", "4095"), reference).is_err());
+        }
+    }
+
     #[test]
     fn ballot_evidence_distinguishes_modes_widths_and_backends() {
         for (reference, width, counts) in [

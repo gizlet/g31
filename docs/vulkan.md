@@ -523,6 +523,69 @@ Optional late modes are reported separately if the reference ICD lacks
 the feature. Host measurements and software readbacks do not qualify GPU
 memory visibility or real-device performance.
 
+### Standard uniform buffer layout
+
+The [layout checker](../crates/compiler/src/spirv/layout.rs) validates
+fixed arrays, scalar and vector members and nested records. It computes
+occupied byte intervals and valid starts for each type, including the tail
+of a nested structure. It checks the entire declared uniform block before
+following constant member indices. An unread array can still require
+`uniformBufferStandardLayout` when it remains in the SPIR-V. A scalar
+placed at byte 8 after a two-word nested record can require the same
+feature even without an array. See the [Vulkan layout rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-resources-layout).
+
+The diagnostic ICD accepts the Vulkan 1.2 aggregate and the separate
+feature structure. The core's `G31_COMPUTE_LAYOUT` entry returns an
+ordinary compute token and the reflected requirement. The original
+compiler entry rejects modules that need the feature. On cache import
+the ICD skips a disabled layout without removing other usable programs.
+It rechecks the requirement on every pipeline creation.
+
+The [114 fixtures](../crates/compiler/tests/shaders/standard-layout/README.md)
+cover Vulkan 1.1 through 1.3 with and without optimization. The default
+layout accepts 69. Standard layout admits another 39. The six remaining
+fixtures require scalar block layout and are negative cases for G31.
+Software drivers exposing scalar block layout can also run those inputs
+as a separate control. The [workload](../crates/vulkan/src/device/tests/compute_cases/layouts.rs)
+uses ordinary and dynamic uniform buffers and 128-byte inline blocks.
+It changes buffer contents after recording, replays static bindings and
+checks disjoint dynamic offsets, partial inline rewrites and guard words.
+
+## Integer dot products
+
+The [dot frontend](../crates/compiler/src/dot.rs) checks six integer
+operations in the same compute dispatch. The program writes signed,
+unsigned and signed-by-unsigned dot products, followed by the three
+saturating accumulations. Each invocation owns a 32-byte storage record
+and leaves its last two words untouched. All six results are 32-bit.
+The current [shaders](../crates/compiler/tests/shaders/dot/README.md) use
+push operands and XOR the first word with the global X index.
+
+| Input | Required feature in addition to `shaderIntegerDotProduct` |
+| --- | --- |
+| Two packed 4 × 8-bit words | None |
+| Two-, three- and four-component byte vectors | `shaderInt8` |
+| Two-, three- and four-component 16-bit vectors | `shaderInt16` |
+| Two-, three- and four-component 32-bit vectors | None |
+
+`LocalSizeId` independently requires `maintenance4`. The [G31 encoder](../crates/bifrost/src/dot.rs)
+uses scalar sign or zero extension, multiplication and addition. Only
+the final addition saturates. All 30 [acceleration properties](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceShaderIntegerDotProductProperties.html)
+remain false in both query forms. Nine immutable code templates cover
+the supported vector shapes, with fresh dispatch data and checked GPU
+allocations for each job. The new `G31_COMPUTE_DOT` tail follows the
+layout extension. The first 200 bytes of the compute table are unchanged.
+
+The [reference workload](../crates/vulkan/src/device/tests/compute_cases/dots.rs)
+checks 4,800 dispatches. It covers all X sizes 1 through 64, legacy and
+promoted SPIR-V encodings, ignored padding bits and both saturation
+boundaries. An independent i128 calculation verifies that all component
+products and partial sums are defined before dispatch. The Linux loader
+recorder checks the ABI parameters and bounds. Lavapipe verifies numerical
+results and untouched words. General arithmetic programs, narrow or 64-bit
+result widths, other widening combinations and real G31 readback remain
+open.
+
 ## Indexed compute
 
 The [SPIR-V tests](../crates/compiler/tests/spirv_indexed.rs) exercise
@@ -548,7 +611,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`
