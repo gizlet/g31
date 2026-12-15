@@ -110,13 +110,13 @@ fn linear_size(width: u32, height: u32) -> Option<(u32, u32)> {
     Some((pitch, pitch.checked_mul(height)?))
 }
 impl Surface {
-    pub(crate) fn native_key(&self) -> Option<usize> {
+    pub(crate) fn native_key(&self) -> Option<(usize, u64)> {
         match &self.target {
-            Target::Native(w, _) => Some(w.native as usize),
+            Target::Native(w, _) => Some((w.native as usize, w.generation)),
             _ => None,
         }
     }
-    pub(crate) fn pbuffer(device: Arc<Render>, size: [u32; 2]) -> Result<Self, i32> {
+    pub(crate) fn pbuffer(device: Arc<Render>, size: [u32; 2], opaque: bool) -> Result<Self, i32> {
         let (stride, bytes) = linear_size(size[0], size[1]).ok_or(BAD_ALLOC)?;
         // SAFETY: render remains alive throughout this allocation and the BO lifetime.
         let bo = unsafe { (device.api.create)(device.handle, bytes) };
@@ -128,7 +128,7 @@ impl Surface {
             size,
             layout: Layout {
                 swap_rb: false,
-                opaque: false,
+                opaque,
             },
             swaps: 0,
             failed: false,
@@ -137,6 +137,7 @@ impl Surface {
     pub(crate) fn window(
         api: &'static Api,
         device: P,
+        device_generation: u64,
         native: P,
         format: u32,
     ) -> Result<Self, i32> {
@@ -146,7 +147,12 @@ impl Surface {
         if !unsafe { (registry.describe)(native, &mut info) } {
             return Err(BAD_NATIVE_WINDOW);
         }
-        if info.device != device || info.format != format || info.flags & 4 == 0 {
+        if device_generation == 0
+            || (registry.device_generation)(device) != device_generation
+            || info.device != device
+            || info.format != format
+            || info.flags & 4 == 0
+        {
             return Err(BAD_MATCH);
         }
         linear_size(info.width, info.height).ok_or(BAD_MATCH)?;
@@ -208,10 +214,21 @@ impl Surface {
                 u32::from_le_bytes(bytes),
             )
         };
+        if rc == g31_abi::BUSY {
+            return Err(BAD_ACCESS);
+        }
+        if rc == g31_abi::NO_MEMORY {
+            return Err(BAD_ALLOC);
+        }
+        if rc == g31_abi::INVALID_LAYOUT {
+            return Err(BAD_MATCH);
+        }
         if rc != 0 {
             self.failed = true;
-            if let Target::Native(_, lease) = &mut self.target {
-                lease.take();
+            if let Target::Native(w, _) = &mut self.target {
+                // The kernel retirement service retains in-flight BO references.
+                // Stop new leases before the current ticket can be dropped.
+                (w.registry.unregister)(w.native, w.generation);
             }
             return Err(CONTEXT_LOST);
         }
@@ -258,9 +275,8 @@ impl Surface {
         Ok(())
     }
     pub(crate) fn swap(&mut self) -> Result<(), i32> {
-        if self.failed {
-            return Err(BAD_SURFACE);
-        }
+        // A swap after no drawing is legal, but is never first-frame proof.
+        self.image()?;
         if let Target::Native(_, lease) = &mut self.target {
             let current = lease.take().ok_or(BAD_SURFACE)?;
             if !current.publish() {

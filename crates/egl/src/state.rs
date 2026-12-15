@@ -8,7 +8,7 @@ use std::{
     fs::OpenOptions,
     os::fd::AsRawFd,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard,
+        Arc, LazyLock, Mutex, MutexGuard, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -33,11 +33,12 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct Display {
     pub native: usize,
-    generation: u64,
+    pub generation: u64,
     pub render: Option<Arc<Render>>,
     pub configs: [(usize, u32); 2],
     pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
     pub surfaces: HashMap<usize, Arc<Mutex<Surface>>>,
+    windows: HashMap<(usize, u64), Weak<Mutex<Surface>>>,
 }
 impl Display {
     pub fn ready(&self) -> Result<Arc<Render>> {
@@ -84,17 +85,22 @@ impl Display {
         self.render = None;
     }
     pub fn add_surface(&mut self, surface: Surface) -> Result<P> {
-        if let Some(key) = surface.native_key()
-            && self
-                .surfaces
-                .values()
-                .any(|s| lock(s).native_key() == Some(key))
-        {
-            return Err(BAD_ALLOC);
+        // Destroying a handle does not end a current binding on another thread.
+        let key = surface.native_key();
+        self.windows.retain(|_, w| w.strong_count() > 0);
+        if let Some(k) = key {
+            if self.windows.contains_key(&k) {
+                return Err(BAD_ALLOC);
+            }
+            self.windows.try_reserve(1).map_err(|_| BAD_ALLOC)?;
         }
         let handle = id()?;
         self.surfaces.try_reserve(1).map_err(|_| BAD_ALLOC)?;
-        self.surfaces.insert(handle, Arc::new(Mutex::new(surface)));
+        let reference = Arc::new(Mutex::new(surface));
+        if let Some(k) = key {
+            self.windows.insert(k, Arc::downgrade(&reference));
+        }
+        self.surfaces.insert(handle, reference);
         Ok(handle as P)
     }
 }
@@ -136,6 +142,7 @@ pub fn get_display(platform: u32, native: P) -> Result<P> {
             configs: [(id()?, XR24), (id()?, AR24)],
             contexts: HashMap::new(),
             surfaces: HashMap::new(),
+            windows: HashMap::new(),
         },
     );
     Ok(key as P)
@@ -242,6 +249,54 @@ pub fn current<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binding_excludes_other_threads_and_survives_destroy_until_unbind() {
+        // A test-only logical display, with no GPU and no BO operations.
+        // SAFETY: the linked test provider keeps the table alive.
+        let api = unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, CAP) }.unwrap();
+        let key = id().unwrap();
+        let ctx = id().unwrap();
+        let reference = Arc::new(Mutex::new(Context::default()));
+        let weak = Arc::downgrade(&reference);
+        let mut d = Display {
+            native: key,
+            generation: 1,
+            render: Some(Arc::new(Render {
+                api,
+                handle: null_mut(),
+            })),
+            configs: [(id().unwrap(), XR24), (id().unwrap(), AR24)],
+            contexts: HashMap::new(),
+            surfaces: HashMap::new(),
+            windows: HashMap::new(),
+        };
+        d.contexts.insert(ctx, reference);
+        lock(&DISPLAYS).insert(key, d);
+        let bind = move || make_current(key as P, null_mut(), null_mut(), ctx as P);
+        bind().unwrap();
+        assert_eq!(std::thread::spawn(bind).join().unwrap(), Err(BAD_ACCESS));
+        assert_eq!(
+            make_current(key as P, null_mut(), null_mut(), id().unwrap() as P),
+            Err(BAD_CONTEXT)
+        );
+        assert!(current(false, false, |_, _| true));
+        unbind();
+        std::thread::spawn(move || {
+            bind().unwrap();
+            display(key as P, |d| {
+                d.terminate();
+                Ok(())
+            })
+            .unwrap();
+            assert!(current(false, false, |_, _| true));
+            // Thread exit drops the final reference even without release_thread.
+        })
+        .join()
+        .unwrap();
+        assert!(weak.upgrade().is_none());
+        lock(&DISPLAYS).remove(&key);
+    }
+
     #[test]
     fn lifetime_and_rebinding() {
         let a = Arc::new(0);

@@ -159,12 +159,22 @@ unsafe extern "C" fn clear(
     if b.file_id() != d.id() || u64::from(stride) * u64::from(height) > b.size() {
         return -1;
     }
-    match d
-        .clear_rgba8(b, [width, height], stride, rgba.to_le_bytes(), &[])
-        .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
-    {
-        Ok(()) => 0,
-        Err(_) => -1,
+    let fence = match d.clear_rgba8(b, [width, height], stride, rgba.to_le_bytes(), &[]) {
+        Ok(f) => f,
+        Err(e) if !d.is_lost() => {
+            return match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::ResourceBusy => g31_abi::BUSY,
+                std::io::ErrorKind::OutOfMemory => g31_abi::NO_MEMORY,
+                std::io::ErrorKind::InvalidInput => g31_abi::INVALID_LAYOUT,
+                _ => -1,
+            };
+        }
+        Err(_) => return -1,
+    };
+    if fence.wait(std::time::Duration::from_secs(5)).is_ok() {
+        0
+    } else {
+        -1
     }
 }
 #[cfg(test)]

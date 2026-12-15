@@ -189,7 +189,7 @@ unsafe extern "C" fn configs(d: P, out: *mut P, n: i32, count: *mut i32) -> Bool
 }
 unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
     accept(display(d, |s| {
-        s.format(config)?;
+        let fmt = s.format(config)?;
         let mut size = [0; 2];
         // SAFETY: EGL passes a 32-bit terminated attribute list.
         unsafe {
@@ -203,7 +203,7 @@ unsafe extern "C" fn pbuffer(d: P, config: P, p: *const i32) -> P {
                 Ok(())
             })?
         }
-        let surf = surface::Surface::pbuffer(s.ready()?, size)?;
+        let surf = surface::Surface::pbuffer(s.ready()?, size, fmt == st::XR24)?;
         s.add_surface(surf)
     }))
 }
@@ -220,7 +220,7 @@ fn window<T: Copy + TryInto<i32>>(d: P, config: P, native: P, p: *const T) -> P 
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
-        let surf = surface::Surface::window(st::api()?, s.native as P, native, fmt)?;
+        let surf = surface::Surface::window(st::api()?, s.native as P, s.generation, native, fmt)?;
         s.add_surface(surf)
     }))
 }
