@@ -1,0 +1,148 @@
+//! Scalar Bifrost v7 compute instructions. Each clause is a single 16-byte
+//! format-0 tuple. This keeps dependencies explicit and leaves staging and
+//! scoreboard slot zero available to the final storage write.
+//!
+//! Reference fields: Bifrost ISA.xml and bifrost.h in Mesa 26.2.8. No
+//! compiler or generated packer is linked or called here.
+use crate::Error;
+
+/// Internal scalar compute convention: u0 holds the output VA, with
+/// incoming 32-bit words starting at the low half of u1.
+pub const MAX_INPUT_WORDS: u8 = 62;
+pub const PREFETCH_PADDING: usize = 112;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alu {
+    Uniform(u8),
+    Add(u8, u8),
+    Sub(u8, u8),
+    Mul(u8, u8),
+    FAdd(u8, u8),
+    FSub(u8, u8),
+    FMul(u8, u8),
+    Fma(u8, u8, u8),
+}
+
+const FMA_NOP: u32 = 0x701963;
+const ADD_NOP: u32 = 0x3d964;
+const STORE: u128 = 6;
+
+// Bits 75..77 of the tuple live in the sync byte. The header occupies the
+// high 45 bits of this format. Use no embedded constants or passthrough.
+fn clause(ports: u128, fma: u32, add: u32, header: u128) -> [u8; 16] {
+    let add = u128::from(add);
+    let sync = 0x48 | add >> 17;
+    let tuple = ports | u128::from(fma) << 35 | (add & 0x1ffff) << 58;
+    (sync | tuple << 8 | header << 83).to_le_bytes()
+}
+
+/// Use the low 16 work registers in the 32-register split file. For two
+/// distinct reads, port 0 must be the smaller. An absent port 1 holds the
+/// control mode instead. Port 2 mirrors the destination except for FMA's
+/// third operand. In one-tuple clauses the write ports wrap to this tuple.
+fn ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), Error> {
+    if dst >= 16 || src.iter().any(|&s| s >= 16) {
+        return Err(Error::InvalidRegister);
+    }
+    let mut read = [0; 3];
+    let mut n = 0;
+    for &r in src {
+        if !read[..n].contains(&r) {
+            read[n] = r;
+            n += 1;
+        }
+    }
+    if n >= 2 && read[1] < read[0] {
+        read.swap(0, 1);
+    }
+    let mut selectors = 0;
+    for (i, &r) in src.iter().enumerate() {
+        let port = read[..n]
+            .iter()
+            .position(|&x| x == r)
+            .ok_or(Error::InvalidRegister)?;
+        selectors |= (port as u32) << (3 * i);
+    }
+    let mut bits = u128::from(dst) << 8;
+    let mode = match (n, add) {
+        (3, false) => 3, // read r2, write FMA via r3
+        (3, true) => return Err(Error::InvalidRegister),
+        (_, true) => 13, // write ADD via r3
+        (_, false) => 9, // write FMA via r3
+    };
+    bits |= u128::from(if n == 3 { read[2] } else { dst }) << 14;
+    bits |= u128::from(read[0]) << 20;
+    if n < 2 {
+        bits |= (mode << 2 | if n == 0 { 2 } else { 0 }) << 25;
+    } else {
+        bits |= u128::from(read[1]) << 25 | mode << 31;
+    }
+    Ok((bits, selectors))
+}
+
+/// Emit one arithmetic clause. Set before_store for the last computation,
+/// which announces a STORE in the successor and waits on memory slot zero.
+pub fn alu(dst: u8, op: Alu, before_store: bool) -> Result<[u8; 16], Error> {
+    use Alu::*;
+    let (regs, fma, add) = match op {
+        Uniform(word) => {
+            if word >= MAX_INPUT_WORDS {
+                return Err(Error::InvalidUniform);
+            }
+            let (regs, _) = ports(dst, &[], false)?;
+            let fau = 0x81 + (word >> 1);
+            (
+                regs | u128::from(fau),
+                0x701968 | 4 | u32::from(word & 1),
+                ADD_NOP,
+            )
+        }
+        Add(x, y) | Sub(x, y) => {
+            let (regs, src) = ports(dst, &[x, y], true)?;
+            (
+                regs,
+                FMA_NOP,
+                src | if matches!(op, Add(..)) {
+                    0xbc600
+                } else {
+                    0xbd600
+                },
+            )
+        }
+        Mul(x, y) | FAdd(x, y) | FSub(x, y) | FMul(x, y) => {
+            let (regs, src) = ports(dst, &[x, y], false)?;
+            let base = match op {
+                Mul(..) => 0x73c0c0,
+                FAdd(..) => 0x2c0000,
+                FSub(..) => 0x2c0100,
+                // FMA(x, y, -0.0). FMA selector 3 supplies zero, bit 18
+                // negates it, preserving the sign of zero products.
+                FMul(..) => 0x040000 | (3 << 6),
+                _ => unreachable!(),
+            };
+            (regs, base | src, ADD_NOP)
+        }
+        Fma(x, y, z) => {
+            let (regs, src) = ports(dst, &[x, y, z], false)?;
+            (regs, src, ADD_NOP)
+        }
+    };
+    // NBTB with no reconvergence and prefetch of the linear successor.
+    let mut header = 3 << 11 | 1 << 16;
+    if before_store {
+        header |= 1 << 24 | STORE << 40;
+    }
+    Ok(clause(regs, fma, add, header))
+}
+
+/// Last clause of a one-invocation kernel. The value is the staging
+/// register; STORE.i32 uses FAU low/high at u0 as a 64-bit global address.
+pub fn store_and_end(value: u8) -> Result<[u8; 16], Error> {
+    if value >= 16 {
+        return Err(Error::InvalidRegister);
+    }
+    let ports = 0x80 | ((8 << 2 | 2) << 25); // IDLE first tuple, both reads disabled
+    let store = 0x62c00 | (1 << 6) | 4 | (5 << 3);
+    let header = u128::from(value) << 18 | STORE << 35;
+    Ok(clause(ports, FMA_NOP, store, header))
+}

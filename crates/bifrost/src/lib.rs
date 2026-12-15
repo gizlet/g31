@@ -5,7 +5,10 @@
 
 use std::fmt;
 
+mod compute;
 mod decode;
+pub use compute::{COMPUTE_BYTES, encode_scalar_compute};
+pub mod isa;
 mod tile;
 pub use decode::{ClearRgba8, WriteJob};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
@@ -14,6 +17,8 @@ pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};
 pub enum Error {
     Truncated,
     InvalidJob,
+    InvalidRegister,
+    InvalidUniform,
     InvalidAddress,
     Misaligned,
     Overlap,
@@ -58,6 +63,7 @@ fn double(b: &mut [u8], offset: usize, v: u64) {
 pub enum JobType {
     WriteValue = 2,
     CacheFlush = 3,
+    Compute = 4,
     Fragment = 9,
 }
 
@@ -87,6 +93,7 @@ impl JobHeader {
         let kind = match (flags >> 1) & 127 {
             2 => JobType::WriteValue,
             3 => JobType::CacheFlush,
+            4 => JobType::Compute,
             9 => JobType::Fragment,
             _ => return Err(Error::InvalidJob),
         };
