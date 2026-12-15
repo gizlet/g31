@@ -1,0 +1,125 @@
+//! Bound each context's queued CPU data, including the temporary arrays used
+//! to flush it. Shared buffer and texture storage have separate group budgets.
+use super::*;
+use g31_linux::{RenderOp, SampledImage};
+
+const MAX_BYTES: usize = 32 << 20;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Usage {
+    triangles: usize,
+    streams: usize,
+}
+
+impl Usage {
+    pub fn check_count(self, n: usize) -> Result<()> {
+        if n > MAX_TRIANGLES - self.triangles {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(())
+    }
+}
+
+fn allocation<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+// Keep admission O(1) for many small draws. Account for geometric growth
+// before allocating, including any capacity retained from an earlier pass.
+fn queue_space<T>(queue: &Vec<T>, push: bool) -> usize {
+    let growth = if push && queue.len() == queue.capacity() {
+        queue.capacity().max(4)
+    } else {
+        0
+    };
+    (queue.capacity() + growth) * size_of::<T>()
+}
+
+fn push<T>(queue: &mut Vec<T>, value: T) -> Result<()> {
+    if queue.len() == queue.capacity() {
+        queue
+            .try_reserve_exact(queue.capacity().max(4))
+            .map_err(|_| OUT_OF_MEMORY)?;
+    }
+    queue.push(value);
+    Ok(())
+}
+
+impl Inputs {
+    pub(super) fn operation_count(&self) -> usize {
+        // A clear occupies one RenderOp but generates two GPU triangles.
+        self.budget.triangles - self.clears.len()
+    }
+
+    fn projected(&self, n: usize, streams: usize, clear: bool, scratch: usize) -> Result<Usage> {
+        self.budget.check_count(n)?;
+        let next = Usage {
+            triangles: self.budget.triangles + n,
+            streams: self
+                .budget
+                .streams
+                .checked_add(streams)
+                .ok_or(OUT_OF_MEMORY)?,
+        };
+        let ops = next.triangles - self.clears.len() - usize::from(clear);
+        let deferred = ops * size_of::<RenderOp>()
+            + (self.pending.len() + usize::from(!clear)) * size_of::<Option<SampledImage>>();
+        let arrays = queue_space(&self.pending, !clear) + queue_space(&self.clears, clear);
+        // The index scratch space has gone away by the time flush builds
+        // its RenderOps. Neither can coexist with another GL call here.
+        let overhead = arrays + deferred.max(scratch);
+        if overhead > MAX_BYTES || next.streams > MAX_BYTES - overhead {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(next)
+    }
+
+    pub(super) fn check_draw(&self, state: &Recorded, n: usize, count: usize) -> Result<()> {
+        // Reject an oversized draw before reading even the first client
+        // index. The per-vertex streams have tight, independent allocations.
+        self.budget.check_count(n)?;
+        let lanes = usize::from(state.program.position_components())
+            + 2 * usize::from(state.program.uv_attribute().is_some())
+            + 4 * usize::from(state.program.color_attribute().is_some());
+        let streams = allocation(&state.values) + n * 3 * lanes * size_of::<f32>();
+        let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
+        self.projected(n, streams, false, scratch).map(|_| ())
+    }
+
+    pub(super) fn push_packet(&mut self, packet: Packet) -> Result<()> {
+        let streams = allocation(&packet.state.values)
+            + allocation(&packet.vertices)
+            + packet.position_z.as_ref().map_or(0, allocation)
+            + packet.uv.as_ref().map_or(0, allocation)
+            + packet.colors.as_ref().map_or(0, allocation);
+        let next = self.projected(packet.vertices.len(), streams, false, 0)?;
+        push(&mut self.pending, packet)?;
+        self.budget = next;
+        Ok(())
+    }
+
+    pub(super) fn push_clear(
+        &mut self,
+        state: super::super::raster::State,
+        mask: u32,
+        color: [u8; 4],
+    ) -> Result<()> {
+        let next = self.projected(2, 0, true, 0)?;
+        push(&mut self.clears, (self.pending.len(), state, mask, color))?;
+        self.budget = next;
+        Ok(())
+    }
+
+    pub(super) fn discard_packets(&mut self) {
+        fn discard<T>(queue: &mut Vec<T>) {
+            if allocation(queue) > 64 << 10 {
+                *queue = Vec::new();
+            } else {
+                queue.clear();
+            }
+        }
+        discard(&mut self.pending);
+        discard(&mut self.clears);
+        self.budget = Usage::default();
+    }
+}

@@ -197,12 +197,25 @@ impl VertexOrder {
         instances: usize,
         base_vertex: i32,
     ) -> Result<Self> {
-        if !count.is_multiple_of(3)
+        if instances == 0
+            || !count.is_multiple_of(3)
             || (count / 3)
                 .checked_mul(instances)
-                .is_none_or(|n| n > g31_linux::MAX_BATCH_DRAWS)
+                .is_none_or(|n| n > MAX_TRIANGLES)
         {
             return Err(OUT_OF_MEMORY);
+        }
+        // A non-persistent mapping invalidates any enabled array, including
+        // locations omitted by the linked executable. Do not retain these
+        // locks across the element read because bindings can alias.
+        let array = arrays.active()?;
+        for attr in &array.attrs {
+            if attr.enabled
+                && let Some(store) = &attr.buffer
+                && lock(store).mapping.is_some()
+            {
+                return Err(INVALID_OPERATION);
+            }
         }
         let mut indices = Vec::new();
         indices
@@ -213,7 +226,7 @@ impl VertexOrder {
                 return Err(INVALID_ENUM);
             }
             let len = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
-            let bytes = arrays.active()?.element.as_ref().map(|e| lock(e));
+            let bytes = array.element.as_ref().map(|e| lock(e));
             if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
                 || bytes.is_none() && arrays.bound != 0
             {

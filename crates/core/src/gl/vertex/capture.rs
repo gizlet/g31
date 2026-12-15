@@ -23,6 +23,15 @@ impl Drop for Session {
 }
 
 fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
+    open_program(locations, VERTEX, FRAGMENT, true)
+}
+
+fn open_program(
+    locations: [u32; 3],
+    vertex_src: &str,
+    fragment: &str,
+    sampled: bool,
+) -> (Session, extern "C" fn() -> u32) {
     // SAFETY: use the resident core table's exact GL signatures. Bind an
     // ordinary complete 1x1 texture so the linked sampler is captured too.
     let (session, error) = unsafe {
@@ -55,13 +64,13 @@ fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
         {
             let mut t = lock(&c.objects);
             p = t.new_program()?;
-            let vertex = VERTEX
+            let vertex = vertex_src
                 .replace("vertexPosition", "corner")
                 .replace("vertexTexCoord", "coordinate")
                 .replace("vertexColor", "tint");
             for (stage, src) in [
                 (Stage::Vertex, vertex.as_str()),
-                (Stage::Fragment, FRAGMENT),
+                (Stage::Fragment, fragment),
             ] {
                 let s = t.new_shader(stage)?;
                 let shader = t.shader_mut(s)?;
@@ -70,7 +79,8 @@ fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
                 assert!(shader.compiled(), "{}", shader.log);
                 t.attach(p, s, c.client)?;
             }
-            for (name, slot) in ["corner", "coordinate", "tint"].into_iter().zip(locations) {
+            let position = if sampled { "corner" } else { "position" };
+            for (name, slot) in [position, "coordinate", "tint"].into_iter().zip(locations) {
                 t.bind_attribute(p, slot, name.as_bytes())?;
             }
         }
@@ -78,11 +88,173 @@ fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
         c.use_program(p)?;
         let state = c.record()?;
         assert_eq!(state.locations.map(u32::from), locations);
-        assert!(state.texture.is_some());
+        assert_eq!(state.texture.is_some(), sampled);
         Ok(true)
     });
     assert!(ready, "GL error {:#x}", error());
     (session, error)
+}
+
+#[test]
+fn standalone_xyz_uses_the_linked_position_slot_without_uv_or_color() {
+    let (_ctx, error) = open_program(
+        [9, 0, 0],
+        include_str!("../../../../compiler/tests/shaders/position3.vert"),
+        include_str!("../../../../compiler/tests/shaders/position3.frag"),
+        false,
+    );
+    let xyz = [[1f32, 4., 7.], [2., 5., 8.], [3., 6., 9.]];
+    // SAFETY: the position stream remains live through the draw.
+    unsafe {
+        attribute(9, 3, FLOAT, 0, 0, xyz.as_ptr().cast());
+        enabled(9);
+        arrays(TRIANGLES, 0, 3);
+    }
+    assert_eq!(error(), 0);
+    current(|c| {
+        let packet = &c.inputs.pending[0];
+        let state = packet.triangle_state(0, Default::default());
+        assert_eq!(packet.vertices[0], [[1., 4.], [2., 5.], [3., 6.]]);
+        assert_eq!(state.position_z, Some([7., 8., 9.]));
+        assert!(state.uv.is_none() && state.colors.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn partial_submission_cannot_be_replayed_or_reported_as_an_idle_success() {
+    let (_ctx, error) = open([0, 1, 3]);
+    // SAFETY: disabled attributes only, no client pointers or device.
+    unsafe { arrays(TRIANGLES, 0, 3) };
+    assert_eq!(error(), 0);
+    current(|c| {
+        assert_eq!(c.inputs.operation_count(), 1);
+        c.inputs.submitted(false);
+        assert_eq!(c.inputs.operation_count(), 0);
+        assert!(!c.inputs.load_dirty && c.inputs.pending.is_empty());
+        Ok(())
+    });
+    assert!(pending());
+    assert_eq!(clear_mask(0x4000, 0), INVALID_OPERATION);
+    unsafe { arrays(TRIANGLES, 0, 3) };
+    assert_eq!(error(), INVALID_OPERATION);
+    assert!(pending());
+}
+
+#[test]
+fn many_small_draws_are_bounded_by_memory_and_full_clear_releases_capacity() {
+    let (_ctx, error) = open([0, 1, 3]);
+    // SAFETY: all three inputs use default generic values.
+    unsafe {
+        arrays(TRIANGLES, 0, i32::MAX);
+        assert_eq!(error(), OUT_OF_MEMORY);
+        instanced_arrays(TRIANGLES, 0, 6, i32::MAX);
+        assert_eq!(error(), OUT_OF_MEMORY);
+        assert!(!pending());
+        let accepted = (0..MAX_TRIANGLES)
+            .find(|_| {
+                arrays(TRIANGLES, 0, 3);
+                error() == OUT_OF_MEMORY
+            })
+            .expect("the retained payload must be budgeted for each packet");
+        assert!(accepted > 1024);
+        current(|c| {
+            assert_eq!(c.inputs.pending.len(), accepted);
+            assert_eq!(c.inputs.operation_count(), accepted);
+            Ok(())
+        });
+        assert_eq!(clear_mask(0x4000, 0x11223344), 0);
+        current(|c| {
+            assert_eq!(c.inputs.pending.capacity(), 0);
+            assert_eq!(c.inputs.operation_count(), 0);
+            assert_eq!(c.inputs.budget, budget::Usage::default());
+            Ok(())
+        });
+        arrays(TRIANGLES, 0, 3);
+        assert_eq!(error(), 0);
+    }
+}
+
+#[test]
+fn complete_quad_batches_stream_indices_and_reject_truncated_stores_atomically() {
+    const MOBILE: usize = 2048;
+    const DESKTOP: usize = 8192;
+    let (_ctx, error) = open([0, 1, 3]);
+    let mut indices = Vec::with_capacity(DESKTOP * 6);
+    let mut positions = Vec::with_capacity(DESKTOP * 4);
+    let mut uv = Vec::with_capacity(DESKTOP * 4);
+    let mut colors = Vec::with_capacity(DESKTOP * 4);
+    for q in 0..DESKTOP {
+        let first = (q * 4) as u16;
+        indices.extend([0, 1, 2, 0, 2, 3].map(|v| first + v));
+        for [x, y] in [[0f32, 0.], [0., 1.], [1., 1.], [1., 0.]] {
+            positions.push([q as f32 + x, y, q as f32]);
+            uv.push([x, y]);
+            colors.push([q as u8, 0, 0, 255]);
+        }
+    }
+    let bytes = size_of_val(indices.as_slice()) as isize;
+    let full = indices.len() as i32;
+    // SAFETY: all client arrays and indices stay live through each call;
+    // only the GL-managed stores are deliberately truncated.
+    unsafe {
+        let mut names = [0; 2];
+        generate(2, names.as_mut_ptr());
+        bind_buffer(ARRAY, names[0]);
+        let len = size_of_val(positions.as_slice()) as isize;
+        data(ARRAY, len, positions.as_ptr().cast(), 0x88e8);
+        attribute(0, 3, FLOAT, 0, 0, null());
+        bind_buffer(ARRAY, 0);
+        attribute(1, 2, FLOAT, 0, 0, uv.as_ptr().cast());
+        attribute(3, 4, UBYTE, 1, 0, colors.as_ptr().cast());
+        for slot in [0, 1, 3] {
+            enabled(slot)
+        }
+        bind_buffer(ELEMENT, names[1]);
+        data(ELEMENT, bytes, indices.as_ptr().cast(), 0x88e4);
+        elements(TRIANGLES, (MOBILE * 6) as i32, USHORT, null());
+        assert_eq!(error(), 0);
+        data(ELEMENT, bytes - 1, indices.as_ptr().cast(), 0x88e4);
+        elements(TRIANGLES, full, USHORT, null());
+        assert_eq!(error(), INVALID_OPERATION);
+        bind_buffer(ELEMENT, 0);
+        bind_buffer(ARRAY, names[0]);
+        data(ARRAY, len - 1, positions.as_ptr().cast(), 0x88e8);
+        elements(TRIANGLES, full, USHORT, indices.as_ptr().cast());
+        assert_eq!(error(), INVALID_OPERATION);
+        data(ARRAY, len, positions.as_ptr().cast(), 0x88e8);
+        let last = (MOBILE - 1) * 2 + 1;
+        current(|c| {
+            assert_eq!(c.inputs.operation_count(), MOBILE * 2);
+            assert_eq!(c.inputs.pending.len(), 1);
+            let last = c.inputs.pending[0].triangle_state(last, Default::default());
+            assert_eq!(last.position_z, Some([(MOBILE - 1) as f32; 3]));
+            Ok(())
+        });
+        begin(0);
+        for batch in 0..4u8 {
+            colors[0][1] = batch;
+            elements(TRIANGLES, full, USHORT, indices.as_ptr().cast());
+            assert_eq!(error(), 0);
+        }
+        elements(TRIANGLES, 3, USHORT, indices.as_ptr().cast());
+        assert_eq!(error(), OUT_OF_MEMORY);
+        delete(2, names.as_ptr());
+    }
+    colors.fill([0; 4]);
+    indices.fill(0);
+    current(|c| {
+        assert_eq!(c.inputs.operation_count(), 4 * DESKTOP * 2);
+        assert_eq!(c.inputs.pending.len(), 4);
+        for (i, packet) in c.inputs.pending.iter().enumerate() {
+            let first = packet.triangle_state(0, Default::default());
+            assert_eq!(first.colors.unwrap()[0][1], i as f32 / 255.);
+            let last = packet.triangle_state(2 * DESKTOP - 1, Default::default());
+            assert_eq!(last.position_z, Some([(DESKTOP - 1) as f32; 3]));
+            assert_eq!(last.uv, Some([[0., 0.], [1., 1.], [1., 0.]]));
+        }
+        Ok(())
+    });
 }
 
 #[test]

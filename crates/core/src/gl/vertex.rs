@@ -1,5 +1,6 @@
 //! Snapshot the linked vertex inputs at draw time. Buffer writes, name
 //! deletion and reuse of client memory cannot alter a pending packet.
+mod budget;
 mod buffer;
 #[cfg(test)]
 mod capture;
@@ -21,6 +22,9 @@ const TRIANGLES: u32 = 4;
 const ARRAY: u32 = 0x8892;
 const ELEMENT: u32 = 0x8893;
 const LIMIT: usize = 64 << 20;
+// Four full 8192-quad desktop batches. The byte budget below usually
+// binds first for workloads with many small draws and uniform snapshots.
+pub(super) const MAX_TRIANGLES: usize = 65_536;
 fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     current(|c| {
         if c.legacy.in_begin() {
@@ -130,6 +134,8 @@ impl Names {
 }
 #[derive(Default)]
 pub(super) struct Inputs {
+    budget: budget::Usage,
+    submission_failed: bool,
     vaos: vao::Arrays,
     array: Option<Store>,
     copy_read: Option<Store>,
@@ -256,18 +262,27 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
             return Err(INVALID_VALUE);
         }
         let mut group = lock(&c.objects);
+        // The supplied array can itself be a mapping of any deleted buffer.
+        // Hold unique stores until the last name has been read. Duplicate
+        // and unknown names cannot allocate beyond the live name table.
+        let mut removed = Vec::new();
+        removed
+            .try_reserve_exact((n as usize).min(group.buffers.buffers.len()))
+            .map_err(|_| OUT_OF_MEMORY)?;
         for i in 0..n as usize {
             // SAFETY: caller supplied n readable names.
             let key = unsafe { keys.add(i).read() };
             if let Some(store) = group.buffers.buffers.remove(&key) {
                 group.buffers.last = group.buffers.last.min(key - 1);
                 if let Some(store) = store {
-                    // A mapped name is automatically unmapped on deletion.
-                    // An inactive VAO can still retain the resulting bytes.
-                    let _ = lock(&store).unmap();
-                    c.inputs.forget(&store)
+                    removed.push(store);
                 }
             }
+        }
+        for store in removed {
+            // Inactive VAOs retain the automatic unmap's resulting bytes.
+            let _ = lock(&store).unmap();
+            c.inputs.forget(&store);
         }
         Ok(())
     })
@@ -341,28 +356,15 @@ extern "C" fn disabled(index: u32) {
     vao::enable(index, false)
 }
 fn admit(c: &Binding, n: usize) -> Result<()> {
-    c.frames.require_draw()?;
-    if c.inputs
-        .triangles()
-        .checked_add(n)
-        .is_none_or(|n| n > g31_linux::MAX_BATCH_DRAWS)
-    {
-        return Err(OUT_OF_MEMORY);
+    if c.inputs.submission_failed {
+        return Err(INVALID_OPERATION);
     }
-    Ok(())
+    c.frames.require_draw()?;
+    c.inputs.budget.check_count(n)
 }
 
 /// Append one immutable capture. Programmable and compatibility draws
 /// consume the same attachment checks and per-pass triangle budget.
-pub(super) fn append_captured(
-    c: &mut Binding,
-    state: Recorded,
-    vertices: Vec<[[f32; 2]; 3]>,
-    uv: Option<Vec<[[f32; 2]; 3]>>,
-) -> Result<()> {
-    append(c, state, vertices, uv, None, None)
-}
-
 fn append(
     c: &mut Binding,
     state: Recorded,
@@ -399,19 +401,23 @@ fn append(
     {
         return Err(INVALID_OPERATION);
     }
-    c.inputs.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
-    c.inputs.pending.push(Packet {
+    let packet = Packet {
         state,
         vertices,
         uv,
         position_z,
         colors,
         raster: c.raster,
-    });
-    Ok(())
+    };
+    c.inputs.push_packet(packet)
 }
 
-pub(super) type LegacyDraw = (Recorded, [[f32; 2]; 3], Option<[[f32; 2]; 3]>);
+pub(super) type LegacyDraw = (
+    Recorded,
+    [[f32; 2]; 3],
+    Option<[[f32; 2]; 3]>,
+    Option<[[f32; 4]; 3]>,
+);
 
 /// Publish all triangles from one compatibility primitive as a unit. A
 /// rejected triangle leaves every previously accepted packet untouched.
@@ -421,21 +427,29 @@ pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<(
     }
     admit(c, draws.len())?;
     let previous = c.inputs.pending.len();
-    c.inputs
-        .pending
-        .try_reserve(draws.len())
-        .map_err(|_| OUT_OF_MEMORY)?;
-    let single = |points| -> Result<_> {
+    let usage = c.inputs.budget;
+    fn single<T>(points: T) -> Result<Vec<T>> {
         let mut data = Vec::new();
         data.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
         data.push(points);
         Ok(data)
-    };
-    let result = draws.into_iter().try_for_each(|(state, vertices, uv)| {
-        append_captured(c, state, single(vertices)?, uv.map(single).transpose()?)
-    });
+    }
+    let result = draws
+        .into_iter()
+        .try_for_each(|(state, vertices, uv, colors)| {
+            let z = colors.as_ref().map(|_| single([0.; 3])).transpose()?;
+            append(
+                c,
+                state,
+                single(vertices)?,
+                uv.map(single).transpose()?,
+                z,
+                colors.map(single).transpose()?,
+            )
+        });
     if result.is_err() {
-        c.inputs.pending.truncate(previous)
+        c.inputs.pending.truncate(previous);
+        c.inputs.budget = usage;
     }
     result
 }
@@ -468,6 +482,7 @@ unsafe fn draw(
             .ok_or(OUT_OF_MEMORY)?;
         admit(c, n)?;
         let state = c.record()?;
+        c.inputs.check_draw(&state, n, count)?;
         let arrays = &c.inputs.vaos;
         // SAFETY: this synchronous capture completes before the GL caller
         // can release or overwrite its arrays. Any enabled VBO takes priority.
@@ -591,8 +606,10 @@ unsafe extern "C" fn instanced_base_elements(
 
 pub(super) extern "C" fn begin(color: u32) {
     current(|c| {
-        c.inputs.pending.clear();
-        c.inputs.clears.clear();
+        if c.inputs.submission_failed {
+            return Err(INVALID_OPERATION);
+        }
+        c.inputs.discard_packets();
         c.inputs.clear = Some(color);
         c.inputs.load_dirty = false;
         Ok(())
@@ -612,6 +629,9 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
 }
 pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
     current(|c| {
+        if c.inputs.submission_failed {
+            return Ok(INVALID_OPERATION);
+        }
         if mask & !(0x4000 | 0x100 | 0x400) != 0 {
             return Ok(INVALID_VALUE);
         }
@@ -632,28 +652,32 @@ pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
             c.inputs.clear = Some(color);
             c.inputs.load_dirty = true;
             c.inputs.reset_zs = zs;
-            c.inputs.pending.clear();
-            c.inputs.clears.clear();
+            c.inputs.discard_packets();
             (c.inputs.depth, c.inputs.stencil) = c.raster.ds_clear();
             return Ok(0);
         }
-        let i = &mut c.inputs;
-        if i.triangles() + 2 > g31_linux::MAX_BATCH_DRAWS || i.clears.try_reserve(1).is_err() {
-            return Ok(OUT_OF_MEMORY);
-        }
-        i.clears
-            .push((i.pending.len(), c.raster, mask, color.to_le_bytes()));
-        Ok(0)
+        Ok(c.inputs
+            .push_clear(c.raster, mask, color.to_le_bytes())
+            .err()
+            .unwrap_or(0))
     })
 }
 impl Inputs {
     fn has_work(&self) -> bool {
-        self.load_dirty || !self.pending.is_empty() || !self.clears.is_empty()
+        // EGL, GLX and FBO flushes use !pending() as a success shortcut.
+        // A failed prefix must keep blocking that shortcut until teardown.
+        self.submission_failed
+            || self.load_dirty
+            || !self.pending.is_empty()
+            || !self.clears.is_empty()
     }
-    fn triangles(&self) -> usize {
-        self.pending.iter().map(|p| p.vertices.len()).sum::<usize>()
-            + 2 * self.clears.len()
-            + if self.clear.is_none() { 2 } else { 0 }
+
+    fn submitted(&mut self, success: bool) {
+        self.discard_packets();
+        self.clear = None;
+        self.load_dirty = false;
+        self.reset_zs = false;
+        self.submission_failed |= !success;
     }
 }
 pub(super) extern "C" fn pending() -> bool {
@@ -757,6 +781,9 @@ pub(super) fn flush_target(
     let ready = current(|c| {
         let (has_depth, has_stencil) = c.frames.aspects();
         let i = &mut c.inputs;
+        if i.submission_failed {
+            return Ok(Some(Err(-1)));
+        }
         let attached = if flip_y {
             c.frames.default_zs
         } else {
@@ -765,7 +792,7 @@ pub(super) fn flush_target(
         let mut images = Vec::new();
         let mut ops = Vec::new();
         if images.try_reserve_exact(i.pending.len()).is_err()
-            || ops.try_reserve_exact(i.triangles()).is_err()
+            || ops.try_reserve_exact(i.operation_count()).is_err()
         {
             return Ok(Some(Err(g31_abi::NO_MEMORY)));
         }
@@ -852,20 +879,22 @@ pub(super) fn flush_target(
         let load = i
             .clear
             .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
-        let restore = !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
-        let submitted = if let Some(existing) = ds.filter(|_| restore) {
-            device.render_pass_keep_depth(target, dst.offset, load, &ops, existing, &[])
-        } else {
-            device.render_pass_at(target, dst.offset, load, &ops, ds, &[])
-        };
+        let restore = ds.is_some()
+            && !i.reset_zs
+            && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
+        let submitted = device.render_pass_streamed(
+            target,
+            u64::from(dst.offset),
+            load,
+            &ops,
+            ds,
+            restore,
+            &[],
+        );
         drop(ops);
         // A submitted or uncertain batch must never be replayed. Earlier
         // allocation/validation errors leave the recorded commands intact.
-        i.pending.clear();
-        i.clears.clear();
-        i.clear = None;
-        i.load_dirty = false;
-        i.reset_zs = false;
+        i.submitted(submitted.is_ok());
         Ok(Some(submitted.map_err(|_| -1)))
     });
     match ready {
@@ -876,6 +905,10 @@ pub(super) fn flush_target(
                 }
                 0
             } else {
+                current(|c| {
+                    c.inputs.submission_failed = true;
+                    Ok(())
+                });
                 -1
             }
         }

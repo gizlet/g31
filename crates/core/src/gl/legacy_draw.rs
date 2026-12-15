@@ -23,23 +23,26 @@ in vec4 tint;
 layout(location=0) out vec4 rgba;
 void main(){rgba=tint;}"#;
 const TEXTURE_VS: &str = r#"#version 330 core
-layout(location=0) in vec2 basis;
+layout(location=0) in vec3 basis;
 layout(location=1) in vec2 coords;
+layout(location=2) in vec4 primary;
 uniform mat4 mvp;
 uniform vec4 a; uniform vec4 b; uniform vec4 c;
 out vec2 uv;
+out vec4 smoothColor;
 void main(){
     float third=1.0-basis.x-basis.y;
     vec4 point=a*basis.x+b*basis.y+c*third;
     gl_Position=mvp*point;
     uv=coords;
+    smoothColor=primary;
 }"#;
 const TEXTURE_FS: &str = r#"#version 330 core
 in vec2 uv;
-uniform vec4 modulate;
+in vec4 smoothColor;
 uniform sampler2D image;
 layout(location=0) out vec4 rgba;
-void main(){rgba=texture(image,uv)*modulate;}"#;
+void main(){rgba=texture(image,uv)*smoothColor;}"#;
 const BASIS: [[f32; 2]; 3] = [[1., 0.], [0., 1.], [0., 0.]];
 
 fn compile(textured: bool) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
@@ -78,7 +81,7 @@ fn arguments(binary: &Program, vertices: &[Vertex; 3], mvp: &[f32; 16]) -> Resul
             "a" => &vertices[0].position,
             "b" => &vertices[1].position,
             "c" => &vertices[2].position,
-            "ca" | "modulate" => &vertices[0].color,
+            "ca" => &vertices[0].color,
             "cb" => &vertices[1].color,
             "cc" => &vertices[2].color,
             _ => return Err(INVALID_OPERATION),
@@ -113,7 +116,7 @@ pub(super) fn submit(
     if vertices.is_empty() {
         return Ok(());
     }
-    if vertices.len() / 3 > g31_linux::MAX_BATCH_DRAWS {
+    if vertices.len() / 3 > vertex::MAX_TRIANGLES {
         return Err(OUT_OF_MEMORY);
     }
     let stage = c.legacy.texture_stage()?;
@@ -128,10 +131,7 @@ pub(super) fn submit(
     for triangle in vertices.as_chunks::<3>().0 {
         let values = arguments(&binary, triangle, &mvp)?;
         let (texture, uv) = if let Some(sample) = &sample {
-            if triangle
-                .iter()
-                .any(|v| v.color != triangle[0].color || v.texcoord[3] != 1.)
-            {
+            if triangle.iter().any(|v| v.texcoord[3] != 1.) {
                 return Err(INVALID_OPERATION);
             }
             (
@@ -150,6 +150,7 @@ pub(super) fn submit(
             },
             BASIS,
             uv,
+            sample.as_ref().map(|_| triangle.map(|v| v.color)),
         ));
     }
     vertex::append_legacy(c, packets)
@@ -173,6 +174,8 @@ mod tests {
             assert!(Arc::ptr_eq(&p, &program(textured).unwrap()));
             assert_eq!(p.uv_attribute().is_some(), textured);
             assert_eq!(p.sampler().is_some(), textured);
+            assert_eq!(p.color_attribute().is_some(), textured);
+            assert_eq!(p.interpolator_count(), if textured { 2 } else { 1 });
             let mut triangle = [VERTEX; 3];
             triangle[2].position[2] = 9.;
             let mut mvp = [0.; 16];

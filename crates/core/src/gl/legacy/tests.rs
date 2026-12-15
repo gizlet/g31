@@ -477,10 +477,16 @@ fn gl11_list_rebinds_nonzero_texture_unit_and_rejects_a_second_stage() {
         floats(0x0b03, uv.as_mut_ptr());
         assert_eq!(uv, [0.75, 0.25, 0., 1.]);
         active(UNIT0);
+        let color = gl!(c"glColor4f", extern "C" fn(f32, f32, f32, f32));
         let draw = || {
             begin(4);
+            // Each corner must carry a distinct primary color into the
+            // textured fragment shader, including on a nonzero texture unit.
+            color(1., 0., 0., 1.);
             vertex(-1., -1.);
+            color(0., 1., 0., 0.5);
             vertex(1., -1.);
+            color(0., 0., 1., 1.);
             vertex(0., 1.);
             end();
         };

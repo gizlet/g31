@@ -299,6 +299,40 @@ mod tests {
     }
 
     #[test]
+    fn deleting_names_supplied_by_the_first_deleted_mapping_reads_the_complete_array() {
+        // SAFETY: the input mapping is readable on entry. Delete consumes
+        // the array before automatically invalidating its backing store.
+        unsafe {
+            let api = &*table();
+            let context = (api.create)(0x30a0, null_mut());
+            assert!((api.bind)(context));
+            let mut names = [0u32; 4];
+            generate(4, names.as_mut_ptr());
+            for name in names {
+                bind_buffer(ARRAY, name);
+                assert_eq!(is_buffer(name), 1);
+            }
+            bind_buffer(ARRAY, names[0]);
+            let list = [names[0], 0, names[0], names[1], names[2], names[3]];
+            let size = size_of_val(&list) as isize;
+            data(ARRAY, size, list.as_ptr().cast(), 0x88e4);
+            let input = map_range(ARRAY, 0, size, READ);
+            assert!(!input.is_null());
+            delete(list.len() as i32, input.cast());
+            for name in names {
+                assert_eq!(is_buffer(name), 0);
+            }
+            assert_eq!(error(api), 0);
+            assert_eq!(
+                current(|c| Ok(lock(&c.objects).buffers.budget.load(Ordering::Acquire))),
+                0
+            );
+            assert!((api.unbind)(context));
+            (api.destroy)(context);
+        }
+    }
+
+    #[test]
     fn explicit_flush_is_relative_and_does_not_overwrite_adjacent_bytes() {
         // SAFETY: all GL arrays and mapping lifetimes stay within the CPU test.
         unsafe {
@@ -334,6 +368,16 @@ mod tests {
                 Vec::<[[f32; 2]; 3]>::new()
             );
             assert_eq!(error(api), INVALID_OPERATION);
+            // The linked input is location zero. An unrelated enabled
+            // location still references this non-persistent mapping.
+            disabled(0);
+            attribute(7, 2, 0x1401, 0, 0, null());
+            enabled(7);
+            assert!(current(|c| c.inputs.capture(0, 3, None)).is_empty());
+            assert_eq!(error(api), INVALID_OPERATION);
+            disabled(7);
+            assert_eq!(current(|c| c.inputs.capture(0, 3, None)).len(), 1);
+            assert_eq!(error(api), 0);
             std::ptr::write_bytes(pointer0, 0x77, 8);
             assert!(map_range(ARRAY, 0, 1, READ).is_null());
             assert_eq!(error(api), INVALID_OPERATION);
