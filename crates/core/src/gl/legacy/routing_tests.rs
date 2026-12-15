@@ -407,3 +407,45 @@ fn discard_in_a_client_array_list_counts_the_copied_stream_at_replay_only() {
     assert_eq!(result(generated), 4);
     assert!(!(api.pending)());
 }
+
+#[test]
+fn legacy_points_lines_and_bias_replay_only_in_the_callers_context() {
+    let first = Context::open(None);
+    gl!(c"glNewList", Pair)(4, COMPILE);
+    gl!(c"glPointSize", extern "C" fn(f32))(5.);
+    gl!(c"glLineWidth", extern "C" fn(f32))(3.);
+    gl!(c"glPolygonOffset", extern "C" fn(f32, f32))(2., -3.);
+    gl!(c"glEnable", Set)(0x8037);
+    let mut origin = 0x8ca1;
+    let set = gl!(c"glPointParameteriv", unsafe extern "C" fn(u32, *const i32));
+    // SAFETY: one readable value. Replay must use its original contents.
+    unsafe { set(0x8ca0, &origin) }
+    origin = 0x8ca2;
+    primitive(0, 3);
+    primitive(2, 4);
+    primitive(3, 4);
+    primitive(1, 3);
+    gl!(c"glEndList", extern "C" fn())();
+    error(0);
+    assert_eq!(
+        (integer(0xb11), integer(0xb21), integer(0x8ca0)),
+        (1, 1, origin as u32)
+    );
+    // SAFETY: the currently bound test session is live.
+    let api = unsafe { &*table() };
+    assert!(!(api.pending)());
+    let _other = Context::open(Some(&first));
+    let [q, _] = queries();
+    gl!(c"glBeginQuery", Pair)(GENERATED, q);
+    gl!(c"glCallList", Set)(4);
+    gl!(c"glEndQuery", Set)(GENERATED);
+    error(0);
+    assert_eq!(result(q), 11);
+    assert!((api.pending)());
+    assert_eq!(
+        (integer(0xb11), integer(0xb21), integer(0x8ca0)),
+        (5, 3, 0x8ca1)
+    );
+    assert_eq!((integer(0x8038), integer(0x2a00) as i32), (2, -3));
+    assert_eq!(integer(0x8037), 1);
+}

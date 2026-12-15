@@ -138,7 +138,7 @@ pub(super) fn submit(
         c.inputs.record_generated(count);
         return Ok(());
     }
-    if mode != 4 || c.clip_mask != 0 {
+    if c.clip_mask != 0 {
         return Err(INVALID_OPERATION);
     }
     if count == 0 {
@@ -155,10 +155,13 @@ pub(super) fn submit(
     let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0)?;
     let mut packets = Vec::new();
     packets
-        .try_reserve_exact(vertices.len() / 3)
+        .try_reserve_exact(count)
         .map_err(|_| OUT_OF_MEMORY)?;
-    for triangle in vertices.as_chunks::<3>().0 {
-        let values = arguments(&binary, triangle, &mvp)?;
+    for primitive in vertices.chunks_exact(width) {
+        // The fixed-function shader uses one set of three basis vectors.
+        // Unused positions are never invoked or counted by the tiler.
+        let triangle = std::array::from_fn(|i| primitive[i.min(width - 1)]);
+        let values = arguments(&binary, &triangle, &mvp)?;
         let (texture, uv) = if let Some(sample) = &sample {
             if triangle.iter().any(|v| v.texcoord[3] != 1.) {
                 return Err(INVALID_OPERATION);
@@ -182,7 +185,7 @@ pub(super) fn submit(
             sample.as_ref().map(|_| triangle.map(|v| v.color)),
         ));
     }
-    vertex::append_legacy(c, packets)?;
+    vertex::append_legacy(c, mode, packets)?;
     c.inputs.record_generated(count);
     Ok(())
 }

@@ -3,6 +3,9 @@
 use super::mrt::{query, stages};
 use super::*;
 
+#[path = "primitives.rs"]
+mod primitives;
+
 const APP: &str = include_str!("../../../../../egl/tests/feedback.c");
 const BUFFER: u32 = 0x8c8e;
 const DISCARD: u32 = 0x8c89;

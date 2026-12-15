@@ -21,6 +21,7 @@ const CCW: u32 = 0x0901;
 const LOGIC: u32 = 0xbf2;
 
 mod indexed;
+pub(super) mod primitive;
 pub(super) use indexed::ColorUpdate;
 #[derive(Clone, Copy)]
 struct Color {
@@ -70,6 +71,7 @@ impl Color {
 }
 #[derive(Clone, Copy)]
 pub(super) struct State {
+    shape: primitive::Shape,
     pub samples: super::framebuffer::samples::Coverage,
     viewport: Option<[i32; 4]>,
     clip: Option<[i32; 4]>,
@@ -92,6 +94,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            shape: Default::default(),
             samples: Default::default(),
             viewport: None,
             clip: None,
@@ -267,7 +270,7 @@ impl State {
             }
             r
         };
-        Ok(RasterState {
+        let mut native = RasterState {
             viewport: self.viewport.map(convert),
             // The tiler sees top-origin storage. A GL render-to-texture
             // target stores row zero at the bottom, reversing its winding.
@@ -290,7 +293,9 @@ impl State {
             colors: None,
             flip_y,
             ..RasterState::default()
-        })
+        };
+        self.shape.apply(&mut native);
+        Ok(native)
     }
     pub(super) fn full_clear(&self, slots: u8) -> bool {
         self.scissor_box().is_none()
@@ -356,6 +361,9 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
     }
     if c.legacy.in_begin() {
         return Err(INVALID_OPERATION);
+    }
+    if let Some(enabled) = primitive::flag(c, cap, update)? {
+        return Ok(enabled);
     }
     if cap == super::legacy::RASTERIZER_DISCARD && c.compatibility {
         if let Some(on) = update {
@@ -529,7 +537,14 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glStencilFunc" => stencil_func as _,
         b"glStencilMask" => stencil_mask as _,
         b"glStencilOp" => stencil_ops as _,
-        _ => indexed::lookup(n),
+        _ => {
+            let pf = primitive::lookup(n);
+            if !pf.is_null() {
+                pf
+            } else {
+                indexed::lookup(n)
+            }
+        }
     }
 }
 

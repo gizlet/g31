@@ -62,6 +62,7 @@ enum Op {
     DrawBuffer(u32),
     DrawBuffers(Arc<[u32]>),
     ColorState(Option<u32>, super::raster::ColorUpdate),
+    PrimitiveChange(super::raster::primitive::Change),
     Base(u32),
     Call(u32),
     Calls(Arc<[u32]>),
@@ -524,6 +525,7 @@ impl Execution {
             Op::DrawBuffer(mode) => c.apply_draw_buffers(&[*mode], false),
             Op::DrawBuffers(modes) => c.apply_draw_buffers(modes, true),
             Op::ColorState(slot, change) => change.apply(c, *slot),
+            Op::PrimitiveChange(change) => change.apply(c),
             Op::Upload(data) => {
                 // Nested calls can repeatedly reference the same payload.
                 // Bound copied bytes per top-level replay as well as the
@@ -663,6 +665,12 @@ pub(super) fn draw_buffers(c: &mut Binding, modes: &[u32]) -> Result<()> {
     )
 }
 
+pub(super) fn primitive_change(
+    c: &mut Binding,
+    change: super::raster::primitive::Change,
+) -> Result<()> {
+    issue(c, Op::PrimitiveChange(change), super::legacy_draw::submit)
+}
 pub(super) fn color_state(
     c: &mut Binding,
     index: Option<u32>,

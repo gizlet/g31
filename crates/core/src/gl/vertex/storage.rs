@@ -348,6 +348,12 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if super::super::raster::primitive::values(c, name, |i, v| {
+            // SAFETY: only a documented range query emits the second value.
+            unsafe { out.add(i).write_unaligned(v.round() as i64) }
+        })? {
+            return Ok(());
+        }
         if name == 0x8005 {
             let value = c
                 .raster
@@ -373,6 +379,14 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
     command(|c| {
         if out.is_null() {
             return Err(INVALID_VALUE);
+        }
+        if index.is_none()
+            && super::super::raster::primitive::values(c, name, |i, v| {
+                // SAFETY: same scalar or two-component GLboolean contract.
+                unsafe { out.add(i).write(u8::from(v != 0.)) }
+            })?
+        {
+            return Ok(());
         }
         if name == 0x8005 && index.is_none() {
             let value = c.raster.blend_color.map(|v| u8::from(v != 0.));

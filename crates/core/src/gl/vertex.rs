@@ -498,8 +498,13 @@ fn admit(c: &Binding, n: usize) -> Result<()> {
 
 /// Append one immutable capture. Programmable and compatibility draws
 /// consume the same attachment checks and per-pass triangle budget.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "All streams must be captured with the same primitive and program"
+)]
 fn append(
     c: &mut Binding,
+    class: u32,
     state: Recorded,
     vertices: Vec<[[f32; 2]; 3]>,
     uv: Option<Vec<[[f32; 2]; 3]>>,
@@ -543,6 +548,7 @@ fn append(
     let active = c.frames.draw_slots() & state.program.output_mask();
     let raster = c
         .raster
+        .for_primitive(c.client, class, state.program.writes_point_size())?
         .with_secondary(state.program.dual_source())
         .routed(active);
     let packet = Packet {
@@ -567,7 +573,7 @@ pub(super) type LegacyDraw = (
 
 /// Publish all triangles from one compatibility primitive as a unit. A
 /// rejected triangle leaves every previously accepted packet untouched.
-pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<()> {
+pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>) -> Result<()> {
     if draws.is_empty() {
         return Ok(());
     }
@@ -586,6 +592,7 @@ pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<(
             let z = colors.as_ref().map(|_| single([0.; 3])).transpose()?;
             append(
                 c,
+                class,
                 state,
                 single(vertices)?,
                 uv.map(single).transpose()?,
@@ -647,9 +654,6 @@ unsafe fn draw(
             _ => return Err(INVALID_ENUM),
         };
         let discard = c.inputs.discard();
-        if class != TRIANGLES && !discard {
-            return Err(INVALID_OPERATION);
-        }
         vao::require(c)?;
         c.validate_blend()?;
         c.inputs.feedback.validate_mode(class)?;
@@ -680,7 +684,13 @@ unsafe fn draw(
         if !discard && state.program.vertex_only() {
             return Err(INVALID_OPERATION);
         }
+        let rotations = if matches!(mode, 5 | 6) && c.raster.first_provoking() && !discard {
+            primitives.div_ceil(size_of::<usize>())
+        } else {
+            0
+        };
         let scratch = count
+            + rotations
             + if mode != TRIANGLES || restart {
                 primitives * width
             } else {
@@ -708,8 +718,9 @@ unsafe fn draw(
                 .inputs
                 .captured(c.frames.device.as_ref(), plan, Some((&state, &vertices)));
         }
-        let n = total / 3;
+        let n = total / width;
         let work = order.indices.len()
+            + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
         let [position, texture, color] = state.locations.map(usize::from);
@@ -762,11 +773,15 @@ unsafe fn draw(
             .map(|_| unsafe { arrays.gather(color, &order) })
             .transpose()?;
         let old = c.inputs.budget;
-        append(c, state, vertices, uv, position_z, position_w, colors)?;
+        append(
+            c, class, state, vertices, uv, position_z, position_w, colors,
+        )?;
         let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
         if outcome.is_err() {
             c.inputs.pending.pop();
             c.inputs.budget = old;
+        } else if let Some(packet) = c.inputs.pending.last_mut() {
+            order.prepare_raster(packet)
         }
         outcome
     })
@@ -1288,6 +1303,7 @@ fn submit_bound<'a>(
         let mut state = packet.raster.resolve(height, flip_y, attached)?;
         packet.raster.samples.apply(&mut state, dst.samples);
         if !has_depth {
+            state.depth_bias = None;
             state.depth = None
         }
         if !has_stencil {

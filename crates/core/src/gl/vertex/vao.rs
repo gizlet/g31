@@ -153,7 +153,7 @@ impl Arrays {
             generic
         };
         let mut out = Vec::new();
-        let draws = order.indices.len() / 3 * order.instances;
+        let draws = order.indices.len() / order.width * order.instances;
         out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
         if !attr.enabled {
             // Disabled attributes take the current context value. This is
@@ -173,7 +173,7 @@ impl Arrays {
         }
         let data = bytes.as_ref().map(|b| b.data.as_slice());
         for instance in 0..order.instances {
-            for indices in order.indices.as_chunks::<3>().0 {
+            for indices in order.indices.chunks_exact(order.width) {
                 let mut tri = [[0.; 4]; 3];
                 for (dst, &v) in tri.iter_mut().zip(indices) {
                     let index = if attr.divisor == 0 {
@@ -272,6 +272,9 @@ impl Arrays {
 /// Capture the element stream once, before locking any vertex inputs.
 /// Element and array bindings are allowed to alias the very same store.
 pub(super) struct VertexOrder {
+    // Each record holds up to three lanes. Never fetch padding indices.
+    width: usize,
+    rotate: Vec<bool>,
     pub(super) indices: Vec<usize>,
     pub(super) instances: usize,
 }
@@ -294,12 +297,61 @@ impl VertexOrder {
         if mode == TRIANGLES && restart.is_none() {
             return unsafe { Self::new(arrays, first, count, index, instances, base) };
         }
-        let input =
+        let mut input =
             unsafe { Self::elements(arrays, first, count, index, instances, base, restart)? };
+        if c.raster.first_provoking() && matches!(mode, 5 | 6) && !c.inputs.discard() {
+            // GL 3.3 table 2.14 selects the first non-center vertex of
+            // a fan, and vertex i of a strip regardless of its winding.
+            input
+                .rotate
+                .try_reserve_exact(count.saturating_sub(2))
+                .map_err(|_| OUT_OF_MEMORY)?;
+            for segment in input.indices.split(|&i| i == usize::MAX) {
+                input
+                    .rotate
+                    .extend((0..segment.len().saturating_sub(2)).map(|i| mode == 6 || i % 2 != 0));
+            }
+        }
         input.assemble(mode, restart.is_some())
     }
 
+    /// Preserve the feedback order. Rotate only the copy that will be
+    /// rasterized, after the vertex-only job has captured its immutable input.
+    pub(super) fn prepare_raster(&self, packet: &mut Packet) {
+        if self.rotate.is_empty() {
+            return;
+        }
+        for (i, rotate) in self
+            .rotate
+            .iter()
+            .cycle()
+            .take(packet.vertices.len())
+            .copied()
+            .enumerate()
+        {
+            if rotate {
+                packet.vertices[i].rotate_left(1);
+                if let Some(uv) = &mut packet.uv {
+                    uv[i].rotate_left(1)
+                }
+                if let Some(z) = &mut packet.position_z {
+                    z[i].rotate_left(1)
+                }
+                if let Some(w) = &mut packet.position_w {
+                    w[i].rotate_left(1)
+                }
+                if let Some(colors) = &mut packet.colors {
+                    colors[i].rotate_left(1)
+                }
+            }
+        }
+    }
     fn assemble(mut self, mode: u32, restart: bool) -> Result<Self> {
+        self.width = match mode {
+            0 => 1,
+            1..=3 => 2,
+            _ => 3,
+        };
         if restart {
             let mut indices = Vec::new();
             // Compare restart markers before adding base_vertex. Each
@@ -413,7 +465,12 @@ impl VertexOrder {
         } else {
             indices.extend(first..first.checked_add(count).ok_or(INVALID_OPERATION)?);
         }
-        Ok(Self { indices, instances })
+        Ok(Self {
+            indices,
+            instances,
+            width: 3,
+            rotate: Vec::new(),
+        })
     }
 }
 

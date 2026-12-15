@@ -72,6 +72,14 @@ pub(super) fn stages(app: &str, es: bool, fragment: &str) -> [[CString; 2]; 2] {
     literal_stages(app, version, fragment)
 }
 fn literal_stages(app: &str, version: &str, fragment: &str) -> [[CString; 2]; 2] {
+    named_stages(app, version, "vertex", fragment)
+}
+pub(super) fn named_stages(
+    app: &str,
+    version: &str,
+    vertex: &str,
+    fragment: &str,
+) -> [[CString; 2]; 2] {
     let decode = |s: &str| {
         s.trim()
             .strip_prefix('"')
@@ -81,7 +89,7 @@ fn literal_stages(app: &str, version: &str, fragment: &str) -> [[CString; 2]; 2]
             .replace(r"\n", "\n")
     };
     let version = decode(version);
-    ["vertex", fragment].map(|stage| {
+    [vertex, fragment].map(|stage| {
         let key = format!("static const char {stage}[] =");
         let body = app.split_once(&key).unwrap().1.split_once("\";").unwrap().0;
         let body: String = format!("{body}\"").trim().lines().map(decode).collect();

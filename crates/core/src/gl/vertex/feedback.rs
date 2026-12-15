@@ -536,8 +536,9 @@ impl Packet {
     fn capture_vertices(&self, count: usize) -> Result<Vec<g31_linux::Vertex>> {
         let mut out = Vec::new();
         out.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
+        let width = self.raster.primitive_vertices();
         for v in 0..count {
-            let (t, i) = (v / 3, v % 3);
+            let (t, i) = (v / width, v % width);
             let [x, y] = self.vertices.get(t).ok_or(INVALID_OPERATION)?[i];
             let z = self.position_z.as_ref().map_or(0., |z| z[t][i]);
             let w = self.position_w.as_ref().map_or(1., |w| w[t][i]);

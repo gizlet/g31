@@ -658,6 +658,12 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if super::raster::primitive::values(c, name, |i, value| {
+            // SAFETY: only a documented range query emits the second integer.
+            unsafe { out.add(i).write_unaligned(value.round() as i32) }
+        })? {
+            return Ok(());
+        }
         if name == 0x8005 {
             if c.legacy.in_begin() {
                 return Err(INVALID_OPERATION);
