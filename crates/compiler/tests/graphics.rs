@@ -3,6 +3,8 @@ use g31_compiler::graphics::{
     link_with_clip_distances,
 };
 
+#[path = "graphics/feedback.rs"]
+mod feedback;
 #[path = "graphics/mrt.rs"]
 mod mrt;
 
@@ -85,13 +87,16 @@ fn model_exports(
                 let sampled = [r[8], r[9], 0.75, 0.5];
                 r[..4].copy_from_slice(&sampled);
             }
-            0xc0808 | 0xc0848 | 0xc0888 | 0xc08c8 => {
+            opcode if opcode & !(15 << 6) == 0xc0808 => {
                 assert_eq!((msg, sr), (2, 4));
-                addr = Some(((add >> 6) & 3) as usize);
+                addr = Some(((add >> 6) & 15) as usize);
             }
-            0xc9e88 => {
+            opcode if opcode & !(3 << 9) == 0xc9888 => {
                 assert_eq!((msg, sr), (6, 0));
-                output[addr.take().unwrap()] = Some(r[..4].try_into().unwrap());
+                let count = 1 + ((add >> 9) & 3) as usize;
+                let mut out = [f32::NAN; 4];
+                out[..count].copy_from_slice(&r[..count]);
+                output[addr.take().unwrap()] = Some(out);
             }
             0xc8f41 => {
                 assert_eq!((msg, sr), (13, 60));

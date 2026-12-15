@@ -1,0 +1,276 @@
+//! A standalone stream-out vertex program with the same linked uniform and
+//! attribute locations as the optional raster program. It exports the raw
+//! GLSL values before clipping, perspective division or viewport conversion.
+use super::*;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FeedbackOutput {
+    pub name: String,
+    pub components: u8,
+    pub buffer: u8,
+    pub offset: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FeedbackVarying {
+    pub name: String,
+    /// Vector width and number of array elements in the public GL query.
+    pub components: u8,
+    pub size: u8,
+}
+
+#[derive(Debug)]
+pub struct FeedbackProgram {
+    code: Vec<u8>,
+    pub(super) push: Vec<Push>,
+    words: usize,
+    outputs: Vec<FeedbackOutput>,
+    varyings: Vec<FeedbackVarying>,
+    strides: Vec<u32>,
+    interleaved: bool,
+}
+
+impl FeedbackProgram {
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+    pub fn outputs(&self) -> &[FeedbackOutput] {
+        &self.outputs
+    }
+    pub fn varyings(&self) -> &[FeedbackVarying] {
+        &self.varyings
+    }
+    pub fn strides(&self) -> &[u32] {
+        &self.strides
+    }
+    pub fn interleaved(&self) -> bool {
+        self.interleaved
+    }
+    pub fn push(&self, values: &[f32]) -> Result<Vec<u32>> {
+        if values.len() != self.words {
+            return Err(error(1, "uniform data size mismatch"));
+        }
+        let mut words = reserve(self.push.len() + 1).map_err(|_| error(1, "out of memory"))?;
+        for slot in &self.push {
+            words.push(match *slot {
+                Push::Literal(v) => v,
+                Push::Uniform(i) => values[i as usize].to_bits(),
+                // The first three register pairs remain reserved but no
+                // transform-feedback code reads the viewport or depth range.
+                Push::Viewport(_) | Push::Depth => 0,
+            });
+        }
+        if !words.len().is_multiple_of(2) {
+            words.push(0);
+        }
+        Ok(words)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Vector(Value),
+    Attribute(u8),
+}
+
+fn blank_program(v: &Shader<'_>) -> Result<Program> {
+    let pos = v.input.ok_or(error(1, "missing vertex input"))?;
+    Ok(Program {
+        code: Vec::new(),
+        fragment_entry: 0,
+        uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
+        words: 0,
+        vertex_push: Vec::new(),
+        fragment_push: Vec::new(),
+        attribute: owned(pos.name)?,
+        attribute_active: false,
+        position_width: pos.width as u8,
+        locations: v.locations,
+        color: None,
+        targets: Vec::new(),
+        blend_returns: [0; 8],
+        output_mask: 0,
+        broadcast: false,
+        advanced: Default::default(),
+        varying: None,
+        sampler: None,
+        uv: None,
+        depth_restore: false,
+        clip_mask: 0,
+        capture: None,
+    })
+}
+
+fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
+    if name == "gl_Position" {
+        return Ok((Source::Vector(v.main), 4, 1));
+    }
+    if let Some(d) = v.output.filter(|d| d.name == name) {
+        let source = if v.color.is_some() {
+            Source::Attribute(1)
+        } else {
+            Source::Vector(v.varying.ok_or(error(d.line, "unassigned vertex output"))?)
+        };
+        return Ok((source, d.width as u8, 1));
+    }
+    if v.color_varying.is_some_and(|d| d.name == name) {
+        return Ok((Source::Attribute(2), 4, 1));
+    }
+    if let Some((decl, value)) = v.extra.iter().find(|(d, _)| d.name == name) {
+        return Ok((
+            Source::Vector(value.ok_or(error(decl.line, "unassigned vertex output"))?),
+            decl.width as u8,
+            1,
+        ));
+    }
+    let max = v.clip_count as usize;
+    let (start, len) = if name == "gl_ClipDistance" {
+        (0, max)
+    } else {
+        let index = name
+            .strip_prefix("gl_ClipDistance[")
+            .and_then(|n| n.strip_suffix(']'))
+            .filter(|n| n.len() == 1)
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or(error(1, "unknown transform feedback varying"))?;
+        (index, 1)
+    };
+    if len == 0 || start + len > max {
+        return Err(error(1, "invalid clip-distance capture"));
+    }
+    let mut value = Value { idx: [0; 16], len };
+    for i in 0..len {
+        value.idx[i] = v.clip[start + i].ok_or(error(1, "unassigned clip distance"))?;
+    }
+    Ok((Source::Vector(value), 1, len as u8))
+}
+
+/// Link a GL vertex stage with captured varyings and an optional fragment
+/// stage. The order of names is also the query and storage order.
+pub fn link_with_feedback(
+    vertex: &Shader<'_>,
+    fragment: Option<&Shader<'_>>,
+    clip: u8,
+    bindings: &[(&str, u32, u32)],
+    enabled: u8,
+    names: &[&str],
+    interleaved: bool,
+) -> Result<Program> {
+    if vertex.stage != Stage::Vertex || vertex.language == Language::Spirv {
+        return Err(error(1, "transform feedback requires a GLSL vertex shader"));
+    }
+    let mut program = if let Some(fs) = fragment {
+        link_with_indexed_targets(vertex, fs, clip, bindings, enabled)?
+    } else if !names.is_empty() {
+        blank_program(vertex)?
+    } else {
+        return Err(error(1, "missing fragment shader or feedback outputs"));
+    };
+    if names.is_empty() {
+        return Ok(program);
+    }
+    if names.len() > if interleaved { 16 } else { 4 } {
+        return Err(error(1, "too many transform feedback outputs"));
+    }
+    let oom = |_| error(1, "out of memory");
+    let mut outputs = reserve(16).map_err(oom)?;
+    let mut varyings = reserve(names.len()).map_err(oom)?;
+    let mut sources = reserve(16).map_err(oom)?;
+    let mut strides = reserve(4).map_err(oom)?;
+    strides.resize(if interleaved { 1 } else { names.len() }, 0u32);
+    let mut live = [false; super::super::MAX_NODES];
+    for (i, &name) in names.iter().enumerate() {
+        if names[..i].contains(&name)
+            || (name.starts_with("gl_ClipDistance[") && names.contains(&"gl_ClipDistance"))
+        {
+            return Err(error(1, "overlapping transform feedback outputs"));
+        }
+        let (source, components, size) = capture(vertex, name)?;
+        let count = components * size;
+        if !interleaved && count > 4 {
+            return Err(error(1, "separate output exceeds four components"));
+        }
+        varyings.push(FeedbackVarying {
+            name: owned(name)?,
+            components,
+            size,
+        });
+        let buffer = if interleaved { 0 } else { i };
+        for start in (0..count).step_by(4) {
+            if outputs.len() == 16 {
+                return Err(error(1, "feedback store limit"));
+            }
+            let width = (count - start).min(4);
+            let offset = strides[buffer];
+            strides[buffer] += u32::from(width) * 4;
+            outputs.push(FeedbackOutput {
+                name: owned(name)?,
+                components: width,
+                buffer: buffer as u8,
+                offset,
+            });
+            let part = match source {
+                Source::Vector(v) => {
+                    let mut part = Value {
+                        idx: [0; 16],
+                        len: width as usize,
+                    };
+                    for lane in 0..part.len {
+                        part.idx[lane] = v.idx[start as usize + lane];
+                        live[part.idx[lane]] = true;
+                    }
+                    Source::Vector(part)
+                }
+                other => other,
+            };
+            sources.push(part);
+        }
+    }
+    let inputs = dependencies(vertex, &mut live);
+    let mut emitter = prepare(vertex, &mut program.uniforms, &mut program.words, inputs)?;
+    for (i, source) in sources.into_iter().enumerate() {
+        match source {
+            Source::Vector(value) => {
+                if inputs & 15 != 0 {
+                    emitter.emit(Op::Attribute)?;
+                }
+                for (lane, &id) in value.idx[..value.len].iter().enumerate() {
+                    emitter.scalar(id, lane as u8)?;
+                }
+            }
+            Source::Attribute(slot) => {
+                emitter.emit(Op::AttributeAt(slot))?;
+                for lane in 0..outputs[i].components {
+                    emitter.emit(Op::Move {
+                        dst: lane,
+                        src: 8 + lane,
+                    })?;
+                }
+            }
+        }
+        emitter.emit(Op::VaryingAddress(i as u8))?;
+        emitter.emit(Op::StoreVaryingN(outputs[i].components))?;
+    }
+    let mut code = Vec::new();
+    let (push, _) = encode(emitter, &mut code)?;
+    program.attribute_active |= inputs & ((1 << program.position_width) - 1) != 0;
+    if let Some(uv) = vertex
+        .uv
+        .filter(|_| vertex.color.is_some() || inputs & 12 != 0)
+    {
+        program.uv = Some(owned(uv.name)?);
+    }
+    if let Some(color) = vertex.color {
+        program.color = Some(owned(color.name)?);
+    }
+    program.capture = Some(FeedbackProgram {
+        code,
+        push,
+        words: program.words,
+        outputs,
+        varyings,
+        strides,
+        interleaved,
+    });
+    Ok(program)
+}

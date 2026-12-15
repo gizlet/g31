@@ -475,6 +475,8 @@ impl<'a> Module<'a> {
             uniforms: Vec::new(),
             input: self.input.map(|v| decl(v.len)),
             output: self.output.map(|v| decl(v.len)),
+            extra: Vec::new(),
+            clip_count: 0,
             nodes: self.nodes,
             lines: self.lines,
             main,

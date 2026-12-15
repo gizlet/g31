@@ -2,6 +2,8 @@
 use super::{Builtin, Language, targets::Slots};
 use super::{COLOR_INPUT, Result, Shader, Stage, Value, error, reserve};
 use crate::Expr;
+mod feedback;
+pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,14 +47,27 @@ pub struct Program {
     uv: Option<String>,
     depth_restore: bool,
     clip_mask: u8,
+    capture: Option<FeedbackProgram>,
 }
 
 impl Program {
     /// Both stages, each with its own prefetch window. VS starts at 0.
     pub fn code(&self) -> &[u8] {
+        if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
+            return f.code();
+        }
         &self.code
     }
+    pub fn feedback(&self) -> Option<&FeedbackProgram> {
+        self.capture.as_ref()
+    }
+    pub fn vertex_only(&self) -> bool {
+        self.code.is_empty() && self.capture.is_some()
+    }
     pub fn fragment_entry(&self) -> usize {
+        if self.vertex_only() {
+            return self.code().len();
+        }
         self.fragment_entry
     }
     pub fn uniforms(&self) -> &[Uniform] {
@@ -73,6 +88,12 @@ impl Program {
         };
         slots
             .iter()
+            .chain(
+                self.feedback()
+                    .filter(|_| stage == Stage::Vertex)
+                    .into_iter()
+                    .flat_map(|f| f.push.iter()),
+            )
             .any(|slot| matches!(slot,Push::Uniform(i) if words.contains(i)))
     }
     pub fn uniform_words(&self) -> usize {
@@ -164,6 +185,12 @@ impl Program {
     /// Return stage-local push words, padded to complete FAU register
     /// pairs. Do not reuse the corresponding allocations across live draws.
     pub fn push(&self, stage: Stage, viewport: [u32; 2], values: &[f32]) -> Result<Vec<u32>> {
+        if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
+            if stage == Stage::Fragment {
+                return Err(error(1, "capture-only program has no fragment stage"));
+            }
+            return f.push(values);
+        }
         if values.len() != self.words {
             return Err(error(1, "uniform data size mismatch"));
         }
@@ -599,15 +626,12 @@ fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u64 {
     mask
 }
 
-fn build(
-    shader: &Shader<'_>,
+fn prepare<'a>(
+    shader: &'a Shader<'a>,
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
-    varying: bool,
-    clip: u8,
-    colors: Slots,
-    code: &mut Vec<u8>,
-) -> Result<(Vec<Push>, [usize; 8])> {
+    live: u64,
+) -> Result<Emitter<'a>> {
     let oom = |_| error(1, "out of memory");
     let mut slots = reserve(64).map_err(oom)?;
     if shader.stage == Stage::Vertex {
@@ -618,7 +642,7 @@ fn build(
         // shader literals into these two mutable viewport words.
         slots.extend([Push::Depth; 2]);
     }
-    let live = live_inputs(shader, varying) >> 4;
+    let live = live >> 4;
     let mut cursor = 0;
     let mut uniform_map = [0; 56];
     for u in &shader.uniforms {
@@ -660,7 +684,11 @@ fn build(
     };
     emitter.assigned.resize(shader.nodes.len(), 0);
     emitter.refs.resize(shader.nodes.len(), 0);
-    emitter.stage(varying, clip, colors)?;
+
+    Ok(emitter)
+}
+
+fn encode(emitter: Emitter<'_>, code: &mut Vec<u8>) -> Result<(Vec<Push>, [usize; 8])> {
     let ops = &emitter.instructions;
     code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
@@ -680,6 +708,20 @@ fn build(
     }
     code.resize(code.len() + PREFETCH_PADDING, 0);
     Ok((emitter.slots, returns))
+}
+
+fn build(
+    shader: &Shader<'_>,
+    uniforms: &mut Vec<Uniform>,
+    words: &mut usize,
+    varying: bool,
+    clip: u8,
+    colors: Slots,
+    code: &mut Vec<u8>,
+) -> Result<(Vec<Push>, [usize; 8])> {
+    let mut emitter = prepare(shader, uniforms, words, live_inputs(shader, varying))?;
+    emitter.stage(varying, clip, colors)?;
+    encode(emitter, code)
 }
 
 pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
@@ -842,6 +884,7 @@ fn link_bound(
     Ok(Program {
         code,
         depth_restore: false,
+        capture: None,
         clip_mask: mask,
         fragment_entry,
         uniforms,

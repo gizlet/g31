@@ -5,8 +5,9 @@ mod emit;
 mod spirv;
 mod targets;
 pub use emit::{
-    Program, Uniform, clear_target, copy_target, depth_restore, link, link_with_broadcast,
-    link_with_clip_distances, link_with_indexed_targets, link_with_targets,
+    FeedbackOutput, FeedbackProgram, FeedbackVarying, Program, Uniform, clear_target, copy_target,
+    depth_restore, link, link_with_broadcast, link_with_clip_distances, link_with_feedback,
+    link_with_indexed_targets, link_with_targets,
 };
 pub use spirv::link_spirv;
 use targets::{Builtin, Outputs};
@@ -68,6 +69,7 @@ pub struct Shader<'a> {
     uniforms: Vec<Decl<'a>>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
+    extra: Vec<(Decl<'a>, Option<Value>)>,
     outputs: Outputs<'a>,
     nodes: Vec<Expr>,
     lines: Vec<usize>,
@@ -79,6 +81,7 @@ pub struct Shader<'a> {
     color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
     clip: [Option<usize>; 8],
+    clip_count: u8,
 }
 
 impl Shader<'_> {
@@ -134,6 +137,7 @@ struct Reader<'a> {
     uniforms: Vec<Decl<'a>>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
+    extra: Vec<(Decl<'a>, Option<Value>)>,
     outputs: Outputs<'a>,
     uniform_words: usize,
     profile: Profile,
@@ -294,8 +298,16 @@ impl<'a> Reader<'a> {
             }
             self.leaf(decl, if uv { 2 } else { 0 })?;
         } else if output {
-            if self.output.replace(decl).is_some() {
-                return Err(error(line, "expected one vertex varying"));
+            if self.output.is_none() {
+                self.output = Some(decl);
+            } else {
+                if self.extra.len() >= 15 {
+                    return Err(error(line, "too many vertex outputs"));
+                }
+                self.extra
+                    .try_reserve(1)
+                    .map_err(|_| error(line, "out of memory"))?;
+                self.extra.push((decl, None));
             }
         } else {
             self.uniform(decl)?;
@@ -372,6 +384,7 @@ impl<'a> Reader<'a> {
             .into_iter()
             .flatten()
             .any(|d| d.name == name)
+            || self.extra.iter().any(|(d, _)| d.name == name)
             || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
             || name == "sampler2D"
@@ -774,11 +787,16 @@ impl<'a> Reader<'a> {
                 let target = self.p.take()?;
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
-                let declared = self.output.filter(|d| d.name == target.text);
-                let (slot, expected) = match self.stage {
-                    Stage::Vertex if target.text == "gl_Position" => (&mut main, 4),
-                    Stage::Vertex if declared.is_some() => (&mut varying, declared.unwrap().width),
-                    _ => return Err(error(t.line, "assignment to undeclared shader output")),
+                let (slot, expected) = if target.text == "gl_Position" {
+                    (&mut main, 4)
+                } else if let Some(d) = self.output.filter(|d| d.name == target.text) {
+                    (&mut varying, d.width)
+                } else if let Some((d, v)) =
+                    self.extra.iter_mut().find(|(d, _)| d.name == target.text)
+                {
+                    (v, d.width)
+                } else {
+                    return Err(error(t.line, "assignment to undeclared shader output"));
                 };
                 if value.len != expected || slot.replace(value).is_some() {
                     return Err(error(t.line, "invalid or repeated output assignment"));
@@ -809,6 +827,7 @@ impl<'a> Reader<'a> {
             uniforms: self.uniforms,
             input: self.input,
             output: self.output,
+            extra: self.extra,
             outputs: self.outputs,
             nodes: self.p.nodes,
             lines: self.p.lines,
@@ -820,6 +839,14 @@ impl<'a> Reader<'a> {
             color_varying: self.color_varying,
             locations: self.locations,
             clip,
+            clip_count: bound.map_or_else(
+                || {
+                    clip.iter()
+                        .rposition(Option::is_some)
+                        .map_or(0, |i| i as u8 + 1)
+                },
+                |n| n as u8,
+            ),
         };
         if self.profile == Profile::Sampled {
             let live = emit::live_inputs(&shader, false);
@@ -947,6 +974,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         input: None,
         output: None,
+        extra: Vec::new(),
         outputs: Outputs::default(),
         uniform_words: 0,
         profile,
