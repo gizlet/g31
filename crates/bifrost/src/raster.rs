@@ -3,7 +3,7 @@
 //! deliberately separate from the tile-buffer blend.
 use crate::{
     Error,
-    triangle::{GEOMETRY_BYTES, VS_PUSH},
+    triangle::{GEOMETRY_BYTES, VS_PUSH, bind_vertex_inputs},
     word,
 };
 // In addition to primitive-level trivial reject, partially crossing
@@ -109,9 +109,13 @@ pub struct RasterState {
     pub color_mask: u8,
     pub depth: Option<DepthTest>,
     pub stencil: Option<StencilTest>,
-    /// A second vec2 attribute is packed into the zw lanes of the same
-    /// RGBA32F fetch. Each triangle has its own, immutable copy.
+    /// Object-space Z of each vertex. Absent for the packed vec2 path.
+    pub position_z: Option<[f32; 3]>,
+    /// For vec2 positions, UV occupies the zw lanes of the position fetch.
+    /// With position_z set, it has a separate attribute index.
     pub uv: Option<[[f32; 2]; 3]>,
+    /// Per-vertex RGBA, supplied in attribute slot two after XYZ and UV.
+    pub colors: Option<[[f32; 4]; 3]>,
 }
 impl Default for RasterState {
     fn default() -> Self {
@@ -124,7 +128,9 @@ impl Default for RasterState {
             color_mask: 15,
             depth: None,
             stencil: None,
+            position_z: None,
             uv: None,
+            colors: None,
         }
     }
 }
@@ -177,7 +183,16 @@ impl RasterState {
         if self.color_mask > 15 || (!has_zs && (self.depth.is_some() || self.stencil.is_some())) {
             return Err(Error::InvalidTarget);
         }
-        if self.uv.iter().flatten().flatten().any(|x| !x.is_finite()) {
+        if self.uv.iter().flatten().flatten().any(|x| !x.is_finite())
+            || self.position_z.iter().flatten().any(|x| !x.is_finite())
+            || self
+                .colors
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|x| !x.is_finite())
+            || self.colors.is_some() && (self.position_z.is_none() || self.uv.is_none())
+        {
             return Err(Error::InvalidTarget);
         }
         let full = [0, 0, size[0] as i32, size[1] as i32];
@@ -185,6 +200,14 @@ impl RasterState {
         let sc = self.scissor.unwrap_or(full);
         if vp[2..].iter().any(|n| !(0..=65536).contains(n)) || sc[2..].iter().any(|n| *n < 0) {
             return Err(Error::InvalidExtent);
+        }
+        if let Some(z) = self.position_z {
+            bind_vertex_inputs(b, z, self.uv, self.colors)?;
+        } else if let Some(uv) = self.uv {
+            for (i, [u, v]) in uv.into_iter().enumerate() {
+                word(b, 968 + 16 * i, u.to_bits());
+                word(b, 972 + 16 * i, v.to_bits());
+            }
         }
         let mut lo = 0u32;
         let mut hi = 0u32;
@@ -245,12 +268,6 @@ impl RasterState {
         word(b, 576, (1 << 9) | (1 << 11) | u32::from(load));
         word(b, 580, self.blend.equation(self.color_mask));
         word(b, 584, (3 << 3) | mode);
-        if let Some(uv) = self.uv {
-            for (i, [u, v]) in uv.into_iter().enumerate() {
-                word(b, 968 + 16 * i, u.to_bits());
-                word(b, 972 + 16 * i, v.to_bits());
-            }
-        }
         Ok(())
     }
 }

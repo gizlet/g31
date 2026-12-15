@@ -1,4 +1,4 @@
-use g31_bifrost::{Error, JobHeader, JobType, triangle::*};
+use g31_bifrost::{Error, JobHeader, JobType, isa::GraphicsOp, raster::RasterState, triangle::*};
 
 const A: Addresses = Addresses {
     geometry: 0x02000000,
@@ -16,6 +16,186 @@ const PASS: Triangle = Triangle {
 };
 fn wd(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn indexed_attribute_and_smooth_input_machine_words() {
+    use GraphicsOp::*;
+    // Decode the split ADD opcode, staging base, wait mask and the two
+    // message types directly from the four little-endian packet words.
+    for (op, next, add, staging, message, following) in [
+        (AttributeAt(0), AttributeAt(1), 0x43808, 8, 2, 2),
+        (AttributeAt(1), AttributeAt(2), 0x43848, 8, 2, 2),
+        (AttributeAt(2), Move { dst: 0, src: 8 }, 0x43888, 8, 2, 0),
+        (AttributeAt(15), VaryingAddress(2), 0x43bc8, 8, 2, 2),
+        (VaryingAddress(1), StoreVarying, 0xc0848, 4, 2, 6),
+        (VaryingAddress(2), StoreVarying, 0xc0888, 4, 2, 6),
+        (Interpolate, Sample2D, 0x50304, 8, 1, 3),
+        (
+            InterpolateClip(1),
+            Move { dst: 0, src: 8 },
+            0x5030c,
+            8,
+            1,
+            0,
+        ),
+    ] {
+        let clause = op.encode(Some(next)).unwrap();
+        let [a, b, c, d] = std::array::from_fn(|i| wd(&clause, 4 * i));
+        assert_eq!(((a & 7) << 17) | ((c >> 2) & 0x1ffff), add);
+        assert_eq!((d >> 5) & 63, staging);
+        assert_eq!((d >> 11) & 255, 1);
+        assert_eq!((d >> 22) & 31, message);
+        assert_eq!(d >> 27, following);
+        if message == 2 {
+            // Bifrost two-source reversed high register pair.
+            assert_eq!(
+                (63 - ((a >> 28) | ((b & 1) << 4)), 63 - ((b >> 1) & 63)),
+                (61, 62)
+            );
+        }
+    }
+    assert_eq!(
+        AttributeAt(0).encode(Some(Attribute)),
+        Attribute.encode(Some(Attribute))
+    );
+    assert!(AttributeAt(16).encode(Some(StoreVarying)).is_err());
+    assert!(AttributeAt(2).encode(None).is_err());
+}
+
+const Z: [f32; 3] = [-9., 0.125, 31.];
+const UV: [[f32; 2]; 3] = [[-0.5, 4.], [1., 0.], [0.125, 0.25]];
+const RGBA: [[f32; 4]; 3] = [[1., 0., 0., 0.75], [0., 1., 0., 1.], [0., 0., 1., 0.25]];
+fn attributes() -> RasterState {
+    RasterState {
+        position_z: Some(Z),
+        uv: Some(UV),
+        colors: Some(RGBA),
+        ..RasterState::default()
+    }
+}
+
+#[test]
+fn interleaved_inputs_and_two_distinct_fragment_streams() {
+    let mut jobs = PASS.encode(A, 0x809).unwrap();
+    attributes()
+        .apply(&mut jobs.geometry, PASS.size, false)
+        .unwrap();
+    jobs.bind_smooth_streams(A.geometry, 2).unwrap();
+    let b = &jobs.geometry;
+    let w = |at| wd(b, at);
+    assert_eq!(w(460), 0x30003);
+    assert_eq!(w(524), 0x20000);
+    assert_eq!(w(528), 0x2200); // ordinary interpolation has no discard
+    assert_eq!(w(136), 0x02000950);
+    assert_eq!(w(768), 0x020008c1);
+    assert_eq!((w(776), w(780)), (48, 144));
+    for (i, at) in [2384, 2392, 2400].into_iter().enumerate() {
+        assert_eq!(w(at), 0x2fc00200);
+        assert_eq!(w(at + 4), 16 * i as u32);
+    }
+    for vertex in 0..3 {
+        let [x, y] = PASS.points[vertex];
+        let [u, v] = UV[vertex];
+        for (slot, attr) in [[x, y, Z[vertex], 1.], [u, v, 0., 1.], RGBA[vertex]]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 2240 + vertex * 48 + w(2388 + slot * 8) as usize;
+            assert_eq!(
+                std::array::from_fn(|j| w(at + 4 * j)),
+                attr.map(f32::to_bits)
+            );
+        }
+    }
+    assert_eq!(
+        (w(144), w(400), w(408)),
+        (0x02000740, 0x02000740, 0x02000350)
+    );
+    for (i, gpu) in [0x02000401, 0x02000781, 0x020007c1].into_iter().enumerate() {
+        let off = 1856 + 16 * i;
+        assert_eq!((w(off), w(off + 8), w(off + 12)), (gpu, 16, 48));
+    }
+    assert_eq!((w(848), w(856)), (0x2fc00001, 0x2fc00002));
+    for range in [784..800, 1904..1920, 1920..2112, 2408..2432] {
+        assert!(b[range].iter().all(|&v| v == 0));
+    }
+}
+
+#[test]
+fn packed_xyuv_and_short_xyz_layouts_do_not_expose_an_absent_slot() {
+    for (z, uv, n, start) in [
+        (None, Some(UV), 1, 960),
+        (Some(Z), None, 1, 2240),
+        (Some(Z), Some(UV), 2, 2240),
+    ] {
+        let mut b = PASS.encode(A, 0x809).unwrap().geometry;
+        RasterState {
+            position_z: z,
+            uv,
+            ..Default::default()
+        }
+        .apply(&mut b, PASS.size, false)
+        .unwrap();
+        assert_eq!(wd(&b, 460), 0x10000 | n);
+        assert_eq!(wd(&b, 776), n * 16);
+        assert_eq!(wd(&b, 780), n * 48);
+        assert_eq!(wd(&b, 768), 0x02000001 + start);
+        if z.is_none() {
+            assert_eq!(wd(&b, 968), UV[0][0].to_bits());
+            assert_eq!(wd(&b, 972), UV[0][1].to_bits());
+            assert!(b[2240..].iter().all(|&x| x == 0));
+        } else {
+            assert_eq!(wd(&b, 2248), Z[0].to_bits());
+            assert!(b[2384 + 8 * n as usize..].iter().all(|&x| x == 0));
+        }
+    }
+}
+
+#[test]
+fn reject_missing_or_nonfinite_attributes_and_stale_relocations() {
+    let mut jobs = PASS.encode(A, 0x809).unwrap();
+    let original = jobs.geometry;
+    for invalid in [
+        RasterState {
+            position_z: None,
+            ..attributes()
+        },
+        RasterState {
+            uv: None,
+            ..attributes()
+        },
+        RasterState {
+            position_z: Some([0., 1., f32::NAN]),
+            ..attributes()
+        },
+        RasterState {
+            colors: Some([[f32::INFINITY; 4]; 3]),
+            ..attributes()
+        },
+        RasterState {
+            uv: Some([[0., f32::NEG_INFINITY]; 3]),
+            ..attributes()
+        },
+    ] {
+        assert_eq!(
+            invalid.apply(&mut jobs.geometry, PASS.size, true),
+            Err(Error::InvalidTarget)
+        );
+        assert_eq!(jobs.geometry, original);
+    }
+    assert!(jobs.bind_smooth_streams(A.geometry, 3).is_err());
+    assert!(jobs.bind_smooth_streams(A.geometry + 64, 2).is_err());
+    for off in [128, 136, 768] {
+        let mut b = original;
+        b[off] ^= 64;
+        assert!(attributes().apply(&mut b, PASS.size, false).is_err());
+    }
+    let overlap = Addresses {
+        target: A.geometry + 2240,
+        ..A
+    };
+    assert_eq!(PASS.encode(overlap, 0x809).unwrap_err(), Error::Overlap);
 }
 
 #[test]

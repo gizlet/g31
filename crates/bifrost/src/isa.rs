@@ -243,8 +243,10 @@ pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicsOp {
     Attribute,
+    /// Fetch four f32 lanes from a vertex attribute into r8..11.
+    AttributeAt(u8),
     Interpolate,
-    /// A smooth vec4 of clip distances read before regular varyings.
+    /// An indexed smooth vec4, including color or user clip distances.
     InterpolateClip(u8),
     DiscardNegative(u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
@@ -277,7 +279,7 @@ pub enum GraphicsOp {
 impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
-            Self::Attribute | Self::VaryingAddress(_) => 2,
+            Self::Attribute | Self::AttributeAt(_) | Self::VaryingAddress(_) => 2,
             Self::Interpolate | Self::InterpolateClip(_) => 1,
             Self::Sample2D | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
@@ -313,6 +315,19 @@ impl GraphicsOp {
         let ids = (2 << 20) | (1 << 25) | (8 << 31);
         Ok(match self {
             Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),
+            AttributeAt(index) => {
+                if index >= 16 {
+                    return Err(Error::InvalidTarget);
+                }
+                // LD_ATTR_IMM.v4.f32: vertex and instance IDs on ports
+                // 0 and 1, four-bit attribute index at ADD bits 6..9.
+                clause(
+                    ids,
+                    FMA_NOP,
+                    0x43808 | u32::from(index) << 6,
+                    header | (8 << 18),
+                )
+            }
             // Center-sampled, vec4 f32, LD_VAR_IMM index 0. The offset
             // operand is unused for center mode. Supply FAU zero.
             Interpolate => clause(34 << 25, FMA_NOP, 0x50304, header | (8 << 18)),

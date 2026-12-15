@@ -17,7 +17,17 @@ pub enum StoreOrder {
 /// and the per-draw input/output area. The trailing tiler allocation includes
 /// the heap descriptor at CONTEXT + 192.
 pub const CLIP_BUFFERS: usize = 2112;
-pub const GEOMETRY_BYTES: usize = 2240;
+/// Three vertices of up to three interleaved RGBA32F attributes, followed
+/// by one 8-byte attribute descriptor per active index. The input buffer
+/// descriptor stays at 768 and retains its zero terminator.
+pub const EXTENDED_VERTICES: usize = 2240;
+pub const EXTENDED_INPUT: usize = EXTENDED_VERTICES + 3 * 3 * 16;
+pub const GEOMETRY_BYTES: usize = 2432;
+const _: () = assert!(
+    EXTENDED_INPUT + 3 * 8 <= GEOMETRY_BYTES
+        && EXTENDED_VERTICES.is_multiple_of(64)
+        && GEOMETRY_BYTES.is_multiple_of(64)
+);
 pub const VS_PUSH: usize = 1344;
 pub const FS_PUSH: usize = 1600;
 pub const VARYING_BUFFERS: usize = 1856;
@@ -55,6 +65,15 @@ pub struct Jobs<C = [u8; isa::GRAPHICS_CODE_BYTES]> {
 }
 
 impl<C> Jobs<C> {
+    /// Ordinary smooth vertex outputs (UV and optionally RGBA). Unlike
+    /// clip distances they do not introduce a fragment discard.
+    pub fn bind_smooth_streams(&mut self, gpu: u64, streams: usize) -> Result<(), Error> {
+        if !(1..=2).contains(&streams) {
+            return Err(Error::InvalidTarget);
+        }
+        self.bind_streams(gpu, streams, VARYING_BUFFERS)
+    }
+
     /// Up to two additional f32 vec4 streams carry eight user clip
     /// distances. Vertex slot 0 remains the mandatory SNAP4 position.
     /// The fragment table starts at vertex slot 1.
@@ -62,26 +81,37 @@ impl<C> Jobs<C> {
         if !(1..=3).contains(&streams) {
             return Err(Error::InvalidTarget);
         }
-        end(gpu, GEOMETRY_BYTES as u64, 64)?;
-        let b = &mut self.geometry;
-        let addr = |at: usize| gpu + at as u64;
-        word(b, VS + 12, 1 | ((streams as u32 + 1) << 16));
-        word(b, FS + 12, (streams as u32) << 16);
+        self.bind_streams(gpu, streams, CLIP_BUFFERS)?;
         // Discards affect coverage. Force late Z/S writes so clipped
         // samples cannot update depth, stencil or occlusion state.
         word(
-            b,
+            &mut self.geometry,
             FS + 16,
             (2 << 8) | (2 << 12) | (1 << 16) | (3 << 21) | (3 << 23),
         );
-        double(b, 144, addr(CLIP_BUFFERS));
-        double(b, 400, addr(CLIP_BUFFERS));
+        Ok(())
+    }
+
+    fn bind_streams(&mut self, gpu: u64, streams: usize, table: usize) -> Result<(), Error> {
+        end(gpu, GEOMETRY_BYTES as u64, 64)?;
+        let b = &mut self.geometry;
+        let addr = |at: usize| gpu + at as u64;
+        if b[152..160] != addr(OUTPUT).to_le_bytes() {
+            return Err(Error::InvalidAddress);
+        }
+        // The low halfword holds the attribute count. Preserve it when
+        // attaching a new set of varyings to a multi-attribute draw.
+        b[VS + 14..VS + 16].copy_from_slice(&(streams as u16 + 1).to_le_bytes());
+        word(b, FS + 12, (streams as u32) << 16);
+        double(b, 144, addr(table));
+        double(b, 400, addr(table));
         double(b, 408, addr(OUTPUT + 8));
-        b[CLIP_BUFFERS..].fill(0);
-        b.copy_within(OUTPUT_BUFFER..OUTPUT_BUFFER + 16, CLIP_BUFFERS);
+        // Keep one terminator after the position and smooth outputs.
+        b[table..table + (streams + 2) * 16].fill(0);
+        b.copy_within(OUTPUT_BUFFER..OUTPUT_BUFFER + 16, table);
         for i in 0..streams {
             let slot = i + 1;
-            let base = CLIP_BUFFERS + slot * 16;
+            let base = table + slot * 16;
             word(b, OUTPUT + 8 * slot, (191 << 22) | slot as u32);
             word(b, OUTPUT + 8 * slot + 4, 0);
             double(b, base, addr(VARYING_DATA + 64 * i) | 1);
@@ -130,6 +160,51 @@ fn vec4(b: &mut [u8], at: usize, values: [f32; 4]) {
     for (i, x) in values.into_iter().enumerate() {
         word(b, at + i * 4, x.to_bits());
     }
+}
+
+/// Expand a fresh position-only fetch into an interleaved array. The
+/// original points reside in VERTICES. Keep those XY values unchanged.
+pub(crate) fn bind_vertex_inputs(
+    b: &mut [u8; GEOMETRY_BYTES],
+    z: [f32; 3],
+    uv: Option<[[f32; 2]; 3]>,
+    colors: Option<[[f32; 4]; 3]>,
+) -> Result<(), Error> {
+    let gpu = u64::from_le_bytes(b[128..136].try_into().unwrap())
+        .checked_sub(INPUT_BUFFER as u64)
+        .ok_or(Error::InvalidAddress)?;
+    end(gpu, GEOMETRY_BYTES as u64, 64)?;
+    if b[136..144] != (gpu + INPUT as u64).to_le_bytes()
+        || b[INPUT_BUFFER..INPUT_BUFFER + 8] != ((gpu + VERTICES as u64) | 1).to_le_bytes()
+    {
+        return Err(Error::InvalidAddress);
+    }
+    let count = 1 + usize::from(uv.is_some()) + usize::from(colors.is_some());
+    let stride = count * 16;
+    for (i, depth) in z.into_iter().enumerate() {
+        let at = EXTENDED_VERTICES + i * stride;
+        let old = VERTICES + i * 16;
+        b.copy_within(old..old + 8, at);
+        word(b, at + 8, depth.to_bits());
+        word(b, at + 12, 1.0f32.to_bits());
+        if let Some(tex) = uv {
+            vec4(b, at + 16, [tex[i][0], tex[i][1], 0.0, 1.0]);
+        }
+        if let Some(rgba) = colors {
+            vec4(b, at + 32, rgba[i]);
+        }
+    }
+    for i in 0..count {
+        // All reads address buffer 0, with a distinct signed byte offset.
+        word(b, EXTENDED_INPUT + i * 8, (191 << 22) | (1 << 9));
+        word(b, EXTENDED_INPUT + i * 8 + 4, (i * 16) as u32);
+    }
+    double(b, INPUT_BUFFER, (gpu + EXTENDED_VERTICES as u64) | 1);
+    word(b, INPUT_BUFFER + 8, stride as u32);
+    word(b, INPUT_BUFFER + 12, (3 * stride) as u32);
+    double(b, 136, gpu + EXTENDED_INPUT as u64);
+    b[VS + 12..VS + 14].copy_from_slice(&(count as u16).to_le_bytes());
+    Ok(())
 }
 
 impl Triangle {
@@ -362,25 +437,15 @@ impl Triangle {
                 word(b, storage + i * 4, value);
             }
         }
-        if varying {
-            // Position = VS output 0. Color = VS output 1 / FS input 0,
-            // backed by buffer 1 in the same terminated buffer array.
-            word(b, VS + 12, 0x20001);
-            word(b, FS + 12, 0x10000);
-            double(b, 144, addr(VARYING_BUFFERS));
-            double(b, 400, addr(VARYING_BUFFERS));
-            double(b, 408, addr(OUTPUT + 8));
-            word(b, OUTPUT + 8, (191 << 22) | 1);
-            b.copy_within(OUTPUT_BUFFER..OUTPUT_BUFFER + 16, VARYING_BUFFERS);
-            double(b, VARYING_BUFFERS + 16, addr(VARYING_DATA) | 1);
-            word(b, VARYING_BUFFERS + 24, 16);
-            word(b, VARYING_BUFFERS + 28, 48);
-        }
-        Ok(Jobs {
+        let mut jobs = Jobs {
             geometry,
             fragment,
             code,
-        })
+        };
+        if varying {
+            jobs.bind_smooth_streams(a.geometry, 1)?;
+        }
+        Ok(jobs)
     }
 }
 
