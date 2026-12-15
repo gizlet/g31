@@ -39,6 +39,15 @@ _Static_assert(offsetof(struct g31_compute_address,destroy_address)==112,"addres
 _Static_assert(offsetof(struct g31_compute_address,submit_address)==120,"address submit");
 _Static_assert(sizeof(struct g31_address_info)==12,"address reflection");
 _Static_assert(sizeof(struct g31_compute_address)==128,"compute address extension");
+_Static_assert(sizeof(struct g31_ballot_info)==32,"ballot metadata");
+_Static_assert(offsetof(struct g31_ballot_info,declared_push_mask)==28,"declared push mask");
+_Static_assert(offsetof(struct g31_ballot_info,push_mask)==24,"ballot push mask");
+_Static_assert(offsetof(struct g31_ballot_info,requirements)==20,"ballot feature mask");
+_Static_assert(sizeof(struct g31_compute_ballot)==200,"ballot extension");
+_Static_assert(offsetof(struct g31_compute_ballot,base)==0,"subgroup prefix");
+_Static_assert(offsetof(struct g31_compute_ballot,compile_ballot)==176,"ballot compile");
+_Static_assert(offsetof(struct g31_compute_ballot,destroy_ballot)==184,"ballot destroy");
+_Static_assert(offsetof(struct g31_compute_ballot,submit_ballot)==192,"ballot submit");
 _Static_assert(sizeof(struct g31_subgroup_info)==12,"subgroup metadata");
 _Static_assert(sizeof(struct g31_compute_subgroup)==176,"subgroup extension");
 _Static_assert(offsetof(struct g31_compute_subgroup,base)==0,"visibility prefix");
@@ -858,7 +867,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -893,6 +902,11 @@ int main(void) {
         !subgroup->submit_subgroup || subgroup->compile_subgroup(NULL,0,NULL,NULL,0,NULL) ||
         subgroup->submit_subgroup(NULL,NULL,NULL,0,1,G31_SUBGROUP_STRIDE)) return 17;
     subgroup->destroy_subgroup(NULL);
+    const struct g31_compute_ballot *ballot=(const struct g31_compute_ballot *)api->compute();
+    if (!ballot || !ballot->compile_ballot || !ballot->destroy_ballot || !ballot->submit_ballot ||
+        ballot->compile_ballot(NULL,0,NULL,NULL,0,NULL) ||
+        ballot->submit_ballot(NULL,NULL,NULL,0,NULL,0,1,128)) return 18;
+    ballot->destroy_ballot(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||
