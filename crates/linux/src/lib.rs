@@ -13,6 +13,7 @@ pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, MemoryKind};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
+pub use triangle::input::{MAX_BATCH_DRAWS, indexed_positions, vertex_positions};
 
 use std::{
     fs::File,

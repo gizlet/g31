@@ -1,5 +1,6 @@
 //! A linked vertex/tiler submission and a separate dependent fragment
 //! submission. A draw instance owns all writable state including its heap.
+pub(super) mod input;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
     CLEAR_BYTES, JobHeader, JobType,
