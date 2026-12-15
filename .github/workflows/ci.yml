@@ -81,6 +81,12 @@ jobs:
         run: cargo xtask probe-egl
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx
+      - name: Check application event ownership during Present
+        run: >-
+          timeout 120 xvfb-run -a
+          -s '-screen 0 640x480x24 -screen 1 320x240x24 +extension GLX -nolisten tcp -noreset'
+          cargo test --locked --offline -p g31-glx --
+          --ignored --exact events::tests::private_xge_queue_preserves_application_events
       - name: Exercise the Linux Vulkan loader against staged files
         env:
           VK_DRIVER_FILES: ${{ github.workspace }}/dist/runtime/share/vulkan/icd.d/g31_icd.json

@@ -75,3 +75,17 @@ cargo xtask verdict --manifest dist/graphics.json --runs runs
 Host benchmark files under runs/host contain scalar shader compilation
 samples and paired upload measurements. They never count as board evidence.
 The verdict for a development package is expected to report incomplete.
+
+## Acceptance
+
+```console
+cargo xtask probe --profile all
+cargo xtask accept --plan profiles/p0.toml
+```
+
+The first command inspects local prerequisites without opening a render
+node. The second runs the available host checks, benchmarks, deterministic
+builds and Linux loader checks and evaluates existing board evidence.
+Device dispatch, CTS and game automation are still incomplete. Missing
+inputs or evidence yield exit 2. An assertion failure yields exit 1.
+Neither command deploys a build, updates a baseline or publishes a release.
