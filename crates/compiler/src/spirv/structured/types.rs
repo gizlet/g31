@@ -1,6 +1,6 @@
 //! Type graph and annotations. Physical pointer forward declarations
 //! are restricted to the physical model. Logical Vulkan modules have one
-//! storage descriptor containing a runtime array of four-word structs.
+//! storage descriptor containing a runtime array of fixed-size records.
 use super::*;
 
 impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
@@ -12,7 +12,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 self.ids.get_mut(*id as usize)?.named = true;
                 text
             }
-            (6, [id, member, text @ ..]) if *id != 0 && *member < 4 => {
+            (6, [id, member, text @ ..]) if *id != 0 && *member < 8 => {
                 self.ids.get_mut(*id as usize)?.members |= 1 << member;
                 text
             }
@@ -35,29 +35,37 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         }
         let d = &mut self.ids.get_mut(id as usize)?.decor;
         match (op, tail) {
+            (71, [0]) if self.model == Model::Subgroup && !d.relaxed => d.relaxed = true,
+            (71, [25]) if self.model == Model::Subgroup && !d.non_readable => d.non_readable = true,
             (71, [1, key]) if d.spec.is_none() => d.spec = Some(*key),
             (71, [2]) if !d.block => d.block = true,
             (71, [6, stride])
                 if !d.stride
                     && matches!(
                         (self.model, *stride),
-                        (Model::Physical, 4) | (Model::Logical, 16)
+                        (Model::Physical, 4) | (Model::Logical, 16) | (Model::Subgroup, 32)
                     ) =>
             {
                 d.stride = true
             }
-            (71, [33, binding]) if self.model == Model::Logical && d.binding.is_none() => {
+            (71, [33, binding]) if self.model != Model::Physical && d.binding.is_none() => {
                 d.binding = Some(*binding)
             }
-            (71, [34, set]) if self.model == Model::Logical && d.set.is_none() => {
+            (71, [34, set]) if self.model != Model::Physical && d.set.is_none() => {
                 d.set = Some(*set)
             }
+            (71, [11, b @ (36 | 38 | 40 | 41)])
+                if self.model == Model::Subgroup && d.builtin.is_none() =>
+            {
+                d.builtin = Some(*b)
+            }
             (71, [11, b @ (25 | 28)]) if d.builtin.is_none() => d.builtin = Some(*b),
-            (72, [i, 35, offset]) if *i < 4 && offset.is_multiple_of(4) => {
+            (72, [i, 35, offset]) if *i < 8 && offset.is_multiple_of(4) => {
                 if d.offset[*i as usize].replace(*offset).is_some() {
                     return None;
                 }
             }
+            (72, [0, 25]) if self.model == Model::Subgroup && d.write_only == 0 => d.write_only = 1,
             (72, [i, kind @ (24 | 25)]) if *i < 4 && self.model == Model::Physical => {
                 let bit = 1 << i;
                 if (d.read_only | d.write_only) & bit != 0 {
@@ -78,18 +86,24 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         use Type::*;
         let (id, ty) = match (op, args) {
             (19, [id]) => (*id, Void),
+            (20, [id]) if self.model == Model::Subgroup => (*id, Bool),
             (21, [id, 32, 0]) => (*id, Uint),
             (21, [id, 32, 1]) => (*id, Int),
             (23, [id, t, 3]) if self.ty(*t)? == Uint => (*id, Vector(*t)),
             (29, [id, t])
                 if matches!(
                     (self.model, self.ty(*t)?),
-                    (Model::Physical, Uint) | (Model::Logical, Struct([_, _, _, _]))
+                    (Model::Physical, Uint)
+                        | (Model::Logical, Struct([_, _, _, _]))
+                        | (Model::Subgroup, Struct([_, _, _, _, _, _, _, _]))
                 ) =>
             {
                 (*id, Array(*t))
             }
-            (30, [id, fields @ ..]) if (1..=4).contains(&fields.len()) => {
+            (30, [id, fields @ ..])
+                if (1..=4).contains(&fields.len())
+                    || self.model == Model::Subgroup && fields.len() == 8 =>
+            {
                 for &field in fields {
                     if !matches!(
                         self.def(field)?,
@@ -107,7 +121,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     (PUSH, Pointer(PHYSICAL, _))
                     | (PHYSICAL, Uint | Struct(_) | Pointer(PHYSICAL, _))
                         if self.model == Model::Physical => {}
-                    (STORAGE, Uint | Struct(_)) if self.model == Model::Logical => (),
+                    (STORAGE, Uint | Struct(_)) if self.model != Model::Physical => (),
                     _ => return None,
                 }
                 if self.def(*id) == Some(Def::Forward) {
@@ -160,9 +174,14 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             (59, [ptr, id, class]) => {
                 let element = self.ty(self.pointer(*ptr, *class)?)?;
                 let variable = match (*class, element) {
-                    (PUSH, Struct(_)) => &mut self.push,
+                    (PUSH, Struct(_)) if self.model != Model::Subgroup => &mut self.push,
                     (INPUT, Vector(_)) => &mut self.input,
-                    (STORAGE, Struct(_)) if self.model == Model::Logical => &mut self.storage,
+                    (STORAGE, Struct(_)) if self.model != Model::Physical => &mut self.storage,
+                    (INPUT, Uint) if self.model == Model::Subgroup => {
+                        let builtin = self.ids.get(*id as usize)?.decor.builtin?;
+                        let field = [36, 38, 40, 41].iter().position(|&n| n == builtin)?;
+                        &mut self.subgroup[field]
+                    }
                     _ => return None,
                 };
                 if variable.replace(*id).is_some() {
@@ -192,7 +211,17 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                         return None;
                     }
                 }
+                Def::Global(_) if self.subgroup.contains(&Some(index as u32)) => {
+                    d.builtin.take()?;
+                    d.relaxed = false;
+                }
                 Def::Global(_) if self.storage == Some(index as u32) => {
+                    if self.model == Model::Subgroup {
+                        if !d.non_readable {
+                            return None;
+                        }
+                        d.non_readable = false;
+                    }
                     d.set.take()?;
                     d.binding.take()?;
                 }
@@ -207,9 +236,11 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 Def::Type(Type::Array(_)) if d.stride => d.stride = false,
                 Def::Type(Type::Array(_)) => return None,
                 Def::Type(Type::Struct(fields)) => {
-                    // Only the inner 16-byte record in a Vulkan memory-
-                    // model module is a struct nested in a runtime array.
-                    if d.block != (self.model == Model::Physical || fields.len() != 4) {
+                    let nested = matches!(
+                        (self.model, fields.len()),
+                        (Model::Logical, 4) | (Model::Subgroup, 8)
+                    );
+                    if d.block == nested {
                         return None;
                     }
                     d.block = false;
@@ -227,6 +258,15 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             }
         }
         Some(())
+    }
+
+    // glslang marks some built-in inputs and their loads as relaxed
+    // precision. Consume that decoration only for the typed field load,
+    // never for GlobalInvocationId or a computed storage index.
+    pub(crate) fn subgroup_input(&mut self, variable: u32, result: u32) -> Option<usize> {
+        let field = self.subgroup.iter().position(|v| *v == Some(variable))?;
+        self.ids.get_mut(result as usize)?.decor.relaxed = false;
+        Some(field)
     }
 
     pub(crate) fn block(&self, ty: u32, layout: &[u32], read: u8, write: u8) -> Option<&'a [u32]> {

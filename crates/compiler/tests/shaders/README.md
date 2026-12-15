@@ -352,3 +352,69 @@ spirv-val --target-env vulkan1.2 visibility-consumer-barrier.spv
 glslang -V --target-env vulkan1.2 -g0 -Os -DEXPLICIT_BARRIER=1 -DQUEUE_FAMILY=1 -o visibility-consumer-family-barrier.spv visibility-consumer.comp
 spirv-val --target-env vulkan1.2 visibility-consumer-family-barrier.spv
 ```
+
+## Compute subgroups
+
+The BASIC shaders write one 32-byte std430 record per global X invocation
+to set 0 binding 0. Their only group operation is
+[OpGroupNonUniformElect](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect).
+Each record holds five uint results and three guard words.
+
+| Byte offset | Value |
+| --- | --- |
+| 0 | Subgroup size |
+| 4 | Number of subgroups in this workgroup |
+| 8 | Subgroup ID within the workgroup |
+| 12 | Invocation ID within the subgroup |
+| 16 | Election result, 1 for the elected invocation and 0 otherwise |
+| 20, 24, 28 | Left unchanged |
+
+The fixed cases use local X sizes 4, 7, 8 and 16. Validate election
+separately in each subgroup of each workgroup. An elected invocation has
+the smallest participating lane ID in this straight-line program. Lane ID
+has [no guaranteed relationship to local X](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-sgli).
+
+`subgroup-id.comp` uses specialization ID 5 and defaults to four X
+invocations. The Vulkan 1.3 target emits `LocalSizeId`, which requires
+`maintenance4`. Its raw module applies SpecId 5 to two declarations.
+Supply one specialization map entry for both. The Vulkan 1.1 target uses
+a specialized [WorkgroupSize](https://docs.vulkan.org/refpages/latest/refpages/source/WorkgroupSize.html)
+composite, which takes precedence over the literal local size.
+
+`subgroup-barrier.comp` places subgroup memory and control barriers
+between the fourth store and the election. This single converged block
+has no external reads or cross-lane data dependencies. Its ordered stores
+write only the calling invocation's row. Other scopes and explicit
+availability and visibility requests are outside this subset.
+
+`subgroup-vmm.comp` selects the Logical Vulkan memory model with
+`#pragma use_vulkan_memory_model`. Its eight X invocations use the same
+record layout. The five storage writes carry `NonPrivatePointer`. The
+barrier before election uses Subgroup scope and AcquireRelease with
+UniformMemory (0x48). The shader requires `vulkanMemoryModel` and
+`GroupNonUniform`. It uses no device-scope operations.
+
+From this directory, use glslang 16.7.0 and SPIRV-Tools 1.4.363.0.
+
+```console
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-4.spv subgroup-4.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-7.spv subgroup-7.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-8.spv subgroup-8.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-16.spv subgroup-16.comp
+glslang -V --target-env vulkan1.1 -o subgroup-7-raw.spv subgroup-7.comp
+glslang -V --target-env vulkan1.3 -g0 -Os -o subgroup-id.spv subgroup-id.comp
+glslang -V --target-env vulkan1.3 -o subgroup-id-raw.spv subgroup-id.comp
+glslang -V --target-env vulkan1.1 -g0 -Os -o subgroup-id-legacy.spv subgroup-id.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-barrier.spv subgroup-barrier.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o subgroup-vmm.spv subgroup-vmm.comp
+spirv-val --target-env vulkan1.2 subgroup-4.spv
+spirv-val --target-env vulkan1.2 subgroup-7.spv
+spirv-val --target-env vulkan1.2 subgroup-8.spv
+spirv-val --target-env vulkan1.2 subgroup-16.spv
+spirv-val --target-env vulkan1.1 subgroup-7-raw.spv
+spirv-val --target-env vulkan1.3 subgroup-id.spv
+spirv-val --target-env vulkan1.3 subgroup-id-raw.spv
+spirv-val --target-env vulkan1.1 subgroup-id-legacy.spv
+spirv-val --target-env vulkan1.2 subgroup-barrier.spv
+spirv-val --target-env vulkan1.2 subgroup-vmm.spv
+```

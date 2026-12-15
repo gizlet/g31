@@ -8,6 +8,7 @@ pub mod glsl;
 pub mod polygon;
 pub use glsl::graphics;
 pub mod spirv;
+pub mod subgroup;
 pub mod tessellation;
 pub mod visibility;
 

@@ -15,6 +15,7 @@ pub(crate) const PHYSICAL: u32 = 5349;
 pub(crate) enum Model {
     Physical,
     Logical,
+    Subgroup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub(crate) enum Type<'a> {
     Signature,
     Uint,
     Int,
+    Bool,
     Vector(u32),
     Array(u32),
     Struct(&'a [u32]),
@@ -51,7 +53,9 @@ struct Decoration {
     spec: Option<u32>,
     set: Option<u32>,
     binding: Option<u32>,
-    offset: [Option<u32>; 4],
+    offset: [Option<u32>; 8],
+    relaxed: bool,
+    non_readable: bool,
     read_only: u8,
     write_only: u8,
 }
@@ -71,6 +75,7 @@ pub(crate) struct Parser<'a, V, P> {
     pub(crate) push: Option<u32>,
     pub(crate) input: Option<u32>,
     pub(crate) storage: Option<u32>,
+    subgroup: [Option<u32>; 4],
     pub(crate) device_scope: bool,
     pub(crate) vulkan_memory: bool,
     model: Model,
@@ -144,6 +149,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         const ADDRESS: u8 = 2;
         const VULKAN: u8 = 4;
         const DEVICE: u8 = 8;
+        const BASIC: u8 = 16;
         let mut capabilities = 0;
         while self.peek()? == 17 {
             let (_, [cap]) = self.next()? else {
@@ -153,7 +159,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 1 => SHADER,
                 5347 if self.model == Model::Physical => ADDRESS,
                 5345 => VULKAN,
-                5346 => DEVICE,
+                5346 if self.model != Model::Subgroup => DEVICE,
+                61 if self.model == Model::Subgroup => BASIC,
                 _ => return None,
             };
             if capabilities & bit != 0 {
@@ -165,6 +172,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             | match self.model {
                 Model::Physical => ADDRESS,
                 Model::Logical => VULKAN,
+                Model::Subgroup => BASIC,
             };
         self.device_scope = capabilities & DEVICE != 0;
         self.vulkan_memory = capabilities & VULKAN != 0;
@@ -250,16 +258,38 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         } else {
             [*x, *y, *z]
         };
-        let [local_x @ 1..=64, 1, 1] = local else {
+        // With the legacy GLSL specialization form a decorated
+        // WorkgroupSize composite takes precedence over literal LocalSize.
+        // Only the subgroup dialect accepts this fallback. Other kernels
+        // retain their existing, stricter dimensions proof.
+        let effective = if self.model == Model::Subgroup && mode == 16 {
+            self.ids
+                .iter()
+                .find_map(|id| match id.def {
+                    Def::Composite(size) if id.decor.builtin == Some(25) => Some(size),
+                    _ => None,
+                })
+                .unwrap_or(local)
+        } else {
+            local
+        };
+        let [local_x @ 1..=64, 1, 1] = effective else {
             return None;
         };
-        let expected = if self.code[1] >= 0x10400 {
-            [self.input, self.push, self.storage]
-        } else {
-            [self.input, None, None]
-        };
-        if interfaces.len() != expected.iter().flatten().count()
-            || !expected.iter().flatten().all(|id| interfaces.contains(id))
+        if local.contains(&0) {
+            return None;
+        }
+        let all = self.code[1] >= 0x10400;
+        let mut expected = [
+            self.input,
+            all.then_some(self.push).flatten(),
+            all.then_some(self.storage).flatten(),
+        ]
+        .into_iter()
+        .chain(self.subgroup)
+        .flatten();
+        if interfaces.len() != expected.clone().count()
+            || !expected.all(|id| interfaces.contains(&id))
         {
             return None;
         }
@@ -314,6 +344,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         );
         let mut parser = Self {
             storage: None,
+            subgroup: [None; 4],
             device_scope: false,
             vulkan_memory: false,
             model,

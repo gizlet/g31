@@ -1,0 +1,28 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 7) in;
+
+struct Lane {
+    uint size;
+    uint count;
+    uint id;
+    uint lane;
+    uint elected;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+layout(std430, set = 0, binding = 0) writeonly buffer Output {
+    Lane rows[];
+} dst;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    dst.rows[x].size = gl_SubgroupSize;
+    dst.rows[x].count = gl_NumSubgroups;
+    dst.rows[x].id = gl_SubgroupID;
+    dst.rows[x].lane = gl_SubgroupInvocationID;
+    dst.rows[x].elected = subgroupElect() ? 1u : 0u;
+}
