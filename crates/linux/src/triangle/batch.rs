@@ -111,6 +111,16 @@ impl<'a> Plan<'a> {
             .map_err(io::Error::other)?;
         let mut fragment = [0; CLEAR_BYTES + 64];
         for (i, item) in self.draws.iter().enumerate() {
+            let state = self.states[i];
+            let program = item.program;
+            if program.position_components() != if state.position_z.is_some() { 3 } else { 2 }
+                || program.uv_attribute().is_some() != state.uv.is_some()
+                || program.color_attribute().is_some() != state.colors.is_some()
+                || state.colors.is_some()
+                    && (program.clip_distance_mask() != 0 || program.interpolator_count() != 2)
+            {
+                return Err(invalid("vertex bindings and linked shader do not match"));
+            }
             let push = |stage| {
                 item.program
                     .push(stage, item.triangle.size, item.uniforms)
@@ -138,7 +148,8 @@ impl<'a> Plan<'a> {
                         fragment_entry: item.program.fragment_entry(),
                         vertex_push: &push(ShaderStage::Vertex)?,
                         fragment_push: &push(ShaderStage::Fragment)?,
-                        varying: item.program.varying().is_some(),
+                        varying: program.interpolator_count() == 1
+                            && program.clip_distance_mask() == 0,
                     },
                     self.order,
                 )
@@ -147,11 +158,12 @@ impl<'a> Plan<'a> {
                 instance
                     .bind_clip_streams(geometry, item.program.interpolator_count())
                     .map_err(io::Error::other)?;
+            } else if program.interpolator_count() > 1 {
+                instance
+                    .bind_smooth_streams(geometry, program.interpolator_count())
+                    .map_err(io::Error::other)?;
             }
-            if item.program.uv_attribute().is_some() != self.states[i].uv.is_some() {
-                return Err(invalid("UV binding and shader do not match"));
-            }
-            self.states[i]
+            state
                 .apply(
                     &mut instance.geometry,
                     item.triangle.size,
@@ -275,7 +287,7 @@ impl Device {
 
     /// Execute mixed textured and solid triangles in order. One full color
     /// clear and an optional D24S8 clear apply to the entire pass. All
-    /// position, UV, texture and uniform references are captured per draw.
+    /// position, UV, color, texture and uniform references are captured per draw.
     pub fn draw_raster_batch(
         &self,
         draws: &[RasterDraw<'_>],
@@ -1007,6 +1019,69 @@ mod tests {
             );
             assert_eq!(ptr(g, 1600) as u32, draws[i].uniforms[2].to_bits());
         }
+    }
+
+    #[test]
+    fn full_batch_reaches_the_last_aligned_record() {
+        let program = gradient().unwrap();
+        let draws = vec![
+            BatchDraw {
+                triangle: INPUT,
+                program: &program,
+                uniforms: &[1.; 6],
+            };
+            input::MAX_BATCH_DRAWS
+        ];
+        let plan = Plan::new(&draws).unwrap();
+        let packet = plan.encode(BASE, 0x809).unwrap();
+        let mut mappings = map();
+        let size = (draws.len() * GEOMETRY_BYTES) as u64;
+        assert_eq!(size, 608 * 4096);
+        mappings[0].size = size;
+        let (space, vt, fs) = plan.graph(&packet, mappings).unwrap();
+        space.check(&vt).unwrap();
+        space.check(&fs).unwrap();
+        let last = packet.draws.last().unwrap();
+        let last_base = BASE.geometry + size - GEOMETRY_BYTES as u64;
+        assert!(last_base.is_multiple_of(64));
+        assert_eq!(ptr(last, 24), last_base + 192);
+        assert_eq!(ptr(last, 216), 0);
+        assert_eq!(ptr(last, 264), BASE.geometry + 1088);
+        let tiler = JobHeader::decode(&last[192..]).unwrap();
+        assert_eq!(tiler.index, 2048);
+        assert_eq!(tiler.dependencies, [2047, 2046]);
+    }
+
+    #[test]
+    fn packed_attribute_table_and_position_bounds_are_validated() {
+        let program = gradient().unwrap();
+        let draws = [BatchDraw {
+            program: &program,
+            triangle: INPUT,
+            uniforms: &[1.; 6],
+        }];
+        let mut plan = Plan::new(&draws).unwrap();
+        let mut packet = plan.encode(BASE, 0x809).unwrap();
+        let valid = |plan: &Plan<'_>, image: &Packet| {
+            plan.graph(image, map())
+                .is_ok_and(|(s, v, f)| s.check(&v).is_ok() && s.check(&f).is_ok())
+        };
+        for at in [
+            128, 136, 460, 768, 776, 780, 784, 799, 832, 836, 840, 844, 1864, 1868, 1888,
+        ] {
+            packet.draws[0][at] ^= 64;
+            assert!(
+                !valid(&plan, &packet),
+                "invalid attribute or position at {at}"
+            );
+            packet.draws[0][at] ^= 64;
+        }
+        assert!(valid(&plan, &packet));
+        plan.states[0].position_z = Some([1.; 3]);
+        assert!(plan.encode(BASE, 0x809).is_err());
+        plan.states[0].position_z = None;
+        plan.states[0].colors = Some([[1.; 4]; 3]);
+        assert!(plan.encode(BASE, 0x809).is_err());
     }
 
     #[test]

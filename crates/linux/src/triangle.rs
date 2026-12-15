@@ -53,6 +53,53 @@ struct Record<'a> {
     texture: Option<raster::TextureInfo>,
 }
 
+/// Validate all indirect fetches against the linked shader, independent
+/// of the raster state used to produce the packet. The packed XYUV form
+/// uses a single hardware attribute even when both API inputs are active.
+fn vertex_layout(
+    g: &[u8; GEOMETRY_BYTES],
+    program: Option<&Program>,
+) -> io::Result<(u64, u64, u64)> {
+    let xyz = match program.map_or(2, Program::position_components) {
+        2 => false,
+        3 => true,
+        _ => return Err(invalid("unsupported vertex position width")),
+    };
+    let uv = program.is_some_and(|p| p.uv_attribute().is_some());
+    let color = program.is_some_and(|p| p.color_attribute().is_some());
+    if color
+        && (!xyz
+            || !uv
+            || program.is_some_and(|p| p.clip_distance_mask() != 0 || p.interpolator_count() != 2))
+    {
+        return Err(invalid("unsupported vertex color interface"));
+    }
+    let (table, data, count) = if xyz {
+        (
+            triangle::EXTENDED_INPUT,
+            triangle::EXTENDED_VERTICES,
+            1 + usize::from(uv) + usize::from(color),
+        )
+    } else {
+        (832, 960, 1)
+    };
+    let stride = 16 * count as u64;
+    if (ptr(g, 456) >> 32) & 0xffff != count as u64
+        || ptr(g, 768) & 63 != 1
+        || ptr(g, 776) != (((3 * stride) << 32) | stride)
+        || g[784..800].iter().any(|&b| b != 0)
+    {
+        return Err(invalid("invalid vertex attribute buffer"));
+    }
+    for i in 0..count {
+        let format = (191 << 22) | (u64::from(xyz) << 9);
+        if ptr(g, table + i * 8) != (format | ((i as u64 * 16) << 32)) {
+            return Err(invalid("invalid vertex attribute format or offset"));
+        }
+    }
+    Ok((table as u64, data as u64, count as u64))
+}
+
 fn batch_graph(
     [geom, frag, code, heap, dst]: [Mapping; 5],
     records: &[Record<'_>],
@@ -180,6 +227,7 @@ fn batch_graph(
             800
         };
         let table_range = geo(table as u64, 16 * (streams + 2) as u64);
+        let (input_table, vertices, attribute_count) = vertex_layout(g, program)?;
         let push = |linked: usize, old: u64| {
             if program.is_some() {
                 geo(linked as u64, 256)
@@ -274,7 +322,7 @@ fn batch_graph(
             (112, vs_push),
             (120, geo(448, 64)),
             (128, geo(768, 32)),
-            (136, geo(832, 8)),
+            (136, geo(input_table, 8 * attribute_count)),
             (144, table_range),
             (152, geo(840, 8 * (streams + 1) as u64)),
             (176, storage),
@@ -282,10 +330,19 @@ fn batch_graph(
             first.reference(vertex, target, ptr(g, field));
         }
         first.reference(geo(448, 64), shader(0), ptr(g, 448));
-        if ptr(g, 768) & 63 != 1 || ptr(g, table) & 63 != 1 {
-            return Err(invalid("invalid attribute buffer type"));
+        let terminator = table + (streams + 1) * 16;
+        if ptr(g, table) & 63 != 1
+            || ptr(g, table + 8) != (48 << 32 | 16)
+            || ptr(g, 840) != (94 << 22)
+            || g[terminator..terminator + 16].iter().any(|&b| b != 0)
+        {
+            return Err(invalid("invalid position or varying buffer table"));
         }
-        first.reference(geo(768, 32), geo(960, 48), ptr(g, 768) & !63);
+        first.reference(
+            geo(768, 32),
+            geo(vertices, 48 * attribute_count),
+            ptr(g, 768) & !63,
+        );
         first.reference(table_range, positions, ptr(g, table) & !63);
         if has_fs_data {
             first.reference(tiler, fs_push, ptr(g, 368));
@@ -352,10 +409,13 @@ impl Device {
         inputs: &[&Fence],
     ) -> io::Result<Submitted> {
         if linked.is_some_and(|(program, _)| {
-            program.uv_attribute().is_some() || program.sampler().is_some()
+            program.position_components() != 2
+                || program.color_attribute().is_some()
+                || program.uv_attribute().is_some()
+                || program.sampler().is_some()
         }) {
             return Err(invalid(
-                "sampled and UV programs require a raster draw binding",
+                "additional vertex inputs and samplers require a raster draw binding",
             ));
         }
         let output_bytes = u64::from(draw.stride) * u64::from(draw.size[1]);

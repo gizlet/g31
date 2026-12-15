@@ -43,6 +43,10 @@ pub struct RectClear {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "A draw captures three vertices inline. Passes are bounded, so preserve Copy and avoid a heap allocation per triangle."
+)]
 pub enum RenderOp<'a> {
     Draw(RasterDraw<'a>),
     Clear(RectClear),
