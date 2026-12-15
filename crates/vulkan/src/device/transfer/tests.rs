@@ -1,6 +1,7 @@
 //! Call the normal PFN table from ash. The CPU fixture only logs the core
 //! transfer requests and reports fence progress. It never copies or fills
 //! buffer memory and does not expose a physical device to the loader.
+mod images;
 use super::*;
 use g31_abi::{Api, Handle as Token};
 use std::sync::OnceLock;
@@ -122,6 +123,7 @@ struct Client {
     pool: vk::CommandPool,
     cmd: vk::CommandBuffer,
     buffers: Vec<vk::Buffer>,
+    images: Vec<vk::Image>,
     memory: Vec<vk::DeviceMemory>,
     log: Log,
 }
@@ -132,6 +134,9 @@ const DST: Usage = Usage::TRANSFER_DST;
 
 impl Client {
     fn new(enabled: bool) -> Self {
+        Self::features(enabled, false)
+    }
+    fn features(enabled: bool, synchronization2: bool) -> Self {
         let log = Log::default();
         let api = callbacks(enabled);
         let render = Arc::new(queue::Render {
@@ -143,6 +148,8 @@ impl Client {
         unsafe {
             let mut logical = Logical::new(backend, &*(api.compute)(), false, false);
             logical.max_buffer_size = LIMIT;
+            logical.synchronization2 = synchronization2;
+            logical.queue.synchronization2 = synchronization2;
             let d = vk::Device::new_handle(
                 logical,
                 Allocator::default(),
@@ -167,6 +174,7 @@ impl Client {
                 pool,
                 cmd,
                 buffers: Vec::new(),
+                images: Vec::new(),
                 memory: Vec::new(),
                 log,
             }
@@ -218,6 +226,9 @@ impl Client {
     }
     fn release(&mut self) {
         unsafe {
+            for image in self.images.drain(..) {
+                self.api.destroy_image(image, None);
+            }
             for b in self.buffers.drain(..) {
                 self.api.destroy_buffer(b, None);
             }
@@ -269,6 +280,27 @@ fn barrier(
     };
 }
 
+#[test]
+fn cumulative_inline_budget_rejects_recording_before_submission_and_resets() {
+    let mut c = Client::new(true);
+    let buffer = c.bound(65536, DST, 0);
+    let bytes = vec![7u8; 65536];
+    c.begin();
+    unsafe {
+        // Legal individual updates can exceed an entire command buffer's
+        // retained storage when repeatedly recorded against the same BO.
+        for _ in 0..=queue::INLINE_LIMIT / bytes.len() {
+            c.api.cmd_update_buffer(c.cmd, buffer, 0, &bytes);
+        }
+        assert_eq!(c.api.end_command_buffer(c.cmd), Err(OOM));
+        assert!(c.trace().events.is_empty());
+        c.begin();
+        c.api.cmd_update_buffer(c.cmd, buffer, 0, &bytes[..4]);
+        c.api.end_command_buffer(c.cmd).unwrap();
+    }
+    c.run();
+    assert_eq!(c.trace().events.len(), 1);
+}
 #[test]
 fn owned_inline_data_order_and_byte_ranges_survive_replay() {
     let mut c = Client::new(true);

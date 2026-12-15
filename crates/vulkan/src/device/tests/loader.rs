@@ -259,6 +259,16 @@ fn loader_vk04_submit() {
             PFN_vkGetPhysicalDeviceFormatProperties2
         )(physical, vk::Format::R8G8B8A8_UNORM, &mut format);
         assert!(format.format_properties.optimal_tiling_features.is_empty());
+        assert!(
+            format.format_properties.linear_tiling_features.contains(
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST
+            )
+        );
+        assert!(
+            props3
+                .linear_tiling_features
+                .contains(vk::FormatFeatureFlags2::TRANSFER_DST)
+        );
         assert!(props3.buffer_features.is_empty());
         let bad_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(vk::Format::R8G8B8A8_UNORM)

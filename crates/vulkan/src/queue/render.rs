@@ -151,6 +151,7 @@ pub(super) enum Work {
     Clear(Clear),
     Compute(crate::device::Invocation),
     Transfer(crate::device::transfer::Invocation),
+    Event(crate::device::event::Invocation),
 }
 
 impl Work {
@@ -159,6 +160,7 @@ impl Work {
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Transfer(transfer) => transfer.belongs_to(render),
+            Self::Event(_) => true, // single logical queue, validated at record time
         }
     }
 }
@@ -174,8 +176,14 @@ struct Active {
 unsafe impl Send for Active {}
 
 impl Active {
-    fn begin(work: Work) -> Result<Self> {
-        let (api, fence) = match &work {
+    fn begin(mut work: Work) -> Result<Option<Self>> {
+        let (api, fence) = match &mut work {
+            Work::Event(event) => {
+                // The preceding job has already retired successfully. A
+                // host signal was checked on admission, so never block here.
+                event.complete()?;
+                return Ok(None);
+            }
             Work::Compute(dispatch) => dispatch.start()?,
             Work::Transfer(transfer) => transfer.start()?,
             Work::Clear(clear) => {
@@ -198,11 +206,11 @@ impl Active {
         if fence.is_null() {
             return Err(Error::DeviceLost);
         }
-        Ok(Self {
+        Ok(Some(Self {
             api,
             fence,
             _work: work,
-        })
+        }))
     }
 
     fn complete(&self) -> Result<bool> {
@@ -227,7 +235,9 @@ pub(super) fn execute(work: Vec<Work>) -> Result<Poll> {
     let mut rest = work.into_iter();
     let mut active = Active::begin(rest.next().ok_or(Error::InvalidRange)?)?;
     Ok(Box::new(move || {
-        if !active.complete()? {
+        if let Some(job) = &active
+            && !job.complete()?
+        {
             return Ok(false);
         }
         let Some(next) = rest.next() else {

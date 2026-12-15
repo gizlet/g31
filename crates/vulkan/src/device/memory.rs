@@ -20,7 +20,7 @@ unsafe impl Send for Allocation {}
 unsafe impl Sync for Allocation {}
 
 impl Allocation {
-    pub(super) fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }
 }
@@ -45,8 +45,31 @@ impl Object for vk::DeviceMemory {
 // Only the buffer owns its binding. Executable commands hold Weak references
 // to it. Accepted jobs pin allocations independently through fence retirement.
 pub(crate) struct Backing {
-    pub(super) memory: Arc<Allocation>,
-    pub(super) offset: u64,
+    pub(crate) memory: Arc<Allocation>,
+    pub(crate) offset: u64,
+}
+
+impl Backing {
+    pub(super) fn bind(
+        device: vk::Device,
+        allocation: &Arc<Allocation>,
+        offset: u64,
+        requirements: vk::MemoryRequirements,
+    ) -> Result<Arc<Self>> {
+        if (!allocation.device.is_null() && allocation.device != device)
+            || !allocation.live()
+            || !offset.is_multiple_of(requirements.alignment)
+            || offset
+                .checked_add(requirements.size)
+                .is_none_or(|end| end > allocation.size)
+        {
+            return Err(INVALID);
+        }
+        Ok(Arc::new(Self {
+            memory: allocation.clone(),
+            offset,
+        }))
+    }
 }
 
 pub(super) struct Buffer {
@@ -184,21 +207,10 @@ impl Buffer {
         allocation: &Arc<Allocation>,
         offset: u64,
     ) -> Result<Arc<Backing>> {
-        if self.device != device
-            || (!allocation.device.is_null() && allocation.device != device)
-            || !allocation.live()
-            || self.binding.get().is_some()
-            || !offset.is_multiple_of(4)
-            || offset
-                .checked_add(self.size)
-                .is_none_or(|end| end > allocation.size)
-        {
+        if self.device != device || self.binding.get().is_some() {
             return Err(INVALID);
         }
-        Ok(Arc::new(Backing {
-            memory: allocation.clone(),
-            offset,
-        }))
+        Backing::bind(device, allocation, offset, self.requirements())
     }
 
     fn requirements(&self) -> vk::MemoryRequirements {
@@ -334,7 +346,16 @@ unsafe extern "system" fn requirements2(
         if b.device != device {
             return;
         }
-        out.memory_requirements = b.requirements();
+        write_requirements(out, b.requirements());
+    }
+}
+
+pub(super) unsafe fn write_requirements(
+    out: &mut vk::MemoryRequirements2<'_>,
+    requirements: vk::MemoryRequirements,
+) {
+    unsafe {
+        out.memory_requirements = requirements;
         let mut next = out.p_next.cast::<vk::BaseOutStructure<'_>>();
         for _ in 0..256 {
             if next.is_null() || !next.is_aligned() {

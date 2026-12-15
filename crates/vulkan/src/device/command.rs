@@ -342,7 +342,7 @@ unsafe extern "system" fn execute(
     }
 }
 
-unsafe extern "system" fn barrier(
+pub(super) unsafe extern "system" fn barrier(
     cmd: vk::CommandBuffer,
     src: vk::PipelineStageFlags,
     dst: vk::PipelineStageFlags,
@@ -352,16 +352,18 @@ unsafe extern "system" fn barrier(
     b: u32,
     buffers: *const vk::BufferMemoryBarrier<'_>,
     img: u32,
-    _: *const vk::ImageMemoryBarrier<'_>,
+    images: *const vk::ImageMemoryBarrier<'_>,
 ) {
     // The queue retires each job before it submits the next one. Both
     // barrier APIs share validation for the scopes actually implemented.
     unsafe {
-        record_op(cmd, |stream, _| {
-            if stream.state() != queue::State::Recording || src.is_empty() || dst.is_empty() {
+        record_op(cmd, |stream, sync2| {
+            if stream.state() != queue::State::Recording
+                || !sync2 && (src.is_empty() || dst.is_empty())
+            {
                 return Err(INVALID);
             }
-            if !vk::DependencyFlags::BY_REGION.contains(flags) || img != 0 {
+            if !vk::DependencyFlags::BY_REGION.contains(flags) {
                 return Err(UNSUPPORTED);
             }
             let source = vk::PipelineStageFlags2::from_raw(u64::from(src.as_raw()));
@@ -391,6 +393,22 @@ unsafe extern "system" fn barrier(
                     return Err(INVALID);
                 }
                 buffer.validate_barrier(m.offset, m.size)?;
+            }
+            for m in items(images, img)? {
+                if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER || !m.p_next.is_null() {
+                    return Err(INVALID);
+                }
+                scopes(m.src_access_mask, m.dst_access_mask)?;
+                sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
+                image_ops::transition(
+                    stream,
+                    cmd.get()?.device,
+                    m.image,
+                    m.subresource_range,
+                    m.old_layout,
+                    m.new_layout,
+                    sync2,
+                )?;
             }
             Ok(())
         })

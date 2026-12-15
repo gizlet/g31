@@ -13,10 +13,13 @@ use std::{
 mod binding;
 mod command;
 pub(super) mod features;
+pub(crate) mod image;
+mod image_ops;
 mod memory;
 mod pipeline;
 pub(crate) use pipeline::{Invocation, Recorded};
 mod sync;
+pub(crate) use sync::event;
 #[cfg(test)]
 mod tests;
 pub(crate) mod transfer;
@@ -385,6 +388,8 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkQueueWaitIdle" => entry!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkGetDeviceProcAddr" => entry!(proc_addr, vk::PFN_vkGetDeviceProcAddr),
         _ => memory::lookup(command)
+            .or_else(|| image::lookup(command))
+            .or_else(|| image_ops::lookup(command))
             .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
             .or_else(|| pipeline::lookup(command))

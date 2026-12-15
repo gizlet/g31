@@ -2,10 +2,11 @@
 //! The diagnostic device shares the same ready queue and lifetime rules.
 //! Recordings own their payloads. The queue pins BOs at submission.
 
+mod layouts;
 mod render;
 #[cfg(test)]
 mod tests;
-use crate::device::transfer;
+use crate::device::{event, transfer};
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -19,6 +20,32 @@ use std::sync::{
 
 type Result<T> = std::result::Result<T, Error>;
 
+// Bound both the original recording and the stream expanded from secondary
+// buffers. A small update repeated many times must not bypass BO budgets.
+pub(crate) const MAX_OPS: usize = 65_536;
+pub(crate) const INLINE_LIMIT: usize = 16 << 20;
+#[derive(Default, Clone, Copy)]
+struct Budget {
+    ops: usize,
+    inline: usize,
+}
+impl Budget {
+    fn after(&self, op: &Op) -> Result<Self> {
+        let extra = match op {
+            Op::Transfer(t) => t.retained_bytes(),
+            Op::Event(e) => e.retained_bytes(),
+            _ => 0,
+        };
+        if self.ops >= MAX_OPS || extra > INLINE_LIMIT - self.inline {
+            return Err(Error::BudgetExceeded);
+        }
+        Ok(Self {
+            ops: self.ops + 1,
+            inline: self.inline + extra,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Initial,
@@ -30,9 +57,11 @@ pub enum State {
 }
 
 enum Op {
+    Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
     Transfer(transfer::Recorded),
+    Event(event::Recorded),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
 }
 
@@ -45,6 +74,7 @@ enum Recording {
 }
 
 struct Data {
+    budget: Budget,
     recording: Recording,
     usage: Usage,
     pending: Vec<Ticket>,
@@ -54,8 +84,18 @@ struct Data {
 }
 
 impl Data {
+    fn push(&mut self, operation: Op, accesses: &[g31_execution::Access]) -> Result<()> {
+        let Recording::Open(stream) = &mut self.recording else {
+            return Err(Error::InvalidSync);
+        };
+        let next = self.budget.after(&operation)?;
+        stream.record(operation, accesses)?;
+        self.budget = next;
+        Ok(())
+    }
     fn new() -> Self {
         Self {
+            budget: Budget::default(),
             recording: Recording::Initial,
             usage: Usage::empty(),
             pending: Vec::new(),
@@ -183,6 +223,9 @@ impl Queue {
             self.service
                 .submit(submit, move || render::execute(batch.work))?
         };
+        // The sole queue's domain lock remains held. These are projected
+        // layouts at queue tail, never a GPU completion or visibility signal.
+        batch.layouts.publish();
         for buffer in batch.buffers {
             buffer.data.lock().unwrap().pending.push(ticket.clone());
         }
@@ -192,6 +235,8 @@ impl Queue {
 
 #[derive(Default)]
 struct Batch {
+    layouts: layouts::Pending,
+    budget: Budget,
     buffers: Vec<Arc<Buffer>>,
     work: Vec<Work>,
 }
@@ -220,8 +265,11 @@ impl Batch {
             return Err(Error::InvalidSync);
         };
         for (op, _) in stream.iter() {
+            self.budget = self.budget.after(op)?;
             self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             match op {
+                Op::Layout(layout) => self.layouts.apply(layout)?,
+                Op::Event(event) => self.work.push(Work::Event(event.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
@@ -314,7 +362,9 @@ impl Buffer {
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
                 Op::Clear(_) | Op::Compute(_) => false,
+                Op::Event(event) => !event.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
+                Op::Layout(layout) => layout.resolve().is_err(),
                 Op::Secondary(child, generation) => {
                     child.data.lock().unwrap().state();
                     !generation.load(Ordering::Acquire)
@@ -363,25 +413,33 @@ impl Buffer {
         }
     }
 
+    pub(crate) fn event(&self, operation: event::Recorded) -> Result<()> {
+        self.data.lock().unwrap().push(Op::Event(operation), &[])
+    }
+    pub(crate) fn image_layout(
+        &self,
+        image: &Arc<crate::device::image::Binding>,
+        before: Option<vk::ImageLayout>,
+        after: Option<vk::ImageLayout>,
+    ) -> Result<()> {
+        self.data.lock().unwrap().push(
+            Op::Layout(layouts::Transition::new(image, before, after)),
+            &[],
+        )
+    }
+
     pub(crate) fn transfer(&self, operation: transfer::Recorded) -> Result<()> {
         let mut data = self.data.lock().unwrap();
-        let Recording::Open(recorder) = &mut data.recording else {
-            return Err(Error::InvalidSync);
-        };
         let (read, write) = operation.resolve()?.accesses();
         if let Some(read) = read {
-            recorder.record(Op::Transfer(operation), &[read, write])
+            data.push(Op::Transfer(operation), &[read, write])
         } else {
-            recorder.record(Op::Transfer(operation), &[write])
+            data.push(Op::Transfer(operation), &[write])
         }
     }
 
     pub(crate) fn dispatch(&self, operation: crate::device::Recorded) -> Result<()> {
-        let mut data = self.data.lock().unwrap();
-        let Recording::Open(recorder) = &mut data.recording else {
-            return Err(Error::InvalidSync);
-        };
-        recorder.record(Op::Compute(operation), &[])
+        self.data.lock().unwrap().push(Op::Compute(operation), &[])
     }
 
     pub(crate) fn invalidate_recording(&self) {
@@ -399,14 +457,11 @@ impl Buffer {
         if data.state() != State::Recording {
             return Err(Error::InvalidSync);
         }
-        let Recording::Open(recorder) = &mut data.recording else {
-            return Err(Error::InvalidSync);
-        };
         let clear = Clear {
             image: image.clone(),
             rgba: u32::from_le_bytes(rgba),
         };
-        recorder.record(Op::Clear(clear), &[image.access()])
+        data.push(Op::Clear(clear), &[image.access()])
     }
 
     pub fn execute(&self, secondary: &Arc<Buffer>) -> Result<()> {
@@ -438,10 +493,7 @@ impl Buffer {
             .parents
             .try_reserve(1)
             .map_err(|_| Error::OutOfMemory)?;
-        let Recording::Open(stream) = &mut parent.recording else {
-            return Err(Error::InvalidSync);
-        };
-        stream.record(
+        parent.push(
             Op::Secondary(secondary.clone(), child.generation.clone()),
             &[],
         )?;
@@ -489,7 +541,7 @@ pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::devi
         .into_iter()
         .map(|work| match work {
             Work::Compute(cmd) => Ok(cmd),
-            Work::Clear(_) | Work::Transfer(_) => Err(Error::InvalidSync),
+            Work::Clear(_) | Work::Transfer(_) | Work::Event(_) => Err(Error::InvalidSync),
         })
         .collect()
 }

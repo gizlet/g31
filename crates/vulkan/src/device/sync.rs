@@ -3,6 +3,7 @@ use g31_execution::{Binary, Submit, Timeline, WaitMode};
 use std::time::{Duration, Instant};
 
 mod barrier;
+pub(crate) mod event;
 mod submit;
 #[cfg(test)]
 mod tests;
@@ -283,6 +284,6 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkWaitSemaphores" => entry!(wait_points, vk::PFN_vkWaitSemaphores),
         b"vkSignalSemaphore" => entry!(signal, vk::PFN_vkSignalSemaphore),
         b"vkGetSemaphoreCounterValue" => entry!(value, vk::PFN_vkGetSemaphoreCounterValue),
-        _ => None,
+        _ => event::lookup(cmd),
     }
 }

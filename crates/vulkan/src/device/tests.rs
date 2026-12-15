@@ -2,6 +2,7 @@
 //! render device. The opt-in Linux loader test records dispatches without
 //! executing a shader or writing an output word.
 use super::*;
+mod image_board;
 mod transfer_board;
 
 thread_local! {

@@ -27,6 +27,12 @@ pub(crate) type Recorded = Transfer<Weak<Backing>>;
 pub(crate) type Invocation = Transfer<Arc<Allocation>>;
 
 impl Recorded {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.source {
+            Source::Update(data) => data.capacity() + size_of::<Vec<u8>>(),
+            _ => 0,
+        }
+    }
     pub(crate) fn resolve(&self) -> std::result::Result<Invocation, Error> {
         let live = |binding: &Weak<Backing>| {
             binding
@@ -145,6 +151,9 @@ fn record_copy(
     if regions.len() == 0 {
         return Err(INVALID);
     }
+    if regions.len() > queue::MAX_OPS {
+        return Err(OOM);
+    }
     let mut list = Vec::new();
     list.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
     for region in regions {
@@ -160,6 +169,20 @@ fn record_copy(
             return Err(INVALID);
         }
         list.push((src.offset + r.src_offset, dst.offset + r.dst_offset, r.size));
+    }
+    copy_spans(stream, src, dst, list)
+}
+
+/// Offsets have already been checked against each bound resource and
+/// translated into allocation coordinates. Check the *union* for aliases.
+pub(super) fn copy_spans(
+    stream: &queue::Buffer,
+    src: &Arc<Backing>,
+    dst: &Arc<Backing>,
+    list: Vec<(u64, u64, u64)>,
+) -> Result {
+    if !supported_binding(dst) {
+        return Err(UNSUPPORTED);
     }
     if Arc::ptr_eq(&src.memory, &dst.memory) {
         // Compare every destination with the entire source union, including
@@ -191,6 +214,28 @@ fn record_copy(
             .map_err(error)?;
     }
     Ok(())
+}
+fn supported_binding(dst: &Backing) -> bool {
+    dst.memory.render.as_ref().is_none_or(|r| supported(r.api))
+}
+pub(super) fn fill_span(
+    stream: &queue::Buffer,
+    dst: &Arc<Backing>,
+    offset: u64,
+    bytes: u64,
+    word: u32,
+) -> Result {
+    if !supported_binding(dst) {
+        return Err(UNSUPPORTED);
+    }
+    stream
+        .transfer(Recorded {
+            source: Source::Pattern(word),
+            destination: Arc::downgrade(dst),
+            offset,
+            bytes,
+        })
+        .map_err(error)
 }
 
 unsafe extern "system" fn copy(

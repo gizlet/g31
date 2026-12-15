@@ -7,7 +7,7 @@ use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
 enum Call {
     Fill(u64, u64, u32),
     Update(u64, Vec<u8>),
-    Copy(u64, u64, u64),
+    Copy(u64, u64, u64, bool),
 }
 static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
 
@@ -25,10 +25,10 @@ pub(super) unsafe extern "C" fn capture(
         return ptr::null_mut();
     }
     let call = if !src.is_null() {
-        if src != dst || !data.is_null() || start > 256 - bytes {
+        if !data.is_null() || start > 256 - bytes {
             return ptr::null_mut();
         }
-        Call::Copy(start, offset, bytes)
+        Call::Copy(start, offset, bytes, src == dst)
     } else if !data.is_null() {
         // SAFETY: submission owns this bounded inline block for this call.
         Call::Update(
@@ -51,6 +51,10 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             c"vkGetDeviceQueue2",
             c"vkCmdCopyBuffer2",
             c"vkCmdPipelineBarrier2",
+            c"vkCmdCopyImageToBuffer2",
+            c"vkCreateImage",
+            c"vkCmdClearColorImage",
+            c"vkCmdSetEvent2",
             c"vkQueueSubmit2",
         ] {
             assert!(
@@ -126,6 +130,114 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
                 .regions(&region),
         );
         region.fill(vk::BufferCopy2::default());
+        // A nonzero binding base and 52 bytes of padding per image row.
+        // Only the three RGBA texels of each row may be cleared or copied.
+        let extent = vk::Extent3D {
+            width: 3,
+            height: 2,
+            depth: 1,
+        };
+        let image = api
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(extent)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::LINEAR)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST),
+                None,
+            )
+            .unwrap();
+        let mut need = vk::MemoryRequirements2::default();
+        api.get_image_memory_requirements2(
+            &vk::ImageMemoryRequirementsInfo2::default().image(image),
+            &mut need,
+        );
+        assert_eq!(
+            (
+                need.memory_requirements.size,
+                need.memory_requirements.alignment
+            ),
+            (128, 64)
+        );
+        let storage = api
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(256),
+                None,
+            )
+            .unwrap();
+        api.bind_image_memory2(&[vk::BindImageMemoryInfo::default()
+            .image(image)
+            .memory(storage)
+            .memory_offset(64)])
+            .unwrap();
+        let whole = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .layer_count(1)
+            .level_count(1);
+        let src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        let event = api
+            .create_event(&vk::EventCreateInfo::default(), None)
+            .unwrap();
+        let set = vk::DependencyInfo::default();
+        api.cmd_set_event2(cmd, event, &set);
+        let mut change = [vk::ImageMemoryBarrier2::default()
+            .image(image)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(whole)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(dst)
+            .src_stage_mask(Stage::TOP_OF_PIPE)
+            .dst_stage_mask(Stage::CLEAR)
+            .dst_access_mask(Access::TRANSFER_WRITE)];
+        api.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&change),
+        );
+        api.cmd_clear_color_image(
+            cmd,
+            image,
+            dst,
+            &vk::ClearColorValue {
+                float32: [1., 0., 0.5, 1.],
+            },
+            &[whole],
+        );
+        change[0] = change[0]
+            .old_layout(dst)
+            .new_layout(src)
+            .src_stage_mask(Stage::CLEAR)
+            .src_access_mask(Access::TRANSFER_WRITE)
+            .dst_stage_mask(Stage::COPY)
+            .dst_access_mask(Access::TRANSFER_READ);
+        api.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&change),
+        );
+        change.fill(vk::ImageMemoryBarrier2::default());
+        let mut rect = [vk::BufferImageCopy2::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(extent)
+            .buffer_offset(80)
+            .buffer_row_length(4)];
+        api.cmd_copy_image_to_buffer2(
+            cmd,
+            &vk::CopyImageToBufferInfo2::default()
+                .src_image(image)
+                .src_image_layout(src)
+                .dst_buffer(b)
+                .regions(&rect),
+        );
+        rect.fill(vk::BufferImageCopy2::default());
         api.end_command_buffer(cmd).unwrap();
         let mut kind =
             vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -165,6 +277,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         signal.fill(vk::SemaphoreSubmitInfo::default());
         buffers.fill(vk::CommandBufferSubmitInfo::default());
         assert!(!api.get_fence_status(fence).unwrap());
+        assert!(!api.get_event_status(event).unwrap());
         assert!(CALLS.lock().unwrap().is_empty());
         api.signal_semaphore(
             &vk::SemaphoreSignalInfo::default()
@@ -174,15 +287,23 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         .unwrap();
         api.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
         assert_eq!(api.get_semaphore_counter_value(gate).unwrap(), target);
+        assert!(api.get_event_status(event).unwrap());
         assert_eq!(
             *CALLS.lock().unwrap(),
             [
                 Call::Fill(32, 16, 0xaabbccdd),
                 Call::Update(48, vec![0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]),
-                Call::Copy(49, 99, 5)
+                Call::Copy(49, 99, 5, true),
+                Call::Fill(64, 12, 0xff8000ff),
+                Call::Fill(128, 12, 0xff8000ff),
+                Call::Copy(64, 112, 12, false),
+                Call::Copy(128, 128, 12, false)
             ]
         );
         api.destroy_command_pool(pool, None);
+        api.destroy_event(event, None);
+        api.destroy_image(image, None);
+        api.free_memory(storage, None);
         api.destroy_buffer(b, None);
         api.free_memory(memory, None);
         api.destroy_semaphore(gate, None);

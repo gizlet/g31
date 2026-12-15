@@ -16,6 +16,14 @@ pub(super) struct Physical {
     heap_size: u64,
 }
 impl Physical {
+    fn transfers(&self) -> bool {
+        self.render.api.header.supports(
+            g31_abi::MAJOR,
+            g31_abi::MINOR,
+            g31_abi::API_BYTES,
+            g31_abi::BUFFER_TRANSFER,
+        )
+    }
     pub(super) fn buffer_limit(&self) -> u64 {
         self.heap_size.min(u64::from(u32::MAX))
     }
@@ -196,6 +204,10 @@ unsafe extern "system" fn properties(
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
     l.max_storage_buffer_range = device.buffer_limit() as u32;
+    l.max_image_dimension2_d =
+        super::device::image::MAX_DIMENSION.min((device.buffer_limit() / 4) as u32);
+    l.max_image_array_layers = 1;
+    l.buffer_image_granularity = 64;
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
     l.min_memory_map_alignment = 4096;
@@ -203,11 +215,18 @@ unsafe extern "system" fn properties(
 }
 
 unsafe extern "system" fn format_properties(
-    _: vk::PhysicalDevice,
-    _: vk::Format,
+    device: vk::PhysicalDevice,
+    format: vk::Format,
     out: *mut vk::FormatProperties,
 ) {
-    unsafe { clear(out) }
+    if !out.is_null() {
+        let props = if unsafe { get(device) }.is_some_and(Physical::transfers) {
+            super::device::image::formats(format)
+        } else {
+            vk::FormatProperties::default()
+        };
+        unsafe { out.write(props) }
+    }
 }
 
 unsafe extern "system" fn memory_properties(
@@ -228,15 +247,29 @@ unsafe extern "system" fn memory_properties(
 }
 
 unsafe extern "system" fn image_properties(
-    _: vk::PhysicalDevice,
-    _: vk::Format,
-    _: vk::ImageType,
-    _: vk::ImageTiling,
-    _: vk::ImageUsageFlags,
-    _: vk::ImageCreateFlags,
-    _: *mut vk::ImageFormatProperties,
+    device: vk::PhysicalDevice,
+    format: vk::Format,
+    ty: vk::ImageType,
+    tiling: vk::ImageTiling,
+    usage: vk::ImageUsageFlags,
+    flags: vk::ImageCreateFlags,
+    out: *mut vk::ImageFormatProperties,
 ) -> vk::Result {
-    vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+    if out.is_null() {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    }
+    unsafe { clear(out) };
+    let Some(device) = (unsafe { get(device) }).filter(|d| d.transfers()) else {
+        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    };
+    match super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
+    {
+        Ok(properties) => {
+            unsafe { out.write(properties) };
+            vk::Result::SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 unsafe extern "system" fn queue_properties(
@@ -256,12 +289,7 @@ unsafe extern "system" fn queue_properties(
             return;
         }
         let mut flags = vk::QueueFlags::COMPUTE;
-        if physical.render.api.header.supports(
-            g31_abi::MAJOR,
-            g31_abi::MINOR,
-            g31_abi::API_BYTES,
-            g31_abi::BUFFER_TRANSFER,
-        ) {
+        if physical.transfers() {
             flags |= vk::QueueFlags::TRANSFER;
         }
         unsafe {

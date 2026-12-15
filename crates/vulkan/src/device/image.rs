@@ -1,0 +1,576 @@
+//! Linear transfer images use the same BO allocations as buffers. Row pitch
+//! and binding alignment are explicit. A subresource offset is relative to
+//! the start of the image, never the start of its DeviceMemory.
+use super::{
+    memory::{Allocation, Backing},
+    *,
+};
+use std::sync::OnceLock;
+use vk::{Format as F, ImageLayout as Layout, ImageUsageFlags as Usage};
+
+const ALIGNMENT: u64 = 64;
+pub(crate) const MAX_DIMENSION: u32 = 16384;
+const FORMATS: [F; 4] = [
+    F::R8G8B8A8_UNORM,
+    F::B8G8R8A8_UNORM,
+    F::R8G8B8A8_UINT,
+    F::R8G8B8A8_SINT,
+];
+const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+
+pub(crate) fn formats(format: F) -> vk::FormatProperties {
+    let mut result = vk::FormatProperties::default();
+    if FORMATS.contains(&format) {
+        result.linear_tiling_features =
+            vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+    }
+    result
+}
+
+pub(crate) fn properties(
+    format: F,
+    ty: vk::ImageType,
+    tiling: vk::ImageTiling,
+    usage: Usage,
+    flags: vk::ImageCreateFlags,
+    max_bytes: u64,
+) -> Result<vk::ImageFormatProperties> {
+    if !FORMATS.contains(&format)
+        || ty != vk::ImageType::TYPE_2D
+        || tiling != vk::ImageTiling::LINEAR
+        || !flags.is_empty()
+        || usage.is_empty()
+        || !(Usage::TRANSFER_SRC | Usage::TRANSFER_DST).contains(usage)
+        || max_bytes < ALIGNMENT
+    {
+        return Err(BAD_FORMAT);
+    }
+    // Individual dimensions and the product are independently limited.
+    let max_size = max_bytes.min(u64::from(MAX_DIMENSION).pow(2) * 4) & !(ALIGNMENT - 1);
+    Ok(vk::ImageFormatProperties {
+        max_extent: vk::Extent3D {
+            width: MAX_DIMENSION.min((max_size / 4) as u32),
+            height: MAX_DIMENSION.min((max_size / ALIGNMENT) as u32),
+            depth: 1,
+        },
+        max_mip_levels: 1,
+        max_array_layers: 1,
+        sample_counts: vk::SampleCountFlags::TYPE_1,
+        max_resource_size: max_size,
+    })
+}
+
+pub(crate) struct Binding {
+    pub(crate) backing: Arc<Backing>,
+    pub(crate) layout: Mutex<Layout>,
+    pub(crate) size: [u32; 2],
+    pub(crate) stride: u64,
+    pub(crate) format: F,
+}
+
+pub(super) struct Image {
+    device: vk::Device,
+    format: F,
+    usage: Usage,
+    initial: Layout,
+    size: [u32; 2],
+    stride: u64,
+    bytes: u64,
+    bound: OnceLock<Arc<Binding>>,
+}
+
+impl Object for vk::Image {
+    type Data = Image;
+}
+
+impl Image {
+    pub(super) fn binding(&self, device: vk::Device, usage: Usage) -> Result<&Arc<Binding>> {
+        let binding = self.bound.get().ok_or(INVALID)?;
+        if self.device != device || !self.usage.contains(usage) || !binding.backing.memory.live() {
+            return Err(INVALID);
+        }
+        Ok(binding)
+    }
+
+    fn requirements(&self) -> vk::MemoryRequirements {
+        vk::MemoryRequirements {
+            size: self.bytes,
+            alignment: ALIGNMENT,
+            memory_type_bits: 1,
+        }
+    }
+
+    fn prepare(
+        &self,
+        device: vk::Device,
+        memory: &Arc<Allocation>,
+        offset: u64,
+    ) -> Result<Arc<Binding>> {
+        if self.device != device || self.bound.get().is_some() {
+            return Err(INVALID);
+        }
+        Ok(Arc::new(Binding {
+            backing: Backing::bind(device, memory, offset, self.requirements())?,
+            layout: Mutex::new(self.initial),
+            size: self.size,
+            stride: self.stride,
+            format: self.format,
+        }))
+    }
+}
+
+unsafe extern "system" fn create_image(
+    device: vk::Device,
+    info: *const vk::ImageCreateInfo<'_>,
+    alloc: Alloc<'_>,
+    out: *mut vk::Image,
+) -> vk::Result {
+    status(|| unsafe {
+        if out.is_null() || !out.is_aligned() {
+            return Err(INVALID);
+        }
+        out.write(vk::Image::null());
+        let info = &items(info, 1)?[0];
+        if info.s_type != vk::StructureType::IMAGE_CREATE_INFO {
+            return Err(INVALID);
+        }
+        if !info.p_next.is_null()
+            || info.sharing_mode != vk::SharingMode::EXCLUSIVE
+            || !matches!(
+                info.initial_layout,
+                Layout::PREINITIALIZED | Layout::UNDEFINED
+            )
+            || info.mip_levels != 1
+            || info.array_layers != 1
+            || info.samples != vk::SampleCountFlags::TYPE_1
+        {
+            return Err(UNSUPPORTED);
+        }
+        let d = device.get()?;
+        if d.queue.backend.render.as_ref().is_some_and(|r| {
+            !r.api.header.supports(
+                g31_abi::MAJOR,
+                g31_abi::MINOR,
+                g31_abi::API_BYTES,
+                g31_abi::BUFFER_TRANSFER,
+            )
+        }) {
+            return Err(BAD_FORMAT);
+        }
+        let limits = properties(
+            info.format,
+            info.image_type,
+            info.tiling,
+            info.usage,
+            info.flags,
+            d.max_buffer_size,
+        )?;
+        let vk::Extent3D {
+            width,
+            height,
+            depth,
+        } = info.extent;
+        if depth != 1
+            || !(1..=limits.max_extent.width).contains(&width)
+            || !(1..=limits.max_extent.height).contains(&height)
+        {
+            return Err(BAD_FORMAT);
+        }
+        let stride = (u64::from(width) * 4).next_multiple_of(ALIGNMENT);
+        let bytes = stride * u64::from(height);
+        if bytes > limits.max_resource_size {
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        create(
+            out,
+            alloc,
+            Image {
+                device,
+                format: info.format,
+                usage: info.usage,
+                initial: info.initial_layout,
+                size: [width, height],
+                stride,
+                bytes,
+                bound: OnceLock::new(),
+            },
+        )
+    })
+}
+
+unsafe extern "system" fn bind(
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    offset: u64,
+) -> vk::Result {
+    status(|| unsafe {
+        let object = image.get()?;
+        let binding = object.prepare(device, memory.get()?, offset)?;
+        object.bound.set(binding).map_err(|_| INVALID)
+    })
+}
+
+unsafe extern "system" fn bind_many(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    status(|| unsafe {
+        if count == 0 {
+            return Err(INVALID);
+        }
+        let infos = items(infos, count)?;
+        let mut names = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        names.try_reserve(infos.len()).map_err(|_| OOM)?;
+        pending.try_reserve_exact(infos.len()).map_err(|_| OOM)?;
+        for info in infos {
+            if info.s_type != vk::StructureType::BIND_IMAGE_MEMORY_INFO
+                || !info.p_next.is_null()
+                || !names.insert(info.image)
+            {
+                return Err(INVALID);
+            }
+            let image = info.image.get()?;
+            pending.push((
+                image,
+                image.prepare(device, info.memory.get()?, info.memory_offset)?,
+            ));
+        }
+        // The caller externally synchronizes every destination. Validate
+        // all entries before installing any immutable binding.
+        for (image, binding) in pending {
+            image.bound.set(binding).map_err(|_| INVALID)?;
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn requirements(
+    device: vk::Device,
+    image: vk::Image,
+    out: *mut vk::MemoryRequirements,
+) {
+    unsafe {
+        if !out.is_null()
+            && out.is_aligned()
+            && let Ok(image) = image.get()
+            && image.device == device
+        {
+            out.write(image.requirements());
+        }
+    }
+}
+
+unsafe extern "system" fn requirements2(
+    device: vk::Device,
+    info: *const vk::ImageMemoryRequirementsInfo2<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    unsafe {
+        if !info.is_aligned() || !out.is_aligned() {
+            return;
+        }
+        if let (Some(info), Some(out)) = (info.as_ref(), out.as_mut())
+            && info.s_type == vk::StructureType::IMAGE_MEMORY_REQUIREMENTS_INFO_2
+            && info.p_next.is_null()
+            && out.s_type == vk::StructureType::MEMORY_REQUIREMENTS_2
+            && let Ok(image) = info.image.get()
+            && image.device == device
+        {
+            memory::write_requirements(out, image.requirements());
+        }
+    }
+}
+
+unsafe extern "system" fn layout(
+    device: vk::Device,
+    image: vk::Image,
+    sub: *const vk::ImageSubresource,
+    out: *mut vk::SubresourceLayout,
+) {
+    unsafe {
+        if out.is_null() || !out.is_aligned() || !sub.is_aligned() {
+            return;
+        }
+        if let (Some(sub), Ok(image)) = (sub.as_ref(), image.get())
+            && image.device == device
+            && sub.aspect_mask == vk::ImageAspectFlags::COLOR
+            && sub.array_layer == 0
+            && sub.mip_level == 0
+        {
+            out.write(vk::SubresourceLayout {
+                offset: 0,
+                size: image.bytes,
+                row_pitch: image.stride,
+                array_pitch: image.bytes,
+                depth_pitch: image.bytes,
+            });
+        }
+    }
+}
+
+pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    match name {
+        b"vkCreateImage" => entry!(create_image, vk::PFN_vkCreateImage),
+        b"vkDestroyImage" => entry!(destroy::<vk::Image>, vk::PFN_vkDestroyImage),
+        b"vkGetImageMemoryRequirements" => {
+            entry!(requirements, vk::PFN_vkGetImageMemoryRequirements)
+        }
+        b"vkGetImageMemoryRequirements2" => {
+            entry!(requirements2, vk::PFN_vkGetImageMemoryRequirements2)
+        }
+        b"vkBindImageMemory" => entry!(bind, vk::PFN_vkBindImageMemory),
+        b"vkBindImageMemory2" => entry!(bind_many, vk::PFN_vkBindImageMemory2),
+        b"vkGetImageSubresourceLayout" => entry!(layout, vk::PFN_vkGetImageSubresourceLayout),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(max_bytes: u64) -> ash::Device {
+        // SAFETY: no hardware callbacks are made. The fixture exposes the
+        // ordinary public functions through the driver's device PFN table.
+        unsafe {
+            let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+            let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
+            logical.max_buffer_size = max_bytes;
+            let d = vk::Device::new_handle(
+                logical,
+                Allocator::default(),
+                vk::SystemAllocationScope::DEVICE,
+            )
+            .unwrap();
+            ash::Device::load_with(
+                |name| proc_addr(d, name.as_ptr()).map_or(ptr::null(), |f| f as *const c_void),
+                d,
+            )
+        }
+    }
+    fn info() -> vk::ImageCreateInfo<'static> {
+        vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(F::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 17,
+                height: 3,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(Usage::TRANSFER_SRC | Usage::TRANSFER_DST)
+    }
+
+    #[test]
+    fn advertised_linear_formats_match_the_padded_subresource_and_allocation() {
+        let api = device(4096);
+        let color = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR);
+        unsafe {
+            for format in FORMATS {
+                let desc = info().format(format).initial_layout(Layout::PREINITIALIZED);
+                let supported = formats(format);
+                assert!(
+                    supported.buffer_features.is_empty()
+                        && supported.optimal_tiling_features.is_empty()
+                );
+                assert!(
+                    supported.linear_tiling_features
+                        == vk::FormatFeatureFlags::TRANSFER_SRC
+                            | vk::FormatFeatureFlags::TRANSFER_DST
+                );
+                let limits = properties(
+                    format,
+                    desc.image_type,
+                    desc.tiling,
+                    desc.usage,
+                    desc.flags,
+                    4096,
+                )
+                .unwrap();
+                assert_eq!(
+                    (
+                        limits.max_resource_size,
+                        limits.max_array_layers,
+                        limits.max_mip_levels
+                    ),
+                    (4096, 1, 1)
+                );
+                let image = api.create_image(&desc, None).unwrap();
+                assert!(
+                    image
+                        .get()
+                        .unwrap()
+                        .binding(api.handle(), Usage::empty())
+                        .is_err()
+                );
+                let layout = api.get_image_subresource_layout(image, color);
+                assert_eq!(
+                    (layout.offset, layout.size, layout.row_pitch),
+                    (0, 384, 128)
+                );
+                let req = api.get_image_memory_requirements(image);
+                assert_eq!(
+                    (req.alignment, req.size, req.memory_type_bits),
+                    (64, 384, 1)
+                );
+                let mut dedicated = vk::MemoryDedicatedRequirements::default()
+                    .requires_dedicated_allocation(true)
+                    .prefers_dedicated_allocation(true);
+                let mut out = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                let input = vk::ImageMemoryRequirementsInfo2::default().image(image);
+                api.get_image_memory_requirements2(&input, &mut out);
+                assert_eq!(
+                    (
+                        out.memory_requirements.size,
+                        out.memory_requirements.alignment
+                    ),
+                    (384, 64)
+                );
+                assert_eq!(
+                    (
+                        dedicated.requires_dedicated_allocation,
+                        dedicated.prefers_dedicated_allocation
+                    ),
+                    (0, 0)
+                );
+                let memory = memory::fixture(448);
+                for offset in [4, 128, u64::MAX - 63] {
+                    assert!(api.bind_image_memory(image, memory, offset).is_err());
+                }
+                api.bind_image_memory(image, memory, 64).unwrap();
+                assert!(api.bind_image_memory(image, memory, 0).is_err());
+                let binding = image
+                    .get()
+                    .unwrap()
+                    .binding(api.handle(), desc.usage)
+                    .unwrap();
+                assert_eq!(
+                    (binding.backing.offset, binding.size, binding.stride),
+                    (64, [17, 3], 128)
+                );
+                assert!(binding.format == format);
+                assert!(*binding.layout.lock().unwrap() == Layout::PREINITIALIZED);
+                let relative = api.get_image_subresource_layout(image, color);
+                assert_eq!(relative.offset, 0);
+                let weak = Arc::downgrade(binding);
+                api.destroy_image(image, None);
+                assert!(weak.upgrade().is_none());
+                api.free_memory(memory, None);
+            }
+            api.destroy_device(None);
+        }
+    }
+
+    #[test]
+    fn bad_batch_entries_cannot_partially_bind_or_cross_device_scope() {
+        let api = device(4096);
+        let other = device(4096);
+        unsafe {
+            let a = api
+                .create_image(&info().usage(Usage::TRANSFER_SRC), None)
+                .unwrap();
+            let b = api
+                .create_image(&info().usage(Usage::TRANSFER_DST), None)
+                .unwrap();
+            let mem = memory::fixture(768);
+            let first = vk::BindImageMemoryInfo::default().image(a).memory(mem);
+            let second = first.image(b).memory_offset(384);
+            assert!(other.bind_image_memory(a, mem, 0).is_err());
+            assert!(api.bind_image_memory2(&[]).is_err());
+            for bad in [
+                first,
+                second.memory_offset(385),
+                second.memory_offset(448),
+                second.image(vk::Image::null()),
+            ] {
+                assert!(api.bind_image_memory2(&[first, bad]).is_err());
+                assert!(
+                    a.get()
+                        .unwrap()
+                        .binding(api.handle(), Usage::TRANSFER_SRC)
+                        .is_err()
+                );
+            }
+            api.bind_image_memory2(&[first, second]).unwrap();
+            let src = a.get().unwrap();
+            assert!(src.binding(other.handle(), Usage::TRANSFER_SRC).is_err());
+            assert!(src.binding(api.handle(), Usage::TRANSFER_DST).is_err());
+            let input = src.binding(api.handle(), Usage::TRANSFER_SRC).unwrap();
+            let output = b
+                .get()
+                .unwrap()
+                .binding(api.handle(), Usage::TRANSFER_DST)
+                .unwrap();
+            assert!(*input.layout.lock().unwrap() == Layout::UNDEFINED);
+            assert!(Arc::ptr_eq(&input.backing.memory, &output.backing.memory));
+            assert_eq!(output.backing.offset, 384);
+            *input.layout.lock().unwrap() = Layout::GENERAL;
+            assert!(*output.layout.lock().unwrap() == Layout::UNDEFINED);
+            let retained = Arc::downgrade(&input.backing.memory);
+            api.free_memory(mem, None);
+            assert!(src.binding(api.handle(), Usage::TRANSFER_SRC).is_err());
+            api.destroy_image(a, None);
+            api.destroy_image(b, None);
+            assert!(retained.upgrade().is_none());
+            api.destroy_device(None);
+            other.destroy_device(None);
+        }
+    }
+
+    #[test]
+    fn unsupported_shapes_flags_formats_and_padded_products_fail_before_binding() {
+        let api = device(320);
+        let d = info().extent(vk::Extent3D {
+            width: 16,
+            height: 5,
+            depth: 1,
+        });
+        for bad in [
+            info(), // 17x3 requires 384 bytes after pitch alignment.
+            d.format(F::R8_UNORM),
+            d.mip_levels(2),
+            d.array_layers(2),
+            d.samples(vk::SampleCountFlags::TYPE_2),
+            d.tiling(vk::ImageTiling::OPTIMAL),
+            d.image_type(vk::ImageType::TYPE_3D),
+            d.initial_layout(Layout::GENERAL),
+            d.usage(Usage::empty()),
+            d.usage(Usage::TRANSFER_SRC | Usage::SAMPLED),
+            d.flags(vk::ImageCreateFlags::SPARSE_BINDING),
+            d.sharing_mode(vk::SharingMode::CONCURRENT),
+            d.extent(vk::Extent3D {
+                width: u32::MAX,
+                height: 1,
+                depth: 1,
+            }),
+            d.extent(vk::Extent3D {
+                width: 16,
+                height: 3,
+                depth: 2,
+            }),
+            d.extent(vk::Extent3D {
+                width: 0,
+                height: 1,
+                depth: 1,
+            }),
+        ] {
+            assert!(unsafe { api.create_image(&bad, None) }.is_err());
+        }
+        assert!(formats(F::R8_UNORM).linear_tiling_features.is_empty());
+        unsafe {
+            let image = api.create_image(&d, None).unwrap();
+            let bad = vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::DEPTH);
+            let mut result = vk::SubresourceLayout::default().offset(u64::MAX);
+            (api.fp_v1_0().get_image_subresource_layout)(api.handle(), image, &bad, &mut result);
+            assert_eq!(result.offset, u64::MAX);
+            api.destroy_image(image, None);
+            api.destroy_device(None);
+        }
+    }
+}

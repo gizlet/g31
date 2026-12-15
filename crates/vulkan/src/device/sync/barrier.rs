@@ -58,7 +58,7 @@ pub(in crate::device) fn family(src: u32, dst: u32) -> Result {
     Ok(())
 }
 
-unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>) -> Result {
+pub(super) unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>) -> Result {
     if info.s_type != vk::StructureType::DEPENDENCY_INFO {
         return Err(INVALID);
     }
@@ -112,7 +112,37 @@ pub(super) unsafe extern "system" fn record(
             if stream.state() != queue::State::Recording {
                 return Err(INVALID);
             }
-            validate(cmd.get()?.device, &items(info, 1)?[0])
+            let device = cmd.get()?.device;
+            let info = &items(info, 1)?[0];
+            // Event dependencies still reject image transitions. Only the
+            // pipeline barrier command records the layout operation here.
+            let base = vk::DependencyInfo {
+                image_memory_barrier_count: 0,
+                p_image_memory_barriers: ptr::null(),
+                ..*info
+            };
+            validate(device, &base)?;
+            for m in items(
+                info.p_image_memory_barriers,
+                info.image_memory_barrier_count,
+            )? {
+                if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER_2 || !m.p_next.is_null() {
+                    return Err(INVALID);
+                }
+                barrier_scope(m.src_stage_mask, m.src_access_mask)?;
+                barrier_scope(m.dst_stage_mask, m.dst_access_mask)?;
+                family(m.src_queue_family_index, m.dst_queue_family_index)?;
+                image_ops::transition(
+                    stream,
+                    device,
+                    m.image,
+                    m.subresource_range,
+                    m.old_layout,
+                    m.new_layout,
+                    true,
+                )?;
+            }
+            Ok(())
         })
     }
 }

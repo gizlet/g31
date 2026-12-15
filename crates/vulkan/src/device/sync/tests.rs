@@ -12,6 +12,8 @@ macro_rules! resolve {
     };
 }
 
+mod events;
+
 struct Session {
     d: vk::Device,
     q: vk::Queue,
@@ -86,6 +88,15 @@ impl Session {
         f
     }
     fn record(&self, dep: &vk::DependencyInfo<'_>, expected: R) -> vk::CommandBuffer {
+        self.record_with(expected, |cmd| unsafe {
+            resolve!(self.d, c"vkCmdPipelineBarrier2", PFN_vkCmdPipelineBarrier2)(cmd, dep)
+        })
+    }
+    fn record_with(
+        &self,
+        expected: R,
+        encode: impl FnOnce(vk::CommandBuffer),
+    ) -> vk::CommandBuffer {
         unsafe {
             let mut cmd = vk::CommandBuffer::null();
             let info = vk::CommandBufferAllocateInfo::default()
@@ -105,7 +116,7 @@ impl Session {
                 ),
                 OK
             );
-            resolve!(d, c"vkCmdPipelineBarrier2", PFN_vkCmdPipelineBarrier2)(cmd, dep);
+            encode(cmd);
             assert_eq!(
                 resolve!(d, c"vkEndCommandBuffer", PFN_vkEndCommandBuffer)(cmd),
                 expected
@@ -534,7 +545,7 @@ fn dependencies_validate_both_scopes_and_bound_buffer_ranges() {
     }
     s.record(
         &vk::DependencyInfo::default().image_memory_barriers(&[vk::ImageMemoryBarrier2::default()]),
-        UNSUPPORTED,
+        INVALID,
     );
     unsafe {
         buffer.release();
