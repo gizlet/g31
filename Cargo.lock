@@ -119,6 +119,7 @@ name = "g31-core"
 version = "0.1.0"
 dependencies = [
  "g31-abi",
+ "g31-compiler",
  "g31-linux",
  "libc",
 ]

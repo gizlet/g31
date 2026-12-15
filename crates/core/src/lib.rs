@@ -1,6 +1,7 @@
 //! Single owner of DRM objects. All pointers crossing this boundary are opaque.
 //! Callers must keep a handle alive until the last invocation using it returns.
 mod fence;
+pub mod gl;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};

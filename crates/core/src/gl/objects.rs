@@ -1,0 +1,396 @@
+//! Shared shader namespace and per-context executable snapshots. A failed
+//! relink invalidates the link status without revoking code already installed
+//! on a context. Uniform words are copied before recording work.
+use g31_compiler::graphics::{self, Language, Program, Stage};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+pub const INVALID_VALUE: u32 = 0x501;
+pub const INVALID_OPERATION: u32 = 0x502;
+pub const OUT_OF_MEMORY: u32 = 0x505;
+pub type Result<T> = std::result::Result<T, u32>;
+pub fn lock<T>(v: &Mutex<T>) -> MutexGuard<'_, T> {
+    v.lock().unwrap_or_else(|p| p.into_inner())
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    Es,
+    Desktop,
+}
+
+pub struct Shader {
+    pub stage: Stage,
+    pub source: Arc<str>,
+    compiled: Option<Arc<str>>,
+    refs: usize,
+    pub deleted: bool,
+    pub log: String,
+}
+impl Shader {
+    pub fn compiled(&self) -> bool {
+        self.compiled.is_some()
+    }
+    pub fn compile(&mut self, client: Client) {
+        self.compiled = None;
+        self.log.clear();
+        match graphics::compile_shader(self.stage, &self.source) {
+            Ok(shader)
+                if matches!(
+                    (client, shader.language()),
+                    (Client::Desktop, Language::Desktop(_)) | (Client::Es, Language::Es(_))
+                ) =>
+            {
+                self.compiled = Some(self.source.clone());
+            }
+            Ok(_) => self
+                .log
+                .push_str("shader language does not match the client API"),
+            Err(e) => self.log = e.to_string(),
+        }
+    }
+}
+struct Executable {
+    program: Arc<Program>,
+    values: Mutex<Vec<f32>>,
+}
+#[derive(Default)]
+pub struct Link {
+    attached: Vec<u32>,
+    installed: usize,
+    pub deleted: bool,
+    pub log: String,
+    executable: Option<Arc<Executable>>,
+}
+impl Link {
+    pub fn linked(&self) -> bool {
+        self.executable.is_some()
+    }
+    pub fn shaders(&self) -> &[u32] {
+        &self.attached
+    }
+    pub fn binary(&self) -> Result<&Program> {
+        Ok(&self.executable.as_ref().ok_or(INVALID_OPERATION)?.program)
+    }
+}
+
+#[derive(Default)]
+pub struct Objects {
+    last: u32,
+    shaders: HashMap<u32, Shader>,
+    programs: HashMap<u32, Link>,
+}
+impl Objects {
+    fn name(&mut self) -> Result<u32> {
+        self.last = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
+        Ok(self.last)
+    }
+    pub fn shader(&self, name: u32) -> Result<&Shader> {
+        self.shaders.get(&name).ok_or_else(|| {
+            if self.programs.contains_key(&name) {
+                INVALID_OPERATION
+            } else {
+                INVALID_VALUE
+            }
+        })
+    }
+    pub fn shader_mut(&mut self, name: u32) -> Result<&mut Shader> {
+        self.shaders.get_mut(&name).ok_or_else(|| {
+            if self.programs.contains_key(&name) {
+                INVALID_OPERATION
+            } else {
+                INVALID_VALUE
+            }
+        })
+    }
+    pub fn program(&self, name: u32) -> Result<&Link> {
+        self.programs.get(&name).ok_or_else(|| {
+            if self.shaders.contains_key(&name) {
+                INVALID_OPERATION
+            } else {
+                INVALID_VALUE
+            }
+        })
+    }
+    pub fn new_shader(&mut self, stage: Stage) -> Result<u32> {
+        self.shaders.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        let id = self.name()?;
+        self.shaders.insert(
+            id,
+            Shader {
+                stage,
+                source: Arc::from(""),
+                compiled: None,
+                refs: 0,
+                deleted: false,
+                log: String::new(),
+            },
+        );
+        Ok(id)
+    }
+    pub fn new_program(&mut self) -> Result<u32> {
+        self.programs.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        let id = self.name()?;
+        self.programs.insert(id, Link::default());
+        Ok(id)
+    }
+    pub fn attach(&mut self, p: u32, s: u32, client: Client) -> Result<()> {
+        let attached = &self.program(p)?.attached;
+        let stage = self.shader(s)?.stage;
+        if attached.contains(&s)
+            || (client == Client::Es && attached.iter().any(|id| self.shaders[id].stage == stage))
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let list = &mut self.programs.get_mut(&p).unwrap().attached;
+        list.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        list.push(s);
+        self.shaders.get_mut(&s).unwrap().refs += 1;
+        Ok(())
+    }
+    pub fn detach(&mut self, p: u32, s: u32) -> Result<()> {
+        self.shader(s)?;
+        let pos = self
+            .program(p)?
+            .attached
+            .iter()
+            .position(|&id| id == s)
+            .ok_or(INVALID_OPERATION)?;
+        self.programs.get_mut(&p).unwrap().attached.remove(pos);
+        self.release_shader(s);
+        Ok(())
+    }
+    fn release_shader(&mut self, s: u32) {
+        let Some(shader) = self.shaders.get_mut(&s) else {
+            return;
+        };
+        shader.refs -= 1;
+        if shader.refs == 0 && shader.deleted {
+            self.shaders.remove(&s);
+        }
+    }
+    pub fn delete_shader(&mut self, s: u32) -> Result<()> {
+        if s != 0 {
+            let sh = self.shader_mut(s)?;
+            sh.deleted = true;
+            if sh.refs == 0 {
+                self.shaders.remove(&s);
+            }
+        }
+        Ok(())
+    }
+    pub fn delete_program(&mut self, p: u32) -> Result<()> {
+        if p != 0 {
+            self.program(p)?;
+            self.programs.get_mut(&p).unwrap().deleted = true;
+            self.collect(p)
+        }
+        Ok(())
+    }
+    fn collect(&mut self, p: u32) {
+        if self
+            .programs
+            .get(&p)
+            .is_some_and(|l| l.deleted && l.installed == 0)
+            && let Some(program) = self.programs.remove(&p)
+        {
+            for s in program.attached {
+                self.release_shader(s)
+            }
+        }
+    }
+    fn link_stages(&self, p: u32) -> std::result::Result<Program, String> {
+        let ids = &self.programs[&p].attached;
+        if ids.len() != 2 {
+            return Err("expected one vertex and one fragment shader".into());
+        }
+        let stage = |stage| {
+            let shader = ids
+                .iter()
+                .map(|s| &self.shaders[s])
+                .find(|s| s.stage == stage)
+                .ok_or_else(|| format!("missing {stage:?} shader"))?;
+            let source = shader
+                .compiled
+                .as_deref()
+                .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
+            graphics::compile_shader(stage, source).map_err(|d| d.to_string())
+        };
+        graphics::link(&stage(Stage::Vertex)?, &stage(Stage::Fragment)?).map_err(|d| d.to_string())
+    }
+}
+pub type Group = Arc<Mutex<Objects>>;
+pub struct Binding {
+    pub objects: Group,
+    pub client: Client,
+    bound: Option<(u32, Arc<Executable>)>,
+}
+pub struct Recorded {
+    pub program: Arc<Program>,
+    pub values: Vec<f32>,
+}
+impl Binding {
+    pub fn new(client: Client, objects: Group) -> Self {
+        Self {
+            client,
+            objects,
+            bound: None,
+        }
+    }
+    pub fn current(&self) -> u32 {
+        self.bound.as_ref().map_or(0, |v| v.0)
+    }
+    pub fn link(&mut self, name: u32) -> Result<()> {
+        let mut table = lock(&self.objects);
+        table.program(name)?;
+        let result = table.link_stages(name);
+        let link = table.programs.get_mut(&name).unwrap();
+        match result {
+            Ok(program) => {
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(program.uniform_words())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                values.resize(program.uniform_words(), 0.);
+                let binary = Arc::new(Executable {
+                    program: Arc::new(program),
+                    values: Mutex::new(values),
+                });
+                link.log.clear();
+                link.executable = Some(binary.clone());
+                if self.current() == name {
+                    self.bound = Some((name, binary))
+                }
+            }
+            Err(message) => {
+                link.log = message;
+                link.executable = None
+            }
+        }
+        Ok(())
+    }
+    pub fn use_program(&mut self, p: u32) -> Result<()> {
+        let mut table = lock(&self.objects);
+        let new = if p == 0 {
+            None
+        } else {
+            let binary = table
+                .program(p)?
+                .executable
+                .as_ref()
+                .ok_or(INVALID_OPERATION)?
+                .clone();
+            table.programs.get_mut(&p).unwrap().installed += 1;
+            Some((p, binary))
+        };
+        if let Some((old, _)) = std::mem::replace(&mut self.bound, new) {
+            table.programs.get_mut(&old).unwrap().installed -= 1;
+            table.collect(old);
+        }
+        Ok(())
+    }
+    pub fn uniform(&self, location: i32, values: &[f32]) -> Result<()> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        if location == -1 {
+            return Ok(());
+        }
+        let u = bin
+            .program
+            .uniforms()
+            .get(location as usize)
+            .ok_or(INVALID_OPERATION)?;
+        if values.len() != usize::from(u.components) {
+            return Err(INVALID_OPERATION);
+        }
+        let start = usize::from(u.word);
+        lock(&bin.values)[start..start + values.len()].copy_from_slice(values);
+        Ok(())
+    }
+    pub fn record(&self) -> Result<Recorded> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let src = lock(&bin.values);
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(src.len())
+            .map_err(|_| OUT_OF_MEMORY)?;
+        values.extend_from_slice(&src);
+        Ok(Recorded {
+            program: bin.program.clone(),
+            values,
+        })
+    }
+}
+impl Drop for Binding {
+    fn drop(&mut self) {
+        if self.bound.is_some() {
+            let _ = self.use_program(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
+    const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn changes_to_sources_and_uniforms_do_not_rewrite_old_draws() {
+        let mut c = Binding::new(Client::Es, Group::default());
+        let mut table = lock(&c.objects);
+        let p = table.new_program().unwrap();
+        let mut attached = vec![];
+        for (stage, src) in [(Stage::Vertex, VS), (Stage::Fragment, FS)] {
+            let s = table.new_shader(stage).unwrap();
+            let sh = table.shader_mut(s).unwrap();
+            sh.source = Arc::from(src);
+            sh.compile(Client::Es);
+            assert!(sh.compiled());
+            table.attach(p, s, Client::Es).unwrap();
+            assert_eq!(table.attach(p, s, Client::Es), Err(INVALID_OPERATION));
+            table.delete_shader(s).unwrap();
+            attached.push(s)
+        }
+        drop(table);
+        c.link(p).unwrap();
+        c.use_program(p).unwrap();
+        let first = c.record().unwrap();
+        let i = first
+            .program
+            .uniforms()
+            .iter()
+            .position(|v| v.name == "scale")
+            .unwrap() as i32;
+        c.uniform(i, &[0.75, 0.5]).unwrap();
+        let next = c.record().unwrap();
+        assert!(first.values.iter().all(|v| *v == 0.));
+        assert!(next.values.contains(&0.75));
+        assert!(Arc::ptr_eq(&first.program, &next.program));
+        lock(&c.objects).detach(p, attached[1]).unwrap();
+        c.link(p).unwrap();
+        assert!(!lock(&c.objects).program(p).unwrap().linked());
+        assert_eq!(c.use_program(p), Err(INVALID_OPERATION));
+        assert_eq!(c.record().unwrap().values, next.values);
+        lock(&c.objects).delete_program(p).unwrap();
+        assert!(lock(&c.objects).program(p).unwrap().deleted);
+        c.use_program(0).unwrap();
+        let table = lock(&c.objects);
+        assert!(table.program(p).is_err() && attached.iter().all(|s| table.shader(*s).is_err()));
+        assert!(!first.program.code().is_empty());
+    }
+    #[test]
+    fn distinct_dialect_and_deleted_name_rules() {
+        let mut t = Objects::default();
+        let s = t.new_shader(Stage::Vertex).unwrap();
+        let shader = t.shader_mut(s).unwrap();
+        shader.source = Arc::from(VS);
+        shader.compile(Client::Desktop);
+        assert!(!shader.compiled());
+        let p = t.new_program().unwrap();
+        assert_eq!(t.shader(p).err(), Some(INVALID_OPERATION));
+        assert_eq!(t.program(s).err(), Some(INVALID_OPERATION));
+        t.delete_shader(s).unwrap();
+        t.delete_program(p).unwrap();
+        assert_eq!(t.shader(s).err(), Some(INVALID_VALUE));
+    }
+}
