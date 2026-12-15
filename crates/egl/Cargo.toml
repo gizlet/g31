@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 libc.workspace = true
 wayland-client = { version = "=0.31.15", features = ["system", "dlopen", "libwayland_1_23"] }
-wayland-sys = { version = "=0.31.11", features = ["client","dlopen"] }
+wayland-sys = { version = "=0.31.11", features = ["client","dlopen","egl"] }
 wayland-protocols = { version = "=0.32.13", features = ["client","unstable","staging"] }
 g31-abi = { path = "../abi" }
 

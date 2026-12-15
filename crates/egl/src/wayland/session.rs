@@ -606,3 +606,132 @@ impl Dispatch<Release, u64> for State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wayland_client::{
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::wl_compositor::WlCompositor,
+    };
+
+    #[test]
+    fn implicit_layout_is_not_linear_and_size_includes_offset() {
+        let mut f = Frame {
+            geometry: Geometry {
+                pixels: [32, 16],
+                scale: 1,
+                offset: [0, 0],
+                revision: 1,
+            },
+            format: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            offset: 64,
+            stride: 192,
+            dma: std::os::unix::net::UnixStream::pair().unwrap().0.into(),
+            acquire: None,
+        };
+        let size = 64 + 192 * 16;
+        let supported = [(f.format, 0)];
+        assert_eq!(f.validate(size, &supported), Ok(()));
+        assert_eq!(
+            f.validate(size - 1, &supported),
+            Err(Error::InvalidGeometry)
+        );
+        assert_eq!(
+            f.validate(size, &[(f.format, 0x00ff_ffff_ffff_ffff)]),
+            Err(Error::UnsupportedFormat)
+        );
+        f.modifier = 0x00ff_ffff_ffff_ffff;
+        assert_eq!(
+            f.validate(size, &[(f.format, f.modifier)]),
+            Err(Error::UnsupportedFormat)
+        );
+        f.modifier = 0;
+        f.stride = 100;
+        assert_eq!(f.validate(size, &supported), Err(Error::InvalidGeometry));
+    }
+
+    #[derive(Default)]
+    struct App(u32);
+    impl Dispatch<WlRegistry, GlobalListContents> for App {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<WlCallback, ()> for App {
+        fn event(
+            app: &mut Self,
+            _: &WlCallback,
+            _: wayland_client::protocol::wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            app.0 += 1;
+        }
+    }
+    wayland_client::delegate_noop!(App:WlCompositor);
+    wayland_client::delegate_noop!(App:ignore WlSurface);
+
+    #[test]
+    #[ignore = "requires a dedicated Wayland compositor. Checks the ABI and queues without GPU submission"]
+    fn real_native_window_and_borrowed_display() {
+        let app = Connection::connect_to_env().unwrap();
+        let other = Connection::connect_to_env().unwrap();
+        let (globals, mut queue) = registry_queue_init::<App>(&app).unwrap();
+        let q = queue.handle();
+        let compositor = globals.bind::<WlCompositor, _, _>(&q, 3..=5, ()).unwrap();
+        let surface = compositor.create_surface(&q, ());
+        let mut state = App::default();
+        let callback = app.display().sync(&q, ());
+        app.flush().unwrap();
+        let attach = |c: &Connection| {
+            // SAFETY: both original connections outlive their guest sessions.
+            unsafe {
+                Session::from_display(c.backend().display_ptr().cast(), Duration::from_secs(2))
+                    .unwrap()
+            }
+        };
+        let mut session = attach(&app);
+        let mut unrelated = attach(&other);
+        assert_eq!(state.0, 0);
+        queue.dispatch_pending(&mut state).unwrap();
+        assert_eq!(state.0, 1);
+        assert!(!callback.is_alive());
+        let egl = wayland_sys::egl::wayland_egl_option().expect("libwayland-egl.so.1");
+        // SAFETY: wl_surface and wl_display are live throughout both
+        // native destruction orders. No compositor or GPU buffers submitted.
+        unsafe {
+            let native = (egl.wl_egl_window_create)(surface.id().as_ptr(), 640, 480);
+            assert!(!native.is_null());
+            assert_eq!(
+                unrelated.register(native.cast(), 1, false),
+                Err(Error::WrongDisplay)
+            );
+            let id = session.register(native.cast(), 1, false).unwrap();
+            (egl.wl_egl_window_resize)(native, 1280, 960, 2, 4);
+            session.set_scale(id, 2).unwrap();
+            let geo = session.geometry(id).unwrap();
+            assert_eq!(geo.logical(), Ok([640, 480]));
+            assert_eq!(geo.offset, [2, 4]);
+            session.detach(id);
+            (egl.wl_egl_window_resize)(native, 320, 240, 0, 0);
+            let fresh = session.register(native.cast(), 1, false).unwrap();
+            assert_ne!(id, fresh);
+            assert_eq!(session.geometry(fresh).unwrap().pixels, [320, 240]);
+            (egl.wl_egl_window_destroy)(native);
+            assert_eq!(session.geometry(fresh), Err(Error::BadWindow));
+        }
+        drop(session);
+        drop(unrelated);
+        surface.destroy();
+        queue.roundtrip(&mut state).unwrap();
+    }
+}
