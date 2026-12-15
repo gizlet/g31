@@ -276,6 +276,7 @@ mod tests {
             include_str!("../tests/blend.c"),
             include_str!("../tests/advanced.c"),
             include_str!("../tests/feedback.c"),
+            include_str!("../tests/primitives.c"),
         ]
         .into_iter()
         .flat_map(|source| source.split('('))

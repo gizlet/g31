@@ -221,7 +221,30 @@ static int feedback(const struct g31_gl_api *gl, uint32_t program) {
     void *data=glMapBufferRange(BUFFER,0,sizeof guard,1);
     if (!data || memcmp(data,guard,sizeof guard) || !glUnmapBuffer(BUFFER)) return 100;
     glDisable(DISCARD);
-    return glGetError() ? 101 : 0;
+    LOAD(void, glGetFloatv, U, float *);
+    LOAD(void, glLineWidth, float);
+    LOAD(void, glPolygonOffset, float, float);
+    float range[4]={-1,-1,-1,-1};
+    glGetFloatv(0x846e,range+1);
+    if (range[0]!=-1 || range[1]!=1 || range[2]<3 || range[3]!=-1) return 101;
+    glLineWidth(3.f);
+    glLineWidth(0.f);
+    if (glGetError()!=0x501) return 102;
+    glGetFloatv(0xb21,range+1);
+    if (range[1]!=3) return 103;
+    glPolygonOffset(-1.25f,2.f);
+    glGetFloatv(0x8038,range+1);
+    if (range[1]!=-1.25f) return 104;
+    glBeginQuery(GENERATED,q[0]);
+    glDrawArrays(0,0,1);
+    glDrawArrays(1,0,2);
+    glDrawArrays(2,0,4);
+    glEndQuery(GENERATED);
+    glGetQueryObjectuiv(q[0],0x8866,counts);
+    if (glGetError() || !gl->pending() || counts[0]!=6) return 105;
+    /* The fixture's device-less context has no presentation destination. */
+    gl->begin(0);
+    return gl->pending() ? 106 : 0;
 }
 
 /* Read two padded, top-down BGRA rows through the vendor callback. The

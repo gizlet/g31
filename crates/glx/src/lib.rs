@@ -135,9 +135,15 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     #[test]
-    fn vendor_resolves_feedback_workload_before_any_display_is_opened() {
+    fn vendor_resolves_draw_workloads_before_any_display_is_opened() {
         let mut calls = std::collections::BTreeSet::new();
-        for prefix in include_str!("../../egl/tests/feedback.c").split('(') {
+        for prefix in [
+            include_str!("../../egl/tests/feedback.c"),
+            include_str!("../../egl/tests/primitives.c"),
+        ]
+        .into_iter()
+        .flat_map(|src| src.split('('))
+        {
             let name = prefix
                 .trim_end()
                 .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -151,6 +157,9 @@ mod tests {
         for name in [
             "glBeginTransformFeedback",
             "glGetQueryObjectuiv",
+            "glProvokingVertex",
+            "glPointSize",
+            "glLineWidth",
             "glFinish",
         ] {
             assert!(calls.contains(name));

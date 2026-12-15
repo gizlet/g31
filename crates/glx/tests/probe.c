@@ -58,6 +58,7 @@ int main(void) {
         "glDrawElements","glDrawElementsInstanced","glDrawElementsInstancedARB",
         "glDrawElementsBaseVertex","glDrawElementsInstancedBaseVertex",
         "glPrimitiveRestartIndex","glMapBufferRange","glUnmapBuffer","glFlush","glFinish",
+        "glLineWidth","glPointSize","glPointParameteri","glProvokingVertex","glPolygonOffset",
         "glXCreateContextAttribsARB","glBindFramebuffer","glBindFramebufferEXT",
         "glEGLImageTargetTexture2DOES","glEGLImageTargetRenderbufferStorageOES"
     };

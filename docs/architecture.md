@@ -239,7 +239,7 @@ preserves untouched bytes. With rasterization enabled the current
 side-effect-free vertex stage runs a capture variant and a raster variant
 from the same attribute snapshot. The draw is counted once. This approach
 does not cover stages with storage side effects, geometry or tessellation.
-Point and line capture currently requires rasterizer discard.
+Point, line and triangle capture also work with rasterization enabled.
 
 The [public program](../crates/egl/tests/feedback.c) checks interleaved and
 four-stream layouts, indexed restart, instancing, short ranges, ES object
@@ -249,6 +249,38 @@ its emitted instructions against the corresponding v7 job descriptors and
 compares the complete guarded byte arrays. llvmpipe validates the public
 workload independently. GPU writeback, fence timing and board performance
 remain unqualified.
+
+## Points, lines and flat interpolation
+
+GL and GLES expand strips, loops and fans at primitive boundaries. Native
+[v7 descriptors](../crates/bifrost/src/raster/primitive.rs) carry the actual
+primitive type and one, two or three vertex invocations. A record has room
+for three vertices. Fetch and feedback counts exclude unused entries. Lines
+use the line width and ignore face culling. Desktop GL selects fixed or
+shader point size with `GL_PROGRAM_POINT_SIZE`. ES uses the shader value.
+The tiler receives the point size as R16F. Feedback retains the original
+f32 value of `gl_PointSize` even in fixed-size mode.
+
+The [GL state](../crates/core/src/gl/raster/primitive.rs) keeps requested
+sizes for queries. The point range is 1 to 4,094 and the line range is
+1 to 4,095. The point limit fits the tiler's half-float stream. The fragment
+shader reads `gl_PointCoord` with a dedicated varying load. The raster
+descriptor accounts for the point sprite origin and destination orientation.
+The depth-bias path applies slope and constant offsets to filled polygons.
+
+For a flat varying, the hardware selects the provoking vertex. In desktop
+first-vertex mode the [recorder](../crates/core/src/gl/vertex/vao.rs)
+cyclically rotates the raster copy of alternating strip triangles and
+every fan triangle after feedback capture. Restart and instance boundaries
+reset the sequence. The [application](../crates/egl/tests/primitives.c)
+checks pixels, feedback components, counts, masks, point size, flat color
+and D24 depth tests. The llvmpipe reference also accepts its observed
+cyclic rotation of first-vertex triangle feedback. The G31 test checks
+the original order.
+
+Device checks remain necessary for edge coverage and depth precision.
+Polygon line and point modes still require expansion of the clipped polygon
+boundary. Vulkan currently accepts triangle lists only.
 
 ## GLES compute
 
