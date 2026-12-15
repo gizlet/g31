@@ -295,11 +295,58 @@ impl Pending {
     }
 }
 
+// A disconnected observer can neither prove success nor safely recycle an
+// accepted job. Keep such jobs in their render file's bounded quarantine.
+// Each retains its permit and the Render -> Progress chain, intentionally
+// until process exit. No additional work is admitted on a lost file.
+struct Quarantine(Mutex<Vec<Pending>>);
+
+impl std::fmt::Debug for Quarantine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quarantine")
+    }
+}
+
+struct Accepted {
+    job: Option<Pending>,
+    quarantine: Arc<Quarantine>,
+}
+
+impl Accepted {
+    fn advance(&mut self) -> bool {
+        if self.job.as_mut().is_some_and(|job| job.advance()) {
+            self.job.take();
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        // Covers a rejected send as well as queued or active work dropped
+        // during observer unwinding. Do not issue an ioctl or wait here.
+        let Some(job) = self.job.take() else {
+            return;
+        };
+        job.fence.0.render.lost.store(true, Ordering::Release);
+        job.fence.finish(Status::Unknown);
+        if !job.buffers.is_empty() {
+            self.quarantine
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Progress {
     wake: UnixStream,
-    sender: mpsc::Sender<Pending>,
+    sender: mpsc::Sender<Accepted>,
     count: Arc<AtomicUsize>,
+    quarantine: Arc<Quarantine>,
 }
 
 impl Progress {
@@ -315,20 +362,18 @@ impl Progress {
             wake,
             sender,
             count: Arc::new(AtomicUsize::new(0)),
+            quarantine: Arc::new(Quarantine(Mutex::new(Vec::with_capacity(MAX_PENDING)))),
         })
     }
 
     fn enqueue(&self, pending: Pending) -> io::Result<()> {
-        if let Err(failure) = self.sender.send(pending) {
-            let mut pending = failure.0;
-            pending.fence.0.render.lost.store(true, Ordering::Release);
-            pending.fence.finish(Status::Unknown);
-            // A terminated observer may never release accepted work early.
-            while !pending.advance() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            return Err(io::Error::other("GPU completion service stopped"));
-        }
+        let accepted = Accepted {
+            job: Some(pending),
+            quarantine: self.quarantine.clone(),
+        };
+        self.sender
+            .send(accepted)
+            .map_err(|_| io::Error::other("GPU completion service stopped"))?;
         // A full wake socket already guarantees a notification. A bounded
         // poll interval handles interruption without duplicating a submission.
         let _ = (&self.wake).write(&[1]);
@@ -336,8 +381,8 @@ impl Progress {
     }
 }
 
-fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Pending>) {
-    let mut jobs: Vec<Pending> = Vec::with_capacity(MAX_PENDING);
+fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>) {
+    let mut jobs: Vec<Accepted> = Vec::with_capacity(MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     loop {
         if jobs.is_empty() {
@@ -364,13 +409,14 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Pending>) {
         };
         fds.clear();
         fds.push(poll(wake.as_raw_fd()));
-        for job in &jobs {
+        for job in jobs.iter().filter_map(|owner| owner.job.as_ref()) {
             if let Some(fd) = &job.file {
                 fds.push(poll(fd.as_raw_fd()));
             }
         }
         let ms = if jobs
             .iter()
+            .filter_map(|owner| owner.job.as_ref())
             .any(|j| j.observed == Status::Active && j.file.is_none())
         {
             2
@@ -433,6 +479,9 @@ impl Device {
     /// Import a copy of an external binary sync_file, or an already signaled
     /// payload (the API-level -1 sentinel). The caller retains fd ownership.
     pub fn import_fence(&self, fd: Option<BorrowedFd<'_>>) -> io::Result<Fence> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
         let Some(fd) = fd else {
             return Fence::create(self, true);
         };
@@ -711,6 +760,97 @@ mod faults {
     }
     fn exhaust(_: &Fence) -> io::Result<OwnedFd> {
         Err(io::Error::from_raw_os_error(libc::EMFILE))
+    }
+
+    fn manual_service(device: &Device) -> (Arc<Progress>, mpsc::Receiver<Accepted>) {
+        let (sender, receiver) = mpsc::channel();
+        let service = Arc::new(Progress {
+            wake: UnixStream::pair().unwrap().0,
+            sender,
+            count: Arc::new(AtomicUsize::new(0)),
+            quarantine: Arc::new(Quarantine(Mutex::new(Vec::with_capacity(MAX_PENDING)))),
+        });
+        *device.0.progress.lock().unwrap() = Some(service.clone());
+        (service, receiver)
+    }
+
+    #[test]
+    fn disconnected_service_never_waits_for_unobservable_work() {
+        let d = fixture();
+        let (service, rx) = manual_service(&d);
+        drop(rx);
+        let predecessor = pending(&d, vec![]);
+        let mut job = pending(&d, vec![predecessor.fence.clone()]);
+        job._permit = Permit::take(&service.count).unwrap();
+        job.export_attempts = 3;
+        let fence = job.fence.clone();
+        let pin = Arc::downgrade(&job.buffers[0].0);
+        let (sent, done) = mpsc::channel();
+        let worker = service.clone();
+        let submitter = std::thread::spawn(move || sent.send(worker.enqueue(job)).unwrap());
+        assert!(done.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+        submitter.join().unwrap();
+        assert!(d.is_lost());
+        assert_eq!(
+            d.import_fence(None).unwrap_err().raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        assert_eq!(fence.status(), Status::Unknown);
+        assert!(fence.wait(Duration::ZERO).is_err());
+        assert_eq!(service.count.load(Ordering::Acquire), 1);
+        assert_eq!(service.quarantine.0.lock().unwrap().len(), 1);
+        drop(fence);
+        drop(predecessor);
+        drop(d);
+        let quarantine = Arc::downgrade(&service.quarantine);
+        drop(service);
+        assert!(pin.upgrade().is_some());
+        // Only the test controls this fake observer. No job entered a kernel.
+        quarantine.upgrade().unwrap().0.lock().unwrap().clear();
+        assert!(pin.upgrade().is_none());
+    }
+
+    #[test]
+    fn dropped_observer_preserves_active_and_queued_bos_within_the_admission_limit() {
+        let d = fixture();
+        let (service, rx) = manual_service(&d);
+        let mut fences = vec![];
+        for _ in 0..MAX_PENDING {
+            let mut job = pending(&d, vec![]);
+            job._permit = Permit::take(&service.count).unwrap();
+            fences.push(job.fence.clone());
+            service.enqueue(job).unwrap();
+        }
+        let active = rx.recv().unwrap();
+        drop(rx);
+        drop(active);
+        assert!(d.is_lost());
+        assert!(fences.iter().all(|f| f.status() == Status::Unknown));
+        assert!(Permit::take(&service.count).is_err());
+        let mut jobs = service.quarantine.0.lock().unwrap();
+        assert_eq!(jobs.len(), MAX_PENDING);
+        jobs.clear();
+        assert_eq!(service.count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn normal_retirement_and_orphaned_import_do_not_enter_quarantine() {
+        let d = fixture();
+        let (service, rx) = manual_service(&d);
+        let mut job = pending(&d, vec![]);
+        job.observed = Status::Success;
+        let fence = job.fence.clone();
+        let pin = Arc::downgrade(&job.buffers[0].0);
+        service.enqueue(job).unwrap();
+        assert!(rx.recv().unwrap().advance());
+        assert!(pin.upgrade().is_none());
+        assert_eq!(fence.status(), Status::Success);
+        assert!(!d.is_lost());
+        drop(rx);
+        let mut import = pending(&d, vec![]);
+        import.buffers.clear();
+        assert!(service.enqueue(import).is_err());
+        assert!(service.quarantine.0.lock().unwrap().is_empty());
     }
 
     #[test]
