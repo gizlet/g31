@@ -243,9 +243,13 @@ impl Shared {
         state.stats.pending = 0;
         drop(state);
         self.changed.notify_all();
-        for job in jobs {
+        // A cancelled start callback may own a guard whose destructor
+        // waits on a later job. Wake every waiter before dropping even
+        // the first callback. None of this runs under the queue lock.
+        for job in &jobs {
             job.ticket.finish(Err(error));
         }
+        drop(jobs);
     }
 
     fn complete(&self, ticket: &Ticket) {
@@ -582,4 +586,33 @@ impl Drop for Device {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn loss_publishes_all_ticket_errors_before_dropping_any_queued_resources() {
+    struct Check(Arc<Mutex<Option<Ticket>>>);
+    impl Drop for Check {
+        fn drop(&mut self) {
+            let later = self.0.lock().unwrap().take().unwrap();
+            assert_eq!(later.wait(Duration::ZERO), Err(Error::DeviceLost));
+        }
+    }
+    let device = Device::new(4, 1).unwrap();
+    let held = Arc::new(Mutex::new(None));
+    let guard = Check(held.clone());
+    let gate = device.timeline(0);
+    let submit = || Submit {
+        waits: vec![gate.at(1)],
+        ..Default::default()
+    };
+    let first = device
+        .submit(submit(), move || {
+            drop(guard);
+            Ok(Box::new(|| Ok(true)))
+        })
+        .unwrap();
+    *held.lock().unwrap() = Some(device.sync(submit()).unwrap());
+    device.lose();
+    assert_eq!(first.status(), Some(Err(Error::DeviceLost)));
+    assert!(held.lock().unwrap().is_none());
 }
