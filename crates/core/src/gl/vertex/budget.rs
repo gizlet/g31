@@ -1,7 +1,8 @@
 //! Bound each context's queued CPU data, including the temporary arrays used
 //! to flush it. Shared buffer and texture storage have separate group budgets.
+use super::super::texture::Prepared;
 use super::*;
-use g31_linux::{RenderOp, SampledImage};
+use g31_linux::RenderOp;
 
 const MAX_BYTES: usize = 32 << 20;
 
@@ -63,7 +64,7 @@ impl Inputs {
         };
         let ops = next.triangles - self.clears.len() - usize::from(clear);
         let deferred = ops * size_of::<RenderOp>()
-            + (self.pending.len() + usize::from(!clear)) * size_of::<Option<SampledImage>>();
+            + (self.pending.len() + usize::from(!clear)) * size_of::<Option<Prepared>>();
         let arrays = queue_space(&self.pending, !clear) + queue_space(&self.clears, clear);
         // The index scratch space has gone away by the time flush builds
         // its RenderOps. Neither can coexist with another GL call here.

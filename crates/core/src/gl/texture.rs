@@ -100,8 +100,28 @@ struct Mips {
     levels: Vec<Arc<Level>>,
     gpu: Mutex<Option<(u64, Sampler, SampledImage)>>,
 }
+/// Hold a shared source through submission and the terminal fragment wait.
+/// A descriptor cache entry itself must not keep a permanent read lease.
+pub(super) struct Prepared {
+    pub(super) image: SampledImage,
+    _read: Option<g31_linux::ImageRead>,
+}
 impl Sample {
-    pub(super) fn prepare(&self, device: &Device) -> std::io::Result<SampledImage> {
+    pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
+        // The same level can be recorded before another context fails
+        // to finish writing it. Recheck even on a descriptor cache hit.
+        let pin = match &self.level.source {
+            Source::Rendered(p) => Some(p.buffer.image_read()?),
+            Source::External(img) => Some(img.planes[0].buffer.image_read()?),
+            Source::Owned(_) => None,
+        };
+        Ok(Prepared {
+            image: self.descriptor(device)?,
+            _read: pin,
+        })
+    }
+
+    fn descriptor(&self, device: &Device) -> std::io::Result<SampledImage> {
         let level = &self.level;
         if let Some(mips) = &self.chain {
             let mut gpu = lock(&mips.gpu);

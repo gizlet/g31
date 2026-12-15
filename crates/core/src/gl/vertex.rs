@@ -837,7 +837,7 @@ pub(super) fn flush_target(
         let mut clears = i.clears.iter().peekable();
         for (index, image) in images
             .iter()
-            .map(Option::as_ref)
+            .map(|prepared| prepared.as_ref().map(|p| &p.image))
             .chain(std::iter::once(None))
             .enumerate()
         {
@@ -879,6 +879,15 @@ pub(super) fn flush_target(
         let load = i
             .clear
             .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
+        // Acquire only after preparing the sampled inputs. A busy alias
+        // fails without waiting under the context lock or changing storage.
+        let write = match dst.buffer.begin_image_write(ds.map(|z| z.buffer)) {
+            Ok(write) => write,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(Some(Err(g31_abi::BUSY)));
+            }
+            Err(_) => return Ok(Some(Err(g31_abi::INVALID_LAYOUT))),
+        };
         let restore = ds.is_some()
             && !i.reset_zs
             && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
@@ -895,14 +904,15 @@ pub(super) fn flush_target(
         // A submitted or uncertain batch must never be replayed. Earlier
         // allocation/validation errors leave the recorded commands intact.
         i.submitted(submitted.is_ok());
-        Ok(Some(submitted.map_err(|_| -1)))
+        Ok(Some(submitted.map(|f| (f, write, images)).map_err(|_| -1)))
     });
     match ready {
-        Some(Ok(f)) => {
+        Some(Ok((f, write, _reads))) => {
             if f.wait(std::time::Duration::from_secs(5)).is_ok() {
                 if let Some(zs) = depth {
                     zs.initialized.store(true, Ordering::Release)
                 }
+                write.complete();
                 0
             } else {
                 current(|c| {
