@@ -46,7 +46,9 @@ int main(void) {
         "glXCreateWindow","glXDestroyPbuffer","glXDestroyPixmap","glXDestroyWindow",
         "glXGetFBConfigAttrib","glXGetFBConfigs","glXGetSelectedEvent","glXGetVisualFromFBConfig",
         "glXMakeContextCurrent","glXQueryContext","glXQueryDrawable","glXSelectEvent",
-        "glCreateShader","glShaderSource","glCompileShader","glGetError"
+        "glCreateShader","glShaderSource","glCompileShader","glGetError",
+        "glXCreateContextAttribsARB","glBindFramebuffer","glBindFramebufferEXT",
+        "glEGLImageTargetTexture2DOES","glEGLImageTargetRenderbufferStorageOES"
     };
     for(size_t j=0;j<sizeof(required)/sizeof(*required);j++)
         assert(i.getProcAddress((const GLubyte *)required[j]));

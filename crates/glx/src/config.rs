@@ -166,12 +166,10 @@ unsafe fn list(dpy: P, screen: i32, attrs: Option<*const i32>, count: *mut i32) 
         let Some(requests) = (unsafe { attributes(attrs, false) }) else {
             return null_mut();
         };
-        matches.extend(
-            screen
-                .configs
-                .iter()
-                .filter(|cfg| cfg.matches(&requests, false)),
-        );
+        matches.extend(screen.configs.iter().filter(|cfg| {
+            cfg.matches(&requests, false)
+                && (screen.render.is_none() || super::context::supported(cfg))
+        }));
         matches.sort_unstable_by_key(|cfg| cfg.rank());
     } else {
         matches.extend(screen.configs.iter());
@@ -214,7 +212,9 @@ unsafe extern "C" fn choose_visual(d: P, s: i32, p: *const i32) -> *mut Visual {
     let Some(cfg) = screen
         .configs
         .iter()
-        .filter(|c| c.matches(&requests, true))
+        .filter(|c| {
+            c.matches(&requests, true) && (screen.render.is_none() || super::context::supported(c))
+        })
         .min_by_key(|c| c.rank())
     else {
         return null_mut();
@@ -275,11 +275,16 @@ extern "C" fn server(d: P, s: i32, which: i32) -> *const c_char {
 }
 
 extern "C" fn extensions(d: P, s: i32) -> *const c_char {
-    // No GLX extensions before their request and dispatch paths are complete.
-    if client(d).and_then(|x| x.screen(s)).is_some() {
-        c"".as_ptr()
+    let Some(screen) = client(d).and_then(|x| x.screen(s)) else {
+        return null();
+    };
+    if !screen.supports(b"GLX_ARB_create_context") {
+        return c"".as_ptr();
+    }
+    if screen.supports(b"GLX_ARB_create_context_profile") {
+        c"GLX_ARB_create_context GLX_ARB_create_context_profile".as_ptr()
     } else {
-        null()
+        c"GLX_ARB_create_context".as_ptr()
     }
 }
 

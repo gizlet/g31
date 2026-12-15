@@ -109,7 +109,7 @@ fn lookup(c: &Client, p: P) -> Option<Arc<Context>> {
     lock(&c.contexts).get(&(p as usize)).cloned()
 }
 
-fn supported(cfg: &Config) -> bool {
+pub fn supported(cfg: &Config) -> bool {
     cfg.get(config::RENDER).unwrap_or(0) & 1 == 1
         && cfg.get(6) == Some(0)
         && [8, 9, 10].iter().all(|k| cfg.get(*k) == Some(8))
@@ -121,9 +121,41 @@ fn supported(cfg: &Config) -> bool {
         )
 }
 
-fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool) -> Option<P> {
+enum Create<'a> {
+    Visual,
+    Config,
+    Attributes(&'a [[u32; 2]]),
+}
+pub fn diagnostic() -> bool {
+    std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn validate_attributes(input: &[[u32; 2]], profile_supported: bool) -> bool {
+    let (mut major, mut minor, mut profile) = (1, 0, 1);
+    for &[key, value] in input {
+        match key {
+            0x2091 => major = value,
+            0x2092 => minor = value,
+            0x2094 if value == 0 => {}
+            0x9126 if profile_supported => profile = value,
+            _ => return false,
+        }
+    }
+    // OpenGL profiles do not affect requests below 3.2. Never silently
+    // downgrade a 3.2/3.3 compatibility request to a lower version.
+    matches!((major, minor), (1, 0..=5) | (2, 0..=1) | (3, 0..=3))
+        && ((major, minor) < (3, 2) || profile == 1)
+}
+
+fn create(
+    c: &Arc<Client>,
+    screen: Arc<Screen>,
+    i: usize,
+    share: P,
+    request: Create<'_>,
+) -> Option<P> {
     let render = screen.render.as_ref()?;
-    if std::env::var_os("G31_DIAGNOSTIC").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !diagnostic() {
         return None;
     }
     let cfg = &screen.configs[i];
@@ -156,17 +188,16 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
     let xid = c.conn.generate_id().ok()?;
     let mut map = lock(&c.contexts);
     map.try_reserve(1).ok()?;
-    if legacy {
-        glx::create_context(
+    match request {
+        Create::Visual => glx::create_context(
             &c.conn,
             xid,
             cfg.visual,
             screen.index as u32,
             share_id,
             true,
-        )
-    } else {
-        glx::create_new_context(
+        ),
+        Create::Config => glx::create_new_context(
             &c.conn,
             xid,
             cfg.id,
@@ -174,7 +205,16 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
             RGBA_TYPE,
             share_id,
             true,
-        )
+        ),
+        Create::Attributes(pairs) => glx::create_context_attribs_arb(
+            &c.conn,
+            xid,
+            cfg.id,
+            screen.index as u32,
+            share_id,
+            true,
+            pairs.as_flattened(),
+        ),
     }
     .ok()?
     .check()
@@ -209,7 +249,30 @@ extern "C" fn new_context(d: P, config: P, ty: i32, share: P, direct: i32) -> P 
     let Some((screen, i)) = c.config(config) else {
         return null_mut();
     };
-    create(&c, screen, i, share, false).unwrap_or(null_mut())
+    create(&c, screen, i, share, Create::Config).unwrap_or(null_mut())
+}
+
+unsafe extern "C" fn attributes(d: P, config: P, share: P, direct: i32, p: *const i32) -> P {
+    if direct == 0 {
+        return null_mut();
+    }
+    let Some(c) = client(d) else {
+        return null_mut();
+    };
+    let Some((screen, i)) = c.config(config) else {
+        return null_mut();
+    };
+    if !screen.supports(b"GLX_ARB_create_context") {
+        return null_mut();
+    }
+    // SAFETY: glXCreateContextAttribsARB requires terminated key/value pairs.
+    let Some(attrs) = (unsafe { config::attributes(p, false) }) else {
+        return null_mut();
+    };
+    if !validate_attributes(&attrs, screen.supports(b"GLX_ARB_create_context_profile")) {
+        return null_mut();
+    }
+    create(&c, screen, i, share, Create::Attributes(&attrs)).unwrap_or(null_mut())
 }
 
 unsafe extern "C" fn legacy_context(d: P, v: *const Visual, share: P, direct: i32) -> P {
@@ -233,7 +296,7 @@ unsafe extern "C" fn legacy_context(d: P, v: *const Visual, share: P, direct: i3
     else {
         return null_mut();
     };
-    create(&c, screen, i, share, true).unwrap_or(null_mut())
+    create(&c, screen, i, share, Create::Visual).unwrap_or(null_mut())
 }
 
 extern "C" fn destroy(d: P, p: P) {
@@ -539,6 +602,7 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glXCopyContext" => copy as Proc,
         b"glXCreateContext" => legacy_context as Proc,
         b"glXCreateNewContext" => new_context as Proc,
+        b"glXCreateContextAttribsARB" => attributes as Proc,
         b"glXDestroyContext" => destroy as Proc,
         b"glXIsDirect" => is_direct as Proc,
         b"glXMakeCurrent" => make_current as Proc,
@@ -560,6 +624,18 @@ pub fn proc(name: &[u8]) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn version_and_profile_request_must_not_be_downgraded() {
+        let req = |minor, mask| [[0x2091, 3], [0x2092, minor], [0x9126, mask]];
+        assert!(validate_attributes(&req(1, 2), true));
+        assert!(validate_attributes(&req(3, 1), true));
+        assert!(!validate_attributes(&req(2, 2), true));
+        assert!(!validate_attributes(&req(3, 2), true));
+        assert!(!validate_attributes(&req(3, 3), true));
+        assert!(!validate_attributes(&req(3, 1), false));
+        assert!(!validate_attributes(&req(4, 1), true));
+        assert!(!validate_attributes(&[[0x2094, 4]], true));
+    }
     #[test]
     fn stale_glx_unbind_cannot_erase_the_new_egl_session() {
         // SAFETY: the test obtains the resident table directly and

@@ -181,6 +181,9 @@ fn open_render(c: &XCBConnection, root: u32) -> Option<Render> {
 }
 
 impl Screen {
+    pub fn supports(&self, extension: &[u8]) -> bool {
+        self.render.is_some() && super::context::diagnostic() && token(&self.strings[2], extension)
+    }
     fn query(c: &XCBConnection, index: i32) -> Option<Self> {
         let root = c.setup().roots.get(usize::try_from(index).ok()?)?.root;
         let s = index as u32;

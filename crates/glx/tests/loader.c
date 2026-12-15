@@ -24,6 +24,11 @@ static void probe_screen(Display *display, int screen) {
     assert(glXGetFBConfigAttrib(display, configs[0], GLX_FBCONFIG_ID, &id) == Success);
     assert(id > 0);
     assert(!glXCreateNewContext(display, configs[0], GLX_RGBA_TYPE, NULL, True));
+    PFNGLXCREATECONTEXTATTRIBSARBPROC create=(PFNGLXCREATECONTEXTATTRIBSARBPROC)
+        glXGetProcAddress((const GLubyte *)"glXCreateContextAttribsARB");
+    int request[]={GLX_CONTEXT_MAJOR_VERSION_ARB,3,GLX_CONTEXT_MINOR_VERSION_ARB,3,
+        GLX_CONTEXT_PROFILE_MASK_ARB,GLX_CONTEXT_CORE_PROFILE_BIT_ARB,None};
+    assert(create && !create(display,configs[0],NULL,True,request));
     Window root = RootWindow(display, screen);
     Colormap cmap = XCreateColormap(display, root, v->visual, AllocNone);
     XSetWindowAttributes options = {.colormap = cmap, .border_pixel = 0};
