@@ -1,0 +1,59 @@
+# Driver and package boundaries
+
+The shared core owns render files, GPU memory, submission progress, GL
+shader objects and the GBM image registry. The four other DSOs require
+`libg31_core.so.1` through DT_NEEDED. Each checks the core header before
+reading any callback. The core has DF_1_NODELETE. Only the allocating
+library frees a handle. See [C ABI](../abi/include/g31_core.h) and
+[the matching Rust table](../crates/abi/src/lib.rs).
+
+| Archive | Contents |
+| --- | --- |
+| g31-runtime-aarch64.tar | Core, EGL vendor, GBM provider, Vulkan ICD, EGL and Vulkan JSON, notices |
+| g31-weston-aarch64.tar | GLX vendor for the same build and notices |
+| g31-sdk-aarch64.tar | Private interface headers and the C ABI example |
+| g31-symbols-aarch64.tar | Separate debug files indexed by GNU build ID |
+| g31-fixtures-aarch64.tar | The standalone board probe and notices |
+
+Use the SHA-256 of graphics.json to select one generation. The manifest
+names each archive and its members. The private SDK is for driver tests.
+Applications continue to use the public GLVND, Vulkan and GBM interfaces.
+Implementation and test modules serve different parts of the pipeline.
+
+1. [Compiler](../crates/compiler/src/lib.rs) parses a limited set of GLSL ES,
+   desktop GLSL and SPIR-V. Typed SSA is lowered to Bifrost instructions.
+   Unsupported types, register pressure and incompatible stages produce
+   diagnostics. Only the scalar compute and simple linked graphics subsets
+   have host fixtures.
+2. [Execution](../crates/execution/src/lib.rs) models versioned updates,
+   per-submission bindings, ordering, timelines, binary synchronization and
+   in-flight resource ownership. Each [job chain](../crates/execution/src/chain.rs)
+   must account for GPU-visible addresses in the render file.
+3. [Linux](../crates/linux/src/lib.rs) checks actual DRM identity and
+   capabilities. Accepted work retains the BOs until retirement. Error,
+   unobservable completion and pending work are separate states. The
+   existing KMS owner supplies the flip events. The library opens no
+   competing display-event reader.
+4. [EGL](../crates/egl/src/lib.rs) and [GLX](../crates/glx/src/lib.rs) own
+   their window-system bindings. A GBM lease has a generation and a ticket.
+   Publishing makes a buffer available for an application to lock. It does
+   not prove that KMS selected it. Shader state is shared only when explicitly
+   requested. A source edit cannot mutate code held by an earlier draw.
+5. [Vulkan](../crates/vulkan/src/lib.rs) implements a loader boundary and
+   internal command tracking. It withholds physical devices until the
+   corresponding required paths are implemented and tested.
+
+## Integration status
+
+The OS development target `//runtime:gizlet-runtime-1-g31-dev` consumes the
+runtime tar using `G31_DIST_URL` and `G31_MANIFEST_SHA256` as explicit Bazel
+repository inputs. Build this in the matching integration branch of
+gizlet/os. A normal Runtime 1 build remains on the existing driver. Keep
+the matching Weston archive separate. Avoid copying it into the base
+image or mixing its vendor libraries with a different core.
+
+The isolated loader fixtures, compiler checks and mocked event streams
+are host tests. Full rendering API coverage, device qualification, real
+display timing, legacy games, application runtimes and update recovery
+remain subject to the [P0 matrix](../profiles/p0.toml). A successful
+development build alone must never update a device or a performance baseline.

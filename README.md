@@ -1,27 +1,77 @@
 # G31
 
-Experimental Linux AArch64 userspace graphics stack for the Mali-G31 on RK3326
-and H700. This is development code. No graphics API version or board has passed
-qualification. Do not install it over a production runtime.
+Experimental Rust userspace graphics drivers for Mali-G31 on Linux AArch64
+(RK3326 and H700). This tree is independent of Gizlet OS. The development
+package has **no qualified graphics API or board**. Keep it out of production
+images, OTA and application dependencies.
 
-## Host checks
+## Local checks
 
-Install Rust using rustup, a C11 compiler and the AArch64 GNU Linux standard
-library selected in rust-toolchain.toml. Run from a clean checkout.
+Use rustup with the checked-in Rust 1.100.0 toolchain, a C11 compiler, curl and
+the GNU Linux AArch64 Rust target. On macOS, install Zig for the Linux ABI
+checks. Cross-linking also uses cargo-zigbuild and llvm-objcopy. Set
+`OBJCOPY` if the cross tool is not on PATH.
 
 ```console
 cargo fetch --locked
+cargo xtask fetch
 cargo xtask verify
+cargo xtask replay --case tests/replay/fused-es
+cargo xtask replay --case tests/replay/short-spirv
 ```
 
-The command checks formatting, runs the host test suites, compiles the C ABI
-assertions and type checks the Linux target. These tests do not require DRM
-access and cannot establish GPU correctness.
+The two fetch commands populate Cargo's cache and SHA-256 verified registry
+and UAPI files under target/registry. Verification runs offline. It checks
+the generated API inventory, C and Rust layouts, replay signatures, format,
+workspace tests and Linux target compilation. Run `cargo xtask generate` only
+when intentionally changing registry pins. Review the diff in
+[commands.tsv](registry/commands.tsv) before committing. That inventory lists
+interfaces to implement and validate. It does not describe conformance.
 
-## Layout
+## Building a candidate
 
-- crates/abi and abi/include define the private, size-checked C interface.
-- crates/linux owns Panfrost file descriptions and kernel resources.
-- crates/bifrost encodes and decodes v7 hardware data.
-- crates/execution validates object lifetime and submission dependencies.
-- tools/xtask is the local and CI entry point. Keep automation in Rust.
+```console
+cargo xtask build --target aarch64-unknown-linux-gnu --release
+cargo xtask package --manifest dist/graphics.json
+```
+
+Use `cargo xtask reproduce` for two clean builds and a comparison of every
+unstripped binary and packaged file. Linux ARM64 also runs the private ABI
+test against the built core. The [CI workflow](.github/workflows/ci.yml)
+uses a self-hosted Linux ARM64 runner for these jobs. Loader tests require
+system GLVND, libvulkan, X11 development headers, Xvfb, xauth and timeout.
+
+```console
+cargo xtask probe-egl
+cargo xtask probe-glx
+VK_DRIVER_FILES="$PWD/dist/runtime/share/vulkan/icd.d/g31_icd.json" \
+  LD_LIBRARY_PATH="$PWD/dist/runtime/lib" VK_LOADER_LAYERS_DISABLE='~implicit~' \
+  cargo test --locked --offline -p g31-vulkan system_loader -- --ignored
+```
+
+The EGL test checks client dispatch and actual library paths. GLX uses
+two virtual screens. One fixture forces the vendor solely to diagnose
+dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
+with no exposed physical device. These tests cannot qualify rendering.
+
+## Code and measurements
+
+- [Architecture and packaging](docs/architecture.md) covers ownership,
+  shared-library boundaries, target layout and integration.
+- [Bifrost vectors](crates/bifrost/tests/v7/README.md) and
+  [shader fixtures](crates/compiler/tests/shaders/README.md) describe
+  hardware-independent checks.
+- [Qualification](profiles/README.md) describes immutable plans, workload
+  pins and evidence required for the three boards.
+- [tools/probe](tools/probe/src/main.rs) builds a standalone render-node
+  probe. It submits jobs only when explicitly given `--submit`. No hardware
+  probes are selected by the ordinary test suite.
+
+```console
+cargo run --release --offline --locked -p xtask -- bench --profile host --plan profiles/bench.toml
+cargo xtask verdict --manifest dist/graphics.json --runs runs
+```
+
+Host benchmark files under runs/host contain scalar shader compilation
+samples and paired upload measurements. They never count as board evidence.
+The verdict for a development package is expected to report incomplete.
