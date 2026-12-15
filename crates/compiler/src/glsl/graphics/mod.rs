@@ -6,8 +6,8 @@ mod spirv;
 mod targets;
 pub use emit::{
     FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram, Program, Uniform,
-    clear_target, copy_target, depth_restore, link, link_with_broadcast, link_with_clip_distances,
-    link_with_feedback, link_with_indexed_targets, link_with_targets,
+    clear_target, copy_target, depth_restore, link, link_geometry, link_with_broadcast,
+    link_with_clip_distances, link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use spirv::link_spirv;
 use targets::{Builtin, Outputs};

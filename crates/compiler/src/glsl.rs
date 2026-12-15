@@ -4,6 +4,7 @@ use std::fmt;
 
 mod compute;
 pub use compute::compile_compute;
+pub mod geometry;
 pub mod graphics;
 
 const MAX_SOURCE: usize = 128 * 1024;
