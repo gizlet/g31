@@ -54,6 +54,15 @@ impl Shared {
         // since replaced our binding, the core leaves that binding intact.
         unsafe { (self.api.unbind)(self.handle) }
     }
+    fn current(&self) -> bool {
+        // SAFETY: the external GLX reference pins this exact core handle.
+        unsafe { (self.api.is_current)(self.handle) }
+    }
+    fn frame(&self) -> &'static g31_abi::FrameApi {
+        // SAFETY: the shared core's negotiated FRAMEBUFFER feature
+        // guarantees this resident, non-null table for the DSO lifetime.
+        unsafe { &*(self.api.framebuffer)() }
+    }
 }
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -105,13 +114,18 @@ fn supported(cfg: &Config) -> bool {
         && cfg.get(6) == Some(0)
         && [8, 9, 10].iter().all(|k| cfg.get(*k) == Some(8))
         && matches!(cfg.get(11), Some(0 | 8))
-        && [12, 13, 100_000]
-            .iter()
-            .all(|k| cfg.get(*k).unwrap_or(0) == 0)
+        && cfg.get(100_000).unwrap_or(0) == 0
+        && matches!(
+            (cfg.get(12), cfg.get(13)),
+            (Some(0), Some(0)) | (Some(24), Some(8))
+        )
 }
 
 fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool) -> Option<P> {
     let render = screen.render.as_ref()?;
+    if std::env::var_os("G31_DIAGNOSTIC").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
     let cfg = &screen.configs[i];
     if !supported(cfg) {
         return None;
@@ -135,6 +149,10 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
         return None;
     }
     let gl = Shared { api, handle };
+    // SAFETY: the direct G31 render file and its new GL session are live.
+    if !unsafe { (gl.frame().associate)(gl.handle, render.handle) } {
+        return None;
+    }
     let xid = c.conn.generate_id().ok()?;
     let mut map = lock(&c.contexts);
     map.try_reserve(1).ok()?;
@@ -278,6 +296,20 @@ extern "C" fn copy(d: P, src: P, dst: P, mask: c_ulong) {
 }
 
 fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
+    // Submit work from the previous matching binding before switching
+    // either the context or the draw target. Never flush a newer EGL owner.
+    if !CURRENT.with_borrow(|slot| {
+        slot.as_ref().is_none_or(|current| {
+            !current.context.gl.current()
+                || current
+                    .context
+                    .owner
+                    .upgrade()
+                    .is_none_or(|owner| realize(&owner, current))
+        })
+    }) {
+        return None;
+    }
     if p.is_null() {
         if draw != 0 || read != 0 {
             return None;
@@ -303,6 +335,12 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
         )
     };
     let back = target(draw)?;
+    let [width, height] = {
+        let mut draw = lock(&back);
+        draw.resize(&c)?;
+        draw.extent
+    };
+    let zs = context.screen.configs[context.config_index].get(12) == Some(24);
     let front = if read == draw {
         back.clone()
     } else {
@@ -317,6 +355,7 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
             if !unsafe { (context.gl.api.bind)(context.gl.handle) } {
                 return None;
             }
+            (context.gl.api.configure)(width.into(), height.into(), zs);
             current.draw = back;
             current.read = front;
             return Some(());
@@ -330,6 +369,7 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
             context.bound.store(false, Ordering::Release);
             return None;
         }
+        (context.gl.api.configure)(width.into(), height.into(), zs);
         *slot = Some(Current {
             context,
             draw: back,
@@ -349,6 +389,9 @@ extern "C" fn make_current(d: P, draw: Xid, p: P) -> i32 {
 fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -> T) -> T {
     CURRENT.with_borrow(|slot| {
         let Some(cur) = slot else { return T::default() };
+        if !cur.context.gl.current() {
+            return T::default();
+        }
         let Some(c) = cur.context.owner.upgrade() else {
             return T::default();
         };
@@ -356,10 +399,36 @@ fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -
     })
 }
 
+fn realize(c: &Arc<Client>, current: &Current) -> bool {
+    let gl = &current.context.gl;
+    let fb = gl.frame();
+    if (fb.bound)(false) {
+        return (fb.flush)() == 0;
+    }
+    !(gl.api.pending)() || lock(&current.draw).flush(c, gl.api).is_some()
+}
+
+extern "C" fn bind_framebuffer(target: u32, id: u32) {
+    with_current(|c, current, state| {
+        if !realize(c, current) {
+            return state.fail(INVALID_OPERATION);
+        }
+        (current.context.gl.frame().bind)(target, id)
+    })
+}
+
+extern "C" fn flush() {
+    with_current(|c, current, state| {
+        if !realize(c, current) {
+            state.fail(INVALID_OPERATION)
+        }
+    })
+}
+
 extern "C" fn swap(d: P, xid: Xid) {
     let Some(c) = client(d) else { return };
     with_current(|owner, current, state| {
-        if !Arc::ptr_eq(&c, owner) {
+        if !Arc::ptr_eq(&c, owner) || !realize(&c, current) {
             return state.fail(INVALID_OPERATION);
         }
         let mut target = lock(&current.draw);
@@ -370,10 +439,8 @@ extern "C" fn swap(d: P, xid: Xid) {
 }
 
 extern "C" fn wait_gl() {
-    // Core clears are synchronous. Publish the X requests that observed
-    // their completion before a caller relies on the GL-to-X transition.
-    with_current(|c, _, state| {
-        if c.conn.flush().is_err() {
+    with_current(|c, current, state| {
+        if !realize(c, current) || c.conn.flush().is_err() {
             state.fail(INVALID_OPERATION)
         }
     })
@@ -420,17 +487,26 @@ extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
     })
 }
 extern "C" fn clear(mask: u32) {
-    with_current(|c, current, s| {
+    with_current(|_, current, s| {
         if mask & !(COLOR_BUFFER_BIT | 0x100 | 0x400) != 0 {
             return s.fail(INVALID_VALUE);
         }
-        if mask & COLOR_BUFFER_BIT != 0 && lock(&current.draw).clear(c, s.color).is_none() {
-            s.fail(INVALID_OPERATION)
+        let error = (current.context.gl.api.clear_mask)(mask, u32::from_le_bytes(s.color));
+        if error != 0 {
+            s.fail(error)
         }
     })
 }
 unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
     with_current(|c, current, s| {
+        if !realize(c, current) {
+            return s.fail(INVALID_OPERATION);
+        }
+        let fb = current.context.gl.frame();
+        if (fb.bound)(true) {
+            // SAFETY: forwards the unmodified GL readback arguments.
+            return unsafe { (fb.read)(x, y, w, h, format, ty, out) };
+        }
         if w < 0 || h < 0 {
             return s.fail(INVALID_VALUE);
         }
@@ -474,6 +550,8 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glXWaitX" => wait_x as Proc,
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
+        b"glFlush" | b"glFinish" => flush as Proc,
+        b"glBindFramebuffer" | b"glBindFramebufferEXT" => bind_framebuffer as Proc,
         b"glReadPixels" => read_pixels as Proc,
         _ => null(),
     }

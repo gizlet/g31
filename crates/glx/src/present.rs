@@ -236,21 +236,19 @@ impl Image {
         Some(())
     }
 
-    fn clear(&mut self, mut rgba: [u8; 4]) -> Option<()> {
+    fn flush(&mut self, gl: &g31_abi::GlApi) -> Option<()> {
         let device = self.screen.render.as_ref()?;
-        rgba.swap(0, 2);
-        if self.depth == 24 {
-            rgba[3] = 255
-        }
+        let format = if self.depth == 24 { b"XR24" } else { b"AR24" };
         // SAFETY: the image owns a linear, sufficiently-sized storage BO.
+        // The core performs the single BGRA swizzle at hardware writeback.
         let status = unsafe {
-            (device.api.clear)(
+            (gl.flush)(
                 device.handle,
                 self.bo,
                 self.extent[0].into(),
                 self.extent[1].into(),
                 self.stride,
-                u32::from_le_bytes(rgba),
+                u32::from_le_bytes(*format),
             )
         };
         (status == 0).then_some(())
@@ -345,8 +343,8 @@ impl Drawable {
         }
         self.targets.back.as_mut()
     }
-    pub fn clear(&mut self, c: &Arc<Client>, rgba: [u8; 4]) -> Option<()> {
-        self.image(c)?.clear(rgba)
+    pub fn flush(&mut self, c: &Arc<Client>, gl: &g31_abi::GlApi) -> Option<()> {
+        self.image(c)?.flush(gl)
     }
     pub fn read(&mut self, c: &Arc<Client>, rect: [u32; 4], out: &mut [u8]) -> Option<()> {
         self.image(c)?.read(rect, out)

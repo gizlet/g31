@@ -21,7 +21,10 @@ const REQUIRED: u64 = g31_abi::LINEAR
     | g31_abi::PRIME
     | g31_abi::CLEAR_RGBA8
     | g31_abi::SHADER_OBJECTS
-    | g31_abi::CONDITIONAL_BIND;
+    | g31_abi::CONDITIONAL_BIND
+    | g31_abi::LINEAR_DRAWS
+    | g31_abi::RASTER
+    | g31_abi::FRAMEBUFFER;
 type RemoveConfig = unsafe extern "C" fn(P, P);
 static REMOVE_CONFIG: OnceLock<RemoveConfig> = OnceLock::new();
 #[repr(C)]
