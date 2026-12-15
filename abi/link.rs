@@ -26,8 +26,7 @@ fn main() {
     if name == "g31-core" {
         println!("cargo::rustc-link-arg-cdylib=-Wl,-z,nodelete");
     } else if let Ok(dir) = env::var("G31_CORE_DIR") {
-        println!("cargo::rustc-link-arg-cdylib=-L{dir}");
-        println!("cargo::rustc-link-arg-cdylib=-Wl,-l:libg31_core.so.1");
+        println!("cargo::rustc-link-arg-cdylib={dir}/libg31_core.so.1");
         println!("cargo::rerun-if-changed={dir}/libg31_core.so.1");
     }
 }

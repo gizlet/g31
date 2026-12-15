@@ -9,7 +9,7 @@ use std::{
 };
 
 static TABLE: Api = Api {
-    header: Header::new(LINEAR | PRIME | g31_abi::CLEAR_RGBA8),
+    header: Header::new(LINEAR | PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES),
     open,
     close,
     create,
@@ -19,6 +19,7 @@ static TABLE: Api = Api {
     export,
     transfer,
     clear,
+    surfaces: surface::registry,
 };
 
 #[unsafe(no_mangle)]
@@ -155,7 +156,7 @@ mod tests {
         unsafe {
             let table = g31_abi::resolve(g31_get_api_v1, PRIME | LINEAR).unwrap();
             assert!(std::ptr::eq(table, &TABLE));
-            assert!(g31_abi::resolve(g31_get_api_v1, 8).is_none());
+            assert!(g31_abi::resolve(g31_get_api_v1, u64::MAX).is_none());
             assert!((table.open)(-1).is_null());
             assert!((table.create)(null_mut(), 1).is_null());
             assert!((table.import)(null_mut(), -1, 0).is_null());

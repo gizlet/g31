@@ -1,4 +1,5 @@
 //! Run from the repository root via cargo xtask.
+mod build;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
@@ -38,6 +39,11 @@ fn verify() -> Result<()> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args {
+        [cmd, t, target, r]
+            if cmd == "build" && t == "--target" && target == build::TARGET && r == "--release" =>
+        {
+            build::build(std::path::Path::new("target/driver")).map(|_| ())
+        }
         [cmd] if cmd == "verify" => verify(),
         _ => bail!("expected cargo xtask verify"),
     }

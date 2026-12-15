@@ -8,6 +8,7 @@ pub const MINOR: u16 = 0;
 pub const LINEAR: u64 = 1;
 pub const PRIME: u64 = 2;
 pub const CLEAR_RGBA8: u64 = 4;
+pub const SURFACES: u64 = 8;
 pub type Handle = *mut c_void;
 
 #[repr(C)]
@@ -30,6 +31,7 @@ pub struct Api {
     pub export: unsafe extern "C" fn(Handle) -> i32,
     pub transfer: unsafe extern "C" fn(Handle, u64, *mut u8, usize, bool) -> i32,
     pub clear: unsafe extern "C" fn(Handle, Handle, u32, u32, u32, u32) -> i32,
+    pub surfaces: extern "C" fn() -> *const surface::SurfaceRegistry,
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -114,7 +116,7 @@ mod tests {
     fn prefix_and_compatibility() {
         assert_eq!(size_of::<Header>(), 16);
         assert_eq!(std::mem::offset_of!(Api, open), 16);
-        assert_eq!(API_BYTES, 88);
+        assert_eq!(API_BYTES, 96);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         for args in [
