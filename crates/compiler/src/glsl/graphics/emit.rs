@@ -455,10 +455,11 @@ impl Emitter<'_> {
         self.emit(Op::BlendTarget(0))
     }
 
-    fn stage(&mut self, write_varying: bool, clip: u8, colors: Slots) -> Result<()> {
+    fn stage(&mut self, varying: Interpolant, clip: u8, colors: Slots) -> Result<()> {
+        let write_varying = varying.active;
         match self.shader.stage {
             Stage::Vertex => {
-                let reads_position = live_inputs(self.shader, write_varying) & 15 != 0;
+                let reads_position = live_inputs(self.shader, varying.value) & 15 != 0;
                 if self.shader.color.is_some() {
                     // The three attributes use distinct XYZ1, UV01 and
                     // RGBA descriptors. Preserve both varying exports
@@ -478,11 +479,7 @@ impl Emitter<'_> {
                     self.emit(Op::Attribute)?;
                 }
                 if write_varying && self.shader.color.is_none() {
-                    self.pack_vector(
-                        self.shader
-                            .varying
-                            .ok_or(error(1, "missing vertex varying"))?,
-                    )?;
+                    self.pack_vector(varying.value.ok_or(error(1, "missing vertex varying"))?)?;
                     self.emit(Op::VaryingAddress(1))?;
                     self.emit(Op::StoreVarying)?;
                 }
@@ -588,20 +585,24 @@ impl Emitter<'_> {
     }
 }
 
-pub(super) fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
+#[derive(Clone, Copy, Default)]
+struct Interpolant {
+    active: bool,
+    // A vertex expression is present only when generated from the scalar
+    // graph. The separate attribute path forwards the two inputs directly.
+    value: Option<Value>,
+}
+pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u64 {
     let mut live = [false; super::MAX_NODES];
     // Plane enables may change between draws. Keep one uniform layout
     // across enabled masks even when a uniform is used by clips only.
     for &root in shader.clip.iter().flatten() {
         live[root] = true;
     }
-    for root in [
-        Some(shader.main),
-        shader.varying.filter(|_| include_varying),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(shader.outputs.values())
+    for root in [Some(shader.main), varying]
+        .into_iter()
+        .flatten()
+        .chain(shader.outputs.values())
     {
         for &id in &root.idx[..root.len] {
             live[id] = true;
@@ -714,12 +715,12 @@ fn build(
     shader: &Shader<'_>,
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
-    varying: bool,
+    varying: Interpolant,
     clip: u8,
     colors: Slots,
     code: &mut Vec<u8>,
 ) -> Result<(Vec<Push>, [usize; 8])> {
-    let mut emitter = prepare(shader, uniforms, words, live_inputs(shader, varying))?;
+    let mut emitter = prepare(shader, uniforms, words, live_inputs(shader, varying.value))?;
     emitter.stage(varying, clip, colors)?;
     encode(emitter, code)
 }
@@ -809,16 +810,28 @@ fn link_bound(
             return Err(error(other.line, "uniform type differs between stages"));
         }
     }
+    if vertex.main.len != 4 {
+        return Err(error(1, "missing raster position"));
+    }
+    let mut interpolant = Interpolant::default();
     let varying = if let Some(input) = fragment
         .input
-        .filter(|_| live_inputs(fragment, false) & 15 != 0)
+        .filter(|_| live_inputs(fragment, None) & 15 != 0)
     {
-        let output = vertex
+        let (output, value) = vertex
             .output
+            .map(|d| (d, vertex.varying))
+            .into_iter()
+            .chain(vertex.extra.iter().copied())
+            .find(|(d, _)| d.name == input.name)
             .ok_or(error(input.line, "fragment input has no producer"))?;
-        if input.width != output.width || input.name != output.name {
+        if input.width != output.width || (value.is_none() && vertex.color.is_none()) {
             return Err(error(input.line, "varying interface mismatch"));
         }
+        interpolant = Interpolant {
+            active: true,
+            value,
+        };
         Some(owned(input.name)?)
     } else {
         None
@@ -865,7 +878,7 @@ fn link_bound(
         vertex,
         &mut uniforms,
         &mut words,
-        varying.is_some(),
+        interpolant,
         mask,
         colors,
         &mut code,
@@ -875,7 +888,10 @@ fn link_bound(
         fragment,
         &mut uniforms,
         &mut words,
-        varying.is_some(),
+        Interpolant {
+            value: None,
+            ..interpolant
+        },
         mask,
         colors,
         &mut code,
@@ -892,13 +908,13 @@ fn link_bound(
         vertex_push,
         fragment_push,
         attribute: owned(position.name)?,
-        attribute_active: live_inputs(vertex, varying.is_some()) & ((1 << position.width) - 1) != 0,
+        attribute_active: live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         position_width: position.width as u8,
         locations: vertex.locations,
         color,
         uv: vertex
             .uv
-            .filter(|_| vertex.color.is_some() || live_inputs(vertex, varying.is_some()) & 12 != 0)
+            .filter(|_| vertex.color.is_some() || live_inputs(vertex, interpolant.value) & 12 != 0)
             .map(|d| owned(d.name))
             .transpose()?,
         targets,

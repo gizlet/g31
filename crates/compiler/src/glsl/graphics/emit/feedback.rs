@@ -103,6 +103,9 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
 
 fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
     if name == "gl_Position" {
+        if v.main.len != 4 {
+            return Err(error(1, "unassigned gl_Position"));
+        }
         return Ok((Source::Vector(v.main), 4, 1));
     }
     if let Some(d) = v.output.filter(|d| d.name == name) {

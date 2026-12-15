@@ -113,7 +113,7 @@ fn width(s: &str) -> Option<usize> {
 enum Profile {
     Plain,
     PackedUv,
-    Position3,
+    WidePosition,
     Compatibility,
     SeparateAttributes,
     Sampled,
@@ -231,7 +231,11 @@ impl<'a> Reader<'a> {
             && (!self.language.locations()
                 || !(vertex && input || !vertex && output)
                 || slot >= 16
-                || (vertex && slot != 0 && !uv && !separate && self.profile != Profile::Position3))
+                || (vertex
+                    && slot != 0
+                    && !uv
+                    && !separate
+                    && self.profile != Profile::WidePosition))
         {
             return Err(error(line, "unsupported shader location"));
         }
@@ -289,8 +293,8 @@ impl<'a> Reader<'a> {
             }
             let dest = if uv { &mut self.uv } else { &mut self.input };
             let valid_position = match self.profile {
-                Profile::Position3 => decl.width == 3,
-                Profile::Compatibility => matches!(decl.width, 2 | 3),
+                Profile::WidePosition => matches!(decl.width, 3 | 4),
+                Profile::Compatibility => matches!(decl.width, 2..=4),
                 _ => decl.width == 2,
             };
             if (vertex && !valid_position) || dest.replace(decl).is_some() {
@@ -810,6 +814,17 @@ impl<'a> Reader<'a> {
         }
         let main = main
             .or_else(|| self.outputs.values().next())
+            // A transform-feedback-only shader need not write gl_Position.
+            // Leave the result empty so ordinary linking and explicit
+            // gl_Position capture can both reject an undefined position.
+            .or_else(|| {
+                (self.stage == Stage::Vertex
+                    && (varying.is_some() || clip.iter().any(Option::is_some)))
+                .then_some(Value {
+                    idx: [0; 16],
+                    len: 0,
+                })
+            })
             .ok_or(error(tail.line, "missing shader output"))?;
         if self.stage == Stage::Vertex {
             if self.input.is_none() {
@@ -849,7 +864,7 @@ impl<'a> Reader<'a> {
             ),
         };
         if self.profile == Profile::Sampled {
-            let live = emit::live_inputs(&shader, false);
+            let live = emit::live_inputs(&shader, None);
             if !self.sampled || live & 15 == 0 {
                 return Err(error(tail.line, "expected live texture lookup"));
             }
@@ -948,17 +963,17 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         let storage = if language.modern() { "in" } else { "attribute" };
         let mut declarations = p.tokens[p.at..].iter().take_while(|t| t.text != "void");
         let mut inputs = 0;
-        let mut position3 = false;
+        let mut wide = false;
         while let Some(t) = declarations.next() {
             if t.text == storage {
                 inputs += 1;
                 let ty = declarations.find(|t| !matches!(t.text, "highp" | "mediump" | "lowp"));
-                position3 |= ty.is_some_and(|ty| ty.text == "vec3");
+                wide |= ty.is_some_and(|ty| matches!(ty.text, "vec3" | "vec4"));
             }
         }
-        if position3 {
+        if wide {
             if inputs == 1 {
-                profile = Profile::Position3;
+                profile = Profile::WidePosition;
             } else if profile == Profile::PackedUv {
                 profile = Profile::SeparateAttributes;
             }
