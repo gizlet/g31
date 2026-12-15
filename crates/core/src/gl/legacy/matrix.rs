@@ -57,7 +57,9 @@ impl Default for Stack {
 #[derive(Default)]
 pub(super) struct Stacks {
     active: usize,
-    stacks: [Stack; 3],
+    stacks: [Stack; 2],
+    textures: [Stack; super::UNITS],
+    pub(super) unit: usize,
 }
 
 impl Stacks {
@@ -65,14 +67,22 @@ impl Stacks {
         mul(&self.stacks[1].top, &self.stacks[0].top).map(|x| x as f32)
     }
 
-    pub fn texcoord(&self, value: [f32; 4]) -> [f32; 4] {
-        transform(&self.stacks[2].top, value.map(f64::from)).map(|v| v as f32)
+    pub fn texcoord(&self, unit: usize, value: [f32; 4]) -> [f32; 4] {
+        transform(&self.textures[unit].top, value.map(f64::from)).map(|v| v as f32)
+    }
+
+    fn stack(&self, index: usize) -> &Stack {
+        if index == 2 {
+            &self.textures[self.unit]
+        } else {
+            &self.stacks[index]
+        }
     }
 
     pub fn integer(&self, name: u32) -> Result<i32> {
         match name {
             0x0ba0 => Ok((MV + self.active as u32) as i32),
-            0x0ba3..=0x0ba5 => Ok((self.stacks[(name - 0x0ba3) as usize].saved.len() + 1) as i32),
+            0x0ba3..=0x0ba5 => Ok((self.stack((name - 0x0ba3) as usize).saved.len() + 1) as i32),
             0x0d36 => Ok(DEPTH[0] as i32),
             0x0d38 => Ok(DEPTH[1] as i32),
             0x0d39 => Ok(DEPTH[2] as i32),
@@ -81,13 +91,17 @@ impl Stacks {
     }
     pub fn matrix(&self, name: u32) -> Result<&Matrix> {
         match name {
-            0x0ba6..=0x0ba8 => Ok(&self.stacks[(name - 0x0ba6) as usize].top),
+            0x0ba6..=0x0ba8 => Ok(&self.stack((name - 0x0ba6) as usize).top),
             _ => Err(INVALID_ENUM),
         }
     }
 
     pub fn apply(&mut self, op: Op) -> Result<()> {
-        let stack = &mut self.stacks[self.active];
+        let stack = if self.active == 2 {
+            &mut self.textures[self.unit]
+        } else {
+            &mut self.stacks[self.active]
+        };
         let rhs = match op {
             Op::Select(mode @ (MV | PROJ | TEX)) => {
                 self.active = (mode - MV) as usize;

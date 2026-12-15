@@ -12,11 +12,12 @@ thread_local! {
 }
 fn capture(c: &mut Binding, mode: u32, v: &[Vertex], mvp: [f32; 16]) -> Result<()> {
     assert_eq!(mode, 4);
+    let textured = c.legacy.texture_stage()?.is_some();
     DRAWS.with_borrow_mut(|log| {
         log.push(Drawn {
             vertices: v.to_vec(),
             mvp,
-            textured: c.legacy.textured,
+            textured,
         })
     });
     Ok(())
@@ -81,7 +82,7 @@ fn matrices_compose_column_vectors_and_reject_stack_corruption() {
     );
     matrix(&mut c, M::Select(0x1702));
     matrix(&mut c, M::Rotation(90., 0., 0., 8.));
-    let uv = c.legacy.matrices.texcoord([1., 0., 0., 1.]);
+    let uv = c.legacy.matrices.texcoord(0, [1., 0., 0., 1.]);
     assert!(uv[0].abs() < 1e-6 && (uv[1] - 1.).abs() < 1e-6);
     assert_eq!(
         *c.legacy.matrices.matrix(0x0ba6).unwrap(),
@@ -129,7 +130,7 @@ fn captured_attributes_and_replay_time_matrices_do_not_cross_contexts() {
     run(&mut a, Op::Vertex([0., 0., 0., 1.]));
     run(&mut a, Op::Color([0., 1., 0., 1.]));
     run(&mut a, Op::Normal([0., 1., 0.]));
-    run(&mut a, Op::Texcoord([2., 4., 0., 1.]));
+    run(&mut a, Op::Texcoord(UNIT0, [2., 4., 0., 1.]));
     for p in [[1., 0.], [1., 1.], [0., 1.]] {
         run(&mut a, Op::Vertex([p[0], p[1], 0., 1.]));
     }
@@ -331,6 +332,179 @@ fn real_procs_record_and_submit_the_compatibility_shader_and_gate_profiles() {
         assert!(!(table.pending)());
         assert!((table.unbind)(core));
         (table.destroy)(core);
+        (table.destroy)(ctx);
+    }
+}
+
+#[test]
+fn texture_matrices_and_coordinates_follow_the_enabled_stage() {
+    let mut c = context(Group::default());
+    run(&mut c, Op::ActiveTexture(UNIT0 + 1));
+    run(&mut c, Op::EnableTexture(true));
+    matrix(&mut c, M::Select(0x1702));
+    matrix(&mut c, M::Push);
+    matrix(&mut c, M::Scale(2., 3., 1.));
+    assert_eq!(c.legacy.integer(0x0ba5), Ok(2));
+    run(&mut c, Op::ActiveTexture(UNIT0));
+    assert_eq!(c.legacy.integer(0x0ba5), Ok(1));
+    matrix(&mut c, M::Translation(8., 9., 0.));
+    assert!(!c.legacy.texture_2d_enabled());
+    assert_eq!(c.legacy.texture_stage(), Ok(Some(1)));
+    run(&mut c, Op::Begin(4));
+    assert_eq!(
+        issue(&mut c, Op::ActiveTexture(UNIT0 + 2), capture),
+        Err(INVALID_OPERATION)
+    );
+    for i in 0..3 {
+        run(&mut c, Op::Texcoord(UNIT0, [0.5, 0.5, 0., 1.]));
+        run(&mut c, Op::Texcoord(UNIT0 + 1, [i as f32, 2., 0., 1.]));
+        run(&mut c, Op::Vertex([i as f32, 0., 0., 1.]));
+    }
+    run(&mut c, Op::End);
+    DRAWS.with_borrow_mut(|log| {
+        let draw = log.pop().unwrap();
+        assert!(draw.textured);
+        for (i, v) in draw.vertices.iter().enumerate() {
+            assert_eq!(v.texcoord, [i as f32 * 2., 6., 0., 1.]);
+        }
+    });
+    run(&mut c, Op::ActiveTexture(UNIT0 + 1));
+    assert_eq!(c.legacy.integer(0x0ba5), Ok(2));
+    matrix(&mut c, M::Pop);
+    assert_eq!(c.legacy.matrices.matrix(0x0ba8).unwrap(), &matrix::IDENTITY);
+    assert_eq!(
+        issue(&mut c, Op::ActiveTexture(UNIT0 + 32), capture),
+        Err(INVALID_ENUM)
+    );
+    assert_eq!(c.legacy.integer(0x84e0), Ok((UNIT0 + 1) as i32));
+}
+
+#[test]
+fn gl11_list_rebinds_nonzero_texture_unit_and_rejects_a_second_stage() {
+    let table = unsafe { &*super::super::dispatch::table() };
+    let target = 0x0de1;
+    let unit = UNIT0 + 1;
+    unsafe {
+        macro_rules! gl {
+            ($name:literal, $ty:ty) => {{
+                let addr = (table.get_proc)($name.as_ptr());
+                assert!(!addr.is_null());
+                std::mem::transmute::<*const c_void, $ty>(addr)
+            }};
+        }
+        let ctx = (table.create)(g31_abi::DESKTOP_COMPAT, ptr::null_mut());
+        assert!((table.bind)(ctx));
+        let active = gl!(c"glActiveTexture", extern "C" fn(u32));
+        let bind = gl!(c"glBindTexture", extern "C" fn(u32, u32));
+        let image = gl!(
+            c"glTexImage2D",
+            unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+        );
+        let get_param = gl!(
+            c"glGetTexParameteriv",
+            unsafe extern "C" fn(u32, u32, *mut i32)
+        );
+        let param = gl!(c"glTexParameteri", extern "C" fn(u32, u32, i32));
+        let enable = gl!(c"glEnable", extern "C" fn(u32));
+        let disable = gl!(c"glDisable", extern "C" fn(u32));
+        let enabled = gl!(c"glIsEnabled", extern "C" fn(u32) -> u8);
+        let create = gl!(c"glNewList", extern "C" fn(u32, u32));
+        let finish = gl!(c"glEndList", extern "C" fn());
+        let call = gl!(c"glCallList", extern "C" fn(u32));
+        let begin = gl!(c"glBegin", extern "C" fn(u32));
+        let end = gl!(c"glEnd", extern "C" fn());
+        let vertex = gl!(c"glVertex2f", extern "C" fn(f32, f32));
+        let multi = gl!(
+            c"glMultiTexCoord2fvARB",
+            unsafe extern "C" fn(u32, *const f32)
+        );
+        let texcoord = gl!(c"glTexCoord2f", extern "C" fn(f32, f32));
+        let integer = gl!(c"glGetIntegerv", unsafe extern "C" fn(u32, *mut i32));
+        let floats = gl!(c"glGetFloatv", unsafe extern "C" fn(u32, *mut f32));
+        let error = gl!(c"glGetError", extern "C" fn() -> u32);
+        let generate = gl!(c"glGenTextures", unsafe extern "C" fn(i32, *mut u32));
+        let delete = gl!(c"glDeleteTextures", unsafe extern "C" fn(i32, *const u32));
+        let is_texture = gl!(c"glIsTexture", extern "C" fn(u32) -> u8);
+        // Only texture one is complete. Capture of unit zero would fail.
+        active(unit);
+        bind(target, 1);
+        image(
+            target,
+            0,
+            0x1908,
+            1,
+            1,
+            0,
+            0x1908,
+            0x1401,
+            [255u8, 32, 16, 255].as_ptr().cast(),
+        );
+        let mut id = 0;
+        generate(1, &mut id);
+        assert_ne!(id, 1);
+        bind(target, id);
+        active(UNIT0 + 2);
+        let mut coords = [0.75f32, 0.25];
+        create(7, COMPILE);
+        active(unit);
+        bind(target, 1);
+        param(target, 0x2801, 0x2600);
+        enable(target);
+        multi(unit, coords.as_ptr());
+        texcoord(0., 1.);
+        active(UNIT0);
+        finish();
+        coords.fill(0.);
+        let mut value = 0;
+        integer(0x84e0, &mut value);
+        assert_eq!(value, (UNIT0 + 2) as i32);
+        assert_eq!(enabled(target), 0);
+        active(unit);
+        assert_eq!(enabled(target), 0);
+        integer(0x8069, &mut value);
+        assert_eq!(value, id as i32);
+        call(7);
+        assert_eq!(enabled(target), 0);
+        let mut uv = [0.; 4];
+        floats(0x0b03, uv.as_mut_ptr());
+        assert_eq!(uv, [0., 1., 0., 1.]);
+        active(unit);
+        assert_eq!(enabled(target), 1);
+        integer(0x8069, &mut value);
+        assert_eq!(value, 1);
+        get_param(target, 0x2801, &mut value);
+        assert_eq!(value, 0x2600);
+        floats(0x0b03, uv.as_mut_ptr());
+        assert_eq!(uv, [0.75, 0.25, 0., 1.]);
+        active(UNIT0);
+        let draw = || {
+            begin(4);
+            vertex(-1., -1.);
+            vertex(1., -1.);
+            vertex(0., 1.);
+            end();
+        };
+        assert!(!(table.pending)());
+        draw();
+        assert_eq!(error(), 0);
+        assert!((table.pending)());
+        enable(target);
+        draw();
+        assert_eq!(error(), INVALID_OPERATION);
+        disable(target);
+        draw();
+        assert_eq!(error(), 0);
+        delete(1, &1);
+        assert_eq!(is_texture(1), 0);
+        active(unit);
+        integer(0x8069, &mut value);
+        assert_eq!(value, 0);
+        call(7);
+        assert_eq!(is_texture(1), 1);
+        draw();
+        assert_eq!(error(), INVALID_OPERATION); // recreated name is empty
+        assert!((table.pending)()); // previous draws still own the old data
+        assert!((table.unbind)(ctx));
         (table.destroy)(ctx);
     }
 }

@@ -138,7 +138,7 @@ fn query(name: u32, mut write: impl FnMut(usize, f64)) {
                 let attr: &[f32] = match name {
                     0x0b00 => &state.current.color,
                     0x0b02 => &state.current.normal,
-                    _ => &state.current.texcoord,
+                    _ => state.coordinate(state.matrices.unit),
                 };
                 for (i, &v) in attr.iter().enumerate() {
                     write(i, f64::from(v));
@@ -245,27 +245,33 @@ macro_rules! coords {
             [x, y, z, w],
             Op::Vertex([x as f32, y as f32, z as f32, w as f32])
         );
-        attrib!($t1, $q1, $t, [s], Op::Texcoord([s as f32, 0., 0., 1.]));
+        attrib!(
+            $t1,
+            $q1,
+            $t,
+            [s],
+            Op::Texcoord(UNIT0, [s as f32, 0., 0., 1.])
+        );
         attrib!(
             $t2,
             $q2,
             $t,
             [s, t],
-            Op::Texcoord([s as f32, t as f32, 0., 1.])
+            Op::Texcoord(UNIT0, [s as f32, t as f32, 0., 1.])
         );
         attrib!(
             $t3,
             $q3,
             $t,
             [s, t, r],
-            Op::Texcoord([s as f32, t as f32, r as f32, 1.])
+            Op::Texcoord(UNIT0, [s as f32, t as f32, r as f32, 1.])
         );
         attrib!(
             $t4,
             $q4,
             $t,
             [s, t, r, q],
-            Op::Texcoord([s as f32, t as f32, r as f32, q as f32])
+            Op::Texcoord(UNIT0, [s as f32, t as f32, r as f32, q as f32])
         );
     };
 }
@@ -344,8 +350,118 @@ normal!(i32, n3i, n3iv);
 normal!(f32, n3f, n3fv);
 normal!(f64, n3d, n3dv);
 
+// glTexCoord updates unit zero regardless of the active server unit.
+// glMultiTexCoord names its destination explicitly and is legal in glBegin.
+macro_rules! multi {
+    ($f:ident,$v:ident,$t:ty,[$($arg:ident),+],$values:expr) => {
+        extern "C" fn $f(target:u32,$($arg:$t),+) {emit(Op::Texcoord(target,$values));}
+        unsafe extern "C" fn $v(target:u32,ptr:*const $t) {
+            if ptr.is_null(){emit(Op::Invalid(INVALID_VALUE));return;}
+            // SAFETY: the vector form takes exactly the indicated arity.
+            let [$($arg),+]=unsafe{ptr.cast::<[$t;_]>().read_unaligned()};
+            $f(target,$($arg),+)
+        }
+    }
+}
+multi!(m1f, m1fv, f32, [s], [s as f32, 0., 0., 1.]);
+multi!(m2f, m2fv, f32, [s, t], [s as f32, t as f32, 0., 1.]);
+multi!(
+    m3f,
+    m3fv,
+    f32,
+    [s, t, r],
+    [s as f32, t as f32, r as f32, 1.]
+);
+multi!(
+    m4f,
+    m4fv,
+    f32,
+    [s, t, r, q],
+    [s as f32, t as f32, r as f32, q as f32]
+);
+multi!(m1d, m1dv, f64, [s], [s as f32, 0., 0., 1.]);
+multi!(m2d, m2dv, f64, [s, t], [s as f32, t as f32, 0., 1.]);
+multi!(
+    m3d,
+    m3dv,
+    f64,
+    [s, t, r],
+    [s as f32, t as f32, r as f32, 1.]
+);
+multi!(
+    m4d,
+    m4dv,
+    f64,
+    [s, t, r, q],
+    [s as f32, t as f32, r as f32, q as f32]
+);
+multi!(m1i, m1iv, i32, [s], [s as f32, 0., 0., 1.]);
+multi!(m2i, m2iv, i32, [s, t], [s as f32, t as f32, 0., 1.]);
+multi!(
+    m3i,
+    m3iv,
+    i32,
+    [s, t, r],
+    [s as f32, t as f32, r as f32, 1.]
+);
+multi!(
+    m4i,
+    m4iv,
+    i32,
+    [s, t, r, q],
+    [s as f32, t as f32, r as f32, q as f32]
+);
+multi!(m1s, m1sv, i16, [s], [s as f32, 0., 0., 1.]);
+multi!(m2s, m2sv, i16, [s, t], [s as f32, t as f32, 0., 1.]);
+multi!(
+    m3s,
+    m3sv,
+    i16,
+    [s, t, r],
+    [s as f32, t as f32, r as f32, 1.]
+);
+multi!(
+    m4s,
+    m4sv,
+    i16,
+    [s, t, r, q],
+    [s as f32, t as f32, r as f32, q as f32]
+);
+
 pub(crate) fn lookup(name: &[u8]) -> *const c_void {
     match name {
+        b"glMultiTexCoord1f" | b"glMultiTexCoord1fARB" => m1f as _,
+        b"glMultiTexCoord1fv" | b"glMultiTexCoord1fvARB" => m1fv as _,
+        b"glMultiTexCoord2f" | b"glMultiTexCoord2fARB" => m2f as _,
+        b"glMultiTexCoord2fv" | b"glMultiTexCoord2fvARB" => m2fv as _,
+        b"glMultiTexCoord3f" | b"glMultiTexCoord3fARB" => m3f as _,
+        b"glMultiTexCoord3fv" | b"glMultiTexCoord3fvARB" => m3fv as _,
+        b"glMultiTexCoord4f" | b"glMultiTexCoord4fARB" => m4f as _,
+        b"glMultiTexCoord4fv" | b"glMultiTexCoord4fvARB" => m4fv as _,
+        b"glMultiTexCoord1d" | b"glMultiTexCoord1dARB" => m1d as _,
+        b"glMultiTexCoord1dv" | b"glMultiTexCoord1dvARB" => m1dv as _,
+        b"glMultiTexCoord2d" | b"glMultiTexCoord2dARB" => m2d as _,
+        b"glMultiTexCoord2dv" | b"glMultiTexCoord2dvARB" => m2dv as _,
+        b"glMultiTexCoord3d" | b"glMultiTexCoord3dARB" => m3d as _,
+        b"glMultiTexCoord3dv" | b"glMultiTexCoord3dvARB" => m3dv as _,
+        b"glMultiTexCoord4d" | b"glMultiTexCoord4dARB" => m4d as _,
+        b"glMultiTexCoord4dv" | b"glMultiTexCoord4dvARB" => m4dv as _,
+        b"glMultiTexCoord1i" | b"glMultiTexCoord1iARB" => m1i as _,
+        b"glMultiTexCoord1iv" | b"glMultiTexCoord1ivARB" => m1iv as _,
+        b"glMultiTexCoord2i" | b"glMultiTexCoord2iARB" => m2i as _,
+        b"glMultiTexCoord2iv" | b"glMultiTexCoord2ivARB" => m2iv as _,
+        b"glMultiTexCoord3i" | b"glMultiTexCoord3iARB" => m3i as _,
+        b"glMultiTexCoord3iv" | b"glMultiTexCoord3ivARB" => m3iv as _,
+        b"glMultiTexCoord4i" | b"glMultiTexCoord4iARB" => m4i as _,
+        b"glMultiTexCoord4iv" | b"glMultiTexCoord4ivARB" => m4iv as _,
+        b"glMultiTexCoord1s" | b"glMultiTexCoord1sARB" => m1s as _,
+        b"glMultiTexCoord1sv" | b"glMultiTexCoord1svARB" => m1sv as _,
+        b"glMultiTexCoord2s" | b"glMultiTexCoord2sARB" => m2s as _,
+        b"glMultiTexCoord2sv" | b"glMultiTexCoord2svARB" => m2sv as _,
+        b"glMultiTexCoord3s" | b"glMultiTexCoord3sARB" => m3s as _,
+        b"glMultiTexCoord3sv" | b"glMultiTexCoord3svARB" => m3sv as _,
+        b"glMultiTexCoord4s" | b"glMultiTexCoord4sARB" => m4s as _,
+        b"glMultiTexCoord4sv" | b"glMultiTexCoord4svARB" => m4sv as _,
         b"glGenLists" => gen_lists as _,
         b"glIsList" => is_list as _,
         b"glDeleteLists" => delete_lists as _,

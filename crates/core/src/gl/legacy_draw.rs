@@ -116,15 +116,18 @@ pub(super) fn submit(
     if vertices.len() / 3 > g31_linux::MAX_BATCH_DRAWS {
         return Err(OUT_OF_MEMORY);
     }
-    let textured = c.legacy.texture_2d_enabled();
-    let binary = program(textured)?;
+    let stage = c.legacy.texture_stage()?;
+    let binary = program(stage.is_some())?;
+    let sample = stage
+        .map(|unit| c.textures.capture(unit as i32))
+        .transpose()?;
     let mut packets = Vec::new();
     packets
         .try_reserve_exact(vertices.len() / 3)
         .map_err(|_| OUT_OF_MEMORY)?;
     for triangle in vertices.as_chunks::<3>().0 {
         let values = arguments(&binary, triangle, &mvp)?;
-        let (texture, uv) = if textured {
+        let (texture, uv) = if let Some(sample) = &sample {
             if triangle
                 .iter()
                 .any(|v| v.color != triangle[0].color || v.texcoord[3] != 1.)
@@ -132,7 +135,7 @@ pub(super) fn submit(
                 return Err(INVALID_OPERATION);
             }
             (
-                Some(c.textures.capture(0)?),
+                Some(sample.clone()),
                 Some(triangle.map(|v| [v.texcoord[0], v.texcoord[1]])),
             )
         } else {

@@ -1,6 +1,10 @@
 //! Compatibility state and display lists. Compiled commands own copied
 //! arguments. A call records a name, never the current body of that list.
-use super::{dispatch::current, objects::*};
+use super::{
+    dispatch::current,
+    objects::*,
+    texture::{self, UNIT0, UNITS},
+};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -38,7 +42,9 @@ enum Op {
     End,
     Vertex([f32; 4]),
     Color([f32; 4]),
-    Texcoord([f32; 4]),
+    Texcoord(u32, [f32; 4]),
+    ActiveTexture(u32),
+    TextureParameter(u32, u32, i32),
     Normal([f32; 3]),
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
@@ -133,7 +139,9 @@ struct Builder {
 pub(super) struct State {
     matrices: matrix::Stacks,
     current: Vertex,
-    textured: bool,
+    enabled: u32,
+    bindings: [u32; UNITS],
+    other_coords: [[f32; 4]; UNITS - 1],
     primitive: Option<u32>,
     vertices: Vec<Vertex>,
     overflow: bool,
@@ -151,7 +159,9 @@ impl Default for State {
                 texcoord: [0., 0., 0., 1.],
                 normal: [0., 0., 1.],
             },
-            textured: false,
+            enabled: 0,
+            bindings: [0; UNITS],
+            other_coords: [[0., 0., 0., 1.]; UNITS - 1],
             primitive: None,
             vertices: Vec::new(),
             overflow: false,
@@ -166,7 +176,32 @@ impl State {
         self.primitive.is_some() || self.compiler.as_ref().is_some_and(|list| list.inside)
     }
     pub fn texture_2d_enabled(&self) -> bool {
-        self.textured
+        self.enabled & (1 << self.matrices.unit) != 0
+    }
+
+    pub(super) fn select_texture(&mut self, index: usize) {
+        self.matrices.unit = index;
+    }
+    pub(super) fn bound_texture(&mut self, index: usize, name: u32) {
+        self.bindings[index] = name;
+    }
+
+    pub(super) fn texture_stage(&self) -> Result<Option<usize>> {
+        // The current generated program implements a single texture stage.
+        // Reject a multi-stage combination before appending any triangles.
+        match self.enabled.count_ones() {
+            0 => Ok(None),
+            1 => Ok(Some(self.enabled.trailing_zeros() as usize)),
+            _ => Err(INVALID_OPERATION),
+        }
+    }
+
+    fn coordinate(&self, index: usize) -> &[f32; 4] {
+        if index == 0 {
+            &self.current.texcoord
+        } else {
+            &self.other_coords[index - 1]
+        }
     }
     pub fn integer(&self, name: u32) -> Result<i32> {
         if self.in_begin() {
@@ -177,7 +212,9 @@ impl State {
             0x0b31 => Ok(MAX_NESTING as i32),
             0x0b32 => Ok(self.base as i32),
             0x0b33 => Ok(self.compiler.as_ref().map_or(0, |list| list.name as i32)),
-            0x0de1 => Ok(i32::from(self.textured)),
+            0x0de1 => Ok(i32::from(self.texture_2d_enabled())),
+            0x84e0 => Ok((UNIT0 + self.matrices.unit as u32) as i32),
+            0x8069 => Ok(self.bindings[self.matrices.unit] as i32),
             _ => self.matrices.integer(name),
         }
     }
@@ -190,9 +227,14 @@ impl State {
             self.overflow = true;
             return Err(OUT_OF_MEMORY);
         }
+        let unit = if self.enabled == 0 {
+            0
+        } else {
+            self.enabled.trailing_zeros() as usize
+        };
         self.vertices.push(Vertex {
             position,
-            texcoord: self.matrices.texcoord(self.current.texcoord),
+            texcoord: self.matrices.texcoord(unit, *self.coordinate(unit)),
             ..self.current
         });
         Ok(())
@@ -368,10 +410,17 @@ impl Execution {
                 c.legacy.current.normal = *normal;
                 Ok(())
             }
-            Op::Texcoord(tc) => {
-                c.legacy.current.texcoord = *tc;
-                Ok(())
-            }
+            Op::Texcoord(target, tc) => match target.wrapping_sub(UNIT0) as usize {
+                0 => {
+                    c.legacy.current.texcoord = *tc;
+                    Ok(())
+                }
+                i if i < UNITS => {
+                    c.legacy.other_coords[i - 1] = *tc;
+                    Ok(())
+                }
+                _ => Err(INVALID_ENUM),
+            },
             Op::Vertex(p) => c.legacy.append(*p),
             Op::End => end(c, self.draw),
             Op::Call(name) => {
@@ -401,10 +450,17 @@ impl Execution {
             }
             Op::Matrix(op) => c.legacy.matrices.apply(**op),
             Op::EnableTexture(enabled) => {
-                c.legacy.textured = *enabled;
+                let bit = 1 << c.legacy.matrices.unit;
+                if *enabled {
+                    c.legacy.enabled |= bit;
+                } else {
+                    c.legacy.enabled &= !bit;
+                }
                 Ok(())
             }
-            Op::BindTexture(name) => super::texture::bind_name(c, *name),
+            Op::ActiveTexture(unit) => texture::select(c, *unit),
+            Op::TextureParameter(target, p, v) => texture::parameter(c, *target, *p, *v),
+            Op::BindTexture(name) => texture::bind_name(c, *name),
             Op::Invalid(e) => Err(*e),
         };
         if let Err(e) = result {
@@ -454,4 +510,15 @@ pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
 }
 pub(super) fn bind_texture(c: &mut Binding, name: u32) -> Result<()> {
     issue(c, Op::BindTexture(name), super::legacy_draw::submit)
+}
+
+pub(super) fn active_texture(c: &mut Binding, unit: u32) -> Result<()> {
+    issue(c, Op::ActiveTexture(unit), super::legacy_draw::submit)
+}
+pub(super) fn parameter(c: &mut Binding, target: u32, p: u32, v: i32) -> Result<()> {
+    issue(
+        c,
+        Op::TextureParameter(target, p, v),
+        super::legacy_draw::submit,
+    )
 }

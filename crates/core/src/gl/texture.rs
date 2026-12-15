@@ -17,8 +17,8 @@ use std::{
 
 const INVALID_ENUM: u32 = 0x500;
 const TARGET: u32 = 0x0de1;
-const UNIT0: u32 = 0x84c0;
-const UNITS: usize = 32;
+pub(super) const UNIT0: u32 = 0x84c0;
+pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
 const RGB: u32 = 0x1907;
@@ -90,6 +90,7 @@ impl Level {
         }
     }
 }
+#[derive(Clone)]
 pub(super) struct Sample {
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
@@ -355,14 +356,33 @@ impl Names {
             return Err(OUT_OF_MEMORY);
         }
         self.names.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
-        let first = self.last.checked_add(1).ok_or(OUT_OF_MEMORY)?;
-        self.last = self.last.checked_add(n as u32).ok_or(OUT_OF_MEMORY)?;
+        // Legacy binding can create an arbitrary unused name ahead of
+        // the generator. Never replace such a texture with a reservation.
+        let mut next = self.last;
+        let mut free = 0;
+        while free < n {
+            next = next.checked_add(1).ok_or(OUT_OF_MEMORY)?;
+            free = if self.names.contains_key(&next) {
+                0
+            } else {
+                free + 1
+            };
+        }
+        self.last = next;
+        let first = next - (n as u32 - 1);
         for id in first..=self.last {
             self.names.insert(id, None);
         }
         Ok(first)
     }
-    fn acquire(&mut self, key: u32) -> Result<Slot> {
+    fn acquire(&mut self, key: u32, implicit: bool) -> Result<Slot> {
+        if !self.names.contains_key(&key) && implicit {
+            if self.names.len() >= 65536 {
+                return Err(OUT_OF_MEMORY);
+            }
+            self.names.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+            self.names.insert(key, None);
+        }
         let slot = self.names.get_mut(&key).ok_or(INVALID_OPERATION)?;
         Ok(slot.get_or_insert_with(Slot::default).clone())
     }
@@ -527,9 +547,12 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
                 c.frames.forget_texture(&tex);
-                for slot in &mut c.textures.textures {
+                for (unit, slot) in c.textures.textures.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
+                        if c.compatibility {
+                            c.legacy.bound_texture(unit, 0);
+                        }
                     }
                 }
             }
@@ -561,19 +584,32 @@ pub(super) fn bind_name(c: &mut Binding, id: u32) -> Result<()> {
     let tex = if id == 0 {
         None
     } else {
-        Some(lock(&c.objects).textures.acquire(id)?)
+        Some(lock(&c.objects).textures.acquire(id, c.compatibility)?)
     };
     c.textures.textures[c.textures.active] = tex;
+    if c.compatibility {
+        c.legacy.bound_texture(c.textures.active, id);
+    }
+    Ok(())
+}
+pub(super) fn select(c: &mut Binding, unit: u32) -> Result<()> {
+    let id = unit.wrapping_sub(UNIT0) as usize;
+    if id >= UNITS {
+        return Err(INVALID_ENUM);
+    }
+    c.textures.active = id;
+    if c.compatibility {
+        c.legacy.select_texture(id);
+    }
     Ok(())
 }
 extern "C" fn active(unit: u32) {
     current(|c| {
-        let id = unit.wrapping_sub(UNIT0) as usize;
-        if id >= UNITS {
-            return Err(INVALID_ENUM);
+        if c.compatibility {
+            super::legacy::active_texture(c, unit)
+        } else {
+            select(c, unit)
         }
-        c.textures.active = id;
-        Ok(())
     })
 }
 extern "C" fn pixel_store(name: u32, value: i32) {
@@ -591,8 +627,17 @@ extern "C" fn pixel_store(name: u32, value: i32) {
         Ok(())
     })
 }
+pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: i32) -> Result<()> {
+    lock(c.textures.active(target)?).params.set(p, v)
+}
 extern "C" fn param(target: u32, p: u32, v: i32) {
-    current(|c| lock(c.textures.active(target)?).params.set(p, v))
+    current(|c| {
+        if c.compatibility {
+            super::legacy::parameter(c, target, p, v)
+        } else {
+            parameter(c, target, p, v)
+        }
+    })
 }
 extern "C" fn paramf(target: u32, p: u32, v: f32) {
     param(target, p, v.round() as i32)
@@ -902,7 +947,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glGenTextures" => generate as _,
         b"glDeleteTextures" => delete as _,
         b"glIsTexture" => is_texture as _,
-        b"glActiveTexture" => active as _,
+        b"glActiveTexture" | b"glActiveTextureARB" => active as _,
         b"glBindTexture" => bind as _,
         b"glPixelStorei" => pixel_store as _,
         b"glTexParameteri" => param as _,
