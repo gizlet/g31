@@ -1,5 +1,19 @@
 //! GLVND vendor handshake and per-thread client state. Driver entry points
 //! are returned to GLVND, never exported under application-facing GL names.
+mod entry;
+mod gl;
+mod state;
+mod surface;
+const NOT_INITIALIZED: i32 = 0x3001;
+const BAD_ACCESS: i32 = 0x3002;
+const BAD_ALLOC: i32 = 0x3003;
+const BAD_ATTRIBUTE: i32 = 0x3004;
+const BAD_CONFIG: i32 = 0x3005;
+const BAD_CONTEXT: i32 = 0x3006;
+const BAD_MATCH: i32 = 0x3009;
+const BAD_NATIVE_WINDOW: i32 = 0x300b;
+const BAD_SURFACE: i32 = 0x300d;
+const CONTEXT_LOST: i32 = 0x300e;
 #[cfg(test)]
 use g31_core as _;
 use std::{
@@ -25,46 +39,55 @@ extern "C" fn get_error() -> i32 {
     ERROR.replace(SUCCESS)
 }
 extern "C" fn release_thread() -> u32 {
+    state::unbind();
     ERROR.set(SUCCESS);
     1
 }
 extern "C" fn query_string(dpy: P, name: i32) -> *const c_char {
     if !dpy.is_null() {
-        return fail(BAD_DISPLAY, null());
+        return entry::query(dpy, name);
     }
     if name == EXTENSIONS {
-        c"EGL_EXT_client_extensions".as_ptr()
+        c"EGL_EXT_client_extensions EGL_EXT_platform_base EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless".as_ptr()
     } else {
         fail(BAD_DISPLAY, null())
     }
 }
 extern "C" fn get_vendor_string(name: i32) -> *const c_char {
-    if name == 0 { c"".as_ptr() } else { null() }
-}
-extern "C" fn find_platform(_: P) -> u32 {
-    NONE
-}
-extern "C" fn supports_api(_: u32) -> u32 {
-    // Do not enable GLVND dispatch to incomplete client APIs.
-    0
-}
-extern "C" fn platform_display(platform: u32, native: P, _attrs: *const isize) -> P {
-    if platform == SURFACELESS && !native.is_null() {
-        return fail(BAD_PARAMETER, null_mut());
+    if name == 0 {
+        c"EGL_MESA_platform_surfaceless EGL_KHR_platform_gbm".as_ptr()
+    } else {
+        null()
     }
-    // A vendor refusing an unrecognized native handle must never dereference it.
-    null_mut()
+}
+extern "C" fn find_platform(native: P) -> u32 {
+    if let Ok(api) = state::api()
+        && (surface::registry(api).device_generation)(native) != 0
+    {
+        state::GBM
+    } else {
+        NONE
+    }
+}
+extern "C" fn supports_api(api: u32) -> u32 {
+    // GLVND must be able to route the client API family before selecting
+    // configs. Version bits remain subject to per-config qualification.
+    u32::from(api == 0x30a0)
+}
+extern "C" fn platform_display(platform: u32, native: P, attrs: *const isize) -> P {
+    entry::platform(platform, native, attrs)
 }
 unsafe extern "C" fn get_proc(name: *const c_char) -> Proc {
     if name.is_null() {
         return null();
     }
     // SAFETY: GLVND supplies NUL-terminated names valid for this query.
-    match unsafe { CStr::from_ptr(name) }.to_bytes() {
+    let name = unsafe { CStr::from_ptr(name) };
+    match name.to_bytes() {
         b"eglGetError" => get_error as Proc,
         b"eglQueryString" => query_string as Proc,
         b"eglReleaseThread" => release_thread as Proc,
-        _ => null(),
+        _ => entry::proc(name),
     }
 }
 // No vendor-specific EGL extension dispatchers until their implementations exist.
@@ -110,7 +133,7 @@ pub unsafe extern "C" fn __egl_Main(
         || exports.is_null()
         || vendor.is_null()
         || out.is_null()
-        || g31_abi::core(g31_abi::LINEAR | g31_abi::CLEAR_RGBA8).is_none()
+        || state::api().is_err()
     {
         return 0;
     }

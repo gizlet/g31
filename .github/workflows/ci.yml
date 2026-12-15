@@ -64,9 +64,9 @@ jobs:
         run: |
           test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = aarch64
-          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! dpkg-query -W libvulkan1; then
+          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! dpkg-query -W libvulkan1 libegl1; then
             sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends build-essential xz-utils libvulkan1
+            sudo apt-get install -y --no-install-recommends build-essential xz-utils libvulkan1 libegl1
           fi
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
@@ -76,6 +76,8 @@ jobs:
       - run: cargo xtask verify
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
+      - name: Exercise GLVND with the staged EGL vendor
+        run: cargo xtask probe-egl
       - name: Exercise the Linux Vulkan loader against staged files
         env:
           VK_DRIVER_FILES: ${{ github.workspace }}/dist/runtime/share/vulkan/icd.d/g31_icd.json

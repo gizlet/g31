@@ -1,0 +1,297 @@
+//! Render targets. An EGL swap publishes the completed native buffer. Only
+//! the display owner can lock that front buffer and issue a KMS page flip.
+use super::*;
+use g31_abi::{
+    Api,
+    surface::{Image, SurfaceInfo, SurfaceRegistry},
+};
+use std::{slice, sync::Arc};
+
+pub(crate) fn registry(api: &'static Api) -> &'static SurfaceRegistry {
+    // SAFETY: SURFACES negotiation guarantees a process-lifetime immutable table.
+    unsafe { &*(api.surfaces)() }
+}
+pub(crate) struct Render {
+    pub(crate) api: &'static Api,
+    pub(crate) handle: P,
+}
+// SAFETY: the underlying g31_linux::Device supports concurrent operations and
+// is destroyed exactly once at final Arc release.
+unsafe impl Send for Render {}
+unsafe impl Sync for Render {}
+impl Drop for Render {
+    fn drop(&mut self) {
+        // SAFETY: exclusive owner of the device clone.
+        unsafe { (self.api.close)(self.handle) }
+    }
+}
+
+struct Storage {
+    render: Arc<Render>,
+    bo: P,
+}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // SAFETY: the pbuffer owns exactly one allocation.
+        unsafe { (self.render.api.destroy)(self.bo) }
+    }
+}
+#[derive(Clone, Copy)]
+struct Window {
+    native: P,
+    generation: u64,
+    registry: &'static SurfaceRegistry,
+}
+struct Lease {
+    window: Window,
+    image: Image,
+}
+impl Lease {
+    fn publish(mut self) -> bool {
+        let ticket = std::mem::take(&mut self.image.ticket);
+        (self.window.registry.publish)(self.window.native, self.window.generation, ticket)
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.image.ticket != 0 {
+            (self.window.registry.cancel)(
+                self.window.native,
+                self.window.generation,
+                self.image.ticket,
+            );
+        }
+    }
+}
+enum Target {
+    Offscreen(Storage, u32),
+    Native(Window, Option<Lease>),
+}
+#[derive(Clone, Copy)]
+struct Layout {
+    swap_rb: bool,
+    opaque: bool,
+}
+impl Layout {
+    fn from_fourcc(v: u32) -> Option<Self> {
+        let bytes = v.to_le_bytes();
+        if !matches!(&bytes, b"XR24" | b"AR24" | b"XB24" | b"AB24") {
+            return None;
+        }
+        Some(Self {
+            swap_rb: bytes[1] == b'R',
+            opaque: bytes[0] == b'X',
+        })
+    }
+    fn convert(self, rgba: &mut [u8]) {
+        if self.swap_rb {
+            rgba.swap(0, 2)
+        }
+        if self.opaque {
+            rgba[3] = 255
+        }
+    }
+}
+pub(crate) struct Surface {
+    target: Target,
+    pub(crate) size: [u32; 2],
+    layout: Layout,
+    pub(crate) swaps: u64,
+    failed: bool,
+}
+// SAFETY: exclusive context ownership and the surface mutex serialize operations.
+// The only native pointer is a generation-checked registry key, never dereferenced.
+unsafe impl Send for Surface {}
+fn linear_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let pitch = width.checked_mul(4)?.checked_next_multiple_of(64)?;
+    Some((pitch, pitch.checked_mul(height)?))
+}
+impl Surface {
+    pub(crate) fn native_key(&self) -> Option<usize> {
+        match &self.target {
+            Target::Native(w, _) => Some(w.native as usize),
+            _ => None,
+        }
+    }
+    pub(crate) fn pbuffer(device: Arc<Render>, size: [u32; 2]) -> Result<Self, i32> {
+        let (stride, bytes) = linear_size(size[0], size[1]).ok_or(BAD_ALLOC)?;
+        // SAFETY: render remains alive throughout this allocation and the BO lifetime.
+        let bo = unsafe { (device.api.create)(device.handle, bytes) };
+        if bo.is_null() {
+            return Err(BAD_ALLOC);
+        }
+        Ok(Self {
+            target: Target::Offscreen(Storage { render: device, bo }, stride),
+            size,
+            layout: Layout {
+                swap_rb: false,
+                opaque: false,
+            },
+            swaps: 0,
+            failed: false,
+        })
+    }
+    pub(crate) fn window(
+        api: &'static Api,
+        device: P,
+        native: P,
+        format: u32,
+    ) -> Result<Self, i32> {
+        let mut info = SurfaceInfo::default();
+        let registry = registry(api);
+        // SAFETY: describe takes an opaque lookup key and a writable output.
+        if !unsafe { (registry.describe)(native, &mut info) } {
+            return Err(BAD_NATIVE_WINDOW);
+        }
+        if info.device != device || info.format != format || info.flags & 4 == 0 {
+            return Err(BAD_MATCH);
+        }
+        linear_size(info.width, info.height).ok_or(BAD_MATCH)?;
+        Ok(Self {
+            target: Target::Native(
+                Window {
+                    native,
+                    generation: info.generation,
+                    registry,
+                },
+                None,
+            ),
+            size: [info.width, info.height],
+            layout: Layout::from_fourcc(info.format).ok_or(BAD_MATCH)?,
+            swaps: 0,
+            failed: false,
+        })
+    }
+    fn image(&mut self) -> Result<Image, i32> {
+        if self.failed {
+            return Err(BAD_SURFACE);
+        }
+        match &mut self.target {
+            Target::Offscreen(s, stride) => Ok(Image {
+                render: s.render.handle,
+                storage: s.bo,
+                stride: *stride,
+                ..Image::default()
+            }),
+            Target::Native(w, lease) => {
+                if let Some(current) = lease {
+                    return Ok(current.image);
+                }
+                let mut image = Image::default();
+                // SAFETY: acquire writes a unique ticket and pins both borrowed handles.
+                if !unsafe { (w.registry.acquire)(w.native, w.generation, &mut image) } {
+                    return Err(BAD_ALLOC);
+                }
+                let acquired = Lease { window: *w, image };
+                if image.offset != 0 || image.stride < self.size[0] * 4 || image.stride % 64 != 0 {
+                    return Err(BAD_MATCH);
+                }
+                *lease = Some(acquired);
+                Ok(image)
+            }
+        }
+    }
+    pub(crate) fn clear(&mut self, api: &Api, mut bytes: [u8; 4]) -> Result<(), i32> {
+        let img = self.image()?;
+        self.layout.convert(&mut bytes);
+        // SAFETY: image is pinned by the native lease or by this pbuffer.
+        let rc = unsafe {
+            (api.clear)(
+                img.render,
+                img.storage,
+                self.size[0],
+                self.size[1],
+                img.stride,
+                u32::from_le_bytes(bytes),
+            )
+        };
+        if rc != 0 {
+            self.failed = true;
+            if let Target::Native(_, lease) = &mut self.target {
+                lease.take();
+            }
+            return Err(CONTEXT_LOST);
+        }
+        Ok(())
+    }
+    /// # Safety
+    /// Caller supplies width * height * 4 writable bytes, packed RGBA8.
+    pub(crate) unsafe fn read(
+        &mut self,
+        api: &Api,
+        rect: [u32; 4],
+        data: *mut u8,
+    ) -> Result<(), i32> {
+        let [x, y, width, height] = rect;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if data.is_null()
+            || x.checked_add(width).is_none_or(|v| v > self.size[0])
+            || y.checked_add(height).is_none_or(|v| v > self.size[1])
+        {
+            return Err(BAD_PARAMETER);
+        }
+        let img = self.image()?;
+        let len = width as usize * 4;
+        for row in 0..height {
+            // GL's origin is the lower left. Display buffers have their origin at the top.
+            let offset =
+                u64::from(self.size[1] - 1 - y - row) * u64::from(img.stride) + u64::from(x) * 4;
+            // SAFETY: the row is within the output size promised by the caller.
+            let dst = unsafe { data.add(row as usize * len) };
+            // SAFETY: BO reference and exclusive output row are valid until return.
+            if unsafe { (api.transfer)(img.storage, offset, dst, len, false) } != 0 {
+                return Err(BAD_ACCESS);
+            }
+            // SAFETY: successful transfer initialized every byte in the row.
+            for pixel in unsafe { slice::from_raw_parts_mut(dst, len) }
+                .as_chunks_mut::<4>()
+                .0
+            {
+                self.layout.convert(pixel);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn swap(&mut self) -> Result<(), i32> {
+        if self.failed {
+            return Err(BAD_SURFACE);
+        }
+        if let Target::Native(_, lease) = &mut self.target {
+            let current = lease.take().ok_or(BAD_SURFACE)?;
+            if !current.publish() {
+                return Err(BAD_NATIVE_WINDOW);
+            }
+            self.swaps = self.swaps.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stride_preserves_padding_and_rejects_size_overflow() {
+        assert_eq!(linear_size(17, 7), Some((128, 896)));
+        assert_eq!(linear_size(640, 480), Some((2560, 1_228_800)));
+        assert_eq!(linear_size(u32::MAX, 1), None);
+        assert_eq!(linear_size(1, 0), None);
+    }
+    #[test]
+    fn drm_and_gl_byte_order_roundtrips() {
+        for format in [b"XR24", b"AR24", b"XB24", b"AB24"] {
+            let l = Layout::from_fourcc(u32::from_le_bytes(*format)).unwrap();
+            let mut p = [1, 2, 3, 4];
+            l.convert(&mut p);
+            assert_eq!(p[0], if format[1] == b'R' { 3 } else { 1 });
+            l.convert(&mut p);
+            assert_eq!(p, [1, 2, 3, if format[0] == b'X' { 255 } else { 4 }]);
+        }
+        assert!(Layout::from_fourcc(u32::from_le_bytes(*b"NV12")).is_none());
+    }
+}

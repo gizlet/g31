@@ -251,6 +251,61 @@ fn matches_existing(out: &Path) -> Result<bool> {
     Ok(content == fs::read_to_string(sums)?)
 }
 
+pub fn probe_egl() -> Result<()> {
+    ensure!(
+        build::native(),
+        "Linux AArch64 is required for a staged EGL loader probe"
+    );
+    let runtime = Path::new("dist/runtime").canonicalize()?;
+    let path = Path::new("target/g31-egl-loader");
+    fs::create_dir_all("target")?;
+    run(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "abi/egl_loader.c",
+            "-ldl",
+            "-o",
+        ])
+        .arg(path))?;
+    run(Command::new(path)
+        .env_remove("__EGL_VENDOR_LIBRARY_FILENAMES")
+        .env(
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            runtime.join("share/glvnd/egl_vendor.d"),
+        )
+        .env("LD_LIBRARY_PATH", runtime.join("lib"))
+        .arg(runtime.join("lib")))
+}
+
+/// Compare two clean builds, including stripped ELF files and debug indices.
+pub fn reproduce() -> Result<()> {
+    let tmp = PathBuf::from(format!("target/repro-{}", std::process::id()));
+    fs::create_dir_all("target")?;
+    fs::create_dir(&tmp)?;
+    let a = tmp.join("a");
+    let b = tmp.join("b");
+    let one = build::build(&a)?;
+    package(&one, &a.join("dist"))?;
+    let two = build::build(&b)?;
+    package(&two, &b.join("dist"))?;
+    for name in ["g31/built.json", "dist/SHA256SUMS"] {
+        ensure!(
+            fs::read(a.join(name))? == fs::read(b.join(name))?,
+            "non-reproducible {name}, inspect {}",
+            tmp.display()
+        );
+    }
+    package(&one, Path::new("dist"))?;
+    ensure!(
+        fs::read(a.join("dist/SHA256SUMS"))? == fs::read("dist/SHA256SUMS")?,
+        "package changed during staging"
+    );
+    fs::remove_dir_all(tmp)?;
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,31 +335,4 @@ mod tests {
         assert!(!matches_existing(&tree).unwrap());
         fs::remove_dir_all(base).unwrap();
     }
-}
-
-/// Compare two clean builds, including stripped ELF files and debug indices.
-pub fn reproduce() -> Result<()> {
-    let tmp = PathBuf::from(format!("target/repro-{}", std::process::id()));
-    fs::create_dir_all("target")?;
-    fs::create_dir(&tmp)?;
-    let a = tmp.join("a");
-    let b = tmp.join("b");
-    let one = build::build(&a)?;
-    package(&one, &a.join("dist"))?;
-    let two = build::build(&b)?;
-    package(&two, &b.join("dist"))?;
-    for name in ["g31/built.json", "dist/SHA256SUMS"] {
-        ensure!(
-            fs::read(a.join(name))? == fs::read(b.join(name))?,
-            "non-reproducible {name}, inspect {}",
-            tmp.display()
-        );
-    }
-    package(&one, Path::new("dist"))?;
-    ensure!(
-        fs::read(a.join("dist/SHA256SUMS"))? == fs::read("dist/SHA256SUMS")?,
-        "package changed during staging"
-    );
-    fs::remove_dir_all(tmp)?;
-    Ok(())
 }

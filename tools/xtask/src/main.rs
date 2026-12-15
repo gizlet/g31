@@ -40,6 +40,7 @@ fn verify() -> Result<()> {
 
 fn dispatch(args: &[String]) -> Result<()> {
     match args {
+        [cmd] if cmd == "probe-egl" => package::probe_egl(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {
             package::package(

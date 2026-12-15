@@ -10,5 +10,6 @@ name = "g31_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libc.workspace = true
 g31-abi = {path="../abi"}
 g31-linux = {path="../linux"}

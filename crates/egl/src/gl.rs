@@ -1,0 +1,97 @@
+//! Ordered default-framebuffer operations. The core performs the actual GPU
+//! clear. Readback only transfers pixels after that work has completed.
+use super::state::{api, current, lock};
+use super::*;
+use std::ffi::CStr;
+const INVALID_ENUM: u32 = 0x500;
+const INVALID_VALUE: u32 = 0x501;
+const INVALID_OPERATION: u32 = 0x502;
+const INVALID_FRAMEBUFFER: u32 = 0x506;
+const COLOR: u32 = 0x4000;
+const DEPTH: u32 = 0x100;
+const STENCIL: u32 = 0x400;
+fn record(c: &mut state::Context, e: u32) {
+    if c.error == 0 {
+        c.error = e
+    }
+}
+fn color(bytes: [f32; 4]) -> [u8; 4] {
+    bytes.map(|v| (v.clamp(0.0, 1.0) * 255.).round_ties_even() as u8)
+}
+extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
+    current(false, (), |c, _| c.color = color([r, g, b, a]))
+}
+extern "C" fn clear(mask: u32) {
+    current(false, (), |c, draw| {
+        if mask & !(COLOR | DEPTH | STENCIL) != 0 {
+            return record(c, INVALID_VALUE);
+        }
+        let Some(s) = draw else {
+            return record(c, INVALID_FRAMEBUFFER);
+        };
+        // Current configs contain only a color attachment.
+        if mask & COLOR == 0 {
+            return;
+        }
+        let Ok(api) = api() else {
+            return record(c, INVALID_OPERATION);
+        };
+        if let Err(e) = lock(s).clear(api, c.color) {
+            c.lost = e == CONTEXT_LOST;
+            record(c, if c.lost { 0x507 } else { INVALID_OPERATION });
+        }
+    })
+}
+unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
+    current(true, (), |c, read| {
+        if w < 0 || h < 0 {
+            return record(c, INVALID_VALUE);
+        }
+        if format != 0x1908 || ty != 0x1401 {
+            return record(c, INVALID_ENUM);
+        }
+        let Some(s) = read else {
+            return record(c, INVALID_FRAMEBUFFER);
+        };
+        let Ok(api) = api() else {
+            return record(c, INVALID_OPERATION);
+        };
+        // SAFETY: GL supplies an exclusive packed w*h RGBA8 destination.
+        if unsafe { lock(s).read(api, [x as u32, y as u32, w as u32, h as u32], out.cast()) }
+            .is_err()
+        {
+            record(c, INVALID_OPERATION)
+        }
+    })
+}
+extern "C" fn error() -> u32 {
+    current(false, 0, |c, _| std::mem::take(&mut c.error))
+}
+pub(super) fn proc(name: &CStr) -> Proc {
+    match name.to_bytes() {
+        b"glClearColor" => clear_color as Proc,
+        b"glClear" => clear as Proc,
+        b"glReadPixels" => read_pixels as Proc,
+        b"glGetError" => error as Proc,
+        _ => null(),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clamping_and_rounding() {
+        assert_eq!(color([-4., 0.5, 1., f32::INFINITY]), [0, 128, 255, 255]);
+        assert_eq!(
+            color([1. / 255., 17. / 255., 31. / 255., 0.]),
+            [1, 17, 31, 0]
+        );
+    }
+    #[test]
+    fn errors_do_not_overwrite_pending_errors() {
+        let mut c = state::Context::default();
+        record(&mut c, INVALID_ENUM);
+        record(&mut c, INVALID_VALUE);
+        assert_eq!(c.error, INVALID_ENUM);
+    }
+}

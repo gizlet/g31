@@ -5,7 +5,7 @@ pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};
 use std::{
-    os::fd::{BorrowedFd, IntoRawFd},
+    os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
     ptr::{null, null_mut},
 };
 
@@ -47,12 +47,18 @@ pub extern "C" fn g31_get_api_v1(
     }
 }
 
+fn duplicate(fd: i32) -> Option<OwnedFd> {
+    // SAFETY: no Rust borrow of an unvalidated caller-supplied descriptor.
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    // SAFETY: a nonnegative return transfers a freshly allocated descriptor.
+    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
 unsafe extern "C" fn open(fd: i32) -> Handle {
-    if fd < 0 {
+    let Some(file) = duplicate(fd) else {
         return null_mut();
-    }
-    // SAFETY: the caller retains the render fd, Device takes its own duplicate.
-    let dev = Device::from_fd(unsafe { BorrowedFd::borrow_raw(fd) });
+    };
+    let dev = Device::from_fd(file.as_fd());
     dev.map_or(null_mut(), |d| allocate(d).cast())
 }
 
@@ -78,7 +84,10 @@ unsafe extern "C" fn import(dev: Handle, fd: i32, min_bytes: u64) -> Handle {
     let Some(dev) = (unsafe { dev.cast::<Device>().as_ref() }) else {
         return null_mut();
     };
-    let Ok(bo) = dev.import(unsafe { BorrowedFd::borrow_raw(fd) }) else {
+    let Some(file) = duplicate(fd) else {
+        return null_mut();
+    };
+    let Ok(bo) = dev.import(file.as_fd()) else {
         return null_mut();
     };
     if bo.size() < min_bytes {
@@ -169,6 +178,7 @@ mod tests {
             assert!(std::ptr::eq(table, &TABLE));
             assert!(g31_abi::resolve(g31_get_api_v1, u64::MAX).is_none());
             assert!((table.open)(-1).is_null());
+            assert!((table.open)(i32::MAX).is_null());
             assert!((table.create)(null_mut(), 1).is_null());
             assert!((table.import)(null_mut(), -1, 0).is_null());
             assert_eq!((table.export)(null_mut()), -1);

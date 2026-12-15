@@ -1,0 +1,270 @@
+//! Opaque numbers are only lookup keys. The last current thread holds a strong
+//! reference until unbind, including after destroy or display termination.
+use super::*;
+use crate::surface::{Render, Surface, registry};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs::OpenOptions,
+    os::fd::AsRawFd,
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+pub type Result<T> = std::result::Result<T, i32>;
+pub const GBM: u32 = 0x31d7;
+pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
+pub const AR24: u32 = u32::from_le_bytes(*b"AR24");
+pub const CAP: u64 =
+    g31_abi::LINEAR | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES | g31_abi::DEVICE_PINS;
+pub fn api() -> Result<&'static g31_abi::Api> {
+    g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
+}
+
+pub fn id() -> Result<usize> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0x1000);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| BAD_ALLOC)
+}
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct Display {
+    pub native: usize,
+    generation: u64,
+    pub render: Option<Arc<Render>>,
+    pub configs: [(usize, u32); 2],
+    pub contexts: HashMap<usize, Arc<Mutex<Context>>>,
+    pub surfaces: HashMap<usize, Arc<Mutex<Surface>>>,
+}
+impl Display {
+    pub fn ready(&self) -> Result<Arc<Render>> {
+        self.render.clone().ok_or(NOT_INITIALIZED)
+    }
+    pub fn format(&self, config: P) -> Result<u32> {
+        self.ready()?;
+        self.configs
+            .iter()
+            .find(|(k, _)| *k == config as usize)
+            .map(|(_, f)| *f)
+            .ok_or(BAD_CONFIG)
+    }
+    pub fn initialize(&mut self) -> Result<()> {
+        if self.render.is_some() {
+            return Ok(());
+        }
+        let api = api()?;
+        let handle = if self.native != 0 {
+            (registry(api).pin_device)(self.native as P, self.generation)
+        } else {
+            (128..192)
+                .find_map(|i| {
+                    let fd = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(format!("/dev/dri/renderD{i}"))
+                        .ok()?;
+                    // SAFETY: the kernel file stays alive until open takes its own reference.
+                    let dev = unsafe { (api.open)(fd.as_raw_fd()) };
+                    (!dev.is_null()).then_some(dev)
+                })
+                .unwrap_or(null_mut())
+        };
+        if handle.is_null() {
+            return Err(NOT_INITIALIZED);
+        }
+        self.render = Some(Arc::new(Render { api, handle }));
+        Ok(())
+    }
+    pub fn terminate(&mut self) {
+        self.contexts.clear();
+        self.surfaces.clear();
+        self.render = None;
+    }
+    pub fn add_surface(&mut self, surface: Surface) -> Result<P> {
+        if let Some(key) = surface.native_key()
+            && self
+                .surfaces
+                .values()
+                .any(|s| lock(s).native_key() == Some(key))
+        {
+            return Err(BAD_ALLOC);
+        }
+        let handle = id()?;
+        self.surfaces.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+        self.surfaces.insert(handle, Arc::new(Mutex::new(surface)));
+        Ok(handle as P)
+    }
+}
+
+static DISPLAYS: LazyLock<Mutex<HashMap<usize, Display>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub fn display<T>(handle: P, f: impl FnOnce(&mut Display) -> Result<T>) -> Result<T> {
+    let mut guard = lock(&DISPLAYS);
+    f(guard.get_mut(&(handle as usize)).ok_or(BAD_DISPLAY)?)
+}
+pub fn get_display(platform: u32, native: P) -> Result<P> {
+    let generation = match platform {
+        SURFACELESS | NONE if native.is_null() => 0,
+        SURFACELESS => return Err(BAD_PARAMETER),
+        GBM | NONE if !native.is_null() => {
+            let generation = (registry(api()?).device_generation)(native);
+            if generation == 0 {
+                return Err(BAD_PARAMETER);
+            }
+            generation
+        }
+        _ => return Ok(null_mut()),
+    };
+    let mut ds = lock(&DISPLAYS);
+    if let Some((handle, _)) = ds
+        .iter()
+        .find(|(_, d)| d.native == native as usize && d.generation == generation)
+    {
+        return Ok(*handle as P);
+    }
+    let key = id()?;
+    ds.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+    ds.insert(
+        key,
+        Display {
+            native: native as usize,
+            generation,
+            render: None,
+            configs: [(id()?, XR24), (id()?, AR24)],
+            contexts: HashMap::new(),
+            surfaces: HashMap::new(),
+        },
+    );
+    Ok(key as P)
+}
+
+#[derive(Default)]
+pub struct Context {
+    pub color: [u8; 4],
+    pub error: u32,
+    pub lost: bool,
+}
+struct Current {
+    display: usize,
+    context: Arc<Mutex<Context>>,
+    draw: Option<Arc<Mutex<Surface>>>,
+    read: Option<Arc<Mutex<Surface>>>,
+}
+thread_local! {
+    static CURRENT:RefCell<Option<Current>>=const{RefCell::new(None)};
+}
+fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
+    Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
+}
+pub fn unbind() {
+    CURRENT.with_borrow_mut(|b| *b = None);
+}
+pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
+    display(handle, |d| {
+        if ctx.is_null() {
+            if !draw.is_null() || !read.is_null() {
+                return Err(BAD_MATCH);
+            }
+            unbind();
+            return Ok(());
+        }
+        d.ready()?;
+        let c = d.contexts.get(&(ctx as usize)).ok_or(BAD_CONTEXT)?;
+        if draw.is_null() != read.is_null() {
+            return Err(BAD_MATCH);
+        }
+        CURRENT.with_borrow_mut(|prev| {
+            let old = prev.as_ref();
+            if busy(c, old.map(|b| &b.context)) {
+                return Err(BAD_ACCESS);
+            }
+            let bind = |p: P| -> Result<Option<Arc<Mutex<Surface>>>> {
+                if p.is_null() {
+                    return Ok(None);
+                }
+                let s = d.surfaces.get(&(p as usize)).ok_or(BAD_SURFACE)?;
+                if busy(s, old.and_then(|b| b.draw.as_ref()))
+                    && busy(s, old.and_then(|b| b.read.as_ref()))
+                {
+                    return Err(BAD_ACCESS);
+                }
+                Ok(Some(s.clone()))
+            };
+            let back = bind(draw)?;
+            // One surface bound twice is still owned by a single thread.
+            let front = if read == draw {
+                back.clone()
+            } else {
+                bind(read)?
+            };
+            *prev = Some(Current {
+                display: handle as usize,
+                context: c.clone(),
+                draw: back,
+                read: front,
+            });
+            Ok(())
+        })
+    })
+}
+
+pub fn swap(handle: P, s: P) -> Result<()> {
+    let surface = display(handle, |d| {
+        d.ready()?;
+        d.surfaces.get(&(s as usize)).cloned().ok_or(BAD_SURFACE)
+    })?;
+    let current = CURRENT.with_borrow(|c| {
+        c.as_ref().is_some_and(|c| {
+            c.display == handle as usize
+                && c.draw.as_ref().is_some_and(|d| Arc::ptr_eq(d, &surface))
+        })
+    });
+    if !current {
+        return Err(BAD_SURFACE);
+    }
+    lock(&surface).swap()
+}
+pub fn current<T>(
+    read: bool,
+    default: T,
+    f: impl FnOnce(&mut Context, Option<&Mutex<Surface>>) -> T,
+) -> T {
+    CURRENT.with_borrow(|b| {
+        let Some(c) = b.as_ref() else { return default };
+        let surface = if read { &c.read } else { &c.draw };
+        f(&mut lock(&c.context), surface.as_deref())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lifetime_and_rebinding() {
+        let a = Arc::new(0);
+        let b = a.clone();
+        assert!(busy(&a, None));
+        assert!(!busy(&a, Some(&b)));
+        drop(b);
+        assert!(!busy(&a, None));
+        let key = get_display(SURFACELESS, null_mut()).unwrap();
+        assert_eq!(get_display(SURFACELESS, null_mut()), Ok(key));
+        assert_eq!(
+            make_current(
+                key,
+                std::ptr::dangling_mut::<u8>().cast(),
+                null_mut(),
+                null_mut()
+            ),
+            Err(BAD_MATCH)
+        );
+        assert_eq!(
+            make_current(null_mut(), null_mut(), null_mut(), null_mut()),
+            Err(BAD_DISPLAY)
+        );
+        assert!(make_current(key, null_mut(), null_mut(), null_mut()).is_ok());
+    }
+}
