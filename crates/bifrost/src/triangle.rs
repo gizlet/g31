@@ -2,8 +2,16 @@
 //! input positions and color through attribute and push data, with reusable
 //! executable code. Each draw owns fresh tiler context, heap and writebacks.
 use crate::{
-    CLEAR_BYTES, Error, JobType, Samples, Tiler, double, encode_clear_rgba8, end, isa, single, word,
+    CLEAR_BYTES, ClearPass, Color, Error, JobType, Layout, Samples, Surface, Target, Tiler, double,
+    end, isa, single, word,
 };
+
+/// Order in the backing plane. Tile storage and shader results stay RGBA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOrder {
+    Rgba,
+    Bgra,
+}
 
 /// Geometry image layout. Vertex and tiler headers, then aligned descriptors
 /// and the per-draw input/output area. The trailing tiler allocation includes
@@ -90,6 +98,14 @@ impl Triangle {
     /// geometry completion point as input. Both chains retain their
     /// reachable descriptors, shader BO and the private HEAP | NOEXEC BO.
     pub fn encode(&self, a: Addresses, tiler_features: u64) -> Result<Jobs, Error> {
+        self.encode_with_order(a, tiler_features, StoreOrder::Rgba)
+    }
+    fn encode_with_order(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        order: StoreOrder,
+    ) -> Result<Jobs, Error> {
         let [w, h] = self.size;
         if self
             .points
@@ -99,7 +115,26 @@ impl Triangle {
         {
             return Err(Error::InvalidExtent);
         }
-        let mut fragment = encode_clear_rgba8(a.fragment, a.target, w, h, self.stride, self.clear)?;
+        let mut fragment = [0; CLEAR_BYTES];
+        let color = Target {
+            surface: Surface {
+                gpu: a.target,
+                bytes: u64::from(self.stride) * u64::from(h),
+                layout: Layout::Linear { pitch: self.stride },
+            },
+            clear: match order {
+                StoreOrder::Rgba => Color::Rgba8(self.clear),
+                StoreOrder::Bgra => Color::Bgra8(self.clear),
+            },
+            resolve: false,
+        };
+        ClearPass {
+            extent: self.size,
+            samples: Samples::One,
+            colors: &[color],
+            depth: None,
+        }
+        .encode(a.fragment, &mut fragment)?;
         validate(
             a,
             u64::from(self.stride) * u64::from(h),
@@ -226,6 +261,15 @@ impl Triangle {
         tiler_features: u64,
         stages: Stages<'a, '_>,
     ) -> Result<Jobs<&'a [u8]>, Error> {
+        self.encode_linked_with_order(a, tiler_features, stages, StoreOrder::Rgba)
+    }
+    pub fn encode_linked_with_order<'a>(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        stages: Stages<'a, '_>,
+        order: StoreOrder,
+    ) -> Result<Jobs<&'a [u8]>, Error> {
         let Stages {
             code,
             fragment_entry,
@@ -262,7 +306,7 @@ impl Triangle {
             mut geometry,
             fragment,
             ..
-        } = self.encode(a, tiler_features)?;
+        } = self.encode_with_order(a, tiler_features, order)?;
         let b = &mut geometry;
         let addr = |pos: usize| a.geometry + pos as u64;
         double(b, FS, a.code + fragment_entry as u64);

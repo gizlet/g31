@@ -7,6 +7,7 @@ use super::{
 };
 use g31_execution::{AddressSpace, Chain};
 use std::io;
+use triangle::StoreOrder;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BatchDraw<'a> {
@@ -20,6 +21,7 @@ struct Plan<'a> {
     code: Vec<u8>,
     offsets: Vec<u64>,
     output_bytes: u64,
+    order: StoreOrder,
 }
 
 struct Packet {
@@ -71,6 +73,7 @@ impl<'a> Plan<'a> {
             output_bytes,
             code,
             offsets,
+            order: StoreOrder::Rgba,
         })
     }
 
@@ -96,7 +99,7 @@ impl<'a> Plan<'a> {
                 .ok_or(invalid("job address overflow"))?;
             let instance = item
                 .triangle
-                .encode_linked(
+                .encode_linked_with_order(
                     Addresses {
                         code,
                         geometry,
@@ -110,6 +113,7 @@ impl<'a> Plan<'a> {
                         fragment_push: &push(ShaderStage::Fragment)?,
                         varying: item.program.varying().is_some(),
                     },
+                    self.order,
                 )
                 .map_err(io::Error::other)?;
             if i == 0 {
@@ -157,7 +161,20 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_batch(draws, dst, inputs).map(|s| s.finish)
+        self.submit_batch(draws, dst, inputs, StoreOrder::Rgba)
+            .map(|s| s.finish)
+    }
+
+    /// Use a little-endian AR24 or XR24 plane. Pass logical RGBA colors.
+    /// The render target swaps red and blue once during tile writeback.
+    pub fn draw_program_batch_bgra(
+        &self,
+        draws: &[BatchDraw<'_>],
+        dst: &Buffer,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.submit_batch(draws, dst, inputs, StoreOrder::Bgra)
+            .map(|s| s.finish)
     }
 
     fn submit_batch(
@@ -165,8 +182,10 @@ impl Device {
         draws: &[BatchDraw<'_>],
         dst: &Buffer,
         inputs: &[&Fence],
+        order: StoreOrder,
     ) -> io::Result<super::Submitted> {
-        let plan = Plan::new(draws)?;
+        let mut plan = Plan::new(draws)?;
+        plan.order = order;
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < plan.output_bytes {
             return Err(invalid("invalid triangle destination"));
         }
@@ -237,39 +256,41 @@ impl Device {
         let dst = self.allocate(64 * 64 * 4 + 64, MemoryKind::Data)?;
         let mut pixels = [0u8; 64 * 64 * 4 + 64];
         let mut shared = 0;
-        for reverse in [false, true] {
-            let draws = if reverse { [green, red] } else { [red, green] };
-            pixels.fill(0x73);
-            dst.write(0, &pixels)?;
-            let batch = self.submit_batch(&draws, &dst, &[])?;
-            batch.finish.wait(timeout.saturating_sub(start.elapsed()))?;
-            super::probe::completed(&batch.fragment)?;
-            let mut headers = [0u8; 32];
-            for i in 0..2 {
-                for job in [0, triangle::TILER_JOB] {
-                    batch
-                        .geometry
-                        .read((i * GEOMETRY_BYTES + job) as u64, &mut headers)?;
-                    if g31_bifrost::JobHeader::decode(&headers)
-                        .map_err(io::Error::other)?
-                        .exception_status
-                        != 1
-                    {
-                        return Err(invalid("overlapping triangle job failed"));
+        for order in [StoreOrder::Rgba, StoreOrder::Bgra] {
+            for reverse in [false, true] {
+                let draws = if reverse { [green, red] } else { [red, green] };
+                pixels.fill(0x73);
+                dst.write(0, &pixels)?;
+                let batch = self.submit_batch(&draws, &dst, &[], order)?;
+                batch.finish.wait(timeout.saturating_sub(start.elapsed()))?;
+                super::probe::completed(&batch.fragment)?;
+                let mut headers = [0u8; 32];
+                for i in 0..2 {
+                    for job in [0, triangle::TILER_JOB] {
+                        batch
+                            .geometry
+                            .read((i * GEOMETRY_BYTES + job) as u64, &mut headers)?;
+                        if g31_bifrost::JobHeader::decode(&headers)
+                            .map_err(io::Error::other)?
+                            .exception_status
+                            != 1
+                        {
+                            return Err(invalid("overlapping triangle job failed"));
+                        }
                     }
                 }
+                dst.read(0, &mut pixels)?;
+                if pixels[64 * 64 * 4..] != [0x73; 64] {
+                    return Err(invalid("batch readback overrun"));
+                }
+                shared = check_overlap(&pixels[..64 * 64 * 4], reverse, order)?;
             }
-            dst.read(0, &mut pixels)?;
-            if pixels[64 * 64 * 4..] != [0x73; 64] {
-                return Err(invalid("batch readback overrun"));
-            }
-            shared = check_overlap(&pixels[..64 * 64 * 4], reverse)?;
         }
         Ok(shared)
     }
 }
 
-fn check_overlap(bytes: &[u8], reverse: bool) -> io::Result<u32> {
+fn check_overlap(bytes: &[u8], reverse: bool, order: StoreOrder) -> io::Result<u32> {
     if bytes.len() != 64 * 64 * 4 {
         return Err(invalid("wrong overlap image size"));
     }
@@ -281,13 +302,16 @@ fn check_overlap(bytes: &[u8], reverse: bool) -> io::Result<u32> {
         let red = x >= 8 && y >= 8 && 2 * (2 * x + 1) + 3 * (2 * y + 1) < 272;
         let green = x < 56 && y >= 24 && 2 * (111 - 2 * x) + 3 * (2 * y - 47) < 192;
         count[usize::from(red) + 2 * usize::from(green)] += 1;
-        let expected = if red && (!green || reverse) {
+        let mut expected = if red && (!green || reverse) {
             [255, 0, 0, 255]
         } else if green {
             [0, 255, 0, 255]
         } else {
             super::INPUT.clear
         };
+        if order == StoreOrder::Bgra {
+            expected.swap(0, 2);
+        }
         if *pixel != expected {
             return Err(io::Error::other(format!(
                 "ordered draw pixel ({x},{y}) got {pixel:?}, expected {expected:?}"
@@ -357,11 +381,54 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(check_overlap(image.as_flattened(), reverse).unwrap(), 96);
-            assert!(check_overlap(image.as_flattened(), !reverse).is_err());
+            assert_eq!(
+                check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).unwrap(),
+                96
+            );
+            assert!(check_overlap(image.as_flattened(), !reverse, StoreOrder::Rgba).is_err());
+            assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Bgra).is_err());
+            let mut bgra = image;
+            for p in &mut bgra {
+                p.swap(0, 2);
+            }
+            assert_eq!(
+                check_overlap(bgra.as_flattened(), reverse, StoreOrder::Bgra).unwrap(),
+                96
+            );
+            bgra[0].swap(0, 2);
+            assert!(check_overlap(bgra.as_flattened(), reverse, StoreOrder::Bgra).is_err());
             image[9 * 64 + 9] = INPUT.clear;
-            assert!(check_overlap(image.as_flattened(), reverse).is_err());
+            assert!(check_overlap(image.as_flattened(), reverse, StoreOrder::Rgba).is_err());
         }
+    }
+
+    #[test]
+    fn bgra_changes_only_writeback_for_both_clears_and_fragment_results() {
+        let program = gradient().unwrap();
+        let draws = [BatchDraw {
+            program: &program,
+            uniforms: &[1.; 6],
+            triangle: INPUT,
+        }];
+        let mut plan = Plan::new(&draws).unwrap();
+        let rgba = plan.encode(BASE, 0x809).unwrap();
+        plan.order = StoreOrder::Bgra;
+        let bgra = plan.encode(BASE, 0x809).unwrap();
+        assert_eq!(rgba.draws, bgra.draws);
+        for pass in [&rgba, &bgra] {
+            assert_eq!(pass.fragment[240..244], INPUT.clear);
+        }
+        let write = |packet: &Packet, logical: [u8; 4]| {
+            let swizzle = u16::from_le_bytes(packet.fragment[198..200].try_into().unwrap());
+            std::array::from_fn::<_, 4, _>(|i| logical[usize::from((swizzle >> (3 * i)) & 7)])
+        };
+        assert_eq!(write(&rgba, INPUT.clear), [9, 19, 27, 255]);
+        assert_eq!(write(&bgra, INPUT.clear), [27, 19, 9, 255]);
+        assert_eq!(write(&rgba, [197, 81, 36, 107]), [197, 81, 36, 107]);
+        assert_eq!(write(&bgra, [197, 81, 36, 107]), [36, 81, 197, 107]);
+        let mut restored = bgra.fragment;
+        restored[198..200].copy_from_slice(&rgba.fragment[198..200]);
+        assert_eq!(restored, rgba.fragment);
     }
 
     #[test]
