@@ -245,6 +245,64 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Compute subgroups
+
+The diagnostic G31 device reports a fixed subgroup size of four for
+compute and exposes BASIC operations on that stage. Its Vulkan 1.1
+properties match the standalone subgroup properties. Its Vulkan 1.3
+properties match the standalone size control properties. With a maximum
+of 64 X invocations, a workgroup can contain up to 16 subgroups.
+These limits are specific to this diagnostic device. The
+[Arm G31 counter guide](https://arm-software.github.io/libGPUCounters/mali-g31_counter_reference.html)
+describes a four-thread hardware warp. Other Bifrost GPUs may differ.
+
+The [stage checks](../crates/vulkan/src/device/subgroup.rs) apply on
+every creation, including reuse of previously compiled code. The fixed
+width means these options never select a different executable.
+
+| Stage option | Enablement and checks |
+| --- | --- |
+| No size option | BASIC compute instructions do not require either optional device switch. A partial last subgroup is legal. |
+| Required size | Enable `subgroupSizeControl`. Only the compute stage and size 4 are accepted. Reject duplicate requests and combinations with varying size. |
+| Varying subgroup size | Enable `subgroupSizeControl`. The minimum and maximum remain 4. |
+| Full subgroups | Enable `computeFullSubgroups` independently. Require a compute stage and a multiple of four X invocations after specialization. |
+
+See the [pipeline stage rules](https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineShaderStageCreateInfo.html)
+and the [full subgroup rules](https://docs.vulkan.org/spec/latest/chapters/shaders.html#shaders-full-subgroups).
+The driver checks the final grid for ordinary compute, physical pointers,
+release and acquire programs and the new subgroup programs. It honors
+`LocalSizeId` with `maintenance4` and specialized `WorkgroupSize` in the
+[legacy subgroup fixture](../crates/compiler/tests/shaders/README.md#compute-subgroups).
+
+The [compiler](../crates/compiler/src/subgroup.rs) accepts a straight-line
+program writing size, count, workgroup-relative subgroup ID, hardware lane
+and election to one storage record per invocation. The 32-byte stride
+includes three untouched words. A restricted set of subgroup barriers is
+accepted only for ordered, disjoint writes with no external load or branch.
+The Vulkan memory model variant requires its own feature. The
+[JS1 program](../crates/bifrost/src/subgroup.rs) uses local and global X
+preloads, the hardware lane ID and a four-lane active mask. Bit reversal
+and leading-zero count select the lowest active lane. Submission uses
+the negotiated `G31_COMPUTE_SUBGROUP` tail of the core ABI. The first
+152 bytes of the table remain unchanged.
+
+The [shared workload](../crates/vulkan/src/device/tests/subgroups.rs)
+specializes every X size from 1 to 64. It replays indirect commands with
+zero, partial and full dispatch counts. The loader verifies the ABI calls.
+An independent negative test on the recorder expands an indirect dispatch
+from three to four groups with space for only three in its descriptor.
+The backing allocation is large enough for four. No fourth-group write
+may reach submission. The [readback checks](../crates/vulkan/src/device/tests/subgroups/output.rs)
+track unique lanes, the elected lane and all padding without assuming
+that the local X order is the physical lane order. The reference probe
+starts Lavapipe separately at 128 and 256 vector bits and checks that
+the observed subgroup sizes are four and eight respectively.
+
+Hardware scheduling of short workgroups, active masks, cache effects,
+and actual GPU results still require board verification. General subgroup
+programs, broadcast, voting, ballot, shuffle, extended operand types and
+divergent control flow remain outside this diagnostic profile.
+
 ## Vulkan memory model
 
 The diagnostic device reports `vulkanMemoryModel` and
@@ -420,7 +478,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`

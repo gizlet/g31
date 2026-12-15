@@ -36,6 +36,17 @@ pub fn reference() -> Result<()> {
         manifest.is_file() && fs::read_to_string(&manifest)?.contains("libvulkan_lvp.so"),
         "expected a Lavapipe manifest"
     );
+    // Run in separate processes so LLVM's native vector width is fixed
+    // before the first device is created. Check the observed width too.
+    for (bits, width) in [("128", 4), ("256", 8)] {
+        let subgroups = fixture_with_env(
+            "device::tests::subgroups::reference::software_subgroup_reference",
+            false,
+            Some(&manifest),
+            &[("LP_NATIVE_VECTOR_WIDTH", bits)],
+        )?;
+        subgroup_workload(&subgroups, true, width)?;
+    }
     let visibility = fixture(
         "device::tests::visibility::software_visibility_reference",
         false,
@@ -175,8 +186,17 @@ pub fn reference() -> Result<()> {
 // These Linux tests need their own loader or window server. Select named
 // tests explicitly: running all ignored tests would include real GPU work.
 fn fixture(test: &str, xvfb: bool, reference: Option<&Path>) -> Result<String> {
+    fixture_with_env(test, xvfb, reference, &[])
+}
+
+fn fixture_with_env(
+    test: &str,
+    xvfb: bool,
+    reference: Option<&Path>,
+    env: &[(&str, &str)],
+) -> Result<String> {
     let mut cmd = Command::new("timeout");
-    cmd.arg("120");
+    cmd.envs(env.iter().copied()).arg("120");
     if xvfb {
         cmd.args([
             "xvfb-run",
@@ -303,6 +323,35 @@ fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     Ok(())
 }
 
+fn subgroup_workload(log: &str, reference: bool, width: u32) -> Result<()> {
+    // Six fixed inputs, four additional specializations and X=1..64.
+    // For both features, add the Vulkan memory model input in all six
+    // pipeline configurations. The number of legal full grids varies.
+    let aligned = match width {
+        4 => 23,
+        8 if reference => 14,
+        _ => anyhow::bail!("unexpected subgroup size {width}"),
+    };
+    for (control, full, count) in [
+        (false, false, 74),
+        (false, true, 74 + aligned),
+        (true, false, 222),
+        (true, true, 222 + 3 * aligned + 6),
+    ] {
+        let mode = format!("width={width} cases={count} control={control} full={full}");
+        let verified = if reference {
+            let suffix = format!(", {mode} subgroup IDs, lanes, elections and guards verified");
+            log.lines()
+                .any(|s| s.starts_with("software ") && s.ends_with(&suffix))
+        } else {
+            let marker = format!("loader {mode} subgroup dispatch and specialization verified");
+            log.lines().any(|s| s == marker)
+        };
+        ensure!(verified, "missing subgroup result for {mode}");
+    }
+    Ok(())
+}
+
 fn visibility_workload(log: &str, reference: bool) -> Result<()> {
     let source = if reference { "software" } else { "loader" };
     let marker = format!("{source} Vulkan memory model and physical pointers verified");
@@ -333,6 +382,7 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    subgroup_workload(&proof, false, 4)?;
     visibility_workload(&proof, false)?;
     promoted_workload(&proof, "loader")?;
     for mode in UNIFORM_MODES {
@@ -353,6 +403,7 @@ pub fn vk_commands() -> Result<()> {
     )?;
     ensure!(cache.contains("cross-process cache, application isolation, revision, corruption and memory fallback verified"),"missing pipeline cache recovery checks");
     for signal in [
+        "loader subgroup indirect replay 3 -> 4 reread the command and rejected the short range before submit",
         "loader address closure verified for 2 direct, 3 publish and 4 indirect allocations",
         "loader indirect dispatch, disjoint suballocations and surviving alias verified",
         "loader dynamic=false, sampled views, transfers and blits verified for 54 formats",
@@ -488,6 +539,24 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subgroup_evidence_requires_the_observed_width_and_all_independent_modes() {
+        for (width, counts) in [(4, [74, 97, 222, 297]), (8, [74, 88, 222, 270])] {
+            let lines=counts.into_iter().enumerate().map(|(index,count)|format!(
+                "software llvmpipe, width={width} cases={count} control={} full={} subgroup IDs, lanes, elections and guards verified",
+                index>=2,index%2==1
+            )).collect::<Vec<_>>();
+            let log = lines.join("\n");
+            subgroup_workload(&log, true, width).unwrap();
+            assert!(subgroup_workload(&log, true, 12 - width).is_err());
+            assert!(subgroup_workload(&log, false, width).is_err());
+            for line in lines {
+                assert!(subgroup_workload(&log.replace(&line, ""), true, width).is_err());
+            }
+            assert!(subgroup_workload(&log.replace("cases=74", "cases=73"), true, width).is_err());
+        }
+    }
+
     #[test]
     fn each_memory_model_mode_and_physical_pointer_probe_must_finish() {
         for reference in [true, false] {

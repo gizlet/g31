@@ -90,6 +90,9 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+The [compute subgroup tests](docs/vulkan.md#compute-subgroups) exercise
+all 64 supported X sizes, independent size-control and full-subgroup
+features, and election readback using two software subgroup widths.
 The [memory model tests](docs/vulkan.md#vulkan-memory-model) check release
 and acquire across dispatches at queue family and device scope, with
 legacy barriers and synchronization2.
