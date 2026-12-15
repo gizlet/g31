@@ -102,3 +102,25 @@ component loads and fused arithmetic. The standalone assembly fixture
 declares BuiltIn Position without a block. Host tests decode the emitted
 instructions with positive viewport height. Vulkan depth is Z/W and
 the shader preserves Y. The tests check numeric stage values only.
+
+## Indexed GLSL ES compute
+
+These std430 shaders store exactly one 32-bit word at each global X
+invocation. `indexed-es.comp` needs five uniform words, including gaps
+before factor (location 1) and bias (location 4). `indexed-local-es.comp`
+uses a seven-lane workgroup, an index alias and wrapping arithmetic.
+`indexed-fma-es.comp` exercises ES 3.20 fused float arithmetic, an automatic
+uniform location and an array store whose value is independent of X.
+
+The host tests interpret the actual Bifrost clauses for each invocation.
+To validate the input language separately, use glslang and SPIRV-Tools.
+The generated OpenGL SPIR-V files are transient reference output.
+
+```console
+glslang -g0 -G --auto-map-locations -o indexed-es.spv indexed-es.comp
+glslang -g0 -G --auto-map-locations -o indexed-local-es.spv indexed-local-es.comp
+glslang -g0 -G --auto-map-locations -o indexed-fma-es.spv indexed-fma-es.comp
+spirv-val --target-env opengl4.5 indexed-es.spv
+spirv-val --target-env opengl4.5 indexed-local-es.spv
+spirv-val --target-env opengl4.5 indexed-fma-es.spv
+```

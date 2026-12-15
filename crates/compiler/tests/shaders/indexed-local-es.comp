@@ -1,0 +1,10 @@
+#version 310 es
+layout(local_size_x = 7) in;
+layout(std430, binding = 0) buffer Tiles {
+    highp uint cells[];
+};
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint offset = index * 7u;
+    cells[index] = offset - 2u;
+}

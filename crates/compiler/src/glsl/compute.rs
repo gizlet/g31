@@ -1,0 +1,406 @@
+//! One std430 scalar store or a one-dimensional runtime-array store.
+//! The array subscript must resolve to the invocation ID itself. This
+//! gives the submitter one precise output span for the entire dispatch.
+use super::*;
+use crate::{compile, compile_indexed};
+
+const SLOTS: usize = g31_bifrost::isa::MAX_INPUT_WORDS as usize;
+
+struct Declaration<'a> {
+    node: usize,
+    name: &'a str,
+    ty: Type,
+    location: Option<u8>,
+}
+
+struct Storage<'a> {
+    binding: u32,
+    block: &'a str,
+    member: &'a str,
+    instance: Option<&'a str>,
+    indexed: bool,
+    ty: Type,
+}
+
+impl Storage<'_> {
+    fn exposed(&self) -> &str {
+        self.instance.unwrap_or(self.member)
+    }
+}
+
+struct Interface<'a> {
+    declarations: Vec<Declaration<'a>>,
+    occupied: u64,
+    storage: Storage<'a>,
+    local_size: [u32; 3],
+}
+
+impl<'a> Parser<'a> {
+    fn workgroup(&mut self) -> Result<[u32; 3]> {
+        let line = self.current().line;
+        let mut dimensions = [None; 3];
+        loop {
+            let key = self.take()?;
+            let axis = match key.text {
+                "local_size_x" => 0,
+                "local_size_y" => 1,
+                "local_size_z" => 2,
+                _ => return Err(error(key.line, "unsupported workgroup qualifier")),
+            };
+            self.expect("=")?;
+            let size = self.decimal()?;
+            if dimensions[axis].replace(size).is_some() {
+                return Err(error(key.line, "duplicate local size axis"));
+            }
+            if !(1..=64).contains(&size) || (axis != 0 && size != 1) {
+                return Err(error(
+                    key.line,
+                    "expected a one-dimensional local size of 1 to 64",
+                ));
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        self.expect("in")?;
+        self.expect(";")?;
+        Ok([
+            dimensions[0].ok_or(error(line, "missing local_size_x"))?,
+            1,
+            1,
+        ])
+    }
+
+    fn storage(&mut self) -> Result<Storage<'a>> {
+        let mut std430 = false;
+        let mut binding = None;
+        loop {
+            let key = self.take()?;
+            match key.text {
+                "std430" if !std430 => std430 = true,
+                "binding" if binding.is_none() => {
+                    self.expect("=")?;
+                    binding = Some(self.decimal()?);
+                }
+                _ => {
+                    return Err(error(
+                        key.line,
+                        "unsupported or duplicate storage qualifier",
+                    ));
+                }
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        if !std430 {
+            return Err(error(self.current().line, "expected std430 storage"));
+        }
+        self.expect(")")?;
+        // Both a writeonly block and an ordinary read/write block are
+        // legal. Neither the member nor the instance is an expression input.
+        self.eat("writeonly");
+        self.expect("buffer")?;
+        let block = self.name()?;
+        self.expect("{")?;
+        let ty = self.ty()?;
+        let member = self.name()?;
+        let indexed = self.eat("[");
+        if indexed && !self.eat("]") {
+            return Err(error(
+                self.current().line,
+                "expected an unsized storage array",
+            ));
+        }
+        self.expect(";")?;
+        self.expect("}")?;
+        let instance = if self.eat(";") {
+            None
+        } else {
+            let name = self.name()?;
+            self.expect(";")?;
+            Some(name)
+        };
+        Ok(Storage {
+            binding: binding.unwrap_or(0),
+            block,
+            member,
+            instance,
+            indexed,
+            ty,
+        })
+    }
+
+    fn interface(&mut self) -> Result<Interface<'a>> {
+        let mut declarations = reserve(SLOTS).map_err(|_| error(1, "uniform allocation failed"))?;
+        let mut occupied = 0u64;
+        let mut storage = None;
+        let mut local = None;
+        while self.current().text != "void" {
+            let line = self.current().line;
+            if self.eat("precision") {
+                self.expect("highp")?;
+                if !self.eat("int") && !self.eat("float") {
+                    return Err(error(line, "expected an int or float default precision"));
+                }
+                self.expect(";")?;
+                continue;
+            }
+            let mut location = None;
+            if self.eat("layout") {
+                self.expect("(")?;
+                match self.current().text {
+                    "local_size_x" | "local_size_y" | "local_size_z" => {
+                        if local.is_some() {
+                            return Err(error(line, "duplicate workgroup declaration"));
+                        }
+                        local = Some(self.workgroup()?);
+                        continue;
+                    }
+                    "std430" | "binding" => {
+                        if storage.is_some() {
+                            return Err(error(line, "only one storage block is supported"));
+                        }
+                        storage = Some(self.storage()?);
+                        continue;
+                    }
+                    "location" => {
+                        self.take()?;
+                        self.expect("=")?;
+                        let loc = self.decimal()?;
+                        if loc as usize >= SLOTS || occupied & (1u64 << loc) != 0 {
+                            return Err(error(line, "duplicate or unsupported location"));
+                        }
+                        occupied |= 1u64 << loc;
+                        location = Some(loc as u8);
+                        self.expect(")")?;
+                    }
+                    _ => return Err(error(line, "unexpected compute layout")),
+                }
+            }
+            self.expect("uniform")?;
+            if declarations.len() == SLOTS {
+                return Err(error(line, "uniform limit"));
+            }
+            let ty = self.ty()?;
+            let name = self.name()?;
+            self.expect(";")?;
+            // A temporary input index is replaced after all explicit
+            // locations and live expression dependencies have been seen.
+            let node = self.push(Expr::Input(ty, declarations.len() as u8), line)?;
+            self.define(name, node, line)?;
+            declarations.push(Declaration {
+                node,
+                name,
+                ty,
+                location,
+            });
+        }
+        let line = self.current().line;
+        let storage = storage.ok_or(error(line, "missing std430 output block"))?;
+        let local_size = local.ok_or(error(line, "missing workgroup size"))?;
+        if !storage.indexed && local_size[0] != 1 {
+            return Err(error(line, "scalar output requires one invocation"));
+        }
+        if storage.block == storage.exposed()
+            || declarations
+                .iter()
+                .any(|d| d.name == storage.exposed() || d.name == storage.block)
+        {
+            return Err(error(line, "conflicting storage declaration"));
+        }
+        Ok(Interface {
+            declarations,
+            occupied,
+            storage,
+            local_size,
+        })
+    }
+
+    fn assign(&mut self, interface: &Interface<'a>, root: usize) -> Result<Vec<Uniform<'a>>> {
+        let mut live = [false; MAX_NODES];
+        live[root] = true;
+        for (i, e) in self.nodes.iter().enumerate().rev() {
+            if live[i] {
+                for child in e.sources() {
+                    live[child] = true;
+                }
+            }
+        }
+        let mut used = interface.occupied;
+        let mut uniforms =
+            reserve(interface.declarations.len()).map_err(|_| error(1, "out of memory"))?;
+        // Reserve every explicit slot first. Live implicit declarations
+        // precede unused ones, so dead names do not increase input_words.
+        // Even dead nodes need unique, typed slots during SSA validation.
+        for active in [true, false] {
+            for d in interface
+                .declarations
+                .iter()
+                .filter(|d| live[d.node] == active)
+            {
+                let location = if let Some(n) = d.location {
+                    n
+                } else {
+                    let n = used.trailing_ones();
+                    if n as usize >= SLOTS {
+                        return Err(error(self.lines[d.node], "uniform limit"));
+                    }
+                    used |= 1u64 << n;
+                    n as u8
+                };
+                self.nodes[d.node] = Expr::Input(d.ty, location);
+                if active {
+                    uniforms.push(Uniform {
+                        name: d.name,
+                        location,
+                        ty: d.ty,
+                    });
+                }
+            }
+        }
+        Ok(uniforms)
+    }
+
+    fn body(&mut self, output: &Storage<'a>) -> Result<(usize, usize)> {
+        self.expect("void")?;
+        self.expect("main")?;
+        self.expect("(")?;
+        self.eat("void");
+        self.expect(")")?;
+        self.expect("{")?;
+        while matches!(
+            self.current().text,
+            "highp" | "mediump" | "lowp" | "uint" | "float" | "int"
+        ) {
+            let line = self.current().line;
+            let ty = self.ty()?;
+            let name = self.name()?;
+            if name == output.exposed() || name == output.block {
+                return Err(error(line, "storage shadowing unsupported"));
+            }
+            self.expect("=")?;
+            let index = self.expr(0, 0)?;
+            self.expect(";")?;
+            if self.nodes[index].ty() != ty {
+                return Err(error(line, "initializer type mismatch"));
+            }
+            if self.names.len() >= MAX_NODES {
+                return Err(error(line, "local name limit"));
+            }
+            self.define(name, index, line)?;
+        }
+        let target = self.take()?;
+        if target.text != output.exposed() {
+            return Err(error(target.line, "unknown storage output"));
+        }
+        if output.instance.is_some() {
+            self.expect(".")?;
+            if self.take()?.text != output.member {
+                return Err(error(target.line, "unknown storage output"));
+            }
+        }
+        if output.indexed {
+            self.expect("[")?;
+            let line = self.current().line;
+            let index = self.expr(0, 0)?;
+            if self.nodes[index] != Expr::GlobalInvocationX {
+                return Err(error(
+                    line,
+                    "expected gl_GlobalInvocationID.x as the exact output index",
+                ));
+            }
+            self.expect("]")?;
+        }
+        self.expect("=")?;
+        let root = self.expr(0, 0)?;
+        self.expect(";")?;
+        self.expect("}")?;
+        if !self.current().text.is_empty() {
+            return Err(error(self.current().line, "extra tokens after main"));
+        }
+        if self.nodes[root].ty() != output.ty {
+            return Err(error(target.line, "storage output type mismatch"));
+        }
+        if !output.indexed
+            && let Some(i) = self
+                .nodes
+                .iter()
+                .position(|e| *e == Expr::GlobalInvocationX)
+        {
+            return Err(error(
+                self.lines[i],
+                "invocation ID requires indexed output",
+            ));
+        }
+        Ok((root, target.line))
+    }
+
+    fn parse(mut self) -> Result<Module<'a>> {
+        let line = self.current().line;
+        self.expect("#")?;
+        self.expect("version")?;
+        let version = self.decimal()?;
+        if !matches!(version, 310 | 320) {
+            return Err(error(line, "unsupported ES compute version"));
+        }
+        self.version = version as u16;
+        self.expect("es")?;
+        if self.tokens[self.at - 1].line != line || self.current().line == line {
+            return Err(error(line, "malformed version directive"));
+        }
+        let interface = self.interface()?;
+        let (root, line) = self.body(&interface.storage)?;
+        let uniforms = self.assign(&interface, root)?;
+        let block = interface.storage;
+        let lower = if block.indexed {
+            compile_indexed
+        } else {
+            compile
+        };
+        let kernel = lower(&self.nodes, root).map_err(|e| {
+            let line = match e {
+                Error::TypeMismatch { node } | Error::RegisterPressure { node } => {
+                    self.lines.get(node).copied().unwrap_or(line)
+                }
+                _ => line,
+            };
+            Diagnostic {
+                line,
+                reason: "compute lowering failed",
+                lowering: Some(e),
+            }
+        })?;
+        Ok(Module {
+            kernel,
+            version: self.version,
+            uniforms,
+            binding: block.binding,
+            block: block.block,
+            member: block.member,
+            instance: block.instance,
+            local_size: interface.local_size,
+            indexed: block.indexed,
+            member_type: block.ty,
+        })
+    }
+}
+
+/// Compile a highp ES compute shader with a single std430 destination.
+/// Dispatch scalar kernels exactly once. For indexed kernels, pass the
+/// reflected X size to job_1d and bind at least 4 bytes per invocation.
+pub fn compile_compute(source: &str) -> Result<Module<'_>> {
+    let tokens = lex(source)?;
+    let budget = tokens.len().min(MAX_NODES);
+    let alloc = |_| error(1, "out of memory");
+    Parser {
+        tokens,
+        at: 0,
+        version: 0,
+        nodes: reserve(budget).map_err(alloc)?,
+        names: reserve(budget).map_err(alloc)?,
+        lines: reserve(budget).map_err(alloc)?,
+    }
+    .parse()
+}

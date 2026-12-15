@@ -1,9 +1,9 @@
-//! GLSL ES 3.10 / 3.20 highp scalar compute frontend. The accepted subset
-//! has explicit uniform locations, one std430 scalar output and one local
-//! invocation. Reject unsupported syntax rather than dropping qualifiers.
-use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, reserve};
+//! Shared GLSL lexer and GLSL ES 3.10 / 3.20 compute expressions.
+use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, reserve};
 use std::fmt;
 
+mod compute;
+pub use compute::compile_compute;
 pub mod graphics;
 
 const MAX_SOURCE: usize = 128 * 1024;
@@ -49,10 +49,18 @@ pub struct Uniform<'a> {
 pub struct Module<'a> {
     pub kernel: ScalarKernel,
     pub version: u16,
+    /// Only uniforms reachable from the stored expression, in declaration
+    /// order. Locations index kernel input words and may contain holes.
     pub uniforms: Vec<Uniform<'a>>,
     pub binding: u32,
     pub block: &'a str,
     pub member: &'a str,
+    /// Without an instance, the member is directly accessible by name.
+    pub instance: Option<&'a str>,
+    pub local_size: [u32; 3],
+    /// True only for a runtime array indexed by gl_GlobalInvocationID.x.
+    pub indexed: bool,
+    pub member_type: Type,
 }
 
 #[derive(Clone, Copy)]
@@ -233,17 +241,19 @@ impl<'a> Parser<'a> {
             .map_err(|_| error(t.line, "expected unsigned decimal"))
     }
     fn ty(&mut self) -> Result<Type> {
-        self.expect("highp")?;
+        // Compute stages default to highp int (including uint) and float.
+        self.eat("highp");
         let t = self.take()?;
         match t.text {
             "uint" => Ok(Type::U32),
             "float" => Ok(Type::F32),
+            "mediump" | "lowp" => Err(error(t.line, "only highp compute values are supported")),
             _ => Err(error(t.line, "expected float or uint")),
         }
     }
-    fn define(&mut self, name: &'a str, index: usize) -> Result<()> {
+    fn define(&mut self, name: &'a str, index: usize, line: usize) -> Result<()> {
         if self.names.iter().any(|&(s, _)| s == name) {
-            return Err(error(self.current().line, "duplicate identifier"));
+            return Err(error(line, "duplicate identifier"));
         }
         self.names.push((name, index));
         Ok(())
@@ -266,6 +276,11 @@ impl<'a> Parser<'a> {
             let n = self.expr(0, depth + 1)?;
             self.expect(")")?;
             n
+        } else if self.eat("gl_GlobalInvocationID") {
+            if !self.eat(".") || !self.eat("x") {
+                return Err(error(t.line, "only gl_GlobalInvocationID.x is supported"));
+            }
+            self.push(GlobalInvocationX, t.line)?
         } else if self.eat("fma") {
             if self.version < 320 {
                 return Err(error(t.line, "fma requires ES 3.20"));
@@ -277,6 +292,12 @@ impl<'a> Parser<'a> {
             self.expect(",")?;
             let z = self.expr(0, depth + 1)?;
             self.expect(")")?;
+            if [x, y, z]
+                .into_iter()
+                .any(|i| self.nodes[i].ty() != Type::F32)
+            {
+                return Err(error(t.line, "fma expects three float operands"));
+            }
             self.push(Fma(x, y, z), t.line)?
         } else if t.text.as_bytes().first().is_some_and(u8::is_ascii_digit) || t.text == "-" {
             let negative = self.eat("-");
@@ -335,157 +356,4 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-
-    fn parse(mut self) -> Result<Module<'a>> {
-        let line = self.current().line;
-        self.expect("#")?;
-        self.expect("version")?;
-        let version = self.decimal()?;
-        if !matches!(version, 310 | 320) {
-            return Err(error(line, "unsupported ES compute version"));
-        }
-        self.version = version as u16;
-        self.expect("es")?;
-        if self.tokens[self.at - 1].line != line || self.current().line == line {
-            return Err(error(line, "malformed version directive"));
-        }
-        self.expect("layout")?;
-        self.expect("(")?;
-        self.expect("local_size_x")?;
-        self.expect("=")?;
-        self.expect("1")?;
-        for axis in ["local_size_y", "local_size_z"] {
-            if self.eat(",") {
-                self.expect(axis)?;
-                self.expect("=")?;
-                self.expect("1")?;
-            }
-        }
-        self.expect(")")?;
-        self.expect("in")?;
-        self.expect(";")?;
-        let mut uniforms: Vec<Uniform<'a>> =
-            reserve(62).map_err(|_| error(line, "uniform allocation failed"))?;
-        loop {
-            self.expect("layout")?;
-            self.expect("(")?;
-            if !self.eat("location") {
-                break;
-            }
-            let t = self.current();
-            self.expect("=")?;
-            let loc = self.decimal()?;
-            if loc >= 62 || uniforms.iter().any(|u| u32::from(u.location) == loc) {
-                return Err(error(t.line, "duplicate or unsupported location"));
-            }
-            self.expect(")")?;
-            self.expect("uniform")?;
-            let ty = self.ty()?;
-            let name = self.name()?;
-            self.expect(";")?;
-            let location = loc as u8;
-            let index = self.push(Expr::Input(ty, location), t.line)?;
-            self.define(name, index)?;
-            uniforms.push(Uniform { name, location, ty });
-        }
-        let first_std = self.eat("std430");
-        if first_std {
-            self.expect(",")?;
-        }
-        self.expect("binding")?;
-        self.expect("=")?;
-        let binding = self.decimal()?;
-        if !first_std {
-            self.expect(",")?;
-            self.expect("std430")?;
-        }
-        self.expect(")")?;
-        self.expect("writeonly")?;
-        self.expect("buffer")?;
-        let block = self.name()?;
-        self.expect("{")?;
-        let expected = self.ty()?;
-        let member = self.name()?;
-        self.expect(";")?;
-        self.expect("}")?;
-        let instance = self.name()?;
-        if self.names.iter().any(|&(s, _)| s == instance) {
-            return Err(error(self.current().line, "duplicate block instance"));
-        }
-        self.expect(";")?;
-        self.expect("void")?;
-        self.expect("main")?;
-        self.expect("(")?;
-        self.expect(")")?;
-        self.expect("{")?;
-        while self.current().text == "highp" {
-            let line = self.current().line;
-            let ty = self.ty()?;
-            let name = self.name()?;
-            if name == instance {
-                return Err(error(line, "block instance shadowing unsupported"));
-            }
-            self.expect("=")?;
-            let value = self.expr(0, 0)?;
-            self.expect(";")?;
-            if self.nodes[value].ty() != ty {
-                return Err(error(line, "initializer type mismatch"));
-            }
-            if self.names.len() >= MAX_NODES {
-                return Err(error(line, "local name limit"));
-            }
-            self.define(name, value)?;
-        }
-        let output = self.take()?;
-        self.expect(".")?;
-        if output.text != instance || self.take()?.text != member {
-            return Err(error(output.line, "unknown storage output"));
-        }
-        self.expect("=")?;
-        let root = self.expr(0, 0)?;
-        self.expect(";")?;
-        self.expect("}")?;
-        if !self.current().text.is_empty() {
-            return Err(error(self.current().line, "extra tokens after main"));
-        }
-        if self.nodes[root].ty() != expected {
-            return Err(error(output.line, "storage output type mismatch"));
-        }
-        let kernel = compile(&self.nodes, root).map_err(|e| {
-            let line = match e {
-                Error::TypeMismatch { node } | Error::RegisterPressure { node } => self.lines[node],
-                _ => output.line,
-            };
-            Diagnostic {
-                line,
-                reason: "compute lowering failed",
-                lowering: Some(e),
-            }
-        })?;
-        Ok(Module {
-            kernel,
-            version: self.version,
-            uniforms,
-            binding,
-            block,
-            member,
-        })
-    }
-}
-
-/// Compile an ES compute shader. Uniform locations map to input words in
-/// the scalar kernel. The caller binds the reflected output SSBO as dst.
-pub fn compile_compute(source: &str) -> Result<Module<'_>> {
-    let tokens = lex(source)?;
-    let budget = tokens.len().min(MAX_NODES);
-    let alloc = |_| error(1, "out of memory");
-    Parser {
-        tokens,
-        at: 0,
-        version: 0,
-        nodes: reserve(budget).map_err(alloc)?,
-        names: reserve(budget).map_err(alloc)?,
-        lines: reserve(budget).map_err(alloc)?,
-    }
-    .parse()
 }
