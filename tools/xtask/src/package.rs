@@ -196,6 +196,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/advanced.c", "egl-advanced.c"),
         ("crates/egl/tests/feedback.c", "egl-feedback.c"),
         ("crates/egl/tests/primitives.c", "egl-primitives.c"),
+        ("crates/egl/tests/polygon.c", "egl-polygon.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -354,6 +355,7 @@ pub fn gles_reference() -> Result<()> {
         "advanced",
         "feedback",
         "primitives",
+        "polygon",
     ] {
         let app = dir.join(fixture);
         let mut cc = Command::new("cc");

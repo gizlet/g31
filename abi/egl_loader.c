@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         "glBindBufferBase","glGenQueries","glBeginQuery","glEndQuery",
         "glGetQueryiv","glGetQueryObjectuiv","glPrimitiveRestartIndex",
         "glLineWidth","glPointSize","glPointParameteri","glProvokingVertex",
-        "glPolygonOffset"
+        "glPolygonOffset","glPolygonMode","glEdgeFlag","glEdgeFlagv","glEdgeFlagPointer"
     };
     for(size_t i=0;i<sizeof(mrt)/sizeof(*mrt);i++) REQUIRE(lookup(mrt[i]));
     CreateExt legacy=(CreateExt)lookup("eglGetPlatformDisplayEXT");

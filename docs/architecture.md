@@ -279,8 +279,45 @@ cyclic rotation of first-vertex triangle feedback. The G31 test checks
 the original order.
 
 Device checks remain necessary for edge coverage and depth precision.
-Polygon line and point modes still require expansion of the clipped polygon
-boundary. Vulkan currently accepts triangle lists only.
+Vulkan currently accepts triangle lists only.
+
+## Clipped polygon boundaries
+
+Desktop GL accepts `glPolygonMode` for both faces together. Compatibility
+contexts also support distinct front and back modes, immediate and array
+edge flags, and display lists. Two different modes produce complementary
+culling passes per source triangle. The [recorder](../crates/core/src/gl/vertex/polygon.rs)
+suppresses diagonals introduced by splitting quads or convex polygons.
+Primitive IDs follow the source sequence across restart boundaries and
+reset at each instance. The fragment compiler currently accepts the
+explicit conversion `float(gl_PrimitiveID)`.
+
+The application captures feedback before clipping. A private vertex job
+evaluates the supported side-effect-free vertex program and stores clip
+coordinates, up to two varyings, point size and user distances. A second
+[GPU job](../crates/linux/src/triangle/polygon.rs) clips the triangle in
+homogeneous coordinates. The [kernel](../crates/compiler/src/polygon.rs)
+assigns one lane to each original edge, each of six canonical planes and
+each enabled user plane. Each surviving segment yields a line or its
+starting point. Inactive slots are placed beyond the far plane. Flat data
+comes from the original provoking vertex even if it was clipped away.
+The kernel computes face culling and depth slope before expansion and
+applies the line or point offset once. Raster jobs fetch the generated
+vertices directly from the fenced buffer.
+
+Slices contain up to 4 MiB of raw and expanded vertices each. A queue
+reserves up to 64 MiB of page-rounded output and allows at most 16
+expansions in flight before waiting. The 32 MiB host queue budget includes
+all slice records and the largest transient vertex array.
+
+The [public GL test](../crates/egl/tests/polygon.c) checks clipped edges,
+points, shared edges, culling, primitive IDs, depth, query counts and
+guarded feedback bytes. In reference mode the test logs when llvmpipe
+omits an entire edge introduced by a canonical plane. Partial omissions
+and missing user-plane edges fail. The board path requires every edge.
+An [independent double-precision clipper](../crates/compiler/tests/polygon_oracle.rs)
+checks the decoded v7 instructions. Device execution, sample coverage
+and precision remain unverified.
 
 ## GLES compute
 

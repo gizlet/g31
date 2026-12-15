@@ -140,6 +140,7 @@ mod tests {
         for prefix in [
             include_str!("../../egl/tests/feedback.c"),
             include_str!("../../egl/tests/primitives.c"),
+            include_str!("../../egl/tests/polygon.c"),
         ]
         .into_iter()
         .flat_map(|src| src.split('('))
