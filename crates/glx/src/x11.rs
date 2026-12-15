@@ -307,6 +307,7 @@ extern "C" fn finish() {
             }
         }
     }
+    super::handles::shutdown();
 }
 
 pub fn client(dpy: P) -> Option<Arc<Client>> {

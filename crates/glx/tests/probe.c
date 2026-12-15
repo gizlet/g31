@@ -51,6 +51,7 @@ int main(void) {
     for(size_t j=0;j<sizeof(required)/sizeof(*required);j++)
         assert(i.getProcAddress((const GLubyte *)required[j]));
     unsigned expected=0;
+    uintptr_t old[2]={0,0};
     for(int round=0;round<3;round++) {
         Display *d=XOpenDisplay(NULL);
         assert(d && ScreenCount(d)==2);
@@ -62,6 +63,12 @@ int main(void) {
             int n=0;
             GLXFBConfig *all=p_glXGetFBConfigs(d,s,&n);
             assert(all && n>0);
+            if(old[s]) {
+                int rejected=0;
+                assert((uintptr_t)all[0]!=old[s]);
+                assert(p_glXGetFBConfigAttrib(d,(GLXFBConfig)old[s],GLX_FBCONFIG_ID,&rejected)!=0);
+            }
+            old[s]=(uintptr_t)all[0];
             expected+=(unsigned)n;
             int again=0;
             GLXFBConfig *dup=p_glXGetFBConfigs(d,s,&again);

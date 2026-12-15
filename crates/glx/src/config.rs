@@ -18,6 +18,7 @@ pub const RENDER: u32 = 0x8011;
 
 #[derive(Debug)]
 pub struct Config {
+    key: usize,
     pub screen: i32,
     pub id: u32,
     pub visual: u32,
@@ -48,6 +49,7 @@ impl Config {
                 return None;
             }
             result.push(Self {
+                key: super::handles::allocate()?,
                 screen,
                 id,
                 visual: get(VISUAL).unwrap_or(0),
@@ -58,7 +60,7 @@ impl Config {
     }
 
     pub fn key(&self) -> P {
-        std::ptr::from_ref(self).cast_mut().cast()
+        self.key as P
     }
     pub fn get(&self, key: u32) -> Option<u32> {
         match key {

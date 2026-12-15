@@ -4,6 +4,7 @@ mod config;
 mod context;
 mod drawable;
 mod events;
+mod handles;
 mod present;
 mod x11;
 #[cfg(test)]
@@ -16,8 +17,11 @@ use std::{
 type P = *mut c_void;
 type Proc = *const c_void;
 type GetProc = unsafe extern "C" fn(*const u8) -> Proc;
-const REQUIRED: u64 =
-    g31_abi::LINEAR | g31_abi::PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SHADER_OBJECTS;
+const REQUIRED: u64 = g31_abi::LINEAR
+    | g31_abi::PRIME
+    | g31_abi::CLEAR_RGBA8
+    | g31_abi::SHADER_OBJECTS
+    | g31_abi::CONDITIONAL_BIND;
 type RemoveConfig = unsafe extern "C" fn(P, P);
 static REMOVE_CONFIG: OnceLock<RemoveConfig> = OnceLock::new();
 #[repr(C)]

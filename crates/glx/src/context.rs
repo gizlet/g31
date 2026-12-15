@@ -48,6 +48,13 @@ struct Shared {
 // retain the source context through the call.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
+impl Shared {
+    fn unbind(&self) -> bool {
+        // SAFETY: this Shared keeps its expected context live. If EGL has
+        // since replaced our binding, the core leaves that binding intact.
+        unsafe { (self.api.unbind)(self.handle) }
+    }
+}
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: current GLX bindings retain their context through unbind.
@@ -169,7 +176,7 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
     if !glx::is_direct(&c.conn, xid).ok()?.reply().ok()?.is_direct {
         return None;
     }
-    let key = Arc::as_ptr(&context) as usize;
+    let key = super::handles::allocate()?;
     map.insert(key, context);
     Some(key as P)
 }
@@ -276,11 +283,10 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
             return None;
         }
         return CURRENT.with_borrow_mut(|slot| {
-            // SAFETY: null explicitly unbinds the current core context.
-            if let Some(current) = slot
-                && !unsafe { (current.context.gl.api.bind)(null_mut()) }
-            {
-                return None;
+            if let Some(current) = slot {
+                // Even after a cross-API replacement the stale GLX TLS
+                // owner must be released to allow thread migration.
+                current.context.gl.unbind();
             }
             *slot = None;
             Some(())
@@ -470,5 +476,33 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glClear" => clear as Proc,
         b"glReadPixels" => read_pixels as Proc,
         _ => null(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_glx_unbind_cannot_erase_the_new_egl_session() {
+        // SAFETY: the test obtains the resident table directly and
+        // transfers each newly allocated session to one Shared owner.
+        let api =
+            unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, super::super::REQUIRED) }.unwrap();
+        let gl = unsafe { (api.gl)().as_ref() }.unwrap();
+        let session = |client| Shared {
+            api: gl,
+            handle: unsafe { (gl.create)(client, null_mut()) },
+        };
+        let desktop = session(0x30a2);
+        let es = session(0x30a0);
+        assert!(!desktop.handle.is_null() && !es.handle.is_null());
+        // SAFETY: both owners remain live throughout these calls.
+        unsafe {
+            assert!((gl.bind)(desktop.handle));
+            assert!((gl.bind)(es.handle));
+        }
+        assert!(!desktop.unbind());
+        assert!(es.unbind());
+        assert!(!es.unbind());
     }
 }
