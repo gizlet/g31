@@ -70,13 +70,26 @@ impl Access {
     }
 
     pub(super) fn import(file: &File) -> io::Result<Arc<Self>> {
-        Arc::<Self>::default().register(file)
+        let shared = Arc::<Self>::default().register(file)?;
+        shared.check_history()?;
+        Ok(shared)
     }
     pub(super) fn attach(self: &Arc<Self>, file: &File) -> io::Result<()> {
         // Drop a conflicting strong reference only after releasing ALIASES.
         let alias = self.register(file)?;
         if !Arc::ptr_eq(&alias, self) {
             return Err(io::Error::other("conflicting PRIME image ownership"));
+        }
+        self.check_history()
+    }
+
+    // Importing a live writer may precede waiting on its acquire fence.
+    // Admit the handle in that case, but never reopen a failed image.
+    fn check_history(&self) -> io::Result<()> {
+        if self.state.load(Ordering::Acquire) == FAILED {
+            return Err(io::Error::other(
+                "previous GPU image write did not complete",
+            ));
         }
         Ok(())
     }
@@ -104,6 +117,16 @@ impl Access {
     fn read(self: &Arc<Self>) -> io::Result<ImageRead> {
         self.acquire(false)?;
         Ok(ImageRead(self.clone()))
+    }
+    pub(super) fn host_write(self: &Arc<Self>) -> io::Result<ImageWrite> {
+        self.acquire(true)?;
+        // A CPU transfer has no pending fragment job. In particular,
+        // WAIT_BO reporting busy must not permanently invalidate the BO.
+        Ok(ImageWrite {
+            color: self.clone(),
+            depth: None,
+            completed: true,
+        })
     }
     fn write(self: &Arc<Self>, depth: Option<&Arc<Self>>) -> io::Result<ImageWrite> {
         self.acquire(true)?;
@@ -154,10 +177,131 @@ impl Drop for ImageWrite {
 }
 
 impl Buffer {
+    /// Terminal status only. A live producer can still complete normally,
+    /// so metadata and acquire-fence setup may proceed while it is active.
+    pub fn image_failed(&self) -> bool {
+        self.0.image.state.load(Ordering::Acquire) == FAILED
+    }
+
     pub fn image_read(&self) -> io::Result<ImageRead> {
         self.0.image.read()
     }
     pub fn begin_image_write(&self, depth: Option<&Self>) -> io::Result<ImageWrite> {
         self.0.image.write(depth.map(|buffer| &buffer.0.image))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn publish_only_after_final_success_or_invalidate_both_planes() {
+        let color = Arc::<Access>::default();
+        let depth = Arc::<Access>::default();
+        let cached = color.clone();
+        let writer = color.write(Some(&depth)).unwrap();
+        assert!(cached.read().is_err());
+        assert!(depth.read().is_err());
+        assert!(depth.host_write().is_err());
+        writer.complete();
+        drop(cached.read().unwrap());
+        drop(depth.read().unwrap());
+        // Simulate the two failure exits: a prefix was accepted but a
+        // later submit returned Err, or the final wait timed out.
+        drop(color.write(Some(&depth)).unwrap());
+        for plane in [cached, color, depth] {
+            assert!(plane.read().is_err());
+            assert!(plane.write(None).is_err());
+            assert!(plane.host_write().is_err());
+        }
+    }
+
+    #[test]
+    fn failed_second_reservation_rolls_back_without_poisoning_color() {
+        let color = Arc::<Access>::default();
+        let depth = Arc::<Access>::default();
+        assert!(color.write(Some(&color)).is_err());
+        let readers = [depth.read().unwrap(), depth.read().unwrap()];
+        assert!(color.write(Some(&depth)).is_err());
+        drop(color.host_write().unwrap());
+        drop(readers);
+        color.write(Some(&depth)).unwrap().complete();
+        drop(depth.write(None).unwrap());
+        assert!(color.write(Some(&depth)).is_err());
+        drop(color.read().unwrap());
+    }
+
+    #[test]
+    fn outstanding_sample_blocks_a_concurrent_writer_without_waiting() {
+        let a = Arc::<Access>::default();
+        let reader = a.read().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                drop(a.read().unwrap());
+                assert!(a.write(None).is_err());
+                assert!(a.host_write().is_err());
+            })
+            .join()
+            .unwrap();
+        });
+        drop(reader);
+        let write = a.write(None).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| assert!(a.read().is_err())).join().unwrap();
+        });
+        write.complete();
+        drop(a.read().unwrap());
+    }
+
+    // Only test the private identity table here. These ordinary files
+    // never enter Device::import or stand in for valid DRM devices.
+    #[test]
+    fn duplicate_fds_share_failure_but_recycled_fd_numbers_do_not() {
+        let first = File::open(std::env::current_exe().unwrap()).unwrap();
+        let duplicate = first.try_clone().unwrap();
+        let replacement = File::open(".").unwrap();
+        let native = Arc::<Access>::default();
+        native.attach(&first).unwrap();
+        let identity = native.pin.get().unwrap().key;
+        let write = native.write(None).unwrap();
+        let other = Access::import(&duplicate).unwrap();
+        assert!(Arc::ptr_eq(&native, &other));
+        assert!(other.read().is_err());
+        drop(write);
+        drop(native);
+        assert!(Access::import(&first).is_err());
+        assert!(other.read().is_err());
+        let number = duplicate.as_raw_fd();
+        // SAFETY: both open descriptors are owned exclusively by this test.
+        // dup2 replaces only the file behind our own live descriptor.
+        assert_eq!(
+            unsafe { libc::dup2(replacement.as_raw_fd(), number) },
+            number
+        );
+        let fresh = Access::import(&duplicate).unwrap();
+        assert!(!Arc::ptr_eq(&other, &fresh));
+        drop(fresh.read().unwrap());
+        assert!(Access::import(&first).is_err());
+        drop(other);
+        assert!(!ALIASES.lock().unwrap().contains_key(&identity));
+    }
+
+    #[test]
+    fn last_reader_pins_identity_and_reclaims_the_registry_entry_on_drop() {
+        let first = File::open("/dev/null").unwrap();
+        let access = Access::import(&first).unwrap();
+        let key = access.pin.get().unwrap().key;
+        let pin = access.read().unwrap();
+        drop(access);
+        drop(first);
+        assert!(ALIASES.lock().unwrap().contains_key(&key));
+        assert_eq!(
+            pin.0.pin.get().unwrap()._file.metadata().unwrap().ino(),
+            key.1
+        );
+        drop(pin);
+        assert!(!ALIASES.lock().unwrap().contains_key(&key));
     }
 }

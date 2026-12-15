@@ -449,7 +449,11 @@ impl Buffer {
         write: bool,
         copy: impl FnOnce(*mut u8),
     ) -> io::Result<()> {
-        let _read = self.image_read()?;
+        let (_read, _write) = if write {
+            (None, Some(self.0.image.host_write()?))
+        } else {
+            (Some(self.image_read()?), None)
+        };
         if self.is_heap()
             || offset
                 .checked_add(len as u64)
