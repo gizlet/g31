@@ -14,6 +14,7 @@ mod physical;
 pub mod queue;
 #[cfg(test)]
 mod tests;
+mod wsi;
 
 const LOADER_MAGIC: usize = 0x01cd_c0de;
 const MIN_INTERFACE: u32 = 5;
@@ -26,6 +27,7 @@ struct Instance {
     user: *mut c_void,
     free: vk::PFN_vkFreeFunction,
     physical: Option<physical::Physical>,
+    extensions: u16,
 }
 
 impl Instance {
@@ -33,12 +35,17 @@ impl Instance {
     /// vkCreateInstance returns. Copy just the data needed for destruction.
     unsafe fn allocate(
         callbacks: Option<&vk::AllocationCallbacks<'_>>,
+        extensions: u16,
     ) -> Result<vk::Instance, vk::Result> {
         let mut value = Self {
             dispatch: LOADER_MAGIC,
             user: ptr::null_mut(),
             free: None,
-            physical: physical::discover(),
+            physical: physical::discover().map(|mut p| {
+                p.wsi = extensions != 0;
+                p
+            }),
+            extensions,
         };
         let object = if let Some(cb) = callbacks {
             let (Some(allocate), Some(_), Some(free)) =
@@ -97,12 +104,17 @@ unsafe extern "system" fn create_instance(
     if info.s_type != vk::StructureType::INSTANCE_CREATE_INFO {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
-    // No instance extensions are enabled. Unknown pNext entries, including
-    // loader-private links, are ignored and never retained. With interface
-    // >= 5 the loader already validated VkApplicationInfo::apiVersion.
-    if info.enabled_extension_count != 0 {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
-    }
+    // Ignore loader-private links. Copy the enabled extension mask while
+    // the application's array of C strings is still live.
+    let extensions = match unsafe {
+        wsi::requested(
+            info.enabled_extension_count,
+            info.pp_enabled_extension_names,
+        )
+    } {
+        Ok(mask) => mask,
+        Err(e) => return e,
+    };
     if !info.flags.is_empty() {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
@@ -111,7 +123,7 @@ unsafe extern "system" fn create_instance(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     // SAFETY: the optional allocation table is live only during this call.
-    match unsafe { Instance::allocate(callbacks.as_ref()) } {
+    match unsafe { Instance::allocate(callbacks.as_ref(), extensions) } {
         Ok(instance) => {
             // SAFETY: the caller supplied one writable output handle.
             unsafe { out.write(instance) };
@@ -154,13 +166,12 @@ unsafe fn empty(count: *mut u32) -> vk::Result {
 unsafe extern "system" fn enumerate_extensions(
     layer: *const c_char,
     count: *mut u32,
-    _: *mut vk::ExtensionProperties,
+    out: *mut vk::ExtensionProperties,
 ) -> vk::Result {
     if !layer.is_null() {
         return vk::Result::ERROR_LAYER_NOT_PRESENT;
     }
-    // SAFETY: Vulkan supplies the writable count.
-    unsafe { empty(count) }
+    unsafe { wsi::extensions(count, out) }
 }
 
 unsafe extern "system" fn enumerate_layers(
@@ -262,11 +273,18 @@ pub unsafe extern "system" fn instance_proc_addr(
             entry!(enumerate_devices, vk::PFN_vkEnumeratePhysicalDevices)
         }
         b"vkGetDeviceProcAddr" => entry!(device_proc_addr, vk::PFN_vkGetDeviceProcAddr),
-        _ => physical::lookup(command).or_else(|| {
-            let function = device::lookup(command)?;
-            unsafe { physical::for_instance(instance) }?;
-            Some(function)
-        }),
+        _ => physical::lookup(command)
+            .or_else(|| unsafe { wsi::lookup(instance, command, false) })
+            .or_else(|| {
+                let p = unsafe { physical::for_instance(instance) }?;
+                device::lookup(command).or_else(|| {
+                    if p.wsi {
+                        device::swapchain::lookup(command)
+                    } else {
+                        None
+                    }
+                })
+            }),
     }
 }
 
@@ -281,5 +299,6 @@ pub unsafe extern "system" fn physical_proc_addr(
         return None;
     }
     // SAFETY: the loader passes a valid, terminated command name.
-    physical::lookup(unsafe { CStr::from_ptr(name) }.to_bytes())
+    let command = unsafe { CStr::from_ptr(name) }.to_bytes();
+    physical::lookup(command).or_else(|| unsafe { wsi::lookup(instance, command, true) })
 }

@@ -20,6 +20,7 @@ mod memory;
 mod pipeline;
 pub(crate) mod rendering;
 pub(crate) use pipeline::{Invocation, Recorded};
+pub(crate) mod swapchain;
 mod sync;
 pub(crate) use sync::event;
 #[cfg(test)]
@@ -197,6 +198,7 @@ struct Queue {
     tail: Mutex<Option<Ticket>>,
     health: g31_execution::Point,
     synchronization2: bool,
+    swapchain: bool,
 }
 impl Queue {
     unsafe fn get<'a>(raw: vk::Queue) -> Result<&'a Queue> {
@@ -244,6 +246,7 @@ impl Logical {
                 backend,
                 tail: Mutex::new(None),
                 synchronization2: false,
+                swapchain: false,
             },
             update_after_bind,
             timeline,
@@ -289,8 +292,13 @@ pub(super) unsafe extern "system" fn open(
         if info.s_type != vk::StructureType::DEVICE_CREATE_INFO {
             return Err(INVALID);
         }
-        if info.enabled_extension_count != 0 {
-            return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+        for &p in items(
+            info.pp_enabled_extension_names,
+            info.enabled_extension_count,
+        )? {
+            if p.is_null() || !physical.wsi || CStr::from_ptr(p) != vk::KHR_SWAPCHAIN_NAME {
+                return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+            }
         }
         if info.queue_create_info_count != 1 || !info.flags.is_empty() {
             return Err(UNSUPPORTED);
@@ -321,6 +329,7 @@ pub(super) unsafe extern "system" fn open(
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.max_buffer_size = physical.buffer_limit();
         logical.queue.synchronization2 = enabled.synchronization2;
+        logical.queue.swapchain = info.enabled_extension_count != 0;
         out.write(vk::Device::new_handle(
             logical,
             Allocator::copy(alloc)?,
@@ -384,7 +393,11 @@ pub(super) unsafe extern "system" fn proc_addr(
     if device == vk::Device::null() || name.is_null() {
         return None;
     }
-    lookup(unsafe { CStr::from_ptr(name) }.to_bytes())
+    let command = unsafe { CStr::from_ptr(name) }.to_bytes();
+    lookup(command).or_else(|| {
+        let p = swapchain::lookup(command)?;
+        unsafe { device.get() }.ok()?.queue.swapchain.then_some(p)
+    })
 }
 
 pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {

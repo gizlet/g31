@@ -17,6 +17,7 @@ impl Object for vk::RenderPass {
 
 fn layout_usage(layout: L, sync2: bool) -> Result<U> {
     match layout {
+        L::PRESENT_SRC_KHR => Ok(U::empty()),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         _ => {
@@ -57,6 +58,11 @@ impl Pass {
     }
 
     pub(super) fn check(&self, d: vk::Device, target: &image::Binding) -> Result {
+        if target.acquired.is_none()
+            && (self.initial == L::PRESENT_SRC_KHR || self.final_layout == L::PRESENT_SRC_KHR)
+        {
+            return Err(INVALID);
+        }
         if self.device != d || self.format != target.format || !target.usage.contains(self.usage) {
             return Err(INVALID);
         }

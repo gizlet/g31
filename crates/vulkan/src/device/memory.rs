@@ -20,6 +20,23 @@ unsafe impl Send for Allocation {}
 unsafe impl Sync for Allocation {}
 
 impl Allocation {
+    /// Take ownership of one core allocation, including a KMS-imported
+    /// dma-buf. A swapchain image never exposes this as a DeviceMemory handle.
+    pub(super) fn presentation(
+        device: vk::Device,
+        render: &Arc<Render>,
+        bo: g31_abi::Handle,
+        size: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            device,
+            live: AtomicBool::new(true),
+            render: Some(render.clone()),
+            bo,
+            size,
+            mapped: AtomicBool::new(false),
+        })
+    }
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire)
     }

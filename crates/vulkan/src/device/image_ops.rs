@@ -19,7 +19,7 @@ fn range(r: vk::ImageSubresourceRange) -> Result {
 
 fn usage(layout: L) -> Result<U> {
     match layout {
-        L::GENERAL => Ok(U::empty()),
+        L::GENERAL | L::PRESENT_SRC_KHR => Ok(U::empty()),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),

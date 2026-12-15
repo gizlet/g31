@@ -36,6 +36,17 @@ pub(super) struct Pending(HashMap<usize, (Arc<Binding>, ImageLayout)>);
 impl Pending {
     pub(super) fn apply(&mut self, t: &Transition) -> Result<()> {
         let image = t.resolve()?;
+        // Validate ownership at submit, never at recording: a reusable
+        // command buffer may be recorded before acquiring the image.
+        match &image.acquired {
+            Some(flag) if !flag.load(Ordering::Acquire) => return Err(Error::InvalidSync),
+            None if t.before == Some(ImageLayout::PRESENT_SRC_KHR)
+                || t.after == Some(ImageLayout::PRESENT_SRC_KHR) =>
+            {
+                return Err(Error::InvalidSync);
+            }
+            _ => (),
+        }
         let id = Arc::as_ptr(&image) as usize;
         self.0.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // The strong reference in each entry prevents pointer reuse.

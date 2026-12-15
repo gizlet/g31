@@ -2,8 +2,8 @@
 //! The experimental route uses one shared queue and makes no version claim.
 mod extended;
 
+use super::entry;
 use super::{Instance, LOADER_MAGIC, device::open as create_device, queue::Render};
-use super::{entry, enumerate_extensions};
 use ash::vk::{self, Handle};
 use std::sync::Arc;
 use std::{ffi::c_char, ptr};
@@ -14,6 +14,8 @@ pub(super) struct Physical {
     pub render: Arc<Render>,
     gpu_id: u32,
     heap_size: u64,
+    pub(crate) wsi: bool,
+    pub(crate) displays: crate::wsi::display::Displays,
 }
 impl Physical {
     fn graphics(&self) -> bool {
@@ -39,9 +41,22 @@ fn valid_node(path: &str) -> bool {
 }
 
 pub(super) fn discover() -> Option<Physical> {
+    #[cfg(test)]
+    if let Some(render) = crate::wsi::fixture::render() {
+        return Some(Physical {
+            dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
+            render,
+            gpu_id: 0,
+            heap_size: 1 << 20,
+            wsi: false,
+            displays: Default::default(),
+        });
+    }
     #[cfg(all(test, target_os = "linux"))]
     if let Some(render) = crate::device::fixture() {
         return Some(Physical {
+            wsi: false,
+            displays: Default::default(),
             dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
             render,
             gpu_id: 0,
@@ -93,6 +108,8 @@ pub(super) fn diagnostic() -> Option<Physical> {
         return None;
     }
     Some(Physical {
+        wsi: false,
+        displays: Default::default(),
         dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
         render,
         gpu_id,
@@ -359,12 +376,21 @@ unsafe extern "system" fn sparse_properties(
 }
 
 unsafe extern "system" fn extensions(
-    _: vk::PhysicalDevice,
+    d: vk::PhysicalDevice,
     layer: *const c_char,
     count: *mut u32,
     out: *mut vk::ExtensionProperties,
 ) -> vk::Result {
-    unsafe { enumerate_extensions(layer, count, out) }
+    if !layer.is_null() {
+        return vk::Result::ERROR_LAYER_NOT_PRESENT;
+    }
+    let Some(p) = (unsafe { get(d) }) else {
+        return vk::Result::ERROR_INITIALIZATION_FAILED;
+    };
+    let list = p
+        .wsi
+        .then(|| crate::wsi::properties(vk::KHR_SWAPCHAIN_NAME, vk::KHR_SWAPCHAIN_SPEC_VERSION));
+    unsafe { crate::wsi::enumerate(count, out, list.into_iter()) }
 }
 
 #[cfg(test)]

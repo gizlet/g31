@@ -22,7 +22,7 @@ impl<T> Owned<T> {
             value,
         }
     }
-    fn on(&self, queue: &Queue) -> Result<&T> {
+    pub(super) fn on(&self, queue: &Queue) -> Result<&T> {
         if ptr::from_ref(queue).addr() != self.owner {
             return Err(INVALID);
         }

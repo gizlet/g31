@@ -74,6 +74,7 @@ pub(crate) fn properties(
 }
 
 pub(crate) struct Binding {
+    pub(crate) acquired: Option<std::sync::atomic::AtomicBool>,
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
     pub(crate) layout: Mutex<Layout>,
@@ -98,6 +99,35 @@ impl Object for vk::Image {
 }
 
 impl Image {
+    pub(super) fn presentation(
+        device: vk::Device,
+        usage: Usage,
+        frame: crate::wsi::Frame,
+        stride: u32,
+        allocation: Arc<Allocation>,
+    ) -> Result<(Self, Arc<Binding>)> {
+        let image = Self {
+            device,
+            format: frame.format,
+            usage,
+            initial: Layout::UNDEFINED,
+            size: frame.size,
+            stride: u64::from(stride),
+            bytes: u64::from(stride) * u64::from(frame.size[1]),
+            bound: OnceLock::new(),
+        };
+        let binding = Arc::new(Binding {
+            acquired: Some(std::sync::atomic::AtomicBool::new(false)),
+            usage,
+            format: frame.format,
+            size: frame.size,
+            stride: image.stride,
+            backing: Backing::bind(device, &allocation, 0, image.requirements())?,
+            layout: Mutex::new(Layout::UNDEFINED),
+        });
+        image.bound.set(binding.clone()).map_err(|_| INVALID)?;
+        Ok((image, binding))
+    }
     pub(super) fn binding(&self, device: vk::Device, usage: Usage) -> Result<&Arc<Binding>> {
         let binding = self.bound.get().ok_or(INVALID)?;
         if self.device != device || !self.usage.contains(usage) || !binding.backing.memory.live() {
@@ -124,6 +154,7 @@ impl Image {
             return Err(INVALID);
         }
         Ok(Arc::new(Binding {
+            acquired: None,
             usage: self.usage,
             backing: Backing::bind(device, memory, offset, self.requirements())?,
             layout: Mutex::new(self.initial),
