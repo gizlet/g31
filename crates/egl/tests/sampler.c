@@ -1,0 +1,540 @@
+/* Public EGL/GLVND application. Exercise identical sampler objects and pixel
+ * transfers in separate desktop core and ES contexts. --reference is confined
+ * to software Mesa. --board NODE requires G31_DIAGNOSTIC=1 and 50_g31.json.
+ * Link with -lEGL -lOpenGL -lGLESv2 -lgbm. Neither route tests conformance. */
+#define _POSIX_C_SOURCE 200809L
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#define GL_GLEXT_PROTOTYPES 1
+#include <GL/glcorearb.h>
+#include <gbm.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#define MESA_JSON "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+#define TEST(condition) do { if (!(condition)) { \
+    fprintf(stderr, "line %d failed %s (GL 0x%x)\n", __LINE__, #condition, glGetError()); \
+    return false; } } while (0)
+
+#define CHECK_GL() do { GLenum error = glGetError(); if (error != GL_NO_ERROR) { \
+    fprintf(stderr, "line %d unexpected GL error 0x%x\n", __LINE__, error); return false; } } while (0)
+
+enum { SIDE = 16, UNIT = 2 };
+enum { POINT, SMOOTH, MIP, COUNT };
+struct scene {
+    GLuint program, vao, vbo, texture, framebuffer, color;
+    GLuint samplers[COUNT];
+};
+struct rgba { GLubyte r, g, b, a; };
+_Static_assert(sizeof(struct rgba) == 4, "RGBA8 texels");
+static const struct rgba mip1 = {11, 99, 213, 255}, mip2 = {211, 29, 125, 255};
+
+static bool attach(GLuint program, GLenum stage, bool es)
+{
+    const char *vertex =
+        "layout(location=0) in vec2 position;\n"
+        "layout(location=1) in vec2 coords;\n"
+        "out vec2 uv;\n"
+        "void main() { uv = coords; gl_Position = vec4(position, 0.0, 1.0); }\n";
+    const char *fragment =
+        "in vec2 uv;\n"
+        "uniform highp sampler2D source;\n"
+        "layout(location=0) out vec4 color;\n"
+        "void main() { color = texture(source, uv); }\n";
+    const char *parts[] = {
+        es ? "#version 300 es\nprecision highp float;\n" : "#version 330 core\n",
+        stage == GL_VERTEX_SHADER ? vertex : fragment
+    };
+    GLuint shader = glCreateShader(stage);
+    TEST(shader);
+    glShaderSource(shader, 2, parts, NULL);
+    glCompileShader(shader);
+    GLint ok = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {0};
+        glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+        fprintf(stderr, "Compile stage 0x%x failed %s\n", stage, log);
+    } else {
+        glAttachShader(program, shader);
+    }
+    glDeleteShader(shader);
+    CHECK_GL();
+    return ok == GL_TRUE;
+}
+
+static bool prepare(struct scene *s, bool es)
+{
+    s->program = glCreateProgram();
+    TEST(s->program && attach(s->program, GL_VERTEX_SHADER, es));
+    TEST(attach(s->program, GL_FRAGMENT_SHADER, es));
+    glLinkProgram(s->program);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(s->program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[1024] = {0};
+        glGetProgramInfoLog(s->program, sizeof(log), NULL, log);
+        fprintf(stderr, "Link failed %s\n", log);
+        return false;
+    }
+    TEST(glGetAttribLocation(s->program, "position") == 0);
+    TEST(glGetAttribLocation(s->program, "coords") == 1);
+    GLint source = glGetUniformLocation(s->program, "source");
+    TEST(source >= 0);
+    glUseProgram(s->program);
+    glUniform1i(source, UNIT);
+    glGenFramebuffers(1, &s->framebuffer);
+    glGenRenderbuffers(1, &s->color);
+    TEST(s->framebuffer && s->color);
+    glBindRenderbuffer(GL_RENDERBUFFER, s->color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, SIDE, SIDE);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->framebuffer);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, s->color);
+    TEST(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, SIDE, SIDE);
+    glGenVertexArrays(1, &s->vao);
+    glGenBuffers(1, &s->vbo);
+    TEST(s->vao && s->vbo);
+    glBindVertexArray(s->vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    const GLsizei stride = 4 * sizeof(GLfloat);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, NULL);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, (void *)(uintptr_t)(2 * sizeof(GLfloat)));
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    CHECK_GL();
+    return true;
+}
+
+static bool integer(GLenum pname, GLint expected)
+{
+    GLint value = -1;
+    glGetIntegerv(pname, &value);
+    CHECK_GL();
+    if (value != expected) {
+        fprintf(stderr, "State 0x%x expected %d got %d\n", pname, expected, value);
+        return false;
+    }
+    return true;
+}
+
+static bool parameter(GLuint sampler, GLenum pname, GLint expected)
+{
+    GLint value = -1;
+    GLfloat f = -1;
+    if (sampler) {
+        glGetSamplerParameteriv(sampler, pname, &value);
+        glGetSamplerParameterfv(sampler, pname, &f);
+    } else {
+        glGetTexParameteriv(GL_TEXTURE_2D, pname, &value);
+        glGetTexParameterfv(GL_TEXTURE_2D, pname, &f);
+    }
+    CHECK_GL();
+    if (value != expected || f != (GLfloat)expected) {
+        fprintf(stderr, "Sampler %u pname 0x%x expected %d got %d / %g\n",
+                sampler, pname, expected, value, f);
+        return false;
+    }
+    return true;
+}
+
+static bool configure(GLuint sampler, GLint min, GLint mag, GLint wrap)
+{
+    if (sampler) {
+        TEST(glIsSampler(sampler) == GL_TRUE);
+        glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, min);
+        glSamplerParameterf(sampler, GL_TEXTURE_MAG_FILTER, (GLfloat)mag);
+        glSamplerParameteriv(sampler, GL_TEXTURE_WRAP_S, &wrap);
+        const GLfloat t = (GLfloat)wrap;
+        glSamplerParameterfv(sampler, GL_TEXTURE_WRAP_T, &t);
+    } else {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+    }
+    CHECK_GL();
+    return parameter(sampler, GL_TEXTURE_MIN_FILTER, min) &&
+           parameter(sampler, GL_TEXTURE_MAG_FILTER, mag) &&
+           parameter(sampler, GL_TEXTURE_WRAP_S, wrap) &&
+           parameter(sampler, GL_TEXTURE_WRAP_T, wrap);
+}
+
+static struct rgba texel(int x, int y)
+{
+    return (struct rgba){16 + 64 * x, 32 + 64 * y, 48, 255};
+}
+
+static bool upload(struct scene *s)
+{
+    struct rgba base[4][4], half[4] = {mip1, mip1, mip1, mip1};
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            base[y][x] = texel(x, y);
+
+    glActiveTexture(GL_TEXTURE0 + UNIT);
+    glGenTextures(1, &s->texture);
+    TEST(s->texture);
+    glBindTexture(GL_TEXTURE_2D, s->texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, base);
+    glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, half);
+    glTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &mip2);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+    TEST(configure(0, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE));
+    TEST(parameter(0, GL_TEXTURE_BASE_LEVEL, 0) && parameter(0, GL_TEXTURE_MAX_LEVEL, 2));
+
+    glGenSamplers(COUNT, s->samplers);
+    GLuint a = s->samplers[POINT], b = s->samplers[SMOOTH], c = s->samplers[MIP];
+    TEST(a && b && c && a != b && a != c && b != c);
+    TEST(parameter(a, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR));
+    TEST(configure(a, GL_NEAREST, GL_NEAREST, GL_REPEAT));
+    TEST(configure(b, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE));
+    TEST(configure(c, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE));
+    TEST(integer(GL_SAMPLER_BINDING, 0));
+    glBindSampler(UNIT, a);
+    TEST(integer(GL_SAMPLER_BINDING, (GLint)a));
+    glActiveTexture(GL_TEXTURE0);
+    TEST(integer(GL_SAMPLER_BINDING, 0));
+    glActiveTexture(GL_TEXTURE0 + UNIT);
+    TEST(integer(GL_SAMPLER_BINDING, (GLint)a));
+
+    glPixelStorei(GL_PACK_ROW_LENGTH, 7);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 2);
+    glPixelStorei(GL_PACK_ALIGNMENT, 8);
+    TEST(integer(GL_PACK_ROW_LENGTH, 7) && integer(GL_PACK_SKIP_ROWS, 1));
+    TEST(integer(GL_PACK_SKIP_PIXELS, 2) && integer(GL_PACK_ALIGNMENT, 8));
+    return true;
+}
+
+static bool expect_error(GLenum expected)
+{
+    GLenum actual = glGetError();
+    if (actual != expected) {
+        fprintf(stderr, "Expected GL 0x%x got 0x%x\n", expected, actual);
+        return false;
+    }
+    CHECK_GL();
+    return true;
+}
+
+static bool errors(GLuint point)
+{
+    GLint units = 0;
+    glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &units);
+    TEST(units > UNIT);
+    CHECK_GL();
+    glBindSampler((GLuint)units, 0);
+    TEST(expect_error(GL_INVALID_VALUE));
+    glSamplerParameteri(point, GL_TEXTURE_MAG_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+    TEST(expect_error(GL_INVALID_ENUM));
+    glSamplerParameteri(point, GL_TEXTURE_BASE_LEVEL, 1);
+    TEST(expect_error(GL_INVALID_ENUM));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, -1);
+    TEST(expect_error(GL_INVALID_VALUE));
+    glPixelStorei(GL_PACK_ALIGNMENT, 3);
+    TEST(expect_error(GL_INVALID_VALUE));
+    TEST(integer(GL_PACK_ALIGNMENT, 8) && integer(GL_SAMPLER_BINDING, (GLint)point));
+    TEST(parameter(point, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+    TEST(parameter(0, GL_TEXTURE_BASE_LEVEL, 0));
+    return true;
+}
+
+/* The interpolated span over SIDE pixels determines the implicit LOD. */
+static bool draw(GLfloat u, GLfloat v, GLfloat span)
+{
+    const GLfloat vertices[][4] = {
+        {-1, -1, u, v}, {1, -1, u + span, v}, {-1, 1, u, v + span},
+        {-1, 1, u, v + span}, {1, -1, u + span, v}, {1, 1, u + span, v + span},
+    };
+    glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_DYNAMIC_DRAW);
+    glClearColor(1, 0, 1, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_GL();
+    return true;
+}
+
+/* 7 RGBA8 texels occupy 28 bytes, rounded up to 32 with alignment 8.
+ * Keep a guard before the supplied pointer and verify all skipped bytes,
+ * inter-row padding and trailing storage along with the returned texels. */
+static bool readback(const char *label, const struct rgba *constant)
+{
+    enum { PREFIX = 8, STRIDE = 32, FIRST = PREFIX + STRIDE + 2 * 4 };
+    GLubyte actual[160], expected[160];
+    memset(actual, 0xa5, sizeof(actual));
+    memset(expected, 0xa5, sizeof(expected));
+    glReadPixels(3, 3, 3, 3, GL_RGBA, GL_UNSIGNED_BYTE, actual + PREFIX);
+    CHECK_GL();
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            struct rgba want = constant ? *constant : texel((3 + col) / 4, (3 + row) / 4);
+            memcpy(expected + FIRST + row * STRIDE + col * 4, &want, sizeof(want));
+        }
+    }
+    for (size_t i = 0; i < sizeof(actual); ++i) {
+        if (actual[i] != expected[i]) {
+            fprintf(stderr, "%s byte %zu expected %u got %u\n",
+                    label, i, (unsigned)expected[i], (unsigned)actual[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sample(const char *label, GLfloat u, GLfloat v, GLfloat span, struct rgba expected)
+{
+    return draw(u, v, span) && readback(label, &expected);
+}
+
+static bool filtering(struct scene *s)
+{
+    const GLfloat u = 3.0f / 16, v = 5.0f / 16;
+    const struct rgba repeated = texel(0, 3), clamped = texel(3, 0);
+    /* The linear sample is one quarter across and three quarters up the
+     * first 2x2 texel block. These weights and results are exact. */
+    const struct rgba smooth = {32, 80, 48, 255};
+    TEST(sample("nearest", u, v, 0, texel(0, 1)));
+    TEST(draw(1.125f, -0.125f, 0));
+    glBindSampler(UNIT, s->samplers[SMOOTH]);
+    TEST(integer(GL_SAMPLER_BINDING, (GLint)s->samplers[SMOOTH]));
+    TEST(readback("repeat before rebind", &repeated));
+    TEST(sample("linear", u, v, 0, smooth));
+    TEST(sample("clamp", 1.125f, -0.125f, 0, clamped));
+    TEST(parameter(0, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+    TEST(parameter(0, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE));
+    glBindSampler(UNIT, 0);
+    TEST(integer(GL_SAMPLER_BINDING, 0));
+    TEST(sample("unbind restores nearest", u, v, 0, texel(0, 1)));
+
+    GLuint id = s->samplers[POINT];
+    glBindSampler(UNIT, id);
+    glBindSampler(0, id);
+    TEST(draw(1.125f, -0.125f, 0));
+    glDeleteSamplers(1, &id);
+    s->samplers[POINT] = 0;
+    TEST(!glIsSampler(id) && integer(GL_SAMPLER_BINDING, 0));
+    glActiveTexture(GL_TEXTURE0);
+    TEST(integer(GL_SAMPLER_BINDING, 0));
+    glActiveTexture(GL_TEXTURE0 + UNIT);
+    TEST(readback("repeat before delete", &repeated));
+    TEST(sample("delete restores clamp", 1.125f, -0.125f, 0, clamped));
+    TEST(draw(0, 0, 1) && readback("pixel rows", NULL));
+    return true;
+}
+
+static bool mipmaps(GLuint sampler)
+{
+    glBindSampler(UNIT, sampler);
+    TEST(integer(GL_SAMPLER_BINDING, (GLint)sampler));
+    /* A 4x4 image, 16 output pixels and spans of 8 or 16 UV units
+     * yield two or four source texels per pixel respectively. */
+    TEST(sample("mip one", 0, 0, 8, mip1));
+    TEST(sample("mip two", 0, 0, 16, mip2));
+    glSamplerParameterf(sampler, GL_TEXTURE_MAX_LOD, 0);
+    TEST(parameter(sampler, GL_TEXTURE_MAX_LOD, 0));
+    TEST(sample("max LOD zero", 0, 0, 16, texel(3, 3)));
+    glSamplerParameterf(sampler, GL_TEXTURE_MAX_LOD, 1000);
+    glSamplerParameterf(sampler, GL_TEXTURE_MIN_LOD, 1);
+    TEST(parameter(sampler, GL_TEXTURE_MIN_LOD, 1));
+    TEST(sample("min LOD one", 0, 0, 0, mip1));
+    glSamplerParameterf(sampler, GL_TEXTURE_MIN_LOD, -1000);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
+    TEST(parameter(0, GL_TEXTURE_MAX_LEVEL, 1));
+    TEST(sample("texture level cap", 0, 0, 16, mip1));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 1);
+    TEST(parameter(0, GL_TEXTURE_BASE_LEVEL, 1));
+    TEST(sample("texture base one", 0, 0, 0, mip1));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 2);
+    TEST(sample("texture base two", 0, 0, 0, mip2));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    TEST(sample("restored base", 0, 0, 0, texel(0, 0)));
+
+    const struct rgba generated = {17, 113, 201, 255};
+    struct rgba solid[16];
+    for (size_t i = 0; i < 16; ++i)
+        solid[i] = generated;
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, solid);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    TEST(sample("regenerated chain", 0, 0, 16, generated));
+    glFinish();
+    CHECK_GL();
+    return true;
+}
+
+static bool exercise(bool es)
+{
+    struct scene s = {0};
+    bool ok = prepare(&s, es) && upload(&s) && errors(s.samplers[POINT]) &&
+              filtering(&s) && mipmaps(s.samplers[MIP]);
+    glUseProgram(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &s.framebuffer);
+    glDeleteRenderbuffers(1, &s.color);
+    glDeleteVertexArrays(1, &s.vao);
+    glDeleteBuffers(1, &s.vbo);
+    glDeleteSamplers(COUNT, s.samplers);
+    glDeleteTextures(1, &s.texture);
+    if (s.program)
+        glDeleteProgram(s.program);
+    CHECK_GL();
+    return ok;
+}
+
+static bool reference_env(void)
+{
+    /* Select the software stack before making any EGL or GL call. */
+    return !setenv("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_JSON, 1) &&
+           !setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) &&
+           !setenv("GALLIUM_DRIVER", "llvmpipe", 1) &&
+           !setenv("MESA_LOADER_DRIVER_OVERRIDE", "swrast", 1) &&
+           !setenv("EGL_PLATFORM", "surfaceless", 1) &&
+           !unsetenv("G31_DIAGNOSTIC") && !unsetenv("DRI_PRIME") &&
+           !unsetenv("LIBGL_DRIVERS_PATH");
+}
+
+static int render_node(const char *path)
+{
+    const char *enable = getenv("G31_DIAGNOSTIC");
+    if (!enable || strcmp(enable, "1"))
+        return -1;
+    for (unsigned i = 128; i < 192; ++i) {
+        char node[32];
+        snprintf(node, sizeof(node), "/dev/dri/renderD%u", i);
+        if (strcmp(node, path))
+            continue;
+        int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NOCTTY);
+        struct stat st;
+        if (fd < 0)
+            return -1;
+        if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+            major(st.st_rdev) == 226 && minor(st.st_rdev) == i)
+            return fd;
+        close(fd);
+        break;
+    }
+    return -1;
+}
+
+static int run(EGLDisplay display, bool reference, bool es)
+{
+    int result = 2;
+    EGLenum api = es ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
+    EGLContext ctx = EGL_NO_CONTEXT;
+    EGLSurface surface = EGL_NO_SURFACE;
+    const EGLint attrs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, es ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+    };
+    const EGLint size[] = {EGL_WIDTH, SIDE, EGL_HEIGHT, SIDE, EGL_NONE};
+    const EGLint core[] = {
+        EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3,
+        EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE
+    };
+    const EGLint gles[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    EGLConfig config = NULL;
+    EGLint n = 0, client = 0, major = 0;
+    if (!eglBindAPI(api) || eglQueryAPI() != api ||
+        !eglChooseConfig(display, attrs, &config, 1, &n) || n != 1)
+        goto done;
+    surface = eglCreatePbufferSurface(display, config, size);
+    ctx = eglCreateContext(display, config, EGL_NO_CONTEXT, es ? gles : core);
+    if (ctx == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE ||
+        !eglMakeCurrent(display, surface, surface, ctx) ||
+        !eglQueryContext(display, ctx, EGL_CONTEXT_CLIENT_TYPE, &client) || client != (EGLint)api ||
+        !eglQueryContext(display, ctx, EGL_CONTEXT_CLIENT_VERSION, &major) || major < 3)
+        goto done;
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    const char *vendor = (const char *)glGetString(GL_VENDOR);
+    if (!renderer || !vendor ||
+        (reference && (strncmp(renderer, "llvmpipe (", 10) ||
+                       (strcmp(vendor, "Mesa/X.org") && strcmp(vendor, "Mesa")))) ||
+        (!reference && (strcmp(renderer, "Mali-G31 (Gizlet G31)") || strcmp(vendor, "Gizlet")))) {
+        fprintf(stderr, "Unexpected GL vendor %s / renderer %s\n", vendor ? vendor : "(null)",
+                renderer ? renderer : "(null)");
+        goto done;
+    }
+    if (reference && !es && !integer(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_CORE_PROFILE_BIT))
+        goto done;
+    printf("%s %s vendor=%s renderer=%s\n", reference ? "CPU reference" : "G31 diagnostic",
+           es ? "GLES" : "GL core", vendor, renderer);
+    result = exercise(es) ? 0 : 1;
+done:
+    if (result)
+        fprintf(stderr, "Failed %s sampler test (EGL 0x%04x)\n", es ? "GLES" : "GL core", eglGetError());
+    if (ctx != EGL_NO_CONTEXT) {
+        if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT))
+            result = 1;
+        if (!eglDestroyContext(display, ctx))
+            result = 1;
+    }
+    if (surface != EGL_NO_SURFACE && !eglDestroySurface(display, surface))
+        result = 1;
+    return result;
+}
+
+int main(int argc, char **argv)
+{
+    bool reference = argc == 2 && !strcmp(argv[1], "--reference");
+    bool board = argc == 3 && !strcmp(argv[1], "--board");
+    if (!reference && !board) {
+        fprintf(stderr, "Usage: %s (--reference | --board /dev/dri/renderDNNN)\n", argv[0]);
+        return 2;
+    }
+    int fd = -1, result = 2;
+    struct gbm_device *gbm = NULL;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    if (reference) {
+        if (!reference_env())
+            return 2;
+        display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
+    } else {
+        const char *json = getenv("__EGL_VENDOR_LIBRARY_FILENAMES");
+        if (!json || json[0] != '/' || strchr(json, ':') ||
+            strcmp(strrchr(json, '/') + 1, "50_g31.json")) {
+            fputs("Select only the packaged 50_g31.json for board diagnostics\n", stderr);
+            return 2;
+        }
+        fd = render_node(argv[2]);
+        if (fd < 0) {
+            fputs("Board mode requires G31_DIAGNOSTIC=1 and an explicit render node\n", stderr);
+            return 2;
+        }
+        gbm = gbm_create_device(fd);
+        const char *backend = gbm ? gbm_device_get_backend_name(gbm) : NULL;
+        if (!backend || strcmp(backend, "g31"))
+            goto done;
+        display = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
+    }
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL))
+        goto done;
+    const char *vendor = eglQueryString(display, EGL_VENDOR);
+    if (!vendor || strcmp(vendor, reference ? "Mesa Project" : "G31")) {
+        fprintf(stderr, "Unexpected EGL vendor %s\n", vendor ? vendor : "(null)");
+        goto done;
+    }
+    result = run(display, reference, false);
+    if (!result)
+        result = run(display, reference, true);
+done:
+    if (result == 2)
+        fprintf(stderr, "Required EGL/GL provider unavailable (EGL 0x%04x)\n", eglGetError());
+    if (display != EGL_NO_DISPLAY && !eglTerminate(display) && !result)
+        result = 1;
+    if (gbm)
+        gbm_device_destroy(gbm);
+    if (fd >= 0)
+        close(fd);
+    if (!result)
+        puts(reference ? "llvmpipe sampler reference passed" : "G31 diagnostic sampler readback passed");
+    return result;
+}
