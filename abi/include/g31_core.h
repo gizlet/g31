@@ -19,6 +19,7 @@ enum { G31_FRAMEBUFFER = 4096 };
 enum { G31_SURFACE_DEPTH = 8192 };
 enum { G31_LEGACY_STATE = 16384, G31_DESKTOP_COMPAT = 0x10030a2 };
 enum { G31_BUFFER_TRANSFER = 32768 };
+enum { G31_GRAPHICS = 65536 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -54,6 +55,26 @@ struct g31_gl_api {
     uint32_t (*clear_mask)(uint32_t mask, uint32_t rgba);
     const struct g31_frame_api *(*framebuffer)(void);
 };
+/* Linear single-sample color. Byte offsets start at the bound BO's base.
+ * vertices is a GPU buffer containing location 0 float pairs. Zero stride
+ * repeats one vertex. clear points to RGBA bytes or is NULL to load color.
+ * A clear without geometry uses NULL pipeline and vertices and zero vertex
+ * fields. This record and clear are borrowed only through submit's return. */
+struct g31_graphics_draw {
+    void *vertices;
+    uint64_t vertex_offset;
+    uint32_t vertex_stride, vertex_count;
+    void *target;
+    uint64_t target_offset;
+    uint32_t row_pitch, width, height, bgra;
+    const uint8_t *clear;
+};
+struct g31_graphics {
+    void *(*compile)(const uint32_t *vs, size_t vwords, const char *ventry,
+                     const uint32_t *fs, size_t fwords, const char *fentry);
+    void (*destroy)(void *pipeline);
+    void *(*submit)(void *device, void *pipeline, const struct g31_graphics_draw *draw);
+};
 struct g31_api_v1 {
     struct g31_header header;
     void *(*open)(int fd);
@@ -81,6 +102,7 @@ struct g31_api_v1 {
     void *(*transfer_buffer)(void *device, void *src, uint64_t src_offset,
                              void *dst, uint64_t dst_offset, uint64_t bytes,
                              uint32_t pattern, const uint8_t *data);
+    const struct g31_graphics *(*graphics)(void);
 };
 const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
 #ifdef __cplusplus

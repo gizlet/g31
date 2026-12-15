@@ -22,6 +22,7 @@ pub const FRAMEBUFFER: u64 = 4096;
 pub const SURFACE_DEPTH: u64 = 8192;
 pub const LEGACY_STATE: u64 = 16384;
 pub const BUFFER_TRANSFER: u64 = 32768;
+pub const GRAPHICS: u64 = 65536;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -94,7 +95,40 @@ pub struct Api {
         pattern: u32,
         data: *const u8,
     ) -> Handle,
+    pub graphics: extern "C" fn() -> *const Graphics,
 }
+#[repr(C)]
+pub struct Graphics {
+    pub compile: unsafe extern "C" fn(
+        vs: *const u32,
+        vwords: usize,
+        ventry: *const std::ffi::c_char,
+        fs: *const u32,
+        fwords: usize,
+        fentry: *const std::ffi::c_char,
+    ) -> Handle,
+    pub destroy: unsafe extern "C" fn(Handle),
+    pub submit: unsafe extern "C" fn(Handle, Handle, *const GraphicsDraw) -> Handle,
+}
+
+/// All offsets and strides are in bytes. The optional clear value is a
+/// borrowed, logical RGBA8 value. NULL requests a load of the previous color.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicsDraw {
+    pub vertices: Handle,
+    pub vertex_offset: u64,
+    pub vertex_stride: u32,
+    pub vertex_count: u32,
+    pub target: Handle,
+    pub target_offset: u64,
+    pub row_pitch: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: u32,
+    pub clear: *const u8,
+}
+
 #[repr(C)]
 pub struct Compute {
     pub compile: unsafe extern "C" fn(
@@ -224,7 +258,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Api, transfer), 72);
         assert_eq!(std::mem::offset_of!(Api, compute), 136);
         assert_eq!(std::mem::offset_of!(Api, transfer_buffer), 144);
-        assert_eq!(API_BYTES, 152);
+        assert_eq!(std::mem::offset_of!(Api, graphics), 152);
+        assert_eq!(API_BYTES, 160);
+        assert_eq!(size_of::<Graphics>(), 24);
+        assert_eq!(size_of::<GraphicsDraw>(), 64);
+        assert_eq!(std::mem::offset_of!(GraphicsDraw, target), 24);
+        assert_eq!(std::mem::offset_of!(GraphicsDraw, clear), 56);
         assert_eq!(size_of::<Compute>(), 56);
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
@@ -234,6 +273,15 @@ mod tests {
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         assert!(h.supports(1, 0, 144, PRIME));
+        assert!(h.supports(1, 0, 152, PRIME));
+        assert!(!h.supports(1, 0, API_BYTES, GRAPHICS));
+        assert!(
+            !Header {
+                bytes: 152,
+                ..Header::new(!0)
+            }
+            .supports(1, 0, API_BYTES, GRAPHICS)
+        );
         assert!(!h.supports(1, 0, API_BYTES, BUFFER_TRANSFER));
         let old = Header {
             bytes: 144,

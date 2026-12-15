@@ -3,6 +3,7 @@
 mod compute;
 mod fence;
 pub mod gl;
+mod graphics;
 pub mod interop;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
@@ -29,7 +30,8 @@ static TABLE: Api = Api {
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE
-            | g31_abi::BUFFER_TRANSFER,
+            | g31_abi::BUFFER_TRANSFER
+            | g31_abi::GRAPHICS,
     ),
     open,
     close,
@@ -48,6 +50,7 @@ static TABLE: Api = Api {
     interop: interop::table,
     compute: compute::table,
     transfer_buffer,
+    graphics: graphics::table,
 };
 
 #[unsafe(no_mangle)]
@@ -254,7 +257,7 @@ mod tests {
         // SAFETY: the static core provider covers its advertised size.
         let api = unsafe { g31_abi::resolve(g31_get_api_v1, g31_abi::BUFFER_TRANSFER) }.unwrap();
         assert!(std::ptr::eq(old, &api.header));
-        assert_eq!(api.header.bytes, 152);
+        assert_eq!(api.header.bytes, 160);
         // SAFETY: NULL opaque handles must be rejected before submission.
         let data = [0u8; 4];
         for update in [std::ptr::null(), data.as_ptr()] {
