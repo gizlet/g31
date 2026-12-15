@@ -40,7 +40,6 @@ impl Pass {
                 {
                     return Err(invalid("invalid streamed triangle bindings"));
                 }
-                super::super::batch::vertex_bindings(p, &r.state)?;
             }
         }
         Ok(())
@@ -439,6 +438,91 @@ mod tests {
         assert_eq!(attachment_offset(256).unwrap(), 256);
         for bad in [1, 63, 65, 1 << 32, u64::MAX] {
             assert!(attachment_offset(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn primitive_boundaries_and_invalid_tail_state_precede_any_snapshot() {
+        use crate::{DepthBias, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive};
+        let p = gradient().unwrap();
+        let mut ops: Vec<_> = (0..1040)
+            .map(|i| {
+                let RenderOp::Draw(mut r) = draw(&p) else {
+                    unreachable!()
+                };
+                r.state.primitive = if i % 2 == 0 {
+                    Primitive::Points
+                } else {
+                    Primitive::Lines
+                };
+                RenderOp::Draw(r)
+            })
+            .collect();
+        // Cost is one VT record per assembled point or line, independent
+        // of width and sample count. A Keep restore is two triangles/layer.
+        let pass = Pass {
+            mode: SampleMode::Layered4,
+            ..ZS
+        };
+        assert_eq!(trace(pass, ColorLoad::Keep, &ops), [1008, 32]);
+        for state in [
+            RasterState {
+                primitive: Primitive::Points,
+                programmable_point_size: true,
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Points,
+                primitive_size: MAX_POINT_SIZE + 1.,
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Lines,
+                primitive_size: MAX_LINE_WIDTH + 1.,
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Lines,
+                primitive_size: 0.,
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Points,
+                primitive_size: f32::NAN,
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Lines,
+                depth_bias: Some(DepthBias::default()),
+                ..Default::default()
+            },
+            RasterState {
+                depth_bias: Some(DepthBias {
+                    factor: f32::INFINITY,
+                    units: 0.,
+                }),
+                ..Default::default()
+            },
+            RasterState {
+                depth_bias: Some(DepthBias {
+                    factor: 0.,
+                    units: f32::MAX,
+                }),
+                ..Default::default()
+            },
+        ] {
+            let Some(RenderOp::Draw(last)) = ops.last_mut() else {
+                unreachable!()
+            };
+            last.state = state;
+            let result = pass.run(
+                ColorLoad::Keep,
+                &ops,
+                &[] as &[&u32],
+                |_| unreachable!(),
+                |_, _, _, _| panic!("published invalid prefix"),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
     }
 

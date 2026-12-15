@@ -26,6 +26,8 @@ pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
         || p.uniform_words() != 0
         || p.sampler().is_some()
         || p.clip_distance_mask() != 0
+        || p.writes_point_size()
+        || p.reads_point_coord()
         || p.restores_depth()
         || p.interpolator_count() > 1
         || p.color_attribute().is_some()
@@ -198,7 +200,10 @@ impl Device {
             vertices,
             inputs,
             SampleMode::Single,
-            RasterState::default(),
+            RasterState {
+                first_provoking: true,
+                ..Default::default()
+            },
         )
     }
 
@@ -227,6 +232,7 @@ impl Device {
             inputs,
             SampleMode::Layered4,
             RasterState {
+                first_provoking: true,
                 sample_mask: sample_mask & 15,
                 alpha_to_coverage,
                 ..Default::default()

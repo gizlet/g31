@@ -15,7 +15,10 @@ pub use blit::BufferTransfer;
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
 pub use g31_bifrost::Samples;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
-pub use g31_bifrost::raster::{BlendMode, Compare, DepthTest, RasterState, StencilOp, StencilTest};
+pub use g31_bifrost::raster::{
+    BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
+    RasterState, StencilOp, StencilTest,
+};
 pub use g31_bifrost::texture::{Filter, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap};
 pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind};

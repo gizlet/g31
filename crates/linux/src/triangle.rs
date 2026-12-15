@@ -3,6 +3,7 @@
 pub(super) mod batch;
 mod clip;
 pub(super) mod input;
+mod interface;
 mod mixed;
 pub(super) mod mrt;
 pub(super) mod pass;
@@ -47,6 +48,8 @@ fn graph(
         texture: None,
         fetch: None,
         blends: [None; 8],
+        vertices: 3,
+        programmable: false,
     };
     batch_graph(
         mappings,
@@ -68,6 +71,8 @@ struct Record<'a> {
     texture: Option<raster::TextureInfo>,
     fetch: Option<vertices::Fetch>,
     blends: batch::blends::Calls,
+    vertices: usize,
+    programmable: bool,
 }
 
 /// Validate all indirect fetches against the linked shader, independent
@@ -100,12 +105,7 @@ fn vertex_layout(
     } else {
         (832, 960, 1)
     };
-    let stride = 16 * count as u64;
-    if (ptr(g, 456) >> 32) & 0xffff != count as u64
-        || ptr(g, 768) & 63 != 1
-        || ptr(g, 776) != (((3 * stride) << 32) | stride)
-        || g[784..800].iter().any(|&b| b != 0)
-    {
+    if (ptr(g, 456) >> 32) & 0xffff != count as u64 || g[784..800].iter().any(|&b| b != 0) {
         return Err(invalid("invalid vertex attribute buffer"));
     }
     for i in 0..count {
@@ -283,27 +283,61 @@ fn batch_graph(
             )
         };
         let streams = program.map_or(0, Program::interpolator_count);
+        let size_output = program.is_some_and(Program::writes_point_size);
+        let outputs = streams + 1 + usize::from(size_output);
+        let n = record.vertices;
+        let mode = match n {
+            1 => 1u32,
+            2 => 2,
+            3 => 8,
+            _ => return Err(invalid("invalid primitive vertex count")),
+        };
+        let bytes = 16 * n as u64;
+        let descriptor = |offset| [ptr(g, offset), ptr(g, offset + 8)];
+        let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+        // One already assembled primitive per job. No instancing, restart,
+        // index buffer or base-vertex adjustment survives the GL snapshot.
+        if record.programmable && (n != 1 || !size_output)
+            || word(32) != n as u32 - 1
+            || word(224) != word(32)
+            || word(244) != word(32)
+            || word(36) != 0x2800_0000
+            || word(40) != 5 << 26
+            || word(228) != word(36)
+            || word(232) & !(1 << 15)
+                != mode | (u32::from(record.programmable) << 12) | (3 << 16) | (6 << 26)
+            || ptr(g, 236) != 0
+            || ptr(g, 248) != 0
+            || word(64) != 3
+            || word(320) & !0x1e0 != 3
+            || ptr(g, 68) != 0
+            || ptr(g, 324) != 0
+        {
+            return Err(invalid("invalid primitive invocation or vertex range"));
+        }
         let smooth = streams > 0;
         if streams > 3
-            || (ptr(g, 456) >> 48) as usize != streams + 1
+            || (ptr(g, 456) >> 48) as usize != outputs
             || (ptr(g, 520) >> 48) as usize != streams
         {
             return Err(invalid("shader varying interface mismatch"));
         }
-        let table = if program.is_some_and(|p| p.clip_distance_mask() != 0) {
+        let table = if size_output || program.is_some_and(|p| p.clip_distance_mask() != 0) {
             triangle::CLIP_BUFFERS
         } else if smooth {
             triangle::VARYING_BUFFERS
         } else {
             800
         };
-        let table_range = geo(table as u64, 16 * (streams + 2) as u64);
+        let table_range = geo(table as u64, 16 * (outputs + 1) as u64);
         let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.fetch {
             if [a, b, c, d].contains(&fetch.mapping.bo())
                 || writes(fetch.mapping.bo())
                 || mrt.is_some()
                 || depth.is_some()
                 || record.texture.is_some()
+                || n != 3
+                || size_output
             {
                 return Err(invalid("external vertex storage overlaps draw resources"));
             }
@@ -313,7 +347,7 @@ fn batch_graph(
             (832, Address::new(bo, fetch.start, fetch.size), 1)
         } else {
             let (table, at, count) = vertex_layout(g, program)?;
-            (table, geo(at, 48 * count), count)
+            (table, geo(at, bytes * count), count)
         };
         let push = |linked: usize, old: u64| {
             if program.is_some() {
@@ -346,7 +380,7 @@ fn batch_graph(
             },
             32,
         );
-        let positions = geo(1024, 48);
+        let positions = geo(POSITIONS as u64, bytes);
         if program.is_some_and(|p| p.sampler().is_some()) {
             let info = record.texture.ok_or(invalid("missing sampled texture"))?;
             let m = info.mapping;
@@ -428,22 +462,47 @@ fn batch_graph(
             (128, geo(768, 32)),
             (136, geo(input_table, 8 * attribute_count)),
             (144, table_range),
-            (152, geo(840, 8 * (streams + 1) as u64)),
+            (152, geo(840, 8 * outputs as u64)),
             (176, storage),
         ] {
             first.reference(vertex, target, ptr(g, field));
         }
         first.reference(geo(448, 64), shader(0), ptr(g, 448));
-        let terminator = table + (streams + 1) * 16;
-        if ptr(g, table) & 63 != 1
-            || ptr(g, table + 8) != (48 << 32 | 16)
-            || ptr(g, 840) != (94 << 22)
-            || g[terminator..terminator + 16].iter().any(|&b| b != 0)
-        {
+        let terminator = table + outputs * 16;
+        if ptr(g, 840) != (94 << 22) || g[terminator..terminator + 16].iter().any(|&b| b != 0) {
             return Err(invalid("invalid position or varying buffer table"));
         }
-        first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
-        first.reference(table_range, positions, ptr(g, table) & !63);
+        if record.fetch.is_some() {
+            first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
+        } else {
+            first
+                .primitive_stream(
+                    geo(768, 32),
+                    vertex_data,
+                    n,
+                    16 * attribute_count as u32,
+                    descriptor(768),
+                )
+                .map_err(io::Error::other)?;
+        }
+        first
+            .primitive_stream(table_range, positions, n, 16, descriptor(table))
+            .map_err(io::Error::other)?;
+        if size_output {
+            // The VS writes this last varying even when the tiler is
+            // consuming a fixed size or drawing a different primitive.
+            let slot = streams + 1;
+            if ptr(g, 840 + 8 * slot) != (199 << 22) | slot as u64 {
+                return Err(invalid("invalid half-float point size output"));
+            }
+            let sizes = geo(triangle::POINT_SIZE as u64, 2 * n as u64);
+            first
+                .primitive_stream(table_range, sizes, n, 2, descriptor(table + 16 * slot))
+                .map_err(io::Error::other)?;
+            if record.programmable {
+                first.reference(tiler, sizes, ptr(g, 256));
+            }
+        }
         if has_fs_data {
             first.reference(tiler, fs_push, ptr(g, 368));
         }
@@ -471,19 +530,20 @@ fn batch_graph(
             second.indirect(arena, table_range);
             second.indirect(arena, attribute);
             for index in 0..streams {
-                let data = geo((triangle::VARYING_DATA + 64 * index) as u64, 48);
+                let data = geo((triangle::VARYING_DATA + 64 * index) as u64, bytes);
                 let offset = table + 16 * (index + 1);
-                let va = ptr(g, offset);
-                if va & 63 != 1
-                    || ptr(g, offset + 8) != (48 << 32 | 16)
-                    || ptr(g, 848 + 8 * index) != ((191 << 22) | (index + 1) as u64)
-                {
+                if ptr(g, 848 + 8 * index) != ((191 << 22) | (index + 1) as u64) {
                     return Err(invalid("invalid interpolation stream"));
                 }
-                first.reference(table_range, data, va & !63);
-                second.reference(table_range, data, va & !63);
+                for chain in [&mut first, &mut second] {
+                    chain
+                        .primitive_stream(table_range, data, n, 16, descriptor(offset))
+                        .map_err(io::Error::other)?;
+                }
             }
-            second.reference(table_range, positions, ptr(g, table) & !63);
+            second
+                .primitive_stream(table_range, positions, n, 16, descriptor(table))
+                .map_err(io::Error::other)?;
         } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
             return Err(invalid("unexpected fragment varying pointer"));
         }
@@ -539,6 +599,9 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Submitted> {
+        if let Some((program, _)) = linked {
+            interface::validate(program)?;
+        }
         if linked.is_some_and(|(program, _)| {
             program.position_components() != 2
                 || program.color_attribute().is_some()
@@ -606,6 +669,11 @@ impl Device {
         {
             image
                 .bind_clip_streams(addresses.geometry, p.interpolator_count())
+                .map_err(io::Error::other)?;
+        }
+        if linked.is_some_and(|(p, _)| p.writes_point_size()) {
+            image
+                .bind_point_size(addresses.geometry)
                 .map_err(io::Error::other)?;
         }
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);

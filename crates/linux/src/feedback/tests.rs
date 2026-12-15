@@ -313,6 +313,44 @@ fn color_and_coordinate_exports_use_separate_attributes_and_one_rebased_output()
 }
 
 #[test]
+fn point_and_line_capture_write_only_the_raw_f32_size_per_real_vertex() {
+    let v=graphics::compile_shader(Shader::Vertex,
+        "#version 330 core\nlayout(location=0)in vec3 p; uniform float scale; void main(){gl_Position=vec4(p.xy,0.0,1.0); gl_PointSize=p.z*scale+1.0;}").unwrap();
+    let f=graphics::compile_shader(Shader::Fragment,
+        "#version 330 core\nlayout(location=0)out vec4 result;void main(){result=vec4(gl_PointCoord,0.0,1.0);}").unwrap();
+    let p = graphics::link_with_feedback(&v, Some(&f), 0, &[], 1, &["gl_PointSize"], true).unwrap();
+    assert!(p.writes_point_size());
+    for count in [1, 2, 3, 65_536] {
+        let plan = Plan::new(&p, &[-2.], count).unwrap();
+        assert_eq!(plan.strides, [4]);
+        let target = outputs(&plan);
+        let bindings = storage(&plan, &target);
+        let jobs = plan.encode(bindings).unwrap();
+        assert!(valid(&plan, bindings, &jobs));
+        let mut total = 0;
+        for g in &jobs {
+            assert_eq!(word(g, 480) >> 22, 167); // Generic R32F, never R16F.
+            assert_eq!(word(g, 392), 4);
+            assert_eq!(word(g, 396), 4 * (word(g, 32) + 1));
+            total += word(g, 396);
+        }
+        assert_eq!(total as usize, 4 * count);
+        let short = [Mapping {
+            size: target[0].size - 1,
+            ..target[0]
+        }];
+        assert!(!valid(
+            &plan,
+            Storage {
+                targets: &short,
+                ..bindings
+            },
+            &jobs
+        ));
+    }
+}
+
+#[test]
 fn combined_program_submits_only_the_stream_out_code_and_its_live_push_words() {
     let vs = graphics::compile_shader(
         Shader::Vertex,

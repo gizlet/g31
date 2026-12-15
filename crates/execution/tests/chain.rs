@@ -108,6 +108,95 @@ fn vertex_stream_tracks_prefix_stride_and_final_vertex_range() {
 }
 
 #[test]
+fn primitive_streams_use_only_the_inclusive_vertex_count_and_their_own_stride() {
+    for count in 1usize..=3 {
+        for stride in [2u32, 16, 32, 48] {
+            let bytes = count as u64 * u64::from(stride);
+            let storage = Mapping {
+                size: 1856 + bytes,
+                ..mapping(1)
+            };
+            let mut space = AddressSpace::new(storage.file);
+            let bo = space.insert(storage).unwrap();
+            let table = Address::new(bo, 768, 32);
+            let data = Address::new(bo, 1856, bytes);
+            let descriptor = [
+                (storage.gpu_va + 1856) | 1,
+                (bytes << 32) | u64::from(stride),
+            ];
+            let root = Address::new(bo, 0, 192);
+            let mut chain = Chain::new(root);
+            chain.indirect(root, table);
+            chain
+                .primitive_stream(table, data, count, stride, descriptor)
+                .unwrap();
+            assert!(space.check(&chain).is_ok());
+            space.remove(bo).unwrap();
+            space
+                .insert(Mapping {
+                    size: storage.size - 1,
+                    ..storage
+                })
+                .unwrap();
+            assert_eq!(space.check(&chain).unwrap_err(), Error::InvalidRange);
+            for (addr, n, pitch, words) in [
+                (
+                    Address {
+                        offset: 833,
+                        ..data
+                    },
+                    count,
+                    stride,
+                    descriptor,
+                ),
+                (
+                    Address {
+                        offset: 768,
+                        ..data
+                    },
+                    count,
+                    stride,
+                    descriptor,
+                ),
+                (
+                    Address {
+                        bytes: bytes + 1,
+                        ..data
+                    },
+                    count,
+                    stride,
+                    descriptor,
+                ),
+                (
+                    Address {
+                        bo: mapping(2).bo(),
+                        ..data
+                    },
+                    count,
+                    stride,
+                    descriptor,
+                ),
+                (data, count + 1, stride, descriptor),
+                (data, count, stride + 1, descriptor),
+                (data, count, stride, [descriptor[0] ^ 2, descriptor[1]]),
+                (
+                    data,
+                    count,
+                    stride,
+                    [descriptor[0], descriptor[1] ^ (1 << 32)],
+                ),
+            ] {
+                assert!(
+                    chain
+                        .primitive_stream(table, addr, n, pitch, words)
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn blend_pc_and_return_cover_the_exact_fragment_tail_and_blend_executable() {
     let code = Mapping {
         gpu_va: (1 << 32) - 4096,

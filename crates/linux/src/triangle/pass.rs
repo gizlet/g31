@@ -201,9 +201,7 @@ impl RenderOp<'_> {
     fn triangles(&self, depth: bool) -> io::Result<usize> {
         Ok(match self {
             RenderOp::Draw(r) => {
-                if r.draw.program.vertex_only() {
-                    return Err(invalid("capture-only program used for rasterization"));
-                }
+                super::batch::vertex_bindings(r.draw.program, &r.state)?;
                 if r.draw.program.output_mask() & !1 != 0 {
                     return Err(invalid("multiple shader outputs require MRT routing"));
                 }

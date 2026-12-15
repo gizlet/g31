@@ -294,6 +294,52 @@ impl Chain {
         Ok(())
     }
 
+    /// Per-primitive records keep inputs, SNAP positions, interpolants and
+    /// optional half-float point sizes in the same geometry BO. Unlike a
+    /// strided VBO, these streams are tightly packed with no prefix. Expose
+    /// exactly the active vertices to the GPU, including the last instance.
+    pub fn primitive_stream(
+        &mut self,
+        table: Address,
+        data: Address,
+        vertices: usize,
+        stride: u32,
+        words: [u64; 2],
+    ) -> Result<(), Error> {
+        if data.bo != table.bo {
+            return Err(Error::StaleObject);
+        }
+        if !(1..=3).contains(&vertices)
+            || !matches!(stride, 2 | 16 | 32 | 48)
+            || table.bytes < 32
+            || data.bytes != vertices as u64 * u64::from(stride)
+        {
+            return Err(Error::InvalidRange);
+        }
+        if !table.offset.is_multiple_of(16)
+            || !table.bytes.is_multiple_of(16)
+            || !data.offset.is_multiple_of(64)
+        {
+            return Err(Error::InvalidAlignment);
+        }
+        let table_end = table
+            .offset
+            .checked_add(table.bytes)
+            .ok_or(Error::InvalidRange)?;
+        let data_end = data
+            .offset
+            .checked_add(data.bytes)
+            .ok_or(Error::InvalidRange)?;
+        if table.offset < data_end && data.offset < table_end {
+            return Err(Error::InvalidRange);
+        }
+        if words[0] & 63 != 1 || words[1] != (data.bytes << 32) | u64::from(stride) {
+            return Err(Error::UncoveredAddress);
+        }
+        self.reference(table, data, words[0] & !63);
+        Ok(())
+    }
+
     /// v7 BLEND shader descriptors carry two truncated pointers (Return
     /// Value in word 2, PC in word 3). Both inherit the high 32 bits of
     /// the fragment PC. The return offset, if present, points into that

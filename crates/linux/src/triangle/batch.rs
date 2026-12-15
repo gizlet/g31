@@ -47,6 +47,13 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
     if program.vertex_only() {
         return Err(invalid("capture-only vertices cannot enter a tiler pass"));
     }
+    if state.programmable_point_size
+        && (!program.writes_point_size() || state.primitive != crate::Primitive::Points)
+    {
+        return Err(invalid(
+            "programmable size requires a point with a size export",
+        ));
+    }
     state.validate_vertex_inputs().map_err(io::Error::other)?;
     let position = match program.position_components() {
         2 => state.position_z.is_none(),
@@ -95,6 +102,7 @@ impl<'a> Plan<'a> {
             {
                 offsets.push(offsets[n]);
             } else {
+                super::interface::validate(draw.program)?;
                 let bytes = draw.program.code();
                 if code.len() + bytes.len() > blends::LIMIT {
                     return Err(invalid("linked programs exceed the executable BO limit"));
@@ -205,6 +213,13 @@ impl<'a> Plan<'a> {
                     .bind_smooth_streams(geometry, program.interpolator_count())
                     .map_err(io::Error::other)?;
             }
+            // Every invocation of a VS that writes gl_PointSize needs a
+            // live destination, even when its result is not used for tiling.
+            if program.writes_point_size() {
+                instance
+                    .bind_point_size(geometry)
+                    .map_err(io::Error::other)?;
+            }
             if let Some(mrt) = self.mrt {
                 let outputs = program.output_mask();
                 let routes = &mrt.routes[i];
@@ -241,6 +256,9 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if let Some(fetch) = self.stream.and_then(|s| s.fetch(i)) {
+                if state.primitive != crate::Primitive::Triangles || program.writes_point_size() {
+                    return Err(invalid("invalid primitive for an external triangle list"));
+                }
                 fetch.encode(&mut instance.geometry);
             }
             if let Some(info) = self.textures[i] {
@@ -322,6 +340,13 @@ impl<'a> Plan<'a> {
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
             let program = self.draws[i].program;
+            self.states[i]
+                .validate_primitive(
+                    geometry,
+                    self.draws[i].triangle.size,
+                    program.writes_point_size(),
+                )
+                .map_err(io::Error::other)?;
             records.push(Record {
                 geometry,
                 program: Some(program),
@@ -330,6 +355,8 @@ impl<'a> Plan<'a> {
                 texture: self.textures[i],
                 fetch: self.stream.and_then(|s| s.fetch(i)),
                 blends,
+                vertices: self.states[i].primitive.vertices(),
+                programmable: self.states[i].programmable_point_size,
             });
         }
         batch_graph(
@@ -679,6 +706,7 @@ mod tests {
     mod blend;
     mod msaa;
     mod outputs;
+    mod primitives;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;
     const BASE: Addresses = Addresses {
@@ -1545,6 +1573,9 @@ mod tests {
             plan.order = StoreOrder::Bgra;
             plan.output_offset = 128;
             plan.textures[..first].fill(Some(texture));
+            for state in &mut plan.states[first..] {
+                state.first_provoking = true;
+            }
             plan.stream = Some(Stream::new(source, maps[4], 60, 20, 6, keep).unwrap());
             let mut packet = plan.encode(BASE, 0x809).unwrap();
             let (s, js1, js0) = plan.graph(&packet, maps).unwrap();
@@ -1578,6 +1609,7 @@ mod tests {
                 .enumerate()
             {
                 let g = &packet.draws[first + k];
+                assert_eq!(ptr(g, 232) & 0xffff, 0x8008);
                 assert_eq!(ptr(g, 768), base);
                 assert_eq!(ptr(g, 776), size << 32 | 20);
                 assert_eq!(ptr(g, 832), skip << 32 | 0x2bc04200);
@@ -1597,6 +1629,11 @@ mod tests {
                 );
                 packet.draws[first + 1][at] ^= 64;
             }
+            for primitive in [crate::Primitive::Lines, crate::Primitive::Points] {
+                plan.states[first].primitive = primitive;
+                assert!(plan.encode(BASE, 0x809).is_err());
+            }
+            plan.states[first].primitive = crate::Primitive::Triangles;
             plan.stream = Some(Stream::new(source, maps[4], 60, 20, 3, keep).unwrap());
             assert!(plan.encode(BASE, 0x809).is_err());
         }
