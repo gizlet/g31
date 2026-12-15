@@ -1022,6 +1022,181 @@ mod tests {
     }
 
     #[test]
+    fn linked_color_and_uv_streams_are_isolated_between_adjacent_draws() {
+        use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
+        let vs = compile_uv_vertex(include_str!("../../../compiler/tests/shaders/colored.vert"))
+            .unwrap();
+        let fs =
+            compile_sampled_fragment(include_str!("../../../compiler/tests/shaders/colored.frag"))
+                .unwrap();
+        let program = link(&vs, &fs).unwrap();
+        assert_eq!(program.position_components(), 3);
+        assert_eq!(program.color_attribute(), Some("vertexColor"));
+        assert_eq!(program.interpolator_count(), 2);
+        assert_eq!(program.uniform_words(), 20);
+        // Decode (message, ADD opcode, wait mask) independently of the emitter.
+        let messages = |code: &[u8]| {
+            code.as_chunks::<16>()
+                .0
+                .iter()
+                .filter_map(|clause| {
+                    let kind = (clause[14] >> 6) | ((clause[15] & 7) << 2);
+                    let op =
+                        ((ptr(clause, 8) >> 2) & 0x1ffff) as u32 | (u32::from(clause[0] & 7) << 17);
+                    let wait = (ptr(clause, 8) >> 43) as u8;
+                    (kind != 0).then_some((kind, op, wait))
+                })
+                .collect::<Vec<_>>()
+        };
+        let (vs, fs) = program.code().split_at(program.fragment_entry());
+        assert_eq!(
+            messages(vs),
+            [
+                (2, 0x43848, 1),
+                (2, 0xc0848, 1),
+                (6, 0xc9e88, 1), // UV
+                (2, 0x43888, 1),
+                (2, 0xc0888, 1),
+                (6, 0xc9e88, 1), // RGBA
+                (2, 0x43808, 1),
+                (2, 0xc0808, 1),
+                (6, 0xc9e88, 0), // position
+            ]
+        );
+        assert_eq!(
+            messages(fs),
+            [
+                (1, 0x5030c, 1),
+                (1, 0x50304, 1), // save color before UV
+                (3, 0x58008, 1),
+                (13, 0xc8f41, 0xc1),
+                (9, 0xca960, 0),
+            ]
+        );
+
+        let mut uniforms = [0.; 20];
+        for i in [0, 5, 10, 15] {
+            uniforms[i] = 1.;
+        }
+        uniforms[16..].copy_from_slice(&[0.75, 1., 0.25, 0.875]);
+        let plain = gradient().unwrap();
+        let mut draws = [BatchDraw {
+            program: &program,
+            triangle: INPUT,
+            uniforms: &uniforms,
+        }; 3];
+        draws[0] = BatchDraw {
+            program: &plain,
+            triangle: INPUT,
+            uniforms: &[1.; 6],
+        };
+        draws[2].triangle.points = [[0.25, -0.125], [0.5, 0.], [0.125, 0.5]];
+        let mut plan = Plan::new(&draws).unwrap();
+        let texture = TextureInfo::probe(Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 4096,
+            gpu_va: 0x07000000,
+            ..map()[0]
+        });
+        plan.textures[1..].fill(Some(texture));
+        plan.states[1] = RasterState {
+            position_z: Some([-1., 0., 1.]),
+            uv: Some([[0., 0.], [1., 0.], [0., 1.]]),
+            colors: Some([[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]]),
+            ..Default::default()
+        };
+        plan.states[2] = RasterState {
+            position_z: Some([0.25, 0.5, 0.75]),
+            uv: Some([[-0.125, 1.], [1., 1.], [0., 0.]]),
+            colors: Some([[0.5, 0., 0., 0.25]; 3]),
+            ..Default::default()
+        };
+        let mut packet = plan.encode(BASE, 0x809).unwrap();
+        let mut maps = map();
+        maps[2].size = 16384;
+        let (space, first, second) = plan.graph(&packet, maps).unwrap();
+        assert_eq!(space.check(&first).unwrap().handles(), &[1, 3, 4, 6]);
+        assert_eq!(space.check(&second).unwrap().handles(), &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(ptr(&packet.draws[0], 768), BASE.geometry + 961);
+        assert_eq!(ptr(&packet.draws[1], 448), ptr(&packet.draws[2], 448));
+        for i in [1, 2] {
+            let g = &packet.draws[i];
+            let base = BASE.geometry + (i * GEOMETRY_BYTES) as u64;
+            let tiler = JobHeader::decode(&g[192..]).unwrap();
+            assert_eq!(tiler.dependencies, [2 * i as u16 + 1, 2 * i as u16]);
+            assert_eq!(ptr(g, 768), base + 2241);
+            assert_eq!(ptr(g, 136), base + 2384);
+            assert_eq!(ptr(g, 1872), base + 1921);
+            assert_eq!(ptr(g, 1888), base + 1985);
+            assert_eq!(ptr(g, 456) >> 32, 0x30003);
+            assert_eq!(ptr(g, 520), 0x0002_0000_0001_0001);
+            assert_eq!(ptr(g, 528) as u32, 0x2200);
+            for (j, [x, y]) in draws[i].triangle.points.into_iter().enumerate() {
+                let state = plan.states[i];
+                let [u, v] = state.uv.unwrap()[j];
+                let [r, g0, b, a] = state.colors.unwrap()[j];
+                let values = [
+                    x,
+                    y,
+                    state.position_z.unwrap()[j],
+                    1.,
+                    u,
+                    v,
+                    0.,
+                    1.,
+                    r,
+                    g0,
+                    b,
+                    a,
+                ];
+                for (lane, expected) in values.into_iter().enumerate() {
+                    let offset = 2240 + 48 * j + lane * 4;
+                    assert_eq!(&g[offset..offset + 4], &expected.to_le_bytes());
+                }
+            }
+        }
+        for off in [
+            128, 136, 144, 400, 408, 460, 462, 526, 768, 776, 780, 784, 856, 1888, 1896, 1904,
+            2384, 2388, 2392, 2396, 2400, 2404,
+        ] {
+            packet.draws[2][off] ^= 64;
+            assert!(
+                !plan
+                    .graph(&packet, maps)
+                    .is_ok_and(|(s, v, f)| s.check(&v).is_ok() && s.check(&f).is_ok()),
+                "draw 2 offset {off}"
+            );
+            packet.draws[2][off] ^= 64;
+        }
+        // Only JS1 reads the vertex input table. Truncating its final
+        // descriptor must fail preflight even when all prior vertices fit.
+        maps[0].size = (GEOMETRY_BYTES * 2 + 2407) as u64;
+        let (s, v, f) = plan.graph(&packet, maps).unwrap();
+        assert!(s.check(&v).is_err());
+        assert!(s.check(&f).is_ok());
+        let original = plan.states[2];
+        for bad in [
+            RasterState {
+                colors: None,
+                ..original
+            },
+            RasterState {
+                uv: None,
+                ..original
+            },
+            RasterState {
+                position_z: None,
+                ..original
+            },
+        ] {
+            plan.states[2] = bad;
+            assert!(plan.encode(BASE, 0x809).is_err());
+        }
+    }
+
+    #[test]
     fn full_batch_reaches_the_last_aligned_record() {
         let program = gradient().unwrap();
         let draws = vec![
