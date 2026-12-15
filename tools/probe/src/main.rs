@@ -21,6 +21,7 @@ fn inspect(node: &Path, submit: bool) -> io::Result<Value> {
         report["js0_rgba8"] = json!(device.probe_clear(timeout)?);
         report["js0_tiled_mrt"] = json!(device.probe_tiled(timeout)?);
         report["triangle_pixels"] = json!(device.probe_triangle(timeout)?);
+        report["linked_triangle_pixels"] = json!(device.probe_program(timeout)?);
         let clock = device.probe_clock(timeout)?;
         report["timestamp"] = json!({"frequency_hz":clock.frequency_hz,"empty_ticks":clock.empty_ticks,
             "fragment_ticks":clock.fragment_ticks,"empty_ns":clock.empty_ns,

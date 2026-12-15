@@ -551,6 +551,7 @@ dependencies = [
  "g31-compiler",
  "g31-execution",
  "goblin",
+ "libc",
  "roxmltree",
  "serde",
  "serde_json",

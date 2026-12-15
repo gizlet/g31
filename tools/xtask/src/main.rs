@@ -4,6 +4,7 @@ mod build;
 mod package;
 mod registry;
 mod replay;
+mod stats;
 mod verdict;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -91,6 +92,19 @@ fn dispatch(args: &[String]) -> Result<()> {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [cmd, opt, path] = args.as_slice()
+        && cmd == "analyze"
+        && opt == "--input"
+    {
+        let report = stats::evaluate(path.as_ref())
+            .unwrap_or_else(|e| json!({"status":"incomplete","exit":2,"error":format!("{e:#}")}));
+        println!("{report}");
+        return ExitCode::from(match report["exit"].as_u64() {
+            Some(0) => 0,
+            Some(1) => 1,
+            _ => 2,
+        });
+    }
     if let [cmd, m, manifest, r, runs] = args.as_slice()
         && cmd == "verdict"
         && m == "--manifest"

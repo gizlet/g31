@@ -11,6 +11,9 @@ const COLOR: u32 = 0x4000;
 const DEPTH: u32 = 0x100;
 const STENCIL: u32 = 0x400;
 fn record(c: &mut state::Context, e: u32) {
+    if let Ok(api) = state::dispatch() {
+        (api.record_error)(e);
+    }
     if c.error == 0 {
         c.error = e
     }
@@ -68,6 +71,13 @@ extern "C" fn error() -> u32 {
     current(false, 0, |c, _| std::mem::take(&mut c.error))
 }
 pub(super) fn proc(name: &CStr) -> Proc {
+    if let Ok(api) = state::dispatch() {
+        // SAFETY: name is NUL terminated and retained by the caller.
+        let f = unsafe { (api.get_proc)(name.as_ptr()) };
+        if !f.is_null() {
+            return f;
+        }
+    }
     match name.to_bytes() {
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,

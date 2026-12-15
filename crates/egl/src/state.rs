@@ -16,10 +16,17 @@ pub type Result<T> = std::result::Result<T, i32>;
 pub const GBM: u32 = 0x31d7;
 pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
 pub const AR24: u32 = u32::from_le_bytes(*b"AR24");
-pub const CAP: u64 =
-    g31_abi::LINEAR | g31_abi::CLEAR_RGBA8 | g31_abi::SURFACES | g31_abi::DEVICE_PINS;
+pub const CAP: u64 = g31_abi::LINEAR
+    | g31_abi::CLEAR_RGBA8
+    | g31_abi::SURFACES
+    | g31_abi::DEVICE_PINS
+    | g31_abi::SHADER_OBJECTS;
 pub fn api() -> Result<&'static g31_abi::Api> {
     g31_abi::core(CAP).ok_or(NOT_INITIALIZED)
+}
+pub fn dispatch() -> Result<&'static g31_abi::GlApi> {
+    // SAFETY: negotiated an immutable table in the resident core.
+    unsafe { (api()?.gl)().as_ref() }.ok_or(NOT_INITIALIZED)
 }
 
 pub fn id() -> Result<usize> {
@@ -153,6 +160,39 @@ pub struct Context {
     pub color: [u8; 4],
     pub error: u32,
     pub lost: bool,
+    shader: Option<Shader>,
+}
+struct Shader {
+    table: &'static g31_abi::GlApi,
+    handle: P,
+}
+// SAFETY: core shader handles are serialized by a per-context mutex and have
+// an independent bind check under the core's thread-ownership lock.
+unsafe impl Send for Shader {}
+impl Drop for Shader {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique external context token.
+        unsafe { (self.table.destroy)(self.handle) }
+    }
+}
+impl Context {
+    pub fn new(share: Option<&Arc<Mutex<Self>>>) -> Result<Self> {
+        let table = dispatch()?;
+        let share = share.map(|s| lock(s));
+        let other = share
+            .as_ref()
+            .and_then(|s| s.shader.as_ref())
+            .map_or(null_mut(), |s| s.handle);
+        // SAFETY: display and optional share token stay borrowed through create.
+        let handle = unsafe { (table.create)(0x30a0, other) };
+        if handle.is_null() {
+            return Err(BAD_ALLOC);
+        }
+        Ok(Self {
+            shader: Some(Shader { table, handle }),
+            ..Self::default()
+        })
+    }
 }
 struct Current {
     display: usize,
@@ -167,7 +207,17 @@ fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
     Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
 }
 pub fn unbind() {
-    CURRENT.with_borrow_mut(|b| *b = None);
+    CURRENT.with_borrow_mut(|b| {
+        if b.is_some()
+            && let Ok(table) = dispatch()
+        {
+            // SAFETY: null unbinds this thread only.
+            unsafe {
+                (table.bind)(null_mut());
+            }
+        }
+        *b = None;
+    });
 }
 pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
     display(handle, |d| {
@@ -207,6 +257,12 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
             } else {
                 bind(read)?
             };
+            if let Some(shader) = &lock(c).shader {
+                // SAFETY: the display retains c until after the new binding is installed.
+                if !unsafe { (shader.table.bind)(shader.handle) } {
+                    return Err(BAD_ACCESS);
+                }
+            }
             *prev = Some(Current {
                 display: handle as usize,
                 context: c.clone(),

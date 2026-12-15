@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
 anyhow = "1"
 serde_json.workspace = true
 tar = "0.4"

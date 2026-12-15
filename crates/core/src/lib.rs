@@ -17,7 +17,8 @@ static TABLE: Api = Api {
             | g31_abi::CLEAR_RGBA8
             | g31_abi::SURFACES
             | g31_abi::ASYNC_CLEAR
-            | g31_abi::DEVICE_PINS,
+            | g31_abi::DEVICE_PINS
+            | g31_abi::SHADER_OBJECTS,
     ),
     open,
     close,
@@ -32,6 +33,7 @@ static TABLE: Api = Api {
     clear_async: fence::clear_async,
     fence_status: fence::fence_status,
     fence_destroy: fence::fence_destroy,
+    gl: gl::table,
 };
 
 #[unsafe(no_mangle)]

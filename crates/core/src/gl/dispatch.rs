@@ -1,0 +1,375 @@
+//! API-facing shader and program operations shared by EGL and GLX.
+use super::objects::*;
+use g31_abi::{GlApi, Handle, allocate, release};
+use g31_compiler::graphics::Stage;
+use std::{
+    cell::RefCell,
+    ffi::{CStr, c_char, c_void},
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex},
+    thread::ThreadId,
+};
+
+const INVALID_ENUM: u32 = 0x500;
+struct Session {
+    owner: Mutex<Option<ThreadId>>,
+    state: Mutex<State>,
+}
+struct State {
+    binding: Binding,
+    error: u32,
+}
+struct Bound(Arc<Session>);
+impl Drop for Bound {
+    fn drop(&mut self) {
+        *lock(&self.0.owner) = None;
+    }
+}
+thread_local! {static CURRENT:RefCell<Option<Bound>>=const{RefCell::new(None)};}
+static TABLE: GlApi = GlApi {
+    create,
+    destroy,
+    bind,
+    get_proc,
+    record_error,
+};
+pub extern "C" fn table() -> *const GlApi {
+    &TABLE
+}
+
+unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
+    let client = match client {
+        0x30a0 => Client::Es,
+        0x30a2 => Client::Desktop,
+        _ => return null_mut(),
+    };
+    // SAFETY: share is null or the caller retains a live core context.
+    let group = if let Some(other) = unsafe { share.cast::<Arc<Session>>().as_ref() } {
+        let state = lock(&other.state);
+        if state.binding.client != client {
+            return null_mut();
+        }
+        state.binding.objects.clone()
+    } else {
+        Group::default()
+    };
+    allocate(Arc::new(Session {
+        owner: Mutex::new(None),
+        state: Mutex::new(State {
+            binding: Binding::new(client, group),
+            error: 0,
+        }),
+    }))
+    .cast()
+}
+unsafe extern "C" fn destroy(ctx: Handle) {
+    // SAFETY: transfer the external context handle. TLS retains bound state.
+    unsafe { release(ctx.cast::<Arc<Session>>()) }
+}
+unsafe extern "C" fn bind(ctx: Handle) -> bool {
+    CURRENT.with_borrow_mut(|old| {
+        // SAFETY: context ownership is retained through this handshake.
+        let Some(session) = (unsafe { ctx.cast::<Arc<Session>>().as_ref() }) else {
+            *old = None;
+            return true;
+        };
+        if old.as_ref().is_some_and(|c| Arc::ptr_eq(&c.0, session)) {
+            return true;
+        }
+        let mut owner = lock(&session.owner);
+        if owner.is_some() {
+            return false;
+        }
+        *owner = Some(std::thread::current().id());
+        drop(owner);
+        *old = Some(Bound(session.clone()));
+        true
+    })
+}
+fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    CURRENT.with_borrow(|bound| {
+        let Some(ctx) = bound else {
+            return T::default();
+        };
+        let mut state = lock(&ctx.0.state);
+        match call(&mut state.binding) {
+            Ok(v) => v,
+            Err(error) => {
+                if state.error == 0 {
+                    state.error = error
+                };
+                T::default()
+            }
+        }
+    })
+}
+extern "C" fn record_error(error: u32) {
+    current::<()>(|_| Err(error))
+}
+extern "C" fn get_error() -> u32 {
+    CURRENT.with_borrow(|bound| {
+        bound
+            .as_ref()
+            .map_or(0, |b| std::mem::take(&mut lock(&b.0.state).error))
+    })
+}
+extern "C" fn create_shader(stage: u32) -> u32 {
+    current(|c| {
+        lock(&c.objects).new_shader(match stage {
+            0x8b31 => Stage::Vertex,
+            0x8b30 => Stage::Fragment,
+            _ => return Err(INVALID_ENUM),
+        })
+    })
+}
+extern "C" fn create_program() -> u32 {
+    current(|c| lock(&c.objects).new_program())
+}
+extern "C" fn delete_shader(s: u32) {
+    current(|c| lock(&c.objects).delete_shader(s))
+}
+extern "C" fn delete_program(p: u32) {
+    current(|c| lock(&c.objects).delete_program(p))
+}
+extern "C" fn is_shader(s: u32) -> u8 {
+    current(|c| Ok(u8::from(lock(&c.objects).shader(s).is_ok())))
+}
+extern "C" fn is_program(p: u32) -> u8 {
+    current(|c| Ok(u8::from(lock(&c.objects).program(p).is_ok())))
+}
+extern "C" fn attach(p: u32, s: u32) {
+    current(|c| lock(&c.objects).attach(p, s, c.client))
+}
+extern "C" fn detach(p: u32, s: u32) {
+    current(|c| lock(&c.objects).detach(p, s))
+}
+extern "C" fn compile(s: u32) {
+    current(|c| {
+        lock(&c.objects).shader_mut(s)?.compile(c.client);
+        Ok(())
+    })
+}
+extern "C" fn link(p: u32) {
+    current(|c| c.link(p))
+}
+extern "C" fn use_program(p: u32) {
+    current(|c| c.use_program(p))
+}
+extern "C" fn uniform1f(i: i32, x: f32) {
+    current(|c| c.uniform(i, &[x]))
+}
+extern "C" fn uniform2f(i: i32, x: f32, y: f32) {
+    current(|c| c.uniform(i, &[x, y]))
+}
+extern "C" fn uniform3f(i: i32, x: f32, y: f32, z: f32) {
+    current(|c| c.uniform(i, &[x, y, z]))
+}
+extern "C" fn uniform4f(i: i32, x: f32, y: f32, z: f32, w: f32) {
+    current(|c| c.uniform(i, &[x, y, z, w]))
+}
+
+unsafe extern "C" fn source(
+    s: u32,
+    count: i32,
+    strings: *const *const c_char,
+    lengths: *const i32,
+) {
+    current(|c| {
+        if count < 0 || (count > 0 && strings.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        let mut src = Vec::new();
+        for i in 0..count as usize {
+            // SAFETY: caller supplies count pointers plus optional lengths.
+            let ptr = unsafe { *strings.add(i) };
+            if ptr.is_null() {
+                return Err(INVALID_VALUE);
+            }
+            let length = if lengths.is_null() {
+                -1
+            } else {
+                unsafe { *lengths.add(i) }
+            };
+            // SAFETY: lengths below zero denote an explicitly terminated string.
+            let part = unsafe {
+                if length < 0 {
+                    CStr::from_ptr(ptr).to_bytes()
+                } else {
+                    std::slice::from_raw_parts(ptr.cast(), length as usize)
+                }
+            };
+            if src.len().saturating_add(part.len()) > 128 * 1024 {
+                return Err(OUT_OF_MEMORY);
+            }
+            src.try_reserve(part.len()).map_err(|_| OUT_OF_MEMORY)?;
+            src.extend_from_slice(part);
+        }
+        let text = String::from_utf8(src).map_err(|_| INVALID_VALUE)?;
+        lock(&c.objects).shader_mut(s)?.source = Arc::from(text);
+        Ok(())
+    })
+}
+fn query(name: u32, pname: u32, out: *mut i32, is_shader: bool) -> Result<()> {
+    if out.is_null() {
+        return Err(INVALID_VALUE);
+    }
+    current(|c| {
+        let t = lock(&c.objects);
+        let len = |s: &str| if s.is_empty() { 0 } else { s.len() as i32 + 1 };
+        let value = if is_shader {
+            let shader = t.shader(name)?;
+            match pname {
+                0x8b4f => {
+                    if shader.stage == Stage::Vertex {
+                        0x8b31
+                    } else {
+                        0x8b30
+                    }
+                }
+                0x8b80 => shader.deleted.into(),
+                0x8b81 => shader.compiled().into(),
+                0x8b84 => len(&shader.log),
+                0x8b88 => len(&shader.source),
+                _ => return Err(INVALID_ENUM),
+            }
+        } else {
+            let program = t.program(name)?;
+            match pname {
+                0x8b80 => program.deleted.into(),
+                0x8b82 => program.linked().into(),
+                0x8b84 => len(&program.log),
+                0x8b85 => program.shaders().len() as i32,
+                0x8b86 => program.binary().map_or(0, |p| p.uniforms().len() as i32),
+                0x8b89 => program.linked().into(),
+                _ => return Err(INVALID_ENUM),
+            }
+        };
+        // SAFETY: these pnames always specify a single GLint result.
+        unsafe { out.write(value) };
+        Ok(())
+    });
+    Ok(())
+}
+unsafe extern "C" fn shader_iv(s: u32, k: u32, out: *mut i32) {
+    if let Err(e) = query(s, k, out, true) {
+        record_error(e)
+    }
+}
+unsafe extern "C" fn program_iv(s: u32, k: u32, out: *mut i32) {
+    if let Err(e) = query(s, k, out, false) {
+        record_error(e)
+    }
+}
+fn string_output(text: &str, size: i32, len: *mut i32, out: *mut c_char) -> Result<()> {
+    if size < 0 || (size > 0 && out.is_null()) {
+        return Err(INVALID_VALUE);
+    }
+    let n = text.len().min((size as usize).saturating_sub(1));
+    // SAFETY: non-null outputs have size bytes and len is an optional GLsizei.
+    unsafe {
+        if size > 0 {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), out.cast(), n);
+            out.add(n).write(0);
+        }
+        if !len.is_null() {
+            len.write(n as i32);
+        }
+    }
+    Ok(())
+}
+unsafe extern "C" fn program_log(p: u32, size: i32, len: *mut i32, out: *mut c_char) {
+    current(|c| string_output(&lock(&c.objects).program(p)?.log, size, len, out))
+}
+unsafe extern "C" fn shader_log(s: u32, size: i32, len: *mut i32, out: *mut c_char) {
+    current(|c| string_output(&lock(&c.objects).shader(s)?.log, size, len, out))
+}
+unsafe extern "C" fn shader_source(s: u32, size: i32, len: *mut i32, out: *mut c_char) {
+    current(|c| string_output(&lock(&c.objects).shader(s)?.source, size, len, out))
+}
+fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
+    current::<Option<i32>>(|c| {
+        if name.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: GL name is a borrowed NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let t = lock(&c.objects);
+        let program = t.program(p)?.binary()?;
+        Ok(if uniform {
+            program
+                .uniforms()
+                .iter()
+                .position(|u| u.name.as_bytes() == name)
+                .map(|i| i as i32)
+        } else {
+            (program.attribute().as_bytes() == name).then_some(0)
+        })
+    })
+    .unwrap_or(-1)
+}
+unsafe extern "C" fn uniform_location(p: u32, name: *const c_char) -> i32 {
+    location(p, name, true)
+}
+unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
+    location(p, name, false)
+}
+unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
+    if name.is_null() {
+        return null();
+    }
+    // SAFETY: caller provides a valid GL command name.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    macro_rules! commands{
+        ($($gl:literal=>$f:ident),+ $(,)?)=>{match name{$($gl=>$f as *const c_void,)+_=>null()}}
+    }
+    commands! {
+        b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,
+        b"glIsShader"=>is_shader,b"glIsProgram"=>is_program,b"glDeleteShader"=>delete_shader,b"glDeleteProgram"=>delete_program,
+        b"glAttachShader"=>attach,b"glDetachShader"=>detach,b"glShaderSource"=>source,b"glCompileShader"=>compile,
+        b"glLinkProgram"=>link,b"glUseProgram"=>use_program,b"glGetShaderiv"=>shader_iv,b"glGetProgramiv"=>program_iv,
+        b"glGetShaderInfoLog"=>shader_log,b"glGetProgramInfoLog"=>program_log,b"glGetShaderSource"=>shader_source,
+        b"glGetUniformLocation"=>uniform_location,b"glGetAttribLocation"=>attrib_location,
+        b"glUniform1f"=>uniform1f,b"glUniform2f"=>uniform2f,b"glUniform3f"=>uniform3f,b"glUniform4f"=>uniform4f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn threaded_bind_snapshot_and_diagnostics() {
+        // SAFETY: each owner remains live during queries. The second thread
+        // only tries to claim a context already bound on this thread.
+        unsafe {
+            let ctx = create(0x30a0, null_mut());
+            assert!(!ctx.is_null() && bind(ctx));
+            let shared = create(0x30a0, ctx);
+            assert!(create(0x30a2, ctx).is_null());
+            let key = ctx as usize;
+            assert!(
+                !std::thread::spawn(move || bind(key as Handle))
+                    .join()
+                    .unwrap()
+            );
+            let s = create_shader(0x8b31);
+            let broken = c"bad".as_ptr();
+            source(s, 1, &broken, null());
+            compile(s);
+            let mut text = [9i8; 4];
+            let mut written = -1;
+            shader_log(s, 3, &mut written, text.as_mut_ptr().cast());
+            assert_eq!((written, text[2], text[3]), (2, 0, 9));
+            assert!(bind(shared));
+            assert_eq!(is_shader(s), 1);
+            delete_shader(s);
+            assert!(bind(ctx));
+            assert_eq!(is_shader(s), 0);
+            assert_eq!(create_shader(0), 0);
+            assert_eq!(get_error(), INVALID_ENUM);
+            assert_eq!(get_error(), 0);
+            destroy(ctx);
+            assert!(bind(null_mut()));
+            destroy(shared);
+        }
+    }
+}

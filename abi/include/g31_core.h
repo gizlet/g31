@@ -10,6 +10,14 @@ extern "C" {
 struct g31_header { uint16_t major, minor; uint32_t bytes; uint64_t features; };
 enum { G31_BUSY = -2, G31_NO_MEMORY = -3, G31_INVALID_LAYOUT = -4 };
 enum { G31_LINEAR = 1, G31_PRIME = 2, G31_CLEAR_RGBA8 = 4, G31_SURFACES = 8, G31_ASYNC_CLEAR = 16, G31_DEVICE_PINS = 32 };
+enum { G31_SHADER_OBJECTS = 64 };
+struct g31_gl_api {
+    void *(*create)(uint32_t client,void *share);
+    void (*destroy)(void *context);
+    bool (*bind)(void *context);
+    const void *(*get_proc)(const char *name);
+    void (*record_error)(uint32_t code);
+};
 struct g31_api_v1 {
     struct g31_header header;
     void *(*open)(int fd);
@@ -25,6 +33,7 @@ struct g31_api_v1 {
     void *(*clear_async)(void *device, void *bo, uint32_t width, uint32_t height, uint32_t stride, uint32_t rgba);
     int (*fence_status)(void *fence);
     void (*fence_destroy)(void *fence);
+    const struct g31_gl_api *(*gl)(void);
 };
 const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
 #ifdef __cplusplus
