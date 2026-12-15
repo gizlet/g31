@@ -8,7 +8,9 @@ use g31_bifrost::{
     triangle::{CONTEXT, SampleMode, StoreOrder},
 };
 use std::io;
+mod mips;
 mod upload;
+pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
 
 #[derive(Clone, Debug)]
@@ -29,7 +31,7 @@ impl SampledImage {
         mut self,
         charge: &std::sync::Arc<crate::TextureCharge>,
     ) -> io::Result<Self> {
-        if self.attachment_load || self.info.plane().is_some() {
+        if self.attachment_load || self.info.plane().is_some() || self.info.external(0).is_some() {
             return Err(invalid("attachment views do not own texture storage"));
         }
         self.info.check_owner(
@@ -41,7 +43,7 @@ impl SampledImage {
         Ok(self)
     }
     pub(super) fn sampled_plane(&self) -> Option<&Buffer> {
-        if self.attachment_load || self.info.plane().is_none() {
+        if self.attachment_load || self.info.plane().is_none() && self.info.external(0).is_none() {
             None
         } else {
             self.source.as_ref()
@@ -168,6 +170,7 @@ pub(super) enum TextureSource {
     Inline(Format),
     /// Levels in the original upload, never an intermediate view.
     Levels(Mapping, Format),
+    Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
     Plane(Plane),
 }
 
@@ -224,7 +227,9 @@ impl TextureInfo {
     }
     pub fn format(self) -> Format {
         match self.source {
-            TextureSource::Inline(format) | TextureSource::Levels(_, format) => format,
+            TextureSource::Inline(format)
+            | TextureSource::Levels(_, format)
+            | TextureSource::Mips(_, format, _) => format,
             TextureSource::Plane(p) => p.format,
         }
     }
@@ -232,7 +237,7 @@ impl TextureInfo {
     pub fn separate_storage(self) -> Option<Mapping> {
         match self.source {
             TextureSource::Plane(p) => Some(p.mapping),
-            TextureSource::Levels(m, _) => Some(m),
+            TextureSource::Levels(m, _) | TextureSource::Mips(m, _, _) => Some(m),
             TextureSource::Inline(_) => None,
         }
     }
@@ -276,6 +281,9 @@ impl TextureInfo {
         }
         let (pitch, bytes) = if let Some(p) = self.plane() {
             (p.stride, u64::from(p.stride) * u64::from(self.size[1]))
+        } else if let Some(level) = self.external(mip) {
+            let span = level.range(self.size, mip, self.format())?;
+            (level.row_pitch, span.end - span.start)
         } else {
             let level = upload::layout(self.size, mip, self.format())?;
             (level.pitch, u64::from(level.bytes))
@@ -330,6 +338,22 @@ impl TextureInfo {
                     pitch: plane.stride,
                 },
             };
+        } else if let TextureSource::Mips(source, format, levels) = self.source {
+            validate_mips(self.size, &levels[..count], format, source.size)?;
+            for (i, s) in surfaces[..count].iter_mut().enumerate() {
+                let level = levels[i];
+                let span = level.range(self.size, i, format)?;
+                *s = Surface {
+                    gpu: source
+                        .gpu_va
+                        .checked_add(span.start)
+                        .ok_or(invalid("external mip address overflow"))?,
+                    bytes: span.end - span.start,
+                    layout: Layout::Linear {
+                        pitch: level.row_pitch,
+                    },
+                };
+            }
         } else {
             let upload = self.separate_storage().unwrap_or(self.mapping);
             if upload.size < u64::from(allocation) {

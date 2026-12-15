@@ -34,6 +34,7 @@ struct Plan<'a> {
     mode: SampleMode,
     textures: Vec<Option<TextureInfo>>,
     texture_features: [u64; 4],
+    suballocated: bool,
     sampled_planes: Vec<&'a Buffer>,
     states: Vec<RasterState>,
     depth: Option<DepthInfo>,
@@ -169,6 +170,7 @@ impl<'a> Plan<'a> {
             mode: SampleMode::Single,
             textures,
             texture_features: [0; 4],
+            suballocated: false,
             sampled_planes: Vec::new(),
             states,
             depth: None,
@@ -456,6 +458,7 @@ impl<'a> Plan<'a> {
             self.mode,
             self.mrt.map(|m| &m.frame),
             self.texture_features,
+            self.suballocated,
         )
     }
     fn fragment_bytes(&self) -> usize {
@@ -572,6 +575,7 @@ impl Device {
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
         plan.texture_features = self.info().texture_features;
+        plan.suballocated = external.as_ref().is_some_and(|s| s.writer.is_some());
         plan.mode = mode;
         plan.mrt = mrt;
         plan.stream = external
@@ -597,6 +601,13 @@ impl Device {
                     }
                 }
             }
+        }
+        if plan.suballocated {
+            // A disjoint subresource of the target already belongs to
+            // the exclusive writer. graph() verifies every mip before
+            // the writer may cover those reads in either JM slot.
+            plan.sampled_planes
+                .retain(|source| !source.shares_image(dst));
         }
         plan.link_blends()?;
         self.execute(
@@ -668,10 +679,18 @@ impl Device {
         all.extend_from_slice(textures);
         let samples = SampleReads::acquire(&plan.sampled_planes)?;
         let ready = if let Some((src, _)) = external.as_ref().and_then(|p| p.input) {
-            all.push(src);
-            let fence =
-                self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, ImageUse::Vertex(src))?;
-            all.pop();
+            let fixed = all.len();
+            if !all.iter().any(|bo| bo.handle() == src.handle()) {
+                all.push(src);
+            }
+            let pin = external.as_ref().and_then(|p| p.writer.clone());
+            let usage = if src.shares_image(dst) {
+                ImageUse::Geometry(pin.ok_or(invalid("missing suballocation writer"))?)
+            } else {
+                ImageUse::Vertex(src, pin)
+            };
+            let fence = self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, usage)?;
+            all.truncate(fixed);
             fence
         } else if let Some(mrt) = plan.mrt
             && !mrt.polygons.sources.is_empty()
@@ -706,7 +725,10 @@ impl Device {
                 .map_or(ImageUse::None, ImageUse::Geometry);
             self.submit_inner(&vt, &all, inputs, Stage::VertexTiler, pin)?
         };
-        all.extend([&fragment, dst]);
+        all.push(&fragment);
+        if !all.iter().any(|bo| bo.handle() == dst.handle()) {
+            all.push(dst);
+        }
         if let Some(mrt) = plan.mrt {
             all.extend_from_slice(&mrt.extra);
         }
@@ -832,6 +854,7 @@ mod tests {
     mod outputs;
     mod polygon;
     mod primitives;
+    mod sampled_vulkan;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;
     const BASE: Addresses = Addresses {

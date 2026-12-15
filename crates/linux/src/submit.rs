@@ -285,7 +285,7 @@ pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Feedback(&'a [&'a Buffer]),
-    Vertex(&'a Buffer),
+    Vertex(&'a Buffer, Option<Arc<RenderWrite>>),
     Fragment {
         samples: SampleReads,
         writer: Option<&'a mut Option<Arc<RenderWrite>>>,
@@ -329,7 +329,10 @@ impl ImageUse<'_> {
         let mut leases = Leases::default();
         match self {
             Self::None => (),
-            Self::Vertex(src) => leases._read = Some(src.image_read()?),
+            Self::Vertex(src, pin) => {
+                leases._read = Some(src.image_read()?);
+                leases._pin = pin;
+            }
             Self::Fragment { samples, writer } => {
                 if let Some(writer) = writer {
                     leases = Self::Target(writer).reserve()?;
@@ -1285,7 +1288,7 @@ pub(crate) mod faults {
             let mut fs = pending(&d, vec![vt.fence.clone()]);
             let target = fs.buffers[0].clone();
             let mut reservation = Some(RenderWrite::reserve(&target).unwrap());
-            vt.leases = ImageUse::Vertex(&vt.buffers[0]).reserve().unwrap();
+            vt.leases = ImageUse::Vertex(&vt.buffers[0], None).reserve().unwrap();
             fs.leases = ImageUse::Target(&mut reservation).reserve().unwrap();
             assert!(reservation.is_none());
             assert!(ImageUse::Target(&mut reservation).reserve().is_err());
@@ -1298,6 +1301,43 @@ pub(crate) mod faults {
             assert!(fs.advance_with(export, |_| unreachable!(), ready));
             assert_eq!(fs.fence.status(), result);
             assert_eq!(target.image_failed(), result != Status::Success);
+        }
+    }
+
+    #[test]
+    fn shared_vbo_and_sample_retire_in_different_slots_with_one_target_reservation() {
+        for accepted in [false, true] {
+            let device = fixture();
+            let mut vt = pending(&device, vec![]);
+            let mut fs = pending(&device, vec![vt.fence.clone()]);
+            let source = Buffer::retirement_fixture_at(&device, 2);
+            let destination = Buffer::retirement_fixture_at(&device, 3);
+            let mut writer = Some(RenderWrite::reserve(&destination).unwrap());
+            let reads = SampleReads::acquire(&[&source]).unwrap();
+            vt.buffers.extend([source.clone(), destination.clone()]);
+            vt.leases = ImageUse::Vertex(&source, writer.clone()).reserve().unwrap();
+            if accepted {
+                fs.buffers.extend([source.clone(), destination.clone()]);
+                fs.leases = ImageUse::Fragment {
+                    samples: reads,
+                    writer: Some(&mut writer),
+                }
+                .reserve()
+                .unwrap();
+            } else {
+                drop(reads);
+            }
+            drop(writer);
+            assert!(source.begin_image_write(None).is_err());
+            assert!(destination.image_read().is_err());
+            assert!(vt.advance_with(export, |_| Ok(Status::Success), ready));
+            if accepted {
+                assert!(source.begin_image_write(None).is_err());
+                assert!(destination.image_read().is_err());
+                assert!(fs.advance_with(export, |_| Ok(Status::Failed(libc::ECANCELED)), ready));
+            }
+            assert_eq!(destination.image_failed(), accepted);
+            source.begin_image_write(None).unwrap().complete();
         }
     }
 

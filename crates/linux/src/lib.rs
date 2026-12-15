@@ -34,7 +34,9 @@ pub use triangle::input::{
 pub use triangle::mrt::{MrtColor, MrtOp};
 pub use triangle::pass::{ColorAttachment, ColorLoad, RectClear, RenderOp, ResolveRegion};
 pub use triangle::polygon::Expanded;
-pub use triangle::raster::{BlockSupport, DepthStencil, RasterDraw, SampledImage, texture_bytes};
+pub use triangle::raster::{
+    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes, validate_mips,
+};
 pub use triangle::vertices::VertexBatch;
 
 use std::{

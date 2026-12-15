@@ -9,6 +9,53 @@ pub use encode::encode_rgtc;
 use g31_bifrost::Error;
 use g31_bifrost::texture::{BlockFormat, Format};
 
+/// Translate VkFormat values from the pinned Vulkan registry to storage and sRGB state.
+/// BC6H and BC7 are separate capabilities and have no compatible fallback in this implementation.
+pub fn vulkan_format(token: u32) -> Option<(Format, bool)> {
+    use BlockFormat::*;
+    let block = match token {
+        37 | 43 => return Some((Format::Rgba8, token == 43)),
+        44 | 50 => return Some((Format::Bgra8, token == 50)),
+        131 | 132 => Bc1Rgb,
+        133 | 134 => Bc1Rgba,
+        135 | 136 => Bc2Rgba,
+        137 | 138 => Bc3Rgba,
+        139 => Bc4,
+        140 => Bc4Snorm,
+        141 => Bc5,
+        142 => Bc5Snorm,
+        147 | 148 => Etc2Rgb8,
+        149 | 150 => Etc2Rgb8A1,
+        151 | 152 => Etc2Rgba8,
+        153 => EacR11,
+        154 => EacR11Snorm,
+        155 => EacRg11,
+        156 => EacRg11Snorm,
+        157..=184 => {
+            let (width, height) = [
+                (4, 4),
+                (5, 4),
+                (5, 5),
+                (6, 5),
+                (6, 6),
+                (8, 5),
+                (8, 6),
+                (8, 8),
+                (10, 5),
+                (10, 6),
+                (10, 8),
+                (10, 10),
+                (12, 10),
+                (12, 12),
+            ][((token - 157) / 2) as usize];
+            Astc { width, height }
+        }
+        _ => return None,
+    };
+    let srgb = matches!(token, 131..=138 | 147..=152 | 157..=184) && token.is_multiple_of(2);
+    Some((Format::Block(block), srgb))
+}
+
 /// Return the native uncompressed storage used for the fallback. The sRGB
 /// transfer is performed once by the sampler, after unpacking block colors.
 pub fn decoded_format(format: BlockFormat, srgb: bool) -> Option<Format> {

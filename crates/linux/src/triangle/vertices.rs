@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     BatchDraw, ColorAttachment, ColorLoad, MAX_BATCH_DRAWS, RasterDraw, RasterState, RenderOp,
-    submit::RenderWrite,
+    SampledImage, submit::RenderWrite,
 };
 use std::{io, sync::Arc};
+mod blit;
 
 #[derive(Clone, Copy)]
 pub struct VertexBatch<'a> {
@@ -24,7 +25,8 @@ pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
     if p.position_components() != 2
         || p.attribute_locations() != [Some(0), None, None]
         || p.uniform_words() != 0
-        || p.sampler().is_some()
+        || p.sampler().is_some() != p.sampled_binding().is_some()
+        || p.sampler().is_some() && p.interpolator_count() != 1
         || p.clip_distance_mask() != 0
         || p.writes_point_size()
         || p.reads_point_coord()
@@ -78,6 +80,7 @@ impl Stream {
             SampleMode::Single,
         )
     }
+    #[cfg(test)]
     pub fn with_mode(
         mapping: Mapping,
         target: Mapping,
@@ -87,14 +90,28 @@ impl Stream {
         keep: bool,
         mode: SampleMode,
     ) -> io::Result<Self> {
+        Self::checked(mapping, target, offset, stride, count, keep, mode, None)
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The active output subrange is required when sharing one allocation"
+    )]
+    pub(in crate::triangle) fn checked(
+        mapping: Mapping,
+        target: Mapping,
+        offset: u64,
+        stride: u32,
+        count: u32,
+        keep: bool,
+        mode: SampleMode,
+        output: Option<std::ops::Range<u64>>,
+    ) -> io::Result<Self> {
         let first = if keep {
             2 * mode.color_planes() as usize
         } else {
             0
         };
         if mapping.file != target.file
-            || mapping.handle == target.handle
-            || mapping.reservation == target.reservation
             || !mapping.gpu_va.is_multiple_of(64)
             || !offset.is_multiple_of(4)
             || !stride.is_multiple_of(4)
@@ -113,6 +130,16 @@ impl Stream {
                 .is_none_or(|end| end > 1 << 32)
         {
             return Err(invalid("external vertex range outside BO"));
+        }
+        if (mapping.handle == target.handle || mapping.reservation == target.reservation)
+            && (mapping != target
+                || output.is_none_or(|span| {
+                    span.start >= span.end
+                        || span.end > target.size
+                        || (offset < span.end && span.start < offset + len)
+                }))
+        {
+            return Err(invalid("overlapping or stale vertex suballocation"));
         }
         Ok(Self {
             mapping,
@@ -198,6 +225,7 @@ impl Device {
             offset,
             clear,
             vertices,
+            None,
             inputs,
             SampleMode::Single,
             RasterState {
@@ -229,12 +257,48 @@ impl Device {
             offset,
             clear,
             vertices,
+            None,
             inputs,
             SampleMode::Layered4,
             RasterState {
                 first_provoking: true,
                 sample_mask: sample_mask & 15,
                 alpha_to_coverage,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Draw from a shared vertex BO with one sampled image. The typed
+    /// subresources may share a device-memory allocation but every read
+    /// must stay outside the target's complete writeback footprint.
+    pub fn render_sampled_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        vertices: VertexBatch<'_>,
+        sample: &SampledImage,
+        coverage: Option<(u16, bool)>,
+    ) -> io::Result<Fence> {
+        let mode = if coverage.is_some() {
+            SampleMode::Layered4
+        } else {
+            SampleMode::Single
+        };
+        let (mask, alpha) = coverage.unwrap_or((u16::MAX, false));
+        self.render_stream_at(
+            dst,
+            offset,
+            clear,
+            Some(vertices),
+            Some(sample),
+            &[],
+            mode,
+            RasterState {
+                sample_mask: mask,
+                alpha_to_coverage: alpha,
+                first_provoking: true,
                 ..Default::default()
             },
         )
@@ -250,6 +314,7 @@ impl Device {
         offset: u32,
         clear: Option<[u8; 4]>,
         vertices: Option<VertexBatch<'_>>,
+        texture: Option<&super::raster::SampledImage>,
         inputs: &[&Fence],
         mode: SampleMode,
         state: RasterState,
@@ -261,10 +326,16 @@ impl Device {
         let mut draws = Vec::new();
         let input = if let Some(v) = vertices {
             validate_shader(v.program)?;
-            if !v.buffer.transfer_data() {
+            if !v.buffer.transfer_data()
+                || v.program.sampler().is_some() != texture.is_some()
+                || (v.buffer.shares_image(dst.buffer) && v.buffer.mapping() != dst.buffer.mapping())
+            {
                 return Err(invalid("ineligible vertex BO"));
             }
-            let stream = Stream::with_mode(
+            let output = texture
+                .map(|image| self.validate_source(dst, offset, image, mode))
+                .transpose()?;
+            let stream = Stream::checked(
                 v.buffer.mapping(),
                 dst.buffer.mapping(),
                 v.offset,
@@ -272,6 +343,7 @@ impl Device {
                 v.count,
                 clear.is_none(),
                 mode,
+                output,
             )?;
             draws
                 .try_reserve_exact(stream.triangles)
@@ -292,7 +364,7 @@ impl Device {
                             clear: [0; 4],
                         },
                     },
-                    texture: None,
+                    texture,
                     state,
                 }),
             );
@@ -301,8 +373,49 @@ impl Device {
             None
         };
         let load = clear.map_or(ColorLoad::Keep, ColorLoad::Clear);
+        self.owned_pass(dst, offset, load, &draws, mode, input, inputs)
+    }
+
+    fn validate_source(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        image: &SampledImage,
+        mode: SampleMode,
+    ) -> io::Result<std::ops::Range<u64>> {
+        image.validate(self)?;
+        let from = u64::from(offset);
+        let span = from..from
+            + u64::from(dst.stride) * u64::from(dst.size[1]) * u64::from(mode.color_planes());
+        if span.end > dst.buffer.size()
+            || image.buffer.shares_image(dst.buffer)
+            || image
+                .source
+                .as_ref()
+                .is_some_and(|b| b.shares_image(dst.buffer))
+                && !image.info.separated(dst.buffer.mapping(), span.clone())?
+        {
+            return Err(invalid("sampled image overlaps writeback"));
+        }
+        Ok(span)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One attachment lease covers the optional snapshot and final draw"
+    )]
+    fn owned_pass(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        draws: &[RenderOp<'_>],
+        mode: SampleMode,
+        input: Option<(&Buffer, Stream)>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
         if mode == SampleMode::Layered4 {
-            msaa::validate(self, dst, offset, load, &draws, None)?;
+            msaa::validate(self, dst, offset, load, draws, None)?;
         }
         let pass = External {
             input,
@@ -314,14 +427,14 @@ impl Device {
                 dst,
                 offset,
                 load,
-                &draws,
+                draws,
                 None,
                 false,
                 inputs,
                 Some(pass),
             );
         }
-        if clear.is_none() {
+        if matches!(load, ColorLoad::Keep) {
             // Keep takes an exact private snapshot, just like a layered
             // continuation. A failed later dispatch must not release the
             // original image while JS1 is still copying it.
@@ -339,14 +452,14 @@ impl Device {
                 dst,
                 offset,
                 ColorLoad::From(prior),
-                &draws,
+                draws,
                 None,
                 &[&ready],
                 Some(pass),
                 mode,
             );
         }
-        self.render_pass_inner(dst, offset, load, &draws, None, inputs, Some(pass), mode)
+        self.render_pass_inner(dst, offset, load, draws, None, inputs, Some(pass), mode)
     }
 }
 

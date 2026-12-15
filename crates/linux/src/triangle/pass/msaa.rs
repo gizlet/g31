@@ -88,7 +88,12 @@ pub(in crate::triangle) fn validate(
             && let Some(view) = draw.texture
         {
             view.validate(device)?;
-            if feedback(&view.buffer) || view.source.as_ref().is_some_and(feedback) {
+            let from = u64::from(offset);
+            let range = from..from + u64::from(storage_bytes(dst.size, dst.stride)?);
+            if feedback(&view.buffer)
+                || view.source.as_ref().is_some_and(feedback)
+                    && !view.info.separated(dst.buffer.mapping(), range)?
+            {
                 return Err(invalid("four-sample render feedback"));
             }
         }

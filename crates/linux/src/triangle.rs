@@ -68,6 +68,7 @@ fn graph(
         SampleMode::Single,
         None,
         [0; 4],
+        false,
     )
 }
 
@@ -141,6 +142,7 @@ fn batch_graph(
     mode: SampleMode,
     mrt: Option<&mrt::Frame>,
     texture_features: [u64; 4],
+    suballocated: bool,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -185,6 +187,13 @@ fn batch_graph(
             || mrt.is_some_and(|frame| frame.slots.iter().flatten().any(|p| p.mapping.bo() == bo))
     };
     let samples = mode.samples();
+    let output_start = u64::from(output_offset);
+    let output_end = output_bytes
+        .checked_mul(u64::from(mode.color_planes()))
+        .and_then(|bytes| output_start.checked_add(bytes))
+        .ok_or(invalid("writeback span overflow"))?;
+    let disjoint_target =
+        suballocated && mrt.is_none() && depth.is_none() && output_end <= dst.size;
     let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
     if let Some(frame) = mrt {
         frame.reference(
@@ -390,11 +399,22 @@ fn batch_graph(
             .map_err(io::Error::other)?;
             (table as u64, None, u64::from(fetch.attributes))
         } else if let Some(fetch) = record.fetch {
+            let separated = disjoint_target
+                && fetch.mapping == dst
+                && (fetch.start >= output_end
+                    || fetch
+                        .start
+                        .checked_add(fetch.size)
+                        .is_some_and(|end| end <= output_start));
             if [a, b, c, d].contains(&fetch.mapping.bo())
-                || writes(fetch.mapping.bo())
+                || writes(fetch.mapping.bo()) && !separated
                 || mrt.is_some()
                 || depth.is_some()
                 || record.texture.is_some()
+                    != program.is_some_and(|p| p.sampled_binding().is_some())
+                || record
+                    .texture
+                    .is_some_and(|t| t.mapping.bo() == fetch.mapping.bo())
                 || n != 3
                 || size_output
             {
@@ -483,8 +503,9 @@ fn batch_graph(
             let bytes = info.descriptor_with_features(texture_features)?;
             let source = if let Some(mapping) = info.separate_storage() {
                 let source = mapping.bo();
+                let separated = disjoint_target && info.separated(dst, output_start..output_end)?;
                 if [a, b, c, d, bo].contains(&source)
-                    || writes(source)
+                    || writes(source) && !separated
                     || depth.is_some_and(|z| z.mapping.bo() == source)
                 {
                     return Err(invalid("texture feedback or aliased output"));
@@ -507,6 +528,9 @@ fn batch_graph(
                 }
                 let mut base = offset;
                 for mip in 0..usize::from(info.levels) {
+                    if let Some(external) = info.external(mip) {
+                        base = external.offset.into();
+                    }
                     let at = table_size as usize + 32 + 16 * mip;
                     let (va, size) = info.mip_span(mip, ptr(&bytes, at), ptr(&bytes, at + 8))?;
                     let pixels = Address::new(source, base, size);

@@ -138,14 +138,24 @@ impl DeviceInfo {
     /// On v7 the format index selects the bit in TEXTURE_FEATURES_0.
     /// Mesa pan_props.c and pan_format.c give these only sampler-view use.
     pub fn block_support(&self, format: BlockFormat, srgb: bool) -> BlockSupport {
+        self.texture_support(Format::Block(format), srgb)
+    }
+
+    /// Native capabilities used by the linear 2D path. The render path
+    /// only accepts linear RGBA/BGRA8 writeback. Read-only normalized
+    /// and half-float planes can be used for decoded texture storage.
+    pub fn texture_support(&self, format: Format, srgb: bool) -> BlockSupport {
         let native = require_g31(u64::from(self.gpu_id), self.js_present, self.shader_present)
             .is_ok()
             && format.valid(srgb)
-            && format.supported(self.texture_features);
+            && match format {
+                Format::Block(b) => b.supported(self.texture_features),
+                _ => true,
+            };
         BlockSupport {
             sampled: native,
             filterable: native,
-            renderable: false,
+            renderable: native && !srgb && matches!(format, Format::Rgba8 | Format::Bgra8),
             storage: false,
         }
     }
