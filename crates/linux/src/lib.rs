@@ -16,7 +16,9 @@ pub use memory::{Buffer, MemoryKind};
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
 pub use triangle::batch::BatchDraw;
-pub use triangle::input::{MAX_BATCH_DRAWS, indexed_positions, vertex_positions};
+pub use triangle::input::{
+    MAX_BATCH_DRAWS, indexed_pairs, indexed_positions, vertex_pairs, vertex_positions,
+};
 pub use triangle::raster::{DepthStencil, RasterDraw, SampledImage};
 
 use std::{

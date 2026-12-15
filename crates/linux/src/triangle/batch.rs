@@ -52,7 +52,7 @@ impl<'a> Plan<'a> {
                 || t.stride != head.stride
                 || t.clear != head.clear
                 || draw.program.uniform_words() != draw.uniforms.len()
-                || t.points.iter().flatten().any(|v| !(-1.0..=1.0).contains(v))
+                || t.points.iter().flatten().any(|v| !v.is_finite())
             {
                 return Err(invalid(
                     "mismatched clear, target, uniform layout or invalid vertex",
@@ -293,7 +293,14 @@ impl Device {
         for (i, record) in draws.iter().enumerate() {
             plan.states[i] = record.state;
             if let Some(src) = record.texture {
-                if src.buffer.file_id() != self.id() {
+                if src.buffer.file_id() != self.id()
+                    || src.buffer.mapping() != src.info.mapping
+                    || src.source.as_ref().map(Buffer::mapping) != src.info.plane.map(|p| p.mapping)
+                    || src
+                        .source
+                        .as_ref()
+                        .is_some_and(|b| b.file_id() != self.id())
+                {
                     return Err(invalid("foreign sampled texture"));
                 }
                 plan.textures[i] = Some(src.info);

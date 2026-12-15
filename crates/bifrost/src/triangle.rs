@@ -57,8 +57,8 @@ pub struct Jobs<C = [u8; isa::GRAPHICS_CODE_BYTES]> {
 pub struct Triangle {
     pub size: [u32; 2],
     pub stride: u32,
-    /// Normalized device coordinates, Z=0.5 and W=1. The hardware
-    /// performs the viewport map, position snap and primitive binning.
+    /// Fixed shaders expect normalized XY. A linked shader instead receives
+    /// the finite attribute pair in object space before its transforms.
     pub points: [[f32; 2]; 3],
     pub color: [u8; 4],
     pub clear: [u8; 4],
@@ -98,6 +98,14 @@ impl Triangle {
     /// geometry completion point as input. Both chains retain their
     /// reachable descriptors, shader BO and the private HEAP | NOEXEC BO.
     pub fn encode(&self, a: Addresses, tiler_features: u64) -> Result<Jobs, Error> {
+        if self
+            .points
+            .iter()
+            .flatten()
+            .any(|x| !(-1.0..=1.0).contains(x))
+        {
+            return Err(Error::InvalidExtent);
+        }
         self.encode_with_order(a, tiler_features, StoreOrder::Rgba)
     }
     fn encode_with_order(
@@ -107,12 +115,7 @@ impl Triangle {
         order: StoreOrder,
     ) -> Result<Jobs, Error> {
         let [w, h] = self.size;
-        if self
-            .points
-            .iter()
-            .flatten()
-            .any(|x| !(-1.0..=1.0).contains(x))
-        {
+        if self.points.iter().flatten().any(|x| !x.is_finite()) {
             return Err(Error::InvalidExtent);
         }
         let mut fragment = [0; CLEAR_BYTES];

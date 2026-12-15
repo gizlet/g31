@@ -33,8 +33,8 @@ fn gather(
                 .ok_or(invalid("vertex input overrun"))?;
             for (component, src) in p.iter_mut().zip(pair.as_chunks::<4>().0) {
                 *component = f32::from_le_bytes(*src);
-                if !(-1.0..=1.0).contains(component) {
-                    return Err(invalid("position outside normalized draw range"));
+                if !component.is_finite() {
+                    return Err(invalid("nonfinite attribute"));
                 }
             }
         }
@@ -52,6 +52,29 @@ pub fn vertex_positions(
     first: usize,
     count: usize,
 ) -> io::Result<Vec<[[f32; 2]; 3]>> {
+    normalized(vertex_pairs(bytes, offset, stride, first, count)?)
+}
+
+fn normalized(points: Vec<[[f32; 2]; 3]>) -> io::Result<Vec<[[f32; 2]; 3]>> {
+    if points
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|n| !(-1.0..=1.0).contains(n))
+    {
+        return Err(invalid("position outside normalized draw range"));
+    }
+    Ok(points)
+}
+
+/// Raw, finite vec2 attributes, before viewport projection or UV wrapping.
+pub fn vertex_pairs(
+    bytes: &[u8],
+    offset: usize,
+    stride: usize,
+    first: usize,
+    count: usize,
+) -> io::Result<Vec<[[f32; 2]; 3]>> {
     gather(bytes, offset, stride, count, |n| first.checked_add(n))
 }
 
@@ -59,6 +82,26 @@ pub fn vertex_positions(
 /// are unsigned little-endian with width 1, 2 or 4. Apply signed base
 /// vertex in wide arithmetic before multiplying by the byte stride.
 pub fn indexed_positions(
+    bytes: &[u8],
+    offset: usize,
+    stride: usize,
+    indices: &[u8],
+    element_bytes: usize,
+    base_vertex: i32,
+) -> io::Result<Vec<[[f32; 2]; 3]>> {
+    normalized(indexed_pairs(
+        bytes,
+        offset,
+        stride,
+        indices,
+        element_bytes,
+        base_vertex,
+    )?)
+}
+
+/// Same indexing and bounds checks as indexed_positions. Retain all
+/// finite object-space or texture coordinates for the linked shader.
+pub fn indexed_pairs(
     bytes: &[u8],
     offset: usize,
     stride: usize,
@@ -91,6 +134,25 @@ mod tests {
         }
         b
     }
+    #[test]
+    fn retain_window_coordinates_and_repeating_uvs() {
+        let mut b = data();
+        b[1..5].copy_from_slice(&640f32.to_le_bytes());
+        b[5..9].copy_from_slice(&(-2.25f32).to_le_bytes());
+        assert_eq!(vertex_pairs(&b, 1, 8, 0, 3).unwrap()[0][0], [640., -2.25]);
+        assert_eq!(
+            indexed_pairs(&b, 1, 8, &[2, 1, 0], 1, 0).unwrap()[0][2],
+            [640., -2.25]
+        );
+        assert!(vertex_positions(&b, 1, 8, 0, 3).is_err());
+        assert!(indexed_positions(&b, 1, 8, &[2, 1, 0], 1, 0).is_err());
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            b[1..5].copy_from_slice(&value.to_le_bytes());
+            assert!(vertex_pairs(&b, 1, 8, 0, 3).is_err());
+            assert!(indexed_pairs(&b, 1, 8, &[2, 1, 0], 1, 0).is_err());
+        }
+    }
+
     #[test]
     fn indexed_first_unaligned_and_strided_tails() {
         let b = data();
