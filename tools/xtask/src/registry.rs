@@ -18,9 +18,21 @@ const LOCK: &str = include_str!("../../../registry/sources.lock");
 const LINUX: &str = include_str!("../../../crates/linux/tests/linux-v7.1.2.sha256");
 const KERNEL: &str = "https://raw.githubusercontent.com/gregkh/linux/v7.1.2/include/uapi/";
 
-fn inputs(network: bool) -> Result<()> {
+pub const SDK_LOCK: &str = include_str!("../../../registry/sdk.lock");
+
+struct Source<'a> {
+    sha: &'a str,
+    file: String,
+    url: String,
+}
+fn sources<'a>(sdk: &'a str) -> Result<Vec<Source<'a>>> {
     let mut seen = BTreeSet::new();
-    for (text, linux) in [(LOCK, false), (LINUX, true)] {
+    let mut list = Vec::new();
+    for (text, linux, public) in [
+        (LOCK, false, false),
+        (LINUX, true, false),
+        (sdk, false, true),
+    ] {
         for line in text.lines() {
             let fields: Vec<_> = line.split_ascii_whitespace().collect();
             ensure!(
@@ -32,26 +44,52 @@ fn inputs(network: bool) -> Result<()> {
                 sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
                 "malformed digest"
             );
+            let file = if public {
+                ensure!(
+                    name.starts_with("include/") || name.starts_with("share/doc/g31/"),
+                    "invalid SDK root"
+                );
+                format!("sdk/{name}")
+            } else {
+                name.to_owned()
+            };
             ensure!(
                 Path::new(name)
                     .components()
                     .all(|p| matches!(p, Component::Normal(_)))
-                    && seen.insert(name),
+                    && !name.split('/').any(|v| v.is_empty() || v == ".")
+                    && seen.insert(file.clone()),
                 "invalid or duplicate path"
             );
-            let path = Path::new(CACHE).join(name);
-            if !path.exists() && network {
-                let url = if linux {
-                    format!("{KERNEL}{name}")
-                } else {
-                    fields[2].to_owned()
-                };
-                ensure!(
-                    url.starts_with("https://raw.githubusercontent.com/"),
-                    "unsupported source"
-                );
-                fs::create_dir_all(path.parent().unwrap())?;
-                let stage = path.with_extension(format!("part-{}", std::process::id()));
+            let url = if linux {
+                format!("{KERNEL}{name}")
+            } else {
+                fields[2].to_owned()
+            };
+            ensure!(
+                url.starts_with("https://raw.githubusercontent.com/"),
+                "unsupported source"
+            );
+            list.push(Source { sha, file, url });
+        }
+    }
+    Ok(list)
+}
+impl Source<'_> {
+    fn materialize(&self, network: bool) -> Result<()> {
+        let name = &self.file;
+        let path = Path::new(CACHE).join(name);
+        for p in path.ancestors() {
+            ensure!(!p.is_symlink(), "symlink in registry cache path {name}");
+        }
+        if !path.try_exists()? && network {
+            fs::create_dir_all(path.parent().unwrap())?;
+            let stage = path.with_extension(format!("part-{}", std::process::id()));
+            ensure!(
+                !stage.is_symlink(),
+                "symlink at registry download destination"
+            );
+            let result = (|| -> Result<()> {
                 run(Command::new("curl")
                     .args([
                         "--fail",
@@ -72,22 +110,100 @@ fn inputs(network: bool) -> Result<()> {
                         "--output",
                     ])
                     .arg(&stage)
-                    .arg(&url))?;
-                ensure!(file_hash(&stage)? == sha, "bad download {name}");
-                fs::rename(stage, &path)?;
+                    .arg(&self.url))?;
+                ensure!(file_hash(&stage)? == self.sha, "bad download {name}");
+                fs::rename(&stage, &path)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&stage);
             }
-            ensure!(
-                file_hash(&path)
-                    .with_context(|| format!("missing {name}, use cargo xtask fetch"))?
-                    == sha,
-                "stale input {name}"
-            );
+            result?;
         }
+        ensure!(
+            file_hash(&path).with_context(|| format!("missing {name}, use cargo xtask fetch"))?
+                == self.sha,
+            "stale input {name}"
+        );
+        Ok(())
     }
-    Ok(())
+}
+fn inputs(network: bool) -> Result<()> {
+    let sources = sources(SDK_LOCK)?;
+    if !network {
+        return sources.iter().try_for_each(|s| s.materialize(false));
+    }
+    // Cold runners can fetch independent pinned headers concurrently. No
+    // worker may outlive this step or write another worker's destination.
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for lane in 0..4 {
+            let mut jobs = sources.iter().skip(lane).step_by(4);
+            handles.push(scope.spawn(move || jobs.try_for_each(|s| s.materialize(true))));
+        }
+        for job in handles {
+            job.join()
+                .map_err(|_| anyhow::anyhow!("input fetch worker stopped"))??;
+        }
+        Ok(())
+    })
+}
+/// Package only the pinned public headers and their license texts. Ignore
+/// stale or unrelated files, even under the same local cache directory.
+pub fn public_sdk() -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut payload = BTreeMap::new();
+    for src in sources(SDK_LOCK)? {
+        let destination = match src.file.strip_prefix("sdk/") {
+            Some(path) => path,
+            None if src.file == "gbm.h" => "include/gbm.h",
+            None => continue,
+        };
+        src.materialize(false)?;
+        let bytes = fs::read(Path::new(CACHE).join(&src.file))?;
+        ensure!(
+            crate::build::digest(&bytes) == src.sha
+                && payload.insert(destination.to_owned(), bytes).is_none(),
+            "invalid SDK input {destination}"
+        );
+    }
+    Ok(payload)
 }
 pub fn fetch() -> Result<()> {
     inputs(true)
+}
+pub fn check_sdk_manifest(entries: &BTreeMap<String, String>) -> Result<()> {
+    for src in sources(SDK_LOCK)? {
+        let path = if src.file == "gbm.h" {
+            "sdk/include/gbm.h"
+        } else if src.file.starts_with("sdk/") {
+            &src.file
+        } else {
+            continue;
+        };
+        ensure!(
+            entries.get(path).is_some_and(|s| s == src.sha),
+            "missing or unpinned public SDK input {path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sdk_lock_rejects_bad_paths_duplicate_names_and_foreign_sources() {
+    let pin = SDK_LOCK.lines().next().unwrap();
+    let file = pin.split_ascii_whitespace().nth(1).unwrap();
+    assert!(sources(SDK_LOCK).is_ok());
+    assert!(sources(&format!("{pin}\n{pin}")).is_err());
+    for bad in [
+        "../etc/file",
+        "include/../../escape",
+        "include//file",
+        "bin/exec",
+    ] {
+        assert!(sources(&pin.replace(file, bad)).is_err());
+    }
+    assert!(sources(&pin.replace("https://", "http://")).is_err());
+    assert!(check_sdk_manifest(&BTreeMap::new()).is_err());
 }
 fn supports(node: Node, api: &str, profile: &str) -> bool {
     node.attribute("api")

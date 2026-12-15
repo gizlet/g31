@@ -11,12 +11,14 @@ library frees a handle. See [C ABI](../abi/include/g31_core.h) and
 | --- | --- |
 | g31-runtime-aarch64.tar | Core, EGL vendor, GBM provider, Vulkan ICD, EGL and Vulkan JSON, notices |
 | g31-weston-aarch64.tar | GLX vendor for the same build and notices |
-| g31-sdk-aarch64.tar | Private interface headers and the C ABI example |
+| g31-sdk-aarch64.tar | Public Linux C headers, GNU ld inputs, pkg-config metadata, application examples and separate driver ABI checks |
 | g31-symbols-aarch64.tar | Separate debug files indexed by GNU build ID |
-| g31-fixtures-aarch64.tar | The standalone board probe and notices |
+| g31-fixtures-aarch64.tar | The standalone board probe, loader probe sources and notices |
 
 Use the SHA-256 of graphics.json to select one generation. The manifest
-names each archive and its members. The private SDK is for driver tests.
+names each archive and its members. The SDK's private check.c and g31
+headers are for driver tests. [Application examples](../packaging/sdk/README.md)
+link through the standard public libraries.
 Applications continue to use the public GLVND, Vulkan and GBM interfaces.
 Implementation and test modules serve different parts of the pipeline.
 
@@ -40,8 +42,9 @@ Implementation and test modules serve different parts of the pipeline.
    not prove that KMS selected it. Shader state is shared only when explicitly
    requested. A source edit cannot mutate code held by an earlier draw.
 5. [Vulkan](../crates/vulkan/src/lib.rs) implements a loader boundary and
-   internal command tracking. It withholds physical devices until the
-   corresponding required paths are implemented and tested.
+   internal command tracking. Normal enumeration exposes no physical
+   devices. An explicit diagnostic mode can select a real G31 render
+   node for limited compute testing. It reports API version zero.
 
 ## Integration status
 

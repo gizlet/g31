@@ -249,6 +249,7 @@ impl Candidate {
             "wrong manifest identity"
         );
         let libraries = package::verify_archives(root, &doc.files)?;
+        package::sdk::manifest(&doc.files)?;
         ensure!(
             libraries.len() == build::LIBS.len(),
             "unexpected driver library set"

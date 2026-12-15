@@ -109,6 +109,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "generate" => registry::check(true),
         [cmd] if cmd == "registry" => registry::check(false),
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
+        [cmd] if cmd == "probe-sdk" => package::sdk::probe(),
         [cmd] if cmd == "probe-glx" => probe_glx(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {

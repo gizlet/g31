@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 fn loaders() -> Result<()> {
+    package::sdk::probe()?;
     package::probe_egl()?;
     probe_glx()?;
     run(Command::new("cargo").args([

@@ -1,4 +1,5 @@
 mod notice;
+pub(crate) mod sdk;
 use crate::{
     build::{self, LIBS, file_hash},
     run,
@@ -184,6 +185,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         )?;
     }
     put(root, "sdk/examples/check.c", fs::read("abi/check.c")?)?;
+    sdk::install(root)?;
     for (source, name) in [
         ("crates/egl/tests/board.c", "egl-board.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
