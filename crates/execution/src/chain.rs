@@ -168,9 +168,6 @@ impl AddressSpace {
         let mut reached = BTreeSet::new();
         let mut todo = vec![chain.root];
         if chain.uses_bda {
-            for m in self.objects.values().filter(|m| m.bda) {
-                objects.insert(m.handle);
-            }
             // Also follow the references of descriptors that may themselves
             // be reached through a dynamically produced address.
             for &src in chain.edges.keys() {
@@ -187,32 +184,55 @@ impl AddressSpace {
             objects.insert(addr.bo.handle);
             if let Some(edges) = chain.edges.get(&addr) {
                 for &(target, encoded) in edges {
-                    let va = self.resolve(target)?;
+                    let mapping = self.lookup(target.bo)?;
+                    let va = mapping.resolve(target.offset, target.bytes)?;
                     if encoded.is_some_and(|observed| observed != va) {
                         return Err(Error::UncoveredAddress);
                     }
-                    todo.push(target);
+                    // Every BDA descriptor with outgoing references has
+                    // already been scheduled as a root. Its range and
+                    // generation must still be validated on every edge.
+                    if !chain.uses_bda || !mapping.bda {
+                        todo.push(target);
+                    }
                 }
             }
         }
         if chain.edges.keys().any(|src| !reached.contains(src)) {
             return Err(Error::UnreachableAddress);
         }
+        let capacity = if chain.uses_bda {
+            self.objects.len()
+        } else {
+            objects.len()
+        };
         let mut checked = CheckedChain {
             space: self,
             jc,
             cycle_count: chain.cycle_count,
-            handles: Vec::with_capacity(objects.len()),
-            generations: Vec::with_capacity(objects.len()),
-            gpu_vas: Vec::with_capacity(objects.len()),
-            sizes: Vec::with_capacity(objects.len()),
+            handles: Vec::with_capacity(capacity),
+            generations: Vec::with_capacity(capacity),
+            gpu_vas: Vec::with_capacity(capacity),
+            sizes: Vec::with_capacity(capacity),
         };
-        for handle in objects {
-            let mapping = &self.objects[&handle];
-            checked.handles.push(handle);
+        let mut append = |mapping: &Mapping| {
+            checked.handles.push(mapping.handle);
             checked.generations.push(mapping.generation);
             checked.gpu_vas.push(mapping.gpu_va);
             checked.sizes.push(mapping.size);
+        };
+        if chain.uses_bda {
+            // The address space is already ordered by handle. Include
+            // unbound candidates as well as explicitly reached private BOs.
+            for mapping in self.objects.values() {
+                if mapping.bda || objects.contains(&mapping.handle) {
+                    append(mapping);
+                }
+            }
+        } else {
+            for handle in objects {
+                append(&self.objects[&handle]);
+            }
         }
         Ok(checked)
     }

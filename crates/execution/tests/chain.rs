@@ -60,6 +60,83 @@ fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
 }
 
 #[test]
+fn physical_coverage_matches_fixed_point_with_cycles_holes_and_stale_edges() {
+    // Compute reachability independently of both the work list and GEM order.
+    // Every mask also leaves private, unrelated memory outside the result.
+    for mask in 0..256u32 {
+        let mut space = AddressSpace::new(4);
+        let mut wanted = [false; 16];
+        let mut nodes = [Address::new(mapping(1).bo(), 0, 64); 16];
+        for i in (0..16).rev() {
+            let bda = i < 8 && mask & (1 << i) != 0;
+            let m = Mapping {
+                bda,
+                ..mapping(i as u32 + 1)
+            };
+            nodes[i] = Address::new(space.insert(m).unwrap(), 0, 64);
+            wanted[i] = bda;
+        }
+        let mut chain = Chain::new(nodes[8]);
+        chain.uses_bda = true;
+        wanted[8] = true;
+        let mut edges = vec![(8, 10), (10, 8)];
+        for (i, &required) in wanted.iter().take(8).enumerate() {
+            if required {
+                edges.push((i, 9 + ((i + mask as usize) % 6)));
+            }
+        }
+        for &(i, j) in &edges {
+            chain.reference(nodes[i], nodes[j], space.resolve(nodes[j]).unwrap());
+            chain.indirect(nodes[j], nodes[i]);
+        }
+        loop {
+            let before = wanted;
+            for &(i, j) in &edges {
+                if before[i] || before[j] {
+                    wanted[i] = true;
+                    wanted[j] = true
+                }
+            }
+            if before == wanted {
+                break;
+            }
+        }
+        let expect: Vec<_> = (0..16)
+            .filter(|&i| wanted[i])
+            .map(|i| nodes[i].bo.handle)
+            .collect();
+        let checked = space.check(&chain).unwrap();
+        assert_eq!(checked.handles(), expect);
+        for i in 0..expect.len() {
+            let mut incomplete = expect.clone();
+            incomplete.swap_remove(i);
+            assert_eq!(
+                checked.verify_handles(4, &incomplete),
+                Err(Error::UncoveredAddress)
+            );
+        }
+        if let Some(i) = (0..8).find(|&i| wanted[i]) {
+            let leaf = nodes[i];
+            chain.indirect(nodes[8], Address::new(leaf.bo, 4095, 2));
+            assert_eq!(space.check(&chain).unwrap_err(), Error::InvalidRange);
+            let mut wrong = Chain::new(nodes[8]);
+            wrong.uses_bda = true;
+            wrong.reference(nodes[8], leaf, space.resolve(leaf).unwrap() + 4);
+            assert_eq!(space.check(&wrong).unwrap_err(), Error::UncoveredAddress);
+            space.remove(leaf.bo).unwrap();
+            space
+                .insert(Mapping {
+                    bda: true,
+                    generation: 13,
+                    ..mapping(i as u32 + 1)
+                })
+                .unwrap();
+            assert_eq!(space.check(&wrong).unwrap_err(), Error::StaleObject);
+        }
+    }
+}
+
+#[test]
 fn expanded_primitives_check_every_attribute_and_aligned_prefix() {
     let table = Address::new(mapping(1).bo(), 320, 32);
     for (n, gs) in [(1, false), (2, false), (1, true), (2, true), (3, true)] {
