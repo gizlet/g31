@@ -393,6 +393,17 @@ impl RasterState {
     ) -> Result<(), Error> {
         self.validate_mrt_linked(b, colors, &[None; 8])
     }
+    /// Validate the same external VS push relocation as
+    /// `validate_primitive_with_push` before checking linked MRT state.
+    pub fn validate_mrt_linked_with_push(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        colors: &[Option<ColorState>],
+        links: &Links,
+        vs_push: u64,
+    ) -> Result<(), Error> {
+        self.validate_mrt_linked(&primitive::original_push(b, vs_push)?, colors, links)
+    }
     pub fn validate_mrt_linked(
         self,
         b: &[u8; GEOMETRY_BYTES],

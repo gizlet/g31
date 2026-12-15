@@ -1,6 +1,10 @@
 //! Real compute bytecode checked independently of the builder's SSA.
+#[path = "polygon/counter.rs"]
+mod counter;
 #[path = "polygon/decode.rs"]
 mod decode;
+#[path = "polygon/gather.rs"]
+mod gather;
 use g31_bifrost::{
     Error,
     polygon::{Builder, Launch},

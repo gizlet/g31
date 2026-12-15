@@ -5,7 +5,7 @@ use crate::{
     double, end,
     triangle::{
         CLIP_BUFFERS, EXTENDED_INPUT, EXTENDED_VERTICES, GEOMETRY_BYTES, POINT_SIZE, POSITIONS,
-        VARYING_BUFFERS, VARYING_DATA, VS_PUSH,
+        VARYING_BUFFERS, VARYING_DATA, VS, VS_PUSH,
     },
     word,
 };
@@ -15,6 +15,39 @@ fn ptr(b: &[u8], offset: usize) -> u64 {
 }
 fn get(b: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap())
+}
+
+// Only the GS passthrough has an external push bank. The CPU image
+// still contains the original viewport and four projection constants.
+// Restore its internal pointer in a private copy *after* validating the
+// relocation so all normal primitive/MRT checks still apply. Provenance
+// and the producer of the 64-byte record belong to the submission graph.
+pub(super) fn original_push(
+    b: &[u8; GEOMETRY_BYTES],
+    vs_push: u64,
+) -> Result<[u8; GEOMETRY_BYTES], Error> {
+    let base = ptr(b, 120)
+        .checked_sub(VS as u64)
+        .ok_or(Error::InvalidAddress)?;
+    let stop = end(base, GEOMETRY_BYTES as u64, 64)?;
+    let push_end = end(vs_push, 64, 64)?;
+    if ptr(b, 112) != vs_push {
+        return Err(Error::InvalidAddress);
+    }
+    if base < push_end && vs_push < stop {
+        return Err(Error::Overlap);
+    }
+    if get(b, VS + 48) != (3 << 13) | (5 << 15)
+        || [1., MAX_POINT_SIZE, -32768., 32768.]
+            .iter()
+            .enumerate()
+            .any(|(i, v)| get(b, VS_PUSH + 24 + 4 * i) != v.to_bits())
+    {
+        return Err(Error::InvalidUniform);
+    }
+    let mut original = *b;
+    double(&mut original, 112, base + VS_PUSH as u64);
+    Ok(original)
 }
 
 fn layout(b: &[u8; GEOMETRY_BYTES]) -> Result<(u64, usize, usize, bool), Error> {
@@ -269,5 +302,17 @@ impl RasterState {
             return Err(Error::InvalidJob);
         }
         Ok(())
+    }
+
+    /// Verify a geometry-shader draw whose original VS push bank is
+    /// selected or depth-clipped on the GPU using the indirect count.
+    pub fn validate_primitive_with_push(
+        &self,
+        b: &[u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        writes_point_size: bool,
+        vs_push: u64,
+    ) -> Result<(), Error> {
+        self.validate_primitive(&original_push(b, vs_push)?, size, writes_point_size)
     }
 }

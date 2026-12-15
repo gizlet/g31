@@ -7,6 +7,7 @@ const INPUT: u64 = 0x0400_0000;
 const OUTPUT: u64 = 0x4000_0000;
 const JOB: u64 = 0x0200_0000;
 const CODE: u64 = 0x0300_0000;
+const COUNTER: u64 = 0xffff_fffc;
 
 struct Tuple {
     fma: u32,
@@ -84,7 +85,8 @@ fn decode(k: &Kernel, push: &[u8]) -> Vec<Tuple> {
         });
     }
     assert_eq!(next, 0);
-    assert_eq!(tuples.last().unwrap().msg, 6);
+    assert!(matches!(tuples.last().unwrap().msg, 6 | 7));
+    assert_eq!(tuples.iter().any(|t| t.msg == 7), k.uses_counter());
     tuples
 }
 
@@ -93,6 +95,7 @@ struct Lane<'a> {
     tls: Vec<Option<u32>>,
     input: &'a [f32],
     output: &'a mut [Option<f32>],
+    counter: &'a mut u32,
     input_base: u64,
     output_base: u64,
 }
@@ -108,6 +111,19 @@ impl Lane<'_> {
         let f = |op: u32| f32::from_bits(src(op));
         let op = t.fma;
         let add = t.add;
+        if t.msg == 7 {
+            // ATOM_C1.i32.ainc and ATOM_CX in one tuple. Decode and
+            // resolve the paired operands independently of the job.
+            assert_eq!((t.mode, t.stage), (8, 0));
+            assert_eq!((op & !63, add & !511), (0x2f5e00, 0xd7400));
+            assert_eq!((op & 63, add & 63, (add >> 6) & 7), (44, 44, 5));
+            for half in [op, add] {
+                let address = u64::from(src(half)) | u64::from(src(half >> 3)) << 32;
+                assert_eq!(address, COUNTER);
+            }
+            *self.counter = self.counter.wrapping_add(1);
+            return;
+        }
         if t.msg != 0 {
             assert_eq!((t.mode, op), (8, 0x701963));
             let (store, n) = match add & 0xffe00 {
@@ -152,6 +168,13 @@ impl Lane<'_> {
             assert_eq!(t.mode, 13);
             match add & !7 {
                 0x3cbc8 => (src(add) as f32).to_bits(),
+                0x3c9b8 => {
+                    // The shader must clamp first. Don't let a saturating
+                    // host float cast mask invalid F32_TO_U32.rtz inputs.
+                    let x = f(add);
+                    assert!((0.0..=16_777_216.).contains(&x));
+                    x.trunc() as u32
+                }
                 0x66000 => f(add).recip().to_bits(),
                 _ => match add & !63 {
                     0xbc600 => src(add).checked_add(src(add >> 3)).unwrap(),
@@ -194,6 +217,16 @@ impl Lane<'_> {
 }
 
 pub fn run(kernel: &Kernel, input: &[f32], params: &[f32]) -> Vec<f32> {
+    assert!(!kernel.uses_counter(), "missing atomic counter");
+    run_with_counter(kernel, input, params, &mut 0)
+}
+
+pub fn run_with_counter(
+    kernel: &Kernel,
+    input: &[f32],
+    params: &[f32],
+    counter: &mut u32,
+) -> Vec<f32> {
     let src = (kernel.input_stride() / 4) as usize;
     let dst = (kernel.output_stride() / 4) as usize;
     assert!(input.len().is_multiple_of(src));
@@ -201,17 +234,20 @@ pub fn run(kernel: &Kernel, input: &[f32], params: &[f32]) -> Vec<f32> {
     let scratch = kernel.tls_per_thread();
     let tls = if scratch == 0 { 0 } else { 0x8000_0000 };
     let job = kernel
-        .encode(Launch {
-            job: JOB,
-            code: CODE,
-            input: INPUT,
-            output: OUTPUT,
-            tls,
-            groups,
-            uniforms: params,
-            shader_present: 1,
-            threads_per_core: 256,
-        })
+        .encode_with_counter(
+            Launch {
+                job: JOB,
+                code: CODE,
+                input: INPUT,
+                output: OUTPUT,
+                tls,
+                groups,
+                uniforms: params,
+                shader_present: 1,
+                threads_per_core: 256,
+            },
+            if kernel.uses_counter() { COUNTER } else { 0 },
+        )
         .unwrap();
     let word = |i: usize| u32::from_le_bytes(job[i..i + 4].try_into().unwrap());
     let addr = |i| u64::from(word(i)) | u64::from(word(i + 4)) << 32;
@@ -231,16 +267,44 @@ pub fn run(kernel: &Kernel, input: &[f32], params: &[f32]) -> Vec<f32> {
         shift | shift << 5 | shift << 10 | end << 16 | end << 22 | shift << 28
     );
     let pairs = ((word(240) >> 15) & 127) as usize;
+    let mut count = params.len();
+    if kernel.gathers_records() {
+        assert_eq!(word(336 + 4 * count), ((groups - 1) as f32).to_bits());
+        count += 1;
+    }
+    if kernel.gathers_words() {
+        assert_eq!(word(336 + 4 * count), ((input.len() - 1) as f32).to_bits());
+        count += 1;
+    }
+    if kernel.uses_counter() {
+        if !count.is_multiple_of(2) {
+            assert_eq!(word(336 + 4 * count), 0);
+            count += 1;
+        }
+        assert_eq!(addr(336 + 4 * count), COUNTER);
+        count += 2;
+    }
+    assert_eq!(pairs, 2 + count.div_ceil(2));
     let tuples = decode(kernel, &job[320..320 + 8 * pairs]);
     let mut out = vec![None; dst * (groups * local) as usize];
     for (global, chunk) in out.chunks_exact_mut(dst).enumerate() {
         let group = global / local as usize;
+        let indexed = kernel.gathers_records() || kernel.gathers_words();
         let mut lane = Lane {
             r: [None; 64],
             tls: vec![None; scratch as usize / 4],
-            input: &input[src * group..][..src],
+            input: if indexed {
+                input
+            } else {
+                &input[src * group..][..src]
+            },
             output: chunk,
-            input_base: INPUT + (group * src * 4) as u64,
+            counter,
+            input_base: if indexed {
+                INPUT
+            } else {
+                INPUT + (group * src * 4) as u64
+            },
             output_base: OUTPUT + (global * dst * 4) as u64,
         };
         lane.r[55] = Some(global as u32 % local);

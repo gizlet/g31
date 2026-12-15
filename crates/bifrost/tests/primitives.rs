@@ -348,6 +348,83 @@ fn d24_bias_and_size_addresses_remain_private_in_a_mixed_chain() {
 }
 
 #[test]
+fn only_an_explicit_gs_push_relocation_preserves_primitive_and_mrt_checks() {
+    let code = isa::flat_shaders();
+    let push = 0x7000_0040u64;
+    let mut vertex_push = [0; 10];
+    vertex_push[6..].copy_from_slice(&[1., MAX_POINT_SIZE, -32768., 32768.].map(f32::to_bits));
+    for primitive in [Points, Lines, Triangles] {
+        let state = RasterState {
+            primitive,
+            programmable_point_size: primitive == Points,
+            depth_range: [0.875, 0.125],
+            flip_y: true,
+            ..Default::default()
+        };
+        let stages = Stages {
+            code: &code,
+            fragment_entry: isa::FRAGMENT_ENTRY,
+            vertex_push: &vertex_push,
+            fragment_push: &[0; 4],
+            varying: true,
+        };
+        let mut job = DRAW
+            .encode_linked_with_samples(A, 0x809, stages, StoreOrder::Rgba, SampleMode::Layered4)
+            .unwrap();
+        job.bind_point_size(A.geometry).unwrap();
+        let mut b = job.geometry;
+        state
+            .apply_mrt(&mut b, DRAW.size, false, &[None; 8])
+            .unwrap();
+        state.validate_primitive(&b, DRAW.size, true).unwrap();
+        state.validate_mrt(&b, &[None; 8]).unwrap();
+        let check = |g: &[u8; GEOMETRY_BYTES], va| {
+            state.validate_primitive_with_push(g, DRAW.size, true, va)?;
+            state.validate_mrt_linked_with_push(g, &[None; 8], &[None; 8], va)
+        };
+        assert!(check(&b, push).is_err());
+        for (bad, error) in [
+            (A.geometry, Error::Overlap),
+            (A.geometry + VS_PUSH as u64, Error::Overlap),
+            (A.geometry + GEOMETRY_BYTES as u64 - 64, Error::Overlap),
+            (0, Error::InvalidAddress),
+            (push + 32, Error::Misaligned),
+            (1 << 32, Error::InvalidAddress),
+        ] {
+            b[112..120].copy_from_slice(&bad.to_le_bytes());
+            assert_eq!(check(&b, bad), Err(error));
+        }
+        b[112..120].copy_from_slice(&push.to_le_bytes());
+        let before = b;
+        check(&b, push).unwrap();
+        assert_eq!(b, before);
+        assert!(state.validate_primitive(&b, DRAW.size, true).is_err());
+        assert!(state.validate_mrt(&b, &[None; 8]).is_err());
+        assert_eq!(check(&b, push + 64), Err(Error::InvalidAddress));
+        for at in [
+            32,
+            112,
+            120,
+            368,
+            496,
+            497,
+            576,
+            720,
+            VS_PUSH + 8,
+            VS_PUSH + 20,
+            VS_PUSH + 24,
+            VS_PUSH + 28,
+            VS_PUSH + 32,
+            VS_PUSH + 36,
+        ] {
+            let mut stale = b;
+            stale[at] ^= 1;
+            assert!(check(&stale, push).is_err(), "accepted stale byte {at}");
+        }
+    }
+}
+
+#[test]
 fn invalid_primitive_contracts_never_encode_a_draw() {
     let code = isa::flat_shaders();
     let point = RasterState {

@@ -1,13 +1,14 @@
 //! V7 compute register allocation. r0/r1 hold the group input and lane
 //! output bases. r2/r3 are address/select temporaries, r4..7 are a cached
 //! vector load or a store payload. Keep the hardware IDs r55/r57/r60 live.
-use super::{Error, MAX_CODE_BYTES, NONE, Node, Op};
+use super::{Error, MAX_CODE_BYTES, NONE, Node, Op, PushLayout};
 use crate::isa::{ADD_NOP, Alu, FMA_NOP, PREFETCH_PADDING, clause, extended, full_alu, full_ports};
 
 const AVAILABLE: u64 = !0xff & !(1 << 55 | 1 << 57 | 1 << 60);
 const NEXT: u128 = 3 << 11 | 1 << 16;
 const LOAD: u128 = 5;
 const STORE: u128 = 6;
+const ATOMIC: u128 = 7;
 const MOV: u32 = 0x701968;
 
 #[derive(Default)]
@@ -15,6 +16,8 @@ struct Binary {
     bytes: Vec<u8>,
     last: Option<usize>,
     loaded: Option<u32>,
+    input_stride: u32,
+    layout: PushLayout,
 }
 
 impl Binary {
@@ -37,10 +40,10 @@ impl Binary {
     fn finish(mut self) -> Result<Vec<u8>, Error> {
         let last = self.last.ok_or(Error::InvalidJob)?;
         let tail = &mut self.bytes[last..];
-        // Last instruction is always a global STORE with no EC0. Clear
+        // Last instruction is a global STORE or ATOMIC without EC0. Clear
         // flow, prefetch, staging barrier and the successor wait.
         let mut bits = u128::from_le_bytes(tail[..].try_into().map_err(|_| Error::InvalidJob)?);
-        if bits >> 118 != STORE {
+        if !matches!(bits >> 118, STORE | ATOMIC) {
             return Err(Error::InvalidJob);
         }
         bits &= !((NEXT | (1 << 17) | (1 << 24)) << 83);
@@ -92,6 +95,16 @@ impl Binary {
             ));
         }
         let (base, fau) = if store { (1, 0x80) } else { (0, 0x81) };
+        self.global(base, fau, offset, opcode, h)
+    }
+    fn global(
+        &mut self,
+        base: u8,
+        fau: u128,
+        offset: u32,
+        opcode: u32,
+        h: u128,
+    ) -> Result<(), Error> {
         let addr = if offset == 0 {
             base
         } else {
@@ -99,8 +112,38 @@ impl Binary {
             self.push(&extended(r, FMA_NOP, 0xbc620 | s, NEXT, u64::from(offset)))?;
             2
         };
-        let regs = fau | u128::from(addr) << 20 | 32 << 25;
+        // With only port zero enabled, the high register bit lives in
+        // the low bit of the otherwise unused second read selector.
+        let regs = fau | u128::from(addr & 31) << 20 | u128::from(32 | (addr >> 5)) << 25;
         self.push(&clause(regs, FMA_NOP, opcode | 0x68, h))
+    }
+    fn unsigned(&mut self, dst: u8, x: u8, bound: Option<u8>) -> Result<(), Error> {
+        // Ordered CSEL.f32.gt x, #0, x, #0 rejects both NaN and -Inf.
+        // Perform the upper clamp in float before converting: no reliance
+        // on hardware behavior for an out-of-range integer conversion.
+        let (r, s) = full_ports(dst, &[x], false)?;
+        self.push(&clause(
+            r,
+            0x2e1000 | s | (3 << 3) | (s << 6) | (3 << 9),
+            ADD_NOP,
+            NEXT,
+        ))?;
+        let (r, s) = full_ports(dst, &[dst], true)?;
+        if let Some(i) = bound {
+            let pair = 0x82 + i / 2;
+            let select = 4 + u32::from(i & 1);
+            self.push(&clause(
+                r | u128::from(pair),
+                FMA_NOP,
+                0x10000 | s | (select << 3),
+                NEXT,
+            ))?;
+        } else {
+            let max = (super::MAX_EXACT_INTEGER as f32).to_bits();
+            self.push(&extended(r, FMA_NOP, 0x10020 | s, NEXT, u64::from(max)))?;
+        }
+        // F32_TO_U32, round toward zero (v7 ISA.xml bits 5:4 = 3).
+        self.push(&clause(r, FMA_NOP, 0x3c9b8 | s, NEXT))
     }
     fn mov(&mut self, dst: u8, src: u8) -> Result<(), Error> {
         let (r, s) = full_ports(dst, &[src], false)?;
@@ -157,6 +200,37 @@ impl Binary {
         immediate: Option<(usize, u32)>,
     ) -> Result<(), Error> {
         let alu = match op {
+            Op::RecordAddress | Op::WordAddress => {
+                let (stride, bound) = if op == Op::RecordAddress {
+                    (self.input_stride, self.layout.users as u8)
+                } else {
+                    (4, self.layout.word_bound() as u8)
+                };
+                self.unsigned(dst, x, Some(bound))?;
+                return self.base(dst, dst, stride, 0x81);
+            }
+            Op::Gather(offset) => {
+                let h = NEXT | (u128::from(dst) << 18) | (1 << 24) | (LOAD << 35);
+                return self.global(x, 0x81, offset, 0x60c00, h);
+            }
+            Op::BitsU32 => return self.unsigned(dst, x, None),
+            Op::UintToFloat => {
+                let (r, s) = full_ports(dst, &[x], true)?;
+                return self.push(&clause(r, FMA_NOP, 0x3cbc8 | s, NEXT));
+            }
+            Op::AtomicIncrement => {
+                // The no-return AINC form has no staging operands. Both
+                // pipes take the same global address. ATOM_CX's unused
+                // third source selects FAU_HI as in v7 bi_lower_atom_c1.
+                // Use the same serialized scoreboard slot as LD/ST.
+                let pair = 0x82 + self.layout.scalar_count().div_ceil(2);
+                return self.push(&clause(
+                    (34 << 25) | pair as u128,
+                    0x2f5e00 | 4 | (5 << 3),
+                    0xd7400 | 4 | (5 << 3) | (5 << 6),
+                    NEXT | (ATOMIC << 35) | (1 << 24),
+                ));
+            }
             Op::Add => Alu::FAdd(x, y),
             Op::Sub => Alu::FSub(x, y),
             Op::Mul => Alu::FMul(x, y),
@@ -302,7 +376,12 @@ fn array<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
     Ok(result)
 }
 
-pub(super) fn compile(nodes: &[Node], input: u32, output: u32) -> Result<(Vec<u8>, u32), Error> {
+pub(super) fn compile(
+    nodes: &[Node],
+    input: u32,
+    output: u32,
+    layout: PushLayout,
+) -> Result<(Vec<u8>, u32), Error> {
     let mut alloc = Allocator {
         nodes,
         places: array(nodes.len(), Place::default())?,
@@ -310,7 +389,11 @@ pub(super) fn compile(nodes: &[Node], input: u32, output: u32) -> Result<(Vec<u8
         free: AVAILABLE,
         recycled: Vec::new(),
         tls: 0,
-        binary: Binary::default(),
+        binary: Binary {
+            input_stride: input,
+            layout,
+            ..Default::default()
+        },
     };
     alloc
         .recycled
@@ -320,7 +403,7 @@ pub(super) fn compile(nodes: &[Node], input: u32, output: u32) -> Result<(Vec<u8
     // memory traffic. Record the next consuming instruction per operand.
     let mut after = array(nodes.len(), [usize::MAX; 4])?;
     for (pc, node) in nodes.iter().enumerate().rev() {
-        if node.store() || alloc.places[pc].next != 0 {
+        if node.side_effect() || alloc.places[pc].next != 0 {
             for (i, &arg) in node.args.iter().enumerate().rev() {
                 if arg != NONE {
                     let next = &mut alloc.places[arg as usize].next;
@@ -335,7 +418,7 @@ pub(super) fn compile(nodes: &[Node], input: u32, output: u32) -> Result<(Vec<u8
     alloc.binary.base(0, 57, input, 0x81)?;
     alloc.binary.base(1, 60, output, 0x80)?;
     for (pc, node) in nodes.iter().enumerate() {
-        if node.args[0] == NONE || !node.store() && alloc.places[pc].next == 0 {
+        if !node.side_effect() && (node.args[0] == NONE || alloc.places[pc].next == 0) {
             continue;
         }
         let mut regs = [0; 4];
@@ -355,7 +438,7 @@ pub(super) fn compile(nodes: &[Node], input: u32, output: u32) -> Result<(Vec<u8
                 regs[i] = alloc.read(arg, pc)?;
             }
         }
-        let dst = if node.store() {
+        let dst = if node.side_effect() {
             0
         } else {
             alloc.register(pc as u32, pc)?
