@@ -144,7 +144,7 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
-      - name: Check GL and GLES textures, resolves, blending, feedback, points, lines, polygons and compute on llvmpipe
+      - name: Check GL and GLES textures, resolves, blending, feedback, geometry shaders, primitives and compute on llvmpipe
         run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx

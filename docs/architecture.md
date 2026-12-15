@@ -240,14 +240,14 @@ ES objects retain their append cursor and executable while paused.
 Pause, resume and named feedback objects are unavailable on desktop 3.3
 without the corresponding extension.
 
-The [native path](../crates/linux/src/feedback.rs) issues linked JS1
+Without a geometry stage the [native path](../crates/linux/src/feedback.rs) issues linked JS1
 vertex jobs for up to 196,608 expanded vertices per call. One fence covers
 all streams. Private output buffers remain pinned until GPU completion.
 Mapping or reading the affected GL range waits for preceding writes and
 preserves untouched bytes. With rasterization enabled the current
 side-effect-free vertex stage runs a capture variant and a raster variant
-from the same attribute snapshot. The draw is counted once. This approach
-does not cover stages with storage side effects, geometry or tessellation.
+from the same attribute snapshot. The draw is counted once. Geometry
+programs use a separate single-execution path described below.
 Point, line and triangle capture also work with rasterization enabled.
 
 The [public program](../crates/egl/tests/feedback.c) checks interleaved and
@@ -330,6 +330,59 @@ for both windings.
 An [independent double-precision clipper](../crates/compiler/tests/polygon_oracle.rs)
 checks the decoded v7 instructions. Device execution, sample coverage
 and precision remain unverified.
+
+## Geometry shaders
+
+The diagnostic [GS compiler](../crates/compiler/src/glsl/geometry.rs)
+accepts a subset of GLSL 330 core and ES 320. A position-only vertex
+stream feeds a geometry stage with point, line or triangle input. It
+can emit points, line strips or triangle strips with one vec4 varying.
+There are up to 64 emitted vertices per invocation and up to 32 invocations
+per source primitive on ES. Constant-bound loops, branches, early return,
+`EmitVertex` and `EndPrimitive` work within the compiler's expansion budget.
+The GS can use the input primitive ID and invocation index. Each instance
+restarts input IDs. A single ES uint SSBO at binding zero may be incremented
+unconditionally at the start of main. The counter starts with the bound
+word and is updated by the GS itself, including for zero-output invocations.
+
+The [pipeline](../crates/compiler/src/geometry.rs) orders the following
+[JS1 submissions](../crates/linux/src/triangle/geometry.rs).
+
+1. The application VS exports homogeneous positions. The GS executes
+   once per input primitive and invocation and owns a fixed output segment.
+   It assembles complete primitives in strip order. Each record retains
+   clip position, varying, point size and primitive ID.
+2. A four-word summary counts emitted vertices, complete primitives,
+   list vertices and invocations. An inclusive prefix scan with doubling
+   lookback reads and writes summaries only. Two private buffers alternate.
+3. Each destination vertex locates the first prefix greater than its
+   ordinal. The gather handles runs of empty segments and never reads
+   past a declared allocation. The final summary produces a GPU-resident
+   `DrawArraysIndirectCommand` and four unsigned counters.
+4. A [count consumer](../crates/linux/src/triangle/batch/indirect.rs)
+   reads this command on the GPU in groups of 64 potential primitives.
+   Active entries retain their viewport and depth transforms. Inactive
+   entries receive an out-of-range depth. Job pointers and fetch ranges
+   stay immutable. This reserves raster jobs for the worst case, so
+   sparse draws still pay for inactive slots.
+
+The CPU never picks the raster workload from a count readback. An active
+primitive query or feedback append can synchronously read the 32-byte
+summary after its fence. [Feedback views](../crates/core/src/gl/vertex/storage/geometry.rs)
+project the requested fields on first CPU access and retain a shared
+reservation for the packed buffer. Only complete output primitives fit
+the shortest binding. A draw is limited to 65,535 invocation segments,
+exact 24-bit word indices and the context's 64 MiB expansion budget.
+The program cache retains up to 16 sets of immutable internal kernels.
+
+The [GL and ES workload](../crates/egl/tests/geometry.c) checks pixels,
+variable output, empty draws, strip breaks, counters and guarded feedback.
+The [offline tests](../crates/compiler/src/geometry/tests.rs) execute
+the generated instructions, including padded lanes and non-power-of-two
+grids. Board validation of atomics, memory visibility and raster coverage
+is pending. Adjacency, tessellation, layered output, reading the GS
+primitive ID in the fragment stage, non-fill GS triangle rasterization
+and general application-supplied indirect commands remain unsupported.
 
 ## GLES compute
 

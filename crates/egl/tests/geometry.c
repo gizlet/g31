@@ -320,7 +320,9 @@ static bool draw(const struct scene *s, const struct test *t, int invocations, b
         memcpy(counter+COUNTER, &calls, sizeof(calls));
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->counter);
         glBufferData(GL_SHADER_STORAGE_BUFFER, BYTES, counter, GL_DYNAMIC_DRAW);
-        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, s->counter, COUNTER, sizeof(calls));
+        /* The queried block size can include trailing alignment. Only
+         * the first word is active, so the other twelve bytes stay guarded. */
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, s->counter, COUNTER, 16);
     }
     glClear(GL_COLOR_BUFFER_BIT);
     glBeginQuery(GL_PRIMITIVES_GENERATED, s->queries[0]);

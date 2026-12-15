@@ -70,7 +70,7 @@ two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
 
-The GL and GLES software checks build nine applications from the staged
+The GL and GLES software checks build ten applications from the staged
 fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md#sampling-and-pixel-transfers),
 [multisample resolves](docs/architecture.md#multisample-framebuffers),
 [eight color outputs](docs/architecture.md#multiple-color-outputs),
@@ -78,10 +78,11 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [advanced ES equations and barriers](docs/architecture.md#advanced-es-blending),
 [transform feedback and primitive counts](docs/architecture.md#transform-feedback-and-primitive-queries),
 [point, line and flat shading](docs/architecture.md#points-lines-and-flat-interpolation),
-[clipped polygon boundaries](docs/architecture.md#clipped-polygon-boundaries) and
+[clipped polygon boundaries](docs/architecture.md#clipped-polygon-boundaries),
+[geometry emission, scans and atomic counts](docs/architecture.md#geometry-shaders) and
 the three [compute shaders](docs/architecture.md#gles-compute).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
-DRI driver and the system GBM library. The ARM64 build job runs all nine.
+DRI driver and the system GBM library. The ARM64 build job runs all ten.
 Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 `cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 
@@ -128,6 +129,9 @@ The feedback cases report program compilation and job encoding separately
 for one interleaved stream and four separate streams. The polygon cases
 measure kernel compilation and report the code size, per-thread scratch
 and input and output bytes per source triangle for up to eight user planes.
+Geometry cases cover the six public shader combinations at three grid
+sizes. They time fresh shader compilation and repeated scheduling with
+cached internal programs separately.
 These measurements never count as board evidence.
 The verdict for a development package is expected to report incomplete.
 
