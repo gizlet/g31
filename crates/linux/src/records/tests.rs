@@ -3,6 +3,7 @@
 use super::*;
 use crate::{Status, submit::faults};
 mod ballot;
+mod dots;
 mod templates;
 
 fn mapping(handle: u32) -> Mapping {

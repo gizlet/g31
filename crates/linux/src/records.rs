@@ -2,10 +2,11 @@
 //! different register preloads and row layouts but share the same private
 //! control BOs, checked VA graph and byte-for-byte verification.
 use crate::{
-    BallotOperation, Buffer, Device, Dispatch1D, Fence, MemoryKind, invalid, probe, submit,
+    BallotOperation, Buffer, Device, Dispatch1D, DotShape, Fence, MemoryKind, invalid, probe,
+    submit,
 };
 use g31_bifrost::{
-    COMPUTE_BYTES, JobHeader, JobType, isa::PREFETCH_PADDING, subgroup, visibility::Step,
+    COMPUTE_BYTES, JobHeader, JobType, dot, isa::PREFETCH_PADDING, subgroup, visibility::Step,
 };
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{borrow::Cow, io, sync::OnceLock};
@@ -18,17 +19,18 @@ const _: () = assert!(
 );
 
 #[derive(Clone, Copy)]
-pub(super) enum Program {
+pub(super) enum Program<'a> {
     Visibility(Step, [u32; 3]),
     Subgroup,
     Ballot(BallotOperation, [u32; 2]),
+    Dot(DotShape, &'a [u32]),
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Launch {
+pub(super) struct Launch<'a> {
     pub grid: Dispatch1D,
     pub offset: u64,
-    pub program: Program,
+    pub program: Program<'a>,
 }
 
 // Only immutable instruction bytes, including the prefetch tail. Each
@@ -36,15 +38,18 @@ pub(super) struct Launch {
 // command image. The ballot shader instead embeds caller-selected literals.
 const SUBGROUP_SLOTS: usize = 64u32.div_ceil(subgroup::SIZE) as usize;
 const STAGING_BYTES: usize = 512;
+const DOT_STAGING_BYTES: usize = 1088; // 4x16 plus the prefetch window
 struct Templates {
     subgroups: [OnceLock<Box<[u8]>>; SUBGROUP_SLOTS],
     visibility: [OnceLock<Box<[u8]>>; 4],
+    dots: [OnceLock<Box<[u8]>>; 9],
 }
 impl Templates {
     const fn new() -> Self {
         Self {
             subgroups: [const { OnceLock::new() }; SUBGROUP_SLOTS],
             visibility: [const { OnceLock::new() }; 4],
+            dots: [const { OnceLock::new() }; 9],
         }
     }
     fn get(&self, launch: Launch) -> Cow<'_, [u8]> {
@@ -69,12 +74,20 @@ impl Templates {
                 Cow::Borrowed(self.visibility[slot].get_or_init(|| step.code().into_boxed_slice()))
             }
             Program::Ballot(op, _) => Cow::Owned(op.code()),
+            Program::Dot(shape, _) => {
+                // Shape admits exactly three widths and three lengths.
+                // No grid, push data or GPU addresses enter this cache.
+                let index = (shape.width().ilog2() - 3) * 3 + shape.components() - 2;
+                Cow::Borrowed(
+                    self.dots[index as usize].get_or_init(|| shape.code().into_boxed_slice()),
+                )
+            }
         }
     }
 }
 static TEMPLATES: Templates = Templates::new();
 
-impl Launch {
+impl Launch<'_> {
     fn stage(self, scratch: &mut [u8]) -> Cow<'_, [u8]> {
         let code = TEMPLATES.get(self);
         if let Cow::Borrowed(bytes) = code
@@ -93,6 +106,7 @@ impl Launch {
             Program::Visibility(step, params) => step.job(job, code, self.grid, base, params),
             Program::Subgroup => subgroup::job(job, code, self.grid, base),
             Program::Ballot(op, params) => op.job(job, code, self.grid, base, params),
+            Program::Dot(shape, params) => shape.job(job, code, self.grid, base, params),
         }
         .map_err(io::Error::other)
     }
@@ -101,6 +115,12 @@ impl Launch {
         let stride = match self.program {
             Program::Visibility(..) => 16,
             Program::Subgroup => subgroup::STRIDE,
+            Program::Dot(shape, params) => {
+                if params.len() != shape.push_words() {
+                    return Err(invalid("invalid dot product operands"));
+                }
+                dot::STRIDE
+            }
             Program::Ballot(op, [source, predicate]) => {
                 if source >= subgroup::SIZE
                     || matches!(op, BallotOperation::Packed { .. }) && predicate != 0
@@ -171,13 +191,17 @@ impl Launch {
         let (groups, local) = self.grid.dimensions();
         let x = local.next_power_of_two().ilog2();
         let y = x + groups.next_power_of_two().ilog2();
-        let (preload, params) = match self.program {
+        let (preload, params): (u32, &[u32]) = match &self.program {
             Program::Visibility(_, params) => (0x19000, params),
             // One FAU pair (output VA), local XY in r55, global X in r60.
-            Program::Subgroup => (0x9080, [0; 3]),
+            Program::Subgroup => (0x9080, &[]),
             // u0 = SSBO address, u1 = source lane and predicate. Only
             // global X is preloaded. Hardware lane IDs come from FAU 1.
-            Program::Ballot(_, [source, predicate]) => (0x11000, [source, predicate, 0]),
+            Program::Ballot(_, params) => (0x11000, params),
+            Program::Dot(shape, params) => {
+                let pairs = 1 + shape.push_words().div_ceil(2) as u32;
+                ((pairs << 15) | (1 << 12), params)
+            }
         };
         if header.kind != JobType::Compute
             || !probe::fresh(header)
@@ -192,8 +216,11 @@ impl Launch {
             || word(208) != 2 << 12
             || word(240) != preload
             || word(260) != 31
-            || [word(328), word(332), word(336)] != params
-            || image[340..].iter().any(|&b| b != 0)
+            || params
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| word(328 + i * 4) != p)
+            || image[328 + 4 * params.len()..].iter().any(|&b| b != 0)
             || *image != self.image(job.gpu_va, code.gpu_va, base)?
         {
             return Err(invalid("compute record command image changed"));
@@ -219,9 +246,21 @@ impl Launch {
     }
 
     pub(super) fn prepare(self, d: &Device, target: Mapping) -> io::Result<Prepared> {
+        if matches!(self.program, Program::Dot(..)) {
+            self.prepare_staged(d, target, &mut [0; DOT_STAGING_BYTES])
+        } else {
+            self.prepare_staged(d, target, &mut [0; STAGING_BYTES])
+        }
+    }
+
+    fn prepare_staged(
+        self,
+        d: &Device,
+        target: Mapping,
+        scratch: &mut [u8],
+    ) -> io::Result<Prepared> {
         let (base, _) = self.span(target)?;
-        let mut scratch = [0; STAGING_BYTES];
-        let binary = self.stage(&mut scratch);
+        let binary = self.stage(scratch);
         let job = d.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
         let size = binary
             .len()
@@ -249,6 +288,29 @@ pub(super) struct Prepared {
 }
 
 impl Device {
+    /// Submit six 32-bit dot product results per invocation. The two
+    /// vectors and accumulator are copied into private job storage. The
+    /// output lease covers all rows through completion of the JS1 fence.
+    pub fn dispatch_dot(
+        &self,
+        shape: DotShape,
+        grid: Dispatch1D,
+        buffer: &Buffer,
+        offset: u64,
+        params: &[u32],
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.dispatch_records(
+            Launch {
+                grid,
+                offset,
+                program: Program::Dot(shape, params),
+            },
+            buffer,
+            deps,
+        )
+    }
+
     /// Write one 32-byte row per invocation. Only the first five words of
     /// each row are modified. The exclusive output reservation requires any
     /// prior writer to have retired, even if its fence is in `deps`.
@@ -303,7 +365,7 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         if buffer.file_id() != self.id() || !buffer.address_data() {
-            return Err(invalid("invalid or foreign subgroup buffer"));
+            return Err(invalid("invalid or foreign compute output buffer"));
         }
         if !deps.is_empty() {
             submit::dependencies(self.id(), deps)?;

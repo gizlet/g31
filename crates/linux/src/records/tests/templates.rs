@@ -10,6 +10,7 @@ fn fresh(launch: Launch) -> Vec<u8> {
         Program::Subgroup => subgroup::code(launch.grid),
         Program::Visibility(step, _) => step.code(),
         Program::Ballot(op, _) => op.code(),
+        Program::Dot(shape, _) => shape.code(),
     }
 }
 

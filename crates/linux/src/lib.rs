@@ -22,6 +22,7 @@ pub use g31_bifrost::Samples;
 pub use g31_bifrost::address::Operation as AddressOperation;
 pub use g31_bifrost::ballot::Operation as BallotOperation;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
+pub use g31_bifrost::dot::Shape as DotShape;
 pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
     RasterState, StencilOp, StencilTest,
