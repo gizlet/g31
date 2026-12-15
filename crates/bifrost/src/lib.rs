@@ -18,6 +18,7 @@ pub mod isa;
 pub mod polygon;
 pub mod raster;
 mod storage;
+pub mod subgroup;
 pub mod texture;
 mod tile;
 mod transfer;
