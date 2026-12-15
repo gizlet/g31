@@ -147,6 +147,28 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    fn blend_declaration(&mut self) -> Result<()> {
+        if self.stage != Stage::Fragment || self.language != Language::Es(320) {
+            return Err(error(
+                self.p.current().line,
+                "advanced blend declarations require an ES 3.20 fragment shader",
+            ));
+        }
+        while self.p.eat("layout") {
+            self.p.expect("(")?;
+            loop {
+                let qualifier = self.p.take()?;
+                self.outputs.advanced.add(qualifier.text, qualifier.line)?;
+                if !self.p.eat(",") {
+                    break;
+                }
+            }
+            self.p.expect(")")?;
+        }
+        self.p.expect("out")?;
+        self.p.expect(";")
+    }
+
     fn layout(&mut self) -> Result<(Option<u32>, u8)> {
         if !self.p.eat("layout") {
             return Ok((None, 0));
@@ -601,6 +623,11 @@ impl<'a> Reader<'a> {
         let mut clip = [None; 8];
         while self.p.current().text != "void" {
             let ahead = &self.p.tokens[self.p.at..];
+            if matches!(ahead,[layout,open,first,..] if layout.text=="layout" && open.text=="(" && first.text.starts_with("blend_support_"))
+            {
+                self.blend_declaration()?;
+                continue;
+            }
             if clip_supported
                 && ahead.len() >= 3
                 && ahead[0].text == "out"

@@ -39,6 +39,7 @@ pub struct Program {
     blend_returns: [usize; 8],
     output_mask: u8,
     broadcast: bool,
+    advanced: super::targets::BlendSupport,
     varying: Option<String>,
     sampler: Option<String>,
     uv: Option<String>,
@@ -128,6 +129,11 @@ impl Program {
     }
     pub fn output_mask(&self) -> u8 {
         self.output_mask
+    }
+    /// Shader-side declaration only. Raster state and routing must also
+    /// permit the equation at the point that the draw is recorded.
+    pub fn supports_blend(&self, mode: g31_bifrost::blend::Advanced) -> bool {
+        self.advanced.contains(mode)
     }
     pub fn broadcast_color(&self) -> bool {
         self.broadcast
@@ -856,6 +862,7 @@ fn link_bound(
         blend_returns,
         output_mask: colors.mask(),
         broadcast,
+        advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,
         varying,
     })

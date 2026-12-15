@@ -1,6 +1,7 @@
 //! Color outputs are assigned independently of vertex attributes, varyings
 //! and FBO attachment numbers. Save declaration order until after linking.
 use super::{Decl, Result, Value, error};
+use g31_bifrost::blend::Advanced;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Builtin {
@@ -21,6 +22,7 @@ pub(super) struct Output<'a> {
 pub(super) struct Outputs<'a> {
     pub entries: Vec<Output<'a>>,
     pub builtin: Option<Builtin>,
+    pub advanced: BlendSupport,
 }
 
 impl<'a> Outputs<'a> {
@@ -200,5 +202,43 @@ impl Slots {
             .fold(u8::from(self.secondary.is_some()), |mask, (slot, _)| {
                 mask | (1 << slot)
             })
+    }
+}
+
+/// ESSL 3.20 sections 4.4 and 4.4.2. These are shader-wide declarations.
+/// Repeated qualifiers accumulate. The draw operation separately checks
+/// which draw buffers are enabled and which equation will actually run.
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct BlendSupport(u16);
+impl BlendSupport {
+    pub fn contains(self, mode: Advanced) -> bool {
+        self.0 & (1 << (mode as u8)) != 0
+    }
+    pub fn add(&mut self, name: &str, line: usize) -> Result<()> {
+        use Advanced::*;
+        let mode = match name {
+            "blend_support_all_equations" => {
+                self.0 = (1u16 << Advanced::ALL.len()) - 1;
+                return Ok(());
+            }
+            "blend_support_multiply" => Multiply,
+            "blend_support_screen" => Screen,
+            "blend_support_overlay" => Overlay,
+            "blend_support_darken" => Darken,
+            "blend_support_lighten" => Lighten,
+            "blend_support_colordodge" => ColorDodge,
+            "blend_support_colorburn" => ColorBurn,
+            "blend_support_hardlight" => HardLight,
+            "blend_support_softlight" => SoftLight,
+            "blend_support_difference" => Difference,
+            "blend_support_exclusion" => Exclusion,
+            "blend_support_hsl_hue" => HslHue,
+            "blend_support_hsl_saturation" => HslSaturation,
+            "blend_support_hsl_color" => HslColor,
+            "blend_support_hsl_luminosity" => HslLuminosity,
+            _ => return Err(error(line, "unknown advanced blend qualifier")),
+        };
+        self.0 |= 1 << (mode as u8);
+        Ok(())
     }
 }
