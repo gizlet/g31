@@ -3,6 +3,9 @@ use g31_compiler::graphics::{
     link_with_clip_distances,
 };
 
+#[path = "graphics/mrt.rs"]
+mod mrt;
+
 const VS: &str = include_str!("shaders/gradient.vert");
 const FS: &str = include_str!("shaders/gradient.frag");
 const DVS: &str = include_str!("shaders/flat.vert");
@@ -23,9 +26,19 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
 }
 
 fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 4]>; 4] {
+    let (out, _) = model_outputs(code, push, inputs);
+    out[..4].try_into().unwrap()
+}
+
+fn model_outputs(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; 3],
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    let mut coverage = None;
     let mut r = [f32::NAN; 16];
     let mut addr = None;
-    let mut output = [None; 4];
+    let mut output = [None; 8];
     let mut discarded = false;
     let mut next = None;
     for (i, clause) in code.as_chunks::<16>().0.iter().enumerate() {
@@ -71,12 +84,22 @@ fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 
                 assert_eq!((msg, sr), (6, 0));
                 output[addr.take().unwrap()] = Some(r[..4].try_into().unwrap());
             }
-            0xc8f41 => assert_eq!((msg, sr), (13, 60)),
+            0xc8f41 => {
+                assert_eq!((msg, sr), (13, 60));
+                assert!(coverage.replace(r[3]).is_none(), "multiple ATEST clauses");
+            }
             0xca960 => {
                 assert_eq!((msg, sr), (9, 0));
+                assert!(coverage.is_some(), "BLEND without ATEST");
+                let fau = (a >> 8) & 255;
+                assert!((8..=15).contains(&fau));
+                let target = (fau - 8) as usize;
                 if !discarded {
-                    output[0] = Some(r[..4].try_into().unwrap());
+                    assert!(output[target].replace(r[..4].try_into().unwrap()).is_none());
                 }
+                // A BLEND call may destroy all low registers. Poison them
+                // to catch an export relying on stale interpolation or ALU.
+                r.fill(f32::NAN);
             }
             opcode if opcode & !7 == 0x66000 || matches!(opcode & !63, 0 | 0x10000) => {
                 assert_eq!(fma, 0x701963);
@@ -126,7 +149,7 @@ fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 
         }
         if ((c >> 30) | ((d & 1) << 2)) == 0 {
             assert_eq!(&code[(i + 1) * 16..], &[0; 112]);
-            return output;
+            return (output, coverage);
         }
     }
     panic!("missing termination")

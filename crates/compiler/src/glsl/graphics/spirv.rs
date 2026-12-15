@@ -463,8 +463,14 @@ impl<'a> Module<'a> {
             width,
             line: 1,
         };
+        let mut outputs = super::Outputs::default();
+        if !vertex {
+            outputs.declare(decl(4), Some(0))?;
+            outputs.assign("location0", main, 1)?;
+        }
         Ok(Shader {
             stage: self.stage,
+            outputs,
             language: Language::Spirv,
             uniforms: Vec::new(),
             input: self.input.map(|v| decl(v.len)),

@@ -1,10 +1,15 @@
-//! Floating-point single-target shader pairs. Smooth varyings occupy
+//! Floating-point shader pairs with up to eight color exports. Smooth varyings occupy
 //! RGBA32F records and matrices are column-major. Unsupported constructs
 //! produce source-line diagnostics before a job is assembled.
 mod emit;
 mod spirv;
-pub use emit::{Program, Uniform, depth_restore, link, link_with_clip_distances};
+mod targets;
+pub use emit::{
+    Program, Uniform, clear_target, copy_target, depth_restore, link, link_with_broadcast,
+    link_with_clip_distances, link_with_targets,
+};
 pub use spirv::link_spirv;
+use targets::{Builtin, Outputs};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
@@ -63,6 +68,7 @@ pub struct Shader<'a> {
     uniforms: Vec<Decl<'a>>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
+    outputs: Outputs<'a>,
     nodes: Vec<Expr>,
     lines: Vec<usize>,
     main: Value,
@@ -128,8 +134,10 @@ struct Reader<'a> {
     uniforms: Vec<Decl<'a>>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
+    outputs: Outputs<'a>,
     uniform_words: usize,
     profile: Profile,
+    compat_fragment: bool,
     sampler: Option<&'a str>,
     sampled: bool,
     uv: Option<Decl<'a>>,
@@ -144,7 +152,7 @@ impl<'a> Reader<'a> {
         let line = storage.line;
         let modern = self.language.modern();
         let vertex = self.stage == Stage::Vertex;
-        let compatibility = self.profile == Profile::Compatibility;
+        let compatibility = self.profile == Profile::Compatibility || self.compat_fragment;
         let (input, output) = match storage.text {
             "attribute" if vertex && (!modern || compatibility) => (true, false),
             "varying" if !modern || compatibility => (!vertex, vertex),
@@ -161,7 +169,7 @@ impl<'a> Reader<'a> {
             && (!self.language.locations()
                 || !(vertex && input || !vertex && output)
                 || slot >= 16
-                || (slot != 0 && !uv && !separate && self.profile != Profile::Position3))
+                || (vertex && slot != 0 && !uv && !separate && self.profile != Profile::Position3))
         {
             return Err(error(line, "unsupported shader location"));
         }
@@ -170,6 +178,9 @@ impl<'a> Reader<'a> {
         if (input || output) && decl.width == 16 {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
+        if !vertex && output {
+            return self.outputs.declare(decl, location);
+        }
         if self.profile == Profile::Sampled {
             match (input, output, decl.width) {
                 (true, false, 2) if self.input.is_none() => self.input = Some(decl),
@@ -177,9 +188,8 @@ impl<'a> Reader<'a> {
                     self.color_varying = Some(decl);
                     self.leaf(decl, usize::from(COLOR_INPUT))?;
                 }
-                (false, true, 4) if self.output.is_none() => self.output = Some(decl),
                 (false, false, 0) if self.sampler.is_none() => self.sampler = Some(decl.name),
-                (false, false, 4) if self.uniforms.is_empty() => {
+                (false, false, 1..=4) => {
                     self.uniform(decl)?;
                 }
                 _ => return Err(error(line, "unsupported sampled interface")),
@@ -226,8 +236,8 @@ impl<'a> Reader<'a> {
             }
             self.leaf(decl, if uv { 2 } else { 0 })?;
         } else if output {
-            if (!vertex && decl.width != 4) || self.output.replace(decl).is_some() {
-                return Err(error(line, "expected one varying or vec4 target"));
+            if self.output.replace(decl).is_some() {
+                return Err(error(line, "expected one vertex varying"));
             }
         } else {
             self.uniform(decl)?;
@@ -276,7 +286,8 @@ impl<'a> Reader<'a> {
     fn typed_name(&mut self) -> Result<Decl<'a>> {
         let line = self.p.current().line;
         let precision = self.p.eat("highp")
-            || (self.profile != Profile::Plain && (self.p.eat("mediump") || self.p.eat("lowp")));
+            || ((self.profile != Profile::Plain || self.stage == Stage::Fragment)
+                && (self.p.eat("mediump") || self.p.eat("lowp")));
         if precision && matches!(self.language, Language::Desktop(110 | 120)) {
             return Err(error(line, "precision not supported in this version"));
         }
@@ -303,6 +314,7 @@ impl<'a> Reader<'a> {
             .into_iter()
             .flatten()
             .any(|d| d.name == name)
+            || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
             || name == "sampler2D"
             || (self.profile == Profile::Compatibility && name == "ftransform")
@@ -314,7 +326,8 @@ impl<'a> Reader<'a> {
     }
 
     fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
-        if self.sampled || self.language.modern() != modern {
+        if self.sampled || (self.language.modern() != modern && !(self.compat_fragment && !modern))
+        {
             return Err(error(
                 line,
                 "only one texture lookup of the declared version is supported",
@@ -574,7 +587,8 @@ impl<'a> Reader<'a> {
                 if matches!(self.language, Language::Desktop(110 | 120)) {
                     return Err(error(self.p.current().line, "precision not supported"));
                 }
-                if self.profile == Profile::Plain || !(self.p.eat("mediump") || self.p.eat("lowp"))
+                if (self.profile == Profile::Plain && self.stage == Stage::Vertex)
+                    || !(self.p.eat("mediump") || self.p.eat("lowp"))
                 {
                     self.p.expect("highp")?;
                 }
@@ -677,6 +691,28 @@ impl<'a> Reader<'a> {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
                 self.define(d, value)?;
+            } else if self.stage == Stage::Fragment {
+                let target = self.p.take()?;
+                let builtin = match target.text {
+                    "gl_FragColor" if !self.language.modern() || self.compat_fragment => {
+                        Some((Builtin::Color, 0))
+                    }
+                    "gl_FragData" if self.compat_fragment => {
+                        self.p.expect("[")?;
+                        let index = self.p.decimal()?;
+                        self.p.expect("]")?;
+                        Some((Builtin::Data, index))
+                    }
+                    _ => None,
+                };
+                self.p.expect("=")?;
+                let value = self.expr(0, 0)?;
+                if let Some((kind, index)) = builtin {
+                    self.outputs
+                        .assign_builtin(kind, index, value, target.line)?;
+                } else {
+                    self.outputs.assign(target.text, value, target.line)?;
+                }
             } else {
                 let target = self.p.take()?;
                 self.p.expect("=")?;
@@ -685,12 +721,6 @@ impl<'a> Reader<'a> {
                 let (slot, expected) = match self.stage {
                     Stage::Vertex if target.text == "gl_Position" => (&mut main, 4),
                     Stage::Vertex if declared.is_some() => (&mut varying, declared.unwrap().width),
-                    Stage::Fragment
-                        if declared.is_some()
-                            || (!self.language.modern() && target.text == "gl_FragColor") =>
-                    {
-                        (&mut main, 4)
-                    }
                     _ => return Err(error(t.line, "assignment to undeclared shader output")),
                 };
                 if value.len != expected || slot.replace(value).is_some() {
@@ -703,7 +733,9 @@ impl<'a> Reader<'a> {
         if !tail.text.is_empty() {
             return Err(error(tail.line, "extra tokens after main"));
         }
-        let main = main.ok_or(error(tail.line, "missing shader output"))?;
+        let main = main
+            .or_else(|| self.outputs.values().next())
+            .ok_or(error(tail.line, "missing shader output"))?;
         if self.stage == Stage::Vertex {
             if self.input.is_none() {
                 return Err(error(tail.line, "missing vertex position attribute"));
@@ -720,6 +752,7 @@ impl<'a> Reader<'a> {
             uniforms: self.uniforms,
             input: self.input,
             output: self.output,
+            outputs: self.outputs,
             nodes: self.p.nodes,
             lines: self.p.lines,
             main,
@@ -787,6 +820,12 @@ pub fn compile_compat_vertex(source: &str) -> Result<Shader<'_>> {
     compile_inputs(Stage::Vertex, source, Profile::Compatibility)
 }
 
+/// Desktop compatibility fragment entry point, including fixed-location
+/// gl_FragData elements. Core and ES do not acquire these built-ins.
+pub fn compile_compat_fragment(source: &str) -> Result<Shader<'_>> {
+    compile_inputs(Stage::Fragment, source, Profile::Compatibility)
+}
+
 /// Packed vec2 position / vec2 UV, or vec3 position with optional
 /// independent UV and color. GL locations are reflected separately.
 pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
@@ -805,9 +844,21 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
     if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
         select_precision(&mut p)?;
     }
+    let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
             return Err(error(1, "unsupported desktop compatibility version"));
+        }
+        if compat_fragment {
+            profile = if p.tokens[p.at..]
+                .iter()
+                .take_while(|t| t.text != "void")
+                .any(|t| t.text == "sampler2D")
+            {
+                Profile::Sampled
+            } else {
+                Profile::Plain
+            };
         }
     } else if stage == Stage::Vertex {
         let storage = if language.modern() { "in" } else { "attribute" };
@@ -839,8 +890,10 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         input: None,
         output: None,
+        outputs: Outputs::default(),
         uniform_words: 0,
         profile,
+        compat_fragment,
         sampler: None,
         sampled: false,
         uv: None,

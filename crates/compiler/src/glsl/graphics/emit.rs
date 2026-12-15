@@ -1,4 +1,5 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
+use super::{Builtin, Language, targets::Slots};
 use super::{COLOR_INPUT, Result, Shader, Stage, Value, error, reserve};
 use crate::Expr;
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
@@ -34,7 +35,9 @@ pub struct Program {
     position_width: u8,
     locations: [Option<u8>; 3],
     color: Option<String>,
-    target: Option<String>,
+    targets: Vec<(u8, String)>,
+    output_mask: u8,
+    broadcast: bool,
     varying: Option<String>,
     sampler: Option<String>,
     uv: Option<String>,
@@ -93,7 +96,21 @@ impl Program {
         self.color.as_deref()
     }
     pub fn target(&self) -> Option<&str> {
-        self.target.as_deref()
+        self.targets().next().map(|(_, name)| name)
+    }
+
+    /// Active user-defined fragment outputs in ascending location order.
+    /// Built-ins are reflected by output_mask, never by an application name.
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = (u8, &str)> + '_ {
+        self.targets
+            .iter()
+            .map(|(slot, name)| (*slot, name.as_str()))
+    }
+    pub fn output_mask(&self) -> u8 {
+        self.output_mask
+    }
+    pub fn broadcast_color(&self) -> bool {
+        self.broadcast
     }
     /// If present, store to VS varying index 1 and load from FS varying
     /// index 0, both referencing one packed RGBA32F buffer (stride 16).
@@ -173,6 +190,23 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    fn literal(&mut self, dst: u8, bits: u32, line: usize) -> Result<Op> {
+        let literal = Push::Literal(bits);
+        let slot = if let Some(n) = self.slots.iter().position(|x| *x == literal) {
+            n
+        } else {
+            if self.slots.len() >= 64 {
+                return Err(error(line, "push constant limit"));
+            }
+            self.slots.push(literal);
+            self.slots.len() - 1
+        };
+        Ok(Op::Push {
+            dst,
+            word: slot as u8,
+        })
+    }
+
     fn scalar(&mut self, root: usize, target: u8) -> Result<()> {
         let source = self.shader;
         let refs = &mut self.refs;
@@ -232,22 +266,7 @@ impl Emitter<'_> {
                     dst,
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
-                Expr::Literal(_, bits) => {
-                    let literal = Push::Literal(bits);
-                    let slot = if let Some(n) = self.slots.iter().position(|x| *x == literal) {
-                        n
-                    } else {
-                        if self.slots.len() == 64 {
-                            return Err(error(line, "push constant limit"));
-                        }
-                        self.slots.push(literal);
-                        self.slots.len() - 1
-                    };
-                    Op::Push {
-                        dst,
-                        word: slot as u8,
-                    }
-                }
+                Expr::Literal(_, bits) => self.literal(dst, bits, line)?,
                 Expr::FAdd(x, y) => Op::Arithmetic {
                     dst,
                     op: Alu::FAdd(r(x), r(y)),
@@ -293,7 +312,42 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn stage(&mut self, write_varying: bool, clip: u8) -> Result<()> {
+    fn fragment_value(&mut self, value: Value) -> Result<()> {
+        // Each BLEND may overwrite every low general-purpose register.
+        // Reload only the interpolants and texel needed by this export.
+        let mut live = [false; super::MAX_NODES];
+        for &i in &value.idx[..value.len] {
+            live[i] = true;
+        }
+        let inputs = dependencies(self.shader, &mut live);
+        if inputs >> COLOR_INPUT != 0 {
+            self.emit(Op::InterpolateClip(1))?;
+            for i in 0..4 {
+                self.emit(Op::Move {
+                    dst: 12 + i,
+                    src: 8 + i,
+                })?;
+            }
+        }
+        if inputs & 15 != 0 {
+            self.emit(Op::Interpolate)?;
+            if self.shader.sampler.is_some() {
+                self.emit(Op::Sample2D)?;
+                if value.idx[..4].iter().enumerate().all(|(i, &node)| {
+                    self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
+                }) {
+                    return Ok(());
+                }
+                // Move the returned texel out of the BLEND staging registers.
+                for i in 0..4 {
+                    self.emit(Op::Move { dst: 8 + i, src: i })?;
+                }
+            }
+        }
+        self.pack_vector(value)
+    }
+
+    fn stage(&mut self, write_varying: bool, clip: u8, colors: Slots) -> Result<()> {
         match self.shader.stage {
             Stage::Vertex => {
                 let reads_position = live_inputs(self.shader, write_varying) & 15 != 0;
@@ -391,39 +445,27 @@ impl Emitter<'_> {
                     count = count.saturating_sub(4);
                     slot += 1;
                 }
-                if self.shader.color_varying.is_some() {
-                    self.emit(Op::InterpolateClip(1))?;
-                    for i in 0..4 {
-                        self.emit(Op::Move {
-                            dst: 12 + i,
-                            src: 8 + i,
-                        })?;
+                // A broadcast gl_FragColor still supplies alpha even when
+                // the draw-buffer routing disables the RT0 write.
+                let exported_alpha =
+                    colors.0[0].is_some() || self.shader.outputs.builtin == Some(Builtin::Color);
+                if !exported_alpha {
+                    // Coverage depends on color zero only. Nonzero-only
+                    // passes receive opaque alpha before their first export.
+                    let alpha = self.literal(3, 1f32.to_bits(), 1)?;
+                    self.emit(alpha)?;
+                    self.emit(Op::AlphaTest)?;
+                }
+                for (index, (location, i)) in colors.iter().enumerate() {
+                    let value = self.shader.outputs.entries[i]
+                        .value
+                        .ok_or(error(1, "missing fragment output"))?;
+                    self.fragment_value(value)?;
+                    if index == 0 && exported_alpha {
+                        self.emit(Op::AlphaTest)?;
                     }
+                    self.emit(Op::BlendTarget(location))?;
                 }
-                if write_varying {
-                    self.emit(Op::Interpolate)?;
-                }
-                if self.shader.sampler.is_some() {
-                    self.emit(Op::Sample2D)?;
-                    if !self.shader.main.idx[..4]
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &node)| {
-                            self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
-                        })
-                    {
-                        // Preserve sampled lanes in the input registers before
-                        // the ALU writes the final blend staging vector.
-                        for i in 0..4 {
-                            self.emit(Op::Move { dst: 8 + i, src: i })?;
-                        }
-                        self.pack_vector(self.shader.main)?;
-                    }
-                } else {
-                    self.pack_vector(self.shader.main)?;
-                }
-                self.emit(Op::AlphaTest)?;
-                self.emit(Op::Blend)?;
             }
         }
         Ok(())
@@ -443,11 +485,16 @@ pub(super) fn live_inputs(shader: &Shader<'_>, include_varying: bool) -> u64 {
     ]
     .into_iter()
     .flatten()
+    .chain(shader.outputs.values())
     {
         for &id in &root.idx[..root.len] {
             live[id] = true;
         }
     }
+    dependencies(shader, &mut live)
+}
+
+fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u64 {
     let mut mask = 0u64;
     for (i, &node) in shader.nodes.iter().enumerate().rev() {
         if !live[i] {
@@ -469,6 +516,7 @@ fn build(
     words: &mut usize,
     varying: bool,
     clip: u8,
+    colors: Slots,
     code: &mut Vec<u8>,
 ) -> Result<Vec<Push>> {
     let oom = |_| error(1, "out of memory");
@@ -523,7 +571,7 @@ fn build(
     };
     emitter.assigned.resize(shader.nodes.len(), 0);
     emitter.refs.resize(shader.nodes.len(), 0);
-    emitter.stage(varying, clip)?;
+    emitter.stage(varying, clip, colors)?;
     let ops = &emitter.instructions;
     code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
@@ -547,6 +595,29 @@ pub fn link_with_clip_distances(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
     mask: u8,
+) -> Result<Program> {
+    link_with_targets(vertex, fragment, mask, &[])
+}
+
+/// Explicit fragment locations take precedence over API bindings. The
+/// linker allocates any remaining active outputs in declaration order.
+pub fn link_with_targets(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    bindings: &[(&str, u32)],
+) -> Result<Program> {
+    link_with_broadcast(vertex, fragment, mask, bindings, 1)
+}
+
+/// A legacy desktop gl_FragColor draw broadcasts to enabled draw buffers.
+/// Keep a single export for a zero color mask; the backend disables writes.
+pub fn link_with_broadcast(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    bindings: &[(&str, u32)],
+    enabled: u8,
 ) -> Result<Program> {
     if (vertex.stage, fragment.stage) != (Stage::Vertex, Stage::Fragment) {
         return Err(error(1, "expected vertex and fragment stages"));
@@ -595,6 +666,20 @@ pub fn link_with_clip_distances(
         (None, None) => None,
         _ => return Err(error(1, "color varying interface mismatch")),
     };
+    let broadcast = matches!(fragment.language, Language::Desktop(_))
+        && fragment.outputs.builtin == Some(Builtin::Color);
+    let mut colors = fragment.outputs.resolve(bindings)?;
+    if broadcast && enabled != 0 {
+        colors = Slots(std::array::from_fn(|i| {
+            (enabled & (1 << i) != 0).then_some(0)
+        }));
+    }
+    let mut targets = reserve(8).map_err(|_| error(1, "out of memory"))?;
+    for (location, i) in colors.iter() {
+        if let Some(name) = fragment.outputs.entries[i].name {
+            targets.push((location, owned(name)?));
+        }
+    }
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
@@ -604,6 +689,7 @@ pub fn link_with_clip_distances(
         &mut words,
         varying.is_some(),
         mask,
+        colors,
         &mut code,
     )?;
     let fragment_entry = code.len();
@@ -613,6 +699,7 @@ pub fn link_with_clip_distances(
         &mut words,
         varying.is_some(),
         mask,
+        colors,
         &mut code,
     )?;
     let position = vertex.input.ok_or(error(1, "missing position"))?;
@@ -635,7 +722,9 @@ pub fn link_with_clip_distances(
             .filter(|_| vertex.color.is_some() || live_inputs(vertex, varying.is_some()) & 12 != 0)
             .map(|d| owned(d.name))
             .transpose()?,
-        target: fragment.output.map(|d| owned(d.name)).transpose()?,
+        targets,
+        output_mask: colors.mask(),
+        broadcast,
         sampler: fragment.sampler.map(owned).transpose()?,
         varying,
     })
@@ -682,7 +771,34 @@ pub fn depth_restore() -> Result<Program> {
     program
         .fragment_push
         .push(Push::Literal(255.0f32.to_bits()));
-    program.target = None;
+    program.targets.clear();
+    program.output_mask = 0;
     program.depth_restore = true;
     Ok(program)
+}
+
+/// Fullscreen linear copy into one draw-buffer slot. The sampler and UV
+/// conventions are the same as in the ordinary 2D copy program.
+pub fn copy_target(slot: u8) -> Result<Program> {
+    let vs = super::compile_shader(
+        Stage::Vertex,
+        include_str!("../../../tests/shaders/sampled.vert"),
+    )?;
+    let fs = super::compile_sampled_fragment(
+        "#version 300 es\nprecision highp float;in vec2 uv; uniform highp sampler2D source; out vec4 color;void main(){color=texture(source,uv);}",
+    )?;
+    link_with_targets(&vs, &fs, 0, &[("color", slot.into())])
+}
+
+/// A single vec4 push uniform supplies the clear color to this draw buffer.
+pub fn clear_target(slot: u8) -> Result<Program> {
+    let vs = super::compile_shader(
+        Stage::Vertex,
+        "#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
+    )?;
+    let fs = super::compile_shader(
+        Stage::Fragment,
+        "#version 300 es\nprecision highp float;uniform vec4 fill;out vec4 result;void main(){result=fill;}",
+    )?;
+    link_with_targets(&vs, &fs, 0, &[("result", slot.into())])
 }
