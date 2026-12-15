@@ -63,18 +63,26 @@ impl Drop for DepthBuffer {
     }
 }
 
+pub(super) fn flush_result(status: i32) -> Result<(), u32> {
+    match status {
+        0 => Ok(()),
+        -1 => Err(0x507),
+        abi::NO_MEMORY => Err(0x505),
+        _ => Err(0x502),
+    }
+}
+
 struct Depth<T> {
     extent: [u16; 2],
     storage: T,
     initialized: bool,
 }
 impl<T> Depth<T> {
-    fn write(
+    fn ensure(
         slot: &mut Option<Self>,
         extent: [u16; 2],
         allocate: impl FnOnce(u32) -> Option<T>,
-        submit: impl FnOnce(&T, bool) -> i32,
-    ) -> Option<()> {
+    ) -> Option<&mut Self> {
         if slot.as_ref().is_none_or(|d| d.extent != extent) {
             if extent.iter().any(|v| !(1..=16384).contains(v)) {
                 return None;
@@ -87,12 +95,18 @@ impl<T> Depth<T> {
                 initialized: false,
             });
         }
-        let depth = slot.as_mut()?;
-        if submit(&depth.storage, depth.initialized) != 0 {
-            return None;
-        }
+        slot.as_mut()
+    }
+    fn write(
+        slot: &mut Option<Self>,
+        extent: [u16; 2],
+        allocate: impl FnOnce(u32) -> Option<T>,
+        submit: impl FnOnce(&T, bool) -> i32,
+    ) -> Result<(), u32> {
+        let depth = Self::ensure(slot, extent, allocate).ok_or(0x505u32)?;
+        flush_result(submit(&depth.storage, depth.initialized))?;
         depth.initialized = true;
-        Some(())
+        Ok(())
     }
 }
 
@@ -287,9 +301,25 @@ impl Image {
         Some(())
     }
 
-    fn flush(&self, gl: &abi::GlApi, depth: Option<&mut Option<Depth<DepthBuffer>>>) -> Option<()> {
+    fn format(&self) -> u32 {
+        u32::from_le_bytes(if self.depth == 24 { *b"XR24" } else { *b"AR24" })
+    }
+    fn allocate_depth(&self, len: u32) -> Option<DepthBuffer> {
         let device = self.screen.render.as_ref()?;
-        let format = u32::from_le_bytes(if self.depth == 24 { *b"XR24" } else { *b"AR24" });
+        // SAFETY: our screen pins the render device.
+        let token = unsafe { (device.api.create)(device.handle, len) };
+        (!token.is_null()).then(|| DepthBuffer {
+            api: device.api,
+            token,
+        })
+    }
+    fn flush(
+        &self,
+        gl: &abi::GlApi,
+        depth: Option<&mut Option<Depth<DepthBuffer>>>,
+    ) -> Result<(), u32> {
+        let device = self.screen.render.as_ref().ok_or(0x502u32)?;
+        let format = self.format();
         let [width, height] = self.extent.map(u32::from);
         if let Some(depth) = depth {
             if !device.api.header.supports(
@@ -298,24 +328,14 @@ impl Image {
                 abi::API_BYTES,
                 abi::FRAMEBUFFER | abi::SURFACE_DEPTH,
             ) {
-                return None;
+                return Err(0x502);
             }
             // SAFETY: the negotiated FrameApi includes the flush_depth tail.
-            let frame = unsafe { (gl.framebuffer)().as_ref()? };
+            let frame = unsafe { (gl.framebuffer)().as_ref() }.ok_or(0x502u32)?;
             return Depth::write(
                 depth,
                 self.extent,
-                |len| {
-                    // SAFETY: our screen pins the render device.
-                    let token = unsafe { (device.api.create)(device.handle, len) };
-                    if token.is_null() {
-                        return None;
-                    }
-                    Some(DepthBuffer {
-                        api: device.api,
-                        token,
-                    })
-                },
+                |len| self.allocate_depth(len),
                 // SAFETY: the drawable mutex pins both attachments until return.
                 |d, preserve| unsafe {
                     (frame.flush_depth)(
@@ -335,7 +355,7 @@ impl Image {
         // The core performs the single BGRA swizzle at hardware writeback.
         let status =
             unsafe { (gl.flush)(device.handle, self.bo, width, height, self.stride, format) };
-        (status == 0).then_some(())
+        flush_result(status)
     }
 
     unsafe fn read(&self, gl: &abi::GlApi, request: abi::pixel::Request) -> Result<(), u32> {
@@ -432,11 +452,45 @@ impl Drawable {
         }
         self.targets.back.as_mut()
     }
-    pub fn flush(&mut self, c: &Arc<Client>, gl: &g31_abi::GlApi) -> Option<()> {
-        self.image(c)?;
+    pub fn flush(&mut self, c: &Arc<Client>, gl: &g31_abi::GlApi) -> Result<(), u32> {
+        self.image(c).ok_or(0x502u32)?;
         let Targets { back, depth, .. } = &mut self.targets;
-        back.as_ref()?
+        back.as_ref()
+            .ok_or(0x502u32)?
             .flush(gl, self.depth_stencil.then_some(depth))
+    }
+
+    pub(super) fn blit_target(
+        &mut self,
+        c: &Arc<Client>,
+        zs: bool,
+    ) -> Result<abi::blit::Target, u32> {
+        self.image(c).ok_or(0x502u32)?;
+        let Targets { back, depth, .. } = &mut self.targets;
+        let image = back.as_ref().ok_or(0x502u32)?;
+        let depth = if zs && self.depth_stencil {
+            Depth::ensure(depth, image.extent, |len| image.allocate_depth(len))
+                .ok_or(0x505u32)?
+                .storage
+                .token
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(abi::blit::Target {
+            storage: image.bo,
+            depth,
+            size: image.extent.map(u32::from),
+            stride: image.stride,
+            format: image.format(),
+        })
+    }
+    pub(super) fn blit_complete(&mut self, zs: bool) {
+        if zs
+            && self.depth_stencil
+            && let Some(depth) = &mut self.targets.depth
+        {
+            depth.initialized = true;
+        }
     }
     /// # Safety
     /// Without a bound PBO the application owns writable memory through
@@ -488,7 +542,7 @@ mod tests {
                     abi::BUSY
                 }
             )
-            .is_none()
+            .is_err()
         );
         for expected in [false, true, true] {
             Depth::write(
@@ -522,11 +576,36 @@ mod tests {
     }
 
     #[test]
+    fn depth_selected_for_blit_is_the_next_draws_attachment() {
+        let mut slot = None;
+        let depth = Depth::ensure(&mut slot, [17, 3], Some).unwrap();
+        assert_eq!(depth.storage, 128 * 3);
+        assert!(!depth.initialized);
+        depth.initialized = true;
+        let result = Depth::write(
+            &mut slot,
+            [17, 3],
+            |_| unreachable!(),
+            |storage, restore| {
+                assert!(restore);
+                assert_eq!(*storage, 128 * 3);
+                -1
+            },
+        );
+        assert_eq!(result, Err(0x507));
+        let resized = Depth::ensure(&mut slot, [4, 4], Some).unwrap();
+        assert_eq!(resized.storage, 256);
+        assert!(!resized.initialized);
+        assert_eq!(flush_result(abi::BUSY), Err(0x502));
+        assert_eq!(flush_result(abi::NO_MEMORY), Err(0x505));
+    }
+
+    #[test]
     fn depth_requires_valid_geometry_and_successful_allocation() {
         let mut depth: Option<Depth<()>> = None;
         for size in [[0, 3], [1, 0], [16385, 1], [1, 65535]] {
             assert!(
-                Depth::write(&mut depth, size, |_| unreachable!(), |_, _| unreachable!()).is_none()
+                Depth::write(&mut depth, size, |_| unreachable!(), |_, _| unreachable!()).is_err()
             );
         }
         assert!(
@@ -539,7 +618,7 @@ mod tests {
                 },
                 |_, _| unreachable!()
             )
-            .is_none()
+            .is_err()
         );
         assert!(depth.is_none());
     }

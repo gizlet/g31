@@ -445,36 +445,51 @@ pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
     let base = tex.level.as_ref()?;
     base.renderable().then_some(base.size)
 }
-pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
-    let mut tex = lock(slot);
-    // The next framebuffer write invalidates any uploaded version of the
-    // base contained in a mip chain. Already recorded draws keep their Arc.
-    tex.chain = None;
-    let old = tex.level.clone().ok_or(INVALID_OPERATION)?;
-    if !old.renderable() {
+pub(super) fn blit_source(slot: &Slot, device: &Device) -> Result<Plane> {
+    let level = lock(slot).level.clone().ok_or(INVALID_OPERATION)?;
+    image_plane(&level, device)
+}
+
+fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
+    if !old.renderable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
-    let size = old.size;
     match &old.source {
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
-            let plane = Plane::allocate(device, size)?;
-            for (i, row) in store.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
+            let plane = Plane::allocate(device, old.size)?;
+            for (i, row) in store
+                .bytes
+                .chunks_exact(old.size[0] as usize * 4)
+                .enumerate()
+            {
                 plane
                     .buffer
                     .write(i as u64 * u64::from(plane.stride), row)
                     .map_err(|_| INVALID_OPERATION)?;
             }
-            tex.plane_budget = Some(store.budget.clone());
-            tex.level = Some(Arc::new(Level::new(
-                size,
-                old.internal,
-                Source::Rendered(plane.clone()),
-            )));
             Ok(plane)
         }
     }
+}
+
+pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
+    let mut tex = lock(slot);
+    // The next framebuffer write invalidates any uploaded version of the
+    // base contained in a mip chain. Already recorded draws keep their Arc.
+    let old = tex.level.clone().ok_or(INVALID_OPERATION)?;
+    let plane = image_plane(&old, device)?;
+    tex.chain = None;
+    if let Source::Owned(store) = &old.source {
+        tex.plane_budget = Some(store.budget.clone());
+        tex.level = Some(Arc::new(Level::new(
+            old.size,
+            old.internal,
+            Source::Rendered(plane.clone()),
+        )));
+    }
+    Ok(plane)
 }
 #[derive(Default)]
 pub(super) struct Names {

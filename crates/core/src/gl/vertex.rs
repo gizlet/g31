@@ -1,9 +1,15 @@
 //! Snapshot the linked vertex inputs at draw time. Buffer writes, name
 //! deletion and reuse of client memory cannot alter a pending packet.
+#[cfg(test)]
+#[path = "framebuffer/application.rs"]
+mod application;
 mod budget;
 mod buffer;
 #[cfg(test)]
 mod capture;
+#[cfg(test)]
+#[path = "framebuffer/clear/tests.rs"]
+mod clears;
 mod storage;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
@@ -504,7 +510,7 @@ fn append(
         position_z,
         position_w,
         colors,
-        raster: c.raster,
+        raster: c.raster.routed(c.frames.draw_color()),
     };
     c.inputs.push_packet(packet)
 }
@@ -770,39 +776,52 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
     })
 }
 pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
-    current(|c| {
-        if c.inputs.submission_failed {
-            return Ok(INVALID_OPERATION);
-        }
-        if mask & !(0x4000 | 0x100 | 0x400) != 0 {
-            return Ok(INVALID_VALUE);
-        }
-        if let Err(e) = c.frames.require_draw() {
-            return Ok(e);
-        }
-        let (depth, stencil) = c.frames.aspects();
-        let aspects = 0x4000 | if depth { 0x100 } else { 0 } | if stencil { 0x400 } else { 0 };
-        let zs = depth || stencil;
-        let mask = mask & aspects;
-        if mask == 0 {
-            return Ok(0);
-        }
-        if mask & 0x4000 != 0
-            && c.raster.full_clear()
-            && (!zs || mask == aspects && c.raster.valid_zs_clear(mask))
-        {
-            c.inputs.clear = Some(color);
-            c.inputs.load_dirty = true;
-            c.inputs.reset_zs = zs;
-            c.inputs.discard_packets();
-            (c.inputs.depth, c.inputs.stencil) = c.raster.ds_clear();
-            return Ok(0);
-        }
-        Ok(c.inputs
-            .push_clear(c.raster, mask, color.to_le_bytes())
-            .err()
-            .unwrap_or(0))
-    })
+    current(|c| Ok(clear_bound(c, mask, color, c.raster).err().unwrap_or(0)))
+}
+
+/// Record a clear while holding the binding. Per-command overrides are
+/// stored in the packet without changing the context's glClear values.
+pub(super) fn clear_bound(
+    c: &mut Binding,
+    mask: u32,
+    color: u32,
+    state: super::raster::State,
+) -> Result<()> {
+    if c.legacy.in_begin() || c.inputs.submission_failed {
+        return Err(INVALID_OPERATION);
+    }
+    if mask & !0x4500 != 0 {
+        return Err(INVALID_VALUE);
+    }
+    c.frames.require_draw()?;
+    let (depth, stencil) = c.frames.aspects();
+    let aspects = if c.frames.draw_color() { 0x4000 } else { 0 }
+        | if depth { 0x100 } else { 0 }
+        | if stencil { 0x400 } else { 0 };
+    let zs = depth || stencil;
+    let mask = mask & aspects;
+    if mask == 0 || state.scissor_box().is_some_and(|r| r[2] == 0 || r[3] == 0) {
+        return Ok(());
+    }
+    if mask & 0x4000 != 0
+        && state.full_clear()
+        && (!zs || mask == aspects && state.valid_zs_clear(mask))
+    {
+        c.inputs.clear = Some(color);
+        c.inputs.load_dirty = true;
+        c.inputs.reset_zs = zs;
+        c.inputs.discard_packets();
+        (c.inputs.depth, c.inputs.stencil) = state.ds_clear();
+        return Ok(());
+    }
+    let rgba = color.to_le_bytes();
+    // Exclude fully masked clears before charging two triangles. Actual
+    // storage orientation and height are applied when the packet submits.
+    let patch = state.rect_clear(0, false, zs, mask, rgba)?;
+    if patch.color_mask == 0 && patch.depth.is_none() && patch.stencil.is_none() {
+        return Ok(());
+    }
+    c.inputs.push_clear(state, mask, rgba)
 }
 impl Inputs {
     fn has_work(&self) -> bool {
@@ -824,6 +843,12 @@ impl Inputs {
 }
 pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
+}
+pub(super) fn lose(c: &mut Binding) {
+    c.inputs.submission_failed = true;
+}
+pub(super) fn lost(c: &Binding) -> bool {
+    c.inputs.submission_failed
 }
 pub(super) extern "C" fn pending() -> bool {
     current(|c| Ok(has_work(c)))
@@ -874,6 +899,7 @@ pub(super) unsafe extern "C" fn flush_depth(
         return g31_abi::INVALID_LAYOUT;
     }
     let target = super::framebuffer::Plane {
+        samples: 0,
         buffer: dst.clone(),
         size: [width, height],
         stride,
@@ -887,6 +913,7 @@ pub(super) unsafe extern "C" fn flush_depth(
     // SAFETY: optional D24S8 token is kept alive by the same surface.
     let depth =
         unsafe { aux.cast::<g31_linux::Buffer>().as_ref() }.map(|b| super::framebuffer::Plane {
+            samples: 0,
             buffer: b.clone(),
             stride: (width * 4).next_multiple_of(64),
             offset: 0,
@@ -937,7 +964,10 @@ fn valid_target(device: &g31_linux::Device, dst: &super::framebuffer::Plane) -> 
         && dst.stride >= width * 4
         && dst.stride.is_multiple_of(64)
         && dst.offset.is_multiple_of(64)
-        && u64::from(dst.offset) + u64::from(height) * u64::from(dst.stride) <= dst.buffer.size()
+        && matches!(dst.samples, 0 | 4)
+        && u64::from(dst.offset)
+            + u64::from(height) * u64::from(dst.stride) * u64::from(dst.samples.max(1))
+            <= dst.buffer.size()
         && dst.buffer.file_id() == device.id()
         && !dst.buffer.is_heap()
 }
@@ -1075,6 +1105,7 @@ fn submit_bound(
             break;
         };
         let mut state = packet.raster.resolve(height, flip_y, attached)?;
+        packet.raster.samples.apply(&mut state, dst.samples);
         if !has_depth {
             state.depth = None
         }
@@ -1113,8 +1144,19 @@ fn submit_bound(
     };
     let restore =
         ds.is_some() && !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
-    let submitted =
-        device.render_pass_streamed(target, u64::from(dst.offset), load, &ops, ds, restore, &[]);
+    let submitted = if dst.samples == 4 {
+        device.render_pass_streamed_msaa4(
+            target,
+            u64::from(dst.offset),
+            load,
+            &ops,
+            ds,
+            restore,
+            &[],
+        )
+    } else {
+        device.render_pass_streamed(target, u64::from(dst.offset), load, &ops, ds, restore, &[])
+    };
     drop(ops);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.

@@ -20,6 +20,7 @@ const INV_ALPHA: u32 = 0x303;
 
 #[derive(Clone, Copy)]
 pub(super) struct State {
+    pub samples: super::framebuffer::samples::Coverage,
     viewport: Option<[i32; 4]>,
     clip: Option<[i32; 4]>,
     cull: bool,
@@ -40,6 +41,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            samples: Default::default(),
             viewport: None,
             clip: None,
             cull: false,
@@ -111,6 +113,24 @@ fn stencil_op(x: u32) -> Result<StencilOp> {
     })
 }
 impl State {
+    pub(super) fn with_clear(mut self, depth: Option<f32>, stencil: Option<i32>) -> Self {
+        if let Some(d) = depth {
+            self.clear_depth = d.clamp(0., 1.);
+        }
+        if let Some(s) = stencil {
+            self.clear_stencil = s as u8;
+        }
+        self
+    }
+    pub(super) fn routed(mut self, write: bool) -> Self {
+        if !write {
+            self.color = 0;
+        }
+        self
+    }
+    pub(super) fn scissor_box(&self) -> Option<[i32; 4]> {
+        self.clip.filter(|_| self.scissor)
+    }
     pub(super) fn integer(&self, name: u32) -> Result<i32> {
         Ok(match name {
             CULL => self.cull.into(),
@@ -163,6 +183,7 @@ impl State {
             position_w: None,
             colors: None,
             flip_y,
+            ..RasterState::default()
         })
     }
     pub(super) fn full_clear(&self) -> bool {
@@ -233,7 +254,11 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
         }
         return Ok(c.clip_mask & mask != 0);
     }
-    let flag = c.raster.flag(cap)?;
+    let flag = if matches!(cap, 0x809d | 0x809e | 0x80a0 | 0x8e51) {
+        c.raster.samples.flag(c.client, cap)?
+    } else {
+        c.raster.flag(cap)?
+    };
     if let Some(v) = update {
         *flag = v
     }

@@ -619,8 +619,16 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x821d => 1,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 1,
+        0x0c02 => c.frames.selection(true),
+        0x0c01 if c.client == Client::Desktop => c.frames.selection(false),
+        0x8825 => c.frames.selection(false),
         0x84e8 => 16384,
-        0x8d57 => 0,
+        0x8d57 => 4,
+        0x80a8 => i32::from(c.frames.samples()? != 0),
+        0x80a9 => c.frames.samples()? as i32,
+        0x809d | 0x809e | 0x80a0 | 0x80aa | 0x80ab | 0x8e51 | 0x8e59 => {
+            c.raster.samples.integer(c.client, name)?
+        }
         0x0d02..=0x0d05 | 0x8b9a | 0x8b9b => super::pack::get(c, name)?,
         0x0cf2..=0x0cf5 | 0x0d33 | 0x8b4d | 0x84e0 | 0x8069 | 0x8919 | 0x84fd => {
             super::texture::integer(c, name)?

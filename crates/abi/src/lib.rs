@@ -1,4 +1,5 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
+pub mod blit;
 pub mod interop;
 pub mod open_file;
 pub mod pixel;
@@ -30,6 +31,7 @@ pub const GL_COMPUTE: u64 = 1 << 17;
 pub const COMPUTE_1D: u64 = 1 << 18;
 /// Appends synchronous packed framebuffer readback to the GL table.
 pub const GL_PIXEL_TRANSFER: u64 = 1 << 19;
+pub const GL_FRAME_BLIT: u64 = 1 << 20;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -185,6 +187,14 @@ pub struct FrameApi {
     pub read: unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, Handle),
     pub bind: extern "C" fn(u32, u32),
     pub flush_depth: unsafe extern "C" fn(Handle, Handle, u32, u32, u32, u32, Handle, bool) -> i32,
+    /// Optional final output receives the GL bits actually written, zero
+    /// on error or a successful operation that modified no pixels.
+    pub blit: unsafe extern "C" fn(
+        blit::Request,
+        *const blit::Target,
+        *const blit::Target,
+        *mut u32,
+    ) -> u32,
 }
 
 pub const API_BYTES: u32 = size_of::<Api>() as u32;
@@ -290,7 +300,10 @@ mod tests {
         assert_eq!(size_of::<pixel::Source>(), 24);
         assert_eq!(std::mem::offset_of!(pixel::Request, data), 24);
         assert_eq!(std::mem::offset_of!(pixel::Source, top_down), 20);
-        assert_eq!(size_of::<FrameApi>(), 48);
+        assert_eq!(std::mem::offset_of!(FrameApi, blit), 48);
+        assert_eq!(size_of::<FrameApi>(), 56);
+        assert_eq!(size_of::<blit::Request>(), 40);
+        assert_eq!(size_of::<blit::Target>(), 32);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
         assert!(h.supports(1, 0, 144, PRIME));

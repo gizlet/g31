@@ -23,6 +23,15 @@ enum { G31_GRAPHICS = 65536 };
 enum { G31_GL_COMPUTE = 131072 };
 enum { G31_COMPUTE_1D = 262144 };
 enum { G31_GL_PIXEL_TRANSFER = 524288 };
+enum { G31_GL_FRAME_BLIT = 1048576 };
+struct g31_blit_request {
+    int32_t src[4], dst[4];
+    uint32_t mask, filter;
+};
+struct g31_blit_target {
+    void *storage, *depth;
+    uint32_t size[2], stride, format;
+};
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -31,6 +40,12 @@ struct g31_frame_api {
     void (*bind)(unsigned target, unsigned framebuffer);
     int (*flush_depth)(void *device, void *color, uint32_t width, uint32_t height,
                        uint32_t stride, uint32_t format, void *depth, bool preserve);
+    /* GL_FRAME_BLIT borrows supplied default surfaces only through return.
+     * Pass NULL for user FBOs. Both rectangles are in GL window coordinates.
+     * Optional written receives the GL mask of planes actually updated.
+     * Errors and fully clipped or otherwise empty copies report zero. */
+    uint32_t (*blit)(struct g31_blit_request, const struct g31_blit_target *read,
+                     const struct g31_blit_target *draw, uint32_t *written);
 };
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,

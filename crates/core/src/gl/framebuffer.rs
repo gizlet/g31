@@ -1,7 +1,14 @@
 //! A framebuffer is a context-local set of strong references. Deleting the
 //! name of a texture or renderbuffer never redirects an old attachment to
 //! a new object, even if an application later recycles that name.
+mod blit;
+mod clear;
+#[cfg(test)]
+mod msaa_tests;
 mod query;
+mod region;
+mod routing;
+pub(super) mod samples;
 use super::{
     dispatch::{associate, current},
     objects::*,
@@ -35,6 +42,7 @@ const DEPTH24: u32 = 0x81a6;
 const COMPLETE: u32 = 0x8cd5;
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
+const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 static API: FrameApi = FrameApi {
@@ -44,6 +52,7 @@ static API: FrameApi = FrameApi {
     read,
     bind,
     flush_depth: vertex::flush_depth,
+    blit: blit::invoke,
 };
 pub(super) extern "C" fn table() -> *const FrameApi {
     &API
@@ -51,6 +60,7 @@ pub(super) extern "C" fn table() -> *const FrameApi {
 
 #[derive(Clone)]
 pub(super) struct Plane {
+    pub samples: u32,
     pub buffer: Buffer,
     pub offset: u32,
     pub stride: u32,
@@ -60,8 +70,17 @@ pub(super) struct Plane {
 }
 impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
-        let (buffer, stride) = device.allocate_color(size).map_err(|_| OUT_OF_MEMORY)?;
+        Self::storage(device, size, 0)
+    }
+    fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
+        let (buffer, stride) = match samples {
+            0 => device.allocate_color(size),
+            4 => device.allocate_color_msaa4(size),
+            _ => return Err(INVALID_OPERATION),
+        }
+        .map_err(|_| OUT_OF_MEMORY)?;
         Ok(Self {
+            samples,
             buffer,
             stride,
             offset: 0,
@@ -88,6 +107,7 @@ impl Plane {
             return Err(INVALID_OPERATION);
         }
         Ok(Self {
+            samples: 0,
             buffer: p.buffer.clone(),
             offset: p.offset,
             stride: p.stride,
@@ -114,6 +134,7 @@ impl Plane {
 #[derive(Default)]
 struct Renderbuffer {
     name: u32,
+    samples: u32,
     size: [u32; 2],
     format: u32,
     plane: Option<Plane>,
@@ -125,17 +146,17 @@ enum Attachment {
     Buffer(Shared),
 }
 impl Attachment {
-    fn color_extent(&self) -> Option<[u32; 2]> {
-        let size = match self {
+    fn color_extent(&self) -> Option<([u32; 2], u32)> {
+        let (size, samples) = match self {
             // Only return a size when the actual level is renderable.
             // Sampling support alone does not qualify a color attachment.
-            Self::Texture(tex) => texture::dimensions(tex)?,
+            Self::Texture(tex) => (texture::dimensions(tex)?, 0),
             Self::Buffer(buf) => {
                 let b = lock(buf);
-                (b.format == RGBA8).then_some(b.size)?
+                (b.format == RGBA8).then_some((b.size, b.samples))?
             }
         };
-        (!size.contains(&0)).then_some(size)
+        (!size.contains(&0)).then_some((size, samples))
     }
     fn resolve(&self, device: &Device) -> Result<Plane> {
         match self {
@@ -143,7 +164,7 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
-                    b.plane = Some(Plane::allocate(device, b.size)?)
+                    b.plane = Some(Plane::storage(device, b.size, b.samples)?)
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
             }
@@ -152,11 +173,19 @@ impl Attachment {
 }
 #[derive(Default)]
 struct Frame {
+    read_none: bool,
+    draw_none: bool,
     color: Option<Attachment>,
     depth: Option<Shared>,
     stencil: Option<Shared>,
 }
 impl Frame {
+    fn samples(&self) -> u32 {
+        self.color
+            .as_ref()
+            .and_then(Attachment::color_extent)
+            .map_or(0, |(_, n)| n)
+    }
     fn status(&self) -> u32 {
         let Some(color) = &self.color else {
             return if self.depth.is_none() && self.stencil.is_none() {
@@ -165,7 +194,7 @@ impl Frame {
                 UNSUPPORTED
             };
         };
-        let Some(size) = color.color_extent() else {
+        let Some((size, samples)) = color.color_extent() else {
             return INCOMPLETE;
         };
         for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
@@ -173,6 +202,9 @@ impl Frame {
                 let b = lock(buf);
                 if b.size.contains(&0) || !(b.format == D24S8 || i == 0 && b.format == DEPTH24) {
                     return INCOMPLETE;
+                }
+                if b.samples != samples {
+                    return INCOMPLETE_MULTISAMPLE;
                 }
                 if size != b.size {
                     return UNSUPPORTED;
@@ -197,6 +229,12 @@ impl Frame {
             .or(self.stencil.as_ref())
             .map(|r| Attachment::Buffer(r.clone()).resolve(d))
             .transpose()?;
+        if depth
+            .as_ref()
+            .is_some_and(|p| p.size != color.size || p.samples != color.samples)
+        {
+            return Err(INVALID_FRAMEBUFFER);
+        }
         Ok(Output { color, depth })
     }
 }
@@ -232,6 +270,8 @@ impl<T> Names<T> {
 pub(super) struct Buffers(Names<Shared>);
 #[derive(Default)]
 pub(super) struct Bindings {
+    default_draw: Option<u32>,
+    default_read: Option<u32>,
     pub device: Option<Device>,
     names: Names<Frame>,
     draw: u32,
@@ -240,6 +280,14 @@ pub(super) struct Bindings {
     pub(super) default_zs: bool,
 }
 impl Bindings {
+    pub(super) fn samples(&self) -> Result<u32> {
+        self.require_draw()?;
+        if self.draw == 0 {
+            Ok(0)
+        } else {
+            Ok(self.frame(DRAW)?.samples())
+        }
+    }
     pub(super) fn query(&self, key: u32) -> Result<i32> {
         Ok(match key {
             0x8ca6 => self.draw,
@@ -285,6 +333,9 @@ impl Bindings {
         Ok(())
     }
     pub(super) fn require_read(&self) -> Result<()> {
+        if !self.read_color() {
+            return Err(INVALID_OPERATION);
+        }
         if self.read != 0 && self.frame(READ)?.status() != COMPLETE {
             return Err(INVALID_OPERATION);
         }
@@ -400,6 +451,12 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         if frame.status() != COMPLETE {
             return Err(INVALID_FRAMEBUFFER);
         }
+        if frame.samples() != 0 {
+            return Err(INVALID_OPERATION);
+        }
+        if !c.frames.read_color() {
+            return Err(INVALID_OPERATION);
+        }
         if let Some(Attachment::Texture(tex)) = &frame.color {
             // SAFETY: forward the same GL client/PBO destination contract.
             return unsafe { texture::readback::attachment(c, request, tex) };
@@ -512,6 +569,9 @@ extern "C" fn bind_renderbuffer(target: u32, name: u32) {
     })
 }
 extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
+    renderbuffer_ms(target, 0, format, w, h)
+}
+extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, h: i32) {
     if !synchronize() {
         return;
     }
@@ -519,12 +579,25 @@ extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
         if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24) {
             return Err(INVALID_ENUM);
         }
-        if !(0..=16384).contains(&w) || !(0..=16384).contains(&h) {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if requested < 0 || !(0..=16384).contains(&w) || !(0..=16384).contains(&h) {
             return Err(INVALID_VALUE);
+        }
+        if requested > 4 {
+            return Err(if c.client == Client::Es {
+                INVALID_OPERATION
+            } else {
+                INVALID_VALUE
+            });
         }
         let (name, buf) = c.frames.buffer.as_ref().ok_or(INVALID_OPERATION)?;
         *lock(buf) = Renderbuffer {
             name: *name,
+            // GL asks for a minimum count. Four is the first supported
+            // nonzero count for these formats. The actual count is queried.
+            samples: if requested == 0 { 0 } else { 4 },
             size: [w as u32, h as u32],
             format,
             plane: None,
@@ -545,6 +618,7 @@ extern "C" fn bind_image(target: u32, key: Handle) {
         let plane = Plane::imported(&image)?;
         *lock(buf) = Renderbuffer {
             name: *name,
+            samples: 0,
             size: plane.size,
             format: RGBA8,
             plane: Some(plane),
@@ -619,6 +693,9 @@ extern "C" fn check(target: u32) -> u32 {
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     let n = n.strip_suffix(b"EXT").unwrap_or(n);
     match n {
+        b"glReadBuffer" => routing::read as _,
+        b"glDrawBuffer" => routing::draw as _,
+        b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,
         b"glGenFramebuffers" => generate::<true> as _,
         b"glGenRenderbuffers" => generate::<false> as _,
         b"glIsFramebuffer" => is_name::<true> as _,
@@ -626,15 +703,21 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glDeleteFramebuffers" => delete::<true> as _,
         b"glDeleteRenderbuffers" => delete::<false> as _,
         b"glBindFramebuffer" => bind as _,
+        b"glBlitFramebuffer" => blit::command as _,
         b"glBindRenderbuffer" => bind_renderbuffer as _,
         b"glFramebufferTexture2D" => attach_texture as _,
         b"glFramebufferRenderbuffer" => attach_buffer as _,
         b"glRenderbufferStorage" => renderbuffer_storage as _,
+        b"glRenderbufferStorageMultisample" => renderbuffer_ms as _,
+        b"glGetMultisamplefv" => samples::location as _,
+        b"glGetInternalformativ" => samples::formats as _,
+        b"glSampleMaski" => samples::mask as _,
+        b"glSampleCoverage" | b"glSampleCoverageARB" => samples::coverage as _,
         b"glCheckFramebufferStatus" => check as _,
         b"glGetFramebufferAttachmentParameteriv" => query::attachment as _,
         b"glGetRenderbufferParameteriv" => query::renderbuffer as _,
         b"glEGLImageTargetRenderbufferStorageOES" => bind_image as _,
-        _ => null(),
+        _ => clear::lookup(n),
     }
 }
 
@@ -669,6 +752,7 @@ mod tests {
         let mut state = Bindings::default();
         let packed = Arc::new(Mutex::new(Renderbuffer {
             name: 1,
+            samples: 0,
             format: D24S8,
             size: [16, 16],
             plane: None,

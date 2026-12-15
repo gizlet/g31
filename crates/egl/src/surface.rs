@@ -85,6 +85,14 @@ impl Layout {
             opaque: bytes[0] == b'X',
         })
     }
+    fn fourcc(self) -> u32 {
+        u32::from_le_bytes(match (self.swap_rb, self.opaque) {
+            (true, true) => *b"XR24",
+            (true, false) => *b"AR24",
+            (false, true) => *b"XB24",
+            (false, false) => *b"AB24",
+        })
+    }
     fn source(self, size: [u32; 2], image: &Image) -> g31_abi::pixel::Source {
         g31_abi::pixel::Source {
             size,
@@ -257,6 +265,57 @@ impl Surface {
             }
         }
     }
+    // Depth belongs to the logical surface. Flushes and blits must reuse
+    // the same D24S8 allocation across color-buffer rotation.
+    fn ensure_depth(&mut self, render: P) -> Result<&mut DepthBuffer, i32> {
+        if self.depth.as_ref().is_none_or(|d| d.size != self.size) {
+            let api = state::api()?;
+            let (_, len) = linear_size(self.size[0], self.size[1]).ok_or(BAD_ALLOC)?;
+            // SAFETY: the active image keeps its render token alive.
+            let token = unsafe { (api.create)(render, len) };
+            if token.is_null() {
+                return Err(BAD_ALLOC);
+            }
+            self.depth = Some(DepthBuffer {
+                api,
+                token,
+                initialized: false,
+                size: self.size,
+            });
+        }
+        self.depth.as_mut().ok_or(BAD_ALLOC)
+    }
+    pub(super) fn blit_target(&mut self, zs: bool) -> Result<g31_abi::blit::Target, u32> {
+        if self.failed {
+            return Err(0x507);
+        }
+        let image = self.image().map_err(state::gl_error)?;
+        if image.storage.is_null() || image.render.is_null() || image.offset != 0 {
+            return Err(0x502);
+        }
+        let depth = if zs && self.depth_stencil {
+            self.ensure_depth(image.render)
+                .map_err(state::gl_error)?
+                .token
+        } else {
+            null_mut()
+        };
+        Ok(g31_abi::blit::Target {
+            storage: image.storage,
+            depth,
+            size: self.size,
+            stride: image.stride,
+            format: self.layout.fourcc(),
+        })
+    }
+    pub(super) fn blit_complete(&mut self, zs: bool) {
+        if zs
+            && self.depth_stencil
+            && let Some(depth) = &mut self.depth
+        {
+            depth.initialized = true;
+        }
+    }
     pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi) -> Result<(), i32> {
         if !(gl.pending)() {
             // End the previous color pass even if it did not contain triangles.
@@ -267,40 +326,19 @@ impl Surface {
             return Ok(());
         }
         let img = self.image()?;
-        let format = match (self.layout.swap_rb, self.layout.opaque) {
-            (true, true) => b"XR24",
-            (true, false) => b"AR24",
-            (false, true) => b"XB24",
-            (false, false) => b"AB24",
-        };
-        // Depth belongs to the logical surface. Retain it across color
-        // buffers and reads until a resize or final destruction.
+        let format = self.layout.fourcc();
         if self.depth_stencil {
-            if self.depth.as_ref().is_none_or(|d| d.size != self.size) {
-                let api = state::api()?;
-                let (_, len) = linear_size(self.size[0], self.size[1]).ok_or(BAD_ALLOC)?;
-                // SAFETY: the native image keeps its render token alive.
-                let token = unsafe { (api.create)(img.render, len) };
-                if token.is_null() {
-                    return Err(BAD_ALLOC);
-                }
-                self.depth = Some(DepthBuffer {
-                    api,
-                    token,
-                    initialized: false,
-                    size: self.size,
-                });
-            }
-            let d = self.depth.as_mut().ok_or(BAD_ALLOC)?;
+            let [w, h] = self.size;
+            let d = self.ensure_depth(img.render)?;
             // SAFETY: surface lock excludes simultaneous use and destruction.
             let rc = unsafe {
                 ((*((gl.framebuffer)())).flush_depth)(
                     img.render,
                     img.storage,
-                    self.size[0],
-                    self.size[1],
+                    w,
+                    h,
                     img.stride,
-                    u32::from_le_bytes(*format),
+                    format,
                     d.token,
                     d.initialized,
                 )
@@ -318,10 +356,19 @@ impl Surface {
                 self.size[0],
                 self.size[1],
                 img.stride,
-                u32::from_le_bytes(*format),
+                format,
             )
         };
         self.check(rc)
+    }
+    pub(super) fn lose(&mut self) {
+        if !self.failed
+            && let Target::Native(w, _) = &self.target
+        {
+            // Stop new leases before the current ticket can be dropped.
+            (w.registry.unregister)(w.native, w.generation);
+        }
+        self.failed = true;
     }
     fn check(&mut self, rc: i32) -> Result<(), i32> {
         if rc == g31_abi::BUSY {
@@ -334,12 +381,7 @@ impl Surface {
             return Err(BAD_MATCH);
         }
         if rc != 0 {
-            self.failed = true;
-            if let Target::Native(w, _) = &mut self.target {
-                // The kernel retirement service retains in-flight BO references.
-                // Stop new leases before the current ticket can be dropped.
-                (w.registry.unregister)(w.native, w.generation);
-            }
+            self.lose();
             return Err(CONTEXT_LOST);
         }
         Ok(())
@@ -354,11 +396,7 @@ impl Surface {
         request: g31_abi::pixel::Request,
         es: bool,
     ) -> Result<(), u32> {
-        let img = self.image().map_err(|e| match e {
-            BAD_ALLOC => 0x505u32,
-            CONTEXT_LOST => 0x507,
-            _ => 0x502,
-        })?;
+        let img = self.image().map_err(state::gl_error)?;
         let source = self.layout.source(self.size, &img);
         // SAFETY: the current native lease pins the BO. The layout code
         // supplies an exclusive staging row for each checked source offset.
@@ -404,6 +442,7 @@ mod tests {
     fn drm_and_gl_byte_order_and_display_row_origin() {
         for format in [b"XR24", b"AR24", b"XB24", b"AB24"] {
             let l = Layout::from_fourcc(u32::from_le_bytes(*format)).unwrap();
+            assert_eq!(l.fourcc(), u32::from_le_bytes(*format));
             let source = l.source(
                 [1, 2],
                 &Image {

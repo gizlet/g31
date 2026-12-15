@@ -61,6 +61,9 @@ pub(super) unsafe extern "C" fn read_pixels(
     fetch: g31_abi::pixel::Fetch,
 ) -> u32 {
     super::dispatch::current(|c| {
+        if !c.frames.read_color() {
+            return Ok(Some(INVALID_OPERATION));
+        }
         // SAFETY: each callback gets one exclusive initialized staging
         // slice. The whole transfer completes before the context unlocks.
         let result = unsafe {

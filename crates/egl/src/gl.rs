@@ -164,6 +164,26 @@ extern "C" fn dispatch_indirect(offset: isize) {
         call(offset);
     }
 }
+extern "C" fn blit_framebuffer(
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    mask: u32,
+    filter: u32,
+) {
+    let request = g31_abi::blit::Request {
+        src: [sx0, sy0, sx1, sy1],
+        dst: [dx0, dy0, dx1, dy1],
+        mask,
+        filter,
+    };
+    state::blit(request);
+}
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
     if let Ok(api) = state::dispatch() {
         if state::flush_current().is_err() {
@@ -175,6 +195,7 @@ extern "C" fn bind_framebuffer(target: u32, name: u32) {
 }
 pub(super) fn proc(name: &CStr) -> Proc {
     match name.to_bytes() {
+        b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => return blit_framebuffer as Proc,
         b"glBindFramebuffer" | b"glBindFramebufferEXT" => return bind_framebuffer as Proc,
         b"glDispatchCompute" => return dispatch_compute as Proc,
         b"glDispatchComputeIndirect" => return dispatch_indirect as Proc,

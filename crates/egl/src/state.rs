@@ -30,7 +30,8 @@ pub const CAP: u64 = g31_abi::LINEAR
     | g31_abi::SURFACE_DEPTH
     | g31_abi::LEGACY_STATE
     | g31_abi::GL_COMPUTE
-    | g31_abi::GL_PIXEL_TRANSFER;
+    | g31_abi::GL_PIXEL_TRANSFER
+    | g31_abi::GL_FRAME_BLIT;
 pub fn frames(table: &'static g31_abi::GlApi) -> &'static g31_abi::FrameApi {
     // SAFETY: FRAMEBUFFER and the complete core table are checked at negotiation.
     unsafe { &*(table.framebuffer)() }
@@ -358,6 +359,68 @@ pub fn before_gpu() -> Result<()> {
         Ok(())
     })
 }
+pub(super) fn gl_error(error: i32) -> u32 {
+    match error {
+        BAD_ALLOC => 0x505,
+        CONTEXT_LOST => 0x507,
+        _ => 0x502,
+    }
+}
+
+pub(super) fn blit(request: g31_abi::blit::Request) {
+    CURRENT.with_borrow(|slot| {
+        let Some(current) = slot else { return };
+        let table = {
+            let context = lock(&current.context);
+            let Some(shader) = &context.shader else {
+                return;
+            };
+            // SAFETY: the EGL context keeps this token live. A newer
+            // GLX binding on this thread must not inherit these commands.
+            if !unsafe { (shader.table.is_current)(shader.handle) } {
+                return;
+            }
+            shader.table
+        };
+        if let Err(e) = request.validate() {
+            return (table.record_error)(e);
+        }
+        if request.mask == 0 {
+            return;
+        }
+        // Do not retain a context or surface lock while resolving producer
+        // fences, draining compute, and submitting the previous draw pass.
+        if let Err(e) = finish_current() {
+            return (table.record_error)(gl_error(e));
+        }
+        let frame = frames(table);
+        let zs = request.mask & 0x500 != 0;
+        // SAFETY: the EGL binding pins both surface owners. submit keeps
+        // their image leases and depth storage locked until the copy ends.
+        let error = unsafe {
+            g31_abi::blit::submit(
+                frame,
+                request,
+                current.read.as_ref(),
+                current.draw.as_ref(),
+                |surface| surface.blit_target(zs),
+                |surface| surface.blit_complete(zs),
+            )
+        };
+        if error == 0x507 {
+            lock(&current.context).lose();
+            if !(frame.bound)(false)
+                && let Some(draw) = &current.draw
+            {
+                lock(draw).lose();
+            }
+        }
+        if error != 0 {
+            (table.record_error)(error);
+        }
+    })
+}
+
 pub fn flush_current() -> Result<()> {
     submit(false)
 }
@@ -624,6 +687,65 @@ mod tests {
             assert!(!(table.is_current)(handle));
             assert!(CURRENT.with_borrow(|slot| slot.is_none()));
             assert_eq!(make_current(display, none, none, none), Ok(()));
+        }
+    }
+
+    #[test]
+    fn blit_pfn_preflight_needs_no_surface_and_does_not_flush_pending_work() {
+        type Blit = extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
+        // SAFETY: use the resident table for a host-only GL session. The
+        // test installs this one owner in TLS and unbinds before dropping it.
+        unsafe {
+            let api = g31_abi::resolve(g31_core::g31_get_api_v1, CAP).unwrap();
+            let table = &*(api.gl)();
+            let handle = (table.create)(0x30a0, null_mut());
+            assert!(!handle.is_null() && (table.bind)(handle));
+            let context = Arc::new(Mutex::new(Context {
+                shader: Some(Shader { table, handle }),
+                client: 0x30a0,
+                ..Default::default()
+            }));
+            CURRENT.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Current {
+                    display: 0,
+                    context: context.clone(),
+                    draw: None,
+                    read: None,
+                })
+            });
+            let entry = super::super::gl::proc(c"glBlitFramebuffer");
+            assert!(!entry.is_null());
+            assert_eq!(entry, super::super::gl::proc(c"glBlitFramebufferEXT"));
+            let blit = std::mem::transmute::<Proc, Blit>(entry);
+            let error = std::mem::transmute::<Proc, extern "C" fn() -> u32>((table.get_proc)(
+                c"glGetError".as_ptr(),
+            ));
+            (table.configure)(16, 16, false);
+            assert_eq!((table.clear_mask)(0x4000, 0), 0);
+            for (mask, filter, expected) in [
+                (0, 0x2600, 0),
+                (0, 0x2700, 0x500),
+                (1, 0x2600, 0x501),
+                (0x400, 0x2601, 0x502),
+            ] {
+                blit(0, 0, 16, 16, 0, 0, 16, 16, mask, filter);
+                assert_eq!(error(), expected);
+                assert!((table.pending)());
+            }
+            (table.begin)(0);
+            blit(0, 0, 16, 16, 0, 0, 16, 16, 0x4000, 0x2600);
+            assert_eq!(error(), 0x506);
+            let newer = (table.create)(0x30a2, null_mut());
+            assert!(!newer.is_null() && (table.bind)(newer));
+            blit(0, 0, 16, 16, 0, 0, 16, 16, 1, 0x2600);
+            assert_eq!(error(), 0, "stale EGL owner modified the GLX session");
+            assert!((table.bind)(handle));
+            (table.destroy)(newer);
+            lock(&context).lose();
+            blit(0, 0, 16, 16, 0, 0, 16, 16, 0x4000, 0x2600);
+            assert_eq!(error(), 0x507);
+            unbind();
         }
     }
 

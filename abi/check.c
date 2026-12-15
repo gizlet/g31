@@ -21,7 +21,9 @@ _Static_assert(offsetof(struct g31_gl_api,read_pixels) == 112, "GL readback offs
 _Static_assert(sizeof(struct g31_gl_api) == 120, "GL callbacks");
 _Static_assert(sizeof(struct g31_pixel_request)==32 && offsetof(struct g31_pixel_request,data)==24,"pack request");
 _Static_assert(sizeof(struct g31_pixel_source)==24 && offsetof(struct g31_pixel_source,top_down)==20,"pixel source");
-_Static_assert(sizeof(struct g31_frame_api) == 48, "framebuffer callbacks");
+_Static_assert(offsetof(struct g31_frame_api,blit)==48, "framebuffer prefix");
+_Static_assert(sizeof(struct g31_frame_api) == 56, "framebuffer callbacks");
+_Static_assert(sizeof(struct g31_blit_request)==40 && sizeof(struct g31_blit_target)==32, "blit argument layouts");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");
 _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
@@ -226,6 +228,70 @@ static int packed_level(const struct g31_gl_api *gl) {
     return bound || glGetError() ? 56 : 0;
 }
 
+/* The context has no device. Check the packaged GL entry point and the
+ * vendor callback against the same bindings, including a clipped resolve. */
+static int blits(const struct g31_gl_api *gl) {
+    typedef uint32_t U;
+    enum { FRAME=0x8d40, READ=0x8ca8, RB=0x8d41, COLOR=0x4000, NEAREST=0x2600 };
+    LOAD(U, glGetError, void);
+    LOAD(void, glGetIntegerv, U, int *);
+    LOAD(void, glGenFramebuffers, int, U *);
+    LOAD(void, glBindFramebuffer, U, U);
+    LOAD(void, glDeleteFramebuffers, int, const U *);
+    LOAD(void, glGenRenderbuffers, int, U *);
+    LOAD(void, glBindRenderbuffer, U, U);
+    LOAD(void, glRenderbufferStorageMultisample, U, int, U, int, int);
+    LOAD(void, glGetRenderbufferParameteriv, U, U, int *);
+    LOAD(void, glDeleteRenderbuffers, int, const U *);
+    LOAD(void, glFramebufferRenderbuffer, U, U, U, U);
+    LOAD(U, glCheckFramebufferStatus, U);
+    LOAD(void, glBlitFramebuffer, int, int, int, int, int, int, int, int, U, U);
+    LOAD(void, glEnable, U);
+    LOAD(void, glDisable, U);
+    LOAD(void, glScissor, int, int, int, int);
+    const struct g31_frame_api *frame=gl->framebuffer();
+    struct g31_blit_request q={{0,0,16,16},{0,0,16,16},COLOR,NEAREST};
+    U written=~0u;
+    if (!frame || !frame->blit || frame->blit(q,NULL,NULL,&written)!=0x506 || written) return 61;
+    glBlitFramebuffer(0,0,16,16,0,0,16,16,COLOR,NEAREST);
+    if (glGetError()!=0x506) return 62;
+    U fb[2]={0}, rb[2]={0};
+    glGenFramebuffers(2,fb);
+    glGenRenderbuffers(2,rb);
+    for (int i=0;i<2;i++) {
+        int count=i ? 0 : 4, allocated=-1, samples=-1, buffers=-1;
+        glBindFramebuffer(FRAME,fb[i]);
+        glBindRenderbuffer(RB,rb[i]);
+        glRenderbufferStorageMultisample(RB,count,0x8058,16,16);
+        glGetRenderbufferParameteriv(RB,0x8cab,&allocated);
+        glFramebufferRenderbuffer(FRAME,0x8ce0,RB,rb[i]);
+        if (!fb[i] || !rb[i] || glCheckFramebufferStatus(FRAME)!=0x8cd5) return 63;
+        glGetIntegerv(0x80a9,&samples);
+        glGetIntegerv(0x80a8,&buffers);
+        if (allocated!=count || samples!=count || buffers!=(count!=0) || glGetError()) return 64;
+    }
+    glBindFramebuffer(READ,fb[0]);
+    glEnable(0xc11);
+    glScissor(20,20,1,1);
+    glBlitFramebuffer(0,0,16,16,0,0,16,16,COLOR,NEAREST);
+    written=~0u;
+    if (glGetError() || frame->blit(q,NULL,NULL,&written) || written ||
+        frame->blit(q,NULL,NULL,NULL)) return 65;
+    glDisable(0xc11);
+    q.mask=0x500; /* Neither side has a depth or stencil attachment. */
+    written=~0u;
+    if (frame->blit(q,NULL,NULL,&written) || written) return 66;
+    q.mask=COLOR;
+    written=~0u;
+    /* A live color copy must reach the missing-device check. */
+    if (frame->blit(q,NULL,NULL,&written)!=0x502 || written) return 67;
+    glBlitFramebuffer(0,0,16,16,0,0,16,16,COLOR,NEAREST);
+    if (glGetError()!=0x502) return 68;
+    glDeleteFramebuffers(2,fb);
+    glDeleteRenderbuffers(2,rb);
+    return glGetError() ? 69 : 0;
+}
+
 static int samplers(const struct g31_gl_api *gl, uint32_t client) {
     typedef uint32_t U;
     enum { TEX=0xde1, MAG=0x2800, BINDING=0x8919 };
@@ -271,6 +337,7 @@ static int samplers(const struct g31_gl_api *gl, uint32_t client) {
     glGetIntegerv(BINDING,&bound);
     if (bound || glIsSampler(sampler) || glGetError()) return 48;
     int result=client==0x30a2 ? packed_level(gl) : 0;
+    if (!result) result=blits(gl);
     glDeleteTextures(1,&texture);
     glGetIntegerv(0x8069,&bound);
     if (bound || glGetError() || !gl->unbind(ctx)) return 49;
@@ -404,7 +471,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;

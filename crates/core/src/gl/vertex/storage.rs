@@ -243,6 +243,12 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 
 fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
+    if name == 0x8e52 {
+        if index != 0 {
+            return Err(INVALID_VALUE);
+        }
+        return Ok(i64::from(c.raster.samples.mask as i32));
+    }
     if c.client != Client::Es {
         return Err(INVALID_ENUM);
     }

@@ -52,7 +52,7 @@ fn bits(format: u32) -> Result<[u32; 6]> {
 }
 
 impl Renderbuffer {
-    fn image_format(&self) -> u32 {
+    pub(super) fn image_format(&self) -> u32 {
         // XR24/XB24 use four bytes of storage but have no alpha channel.
         if self.format == RGBA8
             && self
@@ -185,7 +185,7 @@ pub(super) unsafe extern "C" fn renderbuffer(target: u32, pname: u32, out: *mut 
                 RB_FORMAT if b.format == 0 && c.client == Client::Es => RGBA4,
                 RB_FORMAT if b.format == 0 => RGBA,
                 RB_FORMAT => b.image_format(),
-                RB_SAMPLES => 0,
+                RB_SAMPLES => b.samples,
                 RB_RED..=RB_STENCIL => bits(b.image_format())?[(pname - RB_RED) as usize],
                 _ => return Err(INVALID_ENUM),
             })

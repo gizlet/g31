@@ -24,15 +24,18 @@ use x11rb::{
 const RGBA_TYPE: u32 = 0x8014;
 const INVALID_OPERATION: u32 = 0x502;
 const INVALID_VALUE: u32 = 0x501;
+const CONTEXT_LOST: u32 = 0x507;
 const COLOR_BUFFER_BIT: u32 = 0x4000;
 
 struct State {
     color: [u8; 4],
+    lost: bool,
     record_error: extern "C" fn(u32),
 }
 
 impl State {
     fn fail(&mut self, error: u32) {
+        self.lost |= error == CONTEXT_LOST;
         (self.record_error)(error)
     }
 }
@@ -243,6 +246,7 @@ fn create(
         bound: AtomicBool::new(false),
         state: Mutex::new(State {
             color: [0; 4],
+            lost: false,
             record_error: api.record_error,
         }),
     });
@@ -379,11 +383,14 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
     if !CURRENT.with_borrow(|slot| {
         slot.as_ref().is_none_or(|current| {
             !current.context.gl.current()
-                || current
-                    .context
-                    .owner
-                    .upgrade()
-                    .is_none_or(|owner| realize(&owner, current))
+                || current.context.owner.upgrade().is_none_or(|owner| {
+                    // A lost binding must remain detachable.
+                    let mut state = lock(&current.context.state);
+                    if state.lost {
+                        return true;
+                    }
+                    realize(&owner, current, &mut state) || state.lost
+                })
         })
     }) {
         return None;
@@ -404,6 +411,9 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
     }
     let c = client(d)?;
     let context = lookup(&c, p)?;
+    if lock(&context.state).lost {
+        return None;
+    }
     let target = |xid: Xid| {
         drawable::lookup(
             &c,
@@ -473,23 +483,79 @@ fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -
         let Some(c) = cur.context.owner.upgrade() else {
             return T::default();
         };
-        f(&c, cur, &mut lock(&cur.context.state))
+        let mut state = lock(&cur.context.state);
+        if state.lost {
+            state.fail(CONTEXT_LOST);
+            return T::default();
+        }
+        f(&c, cur, &mut state)
     })
 }
 
-fn realize(c: &Arc<Client>, current: &Current) -> bool {
+fn realize(c: &Arc<Client>, current: &Current, state: &mut State) -> bool {
     let gl = &current.context.gl;
     let fb = gl.frame();
-    if (fb.bound)(false) {
-        return (fb.flush)() == 0;
+    let result = if (fb.bound)(false) {
+        super::present::flush_result((fb.flush)())
+    } else if (gl.api.pending)() {
+        lock(&current.draw).flush(c, gl.api)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        state.fail(error);
     }
-    !(gl.api.pending)() || lock(&current.draw).flush(c, gl.api).is_some()
+    result.is_ok()
+}
+
+extern "C" fn blit_framebuffer(
+    sx0: i32,
+    sy0: i32,
+    sx1: i32,
+    sy1: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    mask: u32,
+    filter: u32,
+) {
+    let request = g31_abi::blit::Request {
+        src: [sx0, sy0, sx1, sy1],
+        dst: [dx0, dy0, dx1, dy1],
+        mask,
+        filter,
+    };
+    with_current(|c, current, state| {
+        if let Err(error) = request.validate() {
+            return state.fail(error);
+        }
+        if request.mask == 0 || !realize(c, current, state) {
+            return;
+        }
+        let zs = mask & 0x500 != 0;
+        // SAFETY: the GLX context retains both drawables and the screen.
+        // Keep the same Present back images pinned through completion.
+        let result = unsafe {
+            g31_abi::blit::submit(
+                current.context.gl.frame(),
+                request,
+                Some(&current.read),
+                Some(&current.draw),
+                |d| d.blit_target(c, zs),
+                |d| d.blit_complete(zs),
+            )
+        };
+        if result != 0 {
+            state.fail(result);
+        }
+    })
 }
 
 extern "C" fn bind_framebuffer(target: u32, id: u32) {
     with_current(|c, current, state| {
-        if !realize(c, current) {
-            return state.fail(INVALID_OPERATION);
+        if !realize(c, current, state) {
+            return;
         }
         (current.context.gl.frame().bind)(target, id)
     })
@@ -497,17 +563,18 @@ extern "C" fn bind_framebuffer(target: u32, id: u32) {
 
 extern "C" fn flush() {
     with_current(|c, current, state| {
-        if !realize(c, current) {
-            state.fail(INVALID_OPERATION)
-        }
+        realize(c, current, state);
     })
 }
 
 extern "C" fn swap(d: P, xid: Xid) {
     let Some(c) = client(d) else { return };
     with_current(|owner, current, state| {
-        if !Arc::ptr_eq(&c, owner) || !realize(&c, current) {
+        if !Arc::ptr_eq(&c, owner) {
             return state.fail(INVALID_OPERATION);
+        }
+        if !realize(&c, current, state) {
+            return;
         }
         let mut target = lock(&current.draw);
         if u64::from(target.xid) != xid || target.swap(&c).is_none() {
@@ -518,7 +585,7 @@ extern "C" fn swap(d: P, xid: Xid) {
 
 extern "C" fn wait_gl() {
     with_current(|c, current, state| {
-        if !realize(c, current) || c.conn.flush().is_err() {
+        if realize(c, current, state) && c.conn.flush().is_err() {
             state.fail(INVALID_OPERATION)
         }
     })
@@ -577,8 +644,8 @@ extern "C" fn clear(mask: u32) {
 }
 unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, out: P) {
     with_current(|c, current, s| {
-        if !realize(c, current) {
-            return s.fail(INVALID_OPERATION);
+        if !realize(c, current, s) {
+            return;
         }
         let fb = current.context.gl.frame();
         if (fb.bound)(true) {
@@ -620,6 +687,7 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
         b"glFlush" | b"glFinish" => flush as Proc,
+        b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => blit_framebuffer as Proc,
         b"glBindFramebuffer" | b"glBindFramebufferEXT" => bind_framebuffer as Proc,
         b"glReadPixels" => read_pixels as Proc,
         _ => null(),
@@ -629,6 +697,25 @@ pub fn proc(name: &[u8]) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blit_aliases_are_routed_before_core_only_procs_and_loss_is_sticky() {
+        assert_eq!(proc(b"glBlitFramebuffer"), blit_framebuffer as Proc);
+        assert_eq!(proc(b"glBlitFramebufferEXT"), blit_framebuffer as Proc);
+        // With no GLX context these entry points cannot open a display.
+        blit_framebuffer(0, 0, 7, 8, 0, 0, 7, 8, 0x4000, 0x2600);
+        extern "C" fn record(_: u32) {}
+        let mut state = State {
+            color: [0; 4],
+            lost: false,
+            record_error: record,
+        };
+        state.fail(INVALID_OPERATION);
+        assert!(!state.lost);
+        state.fail(CONTEXT_LOST);
+        state.fail(INVALID_VALUE);
+        assert!(state.lost);
+    }
+
     #[test]
     fn version_and_profile_request_must_not_be_downgraded() {
         let req = |minor, mask| [[0x2091, 3], [0x2092, minor], [0x9126, mask]];
