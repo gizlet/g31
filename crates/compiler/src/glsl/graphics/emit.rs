@@ -1,10 +1,14 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
 use super::{Builtin, Interpolation, Language, targets::Slots};
-use super::{COLOR_INPUT, POINT_INPUT, Result, Shader, Stage, Value, error, reserve};
+use super::{
+    COLOR_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage, Value, error, reserve,
+};
 use crate::Expr;
 mod feedback;
+mod polygon;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
+pub use polygon::PolygonProgram;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
@@ -19,6 +23,7 @@ pub struct Uniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Push {
     Uniform(u8),
+    PrimitiveId,
     Literal(u32),
     Viewport(u8),
     Depth,
@@ -51,6 +56,8 @@ pub struct Program {
     flat_mask: u8,
     point_coord: bool,
     capture: Option<FeedbackProgram>,
+    polygon: Option<Box<polygon::Recipe>>,
+    polygon_input: bool,
 }
 
 impl Program {
@@ -204,6 +211,22 @@ impl Program {
     /// Return stage-local push words, padded to complete FAU register
     /// pairs. Do not reuse the corresponding allocations across live draws.
     pub fn push(&self, stage: Stage, viewport: [u32; 2], values: &[f32]) -> Result<Vec<u32>> {
+        self.push_for_primitive(stage, viewport, values, 0)
+    }
+
+    /// Only a live fragment use requests the application primitive number.
+    pub fn reads_primitive_id(&self) -> bool {
+        self.fragment_push.contains(&Push::PrimitiveId)
+    }
+    /// The caller supplies the original primitive number, before clipping
+    /// and culling. Every derived polygon edge or point shares this value.
+    pub fn push_for_primitive(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        id: u32,
+    ) -> Result<Vec<u32>> {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
             if stage == Stage::Fragment {
                 return Err(error(1, "capture-only program has no fragment stage"));
@@ -224,6 +247,7 @@ impl Program {
         for s in slots {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::PrimitiveId => (id as f32).to_bits(),
                 Push::Literal(bits) => bits,
                 Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
                 Push::Depth => 0.5f32.to_bits(),
@@ -250,7 +274,9 @@ struct Emitter<'a> {
     slots: Vec<Push>,
     assigned: Vec<u8>,
     refs: Vec<u16>,
+    cuts: polygon::Cuts,
     uniform_map: [u8; 56],
+    primitive_slot: Option<u8>,
     point_coord: bool,
 }
 
@@ -349,7 +375,13 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
-                Expr::Input(_, slot) => Op::Push {
+                Expr::Input(_, PRIMITIVE_INPUT) => Op::Push {
+                    dst,
+                    word: self
+                        .primitive_slot
+                        .ok_or(error(line, "unbound gl_PrimitiveID"))?,
+                },
+                Expr::Input(_, slot @ 4..=59) => Op::Push {
                     dst,
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
@@ -420,7 +452,7 @@ impl Emitter<'_> {
     }
 
     fn fragment_inputs(&mut self, inputs: u128, direct: bool) -> Result<()> {
-        if inputs >> POINT_INPUT != 0 {
+        if (inputs >> POINT_INPUT) & 3 != 0 {
             if (inputs >> COLOR_INPUT) & 15 != 0 {
                 return Err(error(
                     1,
@@ -502,7 +534,7 @@ impl Emitter<'_> {
                 live[root] = true;
                 inputs |= dependencies(self.shader, &mut live);
             }
-            let secondary = ((inputs >> COLOR_INPUT) & 15) | (inputs >> POINT_INPUT);
+            let secondary = ((inputs >> COLOR_INPUT) & 15) | ((inputs >> POINT_INPUT) & 3);
             preserve[i] = ((inputs & 15) as u16) << 8 | (secondary as u16) << 12;
         }
         self.fragment_inputs(inputs, false)?;
@@ -549,6 +581,7 @@ impl Emitter<'_> {
                     self.emit(Op::VaryingAddress(1))?;
                     self.emit(Op::StoreVarying)?;
                 }
+                self.cuts.clip_start = self.instructions.len();
                 // Densely pack only enabled distances. A full precision
                 // varying stores four distances in ascending plane order.
                 let mut slot = 1 + u8::from(write_varying) + u8::from(self.shader.color.is_some());
@@ -571,54 +604,22 @@ impl Emitter<'_> {
                         slot += 1;
                     }
                 }
+                self.cuts.clip_end = self.instructions.len();
                 if let Some(id) = self.shader.point_size {
                     self.scalar(id, 0)?;
+                    self.cuts.point_raw = self.instructions.len();
                     // Tiler widths use a separate R16F array. Clamp the
                     // raster export only, leaving raw SSA intact for XFB.
-                    for (bound, op) in [
-                        (1f32, Alu::FMax(0, 4)),
-                        (g31_bifrost::raster::MAX_POINT_SIZE, Alu::FMin(0, 4)),
-                    ] {
-                        let value = self.literal(4, bound.to_bits(), self.shader.lines[id])?;
-                        self.emit(value)?;
-                        self.emit(Op::Arithmetic { dst: 0, op })?;
-                    }
+                    clamp_point(&mut self.instructions, &mut self.slots)?;
                     self.emit(Op::VaryingAddress(slot))?;
                     self.emit(Op::StoreVaryingN(1))?;
                 }
+                self.cuts.point_end = self.instructions.len();
                 self.pack_vector(self.shader.main)?;
-                if self.shader.nodes[self.shader.main.idx[3]]
-                    != Expr::Literal(crate::Type::F32, 1f32.to_bits())
-                {
-                    // Mali position records contain (window.xyz, 1/W).
-                    // Limit reciprocal magnitudes before perspective divide
-                    // so even signed zero does not generate huge infinities.
-                    // G31 (v7) implements native FRCP.f32.
-                    self.emit(Op::Arithmetic {
-                        dst: 3,
-                        op: Alu::Reciprocal(3),
-                    })?;
-                    for (bound, op) in [(-32768f32, Alu::FMax(3, 4)), (32768f32, Alu::FMin(3, 4))] {
-                        if self.slots.len() >= 64 {
-                            return Err(error(1, "perspective constants exceed push limit"));
-                        }
-                        let word = self.slots.len() as u8;
-                        self.slots.push(Push::Literal(bound.to_bits()));
-                        self.emit(Op::Push { dst: 4, word })?;
-                        self.emit(Op::Arithmetic { dst: 3, op })?;
-                    }
-                    for axis in 0..3 {
-                        self.emit(Op::Arithmetic {
-                            dst: axis,
-                            op: Alu::FMul(axis, 3),
-                        })?;
-                    }
-                }
-                for axis in 0..3 {
-                    self.emit(Op::Viewport(axis))?;
-                }
-                self.emit(Op::VaryingAddress(0))?;
-                self.emit(Op::StoreVarying)?;
+                self.cuts.position_raw = self.instructions.len();
+                let perspective = self.shader.nodes[self.shader.main.idx[3]]
+                    != Expr::Literal(crate::Type::F32, 1f32.to_bits());
+                project(&mut self.instructions, &mut self.slots, perspective)?;
             }
             Stage::Fragment => {
                 let mut count = clip.count_ones() as u8;
@@ -631,6 +632,7 @@ impl Emitter<'_> {
                     count = count.saturating_sub(4);
                     slot += 1;
                 }
+                self.cuts.fragment_body = self.instructions.len();
                 if let Some(i) = colors.secondary {
                     let secondary = self.shader.outputs.entries[i]
                         .value
@@ -724,7 +726,8 @@ fn prepare<'a>(
         // shader literals into these two mutable viewport words.
         slots.extend([Push::Depth; 2]);
     }
-    let point_coord = live >> POINT_INPUT != 0;
+    let point_coord = (live >> POINT_INPUT) & 3 != 0;
+    let primitive = live & (1 << PRIMITIVE_INPUT) != 0;
     let live = live >> 4;
     let mut cursor = 0;
     let mut uniform_map = [0; 56];
@@ -757,8 +760,19 @@ fn prepare<'a>(
         };
         slots.extend((0..u.width as u8).map(|i| Push::Uniform(start + i)));
     }
+    let primitive_slot = if primitive {
+        if shader.stage != Stage::Fragment || slots.len() >= 64 {
+            return Err(error(1, "invalid gl_PrimitiveID push location"));
+        }
+        slots.push(Push::PrimitiveId);
+        Some((slots.len() - 1) as u8)
+    } else {
+        None
+    };
     let mut emitter = Emitter {
         shader,
+        primitive_slot,
+        cuts: Default::default(),
         point_coord,
         slots,
         uniform_map,
@@ -772,8 +786,72 @@ fn prepare<'a>(
     Ok(emitter)
 }
 
+fn clamp_point(ops: &mut Vec<Op>, slots: &mut Vec<Push>) -> Result<()> {
+    if ops.len() > 4096 - 4 {
+        return Err(error(1, "shader clause limit"));
+    }
+    for (bound, op) in [
+        (1f32, Alu::FMax(0, 4)),
+        (g31_bifrost::raster::MAX_POINT_SIZE, Alu::FMin(0, 4)),
+    ] {
+        let value = Push::Literal(bound.to_bits());
+        let word = if let Some(i) = slots.iter().position(|&v| v == value) {
+            i
+        } else {
+            if slots.len() >= 64 {
+                return Err(error(1, "point size constants exceed push limit"));
+            }
+            slots.push(value);
+            slots.len() - 1
+        };
+        ops.extend([
+            Op::Push {
+                dst: 4,
+                word: word as u8,
+            },
+            Op::Arithmetic { dst: 0, op },
+        ]);
+    }
+    Ok(())
+}
+
+/// Mali position records contain (window.xyz, 1/W). Both the direct
+/// vertex path and the expanded stream apply the same bounded reciprocal.
+fn project(ops: &mut Vec<Op>, slots: &mut Vec<Push>, perspective: bool) -> Result<()> {
+    if ops.len() > 4096 - (if perspective { 13 } else { 5 }) {
+        return Err(error(1, "shader clause limit"));
+    }
+    if perspective {
+        ops.push(Op::Arithmetic {
+            dst: 3,
+            op: Alu::Reciprocal(3),
+        });
+        for (bound, op) in [(-32768f32, Alu::FMax(3, 4)), (32768f32, Alu::FMin(3, 4))] {
+            if slots.len() >= 64 {
+                return Err(error(1, "perspective constants exceed push limit"));
+            }
+            let word = slots.len() as u8;
+            slots.push(Push::Literal(bound.to_bits()));
+            ops.extend([Op::Push { dst: 4, word }, Op::Arithmetic { dst: 3, op }]);
+        }
+        for axis in 0..3 {
+            ops.push(Op::Arithmetic {
+                dst: axis,
+                op: Alu::FMul(axis, 3),
+            });
+        }
+    }
+    for axis in 0..3 {
+        ops.push(Op::Viewport(axis));
+    }
+    ops.extend([Op::VaryingAddress(0), Op::StoreVarying]);
+    Ok(())
+}
+
 fn encode(emitter: Emitter<'_>, code: &mut Vec<u8>) -> Result<(Vec<Push>, [usize; 8])> {
-    let ops = &emitter.instructions;
+    Ok((emitter.slots, encode_ops(&emitter.instructions, code)?))
+}
+fn encode_ops(ops: &[Op], code: &mut Vec<u8>) -> Result<[usize; 8]> {
     code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
     let mut returns = [0; 8];
@@ -791,7 +869,14 @@ fn encode(emitter: Emitter<'_>, code: &mut Vec<u8>) -> Result<(Vec<Push>, [usize
         }
     }
     code.resize(code.len() + PREFETCH_PADDING, 0);
-    Ok((emitter.slots, returns))
+    Ok(returns)
+}
+
+struct StageCode {
+    ops: Vec<Op>,
+    cuts: polygon::Cuts,
+    push: Vec<Push>,
+    returns: [usize; 8],
 }
 
 fn build(
@@ -802,10 +887,15 @@ fn build(
     clip: u8,
     colors: Slots,
     code: &mut Vec<u8>,
-) -> Result<(Vec<Push>, [usize; 8])> {
+) -> Result<StageCode> {
     let mut emitter = prepare(shader, uniforms, words, live_inputs(shader, varying.value))?;
     emitter.stage(varying, clip, colors)?;
-    encode(emitter, code)
+    Ok(StageCode {
+        returns: encode_ops(&emitter.instructions, code)?,
+        cuts: emitter.cuts,
+        ops: emitter.instructions,
+        push: emitter.slots,
+    })
 }
 
 pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
@@ -977,7 +1067,7 @@ fn link_bound(
     let mut code = Vec::new();
     let mut words = 0;
     let mut uniforms = reserve(112).map_err(|_| error(1, "out of memory"))?;
-    let (vertex_push, _) = build(
+    let vs = build(
         vertex,
         &mut uniforms,
         &mut words,
@@ -987,7 +1077,7 @@ fn link_bound(
         &mut code,
     )?;
     let fragment_entry = code.len();
-    let (fragment_push, blend_returns) = build(
+    let fs = build(
         fragment,
         &mut uniforms,
         &mut words,
@@ -1004,6 +1094,9 @@ fn link_bound(
         code,
         depth_restore: false,
         capture: None,
+        polygon: (vertex.language != Language::Spirv)
+            .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
+        polygon_input: false,
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
         flat_mask: u8::from(
@@ -1016,12 +1109,12 @@ fn link_bound(
                 .color_varying
                 .is_some_and(|d| d.interpolation == Interpolation::Flat),
         ) << 1),
-        point_coord: fragment.sample_point || fragment_live >> POINT_INPUT != 0,
+        point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
         uniforms,
         words,
-        vertex_push,
-        fragment_push,
+        vertex_push: vs.push,
+        fragment_push: fs.push,
         attribute: owned(position.name)?,
         attribute_active: live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         position_width: position.width as u8,
@@ -1033,7 +1126,7 @@ fn link_bound(
             .map(|d| owned(d.name))
             .transpose()?,
         targets,
-        blend_returns,
+        blend_returns: fs.returns,
         output_mask: colors.mask(),
         broadcast,
         advanced: fragment.outputs.advanced,
@@ -1086,6 +1179,7 @@ pub fn depth_restore() -> Result<Program> {
     program.targets.clear();
     program.output_mask = 0;
     program.depth_restore = true;
+    program.polygon = None;
     Ok(program)
 }
 

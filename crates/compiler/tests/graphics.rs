@@ -9,6 +9,8 @@ mod feedback;
 mod mrt;
 #[path = "graphics/points.rs"]
 mod points;
+#[path = "graphics/polygon.rs"]
+mod polygon;
 
 const VS: &str = include_str!("shaders/gradient.vert");
 const FS: &str = include_str!("shaders/gradient.frag");
@@ -42,10 +44,10 @@ fn model_outputs(
     model_exports(code, push, inputs, |_, _| {})
 }
 
-fn model_exports(
+fn model_exports<const N: usize>(
     code: &[u8],
     push: &[u32],
-    inputs: [[f32; 4]; 3],
+    inputs: [[f32; 4]; N],
     mut blend: impl FnMut(usize, [f32; 4]),
 ) -> ([Option<[f32; 4]>; 8], Option<f32>) {
     let mut coverage = None;
@@ -68,7 +70,7 @@ fn model_exports(
         next = Some(d >> 27);
         let sr = (d >> 5) & 63;
         match add {
-            0x43808 | 0x43848 | 0x43888 => {
+            0x43808 | 0x43848 | 0x43888 | 0x438c8 => {
                 assert_eq!((msg, sr), (2, 8));
                 r[8..12].copy_from_slice(&inputs[((add >> 6) & 15) as usize]);
             }

@@ -5,9 +5,9 @@ mod emit;
 mod spirv;
 mod targets;
 pub use emit::{
-    FeedbackOutput, FeedbackProgram, FeedbackVarying, Program, Uniform, clear_target, copy_target,
-    depth_restore, link, link_with_broadcast, link_with_clip_distances, link_with_feedback,
-    link_with_indexed_targets, link_with_targets,
+    FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram, Program, Uniform,
+    clear_target, copy_target, depth_restore, link, link_with_broadcast, link_with_clip_distances,
+    link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use spirv::link_spirv;
 use targets::{Builtin, Outputs};
@@ -159,6 +159,7 @@ pub const COMPAT_MVP: &str = "gl_ModelViewProjectionMatrix";
 // the secondary interpolant and hardware point-coordinate system value.
 const COLOR_INPUT: u8 = 60;
 const POINT_INPUT: u8 = 64;
+const PRIMITIVE_INPUT: u8 = 66;
 
 struct Reader<'a> {
     p: Parser<'a>,
@@ -672,6 +673,23 @@ impl<'a> Reader<'a> {
 
     fn constructor(&mut self, n: usize, depth: usize, line: usize) -> Result<Value> {
         self.p.expect("(")?;
+        // Without a geometry stage one submitted primitive has a single
+        // ID. Accept only the explicit conversion to this IR's float type,
+        // leaving unsupported integer expressions to normal diagnostics.
+        if n == 1 && self.p.eat("gl_PrimitiveID") {
+            if self.stage != Stage::Fragment
+                || !matches!(self.language, Language::Desktop(330) | Language::Es(320))
+            {
+                return Err(error(
+                    line,
+                    "gl_PrimitiveID requires GLSL 330 or ES 320 fragment input",
+                ));
+            }
+            self.p.expect(")")?;
+            return Ok(Value::single(
+                self.p.push(Expr::Input(Type::F32, PRIMITIVE_INPUT), line)?,
+            ));
+        }
         let mut v = Value {
             idx: [0; 16],
             len: 0,

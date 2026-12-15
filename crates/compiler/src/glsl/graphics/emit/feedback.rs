@@ -31,6 +31,40 @@ pub struct FeedbackProgram {
 }
 
 impl FeedbackProgram {
+    pub(super) fn polygon_capture(
+        code: Vec<u8>,
+        source: &[Push],
+        words: usize,
+        names: &[&str],
+    ) -> Result<Self> {
+        let oom = |_| error(1, "out of memory");
+        let mut push = reserve(source.len()).map_err(oom)?;
+        push.extend_from_slice(source);
+        let mut outputs = reserve(names.len()).map_err(oom)?;
+        let mut varyings = reserve(names.len()).map_err(oom)?;
+        for (i, name) in names.iter().enumerate() {
+            outputs.push(FeedbackOutput {
+                name: owned(name)?,
+                components: 4,
+                buffer: 0,
+                offset: i as u32 * 16,
+            });
+            varyings.push(FeedbackVarying {
+                name: owned(name)?,
+                components: 4,
+                size: 1,
+            });
+        }
+        Ok(Self {
+            code,
+            push,
+            words,
+            outputs,
+            varyings,
+            strides: vec![names.len() as u32 * 16],
+            interleaved: true,
+        })
+    }
     pub fn code(&self) -> &[u8] {
         &self.code
     }
@@ -54,6 +88,7 @@ impl FeedbackProgram {
         for slot in &self.push {
             words.push(match *slot {
                 Push::Literal(v) => v,
+                Push::PrimitiveId => return Err(error(1, "fragment input in vertex feedback")),
                 Push::Uniform(i) => values[i as usize].to_bits(),
                 // The first three register pairs remain reserved but no
                 // transform-feedback code reads the viewport or depth range.
@@ -101,6 +136,8 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         point_coord: false,
         flat_mask: 0,
         capture: None,
+        polygon: None,
+        polygon_input: false,
     })
 }
 
