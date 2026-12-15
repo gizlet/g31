@@ -1,4 +1,5 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
+pub mod interop;
 pub mod open_file;
 pub mod surface;
 use std::ffi::c_void;
@@ -14,6 +15,7 @@ pub const DEVICE_PINS: u64 = 32;
 pub const SHADER_OBJECTS: u64 = 64;
 pub const CONDITIONAL_BIND: u64 = 128;
 pub const LINEAR_DRAWS: u64 = 256;
+pub const INTEROP: u64 = 512;
 pub const BUSY: i32 = -2;
 pub const NO_MEMORY: i32 = -3;
 pub const INVALID_LAYOUT: i32 = -4;
@@ -45,6 +47,7 @@ pub struct Api {
     pub fence_status: unsafe extern "C" fn(Handle) -> i32,
     pub fence_destroy: unsafe extern "C" fn(Handle),
     pub gl: extern "C" fn() -> *const GlApi,
+    pub interop: extern "C" fn() -> *const interop::Interop,
 }
 
 #[repr(C)]
@@ -143,7 +146,10 @@ mod tests {
     fn prefix_and_compatibility() {
         assert_eq!(size_of::<Header>(), 16);
         assert_eq!(std::mem::offset_of!(Api, open), 16);
-        assert_eq!(API_BYTES, 128);
+        assert_eq!(API_BYTES, 136);
+        assert_eq!(size_of::<interop::Interop>(), 88);
+        assert_eq!(size_of::<interop::Plane>(), 24);
+        assert_eq!(size_of::<interop::ImageDesc>(), 128);
         assert_eq!(size_of::<GlApi>(), 80);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));

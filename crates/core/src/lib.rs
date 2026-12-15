@@ -2,6 +2,7 @@
 //! Callers must keep a handle alive until the last invocation using it returns.
 mod fence;
 pub mod gl;
+pub mod interop;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};
@@ -20,7 +21,8 @@ static TABLE: Api = Api {
             | g31_abi::DEVICE_PINS
             | g31_abi::SHADER_OBJECTS
             | g31_abi::CONDITIONAL_BIND
-            | g31_abi::LINEAR_DRAWS,
+            | g31_abi::LINEAR_DRAWS
+            | g31_abi::INTEROP,
     ),
     open,
     close,
@@ -36,6 +38,7 @@ static TABLE: Api = Api {
     fence_status: fence::fence_status,
     fence_destroy: fence::fence_destroy,
     gl: gl::table,
+    interop: interop::table,
 };
 
 #[unsafe(no_mangle)]
