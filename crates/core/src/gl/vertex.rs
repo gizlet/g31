@@ -1,5 +1,6 @@
 //! Buffer-backed vec2 attributes. Draws retain copied positions and uniform
 //! words, so later uploads and name deletion cannot modify queued work.
+mod buffer;
 mod vao;
 use super::{dispatch::current, objects::*};
 use g31_abi::Handle;
@@ -18,7 +19,16 @@ const TRIANGLES: u32 = 4;
 const ARRAY: u32 = 0x8892;
 const ELEMENT: u32 = 0x8893;
 const LIMIT: usize = 64 << 20;
+fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        f(c)
+    })
+}
 struct Bytes {
+    mapping: Option<buffer::Mapping>,
     name: u32,
     usage: u32,
     data: Vec<u8>,
@@ -105,6 +115,7 @@ impl Names {
         Ok(Some(
             slot.get_or_insert_with(|| {
                 Arc::new(Mutex::new(Bytes {
+                    mapping: None,
                     name: k,
                     usage: 0x88e4,
                     data: Vec::new(),
@@ -188,7 +199,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 
 unsafe extern "C" fn generate(n: i32, out: *mut u32) {
-    current(|c| {
+    command(|c| {
         if n < 0 || (n > 0 && out.is_null()) {
             return Err(INVALID_VALUE);
         }
@@ -201,7 +212,7 @@ unsafe extern "C" fn generate(n: i32, out: *mut u32) {
     })
 }
 extern "C" fn is_buffer(k: u32) -> u8 {
-    current(|c| {
+    command(|c| {
         Ok(lock(&c.objects)
             .buffers
             .buffers
@@ -210,7 +221,7 @@ extern "C" fn is_buffer(k: u32) -> u8 {
     })
 }
 extern "C" fn bind_buffer(target: u32, name: u32) {
-    current(|c| {
+    command(|c| {
         if target == ELEMENT {
             vao::require(c)?
         }
@@ -221,7 +232,7 @@ extern "C" fn bind_buffer(target: u32, name: u32) {
     })
 }
 unsafe extern "C" fn delete(n: i32, keys: *const u32) {
-    current(|c| {
+    command(|c| {
         if n < 0 || (n > 0 && keys.is_null()) {
             return Err(INVALID_VALUE);
         }
@@ -232,6 +243,9 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
             if let Some(store) = group.buffers.buffers.remove(&key) {
                 group.buffers.last = group.buffers.last.min(key - 1);
                 if let Some(store) = store {
+                    // A mapped name is automatically unmapped on deletion.
+                    // An inactive VAO can still retain the resulting bytes.
+                    let _ = lock(&store).unmap();
                     c.inputs.forget(&store)
                 }
             }
@@ -240,7 +254,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
     })
 }
 unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u32) {
-    current(|c| {
+    command(|c| {
         if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
             return Err(INVALID_ENUM);
         }
@@ -251,17 +265,22 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         if src.is_null() {
             b.data.fill(0)
         } else if n > 0 {
-            // SAFETY: the source is a caller-owned byte span, never retained.
+            // SAFETY: the source is a caller-owned byte span. Retain the
+            // previous mapping through this copy in case src aliases it.
             unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
         }
+        b.mapping = None;
         Ok(())
     })
 }
 unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *const c_void) {
-    current(|c| {
+    command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
         let mut b = lock(c.inputs.target(target)?.as_ref().ok_or(INVALID_OPERATION)?);
+        if b.mapping.is_some() {
+            return Err(INVALID_OPERATION);
+        }
         let dst = b
             .data
             .get_mut(from..from.checked_add(n).ok_or(INVALID_VALUE)?)
@@ -389,7 +408,7 @@ fn draw(
     instances: i32,
     base: i32,
 ) {
-    current(|c| {
+    command(|c| {
         if mode != TRIANGLES {
             return Err(INVALID_ENUM);
         }
@@ -776,13 +795,17 @@ pub(super) fn flush_target(
     }
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    let mapped = buffer::lookup(name);
+    if !mapped.is_null() {
+        return mapped;
+    }
     match name {
-        b"glGenBuffers" => generate as _,
-        b"glBindBuffer" => bind_buffer as _,
-        b"glDeleteBuffers" => delete as _,
-        b"glIsBuffer" => is_buffer as _,
-        b"glBufferData" => data as _,
-        b"glBufferSubData" => subdata as _,
+        b"glGenBuffers" | b"glGenBuffersARB" => generate as _,
+        b"glBindBuffer" | b"glBindBufferARB" => bind_buffer as _,
+        b"glDeleteBuffers" | b"glDeleteBuffersARB" => delete as _,
+        b"glIsBuffer" | b"glIsBufferARB" => is_buffer as _,
+        b"glBufferData" | b"glBufferDataARB" => data as _,
+        b"glBufferSubData" | b"glBufferSubDataARB" => subdata as _,
         b"glVertexAttribPointer" => attribute as _,
         b"glEnableVertexAttribArray" => enabled as _,
         b"glDisableVertexAttribArray" => disabled as _,

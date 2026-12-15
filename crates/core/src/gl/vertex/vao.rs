@@ -128,6 +128,9 @@ impl Arrays {
             return Err(INVALID_OPERATION);
         } // current linked inputs are float vec2
         let bytes = lock(attr.buffer.as_ref().ok_or(INVALID_OPERATION)?);
+        if bytes.mapping.is_some() {
+            return Err(INVALID_OPERATION);
+        }
         for instance in 0..order.instances {
             for indices in order.indices.as_chunks::<3>().0 {
                 let mut tri = [[0.; 2]; 3];
@@ -185,6 +188,9 @@ impl VertexOrder {
                 .checked_add(count.checked_mul(width).ok_or(INVALID_OPERATION)?)
                 .ok_or(INVALID_OPERATION)?;
             let bytes = lock(element);
+            if bytes.mapping.is_some() {
+                return Err(INVALID_OPERATION);
+            }
             for part in bytes
                 .data
                 .get(at..end)
@@ -211,7 +217,7 @@ pub(super) fn require(c: &Binding) -> Result<()> {
 }
 
 unsafe extern "C" fn generate_vao(n: i32, out: *mut u32) {
-    current(|c| {
+    command(|c| {
         if n < 0 || n > 0 && out.is_null() {
             return Err(INVALID_VALUE);
         }
@@ -225,7 +231,7 @@ unsafe extern "C" fn generate_vao(n: i32, out: *mut u32) {
     })
 }
 extern "C" fn bind(name: u32) {
-    current(|c| {
+    command(|c| {
         let arrays = &mut c.inputs.vaos;
         if name != 0 {
             arrays
@@ -239,7 +245,7 @@ extern "C" fn bind(name: u32) {
     })
 }
 extern "C" fn is_vao(name: u32) -> u8 {
-    current(|c| {
+    command(|c| {
         Ok(u8::from(
             c.inputs.vaos.named.get(&name).is_some_and(Option::is_some),
         ))
@@ -247,7 +253,7 @@ extern "C" fn is_vao(name: u32) -> u8 {
 }
 
 unsafe extern "C" fn delete_vao(n: i32, names: *const u32) {
-    current(|c| {
+    command(|c| {
         if n < 0 || n > 0 && names.is_null() {
             return Err(INVALID_VALUE);
         }
@@ -275,7 +281,7 @@ fn location(index: u32) -> Result<usize> {
 }
 
 pub(super) fn enable(index: u32, value: bool) {
-    current(|c| {
+    command(|c| {
         let i = location(index)?;
         require(c)?;
         c.inputs.vaos.active_mut()?.attrs[i].enabled = value;
@@ -283,7 +289,7 @@ pub(super) fn enable(index: u32, value: bool) {
     })
 }
 extern "C" fn divisor(index: u32, n: u32) {
-    current(|c| {
+    command(|c| {
         let i = location(index)?;
         require(c)?;
         c.inputs.vaos.active_mut()?.attrs[i].divisor = n;
@@ -333,7 +339,7 @@ impl Format {
 }
 
 pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
-    current(|c| {
+    command(|c| {
         let index = location(index)?;
         if stride < 0 {
             return Err(INVALID_VALUE);
@@ -474,7 +480,7 @@ impl Attribute {
 }
 
 fn change(index: u32, value: Value) {
-    current(|c| {
+    command(|c| {
         c.inputs.vaos.values[location(index)?] = value;
         Ok(())
     })
@@ -533,7 +539,7 @@ fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {
     Ok((Value::Signed([n, 0, 0, 0]), 1))
 }
 unsafe extern "C" fn query<T: Copy + FromValue>(index: u32, key: u32, out: *mut T) {
-    current(|c| {
+    command(|c| {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
@@ -569,7 +575,7 @@ impl FromValue for f64 {
 }
 
 unsafe extern "C" fn pointer(index: u32, key: u32, out: *mut *mut c_void) {
-    current(|c| {
+    command(|c| {
         let i = location(index)?;
         if key != 0x8645 {
             return Err(INVALID_ENUM);
