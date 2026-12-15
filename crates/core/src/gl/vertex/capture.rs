@@ -127,6 +127,53 @@ fn standalone_xyz_uses_the_linked_position_slot_without_uv_or_color() {
 }
 
 #[test]
+fn conventional_position_feeds_ftransform_with_fan_strip_and_quad_orders() {
+    let (_ctx, error) = open_program(
+        g31_abi::DESKTOP_COMPAT,
+        [0; 3],
+        include_str!("../../../../compiler/tests/shaders/compat.vert"),
+        include_str!("../../../../compiler/tests/shaders/compat.frag"),
+        false,
+    );
+    let mut points = [
+        [0f32, 0., 1., 1.],
+        [1., 0., 2., 2.],
+        [1., 1., 3., 3.],
+        [0., 1., 4., 4.],
+    ];
+    // SAFETY: all four client elements and all indices stay live until the
+    // final synchronous capture. No client address is used by later checks.
+    unsafe {
+        let api = &*table();
+        let ptr: extern "C" fn(i32, u32, i32, *const c_void) =
+            std::mem::transmute((api.get_proc)(c"glVertexPointer".as_ptr()));
+        let enable: extern "C" fn(u32) =
+            std::mem::transmute((api.get_proc)(c"glEnableClientState".as_ptr()));
+        ptr(4, FLOAT, 0, points.as_ptr().cast());
+        enable(0x8074);
+        let order = [3u8, 2, 1, 0];
+        elements(7, 4, UBYTE, order.as_ptr().cast());
+        arrays(5, 0, 4);
+        arrays(6, 0, 4);
+        assert_eq!(error(), 0);
+    }
+    points.fill([f32::NAN; 4]);
+    current(|c| {
+        let packets = &c.inputs.pending;
+        assert_eq!(packets.len(), 3);
+        for (packet, expected) in packets.iter().zip([
+            [[4., 3., 1.], [3., 2., 1.]],
+            [[1., 2., 3.], [3., 2., 4.]],
+            [[1., 2., 3.], [1., 3., 4.]],
+        ]) {
+            assert_eq!(packet.position_w.as_ref().unwrap(), &expected);
+            assert_eq!(packet.position_z.as_ref().unwrap(), &expected);
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn ftransform_preserves_homogeneous_w_and_expands_short_and_normalized_arrays() {
     let (_ctx, error) = open_program(
         g31_abi::DESKTOP_COMPAT,

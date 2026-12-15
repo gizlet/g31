@@ -13,6 +13,8 @@ use std::{
     },
 };
 
+#[cfg(test)]
+mod arrays_test;
 mod entry;
 mod matrix;
 pub(super) use entry::lookup;
@@ -24,7 +26,7 @@ const COMPILE: u32 = 0x1300;
 const COMPILE_AND_EXECUTE: u32 = 0x1301;
 const MAX_NAMES: usize = 65536;
 const LIST_BYTES: usize = 64 << 20;
-const MAX_VERTICES: usize = 65536;
+pub(super) const MAX_VERTICES: usize = 65536;
 const MAX_NESTING: usize = 64;
 const REPLAY_BUDGET: usize = 1 << 20;
 
@@ -291,7 +293,7 @@ type Draw = fn(&mut Binding, u32, &[Vertex], [f32; 16]) -> Result<()>;
 
 /// Expand strips in original winding order. Incomplete trailing groups have
 /// no effect. All vertices carry the attributes effective at glVertex time.
-fn expand(mode: u32, mut vertices: Vec<Vertex>) -> Result<(u32, Vec<Vertex>)> {
+pub(super) fn expand<T: Copy>(mode: u32, mut vertices: Vec<T>) -> Result<(u32, Vec<T>)> {
     let n = vertices.len();
     if matches!(mode, 0 | 1 | 4) {
         let width = match mode {
@@ -514,6 +516,43 @@ fn issue(c: &mut Binding, command: Op, draw: Draw) -> Result<()> {
 
 fn emit(op: Op) {
     current(|c| issue(c, op, super::legacy_draw::submit));
+}
+
+/// The input arrays are client state. Only their values enter a display
+/// list, leaving disabled attributes and matrix evaluation until playback.
+pub(super) fn array_elements(
+    c: &mut Binding,
+    mode: Option<u32>,
+    n: usize,
+    inputs: &[(u32, Vec<[f32; 4]>)],
+) -> Result<()> {
+    let draw = super::legacy_draw::submit;
+    if let Some(mode) = mode {
+        issue(c, Op::Begin(mode), draw)?
+    }
+    for i in 0..n {
+        for (kind, data) in inputs {
+            let v = data[i];
+            let op = match *kind {
+                0x8074 => Op::Vertex(v),
+                0x8075 => Op::Normal([v[0], v[1], v[2]]),
+                0x8076 => Op::Color(v),
+                unit => Op::Texcoord(unit, v),
+            };
+            if let Err(e) = issue(c, op, draw) {
+                if mode.is_some() {
+                    c.legacy.vertices.clear();
+                    c.legacy.primitive = None;
+                    c.legacy.overflow = false;
+                }
+                return Err(e);
+            }
+        }
+    }
+    if mode.is_some() {
+        issue(c, Op::End, draw)?
+    }
+    Ok(())
 }
 
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {

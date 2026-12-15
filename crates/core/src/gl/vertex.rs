@@ -136,6 +136,7 @@ impl Names {
 pub(super) struct Inputs {
     budget: budget::Usage,
     submission_failed: bool,
+    client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
     copy_read: Option<Store>,
@@ -191,7 +192,11 @@ impl Inputs {
         forget(&mut self.copy_write);
         if let Ok(array) = self.vaos.active_mut() {
             forget(&mut array.element);
-            for attribute in &mut array.attrs {
+            for attribute in array
+                .attrs
+                .iter_mut()
+                .chain(array.conventional.values_mut())
+            {
                 forget(&mut attribute.buffer)
             }
         }
@@ -221,6 +226,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8895 => Ok(number(&c.inputs.vaos.active()?.element)),
         0x8f36 => Ok(number(&c.inputs.copy_read)),
         0x8f37 => Ok(number(&c.inputs.copy_write)),
+        _ if c.compatibility => vao::conventional::integer(c, name),
         _ => Err(INVALID_ENUM),
     }
 }
@@ -476,29 +482,55 @@ unsafe fn draw(
     base: i32,
 ) {
     command(|c| {
-        if mode != TRIANGLES {
-            return Err(INVALID_ENUM);
-        }
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
+        if c.compatibility && c.current() == 0 {
+            // SAFETY: same client array lifetime as the programmable draw.
+            return unsafe {
+                vao::conventional::draw(
+                    c,
+                    mode,
+                    first as usize,
+                    count as usize,
+                    index,
+                    instances as usize,
+                    base,
+                )
+            };
+        }
+        let count = count as usize;
+        let (count, triangles) = match mode {
+            TRIANGLES => (count / 3 * 3, count / 3),
+            5 | 6 => (count, count.saturating_sub(2)),
+            7 if c.compatibility => (count / 4 * 4, count / 4 * 2),
+            8 if c.compatibility => (count / 2 * 2, (count / 2).saturating_sub(1) * 2),
+            9 if c.compatibility => (count, count.saturating_sub(2)),
+            _ => return Err(INVALID_ENUM),
+        };
         vao::require(c)?;
-        let count = count as usize / 3 * 3;
-        if count == 0 || instances == 0 {
+        if triangles == 0 || instances == 0 {
             return Ok(());
         }
-        let n = (count / 3)
+        let n = triangles
             .checked_mul(instances as usize)
             .ok_or(OUT_OF_MEMORY)?;
         admit(c, n)?;
         let state = c.record()?;
-        c.inputs.check_draw(&state, n, count)?;
+        // During expansion the input and output index arrays coexist.
+        let scratch = if mode == TRIANGLES {
+            count
+        } else {
+            count + 3 * triangles
+        };
+        c.inputs.check_draw(&state, n, scratch)?;
         let arrays = &c.inputs.vaos;
         // SAFETY: this synchronous capture completes before the GL caller
         // can release or overwrite its arrays. Any enabled VBO takes priority.
         let order = unsafe {
-            vao::VertexOrder::new(
+            vao::VertexOrder::primitives(
                 arrays,
+                mode,
                 first as usize,
                 count,
                 index,
@@ -521,13 +553,19 @@ unsafe fn draw(
                     w.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
                 }
                 let xy = unsafe {
-                    arrays.gather_with(position, &order, |triangle| {
-                        z.push(triangle.map(|[_, _, z, _]| z));
-                        if let Some(w) = &mut w {
-                            w.push(triangle.map(|[_, _, _, w]| w));
-                        }
-                        triangle.map(|[x, y, _, _]| [x, y])
-                    })?
+                    arrays.gather_with(
+                        position,
+                        state.program.active_attribute()
+                            == Some(g31_compiler::graphics::COMPAT_VERTEX),
+                        &order,
+                        |triangle| {
+                            z.push(triangle.map(|[_, _, z, _]| z));
+                            if let Some(w) = &mut w {
+                                w.push(triangle.map(|[_, _, _, w]| w));
+                            }
+                            triangle.map(|[x, y, _, _]| [x, y])
+                        },
+                    )?
                 };
                 (xy, Some(z), w)
             }
@@ -949,6 +987,10 @@ pub(super) fn flush_target(
     }
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
+    let conventional = vao::conventional::lookup(name);
+    if !conventional.is_null() {
+        return conventional;
+    }
     let mapped = buffer::lookup(name);
     if !mapped.is_null() {
         return mapped;

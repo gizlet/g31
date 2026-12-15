@@ -2,6 +2,7 @@
 //! references are shared. Deleting a name detaches the *current* array,
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
+pub(super) mod conventional;
 
 const MAX: usize = super::MAX_ATTRIBS;
 const CURRENT: u32 = 0x8626;
@@ -49,6 +50,7 @@ impl Default for Attribute {
 pub(super) struct Array {
     pub element: Option<Store>,
     pub attrs: [Attribute; MAX],
+    pub conventional: HashMap<u32, Attribute>,
 }
 
 #[derive(Clone, Copy)]
@@ -123,7 +125,7 @@ impl Arrays {
         const { assert!(N >= 2 && N <= 4) }
         // SAFETY: the transformation only takes the requested prefix.
         unsafe {
-            self.gather_with(location, order, |tri| {
+            self.gather_with(location, false, order, |tri| {
                 tri.map(|lanes| std::array::from_fn(|i| lanes[i]))
             })
         }
@@ -135,10 +137,21 @@ impl Arrays {
     pub unsafe fn gather_with<T>(
         &self,
         location: usize,
+        conventional_position: bool,
         order: &VertexOrder,
         mut convert: impl FnMut([[f32; 4]; 3]) -> T,
     ) -> Result<Vec<T>> {
-        let attr = self.active()?.attrs.get(location).ok_or(INVALID_VALUE)?;
+        let array = self.active()?;
+        let generic = array.attrs.get(location).ok_or(INVALID_VALUE)?;
+        let attr = if conventional_position && !generic.enabled {
+            array
+                .conventional
+                .get(&conventional::VERTEX)
+                .filter(|a| a.enabled)
+                .unwrap_or(generic)
+        } else {
+            generic
+        };
         let mut out = Vec::new();
         let draws = order.indices.len() / 3 * order.instances;
         out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
@@ -187,6 +200,29 @@ pub(super) struct VertexOrder {
 }
 impl VertexOrder {
     /// # Safety
+    /// Count and the expanded triangle budget are validated by draw. Expand
+    /// indices before reading any attribute so every stream sees the same
+    /// winding and the same provoking vertex, including across JM batches.
+    pub unsafe fn primitives(
+        arrays: &Arrays,
+        mode: u32,
+        first: usize,
+        count: usize,
+        index: Option<(usize, usize)>,
+        instances: usize,
+        base: i32,
+    ) -> Result<Self> {
+        if mode == TRIANGLES {
+            return unsafe { Self::new(arrays, first, count, index, instances, base) };
+        }
+        let input = unsafe { Self::elements(arrays, first, count, index, instances, base)? };
+        let (output, indices) = crate::gl::legacy::expand(mode, input.indices)?;
+        if output != TRIANGLES || (indices.len() / 3).saturating_mul(instances) > MAX_TRIANGLES {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(Self { indices, instances })
+    }
+    /// # Safety
     /// On the default ES/compatibility VAO without an element buffer,
     /// the caller supplies count readable indices of the selected width.
     pub unsafe fn new(
@@ -205,11 +241,26 @@ impl VertexOrder {
         {
             return Err(OUT_OF_MEMORY);
         }
+        // SAFETY: the checked triangle count bounds the copied index data.
+        unsafe { Self::elements(arrays, first, count, index, instances, base_vertex) }
+    }
+
+    /// # Safety
+    /// The caller budgets a finite count and provides any client indices
+    /// through return. Fixed-function draws expand primitive modes later.
+    unsafe fn elements(
+        arrays: &Arrays,
+        first: usize,
+        count: usize,
+        index: Option<(usize, usize)>,
+        instances: usize,
+        base_vertex: i32,
+    ) -> Result<Self> {
         // A non-persistent mapping invalidates any enabled array, including
         // locations omitted by the linked executable. Do not retain these
         // locks across the element read because bindings can alias.
         let array = arrays.active()?;
-        for attr in &array.attrs {
+        for attr in array.attrs.iter().chain(array.conventional.values()) {
             if attr.enabled
                 && let Some(store) = &attr.buffer
                 && lock(store).mapping.is_some()

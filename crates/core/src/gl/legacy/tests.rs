@@ -116,7 +116,7 @@ fn strips_quads_and_incomplete_primitives_preserve_winding() {
         );
     }
     for mode in 0..=9 {
-        assert!(expand(mode, vec![]).unwrap().1.is_empty());
+        assert!(expand::<Vertex>(mode, vec![]).unwrap().1.is_empty());
     }
 }
 
