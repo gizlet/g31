@@ -6,9 +6,11 @@ mod memory;
 mod probe;
 mod submit;
 mod tiled;
+mod timing;
 mod uapi;
 pub use memory::{Buffer, MemoryKind};
 pub use submit::{Fence, Stage, Status};
+pub use timing::ClockReport;
 
 use std::{
     fs::File,

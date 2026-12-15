@@ -65,7 +65,7 @@ pub(super) fn completed(job: &Buffer) -> io::Result<()> {
 }
 
 impl Device {
-    fn issue(
+    pub(super) fn issue(
         &self,
         job: &Buffer,
         dst: &Buffer,
