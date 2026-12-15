@@ -53,3 +53,15 @@ The explicit sampled probe pair is independently linked with
 2D texture and uses smooth UVs. Only the opt-in sampled frontend accepts
 this fragment shader. The generic GL parser rejects sampler uniforms
 until the GL binding implementation can supply their textures.
+
+The two-attribute UI probes pack position and UV into one vec4 attribute
+fetch, using the XY and ZW lanes independently. Explicit sampled linking
+also accepts a single vec4 tint on either side of the texture fetch. The
+two shader language profiles keep their own texture function names.
+
+```console
+glslang -l ui.vert sampled.frag
+glslang -l ui-depth.vert sampled.frag
+glslang -l textured-v1.vert textured-v1.frag
+glslang -l textured-desktop.vert textured-desktop.frag
+```

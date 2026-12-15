@@ -300,6 +300,14 @@ impl Emitter<'_> {
                 }
                 if self.shader.sampler.is_some() {
                     self.emit(Op::Sample2D)?;
+                    if !self.shader.uniforms.is_empty() {
+                        // Preserve sampled lanes in the input registers before
+                        // the ALU writes the final blend staging vector.
+                        for i in 0..4 {
+                            self.emit(Op::Move { dst: 8 + i, src: i })?;
+                        }
+                        self.pack_vector(self.shader.main)?;
+                    }
                 } else {
                     self.pack_vector(self.shader.main)?;
                 }

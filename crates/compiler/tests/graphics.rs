@@ -39,6 +39,13 @@ fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
                 assert_eq!(msg, if add == 0x43808 { 2 } else { 1 });
                 r[8..12].copy_from_slice(&input);
             }
+            0x58008 => {
+                assert_eq!((msg, sr), (3, 0));
+                // Synthetic sample keyed by the observed coordinates to
+                // check post-sample arithmetic and register preservation.
+                let sampled = [r[8], r[9], 0.75, 0.5];
+                r[..4].copy_from_slice(&sampled);
+            }
             0xc0808 | 0xc0848 => {
                 assert_eq!((msg, sr), (2, 4));
                 addr = Some(((add >> 6) & 1) as usize);
@@ -424,4 +431,38 @@ fn user_uv_lanes_and_depth_range_slots_are_independent() {
     );
     assert_eq!(results[0], Some([16., 48., 0.75, 1.]));
     assert_eq!(results[1], Some([0.25, 0.75, 0.25, 1.]));
+}
+
+#[test]
+fn sampled_es100_and_desktop330_preserve_tint_product() {
+    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
+    for (vertex, fragment, name) in [
+        (
+            include_str!("shaders/textured-v1.vert"),
+            include_str!("shaders/textured-v1.frag"),
+            "colDiffuse",
+        ),
+        (
+            include_str!("shaders/textured-desktop.vert"),
+            include_str!("shaders/textured-desktop.frag"),
+            "color",
+        ),
+    ] {
+        let vs = compile_uv_vertex(vertex).unwrap();
+        let fs = compile_sampled_fragment(fragment).unwrap();
+        let p = link(&vs, &fs).unwrap();
+        assert_eq!(p.uv_attribute(), Some("texCoord"));
+        let tint = p.uniforms().iter().find(|u| u.name == name).unwrap();
+        assert_eq!(tint.components, 4);
+        let mut values = vec![0.; p.uniform_words()];
+        let word = tint.word as usize;
+        values[word..word + 4].copy_from_slice(&[1., 0.5, 0.25, 0.75]);
+        let push = p.push(Stage::Fragment, [64; 2], &values).unwrap();
+        let out = model(&p.code()[p.fragment_entry()..], &push, [0.125, 0.5, 0., 0.]);
+        assert_eq!(out[0], Some([0.125, 0.25, 0.1875, 0.375]));
+        let unknown = fragment
+            .replace("texture(", "textureX(")
+            .replace("texture2D(", "texture2DX(");
+        assert!(compile_sampled_fragment(&unknown).is_err());
+    }
 }

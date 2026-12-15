@@ -116,7 +116,10 @@ impl<'a> Reader<'a> {
             "uniform" => (false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
-        let uv = self.allow_uv && vertex && input && location == Some(1);
+        let uv = self.allow_uv
+            && vertex
+            && input
+            && (location == Some(1) || (location.is_none() && self.input.is_some()));
         if let Some(slot) = location
             && ((slot != 0 && !uv)
                 || !self.language.locations()
@@ -535,47 +538,101 @@ fn compile_inputs(stage: Stage, source: &str, allow_uv: bool) -> Result<Shader<'
     .parse()
 }
 
-/// Opt-in ES 3.00 nearest-sampling profile for hardware verification.
-/// The general GL path does not expose this until it can bind samplers.
-/// One vec2 input supplies normalized coordinates for one sampler2D.
+/// Opt-in sampled profile. A single smooth vec2 varying supplies normalized
+/// coordinates. Unit zero is selected by the caller, with an optional
+/// multiplicative vec4 tint. GLSL 1.10/1.20 and ES 1.00 use texture2D.
 pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
     let (mut p, language) = preamble(source)?;
-    if language != Language::Es(300) {
-        return Err(error(1, "expected GLSL ES 3.00"));
+    let modern = language.modern();
+    let mut default_float = matches!(language, Language::Desktop(_));
+    let mut input = None;
+    let mut output = None;
+    let mut tint: Option<Decl<'_>> = None;
+    let mut sampler = None;
+    let mut names = reserve(4).map_err(|_| error(1, "out of memory"))?;
+    while p.current().text != "void" {
+        let line = p.current().line;
+        if p.eat("precision") {
+            if matches!(language, Language::Desktop(110 | 120)) {
+                return Err(error(line, "unexpected precision"));
+            }
+            if !matches!(p.take()?.text, "highp" | "mediump" | "lowp") {
+                return Err(error(line, "invalid default precision"));
+            }
+            p.expect("float")?;
+            p.expect(";")?;
+            default_float = true;
+            continue;
+        }
+        let located = p.eat("layout");
+        if located {
+            if !language.locations() {
+                return Err(error(line, "output location not supported"));
+            }
+            for token in ["(", "location", "=", "0", ")"] {
+                p.expect(token)?;
+            }
+        }
+        let storage = p.take()?.text;
+        if located && storage != "out" {
+            return Err(error(line, "expected output location"));
+        }
+        let precision = matches!(p.current().text, "highp" | "mediump" | "lowp");
+        if precision {
+            if matches!(language, Language::Desktop(110 | 120)) {
+                return Err(error(line, "unexpected precision"));
+            }
+            p.take()?;
+        }
+        let ty = p.take()?.text;
+        if ty != "sampler2D" && !precision && !default_float {
+            return Err(error(line, "floating-point precision missing"));
+        }
+        let name = p.name()?;
+        if names.contains(&name) || matches!(name, "sampler2D" | "texture" | "texture2D") {
+            return Err(error(line, "invalid sampled interface name"));
+        }
+        p.expect(";")?;
+        let decl = Decl {
+            name,
+            width: width(ty).unwrap_or(0),
+            line,
+        };
+        match (storage, ty) {
+            ("in", "vec2") if modern && input.is_none() => input = Some(decl),
+            ("varying", "vec2") if !modern && input.is_none() => input = Some(decl),
+            ("uniform", "sampler2D") if sampler.is_none() => sampler = Some(name),
+            ("uniform", "vec4") if tint.is_none() => tint = Some(decl),
+            ("out", "vec4") if modern && output.is_none() => output = Some(decl),
+            _ => return Err(error(line, "unsupported sampled interface")),
+        }
+        names.push(name);
     }
-    for t in ["precision", "highp", "float", ";", "in", "vec2"] {
-        p.expect(t)?;
-    }
-    let input = Decl {
-        name: p.name()?,
-        width: 2,
-        line: p.current().line,
+    let input = input.ok_or(error(1, "missing vec2 varying"))?;
+    let sampler = sampler.ok_or(error(1, "missing sampler2D"))?;
+    let target = if modern {
+        output.ok_or(error(1, "missing vec4 output"))?.name
+    } else {
+        "gl_FragColor"
     };
-    for t in [";", "uniform", "highp", "sampler2D"] {
-        p.expect(t)?;
-    }
-    let sampler = p.name()?;
-    for t in [";", "layout", "(", "location", "=", "0", ")", "out", "vec4"] {
-        p.expect(t)?;
-    }
-    let output = Decl {
-        name: p.name()?,
-        width: 4,
-        line: p.current().line,
-    };
-    if input.name == sampler || input.name == output.name || sampler == output.name {
-        return Err(error(output.line, "duplicate sampled interface name"));
-    }
-    for t in [";", "void", "main", "(", ")", "{"] {
-        p.expect(t)?;
-    }
+    p.expect("void")?;
+    p.expect("main")?;
+    p.expect("(")?;
+    p.eat("void");
+    p.expect(")")?;
+    p.expect("{")?;
     let line = p.current().line;
-    if p.name()? != output.name {
+    if p.take()?.text != target {
         return Err(error(line, "unknown color output"));
     }
-    for t in ["=", "texture", "("] {
-        p.expect(t)?;
+    p.expect("=")?;
+    let leading = tint.is_some_and(|t| t.name == p.current().text);
+    if leading {
+        p.take()?;
+        p.expect("*")?;
     }
+    p.expect(if modern { "texture" } else { "texture2D" })?;
+    p.expect("(")?;
     if p.name()? != sampler {
         return Err(error(line, "unknown sampler"));
     }
@@ -583,28 +640,45 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
     if p.name()? != input.name {
         return Err(error(line, "unknown texture coordinates"));
     }
-    for t in [")", ";", "}"] {
-        p.expect(t)?;
+    p.expect(")")?;
+    let trailing = p.eat("*");
+    if trailing && (leading || Some(p.name()?) != tint.map(|t| t.name)) {
+        return Err(error(line, "unknown tint or unsupported product"));
     }
+    p.expect(";")?;
+    p.expect("}")?;
     if !p.current().text.is_empty() {
-        return Err(error(p.current().line, "unexpected tokens"));
+        return Err(error(p.current().line, "unexpected trailing tokens"));
     }
-    let mut coords = Value {
+    let mut uniforms = reserve(1).map_err(|_| error(1, "out of memory"))?;
+    let use_tint = leading || trailing;
+    if use_tint {
+        uniforms.push(tint.ok_or(error(line, "missing texture tint"))?);
+    }
+    // TEXS consumes uv.xy, then replaces the interpolation lanes with
+    // the sampled color. Selectors in the post-sample DAG read that vector.
+    let mut result = Value {
         idx: [0; 16],
-        len: 2,
+        len: 4,
     };
-    for (i, component) in coords.idx[..2].iter_mut().enumerate() {
-        *component = p.push(Expr::Input(Type::F32, i as u8), line)?;
+    for (i, node) in result.idx[..4].iter_mut().enumerate() {
+        let channel = p.push(Expr::Input(Type::F32, i as u8), line)?;
+        *node = if use_tint {
+            let factor = p.push(Expr::Input(Type::F32, 4 + i as u8), line)?;
+            p.push(Expr::FMul(channel, factor), line)?
+        } else {
+            channel
+        };
     }
     Ok(Shader {
         stage: Stage::Fragment,
         language,
-        uniforms: Vec::new(),
+        uniforms,
         input: Some(input),
-        output: Some(output),
+        output,
         nodes: p.nodes,
         lines: p.lines,
-        main: coords,
+        main: result,
         varying: None,
         sampler: Some(sampler),
         uv: None,
