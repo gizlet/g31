@@ -6,6 +6,9 @@ use g31_bifrost::{
     subgroup::{SIZE, STRIDE, code, job},
 };
 
+#[path = "subgroup/ballot.rs"]
+mod ballot;
+
 const JOB: u64 = 0x0300_0000;
 const CODE: u64 = 0x0400_0000;
 const DATA: u64 = 0x0500_0004;
@@ -26,16 +29,32 @@ fn execute(
     start: u64,
     memory: &mut [u32],
 ) {
+    execute_row(program, job, group, local, start, memory, (32, 5));
+}
+
+fn execute_row(
+    program: &[u8],
+    job: &[u8],
+    group: u32,
+    local: [Option<u32>; 4],
+    start: u64,
+    memory: &mut [u32],
+    (stride, fields): (u64, u64),
+) {
     let (body, padding) = program.split_at(program.len() - 112);
     assert_eq!(padding, [0; 112]);
-    assert_eq!(word(job, 240), 0x9080);
+    let preload = word(job, 240);
+    assert_eq!(preload, if stride == 32 { 0x9080 } else { 0x11000 });
     let shift = word(job, 36) >> 10 & 63;
     assert_eq!(word(job, 36) >> 28, shift);
     let size = 1 + (word(job, 32) & ((1 << shift) - 1));
     assert!(group <= word(job, 32) >> shift);
+    assert!(local.iter().flatten().all(|&x| x < size));
     let mut registers = [[None; 4]; 64];
     // Poison the unrelated high half of the XY preload.
-    registers[55] = local.map(|v| v.map(|x| x | 0xbabe_0000));
+    if preload & 128 != 0 {
+        registers[55] = local.map(|v| v.map(|x| x | 0xbabe_0000));
+    }
     registers[60] = local.map(|v| v.map(|x| group * size + x));
     let mut pos = 0;
     let mut next = 0;
@@ -68,7 +87,7 @@ fn execute(
         } else {
             match fau {
                 0 | 1 => 0,
-                128 => pair(job, 320),
+                128 | 129 if fau - 128 < preload >> 15 => pair(job, 320 + (fau as usize - 128) * 8),
                 _ => panic!("unexpected FAU {fau}"),
             }
         };
@@ -82,7 +101,7 @@ fn execute(
             (6, true) => (stage as u64) << 18,
             _ => panic!("invalid message or end"),
         };
-        assert_eq!(h, expected);
+        assert_eq!(h, expected, "unexpected flow or memory dependency");
         let read = |lane: usize, s: u32| match s & 7 {
             0 => registers[x as usize][lane].unwrap(),
             1 => registers[y as usize][lane].unwrap(),
@@ -97,7 +116,7 @@ fn execute(
             for (lane, id) in registers[60].iter().enumerate() {
                 if let Some(id) = id {
                     let va = u64::from(read(lane, add)) | u64::from(read(lane, add >> 3)) << 32;
-                    assert_eq!(va, pair(job, 320) + u64::from(*id) * 32 + stores * 4);
+                    assert_eq!(va, pair(job, 320) + u64::from(*id) * stride + stores * 4);
                     memory[((va - start) / 4) as usize] = registers[stage][lane].unwrap();
                 }
             }
@@ -109,21 +128,39 @@ fn execute(
             let src = |sel| read(lane, sel);
             Some(match mode {
                 9 if add == 0x3d964 => match fma {
-                    0x70196c => src(fma),
+                    0x70196b..=0x70196d => src(fma),
                     0x701fc0 => src(fma).reverse_bits(),
                     0x701fd0 => src(fma).leading_zeros(),
+                    0x73c6d8 => src(fma).count_ones(),
                     op if op & !511 == 0x317000 => (src(op) << src(op >> 6)) | src(op >> 3),
                     op if op & !511 == 0x309000 => (src(op) >> src(op >> 6)) & src(op >> 3),
+                    op if op & !511 == 0x319000 => (src(op) << src(op >> 6)) & src(op >> 3),
+                    op if op & !511 == 0x325000 => (src(op) << src(op >> 6)) ^ src(op >> 3),
                     _ => panic!("unexpected FMA {fma:#x}"),
                 },
                 13 if fma == 0x701963 => match add & !63 {
                     0xbc600 => src(add).wrapping_add(src(add >> 3)),
+                    0xbd600 => src(add).wrapping_sub(src(add >> 3)),
                     0x7b700 => 0u32.wrapping_sub(u32::from(src(add) == src(add >> 3))),
+                    0x7b740 => 0u32.wrapping_sub(u32::from(src(add) != src(add >> 3))),
                     0x7b300 => u32::from(src(add) == src(add >> 3)),
                     0x3d700 if add & 56 == 16 => (0..4).fold(0, |bits, i| {
                         let set = local[i].is_some() && read(i, add) != 0;
                         bits | u32::from(set) << i
                     }),
+                    0x3f0c0 => {
+                        // Read the source lane from the same register-file
+                        // snapshot for every destination. CLPER_OLD on G31
+                        // cannot permute a constant or a passthrough source.
+                        assert!(add & 7 < 2, "expected a CLPER data register");
+                        let from = src(add >> 3) as usize;
+                        assert!(from < 4, "bad CLPER lane");
+                        if local[from].is_some() {
+                            read(from, add)
+                        } else {
+                            0
+                        }
+                    }
                     _ => panic!("unexpected ADD {add:#x}"),
                 },
                 _ => panic!("bad register control"),
@@ -131,7 +168,7 @@ fn execute(
         });
         registers[dst] = result;
     }
-    assert_eq!((stores, next), (5, 0));
+    assert_eq!((stores, next), (fields, 0));
 }
 
 #[test]
