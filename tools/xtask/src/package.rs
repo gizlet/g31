@@ -198,6 +198,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/primitives.c", "egl-primitives.c"),
         ("crates/egl/tests/polygon.c", "egl-polygon.c"),
         ("crates/egl/tests/geometry.c", "egl-geometry.c"),
+        ("crates/egl/tests/tessellation.c", "egl-tessellation.c"),
         ("crates/egl/tests/interop_loader.c", "egl-interop.c"),
         ("crates/glx/tests/loader.c", "glx-loader.c"),
         ("crates/glx/tests/probe.c", "glx-vendor.c"),
@@ -358,6 +359,7 @@ pub fn gles_reference() -> Result<()> {
         "primitives",
         "polygon",
         "geometry",
+        "tessellation",
     ] {
         let app = dir.join(fixture);
         let mut cc = Command::new("cc");
@@ -384,11 +386,13 @@ pub fn gles_reference() -> Result<()> {
         command
             // The cold blend run compiles all sixteen logic operations
             // across eight outputs at both single and four-sample counts.
-            .arg(if matches!(fixture, "blend" | "advanced") {
-                "240"
-            } else {
-                "60"
-            })
+            .arg(
+                if matches!(fixture, "blend" | "advanced" | "tessellation") {
+                    "240"
+                } else {
+                    "60"
+                },
+            )
             .arg(app)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD")

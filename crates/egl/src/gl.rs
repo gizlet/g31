@@ -279,6 +279,7 @@ mod tests {
             include_str!("../tests/primitives.c"),
             include_str!("../tests/polygon.c"),
             include_str!("../tests/geometry.c"),
+            include_str!("../tests/tessellation.c"),
         ]
         .into_iter()
         .flat_map(|source| source.split('('))

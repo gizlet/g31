@@ -2,6 +2,7 @@
 mod feedback;
 mod geometry;
 mod polygon;
+mod tessellation;
 use crate::build::file_hash;
 use anyhow::{Context, Result, ensure};
 use g31_bifrost::{
@@ -219,7 +220,7 @@ pub fn host() -> Result<()> {
         "debug":cfg!(debug_assertions),"source_sha256":crate::package::source_id()?,
         "plan":file_hash("profiles/bench.toml")?,"uploads":rows,"compiler":compile_case()?,
         "advanced_blends":advanced_blends(128)?,"feedback":feedback::measure(128)?,
-        "polygon":polygon::measure(32)?,"geometry":geometry::measure(32)?});
+        "polygon":polygon::measure(32)?,"geometry":geometry::measure(32)?,"tessellation":tessellation::measure(8)?});
     fs::create_dir_all("runs/host")?;
     let output = format!(
         "runs/host/bench-{}.json",

@@ -240,7 +240,7 @@ ES objects retain their append cursor and executable while paused.
 Pause, resume and named feedback objects are unavailable on desktop 3.3
 without the corresponding extension.
 
-Without a geometry stage the [native path](../crates/linux/src/feedback.rs) issues linked JS1
+Without geometry or tessellation stages the [native path](../crates/linux/src/feedback.rs) issues linked JS1
 vertex jobs for up to 196,608 expanded vertices per call. One fence covers
 all streams. Private output buffers remain pinned until GPU completion.
 Mapping or reading the affected GL range waits for preceding writes and
@@ -380,9 +380,71 @@ variable output, empty draws, strip breaks, counters and guarded feedback.
 The [offline tests](../crates/compiler/src/geometry/tests.rs) execute
 the generated instructions, including padded lanes and non-power-of-two
 grids. Board validation of atomics, memory visibility and raster coverage
-is pending. Adjacency, tessellation, layered output, reading the GS
+is pending. Adjacency, layered output, reading the GS
 primitive ID in the fragment stage, non-fill GS triangle rasterization
 and general application-supplied indirect commands remain unsupported.
+
+## ES tessellation
+
+The diagnostic GLES 3.2 path supports `GL_PATCHES`, `glPatchParameteri`
+and a subset of GLSL ES 320 control and evaluation shaders. Patch size
+belongs to the current context and starts at three vertices. The
+[assembler](../crates/core/src/gl/vertex/vao.rs) removes incomplete input
+patches at every restart before repeating the ordered list for each instance.
+The control shader selects its own output size. Both sizes are in 1..32.
+The [linked program](../crates/core/src/gl/objects/patches.rs) reuses
+immutable compiled programs for up to four input patch sizes.
+
+Each control invocation writes a position. Invocation zero supplies the
+four outer and two inner levels. The [GPU generator](../crates/compiler/src/tessellation/domain.rs)
+subdivides triangles into concentric rings, quads into a grid with
+independently subdivided borders, and isolines into horizontal strips. It
+also supports point mode, both windings, equal spacing and fractional
+odd or even spacing. Nonpositive or NaN levels discard the patch when
+they affect a required outer edge. The maximum generation level is 64.
+Coordinates on a shared edge use the same half-edge evaluated in either
+direction and reflected about its midpoint. The perpendicular distances
+of triangular rings use the same binary grid to keep thin triangles
+from changing winding through independent rounding.
+
+The [pipeline](../crates/compiler/src/tessellation.rs) sizes output from a
+conservative bound on the control expressions. Unknown levels reserve
+the maximum. Each physical lane produces at most one complete point,
+line or triangle. The evaluation shader runs on its parameter coordinates
+and can read the original patch levels and control points. It has no
+storage side effects in this implementation. Its invocation count can
+differ from the unique vertex count. An optional GS uses an extra prefix
+scan to assign consecutive IDs to live input primitives per instance.
+A single uint SSBO increment can be enabled in the control or geometry
+stage. Padding contributes zero to the counter. The last internal summary
+word records physical segment capacity for validation, independently of
+application-visible counts.
+
+The [GL recorder](../crates/core/src/gl/vertex/geometry.rs) plans all
+batches before user side effects. It normally groups up to 4,096 slots
+at once. Larger individual patches stay intact. With a GS, whole instances
+stay together so the prefix scan sees the complete ID sequence. The
+65,535-segment dispatch limit and the context memory and raster budgets
+still apply. The recorder rejects draws outside those bounds. It checks
+all feedback ranges against the atomic word before the first submission.
+The context retains up to two outstanding final generation fences across
+draws and drains them at finish, including discard-only draws.
+
+The [public workload](../crates/egl/tests/tessellation.c) checks adjacent
+patches at different levels, seams, winding, clipping, instancing, XFB,
+queries and atomic counts. It includes a 66-instance draw that crosses a
+batch boundary. The tested llvmpipe build forwards patch IDs to the GS.
+Only reference mode permits that exact sequence and still checks the
+rest of the output. G31 requires consecutive generated primitive IDs.
+The [independent tests](../crates/compiler/tests/tessellation_oracle.rs)
+check the decoded v7 topology and reverse shared edges bit for bit.
+The end-to-end diagnostic still requires a board to verify raster coverage,
+physical memory visibility and performance.
+
+The shader subset currently uses position-only patch inputs, a single
+final vec4 varying and bounded expressions. Evaluation-stage storage
+writes, arbitrary control barriers, multiple SSBOs and general user patch
+interfaces remain unsupported. There is no Vulkan tessellation claim.
 
 ## GLES compute
 
