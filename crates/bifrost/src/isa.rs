@@ -370,6 +370,9 @@ pub enum GraphicsOp {
     Viewport(u8),
     VaryingAddress(u8),
     StoreVarying,
+    /// ST_CVT of one to four f32 components from r0 onwards. The
+    /// paired LEA_ATTR_IMM returns its address and conversion in r4..6.
+    StoreVaryingN(u8),
     AlphaTest,
     /// Stage RGBA in r0..3 for attachment 0..7. Preserve coverage in
     /// r60, but assume r0..15 and the blend link register r48 are dead
@@ -385,7 +388,7 @@ impl GraphicsOp {
             Self::Interpolate | Self::InterpolateClip(_) => 1,
             Self::Sample2D | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
-            Self::StoreVarying => 6,
+            Self::StoreVarying | Self::StoreVaryingN(_) => 6,
             Self::AlphaTest => 13,
             Self::Blend | Self::BlendTarget(_) => 9,
             _ => 0,
@@ -398,6 +401,9 @@ impl GraphicsOp {
     pub fn encode(self, next: Option<Self>) -> Result<[u8; 16], Error> {
         use GraphicsOp::*;
         if matches!(self, BlendTarget(8..)) || matches!(next, Some(BlendTarget(8..))) {
+            return Err(Error::InvalidTarget);
+        }
+        if matches!(self, StoreVaryingN(0 | 5..)) || matches!(next, Some(StoreVaryingN(0 | 5..))) {
             return Err(Error::InvalidTarget);
         }
         // Between independent outputs only value-producing fragment
@@ -419,7 +425,7 @@ impl GraphicsOp {
             if self.message() != 0 {
                 header |= 1 << 24;
             }
-            if matches!(self, StoreVarying | BlendTarget(_)) {
+            if matches!(self, StoreVarying | StoreVaryingN(_) | BlendTarget(_)) {
                 header |= 1 << 17;
             }
             match n {
@@ -429,7 +435,7 @@ impl GraphicsOp {
             }
         } else if !matches!(
             self,
-            StoreVarying | Blend | BlendTarget(_) | EmitDepthStencil
+            StoreVarying | StoreVaryingN(_) | Blend | BlendTarget(_) | EmitDepthStencil
         ) {
             return Err(Error::InvalidJob);
         }
@@ -518,7 +524,7 @@ impl GraphicsOp {
                 clause(regs | u128::from(0x80 + axis), 0x160, ADD_NOP, header)
             }
             VaryingAddress(index) => {
-                if index >= 16 || next != Some(StoreVarying) {
+                if index >= 16 || !matches!(next, Some(StoreVarying | StoreVaryingN(_))) {
                     return Err(Error::InvalidJob);
                 }
                 clause(
@@ -528,12 +534,15 @@ impl GraphicsOp {
                     header | (4 << 18),
                 )
             }
-            StoreVarying => clause(
-                (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31),
-                FMA_NOP,
-                0xc9e88,
-                header,
-            ),
+            StoreVarying | StoreVaryingN(_) => {
+                let components = if let StoreVaryingN(n) = self { n } else { 4 };
+                clause(
+                    (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31),
+                    FMA_NOP,
+                    0xc9888 | (u32::from(components - 1) << 9),
+                    header,
+                )
+            }
             AlphaTest => {
                 if !restart && !matches!(next, Some(Blend | BlendTarget(_) | EmitDepthStencil)) {
                     return Err(Error::InvalidJob);

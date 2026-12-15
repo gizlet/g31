@@ -9,6 +9,7 @@ pub mod blend;
 pub mod blit;
 mod compute;
 mod decode;
+pub mod feedback;
 mod frame;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target};
