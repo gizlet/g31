@@ -102,9 +102,15 @@ enum Profile {
     Plain,
     PackedUv,
     Position3,
+    Compatibility,
     SeparateAttributes,
     Sampled,
 }
+
+/// Conventional vertex and state uniform exposed only by the desktop
+/// compatibility frontend. The caller supplies both at draw time.
+pub const COMPAT_VERTEX: &str = "gl_Vertex";
+pub const COMPAT_MVP: &str = "gl_ModelViewProjectionMatrix";
 
 // Uniform inputs occupy slots 4..60. Texture samples occupy 0..4,
 // leaving the top four slots of the live mask for the second interpolant.
@@ -135,9 +141,10 @@ impl<'a> Reader<'a> {
         let line = storage.line;
         let modern = self.language.modern();
         let vertex = self.stage == Stage::Vertex;
+        let compatibility = self.profile == Profile::Compatibility;
         let (input, output) = match storage.text {
-            "attribute" if !modern && vertex => (true, false),
-            "varying" if !modern => (!vertex, vertex),
+            "attribute" if vertex && (!modern || compatibility) => (true, false),
+            "varying" if !modern || compatibility => (!vertex, vertex),
             "in" if modern => (true, false),
             "out" if modern => (false, true),
             "uniform" => (false, false),
@@ -170,8 +177,7 @@ impl<'a> Reader<'a> {
                 (false, true, 4) if self.output.is_none() => self.output = Some(decl),
                 (false, false, 0) if self.sampler.is_none() => self.sampler = Some(decl.name),
                 (false, false, 4) if self.uniforms.is_empty() => {
-                    self.leaf(decl, 4)?;
-                    self.uniforms.push(decl);
+                    self.uniform(decl)?;
                 }
                 _ => return Err(error(line, "unsupported sampled interface")),
             }
@@ -207,12 +213,12 @@ impl<'a> Reader<'a> {
                 self.locations[usize::from(uv)] = location.map(|n| n as u8);
             }
             let dest = if uv { &mut self.uv } else { &mut self.input };
-            let dimension = if self.profile == Profile::Position3 {
-                3
-            } else {
-                2
+            let valid_position = match self.profile {
+                Profile::Position3 => decl.width == 3,
+                Profile::Compatibility => matches!(decl.width, 2 | 3),
+                _ => decl.width == 2,
             };
-            if (vertex && decl.width != dimension) || dest.replace(decl).is_some() {
+            if (vertex && !valid_position) || dest.replace(decl).is_some() {
                 return Err(error(line, "unexpected input type or duplicate input"));
             }
             self.leaf(decl, if uv { 2 } else { 0 })?;
@@ -221,17 +227,36 @@ impl<'a> Reader<'a> {
                 return Err(error(line, "expected one varying or vec4 target"));
             }
         } else {
-            if self.uniform_words + decl.width > 56 {
-                return Err(error(line, "uniform word limit"));
-            }
-            self.leaf(decl, self.uniform_words + 4)?;
-            self.uniforms.push(decl);
-            self.uniform_words += decl.width;
+            self.uniform(decl)?;
         }
         Ok(())
     }
 
-    fn leaf(&mut self, d: Decl<'a>, first: usize) -> Result<()> {
+    fn uniform(&mut self, d: Decl<'a>) -> Result<Value> {
+        if self.uniform_words + d.width > 56 {
+            return Err(error(d.line, "uniform word limit"));
+        }
+        let value = self.leaf(d, self.uniform_words + 4)?;
+        self.uniforms.push(d);
+        self.uniform_words += d.width;
+        Ok(value)
+    }
+
+    fn lookup(&self, name: &str) -> Option<Value> {
+        self.names
+            .iter()
+            .find_map(|&(s, v)| (name == s).then_some(v))
+    }
+
+    fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
+        if self.names.len() >= 256 {
+            return Err(error(d.line, "too many declarations"));
+        }
+        self.names.push((d.name, value));
+        Ok(())
+    }
+
+    fn leaf(&mut self, d: Decl<'a>, first: usize) -> Result<Value> {
         let mut v = Value {
             idx: [0; 16],
             len: d.width,
@@ -241,8 +266,8 @@ impl<'a> Reader<'a> {
                 .p
                 .push(Expr::Input(Type::F32, (first + lane) as u8), d.line)?;
         }
-        self.names.push((d.name, v));
-        Ok(())
+        self.define(d, v)?;
+        Ok(v)
     }
 
     fn typed_name(&mut self) -> Result<Decl<'a>> {
@@ -277,6 +302,7 @@ impl<'a> Reader<'a> {
             .any(|d| d.name == name)
             || self.sampler == Some(name)
             || name == "sampler2D"
+            || (self.profile == Profile::Compatibility && name == "ftransform")
             || (self.profile == Profile::Sampled && matches!(name, "texture" | "texture2D"))
         {
             return Err(error(line, "duplicate or excessive declarations"));
@@ -311,12 +337,35 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
+    // Create the state uniform once at first use, after all explicit
+    // uniforms. Its linked word offset follows ordinary liveness rules.
+    fn compat_matrix(&mut self, line: usize) -> Result<Value> {
+        if let Some(value) = self.lookup(COMPAT_MVP) {
+            return Ok(value);
+        }
+        self.uniform(Decl {
+            name: COMPAT_MVP,
+            width: 16,
+            line,
+        })
+    }
+
     fn expr(&mut self, minimum: u8, depth: usize) -> Result<Value> {
         if depth >= MAX_DEPTH {
             return Err(error(self.p.current().line, "expression nesting limit"));
         }
         let t = self.p.take()?;
         let mut lhs = match t.text {
+            COMPAT_MVP if self.profile == Profile::Compatibility => self.compat_matrix(t.line)?,
+            "ftransform" if self.profile == Profile::Compatibility => {
+                self.p.expect("(")?;
+                self.p.expect(")")?;
+                let vertex = self
+                    .lookup(COMPAT_VERTEX)
+                    .ok_or(error(t.line, "ftransform requires the conventional vertex"))?;
+                let matrix = self.compat_matrix(t.line)?;
+                self.multiply(matrix, vertex, t.line)?
+            }
             "texture" | "texture2D" if self.profile == Profile::Sampled => {
                 self.sample(t.line, t.text == "texture")?
             }
@@ -373,14 +422,10 @@ impl<'a> Reader<'a> {
                         .push(Expr::Literal(Type::F32, value.to_bits()), t.line)?,
                 )
             }
-            name => self
-                .names
-                .iter()
-                .find_map(|&(s, v)| (name == s).then_some(v))
-                .ok_or(error(
-                    t.line,
-                    "undeclared variable or unsupported expression",
-                ))?,
+            name => self.lookup(name).ok_or(error(
+                t.line,
+                "undeclared variable or unsupported expression",
+            ))?,
         };
         while self.p.eat(".") {
             let sw = self.p.take()?;
@@ -547,6 +592,17 @@ impl<'a> Reader<'a> {
             };
             self.declaration(location)?;
         }
+        if self.profile == Profile::Compatibility && self.input.is_none() {
+            // Conventional input aliases hardware position index zero.
+            // Do not expose it in the explicit-position subset.
+            let vertex = Decl {
+                name: COMPAT_VERTEX,
+                width: 4,
+                line: self.p.current().line,
+            };
+            self.input = Some(vertex);
+            self.leaf(vertex, 0)?;
+        }
         if separate
             && (self.input.is_none()
                 || self.uv.is_none()
@@ -617,7 +673,7 @@ impl<'a> Reader<'a> {
                 if d.width == 0 || value.len != d.width {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
-                self.names.push((d.name, value));
+                self.define(d, value)?;
             } else {
                 let target = self.p.take()?;
                 self.p.expect("=")?;
@@ -722,6 +778,12 @@ pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
     compile_inputs(stage, source, Profile::Plain)
 }
 
+/// Desktop GLSL 1.10 through 1.40 with conventional vertex state.
+/// Neither the core nor the ES compiler installs these builtins.
+pub fn compile_compat_vertex(source: &str) -> Result<Shader<'_>> {
+    compile_inputs(Stage::Vertex, source, Profile::Compatibility)
+}
+
 /// Packed vec2 position / vec2 UV, or vec3 position with optional
 /// independent UV and color. GL locations are reflected separately.
 pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
@@ -740,7 +802,11 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
     if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
         select_precision(&mut p)?;
     }
-    if stage == Stage::Vertex {
+    if profile == Profile::Compatibility {
+        if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
+            return Err(error(1, "unsupported desktop compatibility version"));
+        }
+    } else if stage == Stage::Vertex {
         let storage = if language.modern() { "in" } else { "attribute" };
         let mut declarations = p.tokens[p.at..].iter().take_while(|t| t.text != "void");
         let mut inputs = 0;

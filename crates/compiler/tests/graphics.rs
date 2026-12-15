@@ -857,3 +857,179 @@ fn last_color_lane_is_pinned_until_the_last_channel_and_pressure_fails_closed() 
             .contains("register pressure")
     );
 }
+
+const COMPAT_VS: &str = include_str!("shaders/compat.vert");
+const COMPAT_FS: &str = include_str!("shaders/compat.frag");
+
+fn compat_pair(vs: &str, version: u16) -> Program {
+    use g31_compiler::graphics::compile_compat_vertex;
+    let mut fs = COMPAT_FS.replace("120", &version.to_string());
+    if version >= 130 {
+        fs = fs
+            .replace("void main", "out vec4 result; void main")
+            .replace("gl_FragColor", "result");
+    }
+    link(
+        &compile_compat_vertex(vs).unwrap(),
+        &compile_shader(Stage::Fragment, &fs).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn compatibility_transform_uses_draw_time_matrix_and_all_vertex_lanes() {
+    use g31_compiler::graphics::{COMPAT_MVP, COMPAT_VERTEX};
+    for version in [110, 120, 130, 140] {
+        let vs = COMPAT_VS.replace("120", &version.to_string());
+        let p = compat_pair(&vs, version);
+        let direct = vs.replace("ftransform()", "gl_ModelViewProjectionMatrix * gl_Vertex");
+        assert_eq!(p.code(), compat_pair(&direct, version).code());
+        assert_eq!(p.active_attribute(), Some(COMPAT_VERTEX));
+        assert_eq!(p.position_components(), 4);
+        assert_eq!(p.attribute_locations(), [None; 3]);
+        assert_eq!(p.interpolator_count(), 0);
+        assert_eq!(p.uniform_words(), 20);
+        let u = &p.uniforms()[0];
+        assert_eq!((u.name.as_str(), u.components, u.word), (COMPAT_MVP, 16, 0));
+        assert_eq!(p.uniforms()[1].word, 16);
+        let vertex = &p.code()[..p.fragment_entry()];
+        let mut values = M.to_vec();
+        values.extend([0.5; 4]);
+        let input = [0.5, -0.25, 0.25, 2.0];
+        let before = p.push(Stage::Vertex, [128, 64], &values).unwrap();
+        values[15] = 1.;
+        let after = p.push(Stage::Vertex, [128, 64], &values).unwrap();
+        // W=2 contributes twice the translation and changes the reciprocal.
+        assert_eq!(
+            model(vertex, &before, input),
+            [Some([72., 36., 0.625, 0.25]), None]
+        );
+        assert_eq!(
+            model(vertex, &after, input),
+            [Some([80., 40., 0.75, 0.5]), None]
+        );
+        let plain = compat_pair(&vs.replace("ftransform()", "gl_Vertex"), version);
+        assert_eq!(plain.uniform_words(), 4);
+        let push = plain.push(Stage::Vertex, [128, 64], &[1.; 4]).unwrap();
+        assert_eq!(
+            model(&plain.code()[..plain.fragment_entry()], &push, input)[0],
+            Some([80., 28., 0.5625, 0.5])
+        );
+    }
+}
+
+#[test]
+fn compatibility_matrix_uses_linked_words_after_explicit_uniforms() {
+    for (version, qualifier, ty, wide) in [
+        (110, "attribute", "vec2", "vec4(p, 0.25, 1.0)"),
+        (120, "attribute", "vec3", "vec4(p, 1.0)"),
+        (130, "attribute", "vec2", "vec4(p, 0.25, 1.0)"),
+        (140, "in", "vec3", "vec4(p, 1.0)"),
+    ] {
+        let vs = format!(
+            "#version {version}
+            {qualifier} {ty} p;
+            uniform vec4 unused;
+            uniform float scale;
+            void main() {{
+                mat4 transform = gl_ModelViewProjectionMatrix;
+                gl_Position = (transform * {wide}) * scale;
+            }}"
+        );
+        let p = compat_pair(&vs, version);
+        assert_eq!(p.active_attribute(), Some("p"));
+        assert_eq!(p.position_components(), if ty == "vec3" { 3 } else { 2 });
+        assert_eq!(p.uniform_words(), 21);
+        assert_eq!(p.uniforms()[0].name, "scale");
+        assert_eq!(p.uniforms()[1].name, "gl_ModelViewProjectionMatrix");
+        assert_eq!(p.uniforms()[1].word, 1);
+        assert_eq!(p.uniforms()[2].word, 17);
+        let mut values = vec![2.];
+        values.extend(M);
+        values.extend([0.; 4]);
+        let push = p.push(Stage::Vertex, [128, 64], &values).unwrap();
+        let input = [
+            0.5,
+            -0.25,
+            if ty == "vec3" { 0.25 } else { f32::NAN },
+            f32::NAN,
+        ];
+        let out = model(&p.code()[..p.fragment_entry()], &push, input);
+        assert_eq!(out[0], Some([88., 38., 0.6875, 0.25]));
+    }
+    let repeated = COMPAT_VS.replace(
+        "ftransform()",
+        "(ftransform() + gl_ModelViewProjectionMatrix * gl_Vertex) * 0.5",
+    );
+    let p = compat_pair(&repeated, 120);
+    assert_eq!(p.uniform_words(), 20);
+    let dead = COMPAT_VS.replace(
+        "gl_Position = ftransform();",
+        "mat4 ignored = gl_ModelViewProjectionMatrix; gl_Position = gl_Vertex;",
+    );
+    assert_eq!(compat_pair(&dead, 120).uniform_words(), 4);
+    let w_only = compat_pair(&COMPAT_VS.replace("ftransform()", "vec4(gl_Vertex.w)"), 120);
+    assert_eq!(w_only.active_attribute(), Some("gl_Vertex"));
+}
+
+#[test]
+fn compatibility_builtins_are_scoped_typed_and_read_only() {
+    use g31_compiler::graphics::compile_compat_vertex;
+    for source in [
+        COMPAT_VS.to_owned(),
+        COMPAT_VS.replace("ftransform()", "gl_Vertex"),
+        COMPAT_VS.replace("ftransform()", "gl_ModelViewProjectionMatrix * gl_Vertex"),
+        "#version 120\nattribute vec3 p;void main(){gl_Position=gl_ModelViewProjectionMatrix*vec4(p,1.0);}".into(),
+    ] {
+        assert!(compile_shader(Stage::Vertex, &source).is_err());
+        assert!(compile_uv_vertex(&source).is_err());
+        assert!(compile_compat_vertex(&source).is_ok());
+        for version in ["100", "300 es", "320 es", "150", "330", "330 core"] {
+            assert!(compile_compat_vertex(&source.replace("120",version)).is_err());
+        }
+    }
+    for expr in [
+        "ftransform",
+        "ftransform(gl_Vertex)",
+        "gl_Vertex()",
+        "gl_Vertex.xy",
+        "gl_ModelViewProjectionMatrix",
+        "gl_ModelViewProjectionMatrix.w",
+        "gl_Normal",
+        "gl_ModelViewProjectionMatrix * gl_Vertex.xyz",
+        "gl_VertexShadow",
+    ] {
+        assert!(
+            compile_compat_vertex(&COMPAT_VS.replace("ftransform()", expr)).is_err(),
+            "{expr}"
+        );
+    }
+    for declaration in [
+        "attribute vec2 gl_Vertex;",
+        "uniform mat4 gl_ModelViewProjectionMatrix;",
+        "uniform float ftransform;",
+        "attribute vec2 p;",
+        "attribute vec3 p;",
+        "uniform mat4 a;uniform mat4 b;uniform mat4 c;",
+    ] {
+        let source = COMPAT_VS.replace("void main", &format!("{declaration}\nvoid main"));
+        assert!(compile_compat_vertex(&source).is_err(), "{declaration}");
+    }
+    for statement in [
+        "vec4 gl_Vertex = vec4(1.0);",
+        "gl_Vertex = vec4(1.0);",
+        "gl_ModelViewProjectionMatrix = gl_ModelViewProjectionMatrix;",
+        "float ftransform = 0.0;",
+    ] {
+        let source = COMPAT_VS.replace("gl_Position", &format!("{statement}\ngl_Position"));
+        assert!(compile_compat_vertex(&source).is_err(), "{statement}");
+    }
+    let bait = "#version 120\n// ftransform() gl_ModelViewProjectionMatrix gl_Vertex
+        attribute vec2 xy;void main(){gl_Position=vec4(xy,0.0,1.0);}";
+    let p = compat_pair(bait, 120);
+    assert_eq!(p.uniform_words(), 4);
+    assert_eq!(p.active_attribute(), Some("xy"));
+    for (at, _) in COMPAT_VS.trim_end().char_indices() {
+        assert!(compile_compat_vertex(&COMPAT_VS[..at]).is_err());
+    }
+}
