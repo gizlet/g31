@@ -8,7 +8,7 @@ use super::{
     Decl, Expr, Language, MAX_NODES, Program, Result, Shader, Stage, Type, Value, error, link,
     reserve,
 };
-use crate::spirv::{MAX_WORDS, string_prefix};
+use crate::spirv::{LogicalModel, MAX_WORDS, string_prefix};
 
 const UNIFORM_CONSTANT: u32 = 0;
 const INPUT: u32 = 1;
@@ -103,6 +103,7 @@ enum Phase {
 struct Module<'a> {
     stage: Stage,
     version: u32,
+    model: LogicalModel,
     phase: Phase,
     ids: Vec<Id>,
     entry_id: u32,
@@ -379,11 +380,16 @@ impl<'a> Module<'a> {
     fn instruction(&mut self, op: u16, args: &'a [u32], entry: &str) -> Option<()> {
         use Phase::*;
         match (self.phase, op, args) {
-            (Capability, 17, [1]) => self.phase = Imports,
-            (Imports, 11, [id, name @ ..]) if string_prefix(name, "GLSL.std.450") == Some(&[]) => {
+            (Capability, 17 | 10, _) => self.model.declare(op, args)?,
+            (Capability | Imports, 11, [id, name @ ..])
+                if string_prefix(name, "GLSL.std.450") == Some(&[]) =>
+            {
+                self.phase = Imports;
                 self.define(*id, Def::Glsl450)?;
             }
-            (Imports, 14, [0, 1]) => self.phase = Entry,
+            (Capability | Imports, 14, [0, model]) if self.model.accepts(self.version, *model) => {
+                self.phase = Entry
+            }
             (Entry, 15, [model, id, rest @ ..]) => {
                 if (*model, self.stage) != (0, Stage::Vertex)
                     && (*model, self.stage) != (4, Stage::Fragment)
@@ -574,6 +580,7 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
     let mut module = Module {
         stage,
         version: *version,
+        model: LogicalModel::default(),
         phase: Phase::Capability,
         ids,
         entry_id: 0,

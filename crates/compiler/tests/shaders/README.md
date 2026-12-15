@@ -225,6 +225,60 @@ spirv-val --target-env vulkan1.2 address-direct-raw.spv
 spirv-val --target-env vulkan1.2 address-indirect-raw.spv
 ```
 
+For ordinary compute and graphics stages, see the [Vulkan memory model build instructions](vmm.md).
+
+## Vulkan memory visibility
+
+The producer and consumer use
+[GL_KHR_memory_scope_semantics](https://github.com/KhronosGroup/GLSL/blob/main/extensions/khr/GL_KHR_memory_scope_semantics.txt)
+with `#pragma use_vulkan_memory_model`. Set 0 binding 0 contains a std430
+runtime array of 16-byte records. Each invocation uses global X to select
+one record. Each group has seven X invocations.
+
+| Byte | Field | Producer | Consumer |
+| --- | --- | --- | --- |
+| 0 | data | Store X × factor + bias | Read after acquire |
+| 4 | flag | Atomically add ticket | Atomically add zero and retain the prior value |
+| 8 | observed | Untouched | Store the acquired data |
+| 12 | seen | Untouched | Store the prior flag value |
+
+Factor, bias and ticket are uint push constants at byte offsets 0, 4 and
+8. The consumer has no push block. All non-atomic record accesses use
+`NonPrivatePointer`. The two `OpAtomicIAdd` instructions use UniformMemory
+with Release and MakeAvailable (0x2044) or Acquire and MakeVisible
+(0x4042). The default shaders use Device scope (1) and declare
+`VulkanMemoryModelDeviceScope`. The `-family` shaders use QueueFamily (5)
+and require only the base Vulkan memory model in addition to Shader.
+
+The [Vulkan memory model](https://docs.vulkan.org/spec/latest/appendices/memorymodel.html)
+requires an appropriate release sequence for the acquire to observe.
+Order the producer dispatch before the consumer with an execution
+dependency. Check both `seen` and `observed` against their expected
+wrapping uint values.
+
+Run these commands in this directory using glslang 16.7.0 and
+SPIRV-Tools 1.4.363.0. The `-raw` versions keep local variables and debug
+names. All eight modules target SPIR-V 1.5.
+
+```console
+glslang -V --target-env vulkan1.2 -g0 -Os -o visibility-producer.spv visibility-producer.comp
+glslang -V --target-env vulkan1.2 -o visibility-producer-raw.spv visibility-producer.comp
+glslang -V --target-env vulkan1.2 -DQUEUE_FAMILY=1 -g0 -Os -o visibility-producer-family.spv visibility-producer.comp
+glslang -V --target-env vulkan1.2 -DQUEUE_FAMILY=1 -o visibility-producer-family-raw.spv visibility-producer.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o visibility-consumer.spv visibility-consumer.comp
+glslang -V --target-env vulkan1.2 -o visibility-consumer-raw.spv visibility-consumer.comp
+glslang -V --target-env vulkan1.2 -DQUEUE_FAMILY=1 -g0 -Os -o visibility-consumer-family.spv visibility-consumer.comp
+glslang -V --target-env vulkan1.2 -DQUEUE_FAMILY=1 -o visibility-consumer-family-raw.spv visibility-consumer.comp
+spirv-val --target-env vulkan1.2 visibility-producer.spv
+spirv-val --target-env vulkan1.2 visibility-producer-raw.spv
+spirv-val --target-env vulkan1.2 visibility-producer-family.spv
+spirv-val --target-env vulkan1.2 visibility-producer-family-raw.spv
+spirv-val --target-env vulkan1.2 visibility-consumer.spv
+spirv-val --target-env vulkan1.2 visibility-consumer-raw.spv
+spirv-val --target-env vulkan1.2 visibility-consumer-family.spv
+spirv-val --target-env vulkan1.2 visibility-consumer-family-raw.spv
+```
+
 ## Indexed GLSL ES compute
 
 These std430 shaders store exactly one 32-bit word at each global X
@@ -245,4 +299,56 @@ glslang -g0 -G --auto-map-locations -o indexed-fma-es.spv indexed-fma-es.comp
 spirv-val --target-env opengl4.5 indexed-es.spv
 spirv-val --target-env opengl4.5 indexed-local-es.spv
 spirv-val --target-env opengl4.5 indexed-fma-es.spv
+```
+
+## Physical addresses with the Vulkan memory model
+
+The `address-vmm-*` programs use the same record layouts, physical pointer
+sources and arithmetic as the earlier address fixtures. They declare
+`PhysicalStorageBufferAddresses` and `VulkanMemoryModel` with
+`OpMemoryModel PhysicalStorageBuffer64 Vulkan`. The `nonprivate` qualifiers
+on individual members make glslang 16.7.0 emit
+`Aligned|NonPrivatePointer` for both data (4 bytes) and table (8 bytes).
+They perform no automatic availability or visibility operations. The API
+dependency between publication and the indirect dispatch remains required.
+
+```console
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-vmm-direct.spv address-vmm-direct.comp
+glslang -V --target-env vulkan1.2 -o address-vmm-direct-raw.spv address-vmm-direct.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-vmm-publish.spv address-vmm-publish.comp
+glslang -V --target-env vulkan1.2 -o address-vmm-publish-raw.spv address-vmm-publish.comp
+glslang -V --target-env vulkan1.2 -g0 -Os -o address-vmm-indirect.spv address-vmm-indirect.comp
+glslang -V --target-env vulkan1.2 -o address-vmm-indirect-raw.spv address-vmm-indirect.comp
+spirv-val --target-env vulkan1.2 address-vmm-direct.spv
+spirv-val --target-env vulkan1.2 address-vmm-direct-raw.spv
+spirv-val --target-env vulkan1.2 address-vmm-publish.spv
+spirv-val --target-env vulkan1.2 address-vmm-publish-raw.spv
+spirv-val --target-env vulkan1.2 address-vmm-indirect.spv
+spirv-val --target-env vulkan1.2 address-vmm-indirect-raw.spv
+```
+
+## Explicit release and acquire barriers
+
+The Vulkan [synchronizes-with rules](https://docs.vulkan.org/spec/latest/appendices/memorymodel.html)
+also cover a release barrier before an atomic write and an acquire barrier
+after the corresponding atomic read. The flag operations must be mutually
+ordered and the read must observe the published value or its release
+sequence. The barrier scopes match the atomic scopes and both barriers
+cover the buffer storage class. The non-atomic accesses remain nonprivate.
+
+`tests/visibility_barrier.rs` inserts `OpMemoryBarrier` in the existing
+visibility fixtures and validates the resulting dataflow. The loader
+and software ICD also exercise modules built directly from the GLSL
+with `EXPLICIT_BARRIER`. Use the same glslang and SPIRV-Tools versions
+as for the visibility fixtures.
+
+```console
+glslang -V --target-env vulkan1.2 -g0 -Os -DEXPLICIT_BARRIER=1 -o visibility-producer-barrier.spv visibility-producer.comp
+spirv-val --target-env vulkan1.2 visibility-producer-barrier.spv
+glslang -V --target-env vulkan1.2 -g0 -Os -DEXPLICIT_BARRIER=1 -DQUEUE_FAMILY=1 -o visibility-producer-family-barrier.spv visibility-producer.comp
+spirv-val --target-env vulkan1.2 visibility-producer-family-barrier.spv
+glslang -V --target-env vulkan1.2 -g0 -Os -DEXPLICIT_BARRIER=1 -o visibility-consumer-barrier.spv visibility-consumer.comp
+spirv-val --target-env vulkan1.2 visibility-consumer-barrier.spv
+glslang -V --target-env vulkan1.2 -g0 -Os -DEXPLICIT_BARRIER=1 -DQUEUE_FAMILY=1 -o visibility-consumer-family-barrier.spv visibility-consumer.comp
+spirv-val --target-env vulkan1.2 visibility-consumer-family-barrier.spv
 ```

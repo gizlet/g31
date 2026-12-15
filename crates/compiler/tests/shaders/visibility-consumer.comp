@@ -1,0 +1,34 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+#ifdef QUEUE_FAMILY
+#define SCOPE gl_ScopeQueueFamily
+#else
+#define SCOPE gl_ScopeDevice
+#endif
+
+layout(local_size_x = 7) in;
+struct Record {
+    uint data;
+    uint flag;
+    uint observed;
+    uint seen;
+};
+layout(set = 0, binding = 0, std430) nonprivate buffer Shared {
+    Record records[];
+} buf;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+#ifdef EXPLICIT_BARRIER
+    uint old = atomicAdd(buf.records[x].flag, 0u, SCOPE,
+                         gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    memoryBarrier(SCOPE, gl_StorageSemanticsBuffer,
+                  gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+#else
+    uint old = atomicAdd(buf.records[x].flag, 0u, SCOPE, gl_StorageSemanticsBuffer,
+                         gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+#endif
+    buf.records[x].seen = old;
+    buf.records[x].observed = buf.records[x].data;
+}

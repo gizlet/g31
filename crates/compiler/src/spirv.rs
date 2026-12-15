@@ -1,4 +1,4 @@
-//! Vulkan compute frontend for logical GLSL450 SPIR-V 1.0–1.6.
+//! Vulkan compute frontend for Logical GLSL450 and Vulkan SPIR-V 1.0–1.6.
 //! One straight-line GLCompute entry stores either a single scalar or
 //! one 32-bit word per invocation at the exact global X index.
 //! Unknown features, extra entry points and side effects are rejected.
@@ -6,6 +6,7 @@
 use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, compile_indexed, reserve};
 use std::fmt;
 mod annotations;
+pub(crate) mod structured;
 use annotations::Offsets;
 
 pub(crate) const MAX_WORDS: usize = MAX_NODES * 8;
@@ -14,6 +15,48 @@ const UNIFORM: u32 = 2;
 const PUSH: u32 = 9;
 const STORAGE: u32 = 12;
 const FUNCTION: u32 = 7;
+
+/// Capability and extension prefix shared by ordinary compute and graphics
+/// programs. Scoped memory operations still require dedicated lowering.
+#[derive(Default)]
+pub(crate) struct LogicalModel {
+    shader: bool,
+    vulkan: bool,
+    device_scope: bool,
+    extension: bool,
+}
+
+impl LogicalModel {
+    pub(crate) fn declare(&mut self, op: u16, args: &[u32]) -> Option<()> {
+        match (op, args) {
+            (17, [capability]) if !self.extension => match capability {
+                1 => self.shader = true,
+                5345 => self.vulkan = true,
+                5346 => self.device_scope = true,
+                _ => return None,
+            },
+            (10, name) if string_prefix(name, "SPV_KHR_vulkan_memory_model") == Some(&[]) => {
+                self.extension = true;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub(crate) fn accepts(&self, version: u32, model: u32) -> bool {
+        // The KHR extension requires SPIR-V 1.3 and was incorporated
+        // into 1.5. VulkanMemoryModel and the Vulkan model imply each
+        // other. The ICD additionally checks the logical device features.
+        if !self.shader || self.extension && version < 0x10300 {
+            return false;
+        }
+        match model {
+            1 => !self.vulkan && !self.device_scope,
+            3 => self.vulkan && (version >= 0x10500 || self.extension),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrontendError {
@@ -274,6 +317,7 @@ impl GroupSize {
 
 struct Parser<'a> {
     ids: Vec<Id<'a>>,
+    model: LogicalModel,
     nodes: Vec<Expr>,
     phase: Phase,
     entry_id: u32,
@@ -321,13 +365,16 @@ impl<'a> Parser<'a> {
             Return,
         };
         match (self.phase, op, args) {
-            (Capability, 17, [1]) => self.phase = Imports,
-            (Imports, 11, [n, name @ ..])
+            (Capability, 17 | 10, _) => self.model.declare(op, args)?,
+            (Capability | Imports, 11, [n, name @ ..])
                 if string_prefix(name, "GLSL.std.450") == Some(&[][..]) =>
             {
+                self.phase = Imports;
                 define(&mut self.ids, *n, Import)?
             }
-            (Imports, 14, [0, 1]) => self.phase = Entry,
+            (Capability | Imports, 14, [0, model]) if self.model.accepts(self.version, *model) => {
+                self.phase = Entry
+            }
             (Entry, 15, [5, n, name @ ..]) => {
                 self.entry_id = *n;
                 self.interfaces = string_prefix(name, entry)?;
@@ -739,6 +786,7 @@ pub fn compile_spirv(
     );
     let mut parser = Parser {
         ids,
+        model: LogicalModel::default(),
         nodes: reserve(MAX_NODES).map_err(Lowering)?,
         phase: Phase::Capability,
         interfaces: &[],

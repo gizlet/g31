@@ -52,13 +52,6 @@ impl Effects {
 }
 
 impl Parser<'_> {
-    fn value(&self, id: u32, expected: u32) -> Option<Value> {
-        let Def::Value(ty, v) = self.def(id)? else {
-            return None;
-        };
-        (ty == expected).then_some(v)
-    }
-
     fn access(&self, op: Operation, base: u32, indices: &[u32], result: u32) -> Option<Place> {
         use Value::*;
         let member = self.integer(*indices.first()?, false)? as usize;
@@ -107,6 +100,13 @@ impl Parser<'_> {
         (self.pointer(result, class)? == element).then_some(place)
     }
 
+    fn aligned(&self, flags: u32) -> bool {
+        // Vulkan permits NonPrivatePointer on an aligned physical access.
+        // No implicit visibility, availability or volatile bits are handled
+        // by the address kernels. Their ordering is an API dependency.
+        flags == 0x2 || self.vulkan_memory && flags == 0x22
+    }
+
     fn load(
         &self,
         op: Operation,
@@ -121,11 +121,15 @@ impl Parser<'_> {
             (Def::Local(ptr, Some(v)), []) => (ptr, FUNCTION, v),
             (Def::Pointer(ptr, Place::GlobalX), []) => (ptr, INPUT, X),
             (Def::Pointer(ptr, Place::Push(v)), []) => (ptr, PUSH, v),
-            (Def::Pointer(ptr, Place::TableEntry(v)), [2, 8]) if op == Operation::Indirect => {
+            (Def::Pointer(ptr, Place::TableEntry(v)), [flags, 8])
+                if self.aligned(*flags) && op == Operation::Indirect =>
+            {
                 effects.table(v)?;
                 (ptr, PHYSICAL, v)
             }
-            (Def::Pointer(ptr, Place::Data(Src)), [2, 4]) if !effects.source => {
+            (Def::Pointer(ptr, Place::Data(Src)), [flags, 4])
+                if self.aligned(*flags) && !effects.source =>
+            {
                 effects.source = true;
                 (ptr, PHYSICAL, Loaded)
             }
@@ -144,16 +148,19 @@ impl Parser<'_> {
     ) -> Option<()> {
         match (self.def(p)?, memory) {
             (Def::Local(ptr, _), []) => {
-                let v = self.value(id, self.pointer(ptr, FUNCTION)?)?;
-                self.ids[p as usize].def = Def::Local(ptr, Some(v));
+                self.store_local(p, ptr, id)?;
             }
-            (Def::Pointer(ptr, Place::TableEntry(role)), [2, 8]) if op == Operation::Publish => {
+            (Def::Pointer(ptr, Place::TableEntry(role)), [flags, 8])
+                if self.aligned(*flags) && op == Operation::Publish =>
+            {
                 if self.value(id, self.pointer(ptr, PHYSICAL)?)? != role {
                     return None;
                 }
                 effects.table(role)?;
             }
-            (Def::Pointer(ptr, Place::Data(Value::Dst)), [2, 4]) if !effects.destination => {
+            (Def::Pointer(ptr, Place::Data(Value::Dst)), [flags, 4])
+                if self.aligned(*flags) && !effects.destination =>
+            {
                 if self.value(id, self.pointer(ptr, PHYSICAL)?)? != Value::Result {
                     return None;
                 }
@@ -167,15 +174,6 @@ impl Parser<'_> {
     pub(super) fn body(&mut self, op: Operation) -> Option<()> {
         use Value::*;
         let mut effects = Effects::default();
-        while self.peek()? == 59 {
-            let (_, [ptr, id, FUNCTION]) = self.next()? else {
-                return None;
-            };
-            if self.ty(self.pointer(*ptr, FUNCTION)?)? != Type::Uint {
-                return None;
-            }
-            self.define(*id, Def::Local(*ptr, None))?;
-        }
         loop {
             match self.next()? {
                 (65 | 66, [ptr, id, base, indices @ ..]) => {
@@ -212,9 +210,6 @@ impl Parser<'_> {
                 _ => return None,
             }
         }
-        let (56, []) = self.next()? else {
-            return None;
-        };
-        (self.at == self.code.len() && effects.complete(op)).then_some(())
+        effects.complete(op).then_some(())
     }
 }
