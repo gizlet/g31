@@ -18,6 +18,7 @@ enum { G31_COMPUTE = 2048 };
 enum { G31_FRAMEBUFFER = 4096 };
 enum { G31_SURFACE_DEPTH = 8192 };
 enum { G31_LEGACY_STATE = 16384, G31_DESKTOP_COMPAT = 0x10030a2 };
+enum { G31_BUFFER_TRANSFER = 32768 };
 struct g31_frame_api {
     bool (*associate)(void *context, void *device);
     bool (*bound)(bool read);
@@ -71,6 +72,15 @@ struct g31_api_v1 {
     const struct g31_gl_api *(*gl)(void);
     const struct g31_interop *(*interop)(void);
     const struct g31_compute *(*compute)(void);
+    /* BUFFER_TRANSFER appends to the original 144-byte prefix. Supply src
+     * for a byte copy, data for a staged update, or neither for a u32 fill.
+     * Unused fields must be zero. Fill/update use aligned 4-byte units,
+     * updates at most 65536 bytes. Copy ranges must not overlap.
+     * data is borrowed through return. NULL result means rejection.
+     * Use fence_status/fence_destroy on the accepted submission. */
+    void *(*transfer_buffer)(void *device, void *src, uint64_t src_offset,
+                             void *dst, uint64_t dst_offset, uint64_t bytes,
+                             uint32_t pattern, const uint8_t *data);
 };
 const struct g31_header *g31_get_api_v1(uint16_t major, uint16_t minor, uint32_t bytes, uint64_t features);
 #ifdef __cplusplus

@@ -28,7 +28,8 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
-            | g31_abi::LEGACY_STATE,
+            | g31_abi::LEGACY_STATE
+            | g31_abi::BUFFER_TRANSFER,
     ),
     open,
     close,
@@ -46,6 +47,7 @@ static TABLE: Api = Api {
     gl: gl::table,
     interop: interop::table,
     compute: compute::table,
+    transfer_buffer,
 };
 
 #[unsafe(no_mangle)]
@@ -157,6 +159,54 @@ unsafe extern "C" fn transfer(
     if r.is_ok() { 0 } else { -1 }
 }
 
+unsafe extern "C" fn transfer_buffer(
+    device: Handle,
+    src: Handle,
+    src_offset: u64,
+    dst: Handle,
+    dst_offset: u64,
+    bytes: u64,
+    pattern: u32,
+    data: *const u8,
+) -> Handle {
+    use g31_linux::BufferTransfer;
+    // SAFETY: the queue borrows live opaque tokens through submission.
+    let (Some(device), Some(dst)) = (unsafe { device.cast::<Device>().as_ref() }, unsafe {
+        dst.cast::<Buffer>().as_ref()
+    }) else {
+        return null_mut();
+    };
+    if bytes == 0
+        || dst_offset
+            .checked_add(bytes)
+            .is_none_or(|end| end > dst.size())
+    {
+        return null_mut();
+    }
+    let source = if !src.is_null() {
+        if !data.is_null() || pattern != 0 {
+            return null_mut();
+        }
+        // SAFETY: the same borrowing contract applies to a copy source.
+        BufferTransfer::Copy {
+            buffer: unsafe { &*src.cast::<Buffer>() },
+            offset: src_offset,
+        }
+    } else if src_offset != 0 || !(dst_offset | bytes).is_multiple_of(4) {
+        return null_mut();
+    } else if data.is_null() {
+        BufferTransfer::Fill(pattern)
+    } else {
+        if pattern != 0 || bytes > 65536 {
+            return null_mut();
+        }
+        // SAFETY: caller supplies bytes readable through return. The GPU
+        // receives a private staging BO instead of this client pointer.
+        BufferTransfer::Update(unsafe { std::slice::from_raw_parts(data, bytes as usize) })
+    };
+    fence::issue(|| device.transfer_buffer(source, dst, dst_offset, bytes, &[]))
+}
+
 /// Synchronous clear used by ordered front ends. The all-zero status is
 /// returned only after the fragment fence retires without upstream errors.
 unsafe extern "C" fn clear(
@@ -197,6 +247,26 @@ unsafe extern "C" fn clear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transfer_tail_keeps_the_original_prefix_and_rejects_null_tokens() {
+        let old = g31_get_api_v1(1, 0, 144, LINEAR | PRIME | g31_abi::COMPUTE);
+        assert!(!old.is_null());
+        // SAFETY: the static core provider covers its advertised size.
+        let api = unsafe { g31_abi::resolve(g31_get_api_v1, g31_abi::BUFFER_TRANSFER) }.unwrap();
+        assert!(std::ptr::eq(old, &api.header));
+        assert_eq!(api.header.bytes, 152);
+        // SAFETY: NULL opaque handles must be rejected before submission.
+        let data = [0u8; 4];
+        for update in [std::ptr::null(), data.as_ptr()] {
+            assert!(
+                unsafe {
+                    (api.transfer_buffer)(null_mut(), null_mut(), 0, null_mut(), 0, 4, 0, update)
+                }
+                .is_null()
+            );
+        }
+    }
+
     #[test]
     fn stable_address_and_failure_paths() {
         // SAFETY: statically owned table and documented error values.

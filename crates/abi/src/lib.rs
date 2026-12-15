@@ -21,6 +21,7 @@ pub const COMPUTE: u64 = 2048;
 pub const FRAMEBUFFER: u64 = 4096;
 pub const SURFACE_DEPTH: u64 = 8192;
 pub const LEGACY_STATE: u64 = 16384;
+pub const BUFFER_TRANSFER: u64 = 32768;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -81,6 +82,18 @@ pub struct Api {
     pub gl: extern "C" fn() -> *const GlApi,
     pub interop: extern "C" fn() -> *const interop::Interop,
     pub compute: extern "C" fn() -> *const Compute,
+    /// Asynchronous copy (src), update (data) or fill (neither). Returns
+    /// an ordinary core fence on acceptance, or null on failure.
+    pub transfer_buffer: unsafe extern "C" fn(
+        device: Handle,
+        src: Handle,
+        src_offset: u64,
+        dst: Handle,
+        dst_offset: u64,
+        bytes: u64,
+        pattern: u32,
+        data: *const u8,
+    ) -> Handle,
 }
 #[repr(C)]
 pub struct Compute {
@@ -208,7 +221,10 @@ mod tests {
     fn prefix_and_compatibility() {
         assert_eq!(size_of::<Header>(), 16);
         assert_eq!(std::mem::offset_of!(Api, open), 16);
-        assert_eq!(API_BYTES, 144);
+        assert_eq!(std::mem::offset_of!(Api, transfer), 72);
+        assert_eq!(std::mem::offset_of!(Api, compute), 136);
+        assert_eq!(std::mem::offset_of!(Api, transfer_buffer), 144);
+        assert_eq!(API_BYTES, 152);
         assert_eq!(size_of::<Compute>(), 56);
         assert_eq!(size_of::<interop::Interop>(), 88);
         assert_eq!(size_of::<interop::Plane>(), 24);
@@ -217,6 +233,13 @@ mod tests {
         assert_eq!(size_of::<FrameApi>(), 48);
         let h = Header::new(PRIME);
         assert!(h.supports(1, 0, 16, PRIME));
+        assert!(h.supports(1, 0, 144, PRIME));
+        assert!(!h.supports(1, 0, API_BYTES, BUFFER_TRANSFER));
+        let old = Header {
+            bytes: 144,
+            ..Header::new(!0)
+        };
+        assert!(!old.supports(1, 0, API_BYTES, BUFFER_TRANSFER));
         for args in [
             (0, 0, 16, 0),
             (1, 1, 16, 0),
