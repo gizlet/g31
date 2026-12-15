@@ -120,6 +120,11 @@ impl Device {
     pub fn id(&self) -> u64 {
         self.0.id
     }
+    /// Borrow the validated DRM file for device identity checks. Its lifetime
+    /// is bound to this device and no ownership is transferred.
+    pub fn render_fd(&self) -> BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.0.fd)
+    }
     pub fn info(&self) -> &DeviceInfo {
         &self.0.info
     }
