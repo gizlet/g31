@@ -15,6 +15,36 @@ use std::{
 
 const LIMIT: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "linux")]
+fn same_device(render: &Render, main: u64) -> Result<bool> {
+    use std::{fs::File, os::unix::fs::MetadataExt};
+    let interop = state::interop()?;
+    // SAFETY: this render device lives across the call. A successful
+    // export gives the caller an owned duplicate of the render file.
+    let raw = unsafe { (interop.render_fd)(render.handle) };
+    if raw < 0 {
+        return Err(BAD_ACCESS);
+    }
+    let file = unsafe { File::from_raw_fd(raw) };
+    let gpu = file.metadata().map_err(|_| BAD_ACCESS)?.rdev();
+    if gpu == main {
+        return Ok(true);
+    }
+    let identity = |number: u64| {
+        let path = format!(
+            "/sys/dev/char/{}:{}/device",
+            libc::major(number),
+            libc::minor(number)
+        );
+        std::fs::canonicalize(path).map_err(|_| BAD_MATCH)
+    };
+    Ok(identity(gpu)? == identity(main)?)
+}
+#[cfg(not(target_os = "linux"))]
+fn same_device(_: &Render, _: u64) -> Result<bool> {
+    Err(BAD_MATCH)
+}
+
 fn egl(error: Error) -> i32 {
     match error {
         Error::BadWindow | Error::AbiMismatch | Error::WrongDisplay | Error::Stale => {
@@ -67,6 +97,7 @@ pub(super) struct Chain {
     render: Arc<Render>,
     format: u32,
     explicit: bool,
+    main: Option<u64>,
     back: Option<Back>,
     submitted: Vec<(u64, Back)>,
 }
@@ -88,6 +119,14 @@ impl Chain {
         if !client.formats().contains(&(format, 0)) {
             return Err(BAD_MATCH);
         }
+        let main = client.main_device();
+        if let Some(device) = main
+            && !same_device(&render, device)?
+        {
+            // A main_device change requires renegotiation. Do not guess
+            // cross-GPU importability from a matching fourcc alone.
+            return Err(BAD_MATCH);
+        }
         let explicit = client.explicit_available();
         // SAFETY: this is only reached for EGL_PLATFORM_WAYLAND and the
         // explicit native window supplied to eglCreateWindowSurface.
@@ -100,6 +139,7 @@ impl Chain {
             render,
             format,
             explicit,
+            main,
             back: None,
             submitted: Vec::new(),
         })
@@ -188,6 +228,9 @@ impl Chain {
         let start = Instant::now();
         loop {
             let mut client = lock(&self.session);
+            if client.main_device() != self.main {
+                return Err(BAD_MATCH);
+            }
             if client.can_present(self.id).map_err(egl)? {
                 break;
             }

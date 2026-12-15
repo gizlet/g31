@@ -2,6 +2,7 @@
 //! Ownership of display, surface, configure/ack and KMS stays with the caller.
 use super::{
     Error, Geometry, Window,
+    feedback::Feedback,
     release::{Gate, status},
 };
 use std::{
@@ -24,6 +25,9 @@ use wayland_client::{
 use wayland_protocols::wp::{
     linux_dmabuf::zv1::client::{
         zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1 as Params},
+        zwp_linux_dmabuf_feedback_v1::{
+            self as feedback, ZwpLinuxDmabufFeedbackV1 as FeedbackProxy,
+        },
         zwp_linux_dmabuf_v1::{self as dmabuf, ZwpLinuxDmabufV1 as Dma},
     },
     linux_explicit_synchronization::zv1::client::{
@@ -67,6 +71,7 @@ impl Frame {
 }
 
 struct Bound {
+    feedback: Option<Feedback>,
     native: Window,
     owns_scale: bool,
     proxy: WlSurface,
@@ -108,6 +113,8 @@ impl Drop for Commit {
 
 #[derive(Default)]
 struct State {
+    feedback: Option<Feedback>,
+    invalid_feedback: bool,
     dma: Option<(u32, Dma)>,
     explicit: Option<(u32, Explicit)>,
     formats: Vec<(u32, u64)>,
@@ -165,8 +172,8 @@ impl Session {
             connection,
         };
         let start = Instant::now();
-        // First discover globals, then collect modifier announcements from
-        // the bindings made while dispatching the registry.
+        // Discover globals and collect modifier announcements / v4 feedback
+        // from the bindings made while dispatching the registry.
         for _ in 0..2 {
             let token = session.state.serial()?;
             session
@@ -181,11 +188,26 @@ impl Session {
                 session.pump(left.min(Duration::from_millis(20)))?;
             }
         }
+        if session.state.invalid_feedback
+            || session
+                .state
+                .feedback
+                .as_ref()
+                .is_some_and(|f| f.main.is_none())
+        {
+            return Err(Error::InvalidFeedback);
+        }
         Ok(session)
     }
 
     pub fn formats(&self) -> &[(u32, u64)] {
-        &self.state.formats
+        self.state
+            .feedback
+            .as_ref()
+            .map_or(self.state.formats.as_slice(), |f| f.formats.as_slice())
+    }
+    pub fn main_device(&self) -> Option<u64> {
+        self.state.feedback.as_ref()?.main
     }
 
     pub fn explicit_available(&self) -> bool {
@@ -199,7 +221,8 @@ impl Session {
             .find(|w| w.native.id() == id)
             .ok_or(Error::BadWindow)?;
         window.native.geometry()?;
-        Ok(window.pacing.is_none()
+        Ok(window.feedback.as_ref().is_none_or(|f| f.main.is_some())
+            && window.pacing.is_none()
             && !self
                 .state
                 .commits
@@ -288,7 +311,16 @@ impl Session {
             None
         };
         let id = native.id();
+        let feedback = self
+            .state
+            .dma
+            .as_ref()
+            .filter(|(_, dma)| dma.version() >= 4)
+            .map(|(_, dma)| {
+                Feedback::new(dma.get_surface_feedback(&proxy, &self.queue.handle(), id))
+            });
         self.state.windows.push(Bound {
+            feedback,
             native,
             owns_scale: scale != 1,
             proxy,
@@ -360,7 +392,20 @@ impl Session {
         if self.state.commits.iter().any(|j| j.identity == identity) {
             return Err(Error::WouldBlock);
         }
-        frame.validate(stat.len(), &self.state.formats)?;
+        if self.state.invalid_feedback {
+            return Err(Error::InvalidFeedback);
+        }
+        if let Some(feedback) = &window.feedback {
+            if feedback.main.is_none() {
+                return Err(Error::WouldBlock);
+            }
+            if feedback.main != self.main_device() {
+                return Err(Error::Stale);
+            }
+            frame.validate(stat.len(), &feedback.formats)?;
+        } else {
+            frame.validate(stat.len(), self.formats())?;
+        }
         self.state
             .commits
             .try_reserve(1)
@@ -425,6 +470,9 @@ impl Session {
             }
             Err(_) => return Err(Error::Disconnected),
         }
+        if self.state.invalid_feedback {
+            return Err(Error::InvalidFeedback);
+        }
         if self.state.failed {
             return Err(Error::OutOfMemory);
         }
@@ -466,6 +514,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.state.windows.clear();
         self.state.commits.clear();
+        self.state.feedback.take();
         if let Some((_, v)) = self.state.dma.take() {
             v.destroy()
         }
@@ -495,10 +544,14 @@ impl Dispatch<WlRegistry, ()> for State {
                 interface,
                 version,
             } => {
-                // Bind v3 for the explicit modifier stream. Do not infer
-                // linear storage from old format-only announcements.
+                // v4 carries per-device tranches. v3 has explicit modifier
+                // events. Neither path infers layout from format alone.
                 if interface == Dma::interface().name && version >= 3 && s.dma.is_none() {
-                    s.dma = Some((name, registry.bind(name, 3, q, ())));
+                    let dma: Dma = registry.bind(name, version.min(4), q, ());
+                    if version >= 4 {
+                        s.feedback = Some(Feedback::new(dma.get_default_feedback(q, 0usize)))
+                    }
+                    s.dma = Some((name, dma));
                 } else if interface == Explicit::interface().name && s.explicit.is_none() {
                     s.explicit = Some((name, registry.bind(name, version.min(2), q, ())));
                 }
@@ -507,6 +560,7 @@ impl Dispatch<WlRegistry, ()> for State {
                 if s.dma.as_ref().is_some_and(|(n, _)| *n == name)
                     && let Some((_, dma)) = s.dma.take()
                 {
+                    s.feedback.take();
                     dma.destroy();
                     s.formats.clear();
                 }
@@ -517,6 +571,31 @@ impl Dispatch<WlRegistry, ()> for State {
                 }
             }
             _ => (),
+        }
+    }
+}
+impl Dispatch<FeedbackProxy, usize> for State {
+    fn event(
+        s: &mut Self,
+        proxy: &FeedbackProxy,
+        event: feedback::Event,
+        window: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let feedback = if *window == 0 {
+            s.feedback.as_mut()
+        } else {
+            s.windows
+                .iter_mut()
+                .find(|w| w.native.id() == *window)
+                .and_then(|w| w.feedback.as_mut())
+        };
+        if let Some(f) = feedback
+            && &f.proxy == proxy
+            && f.receive(event).is_err()
+        {
+            s.invalid_feedback = true;
         }
     }
 }
