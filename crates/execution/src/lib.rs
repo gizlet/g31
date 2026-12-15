@@ -3,7 +3,9 @@
 
 mod buffer;
 mod chain;
+mod queue;
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
+pub use queue::{Device, Point, Poll, QueueStats, Submit, Ticket, Timeline};
 
 pub use chain::{Address, AddressSpace, Bo, Chain, CheckedChain, Mapping};
 
@@ -21,6 +23,12 @@ pub enum Error {
     OutOfMemory,
     BudgetExceeded,
     Busy,
+    DeviceLost,
+    Timeout,
+    Cancelled,
+    InvalidSync,
+    FenceFailed(i32),
+    FenceUnknown,
 }
 
 impl std::fmt::Display for Error {
