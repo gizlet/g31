@@ -97,6 +97,9 @@ impl StencilTest {
 pub struct RasterState {
     /// Window-space [x,y,width,height], with increasing y in storage order.
     pub viewport: Option<[i32; 4]>,
+    /// Negate the viewport Y scale for top-origin presentation surfaces.
+    /// Rectangle inputs and the viewport center remain in storage space.
+    pub flip_y: bool,
     pub scissor: Option<[i32; 4]>,
     pub depth_range: [f32; 2],
     pub blend: BlendMode,
@@ -111,6 +114,7 @@ impl Default for RasterState {
     fn default() -> Self {
         Self {
             viewport: None,
+            flip_y: false,
             scissor: None,
             depth_range: [0., 1.],
             blend: BlendMode::Replace,
@@ -164,7 +168,8 @@ impl RasterState {
                 hi |= ((max - 1) as u32) << (i * 16);
             }
             let scale = vp[i + 2] as f32 * 0.5;
-            word(b, VS_PUSH + i * 8, scale.to_bits());
+            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
+            word(b, VS_PUSH + i * 8, signed_scale.to_bits());
             word(b, VS_PUSH + i * 8 + 4, (vp[i] as f32 + scale).to_bits());
         }
         if culled {

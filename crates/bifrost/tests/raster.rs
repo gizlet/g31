@@ -136,3 +136,21 @@ fn fixed_function_blend_matches_factor_equations() {
         (1, 5, 2)
     );
 }
+
+#[test]
+fn onscreen_inversion_changes_only_y_scale() {
+    let opts = RasterState {
+        viewport: Some([7, 19, 120, 80]),
+        scissor: Some([13, 22, 75, 30]),
+        ..Default::default()
+    };
+    let a = state(opts);
+    let mut b = state(RasterState {
+        flip_y: true,
+        ..opts
+    });
+    assert_eq!(wd(&b, VS_PUSH + 8), (-40f32).to_bits());
+    assert_eq!(wd(&b, VS_PUSH + 12), 59f32.to_bits());
+    b[VS_PUSH + 11] ^= 0x80;
+    assert_eq!(a, b);
+}
