@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+g31-linux = { path = "../../crates/linux" }
+g31-blocks = { path = "../../crates/blocks" }
 libc.workspace = true
 anyhow = "1"
 serde_json.workspace = true

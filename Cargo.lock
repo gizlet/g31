@@ -139,6 +139,13 @@ name = "g31-bifrost"
 version = "0.1.0"
 
 [[package]]
+name = "g31-blocks"
+version = "0.1.0"
+dependencies = [
+ "g31-bifrost",
+]
+
+[[package]]
 name = "g31-compiler"
 version = "0.1.0"
 dependencies = [
@@ -150,6 +157,7 @@ name = "g31-core"
 version = "0.1.0"
 dependencies = [
  "g31-abi",
+ "g31-blocks",
  "g31-compiler",
  "g31-linux",
  "libc",
@@ -683,8 +691,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "g31-bifrost",
+ "g31-blocks",
  "g31-compiler",
  "g31-execution",
+ "g31-linux",
  "goblin",
  "libc",
  "roxmltree",

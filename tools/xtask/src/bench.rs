@@ -1,4 +1,5 @@
 //! Host microbenchmarks measure CPU work only. They never write board evidence.
+mod blocks;
 mod feedback;
 mod geometry;
 mod polygon;
@@ -220,6 +221,7 @@ pub fn host() -> Result<()> {
         "debug":cfg!(debug_assertions),"source_sha256":crate::package::source_id()?,
         "plan":file_hash("profiles/bench.toml")?,"uploads":rows,"compiler":compile_case()?,
         "advanced_blends":advanced_blends(128)?,"feedback":feedback::measure(128)?,
+        "blocks":blocks::measure(8)?,
         "polygon":polygon::measure(32)?,"geometry":geometry::measure(32)?,"tessellation":tessellation::measure(8)?});
     fs::create_dir_all("runs/host")?;
     let output = format!(
