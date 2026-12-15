@@ -11,6 +11,7 @@ pub mod blend;
 pub mod blit;
 mod compute;
 mod decode;
+pub mod dot;
 pub mod feedback;
 mod frame;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};

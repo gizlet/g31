@@ -3,7 +3,7 @@
 use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
-    isa::{self, ADD_NOP, FMA_NOP, clause, extended, full_ports},
+    isa::{self, record::Record},
     subgroup::SIZE,
 };
 
@@ -64,15 +64,7 @@ impl Operation {
     /// The same shader runs on every legal X dimension, including short
     /// workgroups. Only the launch descriptor supplies the two uniforms.
     pub fn code(self) -> Vec<u8> {
-        let mut b = Binary {
-            bytes: Vec::with_capacity(self.code_bytes()),
-            header: 0,
-        };
-        // r0 advances through this invocation's row. Job validation rules
-        // out any carry from the byte offset into u0.w1.
-        b.immediate(0, &[60], 0x317000 | 3 << 3 | 4 << 6, self.stride().ilog2());
-        b.add(0, &[0], 0xbc620, 0x80);
-        b.literal(14, 4);
+        let mut b = Record::new(self.stride(), self.code_bytes());
         b.fma(15, &[], 0x70196b, 0); // zero
         b.fma(1, &[], 0x70196c, 1); // lane_id.x
         b.fma(2, &[], 0x70196c, 0x81); // u1.w0
@@ -90,38 +82,11 @@ impl Operation {
                 }
             }
         }
-        b.bytes.extend([0; isa::PREFETCH_PADDING]);
-        debug_assert_eq!(b.bytes.len(), self.code_bytes());
-        b.bytes
+        b.finish()
     }
 }
 
-const NEXT: u128 = 3 << 11 | 1 << 16;
-struct Binary {
-    bytes: Vec<u8>,
-    header: usize,
-}
-
-impl Binary {
-    fn emit<const N: usize>(&mut self, bytes: [u8; N]) {
-        self.header = self.bytes.len();
-        self.bytes.extend(bytes);
-    }
-    fn fma(&mut self, dst: u8, src: &[u8], op: u32, fau: u8) {
-        let (p, s) = full_ports(dst, src, false).unwrap();
-        self.emit(clause(p | u128::from(fau), op | s, ADD_NOP, NEXT));
-    }
-    fn add(&mut self, dst: u8, src: &[u8], op: u32, fau: u8) {
-        let (p, s) = full_ports(dst, src, true).unwrap();
-        self.emit(clause(p | u128::from(fau), FMA_NOP, op | s, NEXT));
-    }
-    fn immediate(&mut self, dst: u8, src: &[u8], op: u32, value: u32) {
-        let (p, s) = full_ports(dst, src, false).unwrap();
-        self.emit(extended(p, op | s, ADD_NOP, NEXT, value.into()));
-    }
-    fn literal(&mut self, dst: u8, value: u32) {
-        self.immediate(dst, &[], 0x70196c, value);
-    }
+impl Record {
     fn payload(&mut self, xor: u32) {
         // LSHIFT_XOR.i32 r4, r60, literal, #0.
         self.immediate(4, &[60], 0x325000 | 4 << 3 | 3 << 6, xor);
@@ -132,28 +97,9 @@ impl Binary {
         self.add(5, &[4, source], 0x3f0c0, 0);
         self.store(5, last);
     }
-    fn shift(&mut self, dst: u8, x: u8, n: u8, op: u32, immediate: u32) {
-        let (p, s) = full_ports(dst, &[x, n], false).unwrap();
-        // Shift x by the low byte of n. The second operand is EC0.lo.
-        let instr = op | (s & 7) | 4 << 3 | (s >> 3) << 6;
-        self.emit(extended(p, instr, ADD_NOP, NEXT, immediate.into()));
-    }
     fn ctz(&mut self, dst: u8, x: u8) {
         self.fma(dst, &[x], 0x701fc0, 0); // BITREV.i32
         self.fma(dst, &[dst], 0x701fd0, 0); // CLZ.u32
-    }
-    fn store(&mut self, stage: u8, last: bool) {
-        // Announce STORE in the preceding header, skipping its EC0 if any.
-        self.bytes[self.header + 15] |= 6 << 3;
-        let mut header = (6 << 35) | (u128::from(stage) << 18);
-        if !last {
-            // Wait on slot zero and protect staged data before reuse.
-            header |= NEXT | 1 << 17 | 1 << 24;
-        }
-        self.emit(clause(32 << 25 | 0x80, FMA_NOP, 0x62c68, header));
-        if !last {
-            self.add(0, &[0, 14], 0xbc600, 0);
-        }
     }
     fn ballot(&mut self, xor: u32) {
         // r3 = WMASK.subgroup4(((u1.w1 >> lane) & 1) != 0), fill 0.

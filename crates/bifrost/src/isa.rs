@@ -6,6 +6,7 @@
 //! compiler or generated packer is linked or called here.
 use crate::Error;
 pub mod blend;
+pub(crate) mod record;
 
 /// Internal scalar compute convention: u0 holds the output VA, with
 /// incoming 32-bit words starting at the low half of u1.
