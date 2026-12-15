@@ -71,10 +71,38 @@ jobs:
       # PR checks still follow a specific authorized head.
       cancel-in-progress: ${{ needs.start.outputs.number != '' }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - id: checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        continue-on-error: ${{ github.event_name == 'push' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' }}
         with:
           ref: ${{ needs.start.outputs.head_sha || github.sha }}
           persist-credentials: false
+      - &push_archive
+        id: recovery
+        name: Recover a failed public push checkout from the exact GitHub tree
+        if: steps.checkout.outcome == 'failure' && steps.checkout.conclusion == 'success'
+        env:
+          PUSH_TREE: ${{ github.event.head_commit.tree_id }}
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # Never overlay any files left behind by a partial checkout.
+          test -n "$PUSH_TREE"
+          leftover=$(find . -mindepth 1 -maxdepth 1 ! -name .git -print -quit)
+          test -z "$leftover"
+          stage=$(mktemp -d "$RUNNER_TEMP/g31-source.XXXXXXXX")
+          curl --fail --silent --show-error --connect-timeout 20 --max-time 150 \
+            --retry 3 --retry-all-errors --proto '=https' -o "$stage/source.gz" \
+            "https://codeload.github.com/gizlet/g31/tar.gz/$GITHUB_SHA"
+          gzip -dc "$stage/source.gz" > "$stage/source.tar"
+          test "$(git get-tar-commit-id < "$stage/source.tar")" = "$GITHUB_SHA"
+          if [ -e .git ] || [ -L .git ]; then mv .git "$stage/partial-git"; fi
+          tar --no-same-owner --strip-components=1 -xf "$stage/source.tar"
+          git init --bare --quiet "$stage/verify.git"
+          export GIT_DIR="$stage/verify.git" GIT_WORK_TREE="$PWD"
+          git add --force -- .
+          test "$(git write-tree)" = "$PUSH_TREE"
+          echo "::notice::Verified public source archive for $GITHUB_SHA"
       - &prerequisites
         name: Check host and install build prerequisites
         run: |
@@ -136,8 +164,18 @@ jobs:
         run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity
+        env:
+          REVISION: ${{ needs.start.outputs.head_sha || github.sha }}
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          RECOVERY: ${{ steps.recovery.outcome }}
         run: |
-          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ "$CHECKOUT" = success ]; then
+            test "$(git rev-parse HEAD)" = "$REVISION"
+          else
+            test "$RECOVERY" = success
+            test "$REVISION" = "$GITHUB_SHA"
+          fi
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
           echo "digest=$(sha256sum dist/SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           sha256sum dist/graphics.json dist/*.tar >> "$GITHUB_STEP_SUMMARY"
 
@@ -154,10 +192,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - id: checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        continue-on-error: ${{ github.event_name == 'push' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' && needs.package.outputs.revision == github.sha }}
         with:
           ref: ${{ needs.package.outputs.revision }}
           persist-credentials: false
+      - *push_archive
       - *prerequisites
       - *rust
       - run: cargo fetch --locked
