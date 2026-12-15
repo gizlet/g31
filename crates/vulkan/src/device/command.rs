@@ -8,7 +8,7 @@ use super::{
 mod binding_tests;
 
 pub(super) struct Commands {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     synchronization2: bool,
     allocator: Allocator,
     pool: Mutex<queue::Pool>,
@@ -391,6 +391,7 @@ impl Bindings {
     fn capture_compute(
         &self,
         groups_x: u32,
+        maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result<Recorded> {
         if self.scope.is_some() {
@@ -401,8 +402,8 @@ impl Bindings {
             return Err(UNSUPPORTED);
         }
         let required = (1u64 << (kernel.bytes / 4)) - 1;
-        if self.written & required != required
-            || kernel.bytes != 0 && self.push_size != kernel.layout.push
+        if !maintenance4 && self.written & required != required
+            || self.written & required != 0 && self.push_size != kernel.layout.push
         {
             return Err(INVALID);
         }
@@ -439,7 +440,7 @@ unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u3
                 return Ok(());
             }
             stream
-                .dispatch(state.capture_compute(x, None)?)
+                .dispatch(state.capture_compute(x, cmd.get()?.device.get()?.maintenance4, None)?)
                 .map_err(error)
         })
     }
@@ -464,7 +465,11 @@ unsafe extern "system" fn dispatch_indirect(
             let start = binding.offset.checked_add(offset).ok_or(INVALID)?;
             let indirect = (Arc::downgrade(binding), start);
             stream
-                .dispatch(state.capture_compute(0, Some(indirect))?)
+                .dispatch(state.capture_compute(
+                    0,
+                    cmd.get()?.device.get()?.maintenance4,
+                    Some(indirect),
+                )?)
                 .map_err(error)
         })
     }

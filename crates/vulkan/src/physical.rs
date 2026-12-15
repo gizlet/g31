@@ -12,7 +12,9 @@ use std::{ffi::c_char, ptr};
 pub(super) struct Physical {
     dispatch: std::cell::UnsafeCell<usize>,
     pub render: Arc<Render>,
-    gpu_id: u32,
+    pub(super) gpu_id: u32,
+    pub(super) revision: u32,
+    pub(super) application: [u8; 32],
     heap_size: u64,
     pub(crate) wsi: bool,
     pub(crate) displays: crate::wsi::display::Displays,
@@ -47,6 +49,8 @@ pub(super) fn discover() -> Option<Physical> {
             dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
             render,
             gpu_id: 0,
+            revision: 0,
+            application: [0; 32],
             heap_size: 1 << 20,
             wsi: false,
             displays: Default::default(),
@@ -60,6 +64,8 @@ pub(super) fn discover() -> Option<Physical> {
             dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
             render,
             gpu_id: 0,
+            revision: 0,
+            application: [0; 32],
             heap_size: 4096,
         });
     }
@@ -107,7 +113,11 @@ pub(super) fn diagnostic() -> Option<Physical> {
     if heap_size == 0 {
         return None;
     }
+    let revision =
+        unsafe { (crate::device::graphics::table(&render)?.gpu_revision)(render.device) };
     Some(Physical {
+        revision,
+        application: [0; 32],
         wsi: false,
         displays: Default::default(),
         dispatch: std::cell::UnsafeCell::new(LOADER_MAGIC),
@@ -215,6 +225,7 @@ unsafe extern "system" fn properties(
     out.api_version = 0;
     out.vendor_id = 0x13b5;
     out.device_id = device.gpu_id;
+    out.pipeline_cache_uuid = super::device::cache::uuid(device.gpu_id, device.revision);
     out.device_type = vk::PhysicalDeviceType::INTEGRATED_GPU;
     for (slot, b) in out
         .device_name

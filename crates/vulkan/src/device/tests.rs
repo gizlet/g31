@@ -6,6 +6,12 @@ mod draw;
 mod image_board;
 #[cfg(target_os = "linux")]
 mod indexed;
+#[cfg(target_os = "linux")]
+mod objects;
+#[cfg(target_os = "linux")]
+mod promotion;
+#[cfg(target_os = "linux")]
+mod requirements;
 mod transfer_board;
 
 thread_local! {

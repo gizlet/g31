@@ -7,7 +7,9 @@ _Static_assert(offsetof(struct g31_api_v1,graphics) == 152, "graphics extension"
 _Static_assert(offsetof(struct g31_graphics,submit4)==24,"graphics prefix");
 _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
-_Static_assert(sizeof(struct g31_graphics)==72,"graphics callbacks");
+_Static_assert(sizeof(struct g31_graphics)==80,"graphics callbacks");
+_Static_assert(offsetof(struct g31_graphics,gpu_revision)==72,"graphics revision tail");
+_Static_assert(G31_GRAPHICS_REVISION==(1u<<24),"graphics revision bit");
 _Static_assert(offsetof(struct g31_graphics,sampled_binding)==48,"sample reflection");
 _Static_assert(offsetof(struct g31_graphics,submit_sampled)==56,"sample submission");
 _Static_assert(offsetof(struct g31_graphics,blit_sampled)==64,"blit submission");
@@ -830,7 +832,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -842,7 +844,8 @@ int main(void) {
         || graphics->resolve_region4(NULL,NULL,NULL,NULL)
         || graphics->sampled_binding(NULL,NULL,NULL) != -1
         || graphics->submit_sampled(NULL,NULL,NULL,NULL)
-        || graphics->blit_sampled(NULL,NULL,NULL,NULL)) return 13;
+        || graphics->blit_sampled(NULL,NULL,NULL,NULL)
+        || !graphics->gpu_revision || graphics->gpu_revision(NULL) != 0) return 13;
     graphics->destroy(NULL);
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;

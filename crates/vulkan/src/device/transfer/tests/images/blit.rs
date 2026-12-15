@@ -100,7 +100,7 @@ pub(in super::super) extern "C" fn table() -> *const Graphics {
     // The compiler uses actual program handles only. Every operation that
     // accepts device or memory handles is intercepted above.
     let Some(original) = (unsafe {
-        g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_SAMPLED)
+        g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES)
             .and_then(|api| (api.graphics)().as_ref())
     }) else {
         return ptr::null();
@@ -115,6 +115,7 @@ pub(in super::super) extern "C" fn table() -> *const Graphics {
         resolve4: resolve,
         resolve_region4: region,
         blit_sampled: blit,
+        gpu_revision: crate::device::graphics::fixture_gpu_revision,
     })
 }
 

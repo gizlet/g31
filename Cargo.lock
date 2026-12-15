@@ -228,6 +228,7 @@ dependencies = [
  "g31-core",
  "g31-execution",
  "libc",
+ "sha2",
  "wayland-client",
  "wayland-protocols",
  "wayland-sys",

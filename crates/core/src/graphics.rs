@@ -19,9 +19,19 @@ static TABLE: Graphics = Graphics {
     sampled_binding: sampling::sampled_binding,
     submit_sampled: sampling::submit_sampled,
     blit_sampled: sampling::blit_sampled,
+    gpu_revision,
 };
 pub extern "C" fn table() -> *const Graphics {
     &TABLE
+}
+
+unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {
+    if device.is_null() || !device.cast::<Device>().is_aligned() {
+        return 0;
+    }
+    // SAFETY: callers retain the opened device through this query. Its
+    // immutable DeviceInfo was read once during positive identification.
+    unsafe { (&*device.cast::<Device>()).info().gpu_revision }
 }
 
 unsafe extern "C" fn compile(
@@ -343,19 +353,14 @@ mod tests {
         // SAFETY: use only the core's real static table. The two vectors
         // supply complete modules and all entry strings are NUL terminated.
         unsafe {
-            let api = g31_abi::resolve(
-                crate::g31_get_api_v1,
-                g31_abi::GRAPHICS
-                    | g31_abi::GRAPHICS_MSAA4
-                    | g31_abi::GRAPHICS_RESOLVE_REGIONS
-                    | g31_abi::GRAPHICS_SAMPLED,
-            )
-            .unwrap();
+            let api =
+                g31_abi::resolve(crate::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES).unwrap();
             assert!(ptr::eq(
                 &api.header,
                 crate::g31_get_api_v1(1, 0, 152, g31_abi::BUFFER_TRANSFER)
             ));
             let g = (api.graphics)().as_ref().unwrap();
+            assert_eq!((g.gpu_revision)(null_mut()), 0);
             let build = |name: &CStr, entry: &CStr| {
                 (g.compile)(
                     vs.as_ptr(),

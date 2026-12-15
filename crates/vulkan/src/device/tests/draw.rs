@@ -73,12 +73,36 @@ unsafe fn load_pipeline(
     coverage: Option<(u32, bool)>,
     inspect: impl FnOnce(&vk::GraphicsPipelineCreateInfo<'_>),
 ) -> (vk::PipelineLayout, vk::Pipeline) {
+    unsafe {
+        build_pipeline(
+            d,
+            pass,
+            format,
+            coverage,
+            include_bytes!("../../../../compiler/tests/shaders/vulkan.frag.spv"),
+            |pipe| {
+                inspect(pipe);
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[*pipe], None)
+                    .unwrap()[0]
+            },
+        )
+    }
+}
+
+unsafe fn build_pipeline(
+    d: &ash::Device,
+    pass: vk::RenderPass,
+    format: vk::Format,
+    coverage: Option<(u32, bool)>,
+    fragment: &[u8],
+    create: impl FnOnce(&vk::GraphicsPipelineCreateInfo<'_>) -> vk::Pipeline,
+) -> (vk::PipelineLayout, vk::Pipeline) {
     // SAFETY: all host descriptor arrays and SPIR-V words stay live through
     // their creation call. The shader module handles are then released.
     unsafe {
         let modules = [
             include_bytes!("../../../../compiler/tests/shaders/vulkan.vert.spv").as_slice(),
-            include_bytes!("../../../../compiler/tests/shaders/vulkan.frag.spv").as_slice(),
+            fragment,
         ]
         .map(|src| {
             let code: Vec<_> = src
@@ -150,10 +174,7 @@ unsafe fn load_pipeline(
         if pass == vk::RenderPass::null() {
             pipe = pipe.push_next(&mut color).dynamic_state(&dynamic);
         }
-        inspect(&pipe);
-        let p = d
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipe], None)
-            .unwrap()[0];
+        let p = create(&pipe);
         for module in modules {
             d.destroy_shader_module(module, None)
         }
@@ -168,12 +189,7 @@ fn graphics_creation_rejects_incompatible_states_without_leaking_partial_handles
     unsafe {
         let api = g31_abi::resolve(
             g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS
-                | g31_abi::GRAPHICS_MSAA4
-                | g31_abi::GRAPHICS_RESOLVE_REGIONS
-                | g31_abi::GRAPHICS_SAMPLED
-                | g31_abi::COMPUTE
-                | g31_abi::COMPUTE_1D,
+            g31_abi::GRAPHICS_TABLE_FEATURES | g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
         )
         .unwrap();
         let render = Arc::new(queue::Render {
@@ -315,6 +331,17 @@ unsafe fn vertex_buffer(d: &ash::Device, coherent: u32) -> (vk::Buffer, vk::Devi
 
 #[cfg(target_os = "linux")]
 pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent: u32) {
+    draw_case(d, dynamic, readback, coherent, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn draw_case(
+    d: &ash::Device,
+    dynamic: bool,
+    readback: bool,
+    coherent: u32,
+    promoted: bool,
+) {
     let format = if dynamic {
         vk::Format::B8G8R8A8_UNORM
     } else {
@@ -404,7 +431,28 @@ pub(super) fn exercise(d: &ash::Device, dynamic: bool, readback: bool, coherent:
                 )
                 .unwrap();
         }
-        let (layout, pipeline) = load_pipeline(d, pass, format, None, |_| {});
+        // The vertex shader supplies vec4. The alternate fragment consumes
+        // xyz and restores the original opaque alpha. Its pixels must match
+        // the ordinary gradient, including all untouched background bytes.
+        let (layout, pipeline) = if promoted {
+            build_pipeline(
+                d,
+                pass,
+                format,
+                None,
+                include_bytes!("../../../../compiler/tests/shaders/vulkan-vec3.frag.spv"),
+                |pipe| {
+                    super::promotion::round_trip(d, !readback, |cache, flags, report| {
+                        let mut out = vk::PipelineCreationFeedbackCreateInfo::default()
+                            .pipeline_creation_feedback(report);
+                        let info = pipe.flags(flags).push_next(&mut out);
+                        d.create_graphics_pipelines(cache, &[info], None)
+                    })
+                },
+            )
+        } else {
+            load_pipeline(d, pass, format, None, |_| {})
+        };
         let (vertices, mem) = vertex_buffer(d, coherent);
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .unwrap();

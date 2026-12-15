@@ -1,65 +1,79 @@
 //! Validate the complete supported state before passing a pair of SPIR-V
 //! modules across the driver ABI. Pipeline creation owns no input pointers.
 use super::*;
+use pipeline::creation::{self, Description, Request};
 use vk::StructureType as Ty;
 
+#[cfg(test)]
+mod tests;
+
 unsafe fn target(
-    d: vk::Device,
+    request: &Request<'_>,
     info: &vk::GraphicsPipelineCreateInfo<'_>,
 ) -> Result<(vk::Format, bool)> {
     let dynamic = info.render_pass == vk::RenderPass::null();
     if !dynamic {
-        if info.subpass != 0 || !info.p_next.is_null() {
+        if info.subpass != 0 || request.rendering.is_some() {
             return Err(UNSUPPORTED);
         }
         return Ok((
-            unsafe { rendering::pass_format(d, info.render_pass)? },
+            unsafe { rendering::pass_format(request.device, info.render_pass)? },
             false,
         ));
     }
-    if !unsafe { d.get()? }.dynamic_rendering {
+    if !request.logical.dynamic_rendering {
         return Err(UNSUPPORTED);
     }
-    let mut color = None;
-    unsafe {
-        chain(info.p_next, |kind, p| {
-            if kind != Ty::PIPELINE_RENDERING_CREATE_INFO || color.is_some() {
-                return Err(UNSUPPORTED);
-            }
-            let r = &*p.cast::<vk::PipelineRenderingCreateInfo>();
-            if r.view_mask != 0
-                || r.color_attachment_count != 1
-                || r.depth_attachment_format != vk::Format::UNDEFINED
-                || r.stencil_attachment_format != vk::Format::UNDEFINED
-            {
-                return Err(UNSUPPORTED);
-            }
-            let f = items(r.p_color_attachment_formats, 1)?[0];
-            if !image::formats(f)
-                .linear_tiling_features
-                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-            {
-                return Err(UNSUPPORTED);
-            }
-            color = Some(f);
-            Ok(())
-        })?
+    let r = request.rendering.as_ref().ok_or(INVALID)?;
+    if r.view_mask != 0
+        || r.color_attachment_count != 1
+        || r.depth_attachment_format != vk::Format::UNDEFINED
+        || r.stencil_attachment_format != vk::Format::UNDEFINED
+    {
+        return Err(UNSUPPORTED);
     }
-    Ok((color.ok_or(INVALID)?, true))
+    let f = unsafe { items(r.p_color_attachment_formats, 1)? }[0];
+    if !image::formats(f)
+        .linear_tiling_features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+    {
+        return Err(UNSUPPORTED);
+    }
+    Ok((f, true))
+}
+
+impl Description for vk::GraphicsPipelineCreateInfo<'_> {
+    const STAGES: u32 = 2;
+    fn parameters(&self) -> (vk::PipelineCreateFlags, *const c_void) {
+        (self.flags, self.p_next)
+    }
+    unsafe fn build(&self, request: &mut Request<'_>) -> Result<pipeline::Pipeline> {
+        unsafe { compile(self, request) }
+    }
 }
 
 unsafe fn compile(
-    device: vk::Device,
-    abi: &'static Graphics,
     info: &vk::GraphicsPipelineCreateInfo<'_>,
-) -> Result<Arc<Pipeline>> {
+    request: &mut Request<'_>,
+) -> Result<pipeline::Pipeline> {
+    let device = request.device;
+    let abi = table(
+        request
+            .logical
+            .queue
+            .backend
+            .render
+            .as_ref()
+            .ok_or(UNSUPPORTED)?,
+    )
+    .ok_or(UNSUPPORTED)?;
     if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO {
         return Err(INVALID);
     }
-    if !info.flags.is_empty() || info.stage_count != 2 {
+    if info.stage_count != 2 {
         return Err(UNSUPPORTED);
     }
-    let (format, dynamic) = unsafe { target(device, info)? };
+    let (format, dynamic) = unsafe { target(request, info)? };
     let layout = unsafe { info.layout.get()? };
     if layout.device != device {
         return Err(INVALID);
@@ -208,12 +222,10 @@ unsafe fn compile(
         let [Some((v, vs)), Some((f, fs))] = stages else {
             return Err(INVALID);
         };
-        let raw = (abi.compile)(v.as_ptr(), v.len(), vs, f.as_ptr(), f.len(), fs);
-        if raw.is_null() {
-            return Err(UNSUPPORTED);
-        }
+        let key = cache::Key::graphics(v, CStr::from_ptr(vs), f, CStr::from_ptr(fs))?;
+        let program = request.executable(key)?;
         let (mut set, mut binding) = (0u32, 0u32);
-        let sampled = match (abi.sampled_binding)(raw, &mut set, &mut binding) {
+        let sampled = match (abi.sampled_binding)(program.raw, &mut set, &mut binding) {
             0 => None,
             1 if layout
                 .sets
@@ -222,15 +234,11 @@ unsafe fn compile(
             {
                 Some(set as usize)
             }
-            _ => {
-                (abi.destroy)(raw);
-                return Err(INVALID);
-            }
+            _ => return Err(INVALID),
         };
-        Ok(Arc::new(Pipeline {
+        Ok(pipeline::Pipeline::Graphics(Arc::new(Pipeline {
             device,
-            abi,
-            raw,
+            program,
             layout: layout.clone(),
             sampled,
             format,
@@ -242,7 +250,7 @@ unsafe fn compile(
             offset: a.offset,
             viewport,
             scissor,
-        }))
+        })))
     }
 }
 
@@ -254,25 +262,5 @@ pub(super) unsafe extern "system" fn create_graphics(
     alloc: Alloc<'_>,
     out: *mut vk::Pipeline,
 ) -> vk::Result {
-    status(|| unsafe {
-        if out.is_null() || !out.is_aligned() || count == 0 {
-            return Err(INVALID);
-        }
-        ptr::write_bytes(out, 0, count as usize);
-        if cache != vk::PipelineCache::null() {
-            return Err(UNSUPPORTED);
-        }
-        let d = device.get()?;
-        d.queue.check_live()?;
-        let api = table(d.queue.backend.render.as_ref().ok_or(UNSUPPORTED)?).ok_or(UNSUPPORTED)?;
-        let mut error = None;
-        for (i, info) in items(infos, count)?.iter().enumerate() {
-            let result = compile(device, api, info)
-                .and_then(|p| create(out.add(i), alloc, pipeline::Pipeline::Graphics(p)));
-            if let Err(e) = result {
-                error = Some(e);
-            }
-        }
-        error.map_or(Ok(()), Err)
-    })
+    unsafe { creation::batch(device, cache, count, infos, alloc, out) }
 }

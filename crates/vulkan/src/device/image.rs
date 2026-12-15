@@ -119,7 +119,7 @@ impl Binding {
 pub(super) struct Image {
     samples: vk::SampleCountFlags,
     tiling: vk::ImageTiling,
-    device: vk::Device,
+    pub(super) device: vk::Device,
     format: F,
     usage: Usage,
     initial: Layout,
@@ -186,7 +186,7 @@ impl Image {
         Ok(binding)
     }
 
-    fn requirements(&self) -> vk::MemoryRequirements {
+    pub(super) fn requirements(&self) -> vk::MemoryRequirements {
         vk::MemoryRequirements {
             size: self.bytes,
             alignment: ALIGNMENT,
@@ -229,18 +229,13 @@ impl Image {
     }
 }
 
-unsafe extern "system" fn create_image(
-    device: vk::Device,
-    info: *const vk::ImageCreateInfo<'_>,
-    alloc: Alloc<'_>,
-    out: *mut vk::Image,
-) -> vk::Result {
-    status(|| unsafe {
-        if out.is_null() || !out.is_aligned() {
-            return Err(INVALID);
-        }
-        out.write(vk::Image::null());
-        let info = &items(info, 1)?[0];
+impl Image {
+    /// Derive one immutable layout for both vkCreateImage and the
+    /// maintenance4 pre-creation queries. Mip state is allocated at bind.
+    pub(super) unsafe fn describe(
+        device: vk::Device,
+        info: &vk::ImageCreateInfo<'_>,
+    ) -> Result<Self> {
         if info.s_type != vk::StructureType::IMAGE_CREATE_INFO {
             return Err(INVALID);
         }
@@ -260,7 +255,7 @@ unsafe extern "system" fn create_image(
         {
             return Err(UNSUPPORTED);
         }
-        let d = device.get()?;
+        let d = unsafe { device.get()? };
         if !d.sampled
             && (!FORMATS.contains(&info.format)
                 || info.usage.contains(Usage::SAMPLED)
@@ -321,23 +316,35 @@ unsafe extern "system" fn create_image(
         if bytes > limits.max_resource_size {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
-        create(
-            out,
-            alloc,
-            Image {
-                samples: info.samples,
-                tiling: info.tiling,
-                device,
-                format: info.format,
-                usage: info.usage,
-                initial: info.initial_layout,
-                size: [width, height],
-                stride: base.stride,
-                mip_levels: info.mip_levels,
-                bytes,
-                bound: OnceLock::new(),
-            },
-        )
+        Ok(Self {
+            samples: info.samples,
+            tiling: info.tiling,
+            device,
+            format: info.format,
+            usage: info.usage,
+            initial: info.initial_layout,
+            size: [width, height],
+            stride: base.stride,
+            mip_levels: info.mip_levels,
+            bytes,
+            bound: OnceLock::new(),
+        })
+    }
+}
+
+unsafe extern "system" fn create_image(
+    device: vk::Device,
+    info: *const vk::ImageCreateInfo<'_>,
+    alloc: Alloc<'_>,
+    out: *mut vk::Image,
+) -> vk::Result {
+    status(|| unsafe {
+        if out.is_null() || !out.is_aligned() {
+            return Err(INVALID);
+        }
+        out.write(vk::Image::null());
+        let object = Image::describe(device, &items(info, 1)?[0])?;
+        create(out, alloc, object)
     })
 }
 
@@ -412,13 +419,10 @@ unsafe extern "system" fn requirements2(
     out: *mut vk::MemoryRequirements2<'_>,
 ) {
     unsafe {
-        if !info.is_aligned() || !out.is_aligned() {
-            return;
-        }
-        if let (Some(info), Some(out)) = (info.as_ref(), out.as_mut())
+        if info.is_aligned()
+            && let Some(info) = info.as_ref()
             && info.s_type == vk::StructureType::IMAGE_MEMORY_REQUIREMENTS_INFO_2
             && info.p_next.is_null()
-            && out.s_type == vk::StructureType::MEMORY_REQUIREMENTS_2
             && let Ok(image) = info.image.get()
             && image.device == device
         {

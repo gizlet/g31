@@ -14,7 +14,7 @@ thread_local! {
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
-type Dispatch = (u64, u32, u64, [u8; 8]);
+type Dispatch = (u64, u32, u64, [u8; 8], u32);
 static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod graphics;
@@ -72,12 +72,16 @@ unsafe extern "C" fn submit_1d(
     let mut indexed = 0;
     // SAFETY: pipeline owners keep a real compiled token and push snapshot.
     if !unsafe { ((*((core().compute)())).grid)(kernel, &mut local, &mut indexed) }
-        || (local, indexed) != (7, 1)
+        || !(1..=64).contains(&local)
+        || indexed != 1
     {
         return ptr::null_mut();
     }
     let push = unsafe { input.cast::<[u8; 8]>().read_unaligned() };
-    INDEXED.lock().unwrap().push((offset, groups, range, push));
+    INDEXED
+        .lock()
+        .unwrap()
+        .push((offset, groups, range, push, local));
     LIVE.fetch_add(1, Ordering::SeqCst);
     Box::into_raw(Box::new(false)).cast()
 }
@@ -292,6 +296,9 @@ fn loader_vk04_submit() {
         assert_eq!(f12.timeline_semaphore, 1);
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
         assert_eq!(f12.buffer_device_address, 0);
+        assert_eq!(f13.private_data, 1);
+        assert_eq!(f13.maintenance4, 1);
+        assert_eq!(f13.pipeline_creation_cache_control, 1);
         assert_eq!(f13.synchronization2, 1);
         assert_eq!(f13.dynamic_rendering, 1);
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
@@ -479,7 +486,8 @@ fn loader_vk04_submit() {
             )(physical, &bad_info, &mut out),
             vk::Result::ERROR_FORMAT_NOT_SUPPORTED
         );
-        let mut unsupported = vk::PhysicalDeviceVulkan13Features::default().maintenance4(true);
+        let mut unsupported =
+            vk::PhysicalDeviceVulkan13Features::default().robust_image_access(true);
         let mut bad = vk::Device::null();
         let request = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
@@ -492,6 +500,43 @@ fn loader_vk04_submit() {
             .enabled_features(&bc);
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
+        assert_eq!(props.pipeline_cache_uuid, cache::uuid(0, 0));
+        let mut feature = promotion::flags();
+        let mut hint =
+            vk::DevicePrivateDataCreateInfo::default().private_data_slot_request_count(2);
+        let promoted = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut feature)
+            .push_next(&mut hint);
+        let mut logical = vk::Device::null();
+        assert_eq!(
+            open(physical, &promoted, ptr::null(), &mut logical),
+            vk::Result::SUCCESS
+        );
+        let device = ash::Device::load_with(
+            |n| gpa(logical, n.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+            logical,
+        );
+        promotion::exercise(&device, 1, 4, true);
+        graphics::promoted();
+        let got = std::mem::take(&mut *INDEXED.lock().unwrap());
+        let values = promotion::PARAMS
+            .map(u32::to_ne_bytes)
+            .as_flattened()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            got,
+            promotion::SIZES.map(|local| (
+                320,
+                promotion::GROUPS,
+                u64::from(local * promotion::GROUPS * 4),
+                values,
+                local
+            ))
+        );
+        device.destroy_device(None);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         let mut tt = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
         let mut ss = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let request = vk::DeviceCreateInfo::default()
@@ -551,7 +596,7 @@ fn loader_vk04_submit() {
         let values = [91, 0, 0, 0, 37, 0, 0, 0];
         assert_eq!(
             *INDEXED.lock().unwrap(),
-            [52, 44, 52, 44].map(|offset| (offset, 3, 84, values))
+            [52, 44, 52, 44].map(|offset| (offset, 3, 84, values, 7))
         );
         assert_eq!(*COMMANDS.lock().unwrap(), [136, 148, 136, 148, 136, 136]);
         destroy(instance, ptr::null());

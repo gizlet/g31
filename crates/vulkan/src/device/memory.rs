@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 pub(crate) struct Allocation {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     live: AtomicBool,
     pub(crate) render: Option<Arc<Render>>,
     pub(crate) bo: g31_abi::Handle,
@@ -263,7 +263,7 @@ impl Buffer {
         Backing::bind(device, allocation, offset, self.requirements())
     }
 
-    fn requirements(&self) -> vk::MemoryRequirements {
+    pub(super) fn requirements(&self) -> vk::MemoryRequirements {
         vk::MemoryRequirements {
             size: self.size,
             alignment: 4,
@@ -319,6 +319,41 @@ unsafe extern "system" fn bind_many(
     })
 }
 
+impl Buffer {
+    /// Validate the create description without allocating a Vulkan handle,
+    /// retaining a caller pointer, or touching the memory allocator.
+    pub(super) unsafe fn describe(
+        device: vk::Device,
+        info: &vk::BufferCreateInfo<'_>,
+    ) -> Result<Self> {
+        let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
+            return Err(INVALID);
+        }
+        if !info.p_next.is_null()
+            || info.size == 0
+            || info.size > u32::MAX as u64
+            || info.usage.is_empty()
+            || !supported.contains(info.usage)
+            || !info.flags.is_empty()
+            || info.sharing_mode != vk::SharingMode::EXCLUSIVE
+            || info.size > unsafe { device.get()? }.max_buffer_size
+        {
+            return Err(UNSUPPORTED);
+        }
+        Ok(Self {
+            device,
+            usage: info.usage,
+            size: info.size,
+            binding: OnceLock::new(),
+        })
+    }
+}
+
 unsafe extern "system" fn create_buffer(
     device: vk::Device,
     info: *const vk::BufferCreateInfo<'_>,
@@ -326,35 +361,12 @@ unsafe extern "system" fn create_buffer(
     out: *mut vk::Buffer,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
-        let supported = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        if out.is_null() || info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
+        if out.is_null() || !out.is_aligned() {
             return Err(INVALID);
         }
-        if info.size == 0
-            || info.size > u32::MAX as u64
-            || info.usage.is_empty()
-            || !supported.contains(info.usage)
-            || !info.flags.is_empty()
-            || info.sharing_mode != vk::SharingMode::EXCLUSIVE
-            || info.size > device.get()?.max_buffer_size
-        {
-            return Err(UNSUPPORTED);
-        }
-        create(
-            out,
-            alloc,
-            Buffer {
-                device,
-                usage: info.usage,
-                size: info.size,
-                binding: OnceLock::new(),
-            },
-        )
+        out.write(vk::Buffer::null());
+        let object = Buffer::describe(device, &items(info, 1)?[0])?;
+        create(out, alloc, object)
     })
 }
 
@@ -364,10 +376,12 @@ unsafe extern "system" fn requirements(
     out: *mut vk::MemoryRequirements,
 ) {
     unsafe {
-        if let (Ok(b), Some(output)) = (buffer.get(), out.as_mut())
+        if !out.is_null()
+            && out.is_aligned()
+            && let Ok(b) = buffer.get()
             && b.device == device
         {
-            *output = b.requirements();
+            out.write(b.requirements());
         }
     }
 }
@@ -377,46 +391,42 @@ unsafe extern "system" fn requirements2(
     info: *const vk::BufferMemoryRequirementsInfo2<'_>,
     out: *mut vk::MemoryRequirements2<'_>,
 ) {
-    // Output pNext chains are caller-owned. Preserve tags, links and all
-    // unrecognized extension structs. No allocation is dedicated by the ICD.
     unsafe {
-        if !info.is_aligned() || !out.is_aligned() {
-            return;
-        }
-        let (Some(info), Some(out)) = (info.as_ref(), out.as_mut()) else {
-            return;
-        };
-        if info.s_type != vk::StructureType::BUFFER_MEMORY_REQUIREMENTS_INFO_2
-            || !info.p_next.is_null()
-            || out.s_type != vk::StructureType::MEMORY_REQUIREMENTS_2
+        if info.is_aligned()
+            && let Some(info) = info.as_ref()
+            && info.s_type == vk::StructureType::BUFFER_MEMORY_REQUIREMENTS_INFO_2
+            && info.p_next.is_null()
+            && let Ok(b) = info.buffer.get()
+            && b.device == device
         {
-            return;
+            write_requirements(out, b.requirements());
         }
-        let Ok(b) = info.buffer.get() else {
-            return;
-        };
-        if b.device != device {
-            return;
-        }
-        write_requirements(out, b.requirements());
     }
 }
 
+/// The output payload may be uninitialized. Read only sType and pNext,
+/// write results in place, and leave unknown extension records untouched.
 pub(super) unsafe fn write_requirements(
-    out: &mut vk::MemoryRequirements2<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
     requirements: vk::MemoryRequirements,
 ) {
     unsafe {
-        out.memory_requirements = requirements;
-        let mut next = out.p_next.cast::<vk::BaseOutStructure<'_>>();
+        if out.is_null()
+            || !out.is_aligned()
+            || (*out).s_type != vk::StructureType::MEMORY_REQUIREMENTS_2
+        {
+            return;
+        }
+        ptr::addr_of_mut!((*out).memory_requirements).write(requirements);
+        let mut next = (*out).p_next.cast::<vk::BaseOutStructure<'_>>();
         for _ in 0..256 {
             if next.is_null() || !next.is_aligned() {
                 break;
             }
             if (*next).s_type == vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS {
                 let dedicated = next.cast::<vk::MemoryDedicatedRequirements<'_>>();
-                (*dedicated).prefers_dedicated_allocation = vk::FALSE;
-                (*dedicated).requires_dedicated_allocation = vk::FALSE;
+                ptr::addr_of_mut!((*dedicated).prefers_dedicated_allocation).write(vk::FALSE);
+                ptr::addr_of_mut!((*dedicated).requires_dedicated_allocation).write(vk::FALSE);
             }
             next = (*next).p_next;
         }

@@ -1,6 +1,6 @@
 //! Use cargo xtask build for the two link stages, including all non-core DSOs.
 use std::env;
-fn main() {
+pub fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }

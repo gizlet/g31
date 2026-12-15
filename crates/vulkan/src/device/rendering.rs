@@ -97,7 +97,7 @@ unsafe fn prepare<H: Handle>(device: vk::Device, out: *mut H) -> Result {
 pub(super) struct View {
     pub(super) first: u32,
     pub(super) count: u32,
-    device: vk::Device,
+    pub(super) device: vk::Device,
     image: Weak<image::Binding>,
 }
 impl Object for vk::ImageView {
@@ -195,7 +195,7 @@ unsafe extern "system" fn create_view(
 }
 
 pub(super) struct Framebuffer {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     // Indexed by VkAttachmentReference::attachment, independent of role.
     views: Vec<Weak<View>>,
 }

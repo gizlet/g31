@@ -191,13 +191,7 @@ pub(crate) fn render() -> Option<Arc<Render>> {
         static DISPATCH: std::sync::OnceLock<Graphics> = std::sync::OnceLock::new();
         DISPATCH.get_or_init(|| {
             let table = unsafe {
-                g31_abi::resolve(
-                    g31_core::g31_get_api_v1,
-                    g31_abi::GRAPHICS
-                        | g31_abi::GRAPHICS_MSAA4
-                        | g31_abi::GRAPHICS_RESOLVE_REGIONS
-                        | g31_abi::GRAPHICS_SAMPLED,
-                )
+                g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES)
             }
             .unwrap();
             let original = unsafe { &*(table.graphics)() };
@@ -211,6 +205,7 @@ pub(crate) fn render() -> Option<Arc<Render>> {
                 sampled_binding: original.sampled_binding,
                 submit_sampled: no_sample,
                 blit_sampled: no_blit,
+                gpu_revision: crate::device::graphics::fixture_gpu_revision,
             }
         })
     }

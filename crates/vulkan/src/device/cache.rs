@@ -1,0 +1,459 @@
+//! Device-scoped immutable SPIR-V executables. Only shader inputs, including
+//! specialization data, enter the compiler. Fixed state and layout compatibility
+//! are validated by the pipeline builders on every hit. Application data can
+//! prime the cache but can never be treated as trusted machine code.
+use super::*;
+use g31_abi::Handle as Token;
+use sha2::{Digest, Sha256};
+use std::{collections::VecDeque, ffi::CString, sync::OnceLock};
+
+const LIMIT: usize = 8 << 20;
+const CAPACITY: usize = 128;
+
+mod disk;
+mod implicit;
+pub(super) use implicit::Programs;
+
+/// Hash application and engine metadata while the instance creation
+/// strings are still borrowed. The filesystem layer also separates processes
+/// running different executables, regardless of the names they report.
+pub(crate) unsafe fn application(info: *const vk::ApplicationInfo<'_>) -> [u8; 32] {
+    let Some(app) = (unsafe { info.as_ref() }) else {
+        return [0; 32];
+    };
+    let mut sum = Sha256::new();
+    for (name, version) in [
+        (app.p_application_name, app.application_version),
+        (app.p_engine_name, app.engine_version),
+    ] {
+        if !name.is_null() {
+            sum.update(unsafe { CStr::from_ptr(name) }.to_bytes());
+        }
+        sum.update([0]);
+        sum.update(version.to_le_bytes());
+    }
+    sum.update(app.api_version.to_le_bytes());
+    sum.finalize().into()
+}
+
+pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
+    let mut digest = Sha256::new();
+    digest.update(b"g31:v7:spirv-cache-v1:compute-v2:graphics-v2");
+    digest.update(gpu.to_le_bytes());
+    digest.update(revision.to_le_bytes());
+    digest.update(env!("G31_VK_COMPILER").as_bytes());
+    digest.update(env!("CARGO_PKG_VERSION").as_bytes());
+    digest.finalize()[..16].try_into().unwrap()
+}
+
+pub(super) struct Executable {
+    pub(super) raw: Token,
+    destroy: unsafe extern "C" fn(Token),
+}
+// SAFETY: The core exposes immutable programs. All clients retain an Arc
+// until after the last query, submission or cache reference.
+unsafe impl Send for Executable {}
+unsafe impl Sync for Executable {}
+impl Drop for Executable {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { (self.destroy)(self.raw) }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Compiler {
+    compute: &'static g31_abi::Compute,
+    graphics: Option<&'static g31_abi::Graphics>,
+    maintenance4: bool,
+}
+impl Compiler {
+    fn from_device(d: &Logical) -> Self {
+        Self {
+            compute: d.compute,
+            graphics: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| graphics::table(r)),
+            maintenance4: d.maintenance4,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Stage {
+    words: Vec<u32>,
+    name: CString,
+}
+impl Stage {
+    fn new(words: &[u32], entry: &CStr) -> Result<Self> {
+        if !(5..=32768).contains(&words.len())
+            || words[0] != 0x07230203
+            || !(1..=256).contains(&entry.to_bytes().len())
+        {
+            return Err(INVALID);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(words.len()).map_err(|_| OOM)?;
+        data.extend_from_slice(words);
+        Ok(Self {
+            words: data,
+            name: entry.to_owned(),
+        })
+    }
+    fn bytes(&self) -> usize {
+        self.words.len() * 4 + self.name.as_bytes().len() + 8
+    }
+    fn local_size_id(&self) -> bool {
+        let mut rest = &self.words[5..];
+        while let Some((&tag, args)) = rest.split_first() {
+            let n = (tag >> 16) as usize;
+            if n == 0 || n > rest.len() {
+                break;
+            }
+            if (tag & 0xffff) == 331 && n >= 3 && args[1] == 38 {
+                return true;
+            }
+            rest = &rest[n..];
+        }
+        false
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Input {
+    Compute(Stage, Vec<[u32; 2]>),
+    Graphics(Stage, Stage),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Key(Arc<Input>);
+impl Key {
+    pub(super) fn compute(words: &[u32], entry: &CStr, specs: &[[u32; 2]]) -> Result<Self> {
+        if specs.len() > 62 {
+            return Err(INVALID);
+        }
+        let mut values = specs.to_vec();
+        values.sort_unstable();
+        if values.windows(2).any(|p| p[0][0] == p[1][0]) {
+            return Err(INVALID);
+        }
+        Ok(Self(Arc::new(Input::Compute(
+            Stage::new(words, entry)?,
+            values,
+        ))))
+    }
+    pub(super) fn graphics(v: &[u32], vs: &CStr, f: &[u32], fs: &CStr) -> Result<Self> {
+        Ok(Self(Arc::new(Input::Graphics(
+            Stage::new(v, vs)?,
+            Stage::new(f, fs)?,
+        ))))
+    }
+    fn bytes(&self) -> usize {
+        1 + match &*self.0 {
+            Input::Compute(s, specs) => s.bytes() + 4 + specs.len() * 8,
+            Input::Graphics(v, f) => v.bytes() + f.bytes(),
+        }
+    }
+    fn supported(&self, device: Compiler) -> bool {
+        device.maintenance4
+            || match &*self.0 {
+                Input::Compute(s, _) => !s.local_size_id(),
+                Input::Graphics(v, f) => !pipeline::needs_maintenance4(&v.words, &f.words),
+            }
+    }
+    fn build(&self, device: Compiler) -> Result<Arc<Executable>> {
+        // SAFETY: keys own the complete aligned input and NUL-terminated
+        // entry names. Every resulting token uses its originating table.
+        let program = unsafe {
+            match &*self.0 {
+                Input::Compute(s, specs) => {
+                    let ops = device.compute;
+                    Executable {
+                        raw: (ops.compile)(
+                            s.words.as_ptr(),
+                            s.words.len(),
+                            s.name.as_ptr(),
+                            specs.as_ptr().cast(),
+                            specs.len(),
+                        ),
+                        destroy: ops.destroy,
+                    }
+                }
+                Input::Graphics(v, f) => {
+                    let ops = device.graphics.ok_or(UNSUPPORTED)?;
+                    Executable {
+                        raw: (ops.compile)(
+                            v.words.as_ptr(),
+                            v.words.len(),
+                            v.name.as_ptr(),
+                            f.words.as_ptr(),
+                            f.words.len(),
+                            f.name.as_ptr(),
+                        ),
+                        destroy: ops.destroy,
+                    }
+                }
+            }
+        };
+        if program.raw.is_null() {
+            return Err(if matches!(&*self.0, Input::Compute(..)) {
+                INVALID
+            } else {
+                UNSUPPORTED
+            });
+        }
+        Ok(Arc::new(program))
+    }
+}
+
+type Program = Result<Arc<Executable>>;
+type Flight = Arc<OnceLock<Program>>;
+#[derive(Default)]
+struct Entries {
+    ready: VecDeque<(Key, Arc<Executable>)>,
+    active: Vec<(Key, Flight)>,
+    bytes: usize,
+}
+#[derive(Default)]
+pub(super) struct Store(Mutex<Entries>);
+pub(super) struct Cache {
+    pub(super) device: vk::Device,
+    entries: Store,
+}
+impl Object for vk::PipelineCache {
+    type Data = Cache;
+}
+
+pub(super) unsafe fn resolve<'a>(
+    device: vk::Device,
+    handle: vk::PipelineCache,
+) -> Result<Option<&'a Cache>> {
+    if handle == vk::PipelineCache::null() {
+        return Ok(None);
+    }
+    let cache = unsafe { handle.get()? };
+    if cache.device != device {
+        return Err(INVALID);
+    }
+    Ok(Some(cache))
+}
+
+impl Entries {
+    fn insert(&mut self, key: Key, value: Arc<Executable>) -> Result {
+        if self.ready.iter().any(|(k, _)| *k == key) {
+            return Ok(());
+        }
+        self.ready.try_reserve(1).map_err(|_| OOM)?;
+        let bytes = key.bytes();
+        while self.ready.len() >= CAPACITY || self.bytes + bytes > LIMIT {
+            let Some((old, _)) = self.ready.pop_front() else {
+                return Err(OOM);
+            };
+            self.bytes -= old.bytes();
+        }
+        self.ready.push_back((key, value));
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Store {
+    fn lookup(
+        &self,
+        key: Key,
+        fail: bool,
+        build: impl FnOnce() -> Program,
+    ) -> Result<(Arc<Executable>, bool)> {
+        let slot = {
+            let mut table = self.0.lock().unwrap();
+            if let Some(i) = table.ready.iter().position(|(k, _)| *k == key) {
+                let pair = table.ready.remove(i).unwrap();
+                let hit = pair.1.clone();
+                table.ready.push_back(pair);
+                return Ok((hit, true));
+            }
+            if fail {
+                return Err(vk::Result::PIPELINE_COMPILE_REQUIRED);
+            }
+            if let Some((_, slot)) = table.active.iter().find(|(k, _)| *k == key) {
+                slot.clone()
+            } else {
+                if table.active.len() >= CAPACITY {
+                    return Err(OOM);
+                }
+                table.active.try_reserve(1).map_err(|_| OOM)?;
+                let slot = Arc::new(OnceLock::new());
+                table.active.push((key.clone(), slot.clone()));
+                slot
+            }
+        };
+        // Only a caller with the same complete key waits on this cell.
+        // No compiler or user callbacks execute under the table lock.
+        let result = slot.get_or_init(build).clone();
+        let mut table = self.0.lock().unwrap();
+        if let Some(i) = table.active.iter().position(|(_, v)| Arc::ptr_eq(v, &slot)) {
+            table.active.swap_remove(i);
+            if let Ok(program) = &result {
+                // A failed optional insertion must not discard a valid result.
+                let _ = table.insert(key, program.clone());
+            }
+        }
+        result.map(|p| (p, false))
+    }
+}
+
+pub(super) fn obtain(
+    logical: &Logical,
+    cache: Option<&Cache>,
+    key: Key,
+    flags: vk::PipelineCreateFlags,
+) -> Result<(Arc<Executable>, bool)> {
+    let compiler = Compiler::from_device(logical);
+    if !key.supported(compiler) {
+        return Err(UNSUPPORTED);
+    }
+    let fail = flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+    let store = cache.map_or_else(|| logical.programs.store(), |c| &c.entries);
+    let (program, hit) = store.lookup(key.clone(), fail, || key.build(compiler))?;
+    Ok((program, hit && cache.is_some()))
+}
+
+mod blob;
+#[cfg(test)]
+mod tests;
+
+unsafe extern "system" fn create_cache(
+    device: vk::Device,
+    input: *const vk::PipelineCacheCreateInfo<'_>,
+    allocator: Alloc<'_>,
+    out: *mut vk::PipelineCache,
+) -> vk::Result {
+    status(|| unsafe {
+        if out.is_null() || !out.is_aligned() {
+            return Err(INVALID);
+        }
+        out.write(vk::PipelineCache::null());
+        let info = &items(input, 1)?[0];
+        if info.s_type != vk::StructureType::PIPELINE_CACHE_CREATE_INFO || !info.p_next.is_null() {
+            return Err(INVALID);
+        }
+        let d = device.get()?;
+        if !vk::PipelineCacheCreateFlags::EXTERNALLY_SYNCHRONIZED.contains(info.flags)
+            || !info.flags.is_empty() && !d.cache_control
+        {
+            return Err(UNSUPPORTED);
+        }
+        let mut entries = Store::default();
+        if info.initial_data_size > 0 {
+            if info.p_initial_data.is_null() {
+                return Err(INVALID);
+            }
+            if info.initial_data_size <= blob::MAX {
+                // A damaged or incompatible cache is treated as empty.
+                // Check all lengths and the digest before compilation. The
+                // normal compiler and feature gates remain authoritative.
+                let data = std::slice::from_raw_parts(
+                    info.p_initial_data.cast::<u8>(),
+                    info.initial_data_size,
+                );
+                if let Some(keys) = blob::parse(d.gpu_id, d.revision, data) {
+                    let compiler = Compiler::from_device(d);
+                    let table = entries.0.get_mut().unwrap();
+                    for k in keys.into_iter().rev() {
+                        if !k.supported(compiler) {
+                            continue;
+                        }
+                        let Ok(p) = k.build(compiler) else {
+                            *table = Entries::default();
+                            break;
+                        };
+                        table.insert(k, p)?;
+                    }
+                }
+            }
+        }
+        create(out, allocator, Cache { device, entries })
+    })
+}
+
+unsafe extern "system" fn get_data(
+    device: vk::Device,
+    cache: vk::PipelineCache,
+    size: *mut usize,
+    out: *mut c_void,
+) -> vk::Result {
+    status(|| unsafe {
+        if size.is_null() || !size.is_aligned() {
+            return Err(INVALID);
+        }
+        let d = device.get()?;
+        let c = resolve(device, cache)?.ok_or(INVALID)?;
+        let table = c.entries.0.lock().unwrap();
+        let required = table.size();
+        if out.is_null() {
+            size.write(required);
+            return Ok(());
+        }
+        let part = table.write(d.gpu_id, d.revision, size.read())?;
+        if !part.is_empty() {
+            ptr::copy_nonoverlapping(part.as_ptr(), out.cast(), part.len())
+        }
+        size.write(part.len());
+        if part.len() < required {
+            return Err(vk::Result::INCOMPLETE);
+        }
+        Ok(())
+    })
+}
+
+unsafe extern "system" fn merge(
+    device: vk::Device,
+    destination: vk::PipelineCache,
+    count: u32,
+    sources: *const vk::PipelineCache,
+) -> vk::Result {
+    status(|| unsafe {
+        let dst = resolve(device, destination)?.ok_or(INVALID)?;
+        if count == 0 {
+            return Err(INVALID);
+        }
+        let inputs = items(sources, count)?;
+        for &src in inputs {
+            if src == destination || resolve(device, src)?.is_none() {
+                return Err(INVALID);
+            }
+        }
+        for &src in inputs {
+            // Snapshot one source at a time. Never nest source and
+            // destination locks, even when called from other threads.
+            let entries = {
+                let c = src.get()?;
+                let table = c.entries.0.lock().unwrap();
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(table.ready.len()).map_err(|_| OOM)?;
+                copy.extend(table.ready.iter().cloned());
+                copy
+            };
+            let mut table = dst.entries.0.lock().unwrap();
+            for (key, program) in entries {
+                table.insert(key, program)?
+            }
+        }
+        Ok(())
+    })
+}
+pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    match name {
+        b"vkCreatePipelineCache" => entry!(create_cache, vk::PFN_vkCreatePipelineCache),
+        b"vkDestroyPipelineCache" => {
+            entry!(destroy::<vk::PipelineCache>, vk::PFN_vkDestroyPipelineCache)
+        }
+        b"vkGetPipelineCacheData" => entry!(get_data, vk::PFN_vkGetPipelineCacheData),
+        b"vkMergePipelineCaches" => entry!(merge, vk::PFN_vkMergePipelineCaches),
+        _ => None,
+    }
+}

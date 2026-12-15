@@ -36,6 +36,7 @@ impl Instance {
     unsafe fn allocate(
         callbacks: Option<&vk::AllocationCallbacks<'_>>,
         extensions: u16,
+        app: *const vk::ApplicationInfo<'_>,
     ) -> Result<vk::Instance, vk::Result> {
         let mut value = Self {
             dispatch: LOADER_MAGIC,
@@ -43,6 +44,7 @@ impl Instance {
             free: None,
             physical: physical::discover().map(|mut p| {
                 p.wsi = extensions != 0;
+                p.application = unsafe { device::cache::application(app) };
                 p
             }),
             extensions,
@@ -123,7 +125,7 @@ unsafe extern "system" fn create_instance(
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     }
     // SAFETY: the optional allocation table is live only during this call.
-    match unsafe { Instance::allocate(callbacks.as_ref(), extensions) } {
+    match unsafe { Instance::allocate(callbacks.as_ref(), extensions, info.p_application_info) } {
         Ok(instance) => {
             // SAFETY: the caller supplied one writable output handle.
             unsafe { out.write(instance) };

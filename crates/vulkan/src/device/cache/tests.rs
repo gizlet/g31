@@ -1,0 +1,295 @@
+use super::*;
+use std::sync::{
+    Barrier,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const INDEXED: &[u8] = include_bytes!("../../../../compiler/tests/shaders/indexed-vk.spv");
+const SCALAR: &[u8] = include_bytes!("../../../../compiler/tests/shaders/mad.spv");
+
+fn words(b: &[u8]) -> Vec<u32> {
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect()
+}
+fn key(b: &[u8]) -> Key {
+    Key::compute(&words(b), c"main", &[]).unwrap()
+}
+
+fn host(enabled: bool) -> ash::Device {
+    // SAFETY: the fixture loads the real SPIR-V compiler, never a GPU.
+    unsafe {
+        let api = g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::COMPUTE).unwrap();
+        let mut l = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
+        l.cache_control = enabled;
+        l.gpu_id = 0x7003;
+        let d = vk::Device::new_handle(l, Allocator::default(), vk::SystemAllocationScope::DEVICE)
+            .unwrap();
+        ash::Device::load_with(
+            |n| proc_addr(d, n.as_ptr()).map_or(ptr::null(), |s| s as *const c_void),
+            d,
+        )
+    }
+}
+fn open(d: &ash::Device, bytes: &[u8]) -> vk::PipelineCache {
+    unsafe {
+        d.create_pipeline_cache(
+            &vk::PipelineCacheCreateInfo::default().initial_data(bytes),
+            None,
+        )
+        .unwrap()
+    }
+}
+fn hit(
+    d: &ash::Device,
+    c: vk::PipelineCache,
+    key: Key,
+    require: bool,
+) -> Result<(Arc<Executable>, bool)> {
+    let flags = if require {
+        vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    } else {
+        vk::PipelineCreateFlags::empty()
+    };
+    unsafe { obtain(d.handle().get()?, resolve(d.handle(), c)?, key, flags) }
+}
+
+#[test]
+fn complete_partial_and_corrupt_cache_data_are_bounded_and_revalidated() {
+    let d = host(true);
+    unsafe {
+        let cache = open(&d, &[]);
+        let header = d.get_pipeline_cache_data(cache).unwrap();
+        assert_eq!(header.len(), 32);
+        assert_eq!(words(&header[..16]), [32, 1, 0x13b5, 0x7003]);
+        assert_eq!(&header[16..], &uuid(0x7003, 0));
+        let a = key(INDEXED);
+        let b = key(SCALAR);
+        assert_eq!(
+            hit(&d, cache, a.clone(), true).err(),
+            Some(vk::Result::PIPELINE_COMPILE_REQUIRED)
+        );
+        assert!(!hit(&d, cache, a.clone(), false).unwrap().1);
+        assert!(!hit(&d, cache, b.clone(), false).unwrap().1);
+        let data = d.get_pipeline_cache_data(cache).unwrap();
+        assert_eq!(data.len(), 68 + a.bytes() + b.bytes());
+        for len in 0..=data.len() + 1 {
+            let mut size = len;
+            let mut buf = vec![0x55; len + 2];
+            let result = (d.fp_v1_0().get_pipeline_cache_data)(
+                d.handle(),
+                cache,
+                &mut size,
+                buf.as_mut_ptr().add(1).cast(),
+            );
+            assert_eq!(
+                result,
+                if len >= data.len() {
+                    vk::Result::SUCCESS
+                } else {
+                    vk::Result::INCOMPLETE
+                }
+            );
+            assert_eq!(buf[0], 0x55);
+            assert!(size <= len && buf[size + 1..].iter().all(|b| *b == 0x55));
+            if len < 32 {
+                assert_eq!(size, 0);
+            } else {
+                let keys = blob::parse(0x7003, 0, &buf[1..1 + size]).unwrap();
+                assert_eq!(
+                    keys.len(),
+                    if len >= data.len() {
+                        2
+                    } else {
+                        usize::from(len >= 68 + a.bytes().min(b.bytes()))
+                    }
+                );
+            }
+        }
+        let replay = open(&d, &data);
+        assert_eq!(d.get_pipeline_cache_data(replay).unwrap(), data);
+        for k in [a, b] {
+            assert!(hit(&d, replay, k, true).unwrap().1)
+        }
+        assert!(blob::parse(0x7004, 0, &data).is_none());
+        assert!(blob::parse(0x7003, 1, &data).is_none());
+        for i in 0..data.len() {
+            let mut changed = data.clone();
+            changed[i] ^= 1;
+            assert!(blob::parse(0x7003, 0, &changed).is_none());
+            if i != 32 {
+                assert!(blob::parse(0x7003, 0, &data[..i]).is_none());
+            }
+        }
+        let mut malformed = data.clone();
+        for (at, wrong) in [(32, 129u32), (37, u32::MAX), (41, 0)] {
+            malformed.copy_from_slice(&data);
+            malformed[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
+            let (body, digest) = malformed.split_at_mut(data.len() - 32);
+            digest.copy_from_slice(&Sha256::digest(body));
+            assert!(blob::parse(0x7003, 0, &malformed).is_none());
+        }
+        // A matching digest cannot authorize invalid SPIR-V.
+        malformed.copy_from_slice(&data);
+        malformed[41 + 20..41 + 24].fill(0);
+        let (body, digest) = malformed.split_at_mut(data.len() - 32);
+        digest.copy_from_slice(&Sha256::digest(body));
+        assert!(blob::parse(0x7003, 0, &malformed).is_some());
+        let invalid = open(&d, &malformed);
+        assert_eq!(d.get_pipeline_cache_data(invalid).unwrap(), header);
+        for c in [invalid, cache, replay] {
+            d.destroy_pipeline_cache(c, None)
+        }
+        d.destroy_device(None);
+    }
+}
+
+#[test]
+fn merges_pin_programs_and_reject_foreign_sources_before_mutation() {
+    let d = host(true);
+    let other = host(false);
+    unsafe {
+        let a = open(&d, &[]);
+        let target = open(&d, &[]);
+        let foreign = open(&other, &[]);
+        let sync = vk::PipelineCacheCreateInfo::default()
+            .flags(vk::PipelineCacheCreateFlags::EXTERNALLY_SYNCHRONIZED);
+        assert_eq!(
+            other.create_pipeline_cache(&sync, None).err(),
+            Some(UNSUPPORTED)
+        );
+        let external = d.create_pipeline_cache(&sync, None).unwrap();
+        let k = key(INDEXED);
+        let (program, _) = hit(&d, a, k.clone(), false).unwrap();
+        let weak = Arc::downgrade(&program);
+        drop(program);
+        assert!(d.merge_pipeline_caches(target, &[a, foreign]).is_err());
+        assert!(d.merge_pipeline_caches(target, &[target]).is_err());
+        assert!(d.get_pipeline_cache_data(foreign).is_err());
+        assert_eq!(d.get_pipeline_cache_data(target).unwrap().len(), 32);
+        d.merge_pipeline_caches(target, &[a, external]).unwrap();
+        d.merge_pipeline_caches(target, &[a]).unwrap();
+        d.destroy_pipeline_cache(a, None);
+        let (same, cache_hit) = hit(&d, target, k, true).unwrap();
+        assert!(cache_hit && Arc::ptr_eq(&same, &weak.upgrade().unwrap()));
+        d.destroy_pipeline_cache(target, None);
+        assert!(weak.upgrade().is_some());
+        drop(same);
+        assert!(weak.upgrade().is_none());
+        d.destroy_pipeline_cache(external, None);
+        other.destroy_pipeline_cache(foreign, None);
+        other.destroy_device(None);
+        d.destroy_device(None);
+    }
+}
+
+fn fake() -> Arc<Executable> {
+    unsafe extern "C" fn release(_: Token) {}
+    Arc::new(Executable {
+        raw: ptr::dangling_mut(),
+        destroy: release,
+    })
+}
+#[test]
+fn keys_distinguish_stages_names_specializations_and_enforce_the_lru_budget() {
+    let words = words(INDEXED);
+    let k = |v| Key::compute(&words, c"main", &[[7, v]]).unwrap();
+    let store = Store::default();
+    let compile = |k| store.lookup(k, false, || Ok(fake())).unwrap();
+    let first = compile(k(0)).0;
+    let second = Arc::downgrade(&compile(k(1)).0);
+    for n in 2..CAPACITY {
+        compile(k(n as u32));
+    }
+    assert!(compile(k(0)).1);
+    compile(k(1000));
+    assert!(second.upgrade().is_none());
+    assert!(Arc::ptr_eq(&first, &compile(k(0)).0));
+    assert!(k(2) != Key::compute(&words, c"other", &[[7, 2]]).unwrap());
+    assert!(k(2) != Key::graphics(&words, c"main", &words, c"main").unwrap());
+    assert!(Key::compute(&words, c"main", &[[4, 7], [4, 8]]).is_err());
+    assert!(
+        Key::compute(&words, c"main", &[[4, 7], [2, 8]]).unwrap()
+            == Key::compute(&words, c"main", &[[2, 8], [4, 7]]).unwrap()
+    );
+    let mut large = vec![0x07230203; 32768];
+    for i in 0..40 {
+        large[1] = i;
+        compile(Key::graphics(&large, c"a", &large, c"b").unwrap());
+    }
+    let ready = store.0.lock().unwrap();
+    assert!(ready.bytes <= LIMIT && ready.ready.len() < 40);
+}
+
+#[test]
+fn prewarmed_inputs_cannot_bypass_device_enablement() {
+    let d = host(true);
+    let src = words(include_bytes!(
+        "../../../../compiler/tests/shaders/local-size-id.spv"
+    ));
+    let k = Key::compute(&src, c"main", &[[5, 13]]).unwrap();
+    let mut input = Entries::default();
+    input.insert(k.clone(), fake()).unwrap();
+    let serialized = input.write(0x7003, 0, blob::MAX).unwrap();
+    let c = open(&d, &serialized);
+    assert_eq!(hit(&d, c, k.clone(), false).err(), Some(UNSUPPORTED));
+    assert_eq!(hit(&d, c, k, true).err(), Some(UNSUPPORTED));
+    unsafe {
+        assert_eq!(d.get_pipeline_cache_data(c).unwrap().len(), blob::HEADER);
+        d.destroy_pipeline_cache(c, None);
+        d.destroy_device(None);
+    }
+}
+
+#[test]
+fn a_shared_build_never_blocks_a_probe_or_an_independent_key() {
+    let s = Store::default();
+    let count = AtomicUsize::new(0);
+    let start = Barrier::new(2);
+    let go = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            s.lookup(key(INDEXED), false, || {
+                count.fetch_add(1, Ordering::SeqCst);
+                start.wait();
+                go.wait();
+                Ok(fake())
+            })
+            .unwrap()
+            .0
+        });
+        start.wait();
+        assert_eq!(
+            s.lookup(key(INDEXED), true, || panic!()).err(),
+            Some(vk::Result::PIPELINE_COMPILE_REQUIRED)
+        );
+        assert!(s.lookup(key(SCALAR), false, || Ok(fake())).is_ok());
+        let others: Vec<_> = (0..16)
+            .map(|_| {
+                scope.spawn(|| {
+                    s.lookup(key(INDEXED), false, || {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Ok(fake())
+                    })
+                    .unwrap()
+                    .0
+                })
+            })
+            .collect();
+        go.wait();
+        let compiled = first.join().unwrap();
+        for t in others {
+            assert!(Arc::ptr_eq(&compiled, &t.join().unwrap()))
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    });
+    let retry = Store::default();
+    assert_eq!(
+        retry.lookup(key(SCALAR), false, || Err(INVALID)).err(),
+        Some(INVALID)
+    );
+    assert!(retry.lookup(key(SCALAR), false, || Ok(fake())).is_ok());
+}

@@ -12,7 +12,7 @@ pub(super) use barrier::{barrier_scope, family};
 // A live queue resides inside the parent device's stable slot. Store its
 // identity for validation, never a callback or a borrow of client memory.
 pub(super) struct Owned<T> {
-    owner: usize,
+    pub(super) owner: usize,
     value: T,
 }
 impl<T> Owned<T> {

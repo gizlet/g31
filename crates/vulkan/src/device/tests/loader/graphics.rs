@@ -151,14 +151,8 @@ pub(super) extern "C" fn table() -> *const Graphics {
     static GRAPHICS: OnceLock<Graphics> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
-        g31_abi::resolve(
-            g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS
-                | g31_abi::GRAPHICS_MSAA4
-                | g31_abi::GRAPHICS_RESOLVE_REGIONS
-                | g31_abi::GRAPHICS_SAMPLED,
-        )
-        .and_then(|root| (root.graphics)().as_ref())
+        g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES)
+            .and_then(|root| (root.graphics)().as_ref())
     }) else {
         return ptr::null();
     };
@@ -172,6 +166,7 @@ pub(super) extern "C" fn table() -> *const Graphics {
         sampled_binding: api.sampled_binding,
         submit_sampled: sampled::submit,
         blit_sampled: sampled::blit,
+        gpu_revision: crate::device::graphics::fixture_gpu_revision,
     })
 }
 
@@ -196,6 +191,17 @@ fn triangle(image: Image, coverage: Option<(u32, bool)>) -> Event {
         image,
         load: Some([0, 255, 0, 255]),
         coverage: coverage.map(|(mask, alpha)| (mask, alpha.into())),
+    }
+}
+
+pub(super) fn promoted() {
+    let events = std::mem::take(&mut *LOGGED.lock().unwrap());
+    assert_eq!(events.len(), 2);
+    for (event, dynamic) in events.into_iter().zip([false, true]) {
+        let Event::Draw { image, .. } = event else {
+            panic!("missing cached draw")
+        };
+        assert_eq!(event, triangle(expected(dynamic, image.token, 64), None));
     }
 }
 

@@ -51,7 +51,34 @@ fn detects_mutations_before_inside_and_after_the_store_range() {
 }
 
 fn run(device: &ash::Device, coherent: u32, alignment: u64, groups: u32, push: [u32; 2]) {
-    let count = u64::from(groups) * u64::from(LOCAL);
+    dispatch(device, coherent, alignment, groups, push, None);
+}
+pub(super) fn specialized(
+    d: &ash::Device,
+    coherent: u32,
+    alignment: u64,
+    local: u32,
+    recorder: bool,
+) {
+    dispatch(
+        d,
+        coherent,
+        alignment,
+        super::promotion::GROUPS,
+        super::promotion::PARAMS,
+        Some((local, recorder)),
+    );
+}
+fn dispatch(
+    device: &ash::Device,
+    coherent: u32,
+    alignment: u64,
+    groups: u32,
+    push: [u32; 2],
+    special: Option<(u32, bool)>,
+) {
+    let (local, recorder) = special.unwrap_or((LOCAL, false));
+    let count = u64::from(groups) * u64::from(local);
     let range = count * 4;
     // Exercise both nonzero vkBindBufferMemory and descriptor offsets.
     // The middle case additionally has an independently aligned dynamic offset.
@@ -123,11 +150,22 @@ fn run(device: &ash::Device, coherent: u32, alignment: u64, groups: u32, push: [
                 None,
             )
             .unwrap();
-        let spv = include_bytes!("../../../../compiler/tests/shaders/indexed-vk.spv");
+        let spv: &[u8] = if special.is_some() {
+            include_bytes!("../../../../compiler/tests/shaders/local-size-id.spv")
+        } else {
+            include_bytes!("../../../../compiler/tests/shaders/indexed-vk.spv")
+        };
         let (chunks, rest) = spv.as_chunks::<4>();
         assert!(rest.is_empty());
         let code: Vec<_> = chunks.iter().copied().map(u32::from_le_bytes).collect();
-        assert_eq!(code[1], 0x0001_0300);
+        assert_eq!(
+            code[1],
+            if special.is_some() {
+                0x0001_0600
+            } else {
+                0x0001_0300
+            }
+        );
         let module = d
             .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
             .unwrap();
@@ -135,16 +173,48 @@ fn run(device: &ash::Device, coherent: u32, alignment: u64, groups: u32, push: [
             .module(module)
             .stage(stage)
             .name(c"main");
-        let pipeline = d
-            .create_compute_pipelines(
+        let pipeline = if special.is_some() {
+            let value = local.to_ne_bytes();
+            let entries = [vk::SpecializationMapEntry::default().constant_id(5).size(4)];
+            let spec = vk::SpecializationInfo::default()
+                .map_entries(&entries)
+                .data(&value);
+            let shader = shader.specialization_info(&spec);
+            super::promotion::round_trip(d, recorder, |cache, flags, report| {
+                let mut out = vk::PipelineCreationFeedbackCreateInfo::default()
+                    .pipeline_creation_feedback(report);
+                let pipe = vk::ComputePipelineCreateInfo::default()
+                    .stage(shader)
+                    .layout(layout)
+                    .flags(flags)
+                    .push_next(&mut out);
+                d.create_compute_pipelines(cache, &[pipe], None)
+            })
+        } else {
+            d.create_compute_pipelines(
                 vk::PipelineCache::null(),
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(shader)
                     .layout(layout)],
                 None,
             )
-            .unwrap()[0];
+            .unwrap()[0]
+        };
         d.destroy_shader_module(module, None);
+        let layout = if special.is_some() {
+            // The pipeline retains its layout definition. Bind with a
+            // new, identically defined layout after releasing the original.
+            d.destroy_pipeline_layout(layout, None);
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&schemas)
+                    .push_constant_ranges(&constants),
+                None,
+            )
+            .unwrap()
+        } else {
+            layout
+        };
         let sizes = [vk::DescriptorPoolSize::default().ty(ty).descriptor_count(1)];
         let pool = d
             .create_descriptor_pool(
@@ -216,7 +286,11 @@ fn run(device: &ash::Device, coherent: u32, alignment: u64, groups: u32, push: [
         )
         .unwrap();
         d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
-        let result = check(std::slice::from_raw_parts(mapped, words), first..end, push);
+        let result = if recorder {
+            Ok(())
+        } else {
+            check(std::slice::from_raw_parts(mapped, words), first..end, push)
+        };
         d.unmap_memory(memory);
         d.destroy_fence(fence, None);
         d.destroy_command_pool(commands, None);

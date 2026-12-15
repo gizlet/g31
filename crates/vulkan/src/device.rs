@@ -1,4 +1,4 @@
-//! Small compute-only diagnostic device. All public entry points are reached
+//! Diagnostic compute and graphics device. Public entry points are reached
 //! through the loader's PFN tables. The queue never retains caller pointers.
 
 use crate::{LOADER_MAGIC, entry, queue};
@@ -11,13 +11,16 @@ use std::{
 };
 
 mod binding;
+pub(super) mod cache;
 mod command;
 pub(super) mod features;
 pub(crate) mod graphics;
 pub(crate) mod image;
 mod image_ops;
+mod maintenance;
 mod memory;
 mod pipeline;
+mod private;
 pub(crate) mod rendering;
 mod sampling;
 pub(crate) use pipeline::{Invocation, Recorded};
@@ -92,10 +95,11 @@ impl Allocator {
 struct Slot<T> {
     dispatch: usize,
     allocator: Allocator,
+    private: private::State,
     value: T,
 }
 
-trait Object: Handle + Copy {
+trait Object: Handle + Copy + private::Register {
     type Data;
     fn new_handle(
         value: Self::Data,
@@ -105,6 +109,7 @@ trait Object: Handle + Copy {
         let slot = Slot {
             dispatch: LOADER_MAGIC,
             allocator,
+            private: private::State::default(),
             value,
         };
         let object = if let Some(allocate) = allocator.allocate {
@@ -134,7 +139,20 @@ trait Object: Handle + Copy {
         if object.is_null() {
             return Err(OOM);
         }
-        Ok(Self::from_raw(object.expose_provenance() as u64))
+        let raw = object.expose_provenance() as u64;
+        let handle = Self::from_raw(raw);
+        // SAFETY: the freshly initialized slot has its final address, but
+        // has not yet been returned to the caller or the loader.
+        unsafe {
+            match Self::register(&(*object).value, raw) {
+                Ok(state) => (*object).private = state,
+                Err(err) => {
+                    handle.release();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(handle)
     }
 
     /// Handle type and lifetime follow the entry point's Vulkan valid usage.
@@ -153,6 +171,7 @@ trait Object: Handle + Copy {
             return;
         }
         unsafe {
+            (*ptr).private.retire(Self::TYPE, self.as_raw());
             let allocator = (*ptr).allocator;
             if let Some(free) = allocator.free {
                 ptr::drop_in_place(ptr);
@@ -181,6 +200,12 @@ unsafe extern "system" fn destroy<H: Object>(_: vk::Device, h: H, _: Alloc<'_>) 
 
 struct Logical {
     compute: &'static g31_abi::Compute,
+    private: private::State,
+    cache_control: bool,
+    maintenance4: bool,
+    gpu_id: u32,
+    programs: cache::Programs,
+    revision: u32,
     max_buffer_size: u64,
     queue: Queue,
     update_after_bind: bool,
@@ -248,6 +273,12 @@ impl Logical {
             .is_some_and(|r| graphics::table(r).is_some());
         Self {
             sampled,
+            private: private::State::default(),
+            cache_control: false,
+            maintenance4: false,
+            gpu_id: 0,
+            programs: cache::Programs::default(),
+            revision: 0,
             sampled_update: false,
             etc2: sampled,
             astc: sampled,
@@ -340,6 +371,14 @@ pub(super) unsafe extern "system" fn open(
             enabled.update,
             enabled.timeline,
         );
+        logical.private = private::State::new(enabled.private_data, info)?;
+        logical.cache_control = enabled.cache_control;
+        logical.maintenance4 = enabled.maintenance4;
+        logical.gpu_id = physical.gpu_id;
+        logical.revision = physical.revision;
+        if physical.gpu_id != 0 {
+            logical.programs = cache::Programs::with_disk(&logical, physical.application);
+        }
         logical.sampled_update = enabled.sampled_update;
         logical.etc2 = enabled.etc2;
         logical.astc = enabled.astc;
@@ -427,6 +466,9 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkQueueWaitIdle" => entry!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkGetDeviceProcAddr" => entry!(proc_addr, vk::PFN_vkGetDeviceProcAddr),
         _ => memory::lookup(command)
+            .or_else(|| maintenance::lookup(command))
+            .or_else(|| private::lookup(command))
+            .or_else(|| cache::lookup(command))
             .or_else(|| rendering::lookup(command))
             .or_else(|| graphics::lookup(command))
             .or_else(|| image::lookup(command))

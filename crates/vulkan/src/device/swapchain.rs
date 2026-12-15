@@ -105,7 +105,7 @@ struct Shared {
     state: Mutex<Cycle>,
 }
 pub(super) struct Chain {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     shared: Arc<Shared>,
     images: Vec<vk::Image>,
 }

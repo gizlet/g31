@@ -4,7 +4,7 @@
 use super::*;
 
 pub(in crate::device) struct Pass {
-    pub(super) device: vk::Device,
+    pub(in crate::device) device: vk::Device,
     pub(super) color: Attachment,
     resolve: Option<Attachment>,
 }

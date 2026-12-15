@@ -8,6 +8,9 @@ const SHADER: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 const BASE: u64 = 16;
 
 fn host() -> ash::Device {
+    host_features(false)
+}
+fn host_features(maintenance4: bool) -> ash::Device {
     // SAFETY: the test CPU queue exposes the regular ICD PFN table.
     unsafe {
         let api = g31_abi::resolve(
@@ -15,7 +18,8 @@ fn host() -> ash::Device {
             g31_abi::COMPUTE | g31_abi::COMPUTE_1D,
         )
         .unwrap();
-        let logical = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
+        let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
+        logical.maintenance4 = maintenance4;
         let device = vk::Device::new_handle(
             logical,
             Allocator::default(),
@@ -81,7 +85,17 @@ impl Case {
         Self::module(dynamic, late, size, SPIRV, 8)
     }
     fn module(dynamic: bool, late: bool, size: u64, spv: &[u8], push_size: u32) -> Self {
-        let api = host();
+        Self::new_with_features(dynamic, late, size, spv, push_size, false)
+    }
+    fn new_with_features(
+        dynamic: bool,
+        late: bool,
+        size: u64,
+        spv: &[u8],
+        push_size: u32,
+        maintenance4: bool,
+    ) -> Self {
+        let api = host_features(maintenance4);
         let ty = if dynamic {
             vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
         } else {
@@ -368,6 +382,39 @@ fn max_grid_zero_work_and_push_coverage_are_checked_independently() {
         api.cmd_dispatch(c, 1, 1, 1);
     });
     assert_eq!(result, Err(INVALID));
+}
+
+#[test]
+fn maintenance4_accepts_unwritten_push_words_but_still_checks_written_layouts() {
+    let c = Case::new_with_features(false, false, 128, SPIRV, 8, true);
+    c.write(0, 128);
+    c.record(&[], |d, cmd| unsafe { d.cmd_dispatch(cmd, 1, 1, 1) })
+        .unwrap();
+    assert_eq!(c.inspect().unwrap()[0].push, [0; 8]);
+    c.record(&[], |d, cmd| unsafe {
+        d.cmd_push_constants(cmd, c.layout, SHADER, 4, &37u32.to_ne_bytes());
+        d.cmd_dispatch(cmd, 1, 1, 1)
+    })
+    .unwrap();
+    assert_eq!(c.inspect().unwrap()[0].push, [0, 0, 0, 0, 37, 0, 0, 0]);
+    let ranges = [vk::PushConstantRange::default()
+        .stage_flags(SHADER)
+        .size(12)];
+    unsafe {
+        let incompatible = c
+            .api
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),
+                None,
+            )
+            .unwrap();
+        let result = c.record(&[], |d, cmd| {
+            d.cmd_push_constants(cmd, incompatible, SHADER, 4, &37u32.to_ne_bytes());
+            d.cmd_dispatch(cmd, 1, 1, 1)
+        });
+        assert_eq!(result, Err(INVALID));
+        c.api.destroy_pipeline_layout(incompatible, None);
+    }
 }
 
 #[test]

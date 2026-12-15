@@ -15,10 +15,7 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
         g31_abi::MAJOR,
         g31_abi::MINOR,
         g31_abi::API_BYTES,
-        g31_abi::GRAPHICS
-            | g31_abi::GRAPHICS_MSAA4
-            | g31_abi::GRAPHICS_RESOLVE_REGIONS
-            | g31_abi::GRAPHICS_SAMPLED,
+        g31_abi::GRAPHICS_TABLE_FEATURES,
     ) {
         return None;
     }
@@ -26,10 +23,50 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
     unsafe { (api.graphics)().as_ref() }
 }
 
+// A recorder's device token has no native Device behind it.
+#[cfg(test)]
+pub(crate) unsafe extern "C" fn fixture_gpu_revision(_: Token) -> u32 {
+    0
+}
+
+#[test]
+fn older_graphics_table_is_rejected_without_accessing_the_subtable() {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+    static OLD: OnceLock<g31_abi::Api> = OnceLock::new();
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn old_graphics() -> *const Graphics {
+        CALLED.store(true, Ordering::Relaxed);
+        ptr::null()
+    }
+    let api = OLD.get_or_init(|| {
+        // SAFETY: copy the static root callbacks. No render file is
+        // opened and the core permits closing a null handle.
+        let mut old = unsafe {
+            ptr::read(
+                g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES)
+                    .unwrap(),
+            )
+        };
+        old.header.features &= !g31_abi::GRAPHICS_REVISION;
+        old.graphics = old_graphics;
+        old
+    });
+    assert!(
+        table(&Render {
+            api,
+            device: ptr::null_mut()
+        })
+        .is_none()
+    );
+    assert!(!CALLED.load(Ordering::Relaxed));
+}
+
 pub(super) struct Pipeline {
     pub(super) device: vk::Device,
-    abi: &'static Graphics,
-    raw: Token,
+    program: Arc<cache::Executable>,
     layout: Arc<pipeline::PipelineLayout>,
     sampled: Option<usize>,
     format: vk::Format,
@@ -41,15 +78,6 @@ pub(super) struct Pipeline {
     offset: u32,
     viewport: Option<[u32; 2]>,
     scissor: Option<[u32; 2]>,
-}
-// SAFETY: raw is an immutable core executable and is released only after
-// every invocation that retained the associated Arc has retired.
-unsafe impl Send for Pipeline {}
-unsafe impl Sync for Pipeline {}
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        unsafe { (self.abi.destroy)(self.raw) }
-    }
 }
 
 #[derive(Default)]
@@ -500,7 +528,7 @@ impl Invocation {
             info.vertex_count = v.count;
             info.vertex_offset = v.offset;
             info.vertex_stride = v.pipeline.stride;
-            program = v.pipeline.raw;
+            program = v.pipeline.program.raw;
         }
         // SAFETY: handles and immutable program stay live through retirement.
         // The optional clear array is borrowed only for this call.

@@ -27,6 +27,7 @@ enum { G31_GL_FRAME_BLIT = 1048576 };
 enum { G31_GRAPHICS_MSAA4 = 2097152 };
 enum { G31_GRAPHICS_RESOLVE_REGIONS = 4194304 };
 enum { G31_GRAPHICS_SAMPLED = 8388608 };
+enum { G31_GRAPHICS_REVISION = 16777216 };
 struct g31_blit_request {
     int32_t src[4], dst[4];
     uint32_t mask, filter;
@@ -175,6 +176,9 @@ struct g31_graphics {
     void *(*blit_sampled)(void *device, const struct g31_graphics_sampling *source,
                          const struct g31_graphics_target *dst,
                          const struct g31_graphics_blit *region);
+    /* Requires G31_GRAPHICS_REVISION. The handle is borrowed for this
+     * call. Returns the raw kernel GPU revision or zero for NULL. */
+    uint32_t (*gpu_revision)(void *device);
 };
 struct g31_api_v1 {
     struct g31_header header;

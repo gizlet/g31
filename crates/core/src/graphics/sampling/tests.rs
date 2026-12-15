@@ -138,7 +138,8 @@ fn sampled_tail_distinguishes_descriptor_set_binding_and_empty_programs() {
     ));
     // SAFETY: modules, entry strings and output words are valid during each call.
     unsafe {
-        let api = g31_abi::resolve(crate::g31_get_api_v1, g31_abi::GRAPHICS_SAMPLED).unwrap();
+        let api =
+            g31_abi::resolve(crate::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES).unwrap();
         let table = (api.graphics)().as_ref().unwrap();
         let mut set = 81;
         let mut binding = 72;

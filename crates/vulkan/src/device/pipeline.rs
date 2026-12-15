@@ -6,8 +6,11 @@ use super::{
     *,
 };
 
+pub(super) mod creation;
 #[cfg(test)]
 mod indexed;
+mod interface;
+pub(super) use interface::needs_maintenance4;
 
 pub(super) const MAX_PUSH: usize = 62 * 4;
 pub(super) const MAX_SETS: usize = 8;
@@ -35,18 +38,8 @@ pub(super) struct Kernel {
     pub bytes: usize,
     pub local_x: u32,
     pub indexed: bool,
-    raw: g31_abi::Handle,
+    program: Arc<cache::Executable>,
     ops: &'static g31_abi::Compute,
-}
-// SAFETY: the core's compiled executable is immutable. Arc keeps the owning
-// reference live through every recording and execution that can use it.
-unsafe impl Send for Kernel {}
-unsafe impl Sync for Kernel {}
-
-impl Drop for Kernel {
-    fn drop(&mut self) {
-        unsafe { (self.ops.destroy)(self.raw) }
-    }
 }
 pub(super) enum Pipeline {
     Compute(Arc<Kernel>),
@@ -201,7 +194,7 @@ impl Invocation {
             if self.kernel.indexed {
                 (self.kernel.ops.submit_1d)(
                     render.device,
-                    self.kernel.raw,
+                    self.kernel.program.raw,
                     self.push.as_ptr(),
                     self.push.len(),
                     mem.bo,
@@ -212,7 +205,7 @@ impl Invocation {
             } else {
                 (self.kernel.ops.submit)(
                     render.device,
-                    self.kernel.raw,
+                    self.kernel.program.raw,
                     self.push.as_ptr(),
                     self.push.len(),
                     mem.bo,
@@ -296,24 +289,44 @@ unsafe extern "system" fn shader(
     })
 }
 
+impl creation::Description for vk::ComputePipelineCreateInfo<'_> {
+    const STAGES: u32 = 1;
+    fn parameters(&self) -> (vk::PipelineCreateFlags, *const c_void) {
+        (self.flags, self.p_next)
+    }
+    unsafe fn build(&self, request: &mut creation::Request<'_>) -> Result<Pipeline> {
+        unsafe { compile(self, request) }
+    }
+}
+
 unsafe fn compile(
-    device: vk::Device,
     info: &vk::ComputePipelineCreateInfo<'_>,
-    ops: &'static g31_abi::Compute,
-) -> Result<Arc<Kernel>> {
+    request: &mut creation::Request<'_>,
+) -> Result<Pipeline> {
+    let device = request.device;
+    let ops = request.logical.compute;
     let stage = &info.stage;
-    if !info.flags.is_empty()
+    if info.s_type != vk::StructureType::COMPUTE_PIPELINE_CREATE_INFO
+        || stage.s_type != vk::StructureType::PIPELINE_SHADER_STAGE_CREATE_INFO
+        || stage.p_name.is_null()
+    {
+        return Err(INVALID);
+    }
+    if !stage.p_next.is_null()
         || !stage.flags.is_empty()
         || stage.stage != vk::ShaderStageFlags::COMPUTE
-        || stage.p_name.is_null()
     {
         return Err(UNSUPPORTED);
     }
     let mut specs = Vec::<[u32; 2]>::new();
-    if let Some(spec) = unsafe { stage.p_specialization_info.as_ref() } {
+    if !stage.p_specialization_info.is_null() {
+        let spec = &unsafe { items(stage.p_specialization_info, 1)? }[0];
         if spec.map_entry_count > 62 {
             return Err(UNSUPPORTED);
         }
+        specs
+            .try_reserve_exact(spec.map_entry_count as usize)
+            .map_err(|_| OOM)?;
         for entry in unsafe { items(spec.p_map_entries, spec.map_entry_count)? } {
             let offset = entry.offset as usize;
             if entry.size != 4
@@ -337,21 +350,15 @@ unsafe fn compile(
     if shader.device != device || layout.device != device {
         return Err(INVALID);
     }
-    let words = &shader.words;
-    let raw = unsafe {
-        (ops.compile)(
-            words.as_ptr(),
-            words.len(),
-            stage.p_name,
-            specs.as_ptr().cast(),
-            specs.len(),
-        )
-    };
-    if raw.is_null() {
-        return Err(INVALID);
-    }
+    let key = cache::Key::compute(
+        &shader.words,
+        unsafe { CStr::from_ptr(stage.p_name) },
+        &specs,
+    )?;
+    let program = request.executable(key)?;
+    let raw = program.raw;
     let mut kernel = Kernel {
-        raw,
+        program,
         ops,
         layout,
         set: 0,
@@ -379,7 +386,7 @@ unsafe fn compile(
     kernel.set = set as usize;
     kernel.bytes = size as usize;
     kernel.indexed = indexed != 0;
-    Ok(Arc::new(kernel))
+    Ok(Pipeline::Compute(Arc::new(kernel)))
 }
 
 unsafe extern "system" fn pipelines(
@@ -390,25 +397,7 @@ unsafe extern "system" fn pipelines(
     alloc: Alloc<'_>,
     out: *mut vk::Pipeline,
 ) -> vk::Result {
-    status(|| unsafe {
-        if out.is_null() || !out.is_aligned() || count == 0 {
-            return Err(INVALID);
-        }
-        ptr::write_bytes(out, 0, count as usize);
-        if cache != vk::PipelineCache::null() {
-            return Err(UNSUPPORTED);
-        }
-        let ops = device.get()?.compute;
-        let mut failure = None;
-        for (index, info) in items(infos, count)?.iter().enumerate() {
-            let result = compile(device, info, ops)
-                .and_then(|k| create(out.add(index), alloc, Pipeline::Compute(k)));
-            if let Err(e) = result {
-                failure = Some(e);
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    })
+    unsafe { creation::batch(device, cache, count, infos, alloc, out) }
 }
 
 pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {

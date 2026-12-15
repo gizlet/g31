@@ -47,7 +47,7 @@ struct Contents {
 }
 
 pub(super) struct Set {
-    layout: Layout,
+    pub(super) layout: Layout,
     data: Mutex<Contents>,
 }
 impl Object for vk::DescriptorSet {
@@ -177,7 +177,7 @@ impl Bound {
 }
 
 pub(super) struct Pool {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     allocator: Allocator,
     flags: vk::DescriptorPoolCreateFlags,
     limit: u32,

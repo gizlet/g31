@@ -37,6 +37,12 @@ pub const GRAPHICS_MSAA4: u64 = 1 << 21;
 pub const GRAPHICS_RESOLVE_REGIONS: u64 = 1 << 22;
 /// A combined 2D image/sampler descriptor and sampled blits.
 pub const GRAPHICS_SAMPLED: u64 = 1 << 23;
+/// The graphics table appends the revision of the opened GPU.
+pub const GRAPHICS_REVISION: u64 = 1 << 24;
+/// Negotiate the complete current subtable before constructing &Graphics.
+/// The size of the root API does not encode the size of a subtable.
+pub const GRAPHICS_TABLE_FEATURES: u64 =
+    GRAPHICS | GRAPHICS_MSAA4 | GRAPHICS_RESOLVE_REGIONS | GRAPHICS_SAMPLED | GRAPHICS_REVISION;
 /// Private selector for legacy desktop state. Do not pass to EGL.
 pub const DESKTOP_COMPAT: u32 = 0x10030a2;
 
@@ -147,6 +153,8 @@ pub struct Graphics {
         *const GraphicsTarget,
         *const GraphicsBlit,
     ) -> Handle,
+    /// A borrowed device handle. Returns the raw kernel revision, or 0 for NULL.
+    pub gpu_revision: unsafe extern "C" fn(Handle) -> u32,
 }
 
 /// Absolute suballocation offset and row pitch in bytes, both multiples
@@ -381,7 +389,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, sampled_binding), 48);
         assert_eq!(std::mem::offset_of!(Graphics, submit_sampled), 56);
         assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
-        assert_eq!(size_of::<Graphics>(), 72);
+        assert_eq!(std::mem::offset_of!(Graphics, gpu_revision), 72);
+        assert_eq!(size_of::<Graphics>(), 80);
+        assert_eq!(GRAPHICS_REVISION, 1 << 24);
+        let prior = Header::new(GRAPHICS_TABLE_FEATURES & !GRAPHICS_REVISION);
+        assert!(!prior.supports(MAJOR, MINOR, API_BYTES, GRAPHICS_TABLE_FEATURES));
+        assert!(prior.supports(MAJOR, MINOR, API_BYTES, GRAPHICS_SAMPLED));
         assert_eq!(size_of::<GraphicsMip>(), 16);
         assert_eq!(size_of::<GraphicsSampling>(), 80);
         assert_eq!(std::mem::offset_of!(GraphicsSampling, level_count), 16);

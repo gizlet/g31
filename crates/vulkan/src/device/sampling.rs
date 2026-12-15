@@ -88,7 +88,7 @@ impl Settings {
 }
 
 pub(super) struct Sampler {
-    device: vk::Device,
+    pub(super) device: vk::Device,
     settings: Settings,
 }
 impl Object for vk::Sampler {
