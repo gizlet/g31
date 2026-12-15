@@ -91,6 +91,7 @@ impl Inputs {
         let streams = allocation(&packet.state.values)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)
+            + packet.position_w.as_ref().map_or(0, allocation)
             + packet.uv.as_ref().map_or(0, allocation)
             + packet.colors.as_ref().map_or(0, allocation);
         let next = self.projected(packet.vertices.len(), streams, false, 0)?;

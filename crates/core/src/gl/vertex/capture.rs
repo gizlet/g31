@@ -23,10 +23,11 @@ impl Drop for Session {
 }
 
 fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
-    open_program(locations, VERTEX, FRAGMENT, true)
+    open_program(0x30a0, locations, VERTEX, FRAGMENT, true)
 }
 
 fn open_program(
+    client: u32,
     locations: [u32; 3],
     vertex_src: &str,
     fragment: &str,
@@ -36,7 +37,7 @@ fn open_program(
     // ordinary complete 1x1 texture so the linked sampler is captured too.
     let (session, error) = unsafe {
         let gl = &*table();
-        let ctx = (gl.create)(0x30a0, null_mut());
+        let ctx = (gl.create)(client, null_mut());
         assert!(!ctx.is_null() && (gl.bind)(ctx));
         let session = Session(ctx);
         let error = (gl.get_proc)(c"glGetError".as_ptr());
@@ -75,13 +76,15 @@ fn open_program(
                 let s = t.new_shader(stage)?;
                 let shader = t.shader_mut(s)?;
                 shader.source = Arc::from(src);
-                shader.compile(c.client);
+                shader.compile_profile(c.client, c.compatibility);
                 assert!(shader.compiled(), "{}", shader.log);
                 t.attach(p, s, c.client)?;
             }
-            let position = if sampled { "corner" } else { "position" };
-            for (name, slot) in [position, "coordinate", "tint"].into_iter().zip(locations) {
-                t.bind_attribute(p, slot, name.as_bytes())?;
+            if !c.compatibility {
+                let position = if sampled { "corner" } else { "position" };
+                for (name, slot) in [position, "coordinate", "tint"].into_iter().zip(locations) {
+                    t.bind_attribute(p, slot, name.as_bytes())?;
+                }
             }
         }
         c.link(p)?;
@@ -98,6 +101,7 @@ fn open_program(
 #[test]
 fn standalone_xyz_uses_the_linked_position_slot_without_uv_or_color() {
     let (_ctx, error) = open_program(
+        0x30a0,
         [9, 0, 0],
         include_str!("../../../../compiler/tests/shaders/position3.vert"),
         include_str!("../../../../compiler/tests/shaders/position3.frag"),
@@ -116,7 +120,65 @@ fn standalone_xyz_uses_the_linked_position_slot_without_uv_or_color() {
         let state = packet.triangle_state(0, Default::default());
         assert_eq!(packet.vertices[0], [[1., 4.], [2., 5.], [3., 6.]]);
         assert_eq!(state.position_z, Some([7., 8., 9.]));
+        assert!(state.position_w.is_none());
         assert!(state.uv.is_none() && state.colors.is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn ftransform_preserves_homogeneous_w_and_expands_short_and_normalized_arrays() {
+    let (_ctx, error) = open_program(
+        g31_abi::DESKTOP_COMPAT,
+        [0; 3],
+        include_str!("../../../../compiler/tests/shaders/compat.vert"),
+        include_str!("../../../../compiler/tests/shaders/compat.frag"),
+        false,
+    );
+    let points = [[1f32, 2., 3., 0.5], [4., 5., 6., -2.], [7., 8., 9., 0.]];
+    let signed = [[-128i8, 127, 0, 127], [0, 0, 127, -128], [1, 2, 3, 64]];
+    // SAFETY: vertices and indices are readable for the full draw. Buffers
+    // are destroyed after capture, before inspecting the three packets.
+    unsafe {
+        let mut name = 0;
+        generate(1, &mut name);
+        bind_buffer(ARRAY, name);
+        data(
+            ARRAY,
+            size_of_val(&points) as isize,
+            points.as_ptr().cast(),
+            0x88e4,
+        );
+        attribute(0, 4, FLOAT, 0, 0, null());
+        enabled(0);
+        elements(TRIANGLES, 3, UBYTE, [1u8, 2, 0].as_ptr().cast());
+        assert_eq!(error(), 0);
+        subdata(ARRAY, 12, 4, f32::NAN.to_ne_bytes().as_ptr().cast());
+        arrays(TRIANGLES, 0, 3);
+        assert_eq!(error(), INVALID_OPERATION);
+        // The same 16-byte stride now supplies XYZ only. The padding NaN
+        // must be ignored and the fourth component filled with one.
+        attribute(0, 3, FLOAT, 0, 16, null());
+        arrays(TRIANGLES, 0, 3);
+        assert_eq!(error(), 0);
+        delete(1, &name);
+        attribute(0, 4, 0x1400, 1, 0, signed.as_ptr().cast());
+        arrays(TRIANGLES, 0, 3);
+        assert_eq!(error(), 0);
+    }
+    current(|c| {
+        assert_eq!(c.inputs.pending.len(), 3);
+        let first = &c.inputs.pending[0];
+        assert_eq!(first.state.program.active_attribute(), Some("gl_Vertex"));
+        assert_eq!(first.vertices[0], [[4., 5.], [7., 8.], [1., 2.]]);
+        let state = first.triangle_state(0, Default::default());
+        assert_eq!(state.position_z, Some([6., 9., 3.]));
+        assert_eq!(state.position_w, Some([-2., 0., 0.5]));
+        let short = c.inputs.pending[1].triangle_state(0, Default::default());
+        assert_eq!(short.position_z, Some([3., 6., 9.]));
+        assert_eq!(short.position_w, Some([1.; 3]));
+        let normal = c.inputs.pending[2].triangle_state(0, Default::default());
+        assert_eq!(normal.position_w, Some([1., -1., 64. / 127.]));
         Ok(())
     });
 }

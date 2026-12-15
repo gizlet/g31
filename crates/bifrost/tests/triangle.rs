@@ -147,8 +147,36 @@ fn packed_xyuv_and_short_xyz_layouts_do_not_expose_an_absent_slot() {
             assert!(b[2240..].iter().all(|&x| x == 0));
         } else {
             assert_eq!(wd(&b, 2248), Z[0].to_bits());
+            assert_eq!(wd(&b, 2252), 1.0f32.to_bits());
             assert!(b[2384 + 8 * n as usize..].iter().all(|&x| x == 0));
         }
+    }
+}
+
+#[test]
+fn homogeneous_positions_preserve_each_w_without_mutating_other_attributes() {
+    let w = [0.25f32, -3., -0.];
+    for mut state in [
+        RasterState {
+            position_z: Some(Z),
+            ..Default::default()
+        },
+        attributes(),
+    ] {
+        let mut expected = PASS.encode(A, 0x809).unwrap().geometry;
+        let mut encoded = expected;
+        state.apply(&mut expected, PASS.size, false).unwrap();
+        state.position_w = Some(w);
+        state.apply(&mut encoded, PASS.size, false).unwrap();
+        let stride = wd(&encoded, 776) as usize;
+        for (i, lane) in w.into_iter().enumerate() {
+            let at = EXTENDED_VERTICES + i * stride + 12;
+            assert_eq!(wd(&expected, at), 1f32.to_bits());
+            expected[at..at + 4].copy_from_slice(&lane.to_le_bytes());
+        }
+        // Both encodings reference the same descriptor shapes and shader
+        // slots. No division or sign handling belongs in the input encoder.
+        assert_eq!(encoded, expected);
     }
 }
 
@@ -157,6 +185,14 @@ fn reject_missing_or_nonfinite_attributes_and_stale_relocations() {
     let mut jobs = PASS.encode(A, 0x809).unwrap();
     let original = jobs.geometry;
     for invalid in [
+        RasterState {
+            position_w: Some([1.; 3]),
+            ..Default::default()
+        },
+        RasterState {
+            position_w: Some([1., f32::NEG_INFINITY, 1.]),
+            ..attributes()
+        },
         RasterState {
             position_z: None,
             ..attributes()

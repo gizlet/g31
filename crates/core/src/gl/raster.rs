@@ -160,6 +160,7 @@ impl State {
             stencil: (ds && self.stencil).then_some(self.stencil_test),
             uv: None,
             position_z: None,
+            position_w: None,
             colors: None,
             flip_y,
         })

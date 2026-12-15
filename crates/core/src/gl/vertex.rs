@@ -154,6 +154,7 @@ struct Packet {
     uv: Option<Vec<[[f32; 2]; 3]>>,
     vertices: Vec<[[f32; 2]; 3]>,
     position_z: Option<Vec<[f32; 3]>>,
+    position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
 }
 impl Packet {
@@ -164,6 +165,7 @@ impl Packet {
     ) -> g31_linux::RasterState {
         state.uv = self.uv.as_ref().map(|uv| uv[index]);
         state.position_z = self.position_z.as_ref().map(|z| z[index]);
+        state.position_w = self.position_w.as_ref().map(|w| w[index]);
         state.colors = self.colors.as_ref().map(|colors| colors[index]);
         state
     }
@@ -371,6 +373,7 @@ fn append(
     vertices: Vec<[[f32; 2]; 3]>,
     uv: Option<Vec<[[f32; 2]; 3]>>,
     position_z: Option<Vec<[f32; 3]>>,
+    position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
 ) -> Result<()> {
     if uv
@@ -380,7 +383,11 @@ fn append(
         || position_z
             .as_ref()
             .is_some_and(|v| v.len() != vertices.len())
-        || position_z.is_some() != (state.program.position_components() == 3)
+        || position_z.is_some() != (state.program.position_components() >= 3)
+        || position_w
+            .as_ref()
+            .is_some_and(|v| v.len() != vertices.len())
+        || position_w.is_some() != (state.program.position_components() == 4)
         || colors.as_ref().is_some_and(|v| v.len() != vertices.len())
         || colors.is_some() != state.program.color_attribute().is_some()
     {
@@ -396,6 +403,7 @@ fn append(
         .flatten()
         .flatten()
         .chain(position_z.iter().flatten().flatten())
+        .chain(position_w.iter().flatten().flatten())
         .chain(colors.iter().flatten().flatten().flatten())
         .any(|v| !v.is_finite())
     {
@@ -406,6 +414,7 @@ fn append(
         vertices,
         uv,
         position_z,
+        position_w,
         colors,
         raster: c.raster,
     };
@@ -444,6 +453,7 @@ pub(super) fn append_legacy(c: &mut Binding, draws: Vec<LegacyDraw>) -> Result<(
                 single(vertices)?,
                 uv.map(single).transpose()?,
                 z,
+                None,
                 colors.map(single).transpose()?,
             )
         });
@@ -498,23 +508,35 @@ unsafe fn draw(
         };
         let [position, texture, color] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
-        let (vertices, position_z) = match state.program.position_components() {
-            2 if has_position => (unsafe { arrays.gather(position, &order)? }, None),
-            2 => (zeros(n)?, None),
-            3 if has_position => {
+        let (vertices, position_z, position_w) = match state.program.position_components() {
+            2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
+            2 => (zeros(n)?, None, None),
+            width @ (3 | 4) if has_position => {
                 // Keep XY packed for the existing triangle encoding. Capture
-                // XYZ in a single read so a VBO update cannot split a position.
+                // XYZW in one read so VBO updates cannot split a position.
                 let mut z = Vec::new();
                 z.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+                let mut w = (width == 4).then(Vec::new);
+                if let Some(w) = &mut w {
+                    w.try_reserve_exact(n).map_err(|_| OUT_OF_MEMORY)?;
+                }
                 let xy = unsafe {
                     arrays.gather_with(position, &order, |triangle| {
                         z.push(triangle.map(|[_, _, z, _]| z));
+                        if let Some(w) = &mut w {
+                            w.push(triangle.map(|[_, _, _, w]| w));
+                        }
                         triangle.map(|[x, y, _, _]| [x, y])
                     })?
                 };
-                (xy, Some(z))
+                (xy, Some(z), w)
             }
-            3 => (zeros(n)?, Some(zeros(n)?)),
+            3 => (zeros(n)?, Some(zeros(n)?), None),
+            4 => {
+                let mut w = zeros(n)?;
+                w.fill([1.; 3]);
+                (zeros(n)?, Some(zeros(n)?), Some(w))
+            }
             _ => return Err(INVALID_OPERATION),
         };
         let uv = state
@@ -527,7 +549,7 @@ unsafe fn draw(
             .color_attribute()
             .map(|_| unsafe { arrays.gather(color, &order) })
             .transpose()?;
-        append(c, state, vertices, uv, position_z, colors)
+        append(c, state, vertices, uv, position_z, position_w, colors)
     })
 }
 

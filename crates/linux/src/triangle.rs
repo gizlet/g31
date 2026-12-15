@@ -62,7 +62,7 @@ fn vertex_layout(
 ) -> io::Result<(u64, u64, u64)> {
     let xyz = match program.map_or(2, Program::position_components) {
         2 => false,
-        3 => true,
+        3 | 4 => true,
         _ => return Err(invalid("unsupported vertex position width")),
     };
     let uv = program.is_some_and(|p| p.uv_attribute().is_some());

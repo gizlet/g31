@@ -115,6 +115,8 @@ pub struct RasterState {
     pub stencil: Option<StencilTest>,
     /// Object-space Z of each vertex. Absent for the packed vec2 path.
     pub position_z: Option<[f32; 3]>,
+    /// Homogeneous object-space W. An XYZ input expands with W = 1.
+    pub position_w: Option<[f32; 3]>,
     /// For vec2 positions, UV occupies the zw lanes of the position fetch.
     /// With position_z set, it has a separate attribute index.
     pub uv: Option<[[f32; 2]; 3]>,
@@ -136,6 +138,7 @@ impl Default for RasterState {
             depth: None,
             stencil: None,
             position_z: None,
+            position_w: None,
             uv: None,
             colors: None,
         }
@@ -143,6 +146,27 @@ impl Default for RasterState {
 }
 
 impl RasterState {
+    /// Validate captured lanes before a streamed pass submits its first job.
+    /// Z selects the independent RGBA32F fetch. The packed XYUV stream
+    /// cannot also carry a homogeneous coordinate.
+    pub fn validate_vertex_inputs(&self) -> Result<(), Error> {
+        if self.uv.iter().flatten().flatten().any(|x| !x.is_finite())
+            || self.position_z.iter().flatten().any(|x| !x.is_finite())
+            || self.position_w.iter().flatten().any(|x| !x.is_finite())
+            || self.position_w.is_some() && self.position_z.is_none()
+            || self
+                .colors
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|x| !x.is_finite())
+            || self.colors.is_some() && (self.position_z.is_none() || self.uv.is_none())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        Ok(())
+    }
+
     /// A depth/stencil restore must export shader values after the
     /// fragment invocation, regardless of fixed-function early test state.
     pub fn depth_restore() -> Self {
@@ -190,18 +214,7 @@ impl RasterState {
         if self.color_mask > 15 || (!has_zs && (self.depth.is_some() || self.stencil.is_some())) {
             return Err(Error::InvalidTarget);
         }
-        if self.uv.iter().flatten().flatten().any(|x| !x.is_finite())
-            || self.position_z.iter().flatten().any(|x| !x.is_finite())
-            || self
-                .colors
-                .iter()
-                .flatten()
-                .flatten()
-                .any(|x| !x.is_finite())
-            || self.colors.is_some() && (self.position_z.is_none() || self.uv.is_none())
-        {
-            return Err(Error::InvalidTarget);
-        }
+        self.validate_vertex_inputs()?;
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);
         let sc = self.scissor.unwrap_or(full);
@@ -209,7 +222,13 @@ impl RasterState {
             return Err(Error::InvalidExtent);
         }
         if let Some(z) = self.position_z {
-            bind_vertex_inputs(b, z, self.uv, self.colors)?;
+            bind_vertex_inputs(
+                b,
+                z,
+                self.position_w.unwrap_or([1.; 3]),
+                self.uv,
+                self.colors,
+            )?;
         } else if let Some(uv) = self.uv {
             for (i, [u, v]) in uv.into_iter().enumerate() {
                 word(b, 968 + 16 * i, u.to_bits());

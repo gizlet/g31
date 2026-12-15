@@ -36,7 +36,14 @@ struct Packet {
 }
 
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
-    if program.position_components() != if state.position_z.is_some() { 3 } else { 2 }
+    state.validate_vertex_inputs().map_err(io::Error::other)?;
+    let position = match program.position_components() {
+        2 => state.position_z.is_none(),
+        3 => state.position_z.is_some() && state.position_w.is_none(),
+        4 => state.position_z.is_some(),
+        _ => false,
+    };
+    if !position
         || program.uv_attribute().is_some() != state.uv.is_some()
         || program.color_attribute().is_some() != state.colors.is_some()
         || state.colors.is_some()
@@ -1024,6 +1031,72 @@ mod tests {
             );
             assert_eq!(ptr(g, 1600) as u32, draws[i].uniforms[2].to_bits());
         }
+    }
+
+    #[test]
+    fn compatibility_fetches_xyzw_and_reuses_the_xyz_descriptor_without_precorrection() {
+        use g31_compiler::graphics::{Stage, compile_compat_vertex, compile_shader, link};
+        let vs = compile_compat_vertex(include_str!("../../../compiler/tests/shaders/compat.vert"))
+            .unwrap();
+        let fs = compile_shader(
+            Stage::Fragment,
+            include_str!("../../../compiler/tests/shaders/compat.frag"),
+        )
+        .unwrap();
+        let program = link(&vs, &fs).unwrap();
+        assert_eq!(program.position_components(), 4);
+        assert_eq!(program.uniform_words(), 20);
+        let mut uniforms = [0.; 20];
+        for i in [0, 5, 10, 15, 16, 19] {
+            uniforms[i] = 1.;
+        }
+        let draws = [BatchDraw {
+            program: &program,
+            triangle: INPUT,
+            uniforms: &uniforms,
+        }; 2];
+        let mut plan = Plan::new(&draws).unwrap();
+        assert!(plan.encode(BASE, 0x809).is_err());
+        let z = [-0.5, 1., 0.125];
+        let w = [0.25, -1.5, 0.];
+        plan.states[0].position_z = Some(z);
+        plan.states[1].position_z = Some(z);
+        plan.states[1].position_w = Some(w);
+        let packet = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&packet, map()).unwrap();
+        space.check(&vt).unwrap();
+        space.check(&fs).unwrap();
+        for (i, geometry) in packet.draws.iter().enumerate() {
+            let base = BASE.geometry + (GEOMETRY_BYTES * i) as u64;
+            assert_eq!(
+                ptr(geometry, 768),
+                (base + triangle::EXTENDED_VERTICES as u64) | 1
+            );
+            assert_eq!(ptr(geometry, 776), 48 << 32 | 16);
+            for (j, [x, y]) in INPUT.points.into_iter().enumerate() {
+                let at = triangle::EXTENDED_VERTICES + 16 * j;
+                let got = std::array::from_fn(|k| {
+                    let start = at + 4 * k;
+                    f32::from_le_bytes(geometry[start..start + 4].try_into().unwrap())
+                });
+                assert_eq!(got, [x, y, z[j], if i == 0 { 1. } else { w[j] }]);
+            }
+        }
+        let xyz = compile_shader(
+            Stage::Vertex,
+            include_str!("../../../compiler/tests/shaders/position3.vert"),
+        )
+        .unwrap();
+        let tint = compile_shader(
+            Stage::Fragment,
+            include_str!("../../../compiler/tests/shaders/position3.frag"),
+        )
+        .unwrap();
+        let xyz_program = link(&xyz, &tint).unwrap();
+        assert!(vertex_bindings(&xyz_program, &plan.states[0]).is_ok());
+        assert!(vertex_bindings(&xyz_program, &plan.states[1]).is_err());
+        plan.states[1].position_w = Some([f32::NAN; 3]);
+        assert!(vertex_bindings(&program, &plan.states[1]).is_err());
     }
 
     #[test]

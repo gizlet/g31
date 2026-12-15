@@ -167,6 +167,7 @@ fn vec4(b: &mut [u8], at: usize, values: [f32; 4]) {
 pub(crate) fn bind_vertex_inputs(
     b: &mut [u8; GEOMETRY_BYTES],
     z: [f32; 3],
+    w: [f32; 3],
     uv: Option<[[f32; 2]; 3]>,
     colors: Option<[[f32; 4]; 3]>,
 ) -> Result<(), Error> {
@@ -186,7 +187,8 @@ pub(crate) fn bind_vertex_inputs(
         let old = VERTICES + i * 16;
         b.copy_within(old..old + 8, at);
         word(b, at + 8, depth.to_bits());
-        word(b, at + 12, 1.0f32.to_bits());
+        // W belongs to the input, prior to the MVP and perspective divide.
+        word(b, at + 12, w[i].to_bits());
         if let Some(tex) = uv {
             vec4(b, at + 16, [tex[i][0], tex[i][1], 0.0, 1.0]);
         }
