@@ -27,6 +27,12 @@ on:
 
 permissions: {}
 
+# A fresh ARM64 pod downloads distro packages, Rust and the registry locks.
+# Keep Cargo's offline compile/test phase separate from these cold fetches.
+env:
+  CARGO_NET_RETRY: 4
+  CARGO_HTTP_TIMEOUT: 300
+
 jobs:
   start:
     if: >-
@@ -52,7 +58,7 @@ jobs:
         needs.start.outputs.run == 'true'
         || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
     runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
-    timeout-minutes: 45
+    timeout-minutes: 150
     outputs:
       revision: ${{ steps.identity.outputs.revision }}
       digest: ${{ steps.identity.outputs.digest }}
@@ -60,8 +66,8 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: ci-${{ needs.start.outputs.number || github.run_id }}
-      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+      group: ci-${{ needs.start.outputs.number || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref) || github.run_id }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -72,9 +78,9 @@ jobs:
         run: |
           test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = aarch64
-          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! dpkg-query -W libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth; then
-            sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends build-essential xz-utils libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth
+          if ! command -v cc || ! command -v xz || ! command -v objcopy || ! dpkg-query -W libc6-dev libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth; then
+            sudo apt-get -o Acquire::Retries=3 update -q
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc libc6-dev binutils xz-utils libvulkan1 libegl1 libglvnd-dev libx11-dev libx11-xcb1 xvfb xauth
           fi
       - &rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
@@ -84,6 +90,7 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo xtask fetch
       - run: cargo xtask verify
+      - run: cargo clippy --workspace --offline --locked --all-targets -- -D warnings
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
       - name: Exercise GLVND with the staged EGL vendor
@@ -102,6 +109,8 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
+      - name: Verify Vulkan descriptor capture through the system loader
+        run: cargo test --offline --locked -p g31-vulkan loader_vk04_submit -- --ignored
       - name: Record the exact tested inputs and package digest
         id: identity
         run: |
@@ -118,7 +127,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && inputs.upload && inputs.pull_request_number == '')
     runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
-    timeout-minutes: 45
+    timeout-minutes: 150
     permissions:
       contents: read
     steps:

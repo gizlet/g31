@@ -8,6 +8,16 @@ use std::{fs, path::Path, process::Command};
 fn loaders() -> Result<()> {
     package::probe_egl()?;
     probe_glx()?;
+    run(Command::new("cargo").args([
+        "test",
+        "--offline",
+        "--locked",
+        "-p",
+        "g31-vulkan",
+        "loader_vk04_submit",
+        "--",
+        "--ignored",
+    ]))?;
     let root = Path::new("dist/runtime").canonicalize()?;
     run(Command::new("cargo")
         .args([
