@@ -10,10 +10,20 @@ use g31_core as _;
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::null,
+    sync::OnceLock,
 };
 type P = *mut c_void;
 type Proc = *const c_void;
 type GetProc = unsafe extern "C" fn(*const u8) -> Proc;
+const REQUIRED: u64 =
+    g31_abi::LINEAR | g31_abi::PRIME | g31_abi::CLEAR_RGBA8 | g31_abi::SHADER_OBJECTS;
+type RemoveConfig = unsafe extern "C" fn(P, P);
+static REMOVE_CONFIG: OnceLock<RemoveConfig> = OnceLock::new();
+#[repr(C)]
+struct ExportsPrefix {
+    before: [Proc; 8],
+    remove_config: Option<RemoveConfig>,
+}
 #[repr(C)]
 pub struct Imports {
     screen_supported: extern "C" fn(P, i32) -> i32,
@@ -45,17 +55,27 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
         return null();
     }
     // SAFETY: GLVND provides a borrowed NUL-terminated GLubyte string.
-    match unsafe { CStr::from_ptr(name.cast()) }.to_bytes() {
-        b"glXGetClientString" => client_string as Proc,
-        name => {
-            let p = config::proc(name);
-            if !p.is_null() {
-                return p;
-            }
-            let p = drawable::proc(name);
-            if p.is_null() { context::proc(name) } else { p }
+    let bytes = unsafe { CStr::from_ptr(name.cast()) }.to_bytes();
+    if bytes == b"glXGetClientString" {
+        return client_string as Proc;
+    }
+    for lookup in [config::proc, drawable::proc, context::proc] {
+        let p = lookup(bytes);
+        if !p.is_null() {
+            return p;
         }
     }
+    if bytes.starts_with(b"gl")
+        && !bytes.starts_with(b"glX")
+        && let Some(api) = g31_abi::core(REQUIRED)
+    {
+        // SAFETY: versioned core returns a resident GL table. Original name
+        // remains NUL terminated for the duration of the lookup.
+        if let Some(gl) = unsafe { (api.gl)().as_ref() } {
+            return unsafe { (gl.get_proc)(name.cast()) };
+        }
+    }
+    null()
 }
 extern "C" fn dispatch(_: *const u8) -> Proc {
     null()
@@ -75,9 +95,14 @@ pub unsafe extern "C" fn __glx_Main(
         || exports.is_null()
         || vendor.is_null()
         || out.is_null()
-        || g31_abi::core(g31_abi::PRIME).is_none()
+        || g31_abi::core(REQUIRED).is_none()
     {
         return 0;
+    }
+    // SAFETY: GLVND 1.0 supplies a complete exports table. Its FBConfig
+    // mapping is process-wide, independent of the display-side GLX map.
+    if let Some(remove) = unsafe { (*exports.cast::<ExportsPrefix>()).remove_config } {
+        let _ = REMOVE_CONFIG.set(remove);
     }
     // SAFETY: only write the full 1.0 structure after all handshakes succeed.
     unsafe {

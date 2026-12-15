@@ -6,12 +6,20 @@
 #include <GL/glx.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define LOOKUP(name) __typeof__(&name) p_##name = (__typeof__(&name))i.getProcAddress((const GLubyte *)#name); assert(p_##name)
 _Static_assert(sizeof(XVisualInfo) == 64, "XVisualInfo");
 _Static_assert(sizeof(__GLXapiImports) == 72, "GLVND GLX imports");
+_Static_assert(offsetof(__GLXapiExports,removeVendorFBConfigMapping)==64,"GLVND config release");
+
+static unsigned released=0;
+static void remove_config(Display *d, GLXFBConfig config) {
+    assert(d && config);
+    ++released;
+}
 
 int main(void) {
     void *so = dlopen("libGLX_g31.so.0", RTLD_NOW | RTLD_LOCAL);
@@ -19,6 +27,7 @@ int main(void) {
     __PFNGLXMAINPROC start = (__PFNGLXMAINPROC)dlsym(so, "__glx_Main");
     __GLXapiImports i = {0};
     __GLXapiExports e = {0};
+    e.removeVendorFBConfigMapping=remove_config;
     assert(start && start(GLX_VENDOR_ABI_VERSION, &e, (__GLXvendorInfo *)&e, &i));
     LOOKUP(glXGetClientString);
     LOOKUP(glXQueryServerString);
@@ -28,6 +37,20 @@ int main(void) {
     LOOKUP(glXGetVisualFromFBConfig);
     LOOKUP(glXChooseVisual);
     LOOKUP(glXGetConfig);
+    const char *required[]={
+        "glXChooseVisual","glXCopyContext","glXCreateContext","glXCreateGLXPixmap",
+        "glXDestroyContext","glXDestroyGLXPixmap","glXGetConfig","glXIsDirect",
+        "glXMakeCurrent","glXSwapBuffers","glXUseXFont","glXWaitGL","glXWaitX",
+        "glXQueryServerString","glXGetClientString","glXQueryExtensionsString",
+        "glXChooseFBConfig","glXCreateNewContext","glXCreatePbuffer","glXCreatePixmap",
+        "glXCreateWindow","glXDestroyPbuffer","glXDestroyPixmap","glXDestroyWindow",
+        "glXGetFBConfigAttrib","glXGetFBConfigs","glXGetSelectedEvent","glXGetVisualFromFBConfig",
+        "glXMakeContextCurrent","glXQueryContext","glXQueryDrawable","glXSelectEvent",
+        "glCreateShader","glShaderSource","glCompileShader","glGetError"
+    };
+    for(size_t j=0;j<sizeof(required)/sizeof(*required);j++)
+        assert(i.getProcAddress((const GLubyte *)required[j]));
+    unsigned expected=0;
     for(int round=0;round<3;round++) {
         Display *d=XOpenDisplay(NULL);
         assert(d && ScreenCount(d)==2);
@@ -39,6 +62,7 @@ int main(void) {
             int n=0;
             GLXFBConfig *all=p_glXGetFBConfigs(d,s,&n);
             assert(all && n>0);
+            expected+=(unsigned)n;
             int again=0;
             GLXFBConfig *dup=p_glXGetFBConfigs(d,s,&again);
             assert(dup && n==again && dup[0]==all[0]);
@@ -66,6 +90,7 @@ int main(void) {
         }
         assert(!i.isScreenSupported(d,2));
         XCloseDisplay(d);
+        assert(released==expected);
     }
     dlclose(so);
     return 0;

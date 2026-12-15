@@ -27,21 +27,38 @@ const INVALID_VALUE: u32 = 0x501;
 const INVALID_ENUM: u32 = 0x500;
 const COLOR_BUFFER_BIT: u32 = 0x4000;
 
-#[derive(Default)]
 struct State {
     color: [u8; 4],
-    error: u32,
+    record_error: extern "C" fn(u32),
 }
 
 impl State {
     fn fail(&mut self, error: u32) {
-        if self.error == 0 {
-            self.error = error
+        (self.record_error)(error)
+    }
+}
+
+struct Shared {
+    api: &'static g31_abi::GlApi,
+    handle: P,
+}
+
+// SAFETY: application commands use the core's thread-local binding. The
+// GLX context permits only one active thread, and all sharing operations
+// retain the source context through the call.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // SAFETY: current GLX bindings retain their context through unbind.
+        unsafe {
+            (self.api.destroy)(self.handle);
         }
     }
 }
 
 pub struct Context {
+    gl: Shared,
     owner: Weak<Client>,
     screen: Arc<Screen>,
     config_index: usize,
@@ -87,7 +104,7 @@ fn supported(cfg: &Config) -> bool {
 }
 
 fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool) -> Option<P> {
-    screen.render.as_ref()?;
+    let render = screen.render.as_ref()?;
     let cfg = &screen.configs[i];
     if !supported(cfg) {
         return None;
@@ -102,6 +119,15 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
         Some(parent)
     };
     let share_id = shared.as_ref().map_or(0, |ctx| ctx.xid);
+    let share = shared.as_ref().map_or(null_mut(), |ctx| ctx.gl.handle);
+    // SAFETY: the screen requires SHADER_OBJECTS. All shared handles are
+    // obtained from this same screen and remain live until creation returns.
+    let api = unsafe { (render.api.gl)().as_ref() }?;
+    let handle = unsafe { (api.create)(0x30a2, share) };
+    if handle.is_null() {
+        return None;
+    }
+    let gl = Shared { api, handle };
     let xid = c.conn.generate_id().ok()?;
     let mut map = lock(&c.contexts);
     map.try_reserve(1).ok()?;
@@ -129,12 +155,16 @@ fn create(c: &Arc<Client>, screen: Arc<Screen>, i: usize, share: P, legacy: bool
     .check()
     .ok()?;
     let context = Arc::new(Context {
+        gl,
         owner: Arc::downgrade(c),
         screen,
         config_index: i,
         xid,
         bound: AtomicBool::new(false),
-        state: Mutex::default(),
+        state: Mutex::new(State {
+            color: [0; 4],
+            record_error: api.record_error,
+        }),
     });
     if !glx::is_direct(&c.conn, xid).ok()?.reply().ok()?.is_direct {
         return None;
@@ -245,8 +275,16 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
         if draw != 0 || read != 0 {
             return None;
         }
-        CURRENT.with_borrow_mut(|slot| *slot = None);
-        return Some(());
+        return CURRENT.with_borrow_mut(|slot| {
+            // SAFETY: null explicitly unbinds the current core context.
+            if let Some(current) = slot
+                && !unsafe { (current.context.gl.api.bind)(null_mut()) }
+            {
+                return None;
+            }
+            *slot = None;
+            Some(())
+        });
     }
     let c = client(d)?;
     let context = lookup(&c, p)?;
@@ -268,11 +306,22 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
         if let Some(current) = slot
             && Arc::ptr_eq(&current.context, &context)
         {
+            // Another client API may have changed the active core context
+            // on this thread since the previous GLX bind.
+            if !unsafe { (context.gl.api.bind)(context.gl.handle) } {
+                return None;
+            }
             current.draw = back;
             current.read = front;
             return Some(());
         }
         if context.bound.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: the new binding is exclusively reserved on this thread.
+        // A failed bind leaves both previous GLX and core bindings intact.
+        if !unsafe { (context.gl.api.bind)(context.gl.handle) } {
+            context.bound.store(false, Ordering::Release);
             return None;
         }
         *slot = Some(Current {
@@ -402,9 +451,6 @@ unsafe extern "C" fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, ty
         }
     })
 }
-extern "C" fn error() -> u32 {
-    with_current(|_, _, s| std::mem::take(&mut s.error))
-}
 
 pub fn proc(name: &[u8]) -> Proc {
     match name {
@@ -422,7 +468,6 @@ pub fn proc(name: &[u8]) -> Proc {
         b"glXWaitX" => wait_x as Proc,
         b"glClearColor" => clear_color as Proc,
         b"glClear" => clear as Proc,
-        b"glGetError" => error as Proc,
         b"glReadPixels" => read_pixels as Proc,
         _ => null(),
     }

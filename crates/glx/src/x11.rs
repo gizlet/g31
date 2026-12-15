@@ -157,7 +157,7 @@ fn token(list: &CStr, wanted: &[u8]) -> bool {
 }
 
 fn open_render(c: &XCBConnection, root: u32) -> Option<Render> {
-    let api = abi::core(abi::LINEAR | abi::PRIME | abi::CLEAR_RGBA8)?;
+    let api = abi::core(super::REQUIRED)?;
     let dri = dri3::query_version(c, 1, 2).ok()?.reply().ok()?;
     let present = present::query_version(c, 1, 2).ok()?.reply().ok()?;
     let sync = sync::initialize(c, 3, 1).ok()?.reply().ok()?;
@@ -261,7 +261,22 @@ impl Client {
 static CLIENTS: Mutex<Vec<(usize, Arc<Client>)>> = Mutex::new(Vec::new());
 
 unsafe extern "C" fn closed(dpy: P, _: *mut Codes) -> i32 {
-    lock(&CLIENTS).retain(|(key, _)| *key != dpy as usize);
+    let client = {
+        let mut clients = lock(&CLIENTS);
+        clients
+            .iter()
+            .position(|(key, _)| *key == dpy as usize)
+            .map(|i| clients.swap_remove(i).1)
+    };
+    if let (Some(c), Some(remove)) = (client, super::REMOVE_CONFIG.get()) {
+        for screen in lock(&c.screens).values() {
+            for config in &screen.configs {
+                // SAFETY: config addresses must remain stable until the
+                // GLVND map no longer keeps their vendor association.
+                unsafe { remove(dpy, config.key()) }
+            }
+        }
+    }
     0
 }
 
