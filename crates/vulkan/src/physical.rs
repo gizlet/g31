@@ -1,5 +1,6 @@
 //! Mandatory physical-device dispatch slots in the loader's ICD table.
 //! The experimental route has one scalar compute family and no version claim.
+mod extended;
 
 use super::{Instance, LOADER_MAGIC, device::open as create_device, queue::Render};
 use super::{entry, enumerate_extensions};
@@ -13,6 +14,11 @@ pub(super) struct Physical {
     pub render: Arc<Render>,
     gpu_id: u32,
     heap_size: u64,
+}
+impl Physical {
+    pub(super) fn buffer_limit(&self) -> u64 {
+        self.heap_size.min(u64::from(u32::MAX))
+    }
 }
 
 fn valid_node(path: &str) -> bool {
@@ -125,7 +131,7 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkEnumerateDeviceExtensionProperties" => {
             entry!(extensions, vk::PFN_vkEnumerateDeviceExtensionProperties)
         }
-        _ => None,
+        _ => extended::lookup(command),
     }
 }
 
@@ -149,33 +155,7 @@ unsafe extern "system" fn features2(
     };
     out.features = vk::PhysicalDeviceFeatures::default();
     let supported = unsafe { get(device) }.is_some();
-    let mut p = out.p_next;
-    for _ in 0..256 {
-        if p.is_null() {
-            return;
-        }
-        unsafe {
-            let head = &*p.cast::<vk::BaseOutStructure<'_>>();
-            let next = head.p_next.cast();
-            match head.s_type {
-                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
-                    (*p.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>())
-                        .timeline_semaphore = supported.into()
-                }
-                vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
-                    let flags = vk::PhysicalDeviceDescriptorIndexingFeatures {
-                        p_next: next,
-                        descriptor_binding_storage_buffer_update_after_bind: supported.into(),
-                        ..Default::default()
-                    };
-                    p.cast::<vk::PhysicalDeviceDescriptorIndexingFeatures<'_>>()
-                        .write(flags);
-                }
-                _ => (),
-            }
-            p = next;
-        }
-    }
+    unsafe { super::device::features::report(out.p_next, supported) };
 }
 
 unsafe extern "system" fn properties(
@@ -215,7 +195,7 @@ unsafe extern "system" fn properties(
     l.max_per_stage_descriptor_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
-    l.max_storage_buffer_range = u32::MAX;
+    l.max_storage_buffer_range = device.buffer_limit() as u32;
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
     l.min_memory_map_alignment = 4096;
@@ -267,18 +247,32 @@ unsafe extern "system" fn queue_properties(
     let Some(count) = (unsafe { count.as_mut() }) else {
         return;
     };
-    if unsafe { get(device) }.is_none() {
+    let Some(physical) = (unsafe { get(device) }) else {
         *count = 0;
         return;
-    }
+    };
     if !out.is_null() {
         if *count == 0 {
             return;
         }
+        let mut flags = vk::QueueFlags::COMPUTE;
+        if physical.render.api.header.supports(
+            g31_abi::MAJOR,
+            g31_abi::MINOR,
+            g31_abi::API_BYTES,
+            g31_abi::BUFFER_TRANSFER,
+        ) {
+            flags |= vk::QueueFlags::TRANSFER;
+        }
         unsafe {
             out.write(vk::QueueFamilyProperties {
-                queue_flags: vk::QueueFlags::COMPUTE,
+                queue_flags: flags,
                 queue_count: 1,
+                min_image_transfer_granularity: vk::Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
                 ..Default::default()
             })
         };

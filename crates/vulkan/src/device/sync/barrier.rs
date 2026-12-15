@@ -1,0 +1,118 @@
+//! A single compute/transfer queue completes each operation before starting
+//! its successor. A supported dependency can therefore use the existing
+//! execution and memory ordering, without retaining any VkDependencyInfo.
+use super::*;
+use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
+
+pub(super) fn queue_stages(stages: Stage) -> Result {
+    let supported = Stage::TOP_OF_PIPE
+        | Stage::BOTTOM_OF_PIPE
+        | Stage::DRAW_INDIRECT
+        | Stage::COMPUTE_SHADER
+        | Stage::ALL_TRANSFER
+        | Stage::COPY
+        | Stage::CLEAR
+        | Stage::ALL_COMMANDS;
+    if !supported.contains(stages) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
+    queue_stages(stage & !Stage::HOST)?;
+    let all = stage.contains(Stage::ALL_COMMANDS);
+    let mut valid = Access::empty();
+    if all || stage.contains(Stage::DRAW_INDIRECT) {
+        valid |= Access::INDIRECT_COMMAND_READ;
+    }
+    if all || stage.contains(Stage::COMPUTE_SHADER) {
+        valid |= Access::SHADER_READ
+            | Access::SHADER_WRITE
+            | Access::UNIFORM_READ
+            | Access::SHADER_STORAGE_READ
+            | Access::SHADER_STORAGE_WRITE;
+    }
+    if all || stage.intersects(Stage::ALL_TRANSFER | Stage::COPY) {
+        valid |= Access::TRANSFER_READ | Access::TRANSFER_WRITE;
+    }
+    if stage.contains(Stage::CLEAR) {
+        valid |= Access::TRANSFER_WRITE;
+    }
+    if stage.contains(Stage::HOST) {
+        valid |= Access::HOST_READ | Access::HOST_WRITE;
+    }
+    if !valid.is_empty() {
+        valid |= Access::MEMORY_READ | Access::MEMORY_WRITE;
+    }
+    if !valid.contains(access) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+pub(in crate::device) fn family(src: u32, dst: u32) -> Result {
+    if src != dst || !matches!(src, 0 | vk::QUEUE_FAMILY_IGNORED) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
+}
+
+unsafe fn validate(device: vk::Device, info: &vk::DependencyInfo<'_>) -> Result {
+    if info.s_type != vk::StructureType::DEPENDENCY_INFO {
+        return Err(INVALID);
+    }
+    if !info.p_next.is_null()
+        || !vk::DependencyFlags::BY_REGION.contains(info.dependency_flags)
+        || info.image_memory_barrier_count != 0
+    {
+        return Err(UNSUPPORTED);
+    }
+    // SAFETY: the caller supplies valid arrays and public object handles
+    // until the recording call returns. No pointer escapes this validation.
+    for m in unsafe { items(info.p_memory_barriers, info.memory_barrier_count)? } {
+        if m.s_type != vk::StructureType::MEMORY_BARRIER_2 || !m.p_next.is_null() {
+            return Err(INVALID);
+        }
+        barrier_scope(m.src_stage_mask, m.src_access_mask)?;
+        barrier_scope(m.dst_stage_mask, m.dst_access_mask)?;
+    }
+    for b in unsafe {
+        items(
+            info.p_buffer_memory_barriers,
+            info.buffer_memory_barrier_count,
+        )?
+    } {
+        if b.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER_2 || !b.p_next.is_null() {
+            return Err(INVALID);
+        }
+        barrier_scope(b.src_stage_mask, b.src_access_mask)?;
+        barrier_scope(b.dst_stage_mask, b.dst_access_mask)?;
+        family(b.src_queue_family_index, b.dst_queue_family_index)?;
+        let buf = unsafe { b.buffer.get()? };
+        if buf.device != device {
+            return Err(INVALID);
+        }
+        buf.validate_barrier(b.offset, b.size)?;
+    }
+    Ok(())
+}
+
+pub(super) unsafe extern "system" fn record(
+    cmd: vk::CommandBuffer,
+    info: *const vk::DependencyInfo<'_>,
+) {
+    // SAFETY: command recording borrows the dependency description only
+    // here. Recording errors surface at vkEndCommandBuffer.
+    unsafe {
+        command::record_op(cmd, |stream, sync2| {
+            if !sync2 {
+                return Err(UNSUPPORTED);
+            }
+            if stream.state() != queue::State::Recording {
+                return Err(INVALID);
+            }
+            validate(cmd.get()?.device, &items(info, 1)?[0])
+        })
+    }
+}

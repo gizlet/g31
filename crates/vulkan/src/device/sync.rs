@@ -2,13 +2,40 @@ use super::*;
 use g31_execution::{Binary, Submit, Timeline, WaitMode};
 use std::time::{Duration, Instant};
 
+mod barrier;
+mod submit;
+#[cfg(test)]
+mod tests;
+pub(super) use barrier::{barrier_scope, family};
+
+// A live queue resides inside the parent device's stable slot. Store its
+// identity for validation, never a callback or a borrow of client memory.
+pub(super) struct Owned<T> {
+    owner: usize,
+    value: T,
+}
+impl<T> Owned<T> {
+    fn new(queue: &Queue, value: T) -> Self {
+        Self {
+            owner: ptr::from_ref(queue).addr(),
+            value,
+        }
+    }
+    fn on(&self, queue: &Queue) -> Result<&T> {
+        if ptr::from_ref(queue).addr() != self.owner {
+            return Err(INVALID);
+        }
+        Ok(&self.value)
+    }
+}
+
 pub(super) enum Fence {
     Unsignaled,
     Signaled,
     Pending(Ticket),
 }
 impl Object for vk::Fence {
-    type Data = Mutex<Fence>;
+    type Data = Owned<Mutex<Fence>>;
 }
 
 impl Fence {
@@ -26,26 +53,37 @@ impl Fence {
 }
 
 unsafe extern "system" fn fence(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::FenceCreateInfo<'_>,
     alloc: Alloc<'_>,
     out: *mut vk::Fence,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
+        let queue = &device.get()?.queue;
+        queue.check_live()?;
+        let info = &items(info, 1)?[0];
+        if info.s_type != vk::StructureType::FENCE_CREATE_INFO
+            || !vk::FenceCreateFlags::SIGNALED.contains(info.flags)
+        {
+            return Err(INVALID);
+        }
+        if !info.p_next.is_null() {
+            return Err(UNSUPPORTED);
+        }
         let state = if info.flags.contains(vk::FenceCreateFlags::SIGNALED) {
             Fence::Signaled
         } else {
             Fence::Unsignaled
         };
-        create(out, alloc, Mutex::new(state))
+        create(out, alloc, Owned::new(queue, Mutex::new(state)))
     })
 }
 
 unsafe extern "system" fn get_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
     status(|| unsafe {
-        device.get()?.queue.check_live()?;
-        if fence.get()?.lock().unwrap().done()? {
+        let queue = &device.get()?.queue;
+        queue.check_live()?;
+        if fence.get()?.on(queue)?.lock().unwrap().done()? {
             Ok(())
         } else {
             Err(vk::Result::NOT_READY)
@@ -53,14 +91,28 @@ unsafe extern "system" fn get_status(device: vk::Device, fence: vk::Fence) -> vk
     })
 }
 
-unsafe extern "system" fn reset(_: vk::Device, n: u32, fences: *const vk::Fence) -> vk::Result {
+unsafe extern "system" fn reset(
+    device: vk::Device,
+    n: u32,
+    fences: *const vk::Fence,
+) -> vk::Result {
     status(|| unsafe {
-        for f in items(fences, n)? {
-            let mut guard = f.get()?.lock().unwrap();
+        let queue = &device.get()?.queue;
+        queue.check_live()?;
+        let handles = items(fences, n)?;
+        if handles.is_empty() {
+            return Err(INVALID);
+        }
+        // Reset is externally synchronized. Validate every fence before
+        // touching any, so a pending last handle cannot reset the prefix.
+        for f in handles {
+            let guard = f.get()?.on(queue)?.lock().unwrap();
             if matches!(*guard, Fence::Pending(_)) && !guard.done()? {
                 return Err(INVALID);
             }
-            *guard = Fence::Unsignaled;
+        }
+        for f in handles {
+            *f.get()?.on(queue)?.lock().unwrap() = Fence::Unsignaled;
         }
         Ok(())
     })
@@ -76,13 +128,16 @@ unsafe extern "system" fn wait(
     status(|| unsafe {
         let queue = &device.get()?.queue;
         let handles = items(fences, n)?;
+        if handles.is_empty() {
+            return Err(INVALID);
+        }
         let start = Instant::now();
         let budget = Duration::from_nanos(ns);
         loop {
             queue.check_live()?;
             let mut ready = 0;
             for handle in handles {
-                ready += usize::from(handle.get()?.lock().unwrap().done()?);
+                ready += usize::from(handle.get()?.on(queue)?.lock().unwrap().done()?);
             }
             if ready == handles.len() || (all == 0 && ready > 0) {
                 return Ok(());
@@ -101,7 +156,7 @@ pub(super) enum Semaphore {
     Timeline(Timeline),
 }
 impl Object for vk::Semaphore {
-    type Data = Semaphore;
+    type Data = Owned<Semaphore>;
 }
 
 unsafe extern "system" fn semaphore(
@@ -111,27 +166,38 @@ unsafe extern "system" fn semaphore(
     out: *mut vk::Semaphore,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
+        let info = &items(info, 1)?[0];
         let logical = device.get()?;
+        logical.queue.check_live()?;
+        if info.s_type != vk::StructureType::SEMAPHORE_CREATE_INFO || !info.flags.is_empty() {
+            return Err(INVALID);
+        }
         let sync = logical.queue.backend.sync();
-        let mut sem = Semaphore::Binary(sync.binary());
+        let mut kind_info = None;
         chain(info.p_next, |kind, p| {
-            if kind == vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
-                let flags = &*p.cast::<vk::SemaphoreTypeCreateInfo<'_>>();
-                if flags.semaphore_type == vk::SemaphoreType::TIMELINE && logical.timeline {
-                    sem = Semaphore::Timeline(sync.timeline(flags.initial_value));
-                } else if flags.semaphore_type != vk::SemaphoreType::BINARY {
-                    return Err(UNSUPPORTED);
-                }
+            if kind != vk::StructureType::SEMAPHORE_TYPE_CREATE_INFO {
+                return Err(UNSUPPORTED);
             }
+            if kind_info.is_some() {
+                return Err(INVALID);
+            }
+            let flags = &*p.cast::<vk::SemaphoreTypeCreateInfo<'_>>();
+            kind_info = Some((flags.semaphore_type, flags.initial_value));
             Ok(())
         })?;
-        create(out, alloc, sem)
+        let sem = match kind_info {
+            None | Some((vk::SemaphoreType::BINARY, _)) => Semaphore::Binary(sync.binary()),
+            Some((vk::SemaphoreType::TIMELINE, value)) if logical.timeline => {
+                Semaphore::Timeline(sync.timeline(value))
+            }
+            _ => return Err(UNSUPPORTED),
+        };
+        create(out, alloc, Owned::new(&logical.queue, sem))
     })
 }
 
-unsafe fn timeline(handle: vk::Semaphore) -> Result<Timeline> {
-    let Semaphore::Timeline(t) = (unsafe { handle.get()? }) else {
+unsafe fn timeline(queue: &Queue, handle: vk::Semaphore) -> Result<Timeline> {
+    let Semaphore::Timeline(t) = (unsafe { handle.get()? }).on(queue)? else {
         return Err(INVALID);
     };
     Ok(t.clone())
@@ -143,8 +209,9 @@ unsafe extern "system" fn value(
     out: *mut u64,
 ) -> vk::Result {
     status(|| unsafe {
-        device.get()?.queue.check_live()?;
-        *out.as_mut().ok_or(INVALID)? = timeline(handle)?.value();
+        let queue = &device.get()?.queue;
+        queue.check_live()?;
+        *out.as_mut().ok_or(INVALID)? = timeline(queue, handle)?.value();
         Ok(())
     })
 }
@@ -154,15 +221,13 @@ unsafe extern "system" fn signal(
     info: *const vk::SemaphoreSignalInfo<'_>,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
-        let point = timeline(info.semaphore)?.at(info.value);
-        device
-            .get()?
-            .queue
-            .backend
-            .sync()
-            .host_signal(point)
-            .map_err(error)
+        let info = &items(info, 1)?[0];
+        if info.s_type != vk::StructureType::SEMAPHORE_SIGNAL_INFO || !info.p_next.is_null() {
+            return Err(INVALID);
+        }
+        let queue = &device.get()?.queue;
+        let point = timeline(queue, info.semaphore)?.at(info.value);
+        queue.backend.sync().host_signal(point).map_err(error)
     })
 }
 
@@ -172,7 +237,15 @@ unsafe extern "system" fn wait_points(
     ns: u64,
 ) -> vk::Result {
     status(|| unsafe {
-        let info = info.as_ref().ok_or(INVALID)?;
+        let info = &items(info, 1)?[0];
+        if info.s_type != vk::StructureType::SEMAPHORE_WAIT_INFO
+            || !info.p_next.is_null()
+            || !vk::SemaphoreWaitFlags::ANY.contains(info.flags)
+            || info.semaphore_count == 0
+        {
+            return Err(INVALID);
+        }
+        let queue = &device.get()?.queue;
         let mode = if info.flags.contains(vk::SemaphoreWaitFlags::ANY) {
             WaitMode::Any
         } else {
@@ -180,15 +253,14 @@ unsafe extern "system" fn wait_points(
         };
         let values = items(info.p_values, info.semaphore_count)?;
         let mut points = Vec::new();
+        points.try_reserve_exact(values.len()).map_err(|_| OOM)?;
         for (s, &v) in items(info.p_semaphores, info.semaphore_count)?
             .iter()
             .zip(values)
         {
-            points.push(timeline(*s)?.at(v));
+            points.push(timeline(queue, *s)?.at(v));
         }
-        device
-            .get()?
-            .queue
+        queue
             .backend
             .sync()
             .wait(&points, mode, Duration::from_nanos(ns))
@@ -196,108 +268,11 @@ unsafe extern "system" fn wait_points(
     })
 }
 
-unsafe fn copy_submit(info: &vk::SubmitInfo<'_>) -> Result<(Submit, Vec<Arc<queue::Buffer>>)> {
-    let mut submit = Submit::default();
-    let mut waits = &[][..];
-    let mut signals = &[][..];
-    unsafe {
-        chain(info.p_next, |kind, p| {
-            if kind == vk::StructureType::TIMELINE_SEMAPHORE_SUBMIT_INFO {
-                let times = &*p.cast::<vk::TimelineSemaphoreSubmitInfo<'_>>();
-                waits = items(
-                    times.p_wait_semaphore_values,
-                    times.wait_semaphore_value_count,
-                )?;
-                signals = items(
-                    times.p_signal_semaphore_values,
-                    times.signal_semaphore_value_count,
-                )?;
-            }
-            Ok(())
-        })?;
-        let stages = items(info.p_wait_dst_stage_mask, info.wait_semaphore_count)?;
-        for (i, s) in items(info.p_wait_semaphores, info.wait_semaphore_count)?
-            .iter()
-            .enumerate()
-        {
-            if stages[i].is_empty() {
-                return Err(INVALID);
-            }
-            match s.get()? {
-                Semaphore::Binary(b) => submit.binary_waits.push(b.clone()),
-                Semaphore::Timeline(t) => submit.waits.push(t.at(*waits.get(i).ok_or(INVALID)?)),
-            }
-        }
-        for (i, s) in items(info.p_signal_semaphores, info.signal_semaphore_count)?
-            .iter()
-            .enumerate()
-        {
-            match s.get()? {
-                Semaphore::Binary(b) => submit.binary_signals.push(b.clone()),
-                Semaphore::Timeline(t) => {
-                    submit.signals.push(t.at(*signals.get(i).ok_or(INVALID)?))
-                }
-            }
-        }
-        let mut streams = Vec::new();
-        for cmd in items(info.p_command_buffers, info.command_buffer_count)? {
-            streams.push(cmd.get()?.stream.clone());
-        }
-        Ok((submit, streams))
-    }
-}
-
-unsafe extern "system" fn submit(
-    queue: vk::Queue,
-    count: u32,
-    infos: *const vk::SubmitInfo<'_>,
-    fence: vk::Fence,
-) -> vk::Result {
-    status(|| unsafe {
-        let queue = Queue::get(queue)?;
-        let mut batches = Vec::new();
-        batches.try_reserve(count as usize).map_err(|_| OOM)?;
-        for info in items(infos, count)? {
-            batches.push(copy_submit(info)?);
-        }
-        if batches.is_empty() {
-            batches.push((Submit::default(), Vec::new()));
-        }
-        let mut output = if fence == vk::Fence::null() {
-            None
-        } else {
-            Some(fence.get()?.lock().unwrap())
-        };
-        if output
-            .as_deref()
-            .is_some_and(|v| !matches!(v, Fence::Unsignaled))
-        {
-            return Err(INVALID);
-        }
-        let mut tail = queue.tail.lock().unwrap();
-        for (i, (submit, commands)) in batches.into_iter().enumerate() {
-            let ticket = match queue.backend.submit(&commands, submit) {
-                Ok(ticket) => ticket,
-                Err(e) if i == 0 => return Err(error(e)),
-                Err(_) => {
-                    // Earlier batches are already accepted. Do not report
-                    // retryable allocation failure after partial execution.
-                    queue.backend.sync().lose();
-                    return Err(LOST);
-                }
-            };
-            *tail = Some(ticket);
-        }
-        if let Some(state) = output.as_deref_mut() {
-            *state = Fence::Pending(tail.as_ref().unwrap().clone());
-        }
-        Ok(())
-    })
-}
-
 pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
     match cmd {
-        b"vkQueueSubmit" => entry!(submit, vk::PFN_vkQueueSubmit),
+        b"vkCmdPipelineBarrier2" => entry!(barrier::record, vk::PFN_vkCmdPipelineBarrier2),
+        b"vkQueueSubmit" => entry!(submit::legacy, vk::PFN_vkQueueSubmit),
+        b"vkQueueSubmit2" => entry!(submit::modern, vk::PFN_vkQueueSubmit2),
         b"vkCreateFence" => entry!(fence, vk::PFN_vkCreateFence),
         b"vkDestroyFence" => entry!(destroy::<vk::Fence>, vk::PFN_vkDestroyFence),
         b"vkGetFenceStatus" => entry!(get_status, vk::PFN_vkGetFenceStatus),

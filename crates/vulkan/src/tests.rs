@@ -60,6 +60,13 @@ fn dispatch_domains_and_loader_required_entry_points() {
         }
         for name in [
             c"vkGetPhysicalDeviceFeatures",
+            c"vkGetPhysicalDeviceFeatures2",
+            c"vkGetPhysicalDeviceProperties2",
+            c"vkGetPhysicalDeviceFormatProperties2",
+            c"vkGetPhysicalDeviceImageFormatProperties2",
+            c"vkGetPhysicalDeviceMemoryProperties2",
+            c"vkGetPhysicalDeviceQueueFamilyProperties2",
+            c"vkGetPhysicalDeviceSparseImageFormatProperties2",
             c"vkGetPhysicalDeviceFormatProperties",
             c"vkGetPhysicalDeviceImageFormatProperties",
             c"vkGetPhysicalDeviceProperties",

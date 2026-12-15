@@ -1,0 +1,261 @@
+//! One inventory for the diagnostic device's feature queries and enables.
+//! The registry generator verifies every field offset against the C SDK.
+use super::*;
+
+struct Block {
+    kind: vk::StructureType,
+    generation: u8,
+    aggregate: bool,
+    fields: &'static [&'static str],
+}
+
+macro_rules! feature_blocks {
+    ($($kind:ident => ($generation:literal, $aggregate:literal, [$($field:literal,)*]),)*) => {
+        const BLOCKS:&[Block] = &[$(Block {
+            kind: vk::StructureType::$kind,
+            generation:$generation,
+            aggregate:$aggregate,
+            fields:&[$($field,)*],
+        },)*];
+    }
+}
+include!("../../../../registry/vulkan-features.inc");
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Enabled {
+    pub(super) timeline: bool,
+    pub(super) update: bool,
+    pub(super) synchronization2: bool,
+}
+
+impl Enabled {
+    fn bit(&mut self, name: &str) -> Option<&mut bool> {
+        match name {
+            "timelineSemaphore" => Some(&mut self.timeline),
+            "descriptorBindingStorageBufferUpdateAfterBind" => Some(&mut self.update),
+            "synchronization2" => Some(&mut self.synchronization2),
+            _ => None,
+        }
+    }
+}
+
+// A chain node starts with sType and pNext. Every subsequent member in
+// these particular records is VkBool32. The field count excludes tail
+// padding. Never inspect unknown structures beyond their common header.
+unsafe fn fields<T>(p: *const T) -> *const u32 {
+    unsafe { p.cast::<u8>().add(size_of::<vk::BaseOutStructure>()).cast() }
+}
+
+/// SAFETY: the queried chain must contain writable records of the type
+/// specified in each header. The boolean output slots may be uninitialized.
+pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool) {
+    let mut available = Enabled::default();
+    for _ in 0..256 {
+        let header = p.cast::<vk::BaseOutStructure>();
+        if header.is_null() || !header.is_aligned() {
+            break;
+        }
+        let (kind, next) = unsafe { ((*header).s_type, (*header).p_next.cast()) };
+        if let Some(block) = BLOCKS.iter().find(|b| b.kind == kind) {
+            let start = unsafe { fields(p) }.cast_mut();
+            for (i, name) in block.fields.iter().enumerate() {
+                let present = supported && available.bit(name).is_some();
+                unsafe { start.add(i).write(present.into()) };
+            }
+        }
+        p = next;
+    }
+}
+
+/// SAFETY: VkDeviceCreateInfo, the legacy feature pointer and each pNext
+/// record are readable only for this call. The result owns only booleans.
+pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enabled> {
+    let mut enabled = Enabled::default();
+    let mut base = info.p_enabled_features;
+    let mut seen = 0u64;
+    let mut aggregates = 0u8;
+    let mut singles = 0u8;
+    unsafe {
+        chain(info.p_next, |kind, p| {
+            if kind == vk::StructureType::PHYSICAL_DEVICE_FEATURES_2 {
+                if !base.is_null() {
+                    return Err(INVALID);
+                }
+                base = ptr::addr_of!((*p.cast::<vk::PhysicalDeviceFeatures2>()).features);
+                return Ok(());
+            }
+            let Some((i, block)) = BLOCKS.iter().enumerate().find(|(_, b)| b.kind == kind) else {
+                return Ok(());
+            };
+            let bit = 1u64 << i;
+            if seen & bit != 0 {
+                return Err(INVALID);
+            }
+            seen |= bit;
+            if block.aggregate {
+                aggregates |= 1 << block.generation
+            } else {
+                singles |= 1 << block.generation
+            }
+            if aggregates & singles != 0 {
+                return Err(INVALID);
+            }
+            let start = fields(p);
+            for (j, name) in block.fields.iter().enumerate() {
+                match start.add(j).read() {
+                    vk::FALSE => (),
+                    vk::TRUE => *enabled.bit(name).ok_or(UNSUPPORTED)? = true,
+                    _ => return Err(INVALID),
+                }
+            }
+            Ok(())
+        })?
+    };
+    if !base.is_null() {
+        // The current scalar route needs no optional Vulkan 1.0 feature.
+        let flags = unsafe {
+            std::slice::from_raw_parts(
+                base.cast::<u32>(),
+                size_of::<vk::PhysicalDeviceFeatures>() / 4,
+            )
+        };
+        if flags.iter().any(|&f| f != vk::FALSE) {
+            return Err(UNSUPPORTED);
+        }
+    }
+    Ok(enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Oversized writable payload with sentinel words following every real
+    // VkBool32 array. The generated C assertions verify each exact offset.
+    #[repr(C)]
+    struct Data {
+        header: vk::BaseOutStructure<'static>,
+        payload: [u32; 64],
+    }
+
+    #[test]
+    fn query_enable_and_reject_each_promoted_member_without_touching_padding() {
+        let mut total = 0;
+        for block in BLOCKS {
+            let mut data = Data {
+                header: vk::BaseOutStructure::default(),
+                payload: [0xcacacaca; 64],
+            };
+            data.header.s_type = block.kind;
+            let mut unknown = vk::BaseOutStructure{s_type:vk::StructureType::from_raw(1_999_999_991),..Default::default()};
+            let raw = ptr::from_mut(&mut data).cast();
+            let info = vk::DeviceCreateInfo{p_next:raw,..Default::default()};
+            data.header.p_next = ptr::from_mut(&mut unknown);
+            // SAFETY: both records are live throughout every query. The
+            // feature storage is large enough for every generated block.
+            unsafe {
+                report(raw, true);
+                let n = block.fields.len();
+                assert!(data.header.s_type == block.kind);
+                assert_eq!(data.header.p_next, ptr::from_mut(&mut unknown));
+                assert_eq!(unknown.s_type.as_raw(), 1_999_999_991);
+                assert!(data.payload[n..].iter().all(|v| *v == 0xcacacaca));
+                let answers = data.payload;
+                report(raw, false);
+                assert!(data.payload[..n].iter().all(|v| *v == 0));
+                assert_eq!(requested(&info).unwrap(), Enabled::default());
+                for (i, field) in block.fields.iter().enumerate() {
+                    data.payload[i] = vk::TRUE;
+                    let mut expected = Enabled::default();
+                    match *field {
+                        "synchronization2" => expected.synchronization2 = true,
+                        "timelineSemaphore" => expected.timeline = true,
+                        "descriptorBindingStorageBufferUpdateAfterBind" => expected.update = true,
+                        _ => (),
+                    }
+                    if expected == Enabled::default() {
+                        assert_eq!(answers[i], 0, "{field}");
+                        assert_eq!(requested(&info), Err(UNSUPPORTED), "{field}");
+                    } else {
+                        assert_eq!(answers[i], 1, "{field}");
+                        assert_eq!(requested(&info).unwrap(), expected, "{field}");
+                    }
+                    data.payload[i] = 0;
+                    total += 1;
+                }
+            }
+        }
+        assert_eq!((BLOCKS.len(), total), (35, 141));
+    }
+
+    #[test]
+    fn feature_forms_agree_and_bad_chains_cannot_enable_a_partial_configuration() {
+        let mut a = vk::PhysicalDeviceVulkan12Features::default()
+            .timeline_semaphore(true)
+            .descriptor_binding_storage_buffer_update_after_bind(true);
+        let mut b = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut timeline =
+            vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+        let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+            .descriptor_binding_storage_buffer_update_after_bind(true);
+        let mut sync = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        let read = |info: &vk::DeviceCreateInfo| unsafe { requested(info) };
+        let expected = Enabled {
+            timeline: true,
+            update: true,
+            synchronization2: true,
+        };
+        assert_eq!(
+            read(
+                &vk::DeviceCreateInfo::default()
+                    .push_next(&mut a)
+                    .push_next(&mut b)
+            ),
+            Ok(expected)
+        );
+        assert_eq!(
+            read(
+                &vk::DeviceCreateInfo::default()
+                    .push_next(&mut timeline)
+                    .push_next(&mut indexing)
+                    .push_next(&mut sync)
+            ),
+            Ok(expected)
+        );
+        b.p_next = ptr::null_mut();
+        sync.p_next = ptr::null_mut();
+        assert_eq!(
+            read(
+                &vk::DeviceCreateInfo::default()
+                    .push_next(&mut b)
+                    .push_next(&mut sync)
+            ),
+            Err(INVALID)
+        );
+        let mut second = vk::PhysicalDeviceVulkan12Features::default();
+        assert_eq!(
+            read(
+                &vk::DeviceCreateInfo::default()
+                    .push_next(&mut a)
+                    .push_next(&mut second)
+            ),
+            Err(INVALID)
+        );
+        let mut base = vk::PhysicalDeviceFeatures2::default();
+        assert_eq!(
+            read(
+                &vk::DeviceCreateInfo::default()
+                    .enabled_features(&vk::PhysicalDeviceFeatures::default())
+                    .push_next(&mut base)
+            ),
+            Err(INVALID)
+        );
+        let mut private = vk::BaseInStructure::default();
+        private.p_next = ptr::from_ref(&private);
+        let info = vk::DeviceCreateInfo {
+            p_next: ptr::from_ref(&private).cast(),
+            ..Default::default()
+        };
+        assert_eq!(read(&info), Err(INVALID));
+    }
+}

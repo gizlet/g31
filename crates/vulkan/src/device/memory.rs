@@ -6,6 +6,8 @@ use std::sync::{
 };
 
 pub(crate) struct Allocation {
+    device: vk::Device,
+    live: AtomicBool,
     pub(crate) render: Option<Arc<Render>>,
     pub(crate) bo: g31_abi::Handle,
     size: u64,
@@ -16,6 +18,12 @@ pub(crate) struct Allocation {
 // external synchronization. The mapping flag enforces a single live mapping.
 unsafe impl Send for Allocation {}
 unsafe impl Sync for Allocation {}
+
+impl Allocation {
+    pub(super) fn live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+}
 
 impl Drop for Allocation {
     fn drop(&mut self) {
@@ -34,10 +42,44 @@ impl Object for vk::DeviceMemory {
     type Data = Arc<Allocation>;
 }
 
-pub(super) struct Buffer {
-    size: u64,
-    binding: OnceLock<(Arc<Allocation>, u64)>,
+// Only the buffer owns its binding. Executable commands hold Weak references
+// to it. Accepted jobs pin allocations independently through fence retirement.
+pub(crate) struct Backing {
+    pub(super) memory: Arc<Allocation>,
+    pub(super) offset: u64,
 }
+
+pub(super) struct Buffer {
+    pub(super) device: vk::Device,
+    pub(super) size: u64,
+    usage: vk::BufferUsageFlags,
+    binding: OnceLock<Arc<Backing>>,
+}
+impl Buffer {
+    pub(super) fn backing(
+        &self,
+        device: vk::Device,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<&Arc<Backing>> {
+        let backing = self.binding.get().ok_or(INVALID)?;
+        if self.device != device || !self.usage.contains(usage) || !backing.memory.live() {
+            return Err(INVALID);
+        }
+        Ok(backing)
+    }
+
+    pub(super) fn validate_barrier(&self, offset: u64, size: u64) -> Result {
+        if self.binding.get().is_none_or(|b| !b.memory.live())
+            || offset >= self.size
+            || size == 0
+            || (size != vk::WHOLE_SIZE && size > self.size - offset)
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
 impl Object for vk::Buffer {
     type Data = Buffer;
 }
@@ -53,7 +95,7 @@ pub(super) struct View {
 impl View {
     pub(super) unsafe fn from_descriptor(info: &vk::DescriptorBufferInfo) -> Result<Self> {
         let buffer = unsafe { info.buffer.get()? };
-        let (allocation, start) = buffer.binding.get().ok_or(INVALID)?;
+        let binding = buffer.backing(buffer.device, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let available = buffer.size.checked_sub(info.offset).ok_or(INVALID)?;
         let range = if info.range == vk::WHOLE_SIZE {
             available
@@ -64,8 +106,8 @@ impl View {
             return Err(INVALID);
         }
         Ok(Self {
-            memory: allocation.clone(),
-            offset: start + info.offset,
+            memory: binding.memory.clone(),
+            offset: binding.offset + info.offset,
             available,
             range,
         })
@@ -88,7 +130,12 @@ unsafe extern "system" fn allocate(
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
-        if info.memory_type_index != 0 || !(1..=u64::from(u32::MAX)).contains(&info.allocation_size)
+        if out.is_null() || info.s_type != vk::StructureType::MEMORY_ALLOCATE_INFO {
+            return Err(INVALID);
+        }
+        if info.memory_type_index != 0
+            || !(1..=u64::from(u32::MAX)).contains(&info.allocation_size)
+            || info.allocation_size > device.get()?.max_buffer_size
         {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
@@ -108,6 +155,8 @@ unsafe extern "system" fn allocate(
             out,
             alloc,
             Arc::new(Allocation {
+                device,
+                live: AtomicBool::new(true),
                 render: Some(render),
                 bo,
                 size: info.allocation_size,
@@ -117,41 +166,118 @@ unsafe extern "system" fn allocate(
     })
 }
 
+unsafe extern "system" fn free_memory(device: vk::Device, memory: vk::DeviceMemory, _: Alloc<'_>) {
+    unsafe {
+        if let Ok(mem) = memory.get()
+            && (mem.device == device || mem.device.is_null())
+        {
+            mem.live.store(false, Ordering::Release);
+            memory.release();
+        }
+    }
+}
+
+impl Buffer {
+    fn prepare(
+        &self,
+        device: vk::Device,
+        allocation: &Arc<Allocation>,
+        offset: u64,
+    ) -> Result<Arc<Backing>> {
+        if self.device != device
+            || (!allocation.device.is_null() && allocation.device != device)
+            || !allocation.live()
+            || self.binding.get().is_some()
+            || !offset.is_multiple_of(4)
+            || offset
+                .checked_add(self.size)
+                .is_none_or(|end| end > allocation.size)
+        {
+            return Err(INVALID);
+        }
+        Ok(Arc::new(Backing {
+            memory: allocation.clone(),
+            offset,
+        }))
+    }
+
+    fn requirements(&self) -> vk::MemoryRequirements {
+        vk::MemoryRequirements {
+            size: self.size,
+            alignment: 4,
+            memory_type_bits: 1,
+        }
+    }
+}
+
 unsafe extern "system" fn bind(
-    _: vk::Device,
+    device: vk::Device,
     buffer: vk::Buffer,
     mem: vk::DeviceMemory,
     offset: u64,
 ) -> vk::Result {
     status(|| unsafe {
         let buf = buffer.get()?;
-        let allocation = mem.get()?;
-        if !offset.is_multiple_of(4)
-            || offset
-                .checked_add(buf.size)
-                .is_none_or(|end| end > allocation.size)
-        {
+        let backing = buf.prepare(device, mem.get()?, offset)?;
+        buf.binding.set(backing).map_err(|_| INVALID)
+    })
+}
+
+unsafe extern "system" fn bind_many(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    status(|| unsafe {
+        if count == 0 {
             return Err(INVALID);
         }
-        buf.binding
-            .set((allocation.clone(), offset))
-            .map_err(|_| INVALID)
+        let infos = items(infos, count)?;
+        let mut names = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        names.try_reserve(infos.len()).map_err(|_| OOM)?;
+        pending.try_reserve_exact(infos.len()).map_err(|_| OOM)?;
+        // Preflight the whole call. The caller externally synchronizes the
+        // named buffers, so an invalid later entry cannot bind a prefix.
+        for info in infos {
+            if info.s_type != vk::StructureType::BIND_BUFFER_MEMORY_INFO
+                || !info.p_next.is_null()
+                || !names.insert(info.buffer)
+            {
+                return Err(INVALID);
+            }
+            let buffer = info.buffer.get()?;
+            let backing = buffer.prepare(device, info.memory.get()?, info.memory_offset)?;
+            pending.push((buffer, backing));
+        }
+        for (buffer, backing) in pending {
+            buffer.binding.set(backing).map_err(|_| INVALID)?;
+        }
+        Ok(())
     })
 }
 
 unsafe extern "system" fn create_buffer(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::BufferCreateInfo<'_>,
     alloc: Alloc<'_>,
     out: *mut vk::Buffer,
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
+        let supported = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        if out.is_null() || info.s_type != vk::StructureType::BUFFER_CREATE_INFO {
+            return Err(INVALID);
+        }
         if info.size == 0
             || info.size > u32::MAX as u64
-            || info.usage != vk::BufferUsageFlags::STORAGE_BUFFER
+            || info.usage.is_empty()
+            || !supported.contains(info.usage)
             || !info.flags.is_empty()
             || info.sharing_mode != vk::SharingMode::EXCLUSIVE
+            || info.size > device.get()?.max_buffer_size
         {
             return Err(UNSUPPORTED);
         }
@@ -159,6 +285,8 @@ unsafe extern "system" fn create_buffer(
             out,
             alloc,
             Buffer {
+                device,
+                usage: info.usage,
                 size: info.size,
                 binding: OnceLock::new(),
             },
@@ -167,17 +295,57 @@ unsafe extern "system" fn create_buffer(
 }
 
 unsafe extern "system" fn requirements(
-    _: vk::Device,
+    device: vk::Device,
     buffer: vk::Buffer,
     out: *mut vk::MemoryRequirements,
 ) {
     unsafe {
-        if let (Ok(b), Some(output)) = (buffer.get(), out.as_mut()) {
-            *output = vk::MemoryRequirements {
-                size: b.size,
-                alignment: 4,
-                memory_type_bits: 1,
-            };
+        if let (Ok(b), Some(output)) = (buffer.get(), out.as_mut())
+            && b.device == device
+        {
+            *output = b.requirements();
+        }
+    }
+}
+
+unsafe extern "system" fn requirements2(
+    device: vk::Device,
+    info: *const vk::BufferMemoryRequirementsInfo2<'_>,
+    out: *mut vk::MemoryRequirements2<'_>,
+) {
+    // Output pNext chains are caller-owned. Preserve tags, links and all
+    // unrecognized extension structs. No allocation is dedicated by the ICD.
+    unsafe {
+        if !info.is_aligned() || !out.is_aligned() {
+            return;
+        }
+        let (Some(info), Some(out)) = (info.as_ref(), out.as_mut()) else {
+            return;
+        };
+        if info.s_type != vk::StructureType::BUFFER_MEMORY_REQUIREMENTS_INFO_2
+            || !info.p_next.is_null()
+            || out.s_type != vk::StructureType::MEMORY_REQUIREMENTS_2
+        {
+            return;
+        }
+        let Ok(b) = info.buffer.get() else {
+            return;
+        };
+        if b.device != device {
+            return;
+        }
+        out.memory_requirements = b.requirements();
+        let mut next = out.p_next.cast::<vk::BaseOutStructure<'_>>();
+        for _ in 0..256 {
+            if next.is_null() || !next.is_aligned() {
+                break;
+            }
+            if (*next).s_type == vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS {
+                let dedicated = next.cast::<vk::MemoryDedicatedRequirements<'_>>();
+                (*dedicated).prefers_dedicated_allocation = vk::FALSE;
+                (*dedicated).requires_dedicated_allocation = vk::FALSE;
+            }
+            next = (*next).p_next;
         }
     }
 }
@@ -257,6 +425,8 @@ pub(super) fn fixture(size: u64) -> vk::DeviceMemory {
     // Recorder-only backing for bounds tests. It has no API and cannot submit.
     vk::DeviceMemory::new_handle(
         Arc::new(Allocation {
+            device: vk::Device::null(),
+            live: AtomicBool::new(true),
             render: None,
             bo: ptr::null_mut(),
             size,
@@ -275,9 +445,15 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkGetBufferMemoryRequirements" => {
             entry!(requirements, vk::PFN_vkGetBufferMemoryRequirements)
         }
+        b"vkGetBufferMemoryRequirements2" => {
+            entry!(requirements2, vk::PFN_vkGetBufferMemoryRequirements2)
+        }
+        b"vkBindBufferMemory2" => {
+            entry!(bind_many, vk::PFN_vkBindBufferMemory2)
+        }
         b"vkBindBufferMemory" => entry!(bind, vk::PFN_vkBindBufferMemory),
         b"vkAllocateMemory" => entry!(allocate, vk::PFN_vkAllocateMemory),
-        b"vkFreeMemory" => entry!(destroy::<vk::DeviceMemory>, vk::PFN_vkFreeMemory),
+        b"vkFreeMemory" => entry!(free_memory, vk::PFN_vkFreeMemory),
         b"vkMapMemory" => entry!(map, vk::PFN_vkMapMemory),
         b"vkUnmapMemory" => entry!(unmap, vk::PFN_vkUnmapMemory),
         b"vkFlushMappedMemoryRanges" => entry!(coherent, vk::PFN_vkFlushMappedMemoryRanges),

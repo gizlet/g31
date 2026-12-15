@@ -1,5 +1,5 @@
-//! Core ABI ownership for linear RGBA8 images. One clear is issued at a
-//! time on this queue. The backend allocates a fresh hardware chain per use.
+//! Core ABI ownership of GPU work. Each job retires before its successor
+//! is submitted, including dependencies across transfers and dispatches.
 
 use super::Result;
 use g31_abi::{Api, Handle};
@@ -150,6 +150,7 @@ pub(super) struct Clear {
 pub(super) enum Work {
     Clear(Clear),
     Compute(crate::device::Invocation),
+    Transfer(crate::device::transfer::Invocation),
 }
 
 impl Work {
@@ -157,6 +158,7 @@ impl Work {
         match self {
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
+            Self::Transfer(transfer) => transfer.belongs_to(render),
         }
     }
 }
@@ -175,6 +177,7 @@ impl Active {
     fn begin(work: Work) -> Result<Self> {
         let (api, fence) = match &work {
             Work::Compute(dispatch) => dispatch.start()?,
+            Work::Transfer(transfer) => transfer.start()?,
             Work::Clear(clear) => {
                 let image = &clear.image;
                 let device = &image.render;
@@ -203,7 +206,7 @@ impl Active {
     }
 
     fn complete(&self) -> Result<bool> {
-        // SAFETY: fence is the live object returned by clear_async.
+        // SAFETY: the active job owns this live core fence.
         match unsafe { (self.api.fence_status)(self.fence) } {
             0 => Ok(false),
             1 => Ok(true),

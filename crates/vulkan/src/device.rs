@@ -12,12 +12,14 @@ use std::{
 
 mod binding;
 mod command;
+pub(super) mod features;
 mod memory;
 mod pipeline;
 pub(crate) use pipeline::{Invocation, Recorded};
 mod sync;
 #[cfg(test)]
 mod tests;
+pub(crate) mod transfer;
 
 type Result<T = ()> = std::result::Result<T, vk::Result>;
 const INVALID: vk::Result = vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -172,9 +174,11 @@ unsafe extern "system" fn destroy<H: Object>(_: vk::Device, h: H, _: Alloc<'_>) 
 
 struct Logical {
     compute: &'static g31_abi::Compute,
+    max_buffer_size: u64,
     queue: Queue,
     update_after_bind: bool,
     timeline: bool,
+    synchronization2: bool,
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -186,6 +190,7 @@ struct Queue {
     backend: queue::Queue,
     tail: Mutex<Option<Ticket>>,
     health: g31_execution::Point,
+    synchronization2: bool,
 }
 impl Queue {
     unsafe fn get<'a>(raw: vk::Queue) -> Result<&'a Queue> {
@@ -226,14 +231,17 @@ impl Logical {
     ) -> Self {
         Self {
             compute,
+            max_buffer_size: u64::from(u32::MAX),
             queue: Queue {
                 magic: std::cell::UnsafeCell::new(LOADER_MAGIC),
                 health: backend.sync().timeline(0).at(0),
                 backend,
                 tail: Mutex::new(None),
+                synchronization2: false,
             },
             update_after_bind,
             timeline,
+            synchronization2: false,
         }
     }
 }
@@ -247,6 +255,9 @@ unsafe fn chain(
     for _ in 0..256 {
         if link.is_null() {
             return Ok(());
+        }
+        if !link.cast::<vk::BaseInStructure>().is_aligned() {
+            return Err(INVALID);
         }
         let head = unsafe { &*link.cast::<vk::BaseInStructure<'_>>() };
         visit(head.s_type, link)?;
@@ -268,6 +279,9 @@ pub(super) unsafe extern "system" fn open(
         out.write(vk::Device::null());
         let physical = super::physical::get(physical).ok_or(INVALID)?;
         let info = info.as_ref().ok_or(INVALID)?;
+        if info.s_type != vk::StructureType::DEVICE_CREATE_INFO {
+            return Err(INVALID);
+        }
         if info.enabled_extension_count != 0 {
             return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
         }
@@ -278,52 +292,24 @@ pub(super) unsafe extern "system" fn open(
         if q.queue_count != 1 || q.queue_family_index != 0 || !q.flags.is_empty() {
             return Err(UNSUPPORTED);
         }
-        let mut timeline = false;
-        let mut update = false;
-        let mut features = info.p_enabled_features;
-        chain(info.p_next, |kind, ptr| {
-            match kind {
-                vk::StructureType::PHYSICAL_DEVICE_FEATURES_2 => {
-                    features = &(*ptr.cast::<vk::PhysicalDeviceFeatures2<'_>>()).features
-                }
-                vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
-                    timeline = (*ptr.cast::<vk::PhysicalDeviceTimelineSemaphoreFeatures<'_>>())
-                        .timeline_semaphore
-                        != 0
-                }
-                vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES => {
-                    let flags = &*ptr.cast::<vk::PhysicalDeviceDescriptorIndexingFeatures<'_>>();
-                    update = flags.descriptor_binding_storage_buffer_update_after_bind != 0;
-                    let fields = std::slice::from_raw_parts(
-                        ptr::addr_of!(flags.shader_input_attachment_array_dynamic_indexing),
-                        20,
-                    );
-                    if fields.iter().any(|x| {
-                        *x != 0
-                            && !ptr::eq(
-                                x,
-                                &flags.descriptor_binding_storage_buffer_update_after_bind,
-                            )
-                    }) {
-                        return Err(UNSUPPORTED);
-                    }
-                }
-                _ => (),
-            }
-            Ok(())
-        })?;
-        if let Some(features) = features.as_ref() {
-            // VkPhysicalDeviceFeatures is a contiguous array of VkBool32.
-            let flags = std::slice::from_raw_parts(
-                ptr::from_ref(features).cast::<u32>(),
-                size_of::<vk::PhysicalDeviceFeatures>() / 4,
-            );
-            if flags.iter().any(|&x| x != 0) {
-                return Err(UNSUPPORTED);
-            }
+        if q.s_type != vk::StructureType::DEVICE_QUEUE_CREATE_INFO
+            || !items(q.p_queue_priorities, q.queue_count)?
+                .iter()
+                .all(|v| (0.0..=1.0).contains(v))
+        {
+            return Err(INVALID);
         }
+        let enabled = features::requested(info)?;
         let queue = queue::Queue::from_render(physical.render.clone(), 64).map_err(error)?;
-        let logical = Logical::new(queue, physical.render.compute(), update, timeline);
+        let mut logical = Logical::new(
+            queue,
+            physical.render.compute(),
+            enabled.update,
+            enabled.timeline,
+        );
+        logical.synchronization2 = enabled.synchronization2;
+        logical.max_buffer_size = physical.buffer_limit();
+        logical.queue.synchronization2 = enabled.synchronization2;
         out.write(vk::Device::new_handle(
             logical,
             Allocator::copy(alloc)?,
@@ -358,6 +344,24 @@ unsafe extern "system" fn get_queue(
 unsafe extern "system" fn idle(device: vk::Device) -> vk::Result {
     status(|| unsafe { device.get()?.queue.idle() })
 }
+unsafe extern "system" fn get_queue2(
+    device: vk::Device,
+    info: *const vk::DeviceQueueInfo2<'_>,
+    out: *mut vk::Queue,
+) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the caller owns a writable queue output, and supplies one
+    // live queue lookup record through this call.
+    unsafe {
+        out.write(vk::Queue::null());
+        let Some(info) = info.as_ref() else { return };
+        if info.s_type == vk::StructureType::DEVICE_QUEUE_INFO_2 && info.flags.is_empty() {
+            get_queue(device, info.queue_family_index, info.queue_index, out)
+        }
+    }
+}
 unsafe extern "system" fn queue_idle(queue: vk::Queue) -> vk::Result {
     status(|| unsafe { Queue::get(queue)?.idle() })
 }
@@ -376,10 +380,12 @@ pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {
     match command {
         b"vkDestroyDevice" => entry!(close, vk::PFN_vkDestroyDevice),
         b"vkGetDeviceQueue" => entry!(get_queue, vk::PFN_vkGetDeviceQueue),
+        b"vkGetDeviceQueue2" => entry!(get_queue2, vk::PFN_vkGetDeviceQueue2),
         b"vkDeviceWaitIdle" => entry!(idle, vk::PFN_vkDeviceWaitIdle),
         b"vkQueueWaitIdle" => entry!(queue_idle, vk::PFN_vkQueueWaitIdle),
         b"vkGetDeviceProcAddr" => entry!(proc_addr, vk::PFN_vkGetDeviceProcAddr),
         _ => memory::lookup(command)
+            .or_else(|| transfer::lookup(command))
             .or_else(|| binding::lookup(command))
             .or_else(|| pipeline::lookup(command))
             .or_else(|| command::lookup(command))

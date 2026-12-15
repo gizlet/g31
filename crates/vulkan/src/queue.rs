@@ -1,10 +1,11 @@
-//! Vulkan command-pool and queue lifecycle for transfer clears and compute.
+//! Vulkan command-pool and queue lifecycle for transfers, clears and compute.
 //! The diagnostic device shares the same ready queue and lifetime rules.
-//! A recording owns its image references, never application command pointers.
+//! Recordings own their payloads. The queue pins BOs at submission.
 
 mod render;
 #[cfg(test)]
 mod tests;
+use crate::device::transfer;
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -31,6 +32,7 @@ pub enum State {
 enum Op {
     Clear(Clear),
     Compute(crate::device::Recorded),
+    Transfer(transfer::Recorded),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
 }
 
@@ -209,13 +211,18 @@ impl Batch {
             data.pending
                 .try_reserve(1)
                 .map_err(|_| Error::OutOfMemory)?;
+            self.buffers
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
             self.buffers.push(buffer.clone());
         }
         let Recording::Sealed(stream) = &data.recording else {
             return Err(Error::InvalidSync);
         };
         for (op, _) in stream.iter() {
+            self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             match op {
+                Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
                 Op::Secondary(child, generation) => {
@@ -307,6 +314,7 @@ impl Buffer {
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
                 Op::Clear(_) | Op::Compute(_) => false,
+                Op::Transfer(transfer) => transfer.resolve().is_err(),
                 Op::Secondary(child, generation) => {
                     child.data.lock().unwrap().state();
                     !generation.load(Ordering::Acquire)
@@ -352,6 +360,19 @@ impl Buffer {
                 data.reset();
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn transfer(&self, operation: transfer::Recorded) -> Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let Recording::Open(recorder) = &mut data.recording else {
+            return Err(Error::InvalidSync);
+        };
+        let (read, write) = operation.resolve()?.accesses();
+        if let Some(read) = read {
+            recorder.record(Op::Transfer(operation), &[read, write])
+        } else {
+            recorder.record(Op::Transfer(operation), &[write])
         }
     }
 
@@ -468,7 +489,7 @@ pub(crate) fn inspect_dispatches(buffer: &Arc<Buffer>) -> Result<Vec<crate::devi
         .into_iter()
         .map(|work| match work {
             Work::Compute(cmd) => Ok(cmd),
-            Work::Clear(_) => Err(Error::InvalidSync),
+            Work::Clear(_) | Work::Transfer(_) => Err(Error::InvalidSync),
         })
         .collect()
 }

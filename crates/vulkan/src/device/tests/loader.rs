@@ -14,6 +14,7 @@ thread_local! {
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+mod transfer;
 
 unsafe extern "C" fn create_bo(_: Token, size: u32) -> Token {
     LIVE.fetch_add(1, Ordering::SeqCst);
@@ -95,6 +96,7 @@ pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
             create: create_bo,
             destroy: destroy_bo,
             compute: table,
+            transfer_buffer: transfer::capture,
             fence_status: poll,
             fence_destroy: destroy_fence,
             ..original
@@ -199,6 +201,97 @@ fn loader_vk04_submit() {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
             .queue_priorities(&[1.0])];
+        // Resolve the structured queries through libvulkan, including
+        // the loader's physical-device wrapping and dispatch.
+        let get_features2 = symbol!(
+            c"vkGetPhysicalDeviceFeatures2",
+            PFN_vkGetPhysicalDeviceFeatures2
+        );
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut f12)
+            .push_next(&mut f13);
+        get_features2(physical, &mut features);
+        assert_eq!(f12.timeline_semaphore, 1);
+        assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
+        assert_eq!(f12.buffer_device_address, 0);
+        assert_eq!(f13.synchronization2, 1);
+        assert_eq!(f13.dynamic_rendering, 0);
+        let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut p = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        symbol!(
+            c"vkGetPhysicalDeviceProperties2",
+            PFN_vkGetPhysicalDeviceProperties2
+        )(physical, &mut p);
+        assert_eq!(p.properties.api_version, 0);
+        assert_eq!(v12.max_timeline_semaphore_value_difference, u64::MAX);
+        assert_eq!(v13.max_buffer_size, 4096);
+        let mut heaps = vk::PhysicalDeviceMemoryProperties2::default();
+        symbol!(
+            c"vkGetPhysicalDeviceMemoryProperties2",
+            PFN_vkGetPhysicalDeviceMemoryProperties2
+        )(physical, &mut heaps);
+        assert_eq!(
+            heaps.memory_properties.memory_heaps[0].size,
+            v13.max_buffer_size
+        );
+        let groups = symbol!(
+            c"vkGetPhysicalDeviceQueueFamilyProperties2",
+            PFN_vkGetPhysicalDeviceQueueFamilyProperties2
+        );
+        let mut n = 0;
+        groups(physical, &mut n, ptr::null_mut());
+        assert_eq!(n, 1);
+        let mut family = vk::QueueFamilyProperties2::default();
+        groups(physical, &mut n, &mut family);
+        let q = family.queue_family_properties;
+        assert_eq!(q.queue_count, 1);
+        assert!(q.queue_flags == (vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER));
+        let mut props3 = vk::FormatProperties3::default()
+            .buffer_features(vk::FormatFeatureFlags2::STORAGE_TEXEL_BUFFER);
+        let mut format = vk::FormatProperties2::default().push_next(&mut props3);
+        symbol!(
+            c"vkGetPhysicalDeviceFormatProperties2",
+            PFN_vkGetPhysicalDeviceFormatProperties2
+        )(physical, vk::Format::R8G8B8A8_UNORM, &mut format);
+        assert!(format.format_properties.optimal_tiling_features.is_empty());
+        assert!(props3.buffer_features.is_empty());
+        let bad_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .ty(vk::ImageType::TYPE_2D)
+            .usage(vk::ImageUsageFlags::STORAGE);
+        let mut out = vk::ImageFormatProperties2::default();
+        assert_eq!(
+            symbol!(
+                c"vkGetPhysicalDeviceImageFormatProperties2",
+                PFN_vkGetPhysicalDeviceImageFormatProperties2
+            )(physical, &bad_info, &mut out),
+            vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+        );
+        let mut unsupported = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut bad = vk::Device::null();
+        let request = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut unsupported);
+        assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
+        assert_eq!(bad, vk::Device::null());
+        let mut tt = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut ss = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let request = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut tt)
+            .push_next(&mut ss);
+        let mut dev = vk::Device::null();
+        assert_eq!(
+            open(physical, &request, ptr::null(), &mut dev),
+            vk::Result::SUCCESS
+        );
+        transfer::exercise(dev, gpa);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         for dynamic in [false, true] {
             let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
                 .descriptor_binding_storage_buffer_update_after_bind(true);

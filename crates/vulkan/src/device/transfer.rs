@@ -1,0 +1,322 @@
+//! Buffer transfers are immutable from recording onward. No VkBuffer
+//! handle, VkBufferCopy pointer or caller-provided update data survives.
+use super::{
+    memory::{Allocation, Backing, Buffer},
+    *,
+};
+use g31_execution::{Access, Mode, Stage};
+use std::sync::Weak;
+use vk::BufferUsageFlags as Usage;
+
+enum Source<M> {
+    Copy(M, u64),
+    Pattern(u32),
+    Update(Arc<Vec<u8>>),
+}
+
+pub(crate) struct Transfer<M> {
+    source: Source<M>,
+    destination: M,
+    offset: u64,
+    bytes: u64,
+}
+
+// A recording does not extend the validity of a destroyed Vulkan object.
+// Once admitted to the queue, a job keeps both BOs through retirement.
+pub(crate) type Recorded = Transfer<Weak<Backing>>;
+pub(crate) type Invocation = Transfer<Arc<Allocation>>;
+
+impl Recorded {
+    pub(crate) fn resolve(&self) -> std::result::Result<Invocation, Error> {
+        let live = |binding: &Weak<Backing>| {
+            binding
+                .upgrade()
+                .filter(|b| b.memory.live())
+                .map(|b| b.memory.clone())
+                .ok_or(Error::StaleObject)
+        };
+        Ok(Invocation {
+            source: match &self.source {
+                Source::Copy(src, offset) => Source::Copy(live(src)?, *offset),
+                Source::Pattern(word) => Source::Pattern(*word),
+                Source::Update(data) => Source::Update(data.clone()),
+            },
+            destination: live(&self.destination)?,
+            offset: self.offset,
+            bytes: self.bytes,
+        })
+    }
+}
+
+impl Invocation {
+    pub(crate) fn accesses(&self) -> (Option<Access>, Access) {
+        let access = |memory: &Arc<Allocation>, start, mode| {
+            // The ICD allocates a unique BO for each DeviceMemory and has
+            // no imported alias path. VkBuffer bindings share this identity.
+            let id = Arc::as_ptr(memory) as u64;
+            Access {
+                allocation: id,
+                reservation: id,
+                bytes: start..start + self.bytes,
+                image: None,
+                stage: Stage::Transfer,
+                mode,
+                owner: Some(0),
+            }
+        };
+        let read = match &self.source {
+            Source::Copy(src, offset) => Some(access(src, *offset, Mode::Read)),
+            _ => None,
+        };
+        (read, access(&self.destination, self.offset, Mode::Write))
+    }
+
+    pub(crate) fn belongs_to(&self, render: &Arc<queue::Render>) -> bool {
+        let same = |a: &Allocation| a.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render));
+        same(&self.destination)
+            && match &self.source {
+                Source::Copy(src, _) => same(src),
+                _ => true,
+            }
+    }
+
+    pub(crate) fn start(
+        &self,
+    ) -> std::result::Result<(&'static g31_abi::Api, g31_abi::Handle), Error> {
+        let render = self.destination.render.as_ref().ok_or(Error::DeviceLost)?;
+        if !self.belongs_to(render) || !supported(render.api) || self.destination.bo.is_null() {
+            return Err(Error::DeviceLost);
+        }
+        let (source, start, word, data) = match &self.source {
+            Source::Copy(src, start) if !src.bo.is_null() => (src.bo, *start, 0, ptr::null()),
+            Source::Copy(..) => return Err(Error::DeviceLost),
+            Source::Pattern(word) => (ptr::null_mut(), 0, *word, ptr::null()),
+            Source::Update(data) => (ptr::null_mut(), 0, 0, data.as_ptr()),
+        };
+        // SAFETY: ranges are absolute BO offsets checked when recorded.
+        // The core stages inline bytes before returning its owned fence.
+        let fence = unsafe {
+            (render.api.transfer_buffer)(
+                render.device,
+                source,
+                start,
+                self.destination.bo,
+                self.offset,
+                self.bytes,
+                word,
+                data,
+            )
+        };
+        Ok((render.api, fence))
+    }
+}
+
+fn supported(api: &g31_abi::Api) -> bool {
+    api.header.supports(
+        g31_abi::MAJOR,
+        g31_abi::MINOR,
+        g31_abi::API_BYTES,
+        g31_abi::BUFFER_TRANSFER,
+    )
+}
+
+fn target(buffer: &Buffer, device: vk::Device) -> Result<&Arc<Backing>> {
+    let binding = buffer.backing(device, Usage::TRANSFER_DST)?;
+    if binding
+        .memory
+        .render
+        .as_ref()
+        .is_some_and(|r| !supported(r.api))
+    {
+        return Err(UNSUPPORTED);
+    }
+    Ok(binding)
+}
+
+fn record_copy(
+    stream: &queue::Buffer,
+    device: vk::Device,
+    source: &Buffer,
+    destination: &Buffer,
+    regions: impl ExactSizeIterator<Item = Result<vk::BufferCopy>>,
+) -> Result {
+    let src = source.backing(device, Usage::TRANSFER_SRC)?;
+    let dst = target(destination, device)?;
+    if regions.len() == 0 {
+        return Err(INVALID);
+    }
+    let mut list = Vec::new();
+    list.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
+    for region in regions {
+        let r = region?;
+        if r.size == 0
+            || r.src_offset
+                .checked_add(r.size)
+                .is_none_or(|end| end > source.size)
+            || r.dst_offset
+                .checked_add(r.size)
+                .is_none_or(|end| end > destination.size)
+        {
+            return Err(INVALID);
+        }
+        list.push((src.offset + r.src_offset, dst.offset + r.dst_offset, r.size));
+    }
+    if Arc::ptr_eq(&src.memory, &dst.memory) {
+        // Compare every destination with the entire source union, including
+        // cross-region overlap through different bindings of the same BO.
+        let mut reads = Vec::new();
+        reads.try_reserve_exact(list.len()).map_err(|_| OOM)?;
+        reads.extend(list.iter().map(|&(s, _, n)| (s, s + n)));
+        reads.sort_unstable();
+        let mut high = 0;
+        for (_, end) in &mut reads {
+            high = high.max(*end);
+            *end = high;
+        }
+        for &(_, d, n) in &list {
+            let count = reads.partition_point(|&(start, _)| start < d + n);
+            if count != 0 && reads[count - 1].1 > d {
+                return Err(INVALID);
+            }
+        }
+    }
+    for (start, offset, bytes) in list {
+        stream
+            .transfer(Recorded {
+                source: Source::Copy(Arc::downgrade(src), start),
+                destination: Arc::downgrade(dst),
+                offset,
+                bytes,
+            })
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn copy(
+    cmd: vk::CommandBuffer,
+    src: vk::Buffer,
+    dst: vk::Buffer,
+    count: u32,
+    regions: *const vk::BufferCopy,
+) {
+    unsafe {
+        command::record_op(cmd, |stream, _| {
+            record_copy(
+                stream,
+                cmd.get()?.device,
+                src.get()?,
+                dst.get()?,
+                items(regions, count)?.iter().copied().map(Ok),
+            )
+        })
+    }
+}
+
+unsafe extern "system" fn copy2(cmd: vk::CommandBuffer, info: *const vk::CopyBufferInfo2<'_>) {
+    unsafe {
+        command::record_op(cmd, |stream, _| {
+            let info = &items(info, 1)?[0];
+            if info.s_type != vk::StructureType::COPY_BUFFER_INFO_2 || !info.p_next.is_null() {
+                return Err(INVALID);
+            }
+            let regions = items(info.p_regions, info.region_count)?.iter().map(|r| {
+                if r.s_type != vk::StructureType::BUFFER_COPY_2 || !r.p_next.is_null() {
+                    return Err(INVALID);
+                }
+                Ok(vk::BufferCopy {
+                    src_offset: r.src_offset,
+                    dst_offset: r.dst_offset,
+                    size: r.size,
+                })
+            });
+            record_copy(
+                stream,
+                cmd.get()?.device,
+                info.src_buffer.get()?,
+                info.dst_buffer.get()?,
+                regions,
+            )
+        })
+    }
+}
+
+unsafe extern "system" fn fill(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    size: u64,
+    word: u32,
+) {
+    unsafe {
+        command::record_op(cmd, |stream, _| {
+            let buffer = buffer.get()?;
+            let binding = target(buffer, cmd.get()?.device)?;
+            buffer.validate_barrier(offset, size)?;
+            if !offset.is_multiple_of(4) || (size != vk::WHOLE_SIZE && !size.is_multiple_of(4)) {
+                return Err(INVALID);
+            }
+            // WHOLE_SIZE fills only complete words. Ignore a 1..3-byte tail.
+            let bytes = if size == vk::WHOLE_SIZE {
+                (buffer.size - offset) & !3
+            } else {
+                size
+            };
+            if bytes == 0 {
+                return Ok(());
+            }
+            stream
+                .transfer(Recorded {
+                    source: Source::Pattern(word),
+                    destination: Arc::downgrade(binding),
+                    offset: binding.offset + offset,
+                    bytes,
+                })
+                .map_err(error)
+        })
+    }
+}
+
+unsafe extern "system" fn update(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    bytes: u64,
+    data: *const c_void,
+) {
+    unsafe {
+        command::record_op(cmd, |stream, _| {
+            let buffer = buffer.get()?;
+            let binding = target(buffer, cmd.get()?.device)?;
+            if !offset.is_multiple_of(4) || !bytes.is_multiple_of(4) || bytes > 65536 {
+                return Err(INVALID);
+            }
+            buffer.validate_barrier(offset, bytes)?;
+            let source = items(data.cast::<u8>(), bytes as u32)?;
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(source.len()).map_err(|_| OOM)?;
+            owned.extend_from_slice(source);
+            stream
+                .transfer(Recorded {
+                    source: Source::Update(Arc::new(owned)),
+                    destination: Arc::downgrade(binding),
+                    offset: binding.offset + offset,
+                    bytes,
+                })
+                .map_err(error)
+        })
+    }
+}
+
+pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    match name {
+        b"vkCmdCopyBuffer" => entry!(copy, vk::PFN_vkCmdCopyBuffer),
+        b"vkCmdCopyBuffer2" => entry!(copy2, vk::PFN_vkCmdCopyBuffer2),
+        b"vkCmdFillBuffer" => entry!(fill, vk::PFN_vkCmdFillBuffer),
+        b"vkCmdUpdateBuffer" => entry!(update, vk::PFN_vkCmdUpdateBuffer),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

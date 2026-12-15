@@ -5,6 +5,8 @@ use super::{
 };
 
 pub(super) struct Commands {
+    device: vk::Device,
+    synchronization2: bool,
     allocator: Allocator,
     pool: Mutex<queue::Pool>,
     children: Mutex<Vec<vk::CommandBuffer>>,
@@ -42,6 +44,8 @@ impl Default for Bindings {
 }
 
 pub(super) struct Command {
+    pub(super) device: vk::Device,
+    synchronization2: bool,
     pub stream: Arc<queue::Buffer>,
     state: Mutex<Bindings>,
 }
@@ -70,6 +74,8 @@ unsafe extern "system" fn pool(
             out,
             alloc,
             Commands {
+                device,
+                synchronization2: device.get()?.synchronization2,
                 pool: Mutex::new(pool),
                 allocator: Allocator::copy(alloc)?,
                 children: Mutex::default(),
@@ -79,7 +85,7 @@ unsafe extern "system" fn pool(
 }
 
 unsafe extern "system" fn allocate(
-    _: vk::Device,
+    device: vk::Device,
     info: *const vk::CommandBufferAllocateInfo<'_>,
     out: *mut vk::CommandBuffer,
 ) -> vk::Result {
@@ -91,6 +97,9 @@ unsafe extern "system" fn allocate(
         let count = info.command_buffer_count as usize;
         ptr::write_bytes(out, 0, count);
         let owner = info.command_pool.get()?;
+        if owner.device != device {
+            return Err(INVALID);
+        }
         let mut pool = owner.pool.lock().unwrap();
         let mut list = owner.children.lock().unwrap();
         list.try_reserve(count).map_err(|_| OOM)?;
@@ -99,6 +108,8 @@ unsafe extern "system" fn allocate(
             let result = pool.allocate(info.level).map_err(error).and_then(|stream| {
                 vk::CommandBuffer::new_handle(
                     Command {
+                        device,
+                        synchronization2: owner.synchronization2,
                         stream,
                         state: Mutex::default(),
                     },
@@ -206,6 +217,13 @@ unsafe fn record(cmd: vk::CommandBuffer, f: impl FnOnce(&queue::Buffer, &mut Bin
     if state.error.is_none() {
         state.error = f(&cmd.stream, &mut state).err();
     }
+}
+
+pub(super) unsafe fn record_op(
+    cmd: vk::CommandBuffer,
+    f: impl FnOnce(&queue::Buffer, bool) -> Result,
+) {
+    unsafe { record(cmd, |stream, _| f(stream, cmd.get()?.synchronization2)) }
 }
 
 unsafe extern "system" fn bind_pipeline(
@@ -336,29 +354,43 @@ unsafe extern "system" fn barrier(
     img: u32,
     _: *const vk::ImageMemoryBarrier<'_>,
 ) {
-    // Single queue, separately fenced jobs, write-only shader, coherent WC
-    // storage. The executor completes every job before starting its successor.
+    // The queue retires each job before it submits the next one. Both
+    // barrier APIs share validation for the scopes actually implemented.
     unsafe {
-        record(cmd, |_, _| {
-            if src.is_empty() || dst.is_empty() || !flags.is_empty() || img != 0 {
+        record_op(cmd, |stream, _| {
+            if stream.state() != queue::State::Recording || src.is_empty() || dst.is_empty() {
+                return Err(INVALID);
+            }
+            if !vk::DependencyFlags::BY_REGION.contains(flags) || img != 0 {
                 return Err(UNSUPPORTED);
             }
-            let supported = vk::AccessFlags::HOST_READ
-                | vk::AccessFlags::HOST_WRITE
-                | vk::AccessFlags::SHADER_WRITE
-                | vk::AccessFlags::MEMORY_READ
-                | vk::AccessFlags::MEMORY_WRITE;
+            let source = vk::PipelineStageFlags2::from_raw(u64::from(src.as_raw()));
+            let target = vk::PipelineStageFlags2::from_raw(u64::from(dst.as_raw()));
+            let scopes = |read: vk::AccessFlags, write: vk::AccessFlags| {
+                sync::barrier_scope(source, vk::AccessFlags2::from_raw(u64::from(read.as_raw())))?;
+                sync::barrier_scope(
+                    target,
+                    vk::AccessFlags2::from_raw(u64::from(write.as_raw())),
+                )
+            };
+            scopes(vk::AccessFlags::empty(), vk::AccessFlags::empty())?;
             for m in items(mem, n)? {
-                if !supported.contains(m.src_access_mask | m.dst_access_mask) {
-                    return Err(UNSUPPORTED);
+                if m.s_type != vk::StructureType::MEMORY_BARRIER || !m.p_next.is_null() {
+                    return Err(INVALID);
                 }
+                scopes(m.src_access_mask, m.dst_access_mask)?;
             }
             for m in items(buffers, b)? {
-                if !supported.contains(m.src_access_mask | m.dst_access_mask)
-                    || m.src_queue_family_index != m.dst_queue_family_index
-                {
-                    return Err(UNSUPPORTED);
+                if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER || !m.p_next.is_null() {
+                    return Err(INVALID);
                 }
+                scopes(m.src_access_mask, m.dst_access_mask)?;
+                sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
+                let buffer = m.buffer.get()?;
+                if buffer.device != cmd.get()?.device {
+                    return Err(INVALID);
+                }
+                buffer.validate_barrier(m.offset, m.size)?;
             }
             Ok(())
         })
