@@ -27,6 +27,7 @@ pub struct Program {
     vertex_push: Vec<Push>,
     fragment_push: Vec<Push>,
     attribute: String,
+    attribute_active: bool,
     target: Option<String>,
     varying: Option<String>,
 }
@@ -47,6 +48,11 @@ impl Program {
     }
     pub fn attribute(&self) -> &str {
         &self.attribute
+    }
+    /// Interface reflection only lists the position when a live output
+    /// actually reads it, even when its declaration has a fixed location.
+    pub fn active_attribute(&self) -> Option<&str> {
+        self.attribute_active.then_some(self.attribute.as_str())
     }
     pub fn target(&self) -> Option<&str> {
         self.target.as_deref()
@@ -224,7 +230,9 @@ impl Emitter<'_> {
     fn stage(&mut self, write_varying: bool) -> Result<()> {
         match self.shader.stage {
             Stage::Vertex => {
-                self.emit(Op::Attribute)?;
+                if live_inputs(self.shader, write_varying) & 15 != 0 {
+                    self.emit(Op::Attribute)?;
+                }
                 if write_varying {
                     self.pack_vector(
                         self.shader
@@ -407,6 +415,7 @@ pub fn link(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<Program> {
         vertex_push,
         fragment_push,
         attribute: owned(vertex.input.ok_or(error(1, "missing position"))?.name)?,
+        attribute_active: live_inputs(vertex, varying.is_some()) & 15 != 0,
         target: fragment.output.map(|d| owned(d.name)).transpose()?,
         varying,
     })

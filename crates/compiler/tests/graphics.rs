@@ -250,3 +250,18 @@ fn inactive_uniforms_and_unused_varyings_do_not_consume_slots() {
     );
     assert!(bad.is_err());
 }
+
+#[test]
+fn inactive_position_is_not_reflected_or_loaded() {
+    let v = VS.replace("position * scale", "vec2(0.0)");
+    let used = pair(&v, FS);
+    assert_eq!(used.active_attribute(), Some("position"));
+    let not_used = pair(&v, &FS.replace("tint.bgra * gain", "gain"));
+    assert_eq!(not_used.active_attribute(), None);
+    let vs = not_used.push(Stage::Vertex, [64, 64], &[1.; 4]).unwrap();
+    let code = &not_used.code()[..not_used.fragment_entry()];
+    assert_eq!(
+        model(code, &vs, [f32::NAN; 4])[0],
+        Some([32., 32., 0.5, 1.])
+    );
+}
