@@ -45,6 +45,13 @@ pub fn reference() -> Result<()> {
             ("LP_NATIVE_VECTOR_WIDTH", bits),
             ("MESA_SHADER_CACHE_DISABLE", "true"),
         ];
+        let robust = fixture_with_env(
+            "device::tests::compute_cases::robust::reference::software_robust_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        robust_buffers(&robust, Some(width))?;
         let ballots = fixture_with_env(
             "device::tests::ballots::reference::software_ballot_reference",
             false,
@@ -60,6 +67,13 @@ pub fn reference() -> Result<()> {
         )?;
         subgroup_workload(&subgroups, true, width)?;
     }
+    let vertices = fixture_with_env(
+        "device::tests::draw::robust::software_vertex_reference",
+        false,
+        Some(&manifest),
+        &[("MESA_SHADER_CACHE_DISABLE", "true")],
+    )?;
+    robust_vertices(&vertices, true)?;
     let arithmetic = fixture_with_env(
         "device::tests::compute_cases::reference::software_arithmetic_reference",
         false,
@@ -343,6 +357,58 @@ fn promoted_workload(proof: &str, implementation: &str) -> Result<()> {
     Ok(())
 }
 
+fn robust_buffers(log: &str, software: Option<u32>) -> Result<()> {
+    for dynamic in [false, true] {
+        let cases = format!("dynamic={dynamic} storage=343 uniform=16 indirect=6");
+        let late = if dynamic { 0 } else { 6 };
+        let ok = if let Some(width) = software {
+            let tag = format!(", robust width={width} {cases} late=");
+            log.lines().any(|line| {
+                let Some((name, values)) = line.split_once(&tag) else {
+                    return false;
+                };
+                let Some(values) = values.strip_suffix(" binding guards verified") else {
+                    return false;
+                };
+                let Some((n, alt)) = values.split_once(" storage_alternatives=") else {
+                    return false;
+                };
+                let Some((s, u)) = alt.split_once(" uniform_alternatives=") else {
+                    return false;
+                };
+                // Reference ICDs may not expose update-after-bind. RBA1
+                // permits other in-allocation values for short accesses.
+                name.starts_with("software ")
+                    && n.parse::<u32>().is_ok_and(|n| n == 0 || n == late)
+                    && s.parse::<u32>().is_ok_and(|n| n <= 343 + 6 + late)
+                    && u.parse::<u32>().is_ok_and(|n| n <= 16 + late)
+            })
+        } else {
+            let marker =
+                format!("loader robust {cases} late={late} ranges, zero fill and replay verified");
+            log.lines().any(|s| s == marker)
+        };
+        ensure!(ok, "missing robust buffer result for {cases}");
+    }
+    Ok(())
+}
+
+fn robust_vertices(log: &str, software: bool) -> Result<()> {
+    for dynamic in [false, true] {
+        let ok = if software {
+            let suffix = format!(", dynamic={dynamic}, robust vertices and clear verified");
+            log.lines()
+                .any(|line| line.starts_with("software reference ") && line.ends_with(&suffix))
+        } else {
+            let marker =
+                format!("loader dynamic={dynamic}, robust vertex transfer and draw captured");
+            log.lines().any(|line| line == marker)
+        };
+        ensure!(ok, "missing robust vertex check for dynamic={dynamic}");
+    }
+    Ok(())
+}
+
 fn arithmetic_workload(log: &str, reference: bool) -> Result<()> {
     let proof = |mode: String, software: &str, loader: &str| -> Result<()> {
         let done = if reference {
@@ -478,6 +544,8 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    robust_buffers(&proof, None)?;
+    robust_vertices(&proof, false)?;
     arithmetic_workload(&proof, false)?;
     ballot_workload(&proof, false, 4)?;
     subgroup_workload(&proof, false, 4)?;
@@ -637,6 +705,43 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn robust_probes_need_replay_both_vertex_modes_and_the_expected_driver() {
+        let mut loader = String::new();
+        let mut software = String::new();
+        for (dynamic, late) in [(false, 6), (true, 0)] {
+            let common = format!("dynamic={dynamic} storage=343 uniform=16 indirect=6 late={late}");
+            loader += &format!(
+                "loader robust {common} ranges, zero fill and replay verified\nloader dynamic={dynamic}, robust vertex transfer and draw captured\n"
+            );
+            software += &format!(
+                "software llvmpipe, robust width=4 {common} storage_alternatives=0 uniform_alternatives=6 binding guards verified\nsoftware reference llvmpipe, dynamic={dynamic}, robust vertices and clear verified\n"
+            );
+        }
+        robust_buffers(&loader, None).unwrap();
+        robust_buffers(&software, Some(4)).unwrap();
+        robust_buffers(&software.replace("late=6", "late=0"), Some(4)).unwrap();
+        robust_vertices(&software, true).unwrap();
+        robust_vertices(&loader, false).unwrap();
+        assert!(robust_buffers(&loader.replace("late=6", "late=0"), None).is_err());
+        assert!(robust_buffers(&software, Some(8)).is_err());
+        assert!(robust_buffers(&software.replace("indirect=6", "indirect=5"), Some(4)).is_err());
+        assert!(
+            robust_buffers(
+                &software.replace("storage_alternatives=0", "storage_alternatives=?"),
+                Some(4)
+            )
+            .is_err()
+        );
+        for (log, is_software) in [(&loader, false), (&software, true)] {
+            assert!(robust_vertices(log, !is_software).is_err());
+            assert!(
+                robust_vertices(&log.replace("dynamic=true", "dynamic=false"), is_software)
+                    .is_err()
+            );
+            assert!(robust_buffers(log, if is_software { None } else { Some(4) }).is_err());
+        }
+    }
     #[test]
     fn arithmetic_evidence_needs_every_input_grid_and_its_own_backend() {
         for reference in [false, true] {

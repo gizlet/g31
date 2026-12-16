@@ -87,6 +87,73 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
+## Robust buffer access
+
+The diagnostic device reports `robustBufferAccess` through both base
+feature queries. Each logical device opts in independently. The two
+descriptor indexing property structures report
+`robustBufferAccessUpdateAfterBind`. A late binding is resolved again
+at admission. Range changes cannot alter an already admitted command.
+An indirect dispatch reads its three counts when it executes, including
+on replay.
+
+| Resource | G31 policy |
+| --- | --- |
+| Uniform buffer | Resolve the live binding and the dynamic offset first. Substitute zero for a 32-bit load that does not fit completely. Read valid words after preceding work retires. |
+| Storage buffer | Keep every complete word at its original address. Incomplete or out-of-range operations use zeroed private storage. A partial record can retain some fields. In-range atomics still target the actual flag. |
+| Vertex buffer | The current vertex interface has one RG32F attribute. A missing or incomplete pair supplies two zeroes. Complete triangles keep their original layout. |
+| Physical storage pointer | The explicit address registration and lifetime checks continue to apply. The pointer has no descriptor length. |
+
+A positive descriptor length can cover only one, two or three bytes.
+Zero length, invalid binding, stale allocation and a dynamic shift outside
+the original buffer still fail. The complete indirect command must fit.
+Declared uniform blocks must fit the device limit even when the shader
+reads only a small prefix. The caps are 16,384 bytes for uniform buffers
+and 256 for inline blocks. The implementation makes no claim for
+`robustBufferAccess2`, null descriptors, index fetches or image robustness.
+
+The [G31 guard encoder](../crates/bifrost/src/robust.rs) compares global X
+to a word-specific limit before selecting the final address. For a
+descriptor length L, record stride S and field displacement k, the limit
+is `floor(L/S) + (k + 4 <= L % S)`. The condition remains valid even if
+an unused intermediate address would have wrapped at 4 GiB. The current
+programs have independent rows and never observe the total grid size.
+The backend can drop whole groups past the descriptor while preserving
+the last participating group's full local size, lane masks and election.
+
+The [Linux backend](../crates/linux/src/records/robust.rs) provides a
+private zeroed scratch allocation of 64 rows per guarded job. Up to
+64 consecutive invocations can need it. Their low six X bits uniquely
+select the temporary rows. The submission graph checks the embedded
+addresses, complete executable image and prefetch tail against the actual
+allocations. Programs containing a scratch address never enter a shared
+template. The two phases of a visibility dispatch keep their fence
+dependency, write reservation and failure handling. Full ranges use the
+existing job encoders. The `G31_COMPUTE_ROBUST` ABI tail takes an exact
+byte range while retaining the original compiler tokens and the first
+232 bytes of the compute table.
+
+The [vertex path](../crates/vulkan/src/device/graphics/robust.rs) uses
+a GPU fill and at most two eight-byte GPU copies to assemble one boundary
+triangle in a private 24-byte buffer. A submission can reuse this buffer
+only after the preceding draw retires. The queue counts the extra work
+against its command budget. Vertices may share an allocation with a
+disjoint color target. Overlap with a written plane still fails. The
+current vertex shaders have no side effects, so an entirely missing
+suffix cannot create additional coverage. Load clears still execute.
+
+The [compute workload](../crates/vulkan/src/device/tests/compute_cases/robust.rs)
+checks all supported descriptor-based compute profiles, static and
+dynamic offsets, short uniforms, late rewrites and 3 → 4 → 0 indirect
+replay. The [vertex workload](../crates/vulkan/src/device/tests/draw/robust.rs)
+uses complete, missing, partially present and empty input with both
+rendering modes. The system loader checks dispatch and transfer arguments.
+The independent software ICD may choose other results permitted by
+[Vulkan robust buffer access](https://docs.vulkan.org/spec/latest/chapters/shaders.html#shaders-robust-buffer-access).
+The tests count those differences separately, always check memory outside
+the binding, and require strict G31 results on the opt-in board path.
+Physical instruction execution, hardware scheduling and CTS remain open.
+
 ## Pipeline caches and Vulkan 1.3 object features
 
 The [shared workload](../crates/vulkan/src/device/tests/promotion.rs)
@@ -611,7 +678,8 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
+The explicitly ignored `hardware_robust_reference`, `hardware_vertex_reference`,
+`hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
 `hardware_msaa_readback`

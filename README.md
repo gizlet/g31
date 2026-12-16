@@ -90,6 +90,9 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+The [robust buffer tests](docs/vulkan.md#robust-buffer-access) exercise
+incomplete storage and uniform words, descriptor updates after recording,
+indirect replay and missing vertex attributes.
 The [uniform layout workload](docs/vulkan.md#standard-uniform-buffer-layout)
 checks arrays and nested records with static, dynamic and inline input.
 The [integer dot tests](docs/vulkan.md#integer-dot-products) compare signed,
