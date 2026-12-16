@@ -1194,7 +1194,7 @@ pub(crate) mod faults {
     // is one end of an unconnected pair, never a DRM device.
     pub(crate) fn fixture() -> Device {
         let fd: OwnedFd = UnixStream::pair().unwrap().0.into();
-        Device(Arc::new(Render {
+        let render = Arc::new(Render {
             fd: fd.into(),
             id: next_id().unwrap(),
             buffers: Default::default(),
@@ -1220,7 +1220,8 @@ pub(crate) mod faults {
                 timeline: false,
                 timestamp_frequency: None,
             },
-        }))
+        });
+        Device(render, None)
     }
     fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
         let id = next_id().unwrap();

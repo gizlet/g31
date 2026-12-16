@@ -5,6 +5,7 @@ pub(super) mod blends;
 mod draw;
 pub use draw::IndirectBatch;
 mod indirect;
+mod verify;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
 use super::vertices::{External, Stream};
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::RasterState;
 use crate::submit::{ImageUse, SampleReads};
-use g31_execution::{AddressSpace, Chain};
+use g31_execution::{AddressSpace, BatchDispatch, Chain};
 use std::io;
 use triangle::{SampleMode, StoreOrder};
 
@@ -715,7 +716,13 @@ impl Device {
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
-        let assembled = plan.graph(&image, mappings)?;
+        let graph = plan.graph(&image, mappings)?;
+        let assembled = verify::dispatch(
+            self.1.as_ref(),
+            plan,
+            external.is_some() || patches.is_some(),
+            graph,
+        );
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
         code.write(0, &plan.code)?;
         let mut all = Vec::new();
@@ -742,6 +749,9 @@ impl Device {
                 .and_then(|e| e.writer)
                 .ok_or(invalid("missing indirect target lease"))?;
             all.extend([src.buffer, &fragment, dst]);
+            let BatchDispatch::Direct(assembled) = assembled else {
+                return Err(invalid("indirect draw requires its original graph"));
+            };
             let graphics = draw::Graphics::new(assembled, &all, samples, writer)?;
             let finish = request.submit(
                 self,
@@ -758,10 +768,11 @@ impl Device {
                 finish,
             });
         }
-        let (space, first, second) = assembled;
-        let vt = space.check(&first).map_err(io::Error::other)?;
-        let fs = space.check(&second).map_err(io::Error::other)?;
-        geometry.write(0, image.draws.as_flattened())?;
+        let proof = match assembled {
+            BatchDispatch::Direct(ref graph) => verify::Proof::Direct(graph),
+            BatchDispatch::Queued(ticket) => verify::Proof::Queued(ticket),
+        };
+        let [vt, fs] = proof.upload(|| geometry.write(0, image.draws.as_flattened()))?;
         let ready = if let Some(src) = source.map(|s| s.buffer) {
             let fixed = all.len();
             if !all.iter().any(|bo| bo.handle() == src.handle()) {
@@ -939,6 +950,7 @@ mod tests {
     mod polygon;
     mod primitives;
     mod sampled_vulkan;
+    mod threaded;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;
     const BASE: Addresses = Addresses {

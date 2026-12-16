@@ -91,7 +91,9 @@ pub struct DeviceInfo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Device(Arc<Render>);
+pub struct Device(Arc<Render>, Option<BatchEncoder>);
+
+pub use g31_execution::BatchEncoder;
 
 #[derive(Debug)]
 struct Render {
@@ -156,7 +158,13 @@ impl Device {
                     })
                 },
             )
-            .map(Self)
+            .map(|render| Self(render, None))
+    }
+
+    /// Select an encoder only for the caller's GL pass. Other clients of
+    /// the same DRM file, in particular Vulkan queues, keep their own mode.
+    pub fn with_batch_encoder(&self, encoder: &BatchEncoder) -> Self {
+        Self(self.0.clone(), Some(encoder.clone()))
     }
 
     pub fn id(&self) -> u64 {
