@@ -52,24 +52,37 @@ pub struct Memory<'a> {
 }
 impl Memory<'_> {
     pub fn run(&self, job: &[u8]) -> ([u32; 4], usize) {
+        let (result, read) = self.execute(job);
+        (result, read.expect("expected a texel load"))
+    }
+    pub fn execute(&self, job: &[u8]) -> ([u32; 4], Option<usize>) {
         let (code_base, code) = self.shader;
         let (descriptor_base, table) = self.descriptor;
         let (source_base, memory) = self.data;
         assert_eq!(address(job, 376), self.geometry + 512);
-        assert_eq!(word(job, 524) & 65535, 1);
         assert_eq!(word(job, 520), 0);
-        assert_eq!(address(job, 384), descriptor_base);
-        assert_eq!(address(job, 392), descriptor_base + 32);
-        assert_eq!(&table[16..32], &[0; 16]);
-        let attribute = word(table, 32);
-        assert_eq!(attribute & 1023, 0);
-        assert_eq!(word(table, 36), 0);
-        let fmt = attribute >> 22;
-        let stride = word(table, 8) as usize;
-        let bytes = word(table, 12) as usize;
-        let gpu = address(table, 0);
-        assert_eq!(gpu & 63, 1);
-        let base = ((gpu & !63) - source_base) as usize;
+        assert_eq!(&job[352..368], &[0; 16]);
+        let binding = if table.is_empty() {
+            assert_eq!((descriptor_base, source_base, memory.len()), (0, 0, 0));
+            assert_eq!(word(job, 524) & 65535, 0);
+            assert_eq!(&job[384..400], &[0; 16]);
+            None
+        } else {
+            assert_ne!(descriptor_base, 0);
+            assert_eq!(word(job, 524) & 65535, 1);
+            assert_eq!(address(job, 384), descriptor_base);
+            assert_eq!(address(job, 392), descriptor_base + 32);
+            assert_eq!(&table[16..32], &[0; 16]);
+            let attribute = word(table, 32);
+            assert_eq!(attribute & 1023, 0);
+            assert_eq!(word(table, 36), 0);
+            let stride = word(table, 8) as usize;
+            let bytes = word(table, 12) as usize;
+            let gpu = address(table, 0);
+            assert_eq!(gpu & 63, 1);
+            let base = ((gpu & !63) - source_base) as usize;
+            Some((attribute, stride, bytes, base))
+        };
         let push = (address(job, 368) - self.geometry) as usize;
         let pairs = (word(job, 560) >> 15) & 127;
         let start = (address(job, 512) - code_base) as usize;
@@ -98,6 +111,23 @@ impl Memory<'_> {
             };
             let dst = ((a >> 16) & 63) as usize;
             match add {
+                0x3cbc4 | 0x3cbc5 => {
+                    assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
+                    r[dst] = (read(add) as i32 as f32).to_bits();
+                }
+                0x3d964 if fma & !63 == 0x0400c0 => {
+                    r[dst] = (f32::from_bits(read(fma)) * f32::from_bits(read(fma >> 3))).to_bits();
+                }
+                0x3d964 if fma & !63 == 0x73c0c0 => {
+                    assert_eq!(msg, 0);
+                    assert!(fma & 7 < 2 && (fma >> 3) & 7 < 2);
+                    r[dst] = read(fma).wrapping_mul(read(fma >> 3));
+                }
+                op if op & !63 == 0xbc600 => {
+                    assert_eq!((msg, fma), (0, 0x701963));
+                    assert!(op & 7 < 2 && (op >> 3) & 7 < 2);
+                    r[dst] = read(op).wrapping_add(read(op >> 3));
+                }
                 0x3d964 if fma & !7 == 0x701968 => r[dst] = read(fma),
                 0x3d964 if fma & !63 == 0x2c0000 => {
                     r[dst] = (f32::from_bits(read(fma)) + f32::from_bits(read(fma >> 3))).to_bits();
@@ -110,6 +140,9 @@ impl Memory<'_> {
                     };
                 }
                 0xc8020 => {
+                    let (attribute, stride, bytes, base) =
+                        binding.expect("LEA_ATTR without a buffer view");
+                    let fmt = attribute >> 22;
                     assert_eq!((msg, sr, fma, (a >> 8) & 255), (2, 4, 0x701963, 0));
                     assert_ne!(d & (1 << 11), 0);
                     let index = read(add) as usize;
@@ -120,6 +153,7 @@ impl Memory<'_> {
                     r[4..7].copy_from_slice(&[ptr as u32, 0, fmt]);
                 }
                 0xc9688 => {
+                    let (attribute, stride, _, _) = binding.expect("LD_CVT without a buffer view");
                     assert_eq!((msg, sr, fma, regs), (5, 0, 0x701963, [4, 5, 6]));
                     assert_ne!(d & (1 << 11), 0);
                     let at = read(add) as usize;
@@ -144,6 +178,6 @@ impl Memory<'_> {
                 break;
             }
         }
-        (out.unwrap(), addr.unwrap())
+        (out.unwrap(), addr)
     }
 }

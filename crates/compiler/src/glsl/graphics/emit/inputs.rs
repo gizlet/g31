@@ -5,6 +5,51 @@ use super::{Alu, Emitter, Op, Program, Push, Result, Shader, Stage, blocks, erro
 use std::sync::Arc;
 
 impl Emitter<'_> {
+    /// The raw coordinate is in r8. No other value lives in r9 until
+    /// the following bounds check computes the safe texel address.
+    pub(super) fn flat_index(&mut self) -> Result<Op> {
+        let word = self
+            .slots
+            .iter()
+            .position(|p| *p == Push::FlatInteger)
+            .ok_or(error(1, "unbound flat integer coordinate"))? as u8;
+        let first = Op::Push { dst: 8, word };
+        let Some((instance, stride)) =
+            self.slots.iter().enumerate().find_map(|(slot, p)| match p {
+                Push::FlatInstance(k) => Some((slot, *k)),
+                _ => None,
+            })
+        else {
+            return Ok(first);
+        };
+        self.emit(first)?;
+        self.emit(Op::Push {
+            dst: 9,
+            word: instance as u8,
+        })?;
+        // All four coordinate staging registers are free before the load.
+        // r10 carries the original integer literal, never a rounded f32.
+        match stride {
+            1 => {}
+            2 => self.emit(Op::Arithmetic {
+                dst: 9,
+                op: Alu::Add(9, 9),
+            })?,
+            k => {
+                let scale = self.literal(10, k, 1)?;
+                self.emit(scale)?;
+                self.emit(Op::Arithmetic {
+                    dst: 9,
+                    op: Alu::Mul(9, 10),
+                })?;
+            }
+        }
+        Ok(Op::Arithmetic {
+            dst: 8,
+            op: Alu::Add(8, 9),
+        })
+    }
+
     /// The index stays in integer registers. Starting at zero, select
     /// the current candidate on equality then decrement the residual.
     /// An unmatched index never accesses data outside the table.

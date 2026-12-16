@@ -3,6 +3,8 @@
 //! produce source-line diagnostics before a job is assembled.
 pub mod blocks;
 mod emit;
+mod integer;
+mod size;
 mod spirv;
 mod targets;
 pub use emit::{
@@ -27,6 +29,7 @@ pub enum Stage {
 enum Fetch {
     Literal(u32),
     Block(usize),
+    Flat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,7 @@ pub struct Shader<'a> {
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
     tables: Vec<Table>,
+    integer: integer::Interface<'a>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -196,6 +200,10 @@ const BLOCK_INPUT: u8 = 70;
 // their selector node, allowing the ordinary backward liveness pass to
 // mark just the lanes which survive swizzles and unused outputs.
 const TABLE_INPUT: u8 = 71;
+// GL numbers instances from zero within a draw. This is separate from
+// SPIR-V InstanceIndex and from the Vulkan draw parameter input slots.
+const INSTANCE_INPUT: u8 = 72;
+const SIZE_INPUT: u8 = 73;
 #[derive(Debug)]
 struct Table {
     output: usize,
@@ -213,6 +221,7 @@ struct Reader<'a> {
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
     tables: Vec<Table>,
+    integer: integer::Interface<'a>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -222,6 +231,7 @@ struct Reader<'a> {
     compat_fragment: bool,
     sampler: Option<&'a str>,
     buffer_sampler: bool,
+    sizes: size::Sizes<'a>,
     fetch: Option<Fetch>,
     sampled: bool,
     sample_point: bool,
@@ -316,6 +326,9 @@ impl<'a> Reader<'a> {
                 line,
                 "interpolation qualifier requires a vertex out or fragment in",
             ));
+        }
+        if self.integer_declaration(storage.text, interpolation, location, line)? {
+            return Ok(());
         }
         let separate = self.profile == Profile::SeparateAttributes;
         let uv = self.profile == Profile::PackedUv
@@ -484,7 +497,8 @@ impl<'a> Reader<'a> {
             width(ty.text).ok_or(error(line, "expected float, vector or mat4"))?
         };
         let name = self.p.name()?;
-        if self.names.len() >= 256
+        if self.names.len() + self.sizes.names.len() >= 256
+            || self.sizes.names.contains(&name)
             || self.names.iter().any(|(s, _)| *s == name)
             || [
                 self.input,
@@ -499,6 +513,7 @@ impl<'a> Reader<'a> {
             || self.extra.iter().any(|(d, _)| d.name == name)
             || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
+            || self.integer.declares(name)
             || self.language.buffer_keyword(name)
             || matches!(name, "sampler2D" | "texelFetch")
             || (self.profile == Profile::Compatibility && name == "ftransform")
@@ -524,23 +539,24 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(",")?;
         let root = self.p.current();
-        self.fetch = Some(
-            if self.lookup(root.text).is_none()
-                && let Some(index) = self.blocks.operand(&mut self.p)?
-            {
-                if index.shape.scalar != blocks::Scalar::Int || index.slots.len() != 1 {
-                    return Err(error(line, "expected a signed integer texel index"));
-                }
-                Fetch::Block(self.block_node(index.slots[0], line)?)
-            } else {
-                let neg = self.p.eat("-");
-                let n = self.p.decimal()?;
-                if n > i32::MAX as u32 + u32::from(neg) {
-                    return Err(error(line, "texel index out of range"));
-                }
-                Fetch::Literal(if neg { n.wrapping_neg() } else { n })
-            },
-        );
+        self.fetch = Some(if self.integer.varying == Some(root.text) {
+            self.p.take()?;
+            Fetch::Flat
+        } else if self.lookup(root.text).is_none()
+            && let Some(index) = self.blocks.operand(&mut self.p)?
+        {
+            if index.shape.scalar != blocks::Scalar::Int || index.slots.len() != 1 {
+                return Err(error(line, "expected a signed integer texel index"));
+            }
+            Fetch::Block(self.block_node(index.slots[0], line)?)
+        } else {
+            let neg = self.p.eat("-");
+            let n = self.p.decimal()?;
+            if n > i32::MAX as u32 + u32::from(neg) {
+                return Err(error(line, "texel index out of range"));
+            }
+            Fetch::Literal(if neg { n.wrapping_neg() } else { n })
+        });
         self.p.expect(")")?;
         self.texel(line)
     }
@@ -860,6 +876,28 @@ impl<'a> Reader<'a> {
 
     fn constructor(&mut self, n: usize, depth: usize, line: usize) -> Result<Value> {
         self.p.expect("(")?;
+        if n == 1
+            && let Some(size) = self.size_cast(line)?
+        {
+            return Ok(size);
+        }
+        if n == 1 && self.p.eat("gl_InstanceID") {
+            if self.stage != Stage::Vertex
+                || !matches!(
+                    self.language,
+                    Language::Desktop(140..) | Language::Es(300..)
+                )
+            {
+                return Err(error(
+                    line,
+                    "gl_InstanceID requires a GLSL 140 or ES 300 vertex shader",
+                ));
+            }
+            self.p.expect(")")?;
+            return Ok(Value::single(
+                self.p.push(Expr::Input(Type::F32, INSTANCE_INPUT), line)?,
+            ));
+        }
         // Without a geometry stage one submitted primitive has a single
         // ID. Accept only the explicit conversion to this IR's float type,
         // leaving unsupported integer expressions to normal diagnostics.
@@ -991,7 +1029,13 @@ impl<'a> Reader<'a> {
         let mut forwarded = [false; 2];
         while !self.p.eat("}") {
             let t = self.p.current();
-            if t.text == "gl_ClipDistance" {
+            if self.size_local()? {
+                self.p.expect(";")?;
+                continue;
+            }
+            if self.stage == Stage::Vertex && self.integer.varying == Some(t.text) {
+                self.assign_integer(t.line)?;
+            } else if t.text == "gl_ClipDistance" {
                 if !clip_supported {
                     return Err(error(
                         t.line,
@@ -1133,6 +1177,7 @@ impl<'a> Reader<'a> {
             blocks: self.blocks,
             block_nodes: self.block_nodes,
             tables: self.tables,
+            integer: self.integer,
             input: self.input,
             output: self.output,
             extra: self.extra,
@@ -1160,13 +1205,18 @@ impl<'a> Reader<'a> {
                 |n| n as u8,
             ),
         };
+        shader.check_integer(tail.line)?;
         if self.profile == Profile::Sampled {
-            if self.fetch.is_some() && (self.input.is_some() || self.color_varying.is_some()) {
+            if self.buffer_sampler && (self.input.is_some() || self.color_varying.is_some()) {
                 return Err(error(tail.line, "buffer texture with varyings unsupported"));
             }
             let live = emit::live_inputs(&shader, None);
-            if !self.sampled || live & 15 == 0 {
+            let size_live = live & (1u128 << SIZE_INPUT) != 0;
+            if (!self.sampled || live & 15 == 0) && !size_live {
                 return Err(error(tail.line, "expected live texture lookup"));
+            }
+            if shader.integer.active() && live & 15 == 0 {
+                return Err(error(tail.line, "expected live integer texel coordinate"));
             }
             if (live >> COLOR_INPUT) & 15 == 0 {
                 shader.color_varying = None;
@@ -1292,6 +1342,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         blocks: blocks::Declarations::new(stage, language, 72),
         block_nodes: Vec::new(),
         tables: Vec::new(),
+        integer: Default::default(),
         input: None,
         output: None,
         extra: Vec::new(),
@@ -1301,6 +1352,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         compat_fragment,
         sampler: None,
         buffer_sampler: false,
+        sizes: Default::default(),
         fetch: None,
         sampled: false,
         sample_point: false,

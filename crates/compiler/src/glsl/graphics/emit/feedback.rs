@@ -90,7 +90,10 @@ impl FeedbackProgram {
                 Push::Literal(v) => v,
                 Push::Draw(_) => return Err(error(1, "draw system input in vertex feedback")),
                 Push::PrimitiveId => return Err(error(1, "fragment input in vertex feedback")),
-                Push::TexelCount => {
+                Push::InstanceId | Push::FlatInstance(_) | Push::FlatInteger => {
+                    return Err(error(1, "instance input requires separate captures"));
+                }
+                Push::TexelCount | Push::TexelExtent => {
                     return Err(error(1, "texel buffer only valid in fragment shader"));
                 }
                 Push::Uniform(i) => values[i as usize].to_bits(),
@@ -122,6 +125,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         blocks: Default::default(),
         words: 0,
         vertex_push: Vec::new(),
+        flat_integer: None,
         captured_inputs: 0,
         fragment_push: Vec::new(),
         attribute: owned(pos.name)?,
@@ -241,6 +245,12 @@ pub(super) fn unbound(
     if vertex.stage != Stage::Vertex || vertex.language == Language::Spirv {
         return Err(error(1, "transform feedback requires a GLSL vertex shader"));
     }
+    if !names.is_empty() && vertex.integer.active() {
+        return Err(error(
+            1,
+            "integer forwarding is unavailable for captured vertices",
+        ));
+    }
     let mut program = if let Some(fs) = fragment {
         link_indexed(vertex, fs, clip, bindings, enabled)?
     } else if !names.is_empty() {
@@ -310,6 +320,12 @@ pub(super) fn unbound(
         }
     }
     let inputs = dependencies(vertex, &mut live);
+    if inputs & (1u128 << super::super::INSTANCE_INPUT) != 0 {
+        return Err(error(
+            1,
+            "capturing gl_InstanceID requires per-instance feedback",
+        ));
+    }
     let mut emitter = prepare(
         vertex,
         &mut program.uniforms,

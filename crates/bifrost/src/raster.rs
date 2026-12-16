@@ -273,6 +273,14 @@ pub struct RasterState {
     /// Index of the source primitive in the application draw, before
     /// clipping or expansion into independent edge and point jobs.
     pub primitive_id: u32,
+    /// Zero-based GL ordinal from the original direct draw. Never add
+    /// a Vulkan base instance to this value.
+    pub instance_id: u32,
+    /// Raw signed attribute from this primitive's provoking vertex.
+    /// Only a linked flat GL integer input consumes this value.
+    pub flat_integer: Option<u32>,
+    /// Frozen count for a size-only GL buffer sampler. No physical texel view.
+    pub texel_extent: Option<u32>,
     /// Fixed point size or line width in pixels.
     pub primitive_size: f32,
     /// Select the VS size array for points. The VS may also write an
@@ -317,6 +325,9 @@ impl Default for RasterState {
         Self {
             primitive: Primitive::Triangles,
             primitive_id: 0,
+            instance_id: 0,
+            flat_integer: None,
+            texel_extent: None,
             primitive_size: 1.,
             programmable_point_size: false,
             point_coord_lower_left: false,

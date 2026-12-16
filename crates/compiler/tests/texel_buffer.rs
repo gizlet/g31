@@ -36,6 +36,15 @@ fn pair(version: &str, index: &str) -> Program {
     link(&v.unwrap(), &f.unwrap()).unwrap()
 }
 fn draw(p: &Program, view: &Prepared, values: &[f32]) -> [u8; GEOMETRY_BYTES] {
+    let fp = p.push_for_buffer([32; 2], values, 0, view).unwrap();
+    let mut job = encode(p, values, &fp);
+    let slot = p.texel_count_slot().unwrap();
+    view.bind(&mut job, GEOM, slot).unwrap();
+    view.validate(&job, GEOM, slot, view.descriptor()).unwrap();
+    job
+}
+
+fn encode(p: &Program, values: &[f32], fp: &[u32]) -> [u8; GEOMETRY_BYTES] {
     let a = Addresses {
         geometry: GEOM,
         fragment: 0x21000000,
@@ -52,8 +61,7 @@ fn draw(p: &Program, view: &Prepared, values: &[f32]) -> [u8; GEOMETRY_BYTES] {
     };
     assert!(p.push(Stage::Fragment, [32; 2], values).is_err());
     let vp = p.push(Stage::Vertex, [32; 2], values).unwrap();
-    let fp = p.push_for_buffer([32; 2], values, 0, view).unwrap();
-    let mut job = t
+    let job = t
         .encode_linked(
             a,
             0x809,
@@ -61,7 +69,7 @@ fn draw(p: &Program, view: &Prepared, values: &[f32]) -> [u8; GEOMETRY_BYTES] {
                 code: p.code(),
                 fragment_entry: p.fragment_entry(),
                 vertex_push: &vp,
-                fragment_push: &fp,
+                fragment_push: fp,
                 varying: false,
             },
         )
@@ -69,14 +77,15 @@ fn draw(p: &Program, view: &Prepared, values: &[f32]) -> [u8; GEOMETRY_BYTES] {
         .geometry;
     assert_eq!(fp.len() as u32, 2 * p.fragment_push_pairs());
     assert_eq!((word(&job, 560) >> 15) & 127, p.fragment_push_pairs());
-    let slot = p.texel_count_slot().unwrap();
-    view.bind(&mut job, GEOM, slot).unwrap();
-    view.validate(&job, GEOM, slot, view.descriptor()).unwrap();
     job
 }
 
 #[path = "texel_buffer/decode.rs"]
 mod decode;
+#[path = "texel_buffer/flat.rs"]
+mod flat;
+#[path = "texel_buffer/size.rs"]
+mod size;
 use decode::word;
 fn run(job: &[u8], code: &[u8], table: &[u8], memory: &[u8]) -> ([u32; 4], usize) {
     decode::Memory {

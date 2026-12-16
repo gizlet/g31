@@ -71,6 +71,10 @@ impl Program {
     /// Lazily assemble the two internal stages for polygon clipping. A
     /// single linked generation has one shared, immutable pair of binaries.
     pub fn polygon(&self) -> Option<&PolygonProgram> {
+        if self.reads_instance_id() || self.flat_integer_attribute().is_some() {
+            // This private capture spans instances and has just one push bank.
+            return None;
+        }
         let recipe = self.polygon.as_ref()?;
         if recipe.program.get().is_none() {
             let result = recipe.compile(self).ok()?;
@@ -86,6 +90,14 @@ impl Program {
 }
 
 impl Recipe {
+    // A new raster copies its parent's fragment inputs. Keep an existing
+    // raster in sync as well, without recompiling either executable.
+    pub(super) fn require_texel_storage(&mut self) {
+        if let Some(pair) = self.program.get_mut() {
+            pair.raster.require_texel_storage();
+        }
+    }
+
     pub(super) fn new(mut ops: Vec<Op>, mut cuts: Cuts, fragment_body: usize) -> Self {
         cuts.fragment_body = fragment_body;
         ops.truncate(cuts.position_raw);
@@ -295,6 +307,7 @@ fn metadata(p: &Program) -> Result<Program> {
         blocks: p.blocks.clone(),
         words: p.words,
         vertex_push: Vec::new(),
+        flat_integer: None,
         captured_inputs: 0,
         fragment_push: Vec::new(),
         attribute: String::new(),

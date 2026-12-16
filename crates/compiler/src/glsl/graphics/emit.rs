@@ -32,7 +32,12 @@ enum Push {
     // ordinary uniforms. The final link replaces every such entry.
     Block(usize),
     PrimitiveId,
+    InstanceId,
     TexelCount,
+    /// Extent of a live textureSize query with no live texel loads.
+    TexelExtent,
+    FlatInteger,
+    FlatInstance(u32),
     Draw(u8),
     Literal(u32),
     Viewport(u8),
@@ -48,6 +53,12 @@ pub struct DrawParameters {
     pub draw_index: u32,
 }
 
+#[derive(Clone, Copy)]
+struct BufferPush {
+    count: u32,
+    flat: Option<(u32, u32)>,
+}
+
 #[derive(Debug)]
 pub struct Program {
     code: Vec<u8>,
@@ -60,6 +71,7 @@ pub struct Program {
     // capture. Its active default uniforms need no FAU slots on the bridge.
     captured_inputs: usize,
     fragment_push: Vec<Push>,
+    flat_integer: Option<(String, Option<u32>)>,
     attribute: String,
     attribute_active: bool,
     position_width: u8,
@@ -255,6 +267,37 @@ impl Program {
     pub fn reads_primitive_id(&self) -> bool {
         self.fragment_push.contains(&Push::PrimitiveId)
     }
+    pub fn reads_instance_id(&self) -> bool {
+        self.vertex_push.contains(&Push::InstanceId)
+            || self
+                .fragment_push
+                .iter()
+                .any(|p| matches!(p, Push::FlatInstance(_)))
+    }
+    /// This signed scalar is supplied as a per-primitive raw word. It
+    /// does not consume a position, UV or color attribute stream.
+    pub fn flat_integer_attribute(&self) -> Option<&str> {
+        self.flat_integer.as_ref().map(|(name, _)| name.as_str())
+    }
+    pub fn flat_integer_location(&self) -> Option<u32> {
+        self.flat_integer
+            .as_ref()
+            .and_then(|(_, location)| *location)
+    }
+
+    /// The original GL instance ordinal, shared by every primitive
+    /// in this instance. Non-instanced draws supply zero.
+    pub fn push_for_instance(
+        &self,
+        viewport: [u32; 2],
+        values: &[f32],
+        instance: u32,
+    ) -> Result<Vec<u32>> {
+        if instance > i32::MAX as u32 {
+            return Err(error(1, "instance ordinal outside signed GL range"));
+        }
+        self.resolve_push(Stage::Vertex, viewport, values, Some(instance), None, None)
+    }
     /// The caller supplies the original primitive number, before clipping
     /// and culling. Every derived polygon edge or point shares this value.
     pub fn push_for_primitive(
@@ -264,10 +307,65 @@ impl Program {
         values: &[f32],
         id: u32,
     ) -> Result<Vec<u32>> {
-        self.resolve_push(stage, viewport, values, id, None, None)
+        self.resolve_push(
+            stage,
+            viewport,
+            values,
+            (stage == Stage::Fragment).then_some(id),
+            None,
+            None,
+        )
     }
     pub fn buffer_sampler(&self) -> bool {
-        self.fragment_push.contains(&Push::TexelCount)
+        self.fragment_push
+            .iter()
+            .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
+    }
+    /// The sampler remains active for GL reflection and unit assignment.
+    /// Only the draw-time count is required by the physical program.
+    pub fn size_only(&self) -> bool {
+        self.fragment_push.contains(&Push::TexelExtent)
+    }
+    /// Keep a size-only draw on the ordinary view path for comparison.
+    /// This changes how the existing count is supplied. The instructions,
+    /// active uniform list and count slot are identical in both modes.
+    pub fn require_texel_storage(&mut self) {
+        if let Some(slot) = self.extent_slot() {
+            self.fragment_push[usize::from(slot)] = Push::TexelCount;
+            if let Some(recipe) = self.polygon.as_mut() {
+                recipe.require_texel_storage();
+            }
+        }
+    }
+    pub fn needs_sampled_image(&self) -> bool {
+        self.sampler.is_some() && !self.size_only()
+    }
+    pub fn extent_slot(&self) -> Option<u8> {
+        self.fragment_push
+            .iter()
+            .position(|p| *p == Push::TexelExtent)
+            .map(|i| i as u8)
+    }
+    /// Use a count captured from the bound view. A live fetch always
+    /// requires the descriptor-backed path including its bounds check.
+    pub fn push_for_extent(
+        &self,
+        viewport: [u32; 2],
+        values: &[f32],
+        primitive: u32,
+        count: u32,
+    ) -> Result<Vec<u32>> {
+        if !self.size_only() || !(1..=g31_bifrost::texel::MAX_TEXELS).contains(&count) {
+            return Err(error(1, "invalid standalone texel extent"));
+        }
+        self.resolve_push(
+            Stage::Fragment,
+            viewport,
+            values,
+            Some(primitive),
+            None,
+            Some(BufferPush { count, flat: None }),
+        )
     }
     /// Exact 64-bit pairs in the fragment renderer state's FAU preload.
     pub fn fragment_push_pairs(&self) -> u32 {
@@ -286,16 +384,50 @@ impl Program {
         id: u32,
         view: &g31_bifrost::texel::Prepared,
     ) -> Result<Vec<u32>> {
-        if !self.buffer_sampler() {
+        if self.texel_count_slot().is_none() {
             return Err(error(1, "missing buffer sampler"));
         }
         self.resolve_push(
             Stage::Fragment,
             viewport,
             values,
-            id,
+            Some(id),
             None,
-            Some(view.texels()),
+            Some(BufferPush {
+                count: view.texels(),
+                flat: None,
+            }),
+        )
+    }
+
+    /// One assembled primitive. The caller selects the provoking vertex
+    /// before this call and preserves the int bit pattern. Only v7 ALU
+    /// instructions may combine the value with the instance ordinal.
+    pub fn push_for_buffer_with_flat(
+        &self,
+        viewport: [u32; 2],
+        values: &[f32],
+        primitive: u32,
+        view: &g31_bifrost::texel::Prepared,
+        first: u32,
+        instance: u32,
+    ) -> Result<Vec<u32>> {
+        if self.texel_count_slot().is_none()
+            || self.flat_integer.is_none()
+            || instance > i32::MAX as u32
+        {
+            return Err(error(1, "invalid flat integer buffer inputs"));
+        }
+        self.resolve_push(
+            Stage::Fragment,
+            viewport,
+            values,
+            Some(primitive),
+            None,
+            Some(BufferPush {
+                count: view.texels(),
+                flat: Some((first, instance)),
+            }),
         )
     }
     /// Stage-local word offsets in BaseVertex, BaseInstance, DrawIndex order.
@@ -309,16 +441,16 @@ impl Program {
         })
     }
     pub fn push_for_draw(&self, viewport: [u32; 2], params: DrawParameters) -> Result<Vec<u32>> {
-        self.resolve_push(Stage::Vertex, viewport, &[], 0, Some(params), None)
+        self.resolve_push(Stage::Vertex, viewport, &[], None, Some(params), None)
     }
     fn resolve_push(
         &self,
         stage: Stage,
         viewport: [u32; 2],
         values: &[f32],
-        id: u32,
+        stage_id: Option<u32>,
         draw: Option<DrawParameters>,
-        texels: Option<u32>,
+        texels: Option<BufferPush>,
     ) -> Result<Vec<u32>> {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
             if stage == Stage::Fragment {
@@ -341,8 +473,23 @@ impl Program {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::Block(_) => return Err(error(1, "unresolved block word")),
-                Push::PrimitiveId => (id as f32).to_bits(),
-                Push::TexelCount => texels.ok_or(error(1, "missing texel buffer descriptor"))?,
+                Push::PrimitiveId => {
+                    (stage_id.ok_or(error(1, "missing primitive number"))? as f32).to_bits()
+                }
+                Push::InstanceId => stage_id.ok_or(error(1, "missing GL instance ordinal"))?,
+                Push::TexelCount | Push::TexelExtent => {
+                    texels.ok_or(error(1, "missing texel buffer size"))?.count
+                }
+                Push::FlatInteger | Push::FlatInstance(_) => {
+                    let (first, instance) = texels
+                        .and_then(|v| v.flat)
+                        .ok_or(error(1, "missing flat integer attribute"))?;
+                    if *s == Push::FlatInteger {
+                        first
+                    } else {
+                        instance
+                    }
+                }
                 Push::Draw(index) => {
                     let p = draw.ok_or(error(1, "missing vertex draw parameters"))?;
                     [p.base_vertex, p.base_instance, p.draw_index][usize::from(index)]
@@ -475,6 +622,23 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
+                Expr::Input(_, super::SIZE_INPUT) => Op::SignedPush {
+                    dst,
+                    word: self
+                        .slots
+                        .iter()
+                        .position(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
+                        .ok_or(error(line, "unbound texel size"))? as u8,
+                },
+                Expr::Input(_, super::INSTANCE_INPUT) => Op::SignedPush {
+                    dst,
+                    word: self
+                        .slots
+                        .iter()
+                        .position(|s| *s == Push::InstanceId)
+                        .ok_or(error(line, "unbound GL instance ordinal"))?
+                        as u8,
+                },
                 Expr::Input(_, super::TABLE_INPUT) => {
                     self.table(i, dst, free & !(1 << dst), line)?
                 }
@@ -563,6 +727,13 @@ impl Emitter<'_> {
         }
     }
 
+    fn texel_count(&self) -> Result<u8> {
+        self.slots
+            .iter()
+            .position(|p| *p == Push::TexelCount)
+            .map(|i| i as u8)
+            .ok_or(error(1, "unbound texel count"))
+    }
     fn fragment_inputs(&mut self, inputs: u128, direct: bool) -> Result<()> {
         if (inputs >> POINT_INPUT) & 3 != 0 {
             if (inputs >> COLOR_INPUT) & 15 != 0 {
@@ -602,6 +773,7 @@ impl Emitter<'_> {
             && let Some(fetch) = self.shader.fetch
         {
             let index = match fetch {
+                super::Fetch::Flat => self.flat_index()?,
                 super::Fetch::Literal(bits) => self.literal(8, bits, 1)?,
                 super::Fetch::Block(id) => Op::Push {
                     dst: 8,
@@ -609,11 +781,7 @@ impl Emitter<'_> {
                 },
             };
             self.emit(index)?;
-            let limit = self
-                .slots
-                .iter()
-                .position(|p| *p == Push::TexelCount)
-                .ok_or(error(1, "unbound texel count"))? as u8;
+            let limit = self.texel_count()?;
             self.emit(Op::TexelIndex(limit))?;
             self.emit(Op::TexelAddress)?;
             self.emit(Op::TexelLoad)?;
@@ -811,6 +979,7 @@ impl Emitter<'_> {
 #[derive(Clone, Copy, Default)]
 struct Interpolant {
     active: bool,
+    flat_integer: Option<super::integer::Expression>,
     // A vertex expression is present only when generated from the scalar
     // graph. The separate attribute path forwards the two inputs directly.
     value: Option<Value>,
@@ -885,6 +1054,12 @@ fn prepare<'a>(
         slots.extend([Push::Depth; 2]);
     }
     let mut draw_slots = [None; 3];
+    if live & (1u128 << super::INSTANCE_INPUT) != 0 {
+        if shader.stage != Stage::Vertex || shader.language == Language::Spirv {
+            return Err(error(1, "invalid GL instance stage"));
+        }
+        slots.push(Push::InstanceId);
+    }
     for (i, slot) in draw_slots.iter_mut().enumerate() {
         if live & (1u128 << (usize::from(DRAW_INPUT) + i)) != 0 {
             if shader.stage != Stage::Vertex || shader.language != Language::Spirv {
@@ -896,6 +1071,10 @@ fn prepare<'a>(
     }
     let point_coord = (live >> POINT_INPUT) & 3 != 0;
     let primitive = live & (1 << PRIMITIVE_INPUT) != 0;
+    let size = live & (1u128 << super::SIZE_INPUT) != 0;
+    // A statically parsed but unreachable fetch does not emit a load.
+    // Match the sampled-texel lane mask used by fragment_inputs.
+    let fetch = shader.fetch.is_some() && live & 15 != 0;
     let live = live >> 4;
     let mut cursor = 0;
     let mut uniform_map = [0; 56];
@@ -936,11 +1115,15 @@ fn prepare<'a>(
             slots.push(Push::Block(slot));
         }
     }
-    if shader.fetch.is_some() {
+    if fetch || size {
         if slots.len() >= 64 {
             return Err(error(1, "no texel count push word"));
         }
-        slots.push(Push::TexelCount);
+        slots.push(if fetch {
+            Push::TexelCount
+        } else {
+            Push::TexelExtent
+        });
     }
     let primitive_slot = if primitive {
         if shader.stage != Stage::Fragment || slots.len() >= 64 {
@@ -1074,6 +1257,17 @@ fn build(
     let mut nodes = [false; super::MAX_NODES];
     let live = mark_inputs(shader, varying.value, &mut nodes);
     let mut emitter = prepare(shader, uniforms, words, live, &nodes)?;
+    if shader.stage == Stage::Fragment
+        && let Some(op) = varying.flat_integer
+    {
+        emitter.slots.push(Push::FlatInteger);
+        if let super::integer::Expression::PlusInstance(stride) = op {
+            emitter.slots.push(Push::FlatInstance(stride));
+        }
+        if emitter.slots.len() > 64 {
+            return Err(error(1, "flat integer push limit"));
+        }
+    }
     emitter.stage(varying, clip, colors)?;
     Ok(StageCode {
         returns: encode_ops(&emitter.instructions, code)?,
@@ -1207,7 +1401,13 @@ fn link_bound(
         }
     }
     let fragment_live = live_inputs(fragment, None);
-    let mut interpolant = Interpolant::default();
+    if vertex.integer.varying != fragment.integer.varying {
+        return Err(error(1, "unmatched flat integer coordinates"));
+    }
+    let mut interpolant = Interpolant {
+        flat_integer: vertex.integer.assignment,
+        ..Default::default()
+    };
     let varying = if let Some(input) = fragment
         .input
         .filter(|_| !fragment.sample_point && fragment_live & 15 != 0)
@@ -1225,6 +1425,7 @@ fn link_bound(
         interpolant = Interpolant {
             active: true,
             value,
+            flat_integer: None,
         };
         Some(owned(input.name)?)
     } else {
@@ -1318,6 +1519,11 @@ fn link_bound(
         vertex_push: vs.push,
         captured_inputs: 0,
         fragment_push: fs.push,
+        flat_integer: vertex
+            .integer
+            .attribute
+            .map(|(name, location)| owned(name).map(|s| (s, location)))
+            .transpose()?,
         attribute: owned(position.name)?,
         attribute_active: live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         position_width: position.width as u8,

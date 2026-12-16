@@ -573,6 +573,7 @@ impl<'a> Module<'a> {
             blocks: super::blocks::Declarations::new(self.stage, Language::Spirv, 0),
             block_nodes: Vec::new(),
             tables: Vec::new(),
+            integer: Default::default(),
             input: self.input.map(|v| decl(v.len)),
             output: self.output.map(|v| decl(v.len)),
             extra: Vec::new(),

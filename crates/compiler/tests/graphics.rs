@@ -13,6 +13,8 @@ mod dynamic;
 mod feedback;
 #[path = "graphics/generated.rs"]
 mod generated;
+#[path = "graphics/instance.rs"]
+mod instance;
 #[path = "graphics/mrt.rs"]
 mod mrt;
 #[path = "graphics/points.rs"]
