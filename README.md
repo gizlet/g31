@@ -70,7 +70,7 @@ two virtual screens. One fixture forces the vendor solely to diagnose
 dispatch. The Vulkan loader test exercises instance and allocator lifetimes,
 with no exposed physical device. These tests cannot qualify rendering.
 
-The GL and GLES software checks build twelve applications from the staged
+The GL and GLES software checks build thirteen applications from the staged
 fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md#sampling-and-pixel-transfers),
 [compressed 2D textures](docs/architecture.md#compressed-2d-textures),
 [multisample resolves](docs/architecture.md#multisample-framebuffers),
@@ -81,10 +81,11 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [point, line and flat shading](docs/architecture.md#points-lines-and-flat-interpolation),
 [clipped polygon boundaries](docs/architecture.md#clipped-polygon-boundaries),
 [geometry emission, scans and atomic counts](docs/architecture.md#geometry-shaders),
-[ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation) and
+[ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation),
+[GPU-generated GLES draws](docs/architecture.md#gles-indirect-draws) and
 the three [compute shaders](docs/architecture.md#gles-compute).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
-DRI driver and the system GBM library. The ARM64 build job runs all twelve.
+DRI driver and the system GBM library. The ARM64 build job runs all thirteen.
 Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 `cargo xtask accept --plan profiles/p0.toml` runs on Linux ARM64.
 

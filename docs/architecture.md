@@ -618,6 +618,60 @@ explicit render node, the packaged vendor manifest and diagnostic mode.
 No board runs as part of the CPU check. A separate ABI test rejects a
 nonempty submission on a G31 context without a render file.
 
+## GLES indirect draws
+
+The diagnostic ES path accepts `glDrawArraysIndirect` and
+`glDrawElementsIndirect` for triangle lists. Both commands use a bound
+`GL_DRAW_INDIRECT_BUFFER`. In [OpenGL ES 3.2 §10.5](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf)
+the pointer denotes a four-byte-aligned offset. The command occupies
+16 or 20 bytes. Indexed draws interpret firstIndex in elements, add a
+signed base vertex and accept unsigned 8-, 16- or 32-bit indices. The
+last command word must be zero. These commands do not add indirect
+drawing to the desktop 3.3 or 3.1 profiles.
+
+The [input capture](../crates/core/src/gl/vertex/storage/draw.rs)
+checks the VAO, original buffer spans, mapping state and generation.
+A single covering GPU write supplies a pinned input directly. Otherwise
+a private buffer starts with the host shadow and receives the overlapping
+GPU writes in issue order. Source references and charges are frozen
+together, including when all three roles use one store. The shared store
+locks are released before waiting on producers or issuing overlay copies.
+The draw path never reads back GPU-produced counts, indices or positions.
+A subsequent application map can still require readback.
+
+The [EGL entry points](../crates/egl/src/gl.rs) validate the current
+owner, resolve server waits and submit older work before capturing the
+new pass. A bound FBO can be used without a window surface. A default
+surface flush preserves any independent depth initialization state.
+[Core admission](../crates/core/src/gl/vertex/gpu_draw.rs) preserves
+the packet on a busy target. One exclusive [Linux write lease](../crates/linux/src/triangle/vertices/group.rs)
+covers all slices. Only the first can load a clear. Later slices restore
+the previous color. A failure after launch never replays the accepted
+prefix or publishes partial results.
+
+Current limits are one color output at location zero, one per-vertex
+float vec2 at location zero, a graphics program without uniforms or
+textures, and one or four samples. The path preserves viewport, scissor,
+orientation and ES last-vertex convention. Active transform feedback,
+generated-primitive queries, primitive restart, blending, depth and
+stencil tests and partial color masks are outside this profile. The
+bounded GPU template covers 1,024 complete triangles per instance and
+four instances. It uses eight sequential slices and a synchronous group
+completion boundary. Real device measurements of allocation traffic,
+empty-batch cost, visibility and latency are outstanding.
+
+The [packaged application](../crates/egl/tests/indirect.c) alternates
+two compute writers with both draw forms. It changes offsets in an
+A/B/A sequence and interleaves zero-vertex and zero-instance records.
+The [compiler test](../crates/compiler/tests/scalar/indirect.rs) uses
+the C fixture's source and feeds actual emitted command words to the
+[v7 decoder](../crates/compiler/tests/scalar/indirect_stream.rs).
+Each software reference width checks 60 dispatches, 30 array and 30
+indexed draws, 7,680 pixels, 270 command words and 4,530 guard words.
+Only the independent software vendor checks 45 generated primitives.
+The explicit board path is separate from host CI and has no qualification
+result until the selected board actually runs it.
+
 ## Integration status
 
 The OS development target `//runtime:gizlet-runtime-1-g31-dev` consumes the

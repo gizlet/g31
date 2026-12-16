@@ -189,6 +189,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
     for (source, name) in [
         ("crates/egl/tests/board.c", "egl-board.c"),
         ("crates/egl/tests/compute.c", "egl-compute.c"),
+        ("crates/egl/tests/indirect.c", "egl-indirect.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -351,6 +352,7 @@ pub fn gles_reference() -> Result<()> {
     fs::create_dir_all(dir)?;
     for fixture in [
         "compute",
+        "indirect",
         "sampler",
         "blocks",
         "msaa",
@@ -376,7 +378,7 @@ pub fn gles_reference() -> Result<()> {
         ])
         .arg(inputs.join(format!("egl-{fixture}.c")))
         .arg("-lEGL");
-        if !matches!(fixture, "compute" | "advanced") {
+        if !matches!(fixture, "compute" | "indirect" | "advanced") {
             cc.args(["-Wl,--no-as-needed", "-lOpenGL"]);
         }
         cc.args(["-lGLESv2", "-lgbm"]);
@@ -408,7 +410,7 @@ pub fn gles_reference() -> Result<()> {
         if fixture == "compute" {
             command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
         }
-        if fixture == "feedback" {
+        if matches!(fixture, "feedback" | "indirect") {
             for bits in ["128", "256"] {
                 command.env("LP_NATIVE_VECTOR_WIDTH", bits);
                 let outcome = command.output()?;
@@ -417,16 +419,96 @@ pub fn gles_reference() -> Result<()> {
                 eprint!("{}", String::from_utf8_lossy(&outcome.stderr));
                 ensure!(
                     outcome.status.success(),
-                    "feedback reference returned {}",
+                    "{fixture} reference returned {}",
                     outcome.status
                 );
-                verify_feedback(&log, bits)?;
+                if fixture == "feedback" {
+                    verify_feedback(&log, bits)?;
+                } else {
+                    verify_indirect(&log, bits)?;
+                }
             }
         } else {
             run(&mut command)?;
         }
     }
     Ok(())
+}
+
+fn verify_indirect(log: &str, bits: &str) -> Result<()> {
+    let mut lines = log.lines();
+    let provider = lines.next().context("missing indirect renderer")?;
+    ensure!(
+        ["Mesa", "Mesa/X.org"]
+            .into_iter()
+            .any(|name| provider.starts_with(&format!(
+                "CPU reference GLES vendor={name} renderer=llvmpipe ("
+            )))
+            && provider.ends_with(&format!(", {bits} bits)")),
+        "unexpected GLES indirect renderer {provider}"
+    );
+    for width in [1, 2, 4] {
+        let offset = 2 * width;
+        let expected = format!(
+            "index_width={width} first_index=2 byte_offset={offset} phases=A/B/A active_pairs=3 empty_pairs=7"
+        );
+        ensure!(
+            lines.next() == Some(expected.as_str()),
+            "missing replay for {width}-byte indices"
+        );
+    }
+    ensure!(
+        lines.next() == Some("CPU reference GLES indirect generated_primitives=45"),
+        "missing primitive counts"
+    );
+    ensure!(
+        lines.next()
+            == Some(
+                "GLES indirect verified dispatches=60 arrays=30 indexed=30 base=-5/+1 pixels=7680 colored=1296 command_words=270 guarded_words=4530"
+            )
+            && lines.next().is_none(),
+        "missing or duplicated indirect results"
+    );
+    Ok(())
+}
+
+#[test]
+fn gpu_generated_gles_draws_require_each_window_and_a_complete_image_check() {
+    let data="CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+index_width=1 first_index=2 byte_offset=2 phases=A/B/A active_pairs=3 empty_pairs=7
+index_width=2 first_index=2 byte_offset=4 phases=A/B/A active_pairs=3 empty_pairs=7
+index_width=4 first_index=2 byte_offset=8 phases=A/B/A active_pairs=3 empty_pairs=7
+CPU reference GLES indirect generated_primitives=45
+GLES indirect verified dispatches=60 arrays=30 indexed=30 base=-5/+1 pixels=7680 colored=1296 command_words=270 guarded_words=4530";
+    verify_indirect(data, "128").unwrap();
+    verify_indirect(
+        &data
+            .replace("Mesa ", "Mesa/X.org ")
+            .replace("128 bits", "256 bits"),
+        "256",
+    )
+    .unwrap();
+    assert!(verify_indirect(data, "256").is_err());
+    assert!(verify_indirect(&format!("{data}\n{data}"), "128").is_err());
+    for k in [
+        "Mesa",
+        "llvmpipe",
+        "width=1",
+        "width=2",
+        "width=4",
+        "byte_offset=8",
+        "A/B/A",
+        "generated_primitives=45",
+        "base=-5/+1",
+        "pixels=7680",
+        "colored=1296",
+        "guarded_words=4530",
+    ] {
+        assert!(
+            verify_indirect(&data.replacen(k, "", 1), "128").is_err(),
+            "{k}"
+        );
+    }
 }
 
 fn verify_feedback(log: &str, bits: &str) -> Result<()> {
