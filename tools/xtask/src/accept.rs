@@ -89,12 +89,12 @@ pub fn reference() -> Result<()> {
         )?;
         for modern in [false, true] {
             let suffix = format!(
-                ", {bits} bits), image events sync2={modern} primaries=2 phases=3 pixels=768 row_guards=192 copy and clear verified"
+                " image events sync2={modern} primaries=2 phases=3 pixels=768 row_guards=192 copy and clear verified"
             );
             ensure!(
                 images
                     .lines()
-                    .filter(|s| s.starts_with("software llvmpipe (") && s.ends_with(&suffix))
+                    .filter(|s| software_row(s) == Some((bits, suffix.as_str())))
                     .count()
                     == 1,
                 "missing image event reference for {bits} bits with sync2={modern}"
@@ -496,10 +496,7 @@ fn draw_parameters(log: &str, vector: Option<&str>) -> Result<()> {
             continue;
         };
         let matches = match vector {
-            Some(bits) => {
-                device.starts_with("software llvmpipe (")
-                    && device.ends_with(&format!(", {bits} bits),"))
-            }
+            Some(bits) => software_row(device) == Some((bits, "")),
             None => device == "loader",
         };
         ensure!(
@@ -534,10 +531,7 @@ fn timestamps(log: &str, vector: Option<&str>) -> Result<()> {
         .filter_map(|l| {
             let (device, payload) = l.split_once(" timestamp ")?;
             let fits = match vector {
-                Some(bits) => {
-                    device.starts_with("software llvmpipe (")
-                        && device.ends_with(&format!(", {bits} bits),"))
-                }
+                Some(bits) => software_row(device) == Some((bits, "")),
                 None => device == "loader",
             };
             fits.then_some(payload)
@@ -592,15 +586,16 @@ fn workgroup(log: &str, bits: Option<&str>) -> Result<()> {
     for (robust, count) in [(false, 1170), (true, 1752)] {
         let prefix = format!("workgroup robust={robust}, zero and peer");
         let ok = if let Some(bits) = bits {
-            let marker =
-                format!(", {bits} bits), {prefix} checks passed, dispatches={count} alternatives=");
+            let marker = format!(" {prefix} checks passed, dispatches={count} alternatives=");
             log.lines().any(|line| {
-                let Some((driver, n)) = line.split_once(&marker) else {
+                let Some((width, rest)) = software_row(line) else {
+                    return false;
+                };
+                let Some(n) = rest.strip_prefix(&marker) else {
                     return false;
                 };
                 // Only 582 of the robust dispatches have partial descriptors.
-                driver.starts_with("software llvmpipe (")
-                    && n.parse::<u32>().is_ok_and(|n| n == 0 || robust && n <= 582)
+                width == bits && n.parse::<u32>().is_ok_and(|n| n == 0 || robust && n <= 582)
             })
         } else {
             let marker = format!("loader {prefix} dispatches captured, dispatches={count}");
@@ -650,6 +645,50 @@ fn robust_vertices(log: &str, software: bool) -> Result<()> {
     Ok(())
 }
 
+// Parse the first device label once. A second width or a concatenated
+// record can never stand in for the width associated with this observation.
+fn software_row(line: &str) -> Option<(&str, &str)> {
+    let (version, body) = line
+        .strip_prefix("software llvmpipe (LLVM")?
+        .split_once(", ")?;
+    if !version.is_empty() {
+        let v = version.strip_prefix(' ')?;
+        if !v.as_bytes().first()?.is_ascii_digit()
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-~".contains(&b))
+        {
+            return None;
+        }
+    }
+    let (bits, rest) = body.split_once(" bits),")?;
+    if bits.starts_with('0')
+        || !bits.bytes().all(|b| b.is_ascii_digit())
+        || bits.parse::<u16>().is_err()
+    {
+        return None;
+    }
+    Some((bits, rest))
+}
+
+#[test]
+fn a_report_has_one_llvm_device_and_one_vector_width() {
+    for llvm in ["LLVM", "LLVM 20", "LLVM 19.1.7", "LLVM 21.0.0git"] {
+        let row = format!("software llvmpipe ({llvm}, 128 bits), detail");
+        assert_eq!(software_row(&row), Some(("128", " detail")));
+    }
+    for bad in [
+        "LLVM ",
+        "LLVM 19, 256 bits), other",
+        "LLVM 19.1 extra",
+        "unknown",
+        "",
+    ] {
+        let row = format!("software llvmpipe ({bad}, 128 bits), detail");
+        assert_ne!(software_row(&row), Some(("128", " detail")));
+    }
+}
+
 fn atomic_workload(log: &str, bits: Option<&str>) -> Result<()> {
     let mut found = log
         .lines()
@@ -658,10 +697,11 @@ fn atomic_workload(log: &str, bits: Option<&str>) -> Result<()> {
     ensure!(found.next().is_none(), "duplicate atomic SSBO results");
     let common = "atomic int/uint modules=32 direct=36 indirect=72 empty=36";
     let valid = match bits {
-        Some(bits) => row.starts_with("software llvmpipe (")
-            && row.ends_with(&format!(
-                ", {bits} bits), {common} old=1386 discarded=1386 guards=5418 arguments verified"
-            )),
+        Some(bits) => software_row(row).is_some_and(|(actual, rest)| {
+            bits == actual
+                && rest
+                    == format!(" {common} old=1386 discarded=1386 guards=5418 arguments verified")
+        }),
         None => {
             row == format!(
                 "loader {common} commands=268 ranges=4/256 program, push and guard checks verified"
@@ -694,42 +734,56 @@ fn atomic_evidence_separates_captured_commands_from_software_values() {
     assert!(atomic_workload(software, None).is_err());
     assert!(atomic_workload(software, Some("256")).is_err());
     assert!(atomic_workload(&software.replace("llvmpipe", "unknown"), Some("128")).is_err());
+    for bad in [
+        format!("{software}{software}"),
+        software.replace("LLVM", ""),
+        software.replace("LLVM", "LLVM 19.1.7, 256 bits), extra"),
+        software.replace("LLVM", "LLVM placeholder"),
+        software.replace("LLVM", "LLVM 19.1, 128 bits), extra"),
+    ] {
+        assert!(atomic_workload(&bad, Some("128")).is_err());
+    }
     atomic_workload(&software.replace("128 bits", "256 bits"), Some("256")).unwrap();
 }
 
 fn arithmetic_workload(log: &str, reference: bool) -> Result<()> {
-    let proof = |mode: String, software: &str, loader: &str| -> Result<()> {
-        let done = if reference {
-            let suffix = format!(", {mode} {software} verified");
-            log.lines()
-                .any(|line| line.starts_with("software ") && line.ends_with(&suffix))
+    let mut renderer = None;
+    let mut proof = |mode: String, software: &str, loader: &str| -> Result<()> {
+        let prefix = format!(" {mode} ");
+        let mut records = log.lines().filter(|s| s.contains(&prefix));
+        let row = records
+            .next()
+            .with_context(|| format!("missing Vulkan arithmetic check for {mode}"))?;
+        ensure!(
+            records.next().is_none(),
+            "duplicate Vulkan arithmetic check for {mode}"
+        );
+        if reference {
+            let (_, rest) = software_row(row).context("invalid arithmetic renderer")?;
+            let name = &row[..row.len() - rest.len()];
+            ensure!(
+                *renderer.get_or_insert(name) == name
+                    && rest == format!(" {mode} {software} verified"),
+                "wrong arithmetic observation for {mode}"
+            );
         } else {
-            let signal = format!("loader {mode} {loader} verified");
-            log.lines().any(|line| line == signal)
-        };
-        ensure!(done, "missing Vulkan arithmetic check for {mode}");
+            ensure!(
+                row == format!("loader {mode} {loader} verified"),
+                "wrong loader observation for {mode}"
+            );
+        }
         Ok(())
     };
-    let signed = log
-        .lines()
-        .filter(|line| line.contains(" i32 input="))
-        .collect::<Vec<_>>();
     ensure!(
-        signed.len() == 2,
+        log.lines().filter(|s| s.contains(" i32 input=")).count() == 2,
         "missing or duplicate signed compute trace"
     );
     for input in ["Buffer", "Dynamic"] {
-        let mode = format!("i32 input={input} specs=-7/3/-1 replay=A/B/A dispatches=9");
-        let suffix = format!(", {mode} values and guards verified");
-        let recorded = format!("loader {mode} uniform values and ranges verified");
-        ensure!(
-            signed.iter().any(|line| if reference {
-                line.starts_with("software llvmpipe (") && line.ends_with(&suffix)
-            } else {
-                **line == recorded
-            }),
-            "missing signed compute proof for {input}"
-        );
+        proof(
+            format!("i32 input={input} specs=-7/3/-1 replay=A/B/A dispatches=9"),
+            "values and guards",
+            "uniform values and ranges",
+        )?;
     }
     // The scalar-only controls are for reference drivers exposing that
     // optional feature. Neither the ICD nor its acceptance gate requires it.
@@ -1294,7 +1348,9 @@ mod tests {
                 for input in ["Buffer", "Inline", "Dynamic"] {
                     let mode = format!("layout={profile} input={input} dispatches={n}");
                     lines.push(if reference {
-                        format!("software llvmpipe, {mode} values and guards verified")
+                        format!(
+                            "software llvmpipe (LLVM, 128 bits), {mode} values and guards verified"
+                        )
                     } else {
                         format!("loader {mode} uniform values and ranges verified")
                     });
@@ -1309,7 +1365,7 @@ mod tests {
             ] {
                 let mode = format!("dot={shape} dispatches={n}");
                 lines.push(if reference {
-                    format!("software llvmpipe, {mode} integer results and guards verified")
+                    format!("software llvmpipe (LLVM, 128 bits), {mode} integer results and guards verified")
                 } else {
                     format!("loader {mode} shapes, parameters and ranges verified")
                 });
@@ -1329,6 +1385,15 @@ mod tests {
                         true
                     )
                     .is_err()
+                );
+            }
+            if reference {
+                for changed in ["LLVM 21, 256 bits), extra", "", "LLVM 21"] {
+                    assert!(arithmetic_workload(&log.replacen("LLVM", changed, 1), true).is_err());
+                }
+                assert!(
+                    arithmetic_workload(&log.replacen(&lines[0], &lines[0].repeat(2), 1), true)
+                        .is_err()
                 );
             }
             assert!(arithmetic_workload(&log.replace("-7/3/-1", "7/3/1"), reference).is_err());

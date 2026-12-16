@@ -72,8 +72,7 @@ fn collect_reference(
         let (width, result) = stats.split_once(' ').context("draw results")?;
         let width = width.parse::<u32>()?;
         ensure!(
-            name.starts_with("software llvmpipe (")
-                && name.ends_with(&format!(", {bits} bits),"))
+            super::software_row(name) == Some((bits, ""))
                 && matches!(width, 0 | 36..=64)
                 && *clock.get_or_insert(width) == width
                 && result == proof
