@@ -766,3 +766,4 @@ fn full_instanced_draw(indexed: bool) {
         Ok(())
     });
 }
+mod legacy_texture;

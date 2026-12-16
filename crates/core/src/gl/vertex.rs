@@ -694,6 +694,56 @@ pub(super) type LegacyDraw = (
     Option<[[f32; 4]; 3]>,
 );
 
+/// One immutable texture and matrix snapshot for a completed legacy batch.
+/// The caller has already assembled winding, current attributes and UVs.
+pub(super) fn append_legacy_texture(
+    c: &mut Binding,
+    state: Recorded,
+    vertices: &[super::legacy::Vertex],
+) -> Result<()> {
+    let (rows, tail) = vertices.as_chunks::<3>();
+    if !tail.is_empty() {
+        return Err(INVALID_OPERATION);
+    }
+    let count = rows.len();
+    admit(c, count)?;
+    c.inputs.check_draw(&state, count, 0)?;
+    fn column<T>(len: usize) -> Result<Vec<T>> {
+        let mut result = Vec::new();
+        result.try_reserve_exact(len).map_err(|_| OUT_OF_MEMORY)?;
+        Ok(result)
+    }
+    let mut points = column(count)?;
+    let mut z = column(count)?;
+    let mut uv = column(count)?;
+    let mut colors = column(count)?;
+    let mut masks = column(count)?;
+    for tri in rows {
+        points.push(tri.map(|v| [v.position[0], v.position[1]]));
+        z.push(tri.map(|v| v.position[2]));
+        uv.push(tri.map(|v| [v.texcoord[0], v.texcoord[1]]));
+        colors.push(tri.map(|v| v.color));
+        masks.push(
+            tri.iter()
+                .enumerate()
+                .fold(0, |m, (i, v)| m | (u8::from(v.edge) << i)),
+        );
+    }
+    append(
+        c,
+        TRIANGLES,
+        polygon::Edges::PerPrimitive(masks),
+        state,
+        points,
+        Some(uv),
+        Some(z),
+        None,
+        Some(colors),
+        None,
+        None,
+    )
+}
+
 /// Publish all triangles from one compatibility primitive as a unit. A
 /// rejected triangle leaves every previously accepted packet untouched.
 pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>) -> Result<()> {

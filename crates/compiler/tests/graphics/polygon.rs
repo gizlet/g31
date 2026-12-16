@@ -440,3 +440,45 @@ fn ids_do_not_alias_point_coordinates_or_unconverted_integer_inputs() {
         "#version 330 core\nin vec2 p;void main(){gl_Position=vec4(p,float(gl_PrimitiveID),1.0);}";
     assert!(compile_shader(Stage::Vertex, vs).is_err());
 }
+
+#[test]
+fn legacy_unit_w_stream_matches_basis_for_all_three_lanes_and_current_matrix() {
+    let fs = "#version 330 core\nin vec2 uv;in vec4 smoothColor;uniform sampler2D image;out vec4 c;void main(){c=texture(image,uv)*smoothColor;}";
+    let legacy = colored_pair(legacy_source("const TEXTURE_VS"), fs);
+    let grouped = colored_pair(legacy_source("const STREAM_VS"), fs);
+    assert_eq!(
+        &legacy.code()[legacy.fragment_entry()..],
+        &grouped.code()[grouped.fragment_entry()..]
+    );
+    for k in -6..=6 {
+        let shift = k as f32 / 8.;
+        let xyz = [
+            [-0.25, -0.5, 0.75, 1.],
+            [0.25, -0.25, 0.5, 1.],
+            [0.125, 0.5, -0.5, 1.],
+        ];
+        let convert = |p: &Program, vertex: [f32; 4]| {
+            let values = parameters(p, |name| match name {
+                "mvp" => vec![
+                    1., 0., 0., 0., 0., 0.5, 0., 0., 0., 0., 1., 0.25, shift, -shift, 0., 1.,
+                ],
+                "a" => xyz[0].to_vec(),
+                "b" => xyz[1].to_vec(),
+                "c" => xyz[2].to_vec(),
+                _ => panic!(),
+            });
+            model_all(
+                &p.code()[..p.fragment_entry()],
+                &p.push(Stage::Vertex, [640, 480], &values).unwrap(),
+                [vertex, [0.5, 0.75, 0., 1.], [0., 1., 0.75, 1.]],
+            )
+        };
+        let selectors = [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 0., 1.]];
+        for (legacy_input, stream_input) in selectors.into_iter().zip(xyz) {
+            assert_eq!(
+                convert(&legacy, legacy_input),
+                convert(&grouped, stream_input)
+            );
+        }
+    }
+}

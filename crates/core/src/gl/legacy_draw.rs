@@ -35,10 +35,22 @@ void main(){
 }"#;
 const BASIS: [[f32; 2]; 3] = [[1., 0.], [0., 1.], [0., 0.]];
 
-fn compile(
-    textured: bool,
-    multi: bool,
-) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
+// A unit-W position can use the existing three-attribute layout. Only
+// the matrix is common data. UV and color remain per vertex.
+const STREAM_VS: &str = r#"#version 330 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec2 coords;
+layout(location=2) in vec4 primary;
+uniform mat4 mvp;
+out vec2 uv;
+out vec4 smoothColor;
+void main(){
+    uv=coords;
+    smoothColor=primary;
+    gl_Position=mvp*vec4(position,1.0);
+}"#;
+
+fn fragment_source(textured: bool, multi: bool) -> String {
     // Generate the fixed-function primary color once. A second cached
     // variant fans it out to every enabled buffer, including sparse slots.
     let (inputs, expr) = if textured {
@@ -59,6 +71,14 @@ fn compile(
         fs.push_str(&format!("rgba{i}=result;"))
     }
     fs.push('}');
+    fs
+}
+
+fn compile(
+    textured: bool,
+    multi: bool,
+) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
+    let fs = fragment_source(textured, multi);
     if textured {
         graphics::link(
             &graphics::compile_uv_vertex(TEXTURE_VS)?,
@@ -70,6 +90,18 @@ fn compile(
             &graphics::compile_shader(Stage::Fragment, &fs)?,
         )
     }
+}
+
+fn stream_program() -> Result<Arc<Program>> {
+    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
+    if let Some(program) = PROGRAM.get() {
+        return Ok(program.clone());
+    }
+    let fs = fragment_source(true, false);
+    let vertex = graphics::compile_uv_vertex(STREAM_VS).map_err(|_| INVALID_OPERATION)?;
+    let fragment = graphics::compile_sampled_fragment(&fs).map_err(|_| INVALID_OPERATION)?;
+    let program = graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
+    Ok(PROGRAM.get_or_init(|| Arc::new(program)).clone())
 }
 
 fn program(textured: bool, multi: bool) -> Result<Arc<Program>> {
@@ -155,6 +187,35 @@ pub(super) fn submit(
         })
         .transpose()?
         .flatten();
+    if mode == 4
+        // Keep the established small path for an isolated quad.
+        && count > 2
+        && c.packed_triangles
+        && !c.raster.polygon_mode()
+        && c.frames.draw_slots() == 1
+        && let Some(image) = sample.as_ref()
+        && vertices.iter().all(|v| {
+            v.position[3] == 1. && v.texcoord[3] == 1. && v.position.iter().all(|x| x.is_finite())
+        })
+    {
+        let program = stream_program()?;
+        let values = arguments(
+            &program,
+            vertices.first_chunk().ok_or(INVALID_OPERATION)?,
+            &mvp,
+        )?;
+        let state = Recorded {
+            program,
+            locations: [0, 1, 2, 0],
+            values,
+            texture: Some(image.clone()),
+            second_texture: None,
+            texel_extent: None,
+        };
+        vertex::append_legacy_texture(c, state, vertices)?;
+        c.inputs.record_generated(count);
+        return Ok(());
+    }
     let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0)?;
     let mut packets = Vec::new();
     packets
