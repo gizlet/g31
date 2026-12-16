@@ -14,7 +14,7 @@ use g31_compiler::graphics::DrawParameters;
 use std::{io, sync::Arc};
 mod blit;
 mod group;
-pub use group::validate_gles_indirect;
+pub use group::{PreparedIndirectGroup, validate_gles_indirect};
 
 #[derive(Clone, Copy)]
 pub struct VertexBatch<'a> {

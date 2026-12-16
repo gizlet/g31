@@ -1,6 +1,7 @@
 //! GLES indirect draws use an exclusive lease across the entire logical
 //! command. No intervening context may consume a partial color result.
 use super::*;
+use crate::submit::{SampleReads, dependencies};
 use g31_bifrost::draw_indirect::{MAX_INSTANCES, MAX_VERTICES};
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,122 @@ fn slices(draw: IndirectBatch<'_>, mode: SampleMode) -> impl Iterator<Item = Ind
     })
 }
 
+// Admission pins the destination and every live input domain. No ioctl
+// can have been accepted when this step returns an error.
+struct Admission {
+    device: Device,
+    target: Buffer,
+    size: [u32; 2],
+    stride: u32,
+    bgra: bool,
+    offset: u32,
+    clear: Option<[u8; 4]>,
+    mode: SampleMode,
+    state: RasterState,
+    inputs: Vec<Fence>,
+    _reads: SampleReads,
+    writer: Arc<RenderWrite>,
+}
+
+/// An admitted, single-use draw. Dropping it without launch releases the
+/// leases and preserves all prior contents. No client borrow is retained.
+#[must_use]
+pub struct PreparedIndirectGroup {
+    admission: Admission,
+    program: Arc<Program>,
+    command: (Buffer, u64),
+    vertices: (Buffer, u64, u64),
+    indices: Option<(Buffer, u64, u64, u32)>,
+    stride: u32,
+    attribute: u32,
+    robust: bool,
+    max_vertices: u32,
+    max_instances: u32,
+}
+
+impl PreparedIndirectGroup {
+    /// Consume the draw outside the caller's locks. Never replay a failed
+    /// launch, even if the reported error would normally be transient.
+    pub fn launch(self, timeout: Duration) -> io::Result<()> {
+        self.admission.launch(self.draw(), timeout)
+    }
+
+    fn draw(&self) -> IndirectBatch<'_> {
+        IndirectBatch {
+            program: &self.program,
+            command: &self.command.0,
+            command_offset: self.command.1,
+            vertices: &self.vertices.0,
+            vertex_offset: self.vertices.1,
+            vertex_bytes: self.vertices.2,
+            indices: self.indices.as_ref().map(|(b, o, n, w)| (b, *o, *n, *w)),
+            stride: self.stride,
+            attribute: self.attribute,
+            robust: self.robust,
+            max_vertices: self.max_vertices,
+            max_instances: self.max_instances,
+            count: self.max_vertices,
+            draw_index: 0,
+            first_lane: 0,
+            instance: 0,
+            first_instance: false,
+            count_buffer: None,
+        }
+    }
+}
+
+fn sample_mode(samples4: bool) -> SampleMode {
+    if samples4 {
+        SampleMode::Layered4
+    } else {
+        SampleMode::Single
+    }
+}
+
 impl Device {
+    /// Validate and reserve one full GLES draw before dequeuing the GL
+    /// packet. The retained program must be the exact linked generation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Retain all immutable draw and target bindings"
+    )]
+    pub fn prepare_indirect_group_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        draw: IndirectBatch<'_>,
+        program: Arc<Program>,
+        samples4: bool,
+        inputs: &[&Fence],
+        state: RasterState,
+    ) -> io::Result<PreparedIndirectGroup> {
+        if !std::ptr::eq(program.as_ref(), draw.program) {
+            return Err(invalid("different indirect shader generation"));
+        }
+        let admission = self.admit_group(
+            dst,
+            offset,
+            clear,
+            draw,
+            sample_mode(samples4),
+            inputs,
+            state,
+        )?;
+        Ok(PreparedIndirectGroup {
+            admission,
+            program,
+            command: (draw.command.clone(), draw.command_offset),
+            vertices: (draw.vertices.clone(), draw.vertex_offset, draw.vertex_bytes),
+            indices: draw.indices.map(|(b, o, n, w)| (b.clone(), o, n, w)),
+            stride: draw.stride,
+            attribute: draw.attribute,
+            robust: draw.robust,
+            max_vertices: draw.max_vertices,
+            max_instances: draw.max_instances,
+        })
+    }
+
     /// Execute one complete GLES indirect draw synchronously, outside
     /// all context and shared object locks. The caller supplies the full
     /// budget (count == max_vertices) and no preselected slice.
@@ -79,31 +195,23 @@ impl Device {
         state: RasterState,
         timeout: Duration,
     ) -> io::Result<()> {
-        let mode = if samples4 {
-            SampleMode::Layered4
-        } else {
-            SampleMode::Single
-        };
-        self.run_group(
+        self.admit_group(
             dst,
             offset,
             clear,
             draw,
-            mode,
+            sample_mode(samples4),
             inputs,
             state,
-            timeout,
-            |slice, load, waits, owner| {
-                self.render_indirect(dst, offset, load, slice, mode, waits, state, Some(owner))
-            },
-        )
+        )?
+        .launch(draw, timeout)
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Exercise the same admission and publication policy with synthetic fences"
+        reason = "One admission covers all sources and the complete target"
     )]
-    fn run_group(
+    fn admit_group(
         &self,
         dst: ColorAttachment<'_>,
         offset: u32,
@@ -112,15 +220,7 @@ impl Device {
         mode: SampleMode,
         inputs: &[&Fence],
         state: RasterState,
-        timeout: Duration,
-        mut submit: impl FnMut(
-            IndirectBatch<'_>,
-            Option<[u8; 4]>,
-            &[&Fence],
-            &Arc<RenderWrite>,
-        ) -> io::Result<Fence>,
-    ) -> io::Result<()> {
-        let start = Instant::now();
+    ) -> io::Result<Admission> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -146,26 +246,78 @@ impl Device {
             )?;
         }
 
-        let _reads = draw.reads(dst.buffer, None)?;
+        let (_, inputs) = dependencies(self.id(), inputs)?;
+        let reads = draw.reads(dst.buffer, None)?;
         let writer = RenderWrite::group(dst.buffer)?;
+        Ok(Admission {
+            device: self.clone(),
+            target: dst.buffer.clone(),
+            size: dst.size,
+            stride: dst.stride,
+            bgra: dst.bgra,
+            offset,
+            clear,
+            mode,
+            state,
+            inputs,
+            _reads: reads,
+            writer,
+        })
+    }
+}
+
+impl Admission {
+    fn launch(&self, draw: IndirectBatch<'_>, timeout: Duration) -> io::Result<()> {
+        let dst = ColorAttachment {
+            buffer: &self.target,
+            size: self.size,
+            stride: self.stride,
+            bgra: self.bgra,
+        };
+        self.run(draw, timeout, |slice, load, waits, owner| {
+            self.device.render_indirect(
+                dst,
+                self.offset,
+                load,
+                slice,
+                self.mode,
+                waits,
+                self.state,
+                Some(owner),
+            )
+        })
+    }
+    fn run(
+        &self,
+        draw: IndirectBatch<'_>,
+        timeout: Duration,
+        mut submit: impl FnMut(
+            IndirectBatch<'_>,
+            Option<[u8; 4]>,
+            &[&Fence],
+            &Arc<RenderWrite>,
+        ) -> io::Result<Fence>,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        let inputs: Vec<_> = self.inputs.iter().collect();
         let mut previous = None;
-        for slice in slices(draw, mode) {
-            if self.is_lost() {
+        for slice in slices(draw, self.mode) {
+            if self.device.is_lost() {
                 return Err(io::Error::from_raw_os_error(libc::ENODEV));
             }
             if start.elapsed() >= timeout {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let next = match &previous {
-                None => submit(slice, clear, inputs, &writer)?,
-                Some(fence) => submit(slice, None, &[fence], &writer)?,
+                None => submit(slice, self.clear, &inputs, &self.writer)?,
+                Some(fence) => submit(slice, None, &[fence], &self.writer)?,
             };
             next.wait(timeout.saturating_sub(start.elapsed()))?;
             previous = Some(next);
         }
-        if self.is_lost() {
+        if self.device.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        writer.publish_group()
+        self.writer.publish_group()
     }
 }

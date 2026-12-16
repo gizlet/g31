@@ -7,6 +7,35 @@ use crate::{
     submit::faults::{fixture, group_fragment, test_fence},
 };
 
+mod admission;
+
+impl Device {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Same draw admission with a synthetic physical submit"
+    )]
+    fn run_group(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        draw: IndirectBatch<'_>,
+        mode: SampleMode,
+        inputs: &[&Fence],
+        state: RasterState,
+        timeout: Duration,
+        submit: impl FnMut(
+            IndirectBatch<'_>,
+            Option<[u8; 4]>,
+            &[&Fence],
+            &Arc<RenderWrite>,
+        ) -> io::Result<Fence>,
+    ) -> io::Result<()> {
+        self.admit_group(dst, offset, clear, draw, mode, inputs, state)?
+            .run(draw, timeout, submit)
+    }
+}
+
 fn shader() -> Program {
     use g31_compiler::graphics::{Stage, compile_shader, link};
     let vertex = compile_shader(
