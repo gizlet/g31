@@ -5,7 +5,8 @@
 use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
-    isa::{self, ADD_NOP, FMA_NOP, clause, extended, full_ports},
+    isa::{self, record::Record},
+    robust::Plan,
 };
 
 /// Arm Mali-G31 Performance Counters Reference Guide, section 5.1.1.
@@ -14,9 +15,6 @@ pub const SIZE: u32 = 4;
 pub const STRIDE: u64 = 32;
 
 const CODE_BYTES: usize = 24 * 16 + isa::PREFETCH_PADDING;
-const NEXT: u128 = 3 << 11 | 1 << 16;
-const STORE: u128 = 6;
-const BEFORE_STORE: u128 = NEXT | (STORE << 40);
 
 /// The only FAU uniform pair is the output VA. The launch also preloads
 /// r55 (local XY) and r60 (global X). The checked span includes the guard
@@ -40,83 +38,55 @@ pub fn job(
     Ok(job)
 }
 
-// Global STORE.i32 [r0, u0.w1]. A scalar transfer permits a word-aligned
-// SSBO base. Protect the payload and wait for slot 0 before advancing to
-// the next field. Keep the original store order across subgroup operations.
-fn store(out: &mut Vec<u8>, stage: u8, last: bool) {
-    let mut header = (u128::from(stage) << 18) | (STORE << 35);
-    if !last {
-        header |= NEXT | (1 << 17) | (1 << 24);
-    }
-    out.extend(clause((32 << 25) | 0x80, FMA_NOP, 0x62c68, header));
-    if !last {
-        // r1 holds four, the byte stride between consecutive uint fields.
-        let (r, s) = full_ports(0, &[0, 1], true).unwrap();
-        out.extend(clause(r, FMA_NOP, 0xbc600 | s, NEXT));
-    }
+pub fn robust_job(
+    job: u64,
+    code: u64,
+    base: u64,
+    plan: Plan,
+) -> Result<[u8; COMPUTE_BYTES], Error> {
+    plan.require(STRIDE)?;
+    let mut image = plan.job(job, code, base, plan.record_bytes(CODE_BYTES, 5), &[])?;
+    image[240] |= 1 << 7;
+    Ok(image)
 }
 
-/// Native JS1 program, including the zeroed prefetch window. Only the
-/// local size affects the code. Group count is entirely a launch parameter.
+/// Native JS1 program including the zeroed prefetch tail.
 pub fn code(grid: Dispatch1D) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CODE_BYTES);
+    emit(grid, None)
+}
+
+pub fn robust_code(plan: Plan) -> Result<Vec<u8>, Error> {
+    plan.require(STRIDE)?;
+    Ok(emit(plan.grid(), Some(plan)))
+}
+
+fn emit(grid: Dispatch1D, plan: Option<Plan>) -> Vec<u8> {
+    // The increment constant in r1 is also our first result, subgroup size.
+    let mut b = Record::new(STRIDE, CODE_BYTES, plan, 1);
     let (_, local) = grid.dimensions();
-
-    // r0 = u0.w0 + (global X << 5).
-    let (r, s) = full_ports(0, &[60], false).unwrap();
-    out.extend(extended(
-        r,
-        0x317000 | s | (3 << 3) | (4 << 6),
-        ADD_NOP,
-        NEXT,
-        u64::from(STRIDE.ilog2()),
-    ));
-    let (r, s) = full_ports(0, &[0], true).unwrap();
-    out.extend(clause(r | 0x80, FMA_NOP, 0xbc620 | s, NEXT));
-
-    for (dst, value) in [(1, SIZE), (2, local.div_ceil(SIZE))] {
-        let (r, _) = full_ports(dst, &[], false).unwrap();
-        out.extend(extended(r, 0x70196c, ADD_NOP, BEFORE_STORE, value.into()));
-        store(&mut out, dst, false);
-    }
-
-    // The JM split keeps workgroups separate. Number each run of four
-    // local X invocations within its own group, including a short final
-    // run. A global shift would cross group boundaries for local X = 7.
-    // RSHIFT_AND selects local X bits 2..15, discarding the Y half of r55.
-    let (r, s) = full_ports(2, &[55], false).unwrap();
-    out.extend(extended(
-        r,
-        0x309000 | s | (4 << 3) | (5 << 6),
-        ADD_NOP,
-        BEFORE_STORE,
+    b.store(1, false);
+    b.literal(2, local.div_ceil(SIZE));
+    b.store(2, false);
+    // Number local X runs within each workgroup, including a short final
+    // run. Using global X here would cross group boundaries for local=7.
+    // RSHIFT_AND selects bits 2..15, discarding the Y half of r55.
+    b.immediate_pair(
+        2,
+        &[55],
+        0x309000 | 4 << 3 | 5 << 6,
         (u64::from(SIZE.ilog2()) << 32) | (u64::from(u16::MAX) >> SIZE.ilog2()),
-    ));
-    store(&mut out, 2, false);
-
-    // FAU 1 is lane_id.x. The physical warp_id in FAU 2 is unrelated
-    // to the workgroup-relative subgroup number written above.
-    let (r, _) = full_ports(2, &[], false).unwrap();
-    out.extend(clause(r | 1, 0x70196c, ADD_NOP, BEFORE_STORE));
-    store(&mut out, 2, false);
-
-    // Elect the lowest participating lane. Compare to self to produce
-    // an all-ones predicate, then WMASK.subgroup4 with inactive fill 0.
-    let (r, s) = full_ports(3, &[2, 2], true).unwrap();
-    out.extend(clause(r, FMA_NOP, 0x7b700 | s, NEXT));
-    let (r, s) = full_ports(3, &[3], true).unwrap();
-    out.extend(clause(r, FMA_NOP, 0x3d710 | s, NEXT));
-    // ctz(mask) = CLZ.u32(BITREV.i32(mask)). Every participating lane
-    // observes a nonzero mask. ICMP.i32.eq returns a scalar 0 or 1.
-    let (r, s) = full_ports(3, &[3], false).unwrap();
-    for op in [0x701fc0, 0x701fd0] {
-        out.extend(clause(r, op | s, ADD_NOP, NEXT));
-    }
-    let (r, s) = full_ports(3, &[2, 3], true).unwrap();
-    out.extend(clause(r, FMA_NOP, 0x7b300 | s, BEFORE_STORE));
-    store(&mut out, 3, true);
-
-    debug_assert_eq!(out.len() + isa::PREFETCH_PADDING, CODE_BYTES);
-    out.resize(CODE_BYTES, 0);
-    out
+    );
+    b.store(2, false);
+    // Read lane_id.x from FAU 1. Redirecting individual stores leaves all
+    // retained lanes active for the subgroup election.
+    b.fma(2, &[], 0x70196c, 1);
+    b.store(2, false);
+    b.add(3, &[2, 2], 0x7b700, 0);
+    b.add(3, &[3], 0x3d710, 0);
+    // ctz(active) = CLZ.u32(BITREV.i32(mask)).
+    b.fma(3, &[3], 0x701fc0, 0);
+    b.fma(3, &[3], 0x701fd0, 0);
+    b.add(3, &[2, 3], 0x7b300, 0);
+    b.store(3, true);
+    b.finish()
 }

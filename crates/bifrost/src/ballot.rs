@@ -4,6 +4,7 @@ use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
     isa::{self, record::Record},
+    robust::Plan,
     subgroup::SIZE,
 };
 
@@ -46,9 +47,7 @@ impl Operation {
         base: u64,
         params: [u32; 2],
     ) -> Result<[u8; COMPUTE_BYTES], Error> {
-        if params[0] >= SIZE || matches!(self, Self::Packed { .. }) && params[1] != 0 {
-            return Err(Error::InvalidUniform);
-        }
+        self.parameters(params)?;
         let mut job = checked_record(
             job_gpu,
             code_gpu,
@@ -64,7 +63,43 @@ impl Operation {
     /// The same shader runs on every legal X dimension, including short
     /// workgroups. Only the launch descriptor supplies the two uniforms.
     pub fn code(self) -> Vec<u8> {
-        let mut b = Record::new(self.stride(), self.code_bytes());
+        self.emit(None)
+    }
+    fn parameters(self, params: [u32; 2]) -> Result<(), Error> {
+        if params[0] >= SIZE || matches!(self, Self::Packed { .. }) && params[1] != 0 {
+            return Err(Error::InvalidUniform);
+        }
+        Ok(())
+    }
+    pub fn robust_code(self, plan: Plan) -> Result<Vec<u8>, Error> {
+        plan.require(self.stride())?;
+        Ok(self.emit(Some(plan)))
+    }
+    pub fn robust_job(
+        self,
+        job: u64,
+        code: u64,
+        base: u64,
+        plan: Plan,
+        params: [u32; 2],
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        plan.require(self.stride())?;
+        self.parameters(params)?;
+        let fields = if matches!(self, Self::Packed { .. }) {
+            8
+        } else {
+            19
+        };
+        plan.job(
+            job,
+            code,
+            base,
+            plan.record_bytes(self.code_bytes(), fields),
+            &params,
+        )
+    }
+    fn emit(self, plan: Option<Plan>) -> Vec<u8> {
+        let mut b = Record::new(self.stride(), self.code_bytes(), plan, 14);
         b.fma(15, &[], 0x70196b, 0); // zero
         b.fma(1, &[], 0x70196c, 1); // lane_id.x
         b.fma(2, &[], 0x70196c, 0x81); // u1.w0

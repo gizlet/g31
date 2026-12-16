@@ -5,6 +5,7 @@ use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
     isa::{self, ADD_NOP, FMA_NOP, clause, extended, full_ports},
+    robust::{GUARD_BYTES, Plan},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,7 @@ const STAGING_BARRIER: u128 = 1 << 17;
 
 // A global one-word transfer with the low address in r0/r1 and the
 // high half in u0.w1. Job construction validates the complete extent.
-fn memory(low: u8, stage: u8, store: bool) -> [u8; 16] {
+fn memory(low: u8, stage: u8, store: bool, next: u128) -> [u8; 16] {
     let ports = (32 << 25) | (u128::from(low) << 20) | 0x80;
     let frame = u128::from(stage) << 18;
     if store {
@@ -39,7 +40,7 @@ fn memory(low: u8, stage: u8, store: bool) -> [u8; 16] {
             ports,
             FMA_NOP,
             0x60c68,
-            frame | NEXT | WAIT | (LOAD << 35) | (STORE << 40),
+            frame | NEXT | WAIT | (LOAD << 35) | (next << 40),
         )
     }
 }
@@ -82,7 +83,47 @@ impl Step {
     }
 
     pub fn code(self) -> Vec<u8> {
-        let mut code = Vec::with_capacity(self.size());
+        self.emit(None)
+    }
+    fn robust_size(self) -> usize {
+        self.size()
+            + GUARD_BYTES
+                * if matches!(self, Self::Observe | Self::Acquire) {
+                    2
+                } else {
+                    1
+                }
+    }
+    pub fn robust_job(
+        self,
+        job: u64,
+        code: u64,
+        base: u64,
+        plan: Plan,
+        params: [u32; 3],
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        plan.require(16)?;
+        plan.job(job, code, base, self.robust_size(), &params)
+    }
+    pub fn robust_code(self, plan: Plan) -> Result<Vec<u8>, Error> {
+        plan.require(16)?;
+        Ok(self.emit(Some(plan)))
+    }
+    fn emit(self, plan: Option<Plan>) -> Vec<u8> {
+        let size = if plan.is_some() {
+            self.robust_size()
+        } else {
+            self.size()
+        };
+        let mut code = Vec::with_capacity(size);
+        // A guard occupies the slot before a message. Each independently
+        // computed address must be protected, including the atomic target.
+        let next = |msg| if plan.is_some() { 0 } else { msg };
+        let guard = |bytes: &mut Vec<u8>, addr, k, msg: u128| {
+            if let Some(p) = plan {
+                p.guard(bytes, addr, 12, k, msg as u8);
+            }
+        };
         // r0 = u0.w0 + (r60 << 4) selects the current invocation's row.
         let (r, s) = full_ports(0, &[60], false).unwrap();
         code.extend(extended(
@@ -103,9 +144,10 @@ impl Step {
                     r | 0x81,
                     FMA_NOP,
                     0xbc600 | s | (5 << 3),
-                    NEXT | (STORE << 40),
+                    NEXT | (next(STORE) << 40),
                 ));
-                code.extend(memory(0, 1, true));
+                guard(&mut code, 0, 0, STORE);
+                code.extend(memory(0, 1, true, 0));
             }
             Self::Release | Self::Acquire => {
                 let ret = self == Self::Acquire;
@@ -116,7 +158,8 @@ impl Step {
                 // r2 supplies either the original ticket or literal zero.
                 let (r, _) = full_ports(2, &[], false).unwrap();
                 let (pair, mov) = if ret { (0, 0x70196b) } else { (0x82, 0x70196c) };
-                code.extend(clause(r | pair, mov, ADD_NOP, NEXT | (ATOMIC << 40)));
+                code.extend(clause(r | pair, mov, ADD_NOP, NEXT | (next(ATOMIC) << 40)));
+                guard(&mut code, 0, 4, ATOMIC);
                 // v7 computational atomics issue on both pipes of a
                 // single tuple. Match the operands of ATOM_C[RETURN]
                 // and ATOM_CX: r0, u0.w1 and r2 (also the staging base).
@@ -133,18 +176,21 @@ impl Step {
                     // Wait on slot zero before ATOM_POST.i32.aadd folds
                     // both words to obtain this lane's old value in r4.
                     let (r, s) = full_ports(4, &[2, 3], false).unwrap();
-                    code.extend(clause(r, 0x6ee480 | s, ADD_NOP, NEXT | (STORE << 40)));
-                    code.extend(memory(1, 4, true));
+                    code.extend(clause(r, 0x6ee480 | s, ADD_NOP, NEXT | (next(STORE) << 40)));
+                    guard(&mut code, 1, 12, STORE);
+                    code.extend(memory(1, 4, true, 0));
                 }
             }
             Self::Observe => {
-                code.extend(field(1, 8, LOAD));
-                code.extend(memory(0, 2, false));
-                code.extend(memory(1, 2, true));
+                code.extend(field(1, 8, next(LOAD)));
+                guard(&mut code, 0, 0, LOAD);
+                code.extend(memory(0, 2, false, next(STORE)));
+                guard(&mut code, 1, 8, STORE);
+                code.extend(memory(1, 2, true, 0));
             }
         }
-        debug_assert_eq!(code.len() + isa::PREFETCH_PADDING, self.size());
-        code.resize(self.size(), 0);
+        debug_assert_eq!(code.len() + isa::PREFETCH_PADDING, size);
+        code.extend([0; isa::PREFETCH_PADDING]);
         code
     }
 }

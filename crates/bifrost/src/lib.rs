@@ -19,6 +19,7 @@ pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surfa
 pub mod isa;
 pub mod polygon;
 pub mod raster;
+pub mod robust;
 mod storage;
 pub mod subgroup;
 pub mod texture;

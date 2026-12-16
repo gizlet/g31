@@ -165,6 +165,63 @@ impl ScalarKernel {
         self.indexed
     }
 
+    /// Replace only the final address calculation and STORE of this
+    /// compiler's private, linear executable. All ALU results except
+    /// the one staged for the final store are dead at this point.
+    fn guarded_suffix(&self, plan: g31_bifrost::robust::Plan) -> Result<(usize, Vec<u8>), Error> {
+        if !self.indexed && plan.original_grid().dimensions() != (1, 1) {
+            return Err(Error::InputLayout);
+        }
+        let end = self.stats.clauses * 16;
+        let prefix = end - if self.indexed { 80 } else { 16 };
+        // The final STORE's staged value occupies instruction bits 101..106.
+        let result = (self.code[end - 4] >> 5) | ((self.code[end - 3] & 7) << 3);
+        let suffix = plan.scalar_suffix(result)?;
+        Ok((prefix, suffix))
+    }
+
+    /// Per-job variant for a short SSBO. No input uniform is repurposed,
+    /// including when all 62 available words are in use.
+    pub fn robust_code(&self, plan: g31_bifrost::robust::Plan) -> Result<Vec<u8>, Error> {
+        let (prefix, suffix) = self.guarded_suffix(plan)?;
+        let mut code = reserve(prefix + suffix.len() + isa::PREFETCH_PADDING)?;
+        code.extend_from_slice(&self.code[..prefix]);
+        if !self.indexed {
+            // The scalar ALU originally announced an immediate STORE.
+            // The new suffix starts with address arithmetic instead.
+            code[prefix - 1] &= 7;
+        }
+        code.extend(suffix);
+        code.extend([0; isa::PREFETCH_PADDING]);
+        Ok(code)
+    }
+
+    /// Keep the original push layout and preload r60 even for the one
+    /// invocation scalar case. The scratch address lives in private EC0s.
+    pub fn robust_job(
+        &self,
+        job_gpu: u64,
+        code_gpu: u64,
+        dst_gpu: u64,
+        plan: g31_bifrost::robust::Plan,
+        inputs: &[u32],
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        if inputs.len() != usize::from(self.stats.input_words) {
+            return Err(Error::InputLayout);
+        }
+        let (prefix, suffix) = self.guarded_suffix(plan)?;
+        let mut words = self.literals;
+        words[..inputs.len()].copy_from_slice(inputs);
+        let n = inputs.len() + usize::from(self.stats.literal_words);
+        Ok(plan.scalar_job(
+            job_gpu,
+            code_gpu,
+            dst_gpu,
+            prefix + suffix.len() + isa::PREFETCH_PADDING,
+            &words[..n],
+        )?)
+    }
+
     /// The first eight uniform bytes at offset 320 are the output GPU VA.
     /// Supply exactly stats.input_words raw words starting at input slot 0.
     /// The compiler appends constants, with one zero word if padding is needed.

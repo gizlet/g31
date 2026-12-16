@@ -4,6 +4,7 @@ use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
     isa::{self, record::Record},
+    robust::Plan,
 };
 
 /// Six written uints in SDot, UDot, SUDot, SDotAccSat, UDotAccSat,
@@ -73,7 +74,34 @@ impl Shape {
     /// All operands come from the job. The program depends only on the
     /// shape and includes the entire instruction prefetch tail.
     pub fn code(self) -> Vec<u8> {
-        let mut b = Record::new(STRIDE, self.code_bytes());
+        self.emit(None)
+    }
+    pub fn robust_code(self, plan: Plan) -> Result<Vec<u8>, Error> {
+        plan.require(STRIDE)?;
+        Ok(self.emit(Some(plan)))
+    }
+    pub fn robust_job(
+        self,
+        job: u64,
+        code: u64,
+        base: u64,
+        plan: Plan,
+        params: &[u32],
+    ) -> Result<[u8; COMPUTE_BYTES], Error> {
+        plan.require(STRIDE)?;
+        if params.len() != self.push_words() {
+            return Err(Error::InvalidUniform);
+        }
+        plan.job(
+            job,
+            code,
+            base,
+            plan.record_bytes(self.code_bytes(), 6),
+            params,
+        )
+    }
+    fn emit(self, plan: Option<Plan>) -> Vec<u8> {
+        let mut b = Record::new(STRIDE, self.code_bytes(), plan, 14);
         let width = self.width;
         let n = self.components;
         let m = (n * width).div_ceil(32);
