@@ -1,0 +1,296 @@
+//! Count actual decodes separately from output callbacks. The latter
+//! also populate other streams when T has no storage of its own.
+use super::*;
+
+fn attribute(divisor: u32) -> Attribute {
+    let store = Names::default().bind(1, true).unwrap().unwrap();
+    Attribute {
+        enabled: true,
+        divisor,
+        buffer: Some(store),
+        ..Default::default()
+    }
+}
+fn order(width: usize, indices: Vec<usize>, instances: usize) -> VertexOrder {
+    VertexOrder {
+        width,
+        indices,
+        instances,
+        boundary: vec![],
+        rotate: vec![],
+    }
+}
+fn lanes(index: usize) -> [u32; 4] {
+    let n = index as u32;
+    [n, 0x8000_0000 | n, !n, 1]
+}
+
+#[test]
+fn instance_major_order_reuses_mesh_decodes_but_visits_each_triangle() {
+    // A 16 x 12 grid with single triangles at the two poles. The
+    // duplicate seam vertices have their own indices.
+    let mut indices = Vec::new();
+    for y in 0..12 {
+        for x in 0..16 {
+            let a = y * 17 + x;
+            if y > 0 {
+                indices.extend([a, a + 1, a + 17]);
+            }
+            if y < 11 {
+                indices.extend([a + 1, a + 18, a + 17]);
+            }
+        }
+    }
+    let order = order(3, indices, 68);
+    assert_eq!(order.indices.len(), 1056);
+    let arrays = Arrays::default();
+    for (divisor, expected) in [(0, 219), (1, 68), (3, 23), (u32::MAX, 1)] {
+        let attr = attribute(divisor);
+        let store = attr.buffer.as_ref().unwrap();
+        let mut reads = 0;
+        let mut rows = order.rows();
+        let out = arrays
+            .gather_rows(
+                &attr,
+                &order,
+                || unreachable!(),
+                |data, index| {
+                    reads += 1;
+                    assert!(data.is_some());
+                    assert!(store.try_lock().is_err());
+                    Ok(lanes(index))
+                },
+                |row| {
+                    let (instance, src) = rows.next().unwrap();
+                    for (i, &index) in src.iter().enumerate() {
+                        let element = if divisor == 0 {
+                            index
+                        } else {
+                            instance / divisor as usize
+                        };
+                        assert_eq!(row[i], lanes(element));
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(reads, expected);
+        assert_eq!(out.len(), 23936);
+        assert!(rows.next().is_none());
+        assert!(store.try_lock().is_ok());
+    }
+}
+
+#[test]
+fn restart_padding_and_colliding_tags_keep_values_in_primitive_order() {
+    let arrays = Arrays::default();
+    let attr = attribute(0);
+    for (mode, width) in [(0, 1), (1, 2), (TRIANGLES, 3)] {
+        let order = order(1, vec![0, 256, 0, usize::MAX, 512, 256, 512], 3)
+            .assemble(mode, true)
+            .unwrap();
+        assert_eq!(order.width, width);
+        assert!(!order.indices.contains(&usize::MAX));
+        for input in [&attr, &attribute(2)] {
+            let captured = arrays
+                .gather_rows(
+                    input,
+                    &order,
+                    || unreachable!(),
+                    |_, i| Ok(lanes(i)),
+                    |row| row,
+                )
+                .unwrap();
+            for (row, (instance, indices)) in captured.iter().zip(order.rows()) {
+                for (i, &x) in indices.iter().enumerate() {
+                    assert_eq!(
+                        row[i],
+                        lanes(if input.divisor == 0 { x } else { instance / 2 })
+                    );
+                }
+                assert!(row[width..].iter().all(|v| v == &[0; 4]));
+            }
+        }
+    }
+}
+
+#[test]
+fn first_invalid_element_stops_before_its_output_and_empty_orders_never_read() {
+    let arrays = Arrays::default();
+    let elements = order(3, vec![0, 1, 0, 1, 256, 2], 5);
+    for (divisor, bad, prior) in [(0, 256, 1), (2, 1, 4)] {
+        let mut visited = Vec::new();
+        let mut completed = 0;
+        let result = arrays.gather_rows(
+            &attribute(divisor),
+            &elements,
+            || unreachable!(),
+            |_, index| {
+                visited.push(index);
+                if index == bad {
+                    Err(INVALID_OPERATION)
+                } else {
+                    Ok(lanes(index))
+                }
+            },
+            |_| completed += 1,
+        );
+        assert_eq!(result, Err(INVALID_OPERATION));
+        assert_eq!(visited.last(), Some(&bad));
+        assert_eq!(completed, prior);
+    }
+    for empty in [order(3, vec![], 128), order(2, vec![0, 1], 0)] {
+        for divisor in [0, 1, 7] {
+            let out = arrays
+                .gather_rows(
+                    &attribute(divisor),
+                    &empty,
+                    || unreachable!(),
+                    |_, _| -> Result<[u32; 4]> { unreachable!() },
+                    |_| unreachable!(),
+                )
+                .unwrap();
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn signed_and_unsigned_views_of_one_buffer_do_not_share_decodes() {
+    let mut arrays = Arrays::default();
+    let mut a = attribute(0);
+    a.ty = 0x1400;
+    a.size = 1;
+    a.integer = true;
+    a.stride = 2;
+    let store = a.buffer.clone().unwrap();
+    {
+        let mut bytes = lock(&store);
+        bytes.resize(6).unwrap();
+        bytes.data.copy_from_slice(&[128, 255, 255, 129, 127, 0]);
+    }
+    arrays.zero.attrs[0] = a.clone();
+    arrays.zero.attrs[1] = Attribute {
+        ty: 0x1401,
+        offset: 1,
+        divisor: 2,
+        ..a
+    };
+    let sequence = order(3, vec![0, 1, 2], 5);
+    // SAFETY: both enabled sources use the same tracked buffer.
+    let capture = |i, sign| unsafe { arrays.gather_integer::<1>(i, &sequence, sign) }.unwrap();
+    let signed = capture(0, true);
+    assert_eq!(signed, [[[(-128i32) as u32], [u32::MAX], [127]]; 5]);
+    let unsigned = capture(1, false);
+    assert_eq!(unsigned, [255, 255, 129, 129, 0].map(|value| [[value]; 3]));
+    lock(&store).data[..2].copy_from_slice(&[17, 23]);
+    assert_eq!(capture(0, true)[0][0], [17]);
+    assert_eq!(capture(1, false)[0][0], [23]);
+    assert_eq!(signed[0][0], [(-128i32) as u32]);
+    assert_eq!(unsigned[0][0], [255]);
+}
+
+#[test]
+fn client_arrays_are_not_retained_or_reinterpreted_as_vbos() {
+    let mut arrays = Arrays::default();
+    let sequence = order(2, vec![4, 0, 4, 1], 3);
+    for divisor in [0, 2] {
+        let attr = Attribute {
+            client: true,
+            enabled: true,
+            divisor,
+            ..Default::default()
+        };
+        let mut indices = Vec::new();
+        arrays
+            .gather_rows(
+                &attr,
+                &sequence,
+                || unreachable!(),
+                |data, i| {
+                    assert!(data.is_none());
+                    indices.push(i);
+                    Ok(lanes(i))
+                },
+                |_| (),
+            )
+            .unwrap();
+        let expected = sequence
+            .rows()
+            .flat_map(|(instance, source)| {
+                source
+                    .iter()
+                    .map(move |&i| if divisor == 0 { i } else { instance / 2 })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(indices, expected);
+    }
+    arrays.bound = 1;
+    let attr = Attribute {
+        client: true,
+        enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        arrays.gather_rows(
+            &attr,
+            &sequence,
+            || unreachable!(),
+            |_, i| Ok(lanes(i)),
+            |_| ()
+        ),
+        Err(INVALID_OPERATION)
+    );
+}
+
+#[test]
+fn mapping_an_alias_blocks_every_decode_until_unmap() {
+    let (_owner, error) = super::super::capture::open([0, 1, 3]);
+    let mut name = 0;
+    // SAFETY: the bound CPU context owns each entry, and the upload spans four f32s.
+    let (map, unmap) = unsafe {
+        let api = &*crate::gl::dispatch::table();
+        generate(1, &mut name);
+        bind_buffer(ARRAY, name);
+        data(ARRAY, 16, [1f32, 2., 3., 4.].as_ptr().cast(), 0x88e4);
+        let map = (api.get_proc)(c"glMapBufferRange".as_ptr());
+        let unmap = (api.get_proc)(c"glUnmapBuffer".as_ptr());
+        assert!(!map.is_null() && !unmap.is_null());
+        let map = std::mem::transmute::<
+            *const c_void,
+            extern "C" fn(u32, isize, isize, u32) -> Handle,
+        >(map);
+        let unmap = std::mem::transmute::<*const c_void, extern "C" fn(u32) -> u8>(unmap);
+        (map, unmap)
+    };
+    assert_eq!(error(), 0);
+    let store = current(|c| Ok(c.inputs.array.clone())).unwrap();
+    let mut arrays = Arrays::default();
+    for (slot, divisor) in [(0, 0), (1, 1)] {
+        arrays.zero.attrs[slot] = Attribute {
+            enabled: true,
+            size: 1,
+            divisor,
+            buffer: Some(store.clone()),
+            ..Default::default()
+        };
+    }
+    let sequence = order(2, vec![0, 1], 3);
+    // SAFETY: both attributes borrow checked offsets into the same VBO.
+    let gather = |i| unsafe { arrays.gather::<2>(i, &sequence) };
+    let before = gather(0).unwrap();
+    assert_eq!(before[0][0], [1., 0.]);
+    let addr = map(ARRAY, 0, 16, 2);
+    assert!(!addr.is_null());
+    for slot in 0..2 {
+        assert_eq!(gather(slot), Err(INVALID_OPERATION));
+    }
+    // SAFETY: the live mapping covers exactly these sixteen bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping([5f32, 6., 7., 8.].as_ptr().cast::<u8>(), addr.cast(), 16);
+    }
+    assert_eq!(unmap(ARRAY), 1);
+    assert_eq!(gather(0).unwrap()[2][0], [5., 0.]);
+    assert_eq!(gather(1).unwrap()[2][0], [7., 0.]);
+    assert_eq!(before[0][0], [1., 0.]);
+    assert_eq!(error(), 0);
+}

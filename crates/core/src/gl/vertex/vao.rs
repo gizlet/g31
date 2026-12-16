@@ -3,6 +3,8 @@
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
 pub(super) mod conventional;
+#[cfg(test)]
+mod gather;
 mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;
@@ -266,6 +268,32 @@ impl Arrays {
             return Err(INVALID_OPERATION);
         }
         let data = bytes.as_ref().map(|b| b.data.as_slice());
+        // The byte guard above spans this whole gather. Never reuse a
+        // decoded value across attributes, API calls or client pointers.
+        if draws == 0 {
+            return Ok(out);
+        }
+        if let Some(data) = data {
+            let divisor = attr.divisor as usize;
+            if divisor != 0 {
+                let per_instance = order.indices.len() / order.width;
+                for first in (0..order.instances).step_by(divisor) {
+                    let mut tri = [[L::default(); 4]; 3];
+                    let value = read(Some(data), first / divisor)?;
+                    tri[..order.width].fill(value);
+                    // The checked total bounds this product. convert can
+                    // append a second output even when T is zero-sized.
+                    let rows = (order.instances - first).min(divisor) * per_instance;
+                    for _ in 0..rows {
+                        out.push(convert(tri));
+                    }
+                }
+                return Ok(out);
+            }
+            if order.instances > 1 {
+                return cached_rows(order, out, |v| read(Some(data), v), convert);
+            }
+        }
         for (instance, indices) in order.rows() {
             let mut tri = [[L::default(); 4]; 3];
             for (dst, &vertex) in tri.iter_mut().zip(indices) {
@@ -275,6 +303,36 @@ impl Arrays {
         }
         Ok(out)
     }
+}
+
+// Limit scratch to 8 KiB for f32/u32 lanes, independent of the largest
+// element index. Separate this frame from the ordinary single-draw path.
+// A colliding tag only costs another checked read, never a wrong value.
+#[inline(never)]
+fn cached_rows<L: Copy + Default, T>(
+    order: &VertexOrder,
+    mut out: Vec<T>,
+    mut read: impl FnMut(usize) -> Result<[L; 4]>,
+    mut convert: impl FnMut([[L; 4]; 3]) -> T,
+) -> Result<Vec<T>> {
+    const SLOTS: usize = 256;
+    let mut cache = [None; SLOTS];
+    for (_, indices) in order.rows() {
+        let mut tri = [[L::default(); 4]; 3];
+        for (dst, &vertex) in tri.iter_mut().zip(indices) {
+            let entry = &mut cache[vertex % SLOTS];
+            *dst = match *entry {
+                Some((key, value)) if key == vertex => value,
+                _ => {
+                    let value = read(vertex)?;
+                    *entry = Some((vertex, value));
+                    value
+                }
+            };
+        }
+        out.push(convert(tri));
+    }
+    Ok(out)
 }
 
 impl Arrays {
