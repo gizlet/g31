@@ -292,7 +292,15 @@ impl Arrays {
                 return Ok(out);
             }
             if order.instances > 1 {
-                return cached_rows(order, out, |v| read(Some(data), v), convert);
+                return cached_rows::<256, _, _>(order, out, |v| read(Some(data), v), convert);
+            }
+            // Adjacent faces often share vertices. Probe only the first
+            // two complete triangles so sequential arrays keep the direct path.
+            if order.width == 3
+                && let Some(pair) = order.indices.first_chunk::<6>()
+                && pair[3..].iter().any(|v| pair[..3].contains(v))
+            {
+                return cached_rows::<8, _, _>(order, out, |v| read(Some(data), v), convert);
             }
         }
         for (instance, indices) in order.rows() {
@@ -310,13 +318,12 @@ impl Arrays {
 // element index. Separate this frame from the ordinary single-draw path.
 // A colliding tag only costs another checked read, never a wrong value.
 #[inline(never)]
-fn cached_rows<L: Copy + Default, T>(
+fn cached_rows<const SLOTS: usize, L: Copy + Default, T>(
     order: &VertexOrder,
     mut out: Vec<T>,
     mut read: impl FnMut(usize) -> Result<[L; 4]>,
     mut convert: impl FnMut([[L; 4]; 3]) -> T,
 ) -> Result<Vec<T>> {
-    const SLOTS: usize = 256;
     let mut cache = [None; SLOTS];
     for (_, indices) in order.rows() {
         let mut tri = [[L::default(); 4]; 3];

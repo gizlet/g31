@@ -294,3 +294,61 @@ fn mapping_an_alias_blocks_every_decode_until_unmap() {
     assert_eq!(before[0][0], [1., 0.]);
     assert_eq!(error(), 0);
 }
+
+#[test]
+fn adjacent_faces_reuse_only_matching_indices_and_keep_two_output_rows() {
+    let mut arrays = Arrays::default();
+    let attr = attribute(0);
+    let store = attr.buffer.clone().unwrap();
+    let mut decode = Vec::new();
+    let mut rows = Vec::new();
+    let order = order(3, vec![0, 1, 2, 0, 2, 3, 8, 1, 9, 0, 2, 3], 1);
+    let converted = arrays
+        .gather_rows(
+            &attr,
+            &order,
+            || unreachable!(),
+            |_, index| {
+                decode.push(index);
+                assert!(store.try_lock().is_err());
+                Ok(lanes(index))
+            },
+            |row| rows.push(row),
+        )
+        .unwrap();
+    assert_eq!(converted.len(), 4);
+    assert_eq!(decode, [0, 1, 2, 3, 8, 9, 0]);
+    for (row, source) in rows.iter().zip(order.indices.as_chunks::<3>().0) {
+        assert_eq!(*row, source.map(lanes));
+    }
+    let mut count = 0;
+    let result = arrays.gather_rows(
+        &attr,
+        &order,
+        || unreachable!(),
+        |_, i| {
+            if i == 8 {
+                Err(INVALID_OPERATION)
+            } else {
+                Ok(lanes(i))
+            }
+        },
+        |_| count += 1,
+    );
+    assert_eq!(result, Err(INVALID_OPERATION));
+    assert_eq!(count, 2);
+
+    let mut attr = attr;
+    attr.ty = 0x1401;
+    attr.size = 2;
+    arrays.zero.attrs[0] = attr;
+    lock(&store).resize(20).unwrap();
+    // SAFETY: the referenced VBO holds all ten pairs.
+    let read = || unsafe { arrays.gather::<2>(0, &order) }.unwrap();
+    let before = read();
+    lock(&store).data[..2].copy_from_slice(&[9, 12]);
+    let after = read();
+    assert_eq!(before[0][0], [0., 0.]);
+    assert_eq!(after[0][0], [9., 12.]);
+    assert_eq!(after[3][0], after[0][0]);
+}
