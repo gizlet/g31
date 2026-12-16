@@ -290,6 +290,7 @@ fn metadata(p: &Program) -> Result<Program> {
         blocks: p.blocks.clone(),
         words: p.words,
         vertex_push: Vec::new(),
+        captured_inputs: 0,
         fragment_push: Vec::new(),
         attribute: String::new(),
         attribute_active: false,

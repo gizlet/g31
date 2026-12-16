@@ -119,6 +119,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         blocks: Default::default(),
         words: 0,
         vertex_push: Vec::new(),
+        captured_inputs: 0,
         fragment_push: Vec::new(),
         attribute: owned(pos.name)?,
         attribute_active: false,
@@ -211,6 +212,29 @@ pub fn link_with_feedback(
     names: &[&str],
     interleaved: bool,
 ) -> Result<Program> {
+    unbound(
+        vertex,
+        fragment,
+        clip,
+        bindings,
+        enabled,
+        names,
+        interleaved,
+    )?
+    .bind_blocks(vertex, fragment)
+}
+
+/// Generated pipelines must link the application VS with the original
+/// fragment stage before allocating the shared block tail.
+pub(super) fn unbound(
+    vertex: &Shader<'_>,
+    fragment: Option<&Shader<'_>>,
+    clip: u8,
+    bindings: &[(&str, u32, u32)],
+    enabled: u8,
+    names: &[&str],
+    interleaved: bool,
+) -> Result<Program> {
     if vertex.stage != Stage::Vertex || vertex.language == Language::Spirv {
         return Err(error(1, "transform feedback requires a GLSL vertex shader"));
     }
@@ -222,7 +246,7 @@ pub fn link_with_feedback(
         return Err(error(1, "missing fragment shader or feedback outputs"));
     };
     if names.is_empty() {
-        return program.bind_blocks(vertex, fragment);
+        return Ok(program);
     }
     if names.len() > if interleaved { 16 } else { 4 } {
         return Err(error(1, "too many transform feedback outputs"));
@@ -334,5 +358,5 @@ pub fn link_with_feedback(
         strides,
         interleaved,
     });
-    program.bind_blocks(vertex, fragment)
+    Ok(program)
 }

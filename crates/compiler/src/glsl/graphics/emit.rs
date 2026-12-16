@@ -55,6 +55,9 @@ pub struct Program {
     blocks: Arc<blocks::Interface>,
     words: usize,
     vertex_push: Vec<Push>,
+    // Generated geometry executes the application VS as an independent
+    // capture. Its active default uniforms need no FAU slots on the bridge.
+    captured_inputs: usize,
     fragment_push: Vec<Push>,
     attribute: String,
     attribute_active: bool,
@@ -117,6 +120,9 @@ impl Program {
                 && stage == Stage::Fragment;
         };
         let words = uniform.word..uniform.word + uniform.components;
+        if stage == Stage::Vertex && usize::from(uniform.word) < self.captured_inputs {
+            return true;
+        }
         let slots = match stage {
             Stage::Vertex => &self.vertex_push,
             Stage::Fragment => &self.fragment_push,
@@ -1062,6 +1068,20 @@ fn link_indexed(
     })
 }
 
+fn check_uniforms(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<()> {
+    for declared in &vertex.uniforms {
+        if Some(declared.name) == fragment.sampler {
+            return Err(error(declared.line, "sampler type mismatch"));
+        }
+        if let Some(other) = fragment.uniforms.iter().find(|d| d.name == declared.name)
+            && other.width != declared.width
+        {
+            return Err(error(other.line, "uniform type differs between stages"));
+        }
+    }
+    Ok(())
+}
+
 fn link_bound(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
@@ -1078,16 +1098,7 @@ fn link_bound(
     if mask & !vertex.clip_outputs() != 0 {
         return Err(error(1, "enabled clip distance has no vertex output"));
     }
-    for declared in &vertex.uniforms {
-        if Some(declared.name) == fragment.sampler {
-            return Err(error(declared.line, "sampler type mismatch"));
-        }
-        if let Some(other) = fragment.uniforms.iter().find(|d| d.name == declared.name)
-            && other.width != declared.width
-        {
-            return Err(error(other.line, "uniform type differs between stages"));
-        }
-    }
+    check_uniforms(vertex, fragment)?;
     if vertex.main.len != 4 {
         return Err(error(1, "missing raster position"));
     }
@@ -1220,6 +1231,7 @@ fn link_bound(
         blocks: Default::default(),
         words,
         vertex_push: vs.push,
+        captured_inputs: 0,
         fragment_push: fs.push,
         attribute: owned(position.name)?,
         attribute_active: live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,

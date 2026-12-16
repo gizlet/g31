@@ -78,13 +78,10 @@ fn link(
     if vertex.language() != language || fragment.language() != language {
         return Err(error(1, "geometry stage language mismatch"));
     }
-    if vertex.blocks.has_blocks() || fragment.blocks.has_blocks() {
-        return Err(error(
-            1,
-            "uniform blocks with generated geometry are unsupported",
-        ));
-    }
-    let raw = link_with_feedback(vertex, None, 0, &[], 1, &["gl_Position"], true)?;
+    // Only clip positions cross into expansion. A VS distance is not
+    // implicitly forwarded to the GS or evaluation shader's output.
+    check_uniforms(vertex, fragment)?;
+    let mut raw = feedback::unbound(vertex, None, 0, &[], 1, &["gl_Position"], true)?;
     if raw.uv.is_some() || raw.color.is_some() || raw.position_width != 4 || !raw.attribute_active {
         return Err(error(1, "geometry requires a vec4 position stream"));
     }
@@ -109,31 +106,19 @@ fn link(
         "{header}layout(location=0) in vec4 {attr};{qualifier}out vec4 {name};void main(){{gl_Position={attr};{name}={attr};gl_PointSize=1.0;}}"
     );
     let bridge = super::super::compile_shader(Stage::Vertex, &text)?;
-    let mut api = link_with_feedback(&bridge, Some(fragment), 0, bindings, 1, names, interleaved)?;
+    let mut api = feedback::unbound(&bridge, Some(fragment), 0, bindings, 1, names, interleaved)?;
     if api.reads_primitive_id() || api.sampler.is_some() || api.interpolator_count() != 1 {
         return Err(error(1, "geometry fragment input must be the linked vec4"));
     }
-    if api.words != 0 && raw.words != 0 {
-        return Err(error(1, "geometry supports a single stage uniform bank"));
-    }
-    if raw.words != 0 {
-        api.words = raw.words;
-        for u in &raw.uniforms {
-            api.uniforms.push(Uniform {
-                name: owned(&u.name)?,
-                components: u.components,
-                word: u.word,
-            });
-        }
-        api.vertex_push.extend(
-            raw.feedback()
-                .unwrap()
-                .push
-                .iter()
-                .copied()
-                .filter(|p| matches!(p, Push::Uniform(_))),
-        );
-    }
+    combine_defaults(&mut raw, &mut api)?;
+    let capture = raw
+        .capture
+        .as_mut()
+        .ok_or(error(1, "missing position capture"))?;
+    api = api.bind_with_capture(vertex, Some(fragment), &mut capture.push)?;
+    capture.words = api.words;
+    raw.words = api.words;
+    raw.blocks = api.blocks.clone();
     api.attribute = owned(&raw.attribute)?;
     api.locations = raw.locations;
     let layout = api
@@ -146,4 +131,47 @@ fn link(
         ));
     }
     Ok((raw, api))
+}
+
+/// The private capture already addresses VS words from zero. Link FS
+/// names after those words and redirect each FAU source, including shared
+/// names with a different declaration order. The bridge has no uniforms.
+fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
+    api.captured_inputs = raw.words;
+    raw.uniforms
+        .try_reserve(api.uniforms.len())
+        .map_err(|_| error(1, "out of memory"))?;
+    let mut map = [None; 56];
+    let bad = error(1, "invalid generated fragment uniform");
+    for u in api.uniforms.drain(..) {
+        let start = u.word as usize;
+        let first = if let Some(old) = raw.uniforms.iter().find(|v| v.name == u.name) {
+            old.word
+        } else {
+            let first = raw.words as u8;
+            raw.uniforms.push(Uniform { word: first, ..u });
+            raw.words += u.components as usize;
+            first
+        };
+        let slots = map
+            .get_mut(start..start + usize::from(u.components))
+            .ok_or(bad)?;
+        for (dst, word) in slots.iter_mut().zip(first..) {
+            *dst = Some(word);
+        }
+    }
+    for slot in &mut api.fragment_push {
+        if let Push::Uniform(word) = slot {
+            *word = map.get(*word as usize).copied().flatten().ok_or(bad)?;
+        }
+    }
+    api.words = raw.words;
+    for u in &raw.uniforms {
+        api.uniforms.push(Uniform {
+            name: owned(&u.name)?,
+            components: u.components,
+            word: u.word,
+        });
+    }
+    Ok(())
 }

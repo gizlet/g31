@@ -23,11 +23,23 @@ impl Emitter<'_> {
 
 impl Program {
     pub(super) fn bind_blocks(
-        mut self,
+        self,
         vertex: &Shader<'_>,
         fragment: Option<&Shader<'_>>,
     ) -> Result<Self> {
+        self.bind_with_capture(vertex, fragment, &mut [])
+    }
+
+    pub(super) fn bind_with_capture(
+        mut self,
+        vertex: &Shader<'_>,
+        fragment: Option<&Shader<'_>>,
+        before_expansion: &mut [Push],
+    ) -> Result<Self> {
         if !vertex.blocks.has_blocks() && fragment.is_none_or(|f| !f.blocks.has_blocks()) {
+            if let Some(f) = self.capture.as_mut() {
+                f.words = self.words;
+            }
             return Ok(self);
         }
         let empty = blocks::Declarations::new(Stage::Fragment, vertex.language, 0);
@@ -37,7 +49,11 @@ impl Program {
         let offsets = interface.compact(|stage, index| {
             let needle = Push::Block(index);
             match stage {
-                Stage::Vertex => self.vertex_push.contains(&needle) || captured.contains(&needle),
+                Stage::Vertex => {
+                    self.vertex_push.contains(&needle)
+                        || captured.contains(&needle)
+                        || before_expansion.contains(&needle)
+                }
                 Stage::Fragment => self.fragment_push.contains(&needle),
             }
         });
@@ -60,6 +76,7 @@ impl Program {
             Ok(())
         };
         resolve(&mut self.vertex_push, &offsets[0])?;
+        resolve(before_expansion, &offsets[0])?;
         resolve(&mut self.fragment_push, &offsets[1])?;
         if let Some(f) = self.capture.as_mut() {
             f.words = self.words;

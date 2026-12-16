@@ -9,6 +9,8 @@ mod blocks;
 mod draw;
 #[path = "graphics/feedback.rs"]
 mod feedback;
+#[path = "graphics/generated.rs"]
+mod generated;
 #[path = "graphics/mrt.rs"]
 mod mrt;
 #[path = "graphics/points.rs"]
