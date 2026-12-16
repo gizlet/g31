@@ -14,6 +14,7 @@ pub(super) mod pass;
 pub(super) mod polygon;
 pub(super) mod raster;
 mod sampled;
+mod texel;
 pub(super) mod vertices;
 use super::{Buffer, Device, Fence, MemoryKind, Stage, invalid, probe};
 use g31_bifrost::{
@@ -147,6 +148,7 @@ fn batch_graph(
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
     }
+    texel::validate_roles(records, [geom, frag, code, heap, dst], mrt, depth)?;
     let p = JobHeader::decode(f).map_err(io::Error::other)?;
     if p.kind != JobType::Fragment || p.index != 1 || p.next != 0 || !probe::fresh(p) {
         return Err(invalid("bad G31 draw header"));
@@ -479,7 +481,15 @@ fn batch_graph(
             32,
         );
         let positions = geo(POSITIONS as u64, bytes);
-        if program.is_some_and(|p| p.sampler().is_some()) {
+        let buffer = record.texture.and_then(|t| t.texels());
+        if program.is_some_and(Program::buffer_sampler) != buffer.is_some()
+            || buffer.is_none() && (ptr(g, 384) != 0 || ptr(g, 392) != 0 || word(524) & 0xffff != 0)
+        {
+            return Err(invalid("mismatched fragment attribute binding"));
+        }
+        if let Some(binding) = buffer {
+            binding.reference(record, &mut space, tiler, arena, &mut first, &mut second)?;
+        } else if program.is_some_and(|p| p.sampler().is_some()) {
             let info = record.texture.ok_or(invalid("missing sampled texture"))?;
             let m = info.mapping;
             if [a, b, c, d].contains(&m.bo())

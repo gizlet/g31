@@ -248,7 +248,24 @@ impl<'a> Plan<'a> {
                 return Err(invalid("missing or unexpected polygon stream"));
             }
             vertex_bindings(program, &state)?;
+            let texels = self.textures[i]
+                .and_then(TextureInfo::texels)
+                .map(|b| b.prepare())
+                .transpose()?;
+            if program.buffer_sampler() != texels.is_some() {
+                return Err(invalid("buffer sampler and texel source disagree"));
+            }
             let push = |stage| {
+                if let (ShaderStage::Fragment, Some(view)) = (stage, texels.as_ref()) {
+                    return program
+                        .push_for_buffer(
+                            item.triangle.size,
+                            item.uniforms,
+                            state.primitive_id,
+                            view,
+                        )
+                        .map_err(io::Error::other);
+                }
                 item.program
                     .push_for_primitive(
                         stage,
@@ -356,7 +373,13 @@ impl<'a> Plan<'a> {
                 fetch.check(program, state.primitive.vertices())?;
                 fetch.encode(geometry, &mut instance.geometry)?;
             }
-            if let Some(info) = self.textures[i] {
+            if let Some(view) = texels {
+                let slot = program
+                    .texel_count_slot()
+                    .ok_or(invalid("missing buffer size push"))?;
+                view.bind(&mut instance.geometry, geometry, slot)
+                    .map_err(io::Error::other)?;
+            } else if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
                 let depth_pair = info.plane().is_some_and(|p| p.depth_pair);
                 let restore = RasterState {
@@ -950,6 +973,7 @@ mod tests {
     mod polygon;
     mod primitives;
     mod sampled_vulkan;
+    mod texels;
     mod threaded;
     use crate::triangle::{INPUT, gradient, ptr};
     use g31_bifrost::JobHeader;

@@ -167,7 +167,7 @@ fn rows(format: Format, srgb: bool, features: [u64; 4], block: [u32; 3], tag: u6
         Sampler::NEAREST,
         SamplerParams::default(),
     );
-    assert_eq!(rebind.format(), format);
+    assert_eq!(rebind.format().unwrap(), format);
     assert_eq!(rebind.srgb, srgb);
     let view = rebind.descriptor_with_features(features).unwrap();
     assert_eq!(&descriptor[64..], &view[64..]);

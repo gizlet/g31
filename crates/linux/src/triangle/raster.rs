@@ -9,6 +9,7 @@ use g31_bifrost::{
 };
 use std::io;
 mod mips;
+mod texels;
 mod upload;
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
@@ -51,12 +52,19 @@ impl SampledImage {
     }
 
     pub(super) fn validate(&self, device: &Device) -> io::Result<()> {
-        upload::available(
-            device.info(),
-            self.info.format(),
-            self.info.srgb,
-            self.info.sampler,
-        )?;
+        if let Some(view) = self.info.texels() {
+            if self.attachment_load {
+                return Err(invalid("buffer textures cannot restore attachments"));
+            }
+            view.prepare()?;
+        } else {
+            upload::available(
+                device.info(),
+                self.info.format()?,
+                self.info.srgb,
+                self.info.sampler,
+            )?;
+        }
         if !self.buffer.transfer_data()
             || self
                 .source
@@ -172,6 +180,12 @@ pub(super) enum TextureSource {
     Levels(Mapping, Format),
     Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
     Plane(Plane),
+    Texels(
+        Mapping,
+        u64,
+        crate::TexelFormat,
+        [u8; g31_bifrost::texel::DESCRIPTOR_BYTES],
+    ),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -225,19 +239,26 @@ impl TextureInfo {
             _ => None,
         }
     }
-    pub fn format(self) -> Format {
-        match self.source {
+    pub fn format(self) -> io::Result<Format> {
+        Ok(match self.source {
             TextureSource::Inline(format)
             | TextureSource::Levels(_, format)
             | TextureSource::Mips(_, format, _) => format,
             TextureSource::Plane(p) => p.format,
-        }
+            TextureSource::Texels(..) => {
+                return Err(invalid(
+                    "buffer textures cannot use two-dimensional sampling",
+                ));
+            }
+        })
     }
 
     pub fn separate_storage(self) -> Option<Mapping> {
         match self.source {
             TextureSource::Plane(p) => Some(p.mapping),
-            TextureSource::Levels(m, _) | TextureSource::Mips(m, _, _) => Some(m),
+            TextureSource::Levels(m, _)
+            | TextureSource::Mips(m, _, _)
+            | TextureSource::Texels(m, ..) => Some(m),
             TextureSource::Inline(_) => None,
         }
     }
@@ -276,16 +297,16 @@ impl TextureInfo {
     /// length, pitch or ASTC tag. Only the untagged pointer enters the BO
     /// graph. Both JS1 and JS0 must retain the complete padded level.
     pub fn mip_span(self, mip: usize, tagged: u64, strides: u64) -> io::Result<(u64, u64)> {
-        if mip >= usize::from(self.levels) || tagged & 63 != self.format().surface_tag() {
+        if mip >= usize::from(self.levels) || tagged & 63 != self.format()?.surface_tag() {
             return Err(invalid("invalid texture mip or compression tag"));
         }
         let (pitch, bytes) = if let Some(p) = self.plane() {
             (p.stride, u64::from(p.stride) * u64::from(self.size[1]))
         } else if let Some(level) = self.external(mip) {
-            let span = level.range(self.size, mip, self.format())?;
+            let span = level.range(self.size, mip, self.format()?)?;
             (level.row_pitch, span.end - span.start)
         } else {
-            let level = upload::layout(self.size, mip, self.format())?;
+            let level = upload::layout(self.size, mip, self.format()?)?;
             (level.pitch, u64::from(level.bytes))
         };
         if strides as u32 != pitch || strides >> 32 != bytes {
@@ -301,7 +322,7 @@ impl TextureInfo {
         self.check_owner(self.mapping.file, self.mapping, self.separate_storage())?;
         let gpu = self.mapping.gpu_va;
         let count = usize::from(self.levels);
-        let format = self.format();
+        let format = self.format()?;
         let allocation = upload::chain_size(self.size, count, self.sampler, self.clamped, format)?;
         if self.mapping.size < TEXTURE_BYTES as u64 || self.plane().is_some() && count != 1 {
             return Err(invalid(
@@ -407,7 +428,13 @@ fn upload_image(info: TextureInfo, levels: &[(&[u8], usize)]) -> io::Result<Vec<
     if info.separate_storage().is_some() || levels.len() != usize::from(info.levels) {
         return Err(invalid("mip layout mismatch"));
     }
-    let plan = upload::Upload::new(info.size, levels, info.format(), info.sampler, info.clamped)?;
+    let plan = upload::Upload::new(
+        info.size,
+        levels,
+        info.format()?,
+        info.sampler,
+        info.clamped,
+    )?;
     let mut data = vec![0; plan.bytes as usize];
     plan.write(&mut data, &info.descriptor()?);
     Ok(data)
@@ -574,6 +601,9 @@ impl Device {
     ) -> io::Result<SampledImage> {
         image.validate(self)?;
         let old = image.info;
+        if old.texels().is_some() {
+            return Err(invalid("buffer textures have no sampler state"));
+        }
         if old.plane().is_some_and(|p| p.depth_pair) {
             return Err(invalid("depth restore requires its fixed sampler"));
         }
@@ -584,13 +614,13 @@ impl Device {
         params
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
-        upload::available(self.info(), old.format(), old.srgb, sampler)?;
+        upload::available(self.info(), old.format()?, old.srgb, sampler)?;
         upload::chain_size(
             old.size,
             usize::from(old.levels),
             sampler,
             old.clamped,
-            old.format(),
+            old.format()?,
         )?;
         let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
         let info = old.rebound(buffer.mapping(), sampler, params);
