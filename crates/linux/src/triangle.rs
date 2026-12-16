@@ -56,6 +56,7 @@ fn graph(
         )
         .map_err(io::Error::other)?;
     let data = Record {
+        packed: None,
         geometry: &image.geometry,
         counter: None,
         program,
@@ -85,6 +86,7 @@ fn graph(
 }
 
 struct Record<'a> {
+    packed: Option<batch::packed::Block>,
     counter: Option<&'a occlusion::Binding>,
     geometry: &'a [u8; GEOMETRY_BYTES],
     program: Option<&'a Program>,
@@ -286,6 +288,7 @@ fn batch_graph(
         chain.reference(cursor, arena, ptr(base, 1288));
         chain.reference(cursor, arena, ptr(base, 1296));
     }
+    let mut packed_end = records.len() * GEOMETRY_BYTES;
     for (i, record) in records.iter().enumerate() {
         let g = record.geometry;
         let program = record.program;
@@ -321,8 +324,20 @@ fn batch_graph(
         let streams = program.map_or(0, Program::interpolator_count);
         let size_output = program.is_some_and(Program::writes_point_size);
         let outputs = streams + 1 + usize::from(size_output);
-        let n = record.vertices;
-        let mode = match n {
+        let arrays = if let Some(block) = record.packed {
+            if mode != SampleMode::Single
+                || mrt.is_some()
+                || suballocated
+                || records.len() > batch::MAX_PACKED_DRAWS
+            {
+                return Err(invalid("incompatible packed pass"));
+            }
+            Some(block.streams(record, geom, &mut packed_end)?)
+        } else {
+            None
+        };
+        let n = arrays.map_or(record.vertices, |a| a.vertices);
+        let mode = match record.vertices {
             1 => 1u32,
             2 => 2,
             3 => 8,
@@ -331,7 +346,7 @@ fn batch_graph(
         let bytes = 16 * n as u64;
         let descriptor = |offset| [ptr(g, offset), ptr(g, offset + 8)];
         let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
-        // One already assembled primitive per job. No instancing, restart,
+        // The GL list may contain several assembled triangles. No instancing, restart,
         // index buffer or base-vertex adjustment survives the GL snapshot.
         if record.programmable && (n != 1 || !size_output)
             || word(32) != n as u32 - 1
@@ -441,7 +456,11 @@ fn batch_graph(
             (832, Some(Address::new(bo, fetch.start, fetch.size)), 1)
         } else {
             let (table, at, count) = vertex_layout(g, program)?;
-            (table, Some(geo(at, bytes * count)), count)
+            (
+                table,
+                Some(arrays.map_or(geo(at, bytes * count), |a| a.input)),
+                count,
+            )
         };
         let push = |linked: usize, old: u64| {
             if program.is_some() {
@@ -493,7 +512,16 @@ fn batch_graph(
             },
             32,
         );
-        let positions = geo(POSITIONS as u64, bytes);
+        let positions = arrays.map_or(geo(POSITIONS as u64, bytes), |a| a.positions);
+        let stream = |chain: &mut Chain, table, data, stride, words| {
+            if let Some(arrays) = arrays {
+                arrays.reference(chain, table, data, stride, words)
+            } else {
+                chain
+                    .primitive_stream(table, data, n, stride, words)
+                    .map_err(io::Error::other)
+            }
+        };
         let buffer = record.texture.and_then(|t| t.texels());
         texel::check_extent(record)?;
         if program.and_then(Program::texel_count_slot).is_some() != buffer.is_some()
@@ -595,20 +623,16 @@ fn batch_graph(
             if record.fetch.is_some() {
                 first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
             } else {
-                first
-                    .primitive_stream(
-                        geo(768, 32),
-                        vertex_data,
-                        n,
-                        16 * attribute_count as u32,
-                        descriptor(768),
-                    )
-                    .map_err(io::Error::other)?;
+                stream(
+                    &mut first,
+                    geo(768, 32),
+                    vertex_data,
+                    16 * attribute_count as u32,
+                    descriptor(768),
+                )?;
             }
         }
-        first
-            .primitive_stream(table_range, positions, n, 16, descriptor(table))
-            .map_err(io::Error::other)?;
+        stream(&mut first, table_range, positions, 16, descriptor(table))?;
         if size_output {
             // The VS writes this last varying even when the tiler is
             // consuming a fixed size or drawing a different primitive.
@@ -652,20 +676,20 @@ fn batch_graph(
             second.indirect(arena, table_range);
             second.indirect(arena, attribute);
             for index in 0..streams {
-                let data = geo((triangle::VARYING_DATA + 64 * index) as u64, bytes);
+                let data = if let Some(arrays) = arrays {
+                    arrays.varying(index)?
+                } else {
+                    geo((triangle::VARYING_DATA + 64 * index) as u64, bytes)
+                };
                 let offset = table + 16 * (index + 1);
                 if ptr(g, 848 + 8 * index) != ((191 << 22) | (index + 1) as u64) {
                     return Err(invalid("invalid interpolation stream"));
                 }
                 for chain in [&mut first, &mut second] {
-                    chain
-                        .primitive_stream(table_range, data, n, 16, descriptor(offset))
-                        .map_err(io::Error::other)?;
+                    stream(chain, table_range, data, 16, descriptor(offset))?;
                 }
             }
-            second
-                .primitive_stream(table_range, positions, n, 16, descriptor(table))
-                .map_err(io::Error::other)?;
+            stream(&mut second, table_range, positions, 16, descriptor(table))?;
         } else if ptr(g, 400) != 0 || ptr(g, 408) != 0 {
             return Err(invalid("unexpected fragment varying pointer"));
         }

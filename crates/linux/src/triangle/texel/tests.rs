@@ -105,6 +105,7 @@ fn record<'a>(
     texture: Option<TextureInfo>,
 ) -> Record<'a> {
     Record {
+        packed: None,
         geometry: data,
         counter: None,
         program: Some(p),

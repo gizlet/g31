@@ -5,6 +5,8 @@ pub(super) mod blends;
 mod draw;
 pub use draw::IndirectBatch;
 mod indirect;
+pub(super) mod packed;
+pub use packed::{MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
 mod verify;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
@@ -27,6 +29,7 @@ pub struct BatchDraw<'a> {
 }
 
 struct Plan<'a> {
+    packed: Option<&'a packed::Lists>,
     queries: super::occlusion::Batch<'a>,
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
@@ -177,6 +180,7 @@ impl<'a> Plan<'a> {
         textures.resize(draws.len(), None);
         states.resize(draws.len(), RasterState::default());
         Ok(Self {
+            packed: None,
             queries: Default::default(),
             draws,
             output_bytes,
@@ -230,6 +234,10 @@ impl<'a> Plan<'a> {
             .push_for_draw(first.triangle.size, values)
             .map_err(io::Error::other)?;
         Ok(Some((start, words)))
+    }
+
+    fn list(&self, i: usize) -> io::Result<Option<packed::Block>> {
+        self.packed.map(|lists| lists.block(i)).transpose()
     }
 
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
@@ -481,6 +489,9 @@ impl<'a> Plan<'a> {
                     .apply(&mut instance.geometry)
                     .map_err(io::Error::other)?;
             }
+            if let Some(block) = self.list(i)? {
+                block.bind(&mut instance.geometry, geometry, addresses.geometry)?;
+            }
             draws.push(instance.geometry);
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
@@ -496,6 +507,9 @@ impl<'a> Plan<'a> {
         image: &Packet,
         mappings: [Mapping; 5],
     ) -> io::Result<(AddressSpace, Chain, Chain)> {
+        if let Some(lists) = self.packed {
+            lists.validate(self.draws.len())?;
+        }
         if image.draws.len() != self.draws.len() {
             return Err(invalid("incomplete draw image"));
         }
@@ -572,7 +586,16 @@ impl<'a> Plan<'a> {
                     program.restores_depth(),
                 )
                 .map_err(io::Error::other)?;
-            if indirect.is_none() {
+            let packed = self.list(i)?;
+            if let Some(block) = packed {
+                block.validate(
+                    i,
+                    &self.states[i],
+                    geometry,
+                    self.draws[i].triangle.size,
+                    mappings[0].gpu_va,
+                )?;
+            } else if indirect.is_none() {
                 self.states[i]
                     .validate_primitive(
                         geometry,
@@ -582,6 +605,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             records.push(Record {
+                packed,
                 counter: self.queries.at(i),
                 geometry,
                 program: Some(program),
@@ -724,7 +748,6 @@ impl Device {
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
         plan.queries = super::occlusion::Batch::capture(self, draws)?;
-        plan.texture_features = self.info().texture_features;
         plan.suballocated = external.as_ref().is_some_and(|s| s.writer.is_some());
         plan.mode = mode;
         plan.mrt = mrt;
@@ -734,6 +757,19 @@ impl Device {
             plan.order = StoreOrder::Bgra;
         }
         plan.depth = depth.map(DepthInfo::from);
+        self.submit_plan(plan, draws, dst, depth, inputs, external)
+    }
+
+    fn submit_plan<'a>(
+        &self,
+        mut plan: Plan<'a>,
+        draws: &[RasterDraw<'a>],
+        dst: &Buffer,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        external: Option<External<'_>>,
+    ) -> io::Result<super::Submitted> {
+        plan.texture_features = self.info().texture_features;
         let mut textures: Vec<&Buffer> = Vec::new();
         textures
             .try_reserve_exact(draws.len() * 2)
@@ -790,8 +826,12 @@ impl Device {
         {
             return Err(invalid("invalid triangle destination"));
         }
-        let geometry =
-            self.allocate((GEOMETRY_BYTES * plan.draws.len()) as u32, MemoryKind::Data)?;
+        let headers = GEOMETRY_BYTES * plan.draws.len();
+        let size = headers
+            .checked_add(plan.packed.map_or(0, |lists| lists.data.len()))
+            .and_then(|size| u32::try_from(size).ok())
+            .ok_or(invalid("geometry allocation overflow"))?;
+        let geometry = self.allocate(size, MemoryKind::Data)?;
         let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
         let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
         let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
@@ -876,7 +916,13 @@ impl Device {
             BatchDispatch::Direct(ref graph) => verify::Proof::Direct(graph),
             BatchDispatch::Queued(ticket) => verify::Proof::Queued(ticket),
         };
-        let [vt, fs] = proof.upload(|| geometry.write(0, image.draws.as_flattened()))?;
+        let [vt, fs] = proof.upload(|| {
+            geometry.write(0, image.draws.as_flattened())?;
+            if let Some(lists) = plan.packed {
+                geometry.write(headers as u64, &lists.data)?;
+            }
+            Ok(())
+        })?;
         let ready = if let Some(src) = source.map(|s| s.buffer) {
             let fixed = all.len();
             if !all.iter().any(|bo| bo.handle() == src.handle()) {

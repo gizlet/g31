@@ -1,0 +1,316 @@
+use super::*;
+use crate::{
+    BlendMode, SampledImage,
+    submit::faults,
+    triangle::{INPUT, ptr},
+};
+use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
+
+const VA: Addresses = Addresses {
+    geometry: 0x02000000,
+    fragment: 0x03000000,
+    code: 0x04000000,
+    heap: 0x05000000,
+    target: 0x06000000,
+};
+
+fn mapping(handle: u32, size: u64) -> Mapping {
+    Mapping {
+        file: 1,
+        handle,
+        generation: u64::from(handle),
+        gpu_va: u64::from(handle + 1) << 24,
+        size,
+        reservation: u64::from(handle),
+        bda: false,
+    }
+}
+
+fn image(handle: u32) -> SampledImage {
+    let device = faults::fixture();
+    SampledImage {
+        buffer: Buffer::retirement_fixture_at(&device, handle),
+        source: None,
+        attachment_load: false,
+        info: TextureInfo::probe(mapping(handle, 4096)),
+    }
+}
+
+fn shader(colored: bool) -> Program {
+    let (vs, fs) = if colored {
+        (
+            include_str!("../../../../../compiler/tests/shaders/colored.vert"),
+            include_str!("../../../../../compiler/tests/shaders/colored.frag"),
+        )
+    } else {
+        (
+            "#version 300 es\nprecision highp float;in vec2 pos;in vec2 uv;uniform vec4 shift;out vec2 coord;void main(){coord=uv*shift.zw+shift.xy;gl_Position=vec4(pos,0.0,1.0);}",
+            "#version 300 es\nprecision highp float;in vec2 coord;uniform sampler2D src;uniform vec4 tint;out vec4 color;void main(){vec4 t=texture(src,coord);color=vec4(t.rgb*tint.rgb,t.a*tint.a);}",
+        )
+    };
+    link(
+        &compile_uv_vertex(vs).unwrap(),
+        &compile_sampled_fragment(fs).unwrap(),
+    )
+    .unwrap()
+}
+
+fn group<'a>(
+    program: &'a Program,
+    tex: &'a SampledImage,
+    uniforms: &'a [f32],
+    n: usize,
+) -> Vec<RenderOp<'a>> {
+    let color = program.color_attribute().is_some();
+    (0..n)
+        .map(|i| {
+            RenderOp::Draw(RasterDraw {
+                texture: Some(tex),
+                occlusion: None,
+                draw: BatchDraw {
+                    program,
+                    uniforms: &uniforms[..program.uniform_words()],
+                    triangle: INPUT,
+                },
+                state: RasterState {
+                    uv: Some([[0., 0.], [1., 0.], [i as f32, 1.]]),
+                    position_z: color.then_some([0., 0.5, 0.75]),
+                    colors: color.then_some([[i as f32 / 64., 0., 1., 1.]; 3]),
+                    blend: BlendMode::SrcAlpha,
+                    primitive_id: i as u32,
+                    ..Default::default()
+                },
+            })
+        })
+        .collect()
+}
+fn check(p: &Plan<'_>, packet: &Packet, maps: [Mapping; 5]) -> io::Result<[Vec<u32>; 2]> {
+    let (space, a, b) = p.graph(packet, maps)?;
+    let js1 = space.check(&a).map_err(io::Error::other)?;
+    let js0 = space.check(&b).map_err(io::Error::other)?;
+    Ok([js1.handles().to_vec(), js0.handles().to_vec()])
+}
+
+#[test]
+fn both_layouts_cover_exact_ranges_and_both_job_slots() {
+    let a = shader(false);
+    let b = shader(true);
+    let first = image(6);
+    let second = image(7);
+    let values = [1.; 20];
+    let mut ops = group(&a, &first, &values, 3);
+    ops.extend(group(&b, &second, &values, 64));
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[3, 64], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(draws.len(), 2);
+    let heads = 2 * GEOMETRY_BYTES;
+    let first_size = 3 * 192;
+    assert_eq!(lists.blocks[0].start, heads);
+    assert_eq!(lists.blocks[1].start, heads + first_size);
+    let total = heads + first_size + 192 * 96;
+    assert_eq!(lists.data.len() + heads, total);
+    let float = |at: usize| f32::from_le_bytes(lists.data[at..at + 4].try_into().unwrap());
+    assert_eq!(float(8 * 16 + 8), 2.);
+    assert_eq!(float(first_size + 191 * 48 + 8), 0.75);
+    assert_eq!(float(first_size + 191 * 48 + 16), 63.);
+    assert_eq!(float(first_size + 191 * 48 + 32), 63. / 64.);
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.packed = Some(&lists);
+    for (i, item) in draws.iter().enumerate() {
+        plan.states[i] = item.state;
+        plan.bind_texture(i, item.texture.unwrap()).unwrap();
+    }
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(8, 16384),
+        stride: 256,
+        depth: 1.,
+        stencil: 7,
+    });
+    plan.link_blends().unwrap();
+    let mut packet = plan.encode(VA, 0x809).unwrap();
+    let maps = [
+        mapping(1, total as u64),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 16384),
+    ];
+    let pins = [vec![1, 3, 4, 6, 7], vec![1, 2, 3, 4, 5, 6, 7, 8]];
+    assert_eq!(check(&plan, &packet, maps).unwrap(), pins);
+    assert_eq!(
+        ptr(&packet.draws[1], 768),
+        (VA.geometry + (heads + first_size) as u64) | 1
+    );
+    let mut truncated = maps;
+    truncated[0].size -= 1;
+    assert!(check(&plan, &packet, truncated).is_err());
+    for (index, offset) in [
+        (0, 32),
+        (0, 224),
+        (0, 244),
+        (0, 336),
+        (0, 768),
+        (0, 776),
+        (0, 780),
+        (0, 1856),
+        (1, 1872),
+        (1, 1900),
+        (1, 352),
+        (1, 264),
+        (1, 212),
+    ] {
+        packet.draws[index][offset] ^= 64;
+        assert!(check(&plan, &packet, maps).is_err(), "{index} {offset}");
+        packet.draws[index][offset] ^= 64;
+    }
+    let saved = packet.draws[1];
+    for at in [336, 768, 1856, 1872] {
+        let old = ptr(&packet.draws[0], at).to_le_bytes();
+        packet.draws[1][at..at + 8].copy_from_slice(&old);
+        assert!(check(&plan, &packet, maps).is_err(), "{at}");
+        packet.draws[1] = saved;
+    }
+    assert_eq!(check(&plan, &packet, maps).unwrap(), pins);
+}
+
+fn item<'b, 'a>(op: &'b mut RenderOp<'a>) -> &'b mut RasterDraw<'a> {
+    let RenderOp::Draw(item) = op else {
+        panic!("expected draw")
+    };
+    item
+}
+
+fn collect<'a>(
+    ops: &[RenderOp<'a>],
+    sizes: &[usize],
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+    capture(INPUT.size, INPUT.stride, [1, 2, 3, 4], ops, sizes, false)
+}
+
+#[test]
+fn fallback_is_decided_for_the_whole_pass_before_any_submit() {
+    let p = shader(true);
+    let other = shader(true);
+    let texture = image(6);
+    let alias = texture.clone();
+    let values = [1.; 20];
+    let shifted = [2.; 20];
+    let mut ops = group(&p, &texture, &values, 2);
+    ops.extend(group(&p, &texture, &values, 2));
+    let base = ops[3];
+    let sizes = [2, 2];
+    let (reps, _) = collect(&ops, &sizes).unwrap().unwrap();
+    assert!(reps.iter().all(|r| r.draw.triangle.clear == [1, 2, 3, 4]));
+    for change in 0..14 {
+        let draw = item(&mut ops[3]);
+        match change {
+            0 => draw.draw.program = &other,
+            1 => draw.draw.uniforms = &shifted,
+            2 => draw.texture = Some(&alias),
+            3 => draw.texture = None,
+            4 => draw.state.scissor = Some([0, 0, 1, 1]),
+            5 => draw.state.color_mask = 5,
+            6 => draw.state.blend = BlendMode::Replace,
+            7 => draw.state.instance_id = 1,
+            8 => draw.state.primitive_id = 0,
+            9 => draw.state.flip_y = true,
+            10 => draw.state.primitive = crate::Primitive::Lines,
+            11 => draw.state.position_w = Some([1.; 3]),
+            12 => draw.state.flat_integer = Some(42),
+            _ => ops[3] = RenderOp::Clear(Default::default()),
+        }
+        assert!(collect(&ops, &sizes).unwrap().is_none(), "change {change}");
+        ops[3] = base;
+    }
+    for change in 0..5 {
+        let draw = item(&mut ops[3]);
+        match change {
+            0 => draw.draw.triangle.points[2][1] = f32::INFINITY,
+            1 => draw.draw.triangle.stride += 64,
+            2 => draw.state.position_z = None,
+            3 => draw.state.colors.as_mut().unwrap()[2][3] = f32::NAN,
+            _ => draw.state.uv = None,
+        }
+        assert!(collect(&ops, &sizes).is_err(), "change {change}");
+        ops[3] = base;
+    }
+    for bad in [
+        &[][..],
+        &[4],
+        &[3],
+        &[usize::MAX, 1],
+        &[1, 3],
+        &[2, 2, 2],
+        &[0, 2, 2],
+    ] {
+        assert!(collect(&ops, bad).unwrap().is_none());
+    }
+    let device = faults::fixture();
+    let dst = Buffer::retirement_fixture(&device);
+    let attachment = ColorAttachment {
+        buffer: &dst,
+        size: INPUT.size,
+        stride: INPUT.stride,
+        bgra: false,
+    };
+    let clear = ColorLoad::Clear(INPUT.clear);
+    for (load, restore, bgra) in [
+        (ColorLoad::Keep, false, false),
+        (clear, true, false),
+        (clear, false, true),
+    ] {
+        let target = ColorAttachment { bgra, ..attachment };
+        assert!(
+            device
+                .try_render_packed(target, 0, load, &ops, &sizes, None, restore, &[])
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        device
+            .try_render_packed(attachment, 1, clear, &ops, &sizes, None, false, &[])
+            .is_err()
+    );
+}
+
+#[test]
+fn tile_budget_rounds_outward_and_counts_only_clipped_tiles() {
+    assert_eq!(tiles([65, 33], None), 15);
+    assert_eq!(tiles([65, 33], Some([15, 15, 2, 2])), 4);
+    assert_eq!(tiles([65, 33], Some([-1, -3, 17, 19])), 1);
+    assert_eq!(tiles([65, 33], Some([64, 32, i32::MAX, i32::MAX])), 1);
+    assert_eq!(tiles([65, 33], Some([i32::MAX, 1, i32::MAX, 1])), 0);
+    assert_eq!(tiles([65, 33], Some([15, 1, 0, 16])), 0);
+    assert_eq!(tiles([65, 33], Some([1, 1, -1, 2])), 15);
+
+    let p = shader(true);
+    let texture = image(6);
+    let values = [1.; 20];
+    let mut ops = group(&p, &texture, &values, 64).repeat(32);
+    assert!(collect(&ops[..1024], &[64; 16]).unwrap().is_some());
+    assert!(collect(&ops[..1088], &[64; 17]).unwrap().is_none());
+    for op in &mut ops {
+        item(op).state.scissor = Some([0, 0, 32, 64]);
+    }
+    let (records, mut lists) = collect(&ops, &[64; 32]).unwrap().unwrap();
+    assert_eq!(records.len(), 32);
+    assert_eq!(lists.data.len(), 2048 * 3 * 96);
+    assert!(lists.data.len() + records.len() * GEOMETRY_BYTES <= LIMIT);
+    assert!(lists.validate(records.len()).is_ok());
+    lists.data.pop();
+    assert!(lists.validate(records.len()).is_err());
+    let sizes = [&[64; 32][..], &[2]].concat();
+    ops.extend(group(&p, &texture, &values, 2));
+    assert!(collect(&ops, &sizes).unwrap().is_none());
+    assert!(
+        collect(&group(&p, &texture, &values, 65), &[65])
+            .unwrap()
+            .is_none()
+    );
+    let small = group(&p, &texture, &values, 2).repeat(65);
+    assert!(collect(&small[..128], &[2; 64]).unwrap().is_some());
+    assert!(collect(&small, &[2; 65]).unwrap().is_none());
+}

@@ -1,0 +1,364 @@
+//! A single-sample GL list keeps each draw's ordering and frozen state.
+use super::*;
+use crate::{ColorAttachment, ColorLoad, RenderOp};
+
+impl Device {
+    /// Try an entire pass before its first submit. Only `Ok(None)` allows
+    /// the caller to retry this pass with the ordinary per-triangle path.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the streamed pass with one triangle count per application draw"
+    )]
+    pub fn try_render_packed(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        packet_sizes: &[usize],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+    ) -> io::Result<Option<Fence>> {
+        let ColorLoad::Clear(color) = load else {
+            return Ok(None);
+        };
+        if dst.bgra || restore {
+            return Ok(None);
+        }
+        let Some((draws, lists)) = capture(
+            dst.size,
+            dst.stride,
+            color,
+            ops,
+            packet_sizes,
+            depth.is_some(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
+        dst.validate(self, offset)?;
+        if let Some(d) = depth
+            && (d.buffer.file_id() != self.id()
+                || d.buffer.is_heap()
+                || d.buffer.handle() == dst.buffer.handle()
+                || !(0.0..=1.0).contains(&d.clear_depth)
+                || d.buffer.size() < u64::from(pass::footprint(dst.size, d.stride)?))
+        {
+            return Err(invalid("invalid packed D24S8 attachment"));
+        }
+        let mut commands = Vec::new();
+        commands
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        commands.extend(draws.iter().map(|d| d.draw));
+        let mut plan = Plan::new(&commands)?;
+        plan.packed = Some(&lists);
+        plan.output_offset = offset;
+        plan.depth = depth.map(DepthInfo::from);
+        self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
+            .map(|s| Some(s.finish))
+    }
+}
+
+use crate::triangle::pass;
+use triangle::list::{Layout, Vertex};
+mod addresses;
+#[cfg(test)]
+mod tests;
+
+/// Maximum triangle count represented by one packed VS/Tiler pair.
+pub const MAX_PACKED_TRIANGLES: usize = 64;
+/// Maximum application draws in one packed pass.
+pub const MAX_PACKED_DRAWS: usize = 64;
+/// A tighter per-pass limit applies when the scissor does not restrict coverage.
+pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
+
+const _: () = assert!(MAX_PACKED_TRIANGLES == triangle::list::MAX_TRIANGLES);
+// XYZ/UV/RGBA plus position and two varyings at 16 bytes per lane.
+// Each draw has at most four spans rounded up to 64 bytes.
+const LIMIT: usize =
+    MAX_PACKED_PASS_TRIANGLES * 3 * 96 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::triangle) struct Block {
+    start: usize,
+    streams: usize,
+    vertices: usize,
+}
+
+impl Block {
+    fn layout(self) -> io::Result<Layout> {
+        if !(6..=MAX_PACKED_TRIANGLES * 3).contains(&self.vertices)
+            || !self.vertices.is_multiple_of(3)
+            || !matches!(self.streams, 1 | 2)
+        {
+            return Err(invalid("invalid packed draw dimensions"));
+        }
+        Layout::new(self.vertices, self.streams).map_err(io::Error::other)
+    }
+    fn arena(self, base: u64) -> io::Result<u64> {
+        base.checked_add(self.start as u64)
+            .ok_or(invalid("packed storage address overflow"))
+    }
+    pub(super) fn bind(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        geometry: u64,
+        base: u64,
+    ) -> io::Result<()> {
+        let layout = self.layout()?;
+        layout
+            .bind(b, geometry, self.arena(base)?, layout.bytes())
+            .map_err(io::Error::other)
+    }
+    pub(super) fn validate(
+        self,
+        index: usize,
+        state: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        base: u64,
+    ) -> io::Result<()> {
+        let layout = self.layout()?;
+        let geometry = base
+            .checked_add((index * GEOMETRY_BYTES) as u64)
+            .ok_or(invalid("packed job address overflow"))?;
+        layout
+            .validate(state, b, size, geometry, self.arena(base)?, layout.bytes())
+            .map_err(io::Error::other)
+    }
+}
+
+pub(super) struct Lists {
+    blocks: Vec<Block>,
+    pub(super) data: Vec<u8>,
+}
+
+impl Lists {
+    pub(super) fn validate(&self, draws: usize) -> io::Result<()> {
+        if draws == 0 || draws > MAX_PACKED_DRAWS || self.blocks.len() != draws {
+            return Err(invalid("packed draw count mismatch"));
+        }
+        let headers = draws * GEOMETRY_BYTES;
+        let mut next = headers;
+        let mut total = 0;
+        for &block in &self.blocks {
+            if next != block.start {
+                return Err(invalid("overlapping or missing packed arrays"));
+            }
+            next += block.layout()?.bytes();
+            total += block.vertices / 3;
+        }
+        if total > MAX_PACKED_PASS_TRIANGLES || next > LIMIT || self.data.len() != next - headers {
+            return Err(invalid("truncated packed vertex data"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn block(&self, i: usize) -> io::Result<Block> {
+        self.blocks
+            .get(i)
+            .copied()
+            .ok_or(invalid("missing packed draw"))
+    }
+}
+
+fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
+    let full = u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16));
+    let Some([x, y, s, t]) = scissor else {
+        return full;
+    };
+    if s < 0 || t < 0 {
+        return full;
+    }
+    let span = |p: i32, n: i32, d: u32| {
+        let lo = i64::from(p).clamp(0, i64::from(d)) as u64;
+        let hi = (i64::from(p) + i64::from(n)).clamp(0, i64::from(d)) as u64;
+        if hi <= lo {
+            0
+        } else {
+            hi.div_ceil(16) - lo / 16
+        }
+    };
+    span(x, s, w) * span(y, t, h)
+}
+
+fn compatible(p: &Program) -> bool {
+    matches!(
+        (
+            p.position_components(),
+            p.color_attribute().is_some(),
+            p.interpolator_count()
+        ),
+        (2, false, 1) | (3, true, 2)
+    ) && p.uv_attribute().is_some()
+        && p.needs_sampled_image()
+        && !p.buffer_sampler()
+        && p.output_mask() == 1
+        && !p.dual_source()
+        && !p.vertex_only()
+        && !p.polygon_input()
+        && !p.writes_point_size()
+        && !p.reads_point_coord()
+        && p.clip_distance_mask() == 0
+        && p.flat_mask() == 0
+        && !p.may_discard()
+        && !p.restores_depth()
+        && !p.reads_instance_id()
+        && !p.reads_primitive_id()
+        && p.flat_integer_attribute().is_none()
+        && p.draw_slots() == [None; 3]
+}
+
+// Only these vertex attributes vary between consecutive triangle records.
+// Primitive IDs have been proven inactive for both shader stages.
+fn fixed(state: RasterState) -> RasterState {
+    RasterState {
+        uv: None,
+        colors: None,
+        position_z: None,
+        primitive_id: 0,
+        ..state
+    }
+}
+fn matches(first: &RasterDraw<'_>, item: &RasterDraw<'_>, index: usize) -> bool {
+    std::ptr::eq(first.draw.program, item.draw.program)
+        && std::ptr::eq(first.draw.uniforms, item.draw.uniforms)
+        && matches!((first.texture,item.texture),(Some(a),Some(b)) if std::ptr::eq(a,b))
+        && item.occlusion.is_none()
+        && item.state.primitive_id == index as u32
+        && item.state.instance_id == 0
+        && fixed(first.state) == fixed(item.state)
+        && item.draw.triangle.clear == first.draw.triangle.clear
+        && item.draw.triangle.color == first.draw.triangle.color
+}
+
+fn vertices(draw: &RasterDraw<'_>) -> io::Result<[Vertex; 3]> {
+    let s = draw.state;
+    let uv = s.uv.ok_or(invalid("missing packed UV array"))?;
+    Ok(std::array::from_fn(|i| {
+        let [x, y] = draw.draw.triangle.points[i];
+        Vertex {
+            position: [x, y, s.position_z.map_or(0., |z| z[i]), 1.],
+            uv: uv[i],
+            color: s.colors.map_or([1.; 4], |c| c[i]),
+        }
+    }))
+}
+
+fn capture<'a>(
+    size: [u32; 2],
+    stride: u32,
+    color: [u8; 4],
+    mut ops: &[RenderOp<'a>],
+    sizes: &[usize],
+    depth: bool,
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+    if sizes.is_empty()
+        || sizes.len() > MAX_PACKED_DRAWS
+        || ops.len() > MAX_PACKED_PASS_TRIANGLES
+        || sizes
+            .iter()
+            .any(|n| !(2..=MAX_PACKED_TRIANGLES).contains(n))
+        || sizes.iter().sum::<usize>() != ops.len()
+    {
+        return Ok(None);
+    }
+    pass::footprint(size, stride)?;
+    // Only extend the ordinary pass's primitive budget for scissored
+    // batches within its full-frame 16x16 tile coverage allowance.
+    let mut remaining = tiles(size, None) * input::MAX_BATCH_DRAWS as u64;
+    let mut budget = blends::CodeBudget::default();
+    let mut reps = Vec::new();
+    let mut blocks = Vec::new();
+    reps.try_reserve_exact(sizes.len())
+        .map_err(io::Error::other)?;
+    blocks
+        .try_reserve_exact(sizes.len())
+        .map_err(io::Error::other)?;
+    let job_bytes = GEOMETRY_BYTES * sizes.len();
+    let mut end = job_bytes;
+    let whole = ops;
+    for &n in sizes {
+        let (group, next) = ops.split_at(n);
+        ops = next;
+        let RenderOp::Draw(mut first) = group[0] else {
+            return Ok(None);
+        };
+        let p = first.draw.program;
+        let state = first.state;
+        let colors = blends::single(&state);
+        if !compatible(p)
+            || first
+                .texture
+                .is_none_or(|s| s.attachment_load || s.info.texels().is_some())
+            || state.primitive != crate::Primitive::Triangles
+            || state.position_w.is_some()
+            || state.flat_integer.is_some()
+            || state.texel_extent.is_some()
+            || state.programmable_point_size
+            || colors[0].is_some_and(|c| c.needs_shader())
+            || !budget.admit(&first, colors, SampleMode::Single)?
+        {
+            return Ok(None);
+        }
+        let Some(left) = remaining.checked_sub(tiles(size, state.scissor) * n as u64) else {
+            return Ok(None);
+        };
+        remaining = left;
+        state
+            .validate_raster(size, depth)
+            .map_err(io::Error::other)?;
+        blends::validate(p, &colors, 1)?;
+        for (index, op) in group.iter().enumerate() {
+            let RenderOp::Draw(item) = op else {
+                return Ok(None);
+            };
+            if !matches(&first, item, index) {
+                return Ok(None);
+            }
+            let t = item.draw.triangle;
+            if t.size != size
+                || t.stride != stride
+                || item.draw.uniforms.len() != p.uniform_words()
+                || t.points.iter().flatten().any(|x| !x.is_finite())
+            {
+                return Err(invalid("invalid packed vertex or draw bindings"));
+            }
+            vertex_bindings(p, &item.state)?;
+        }
+        let block = Block {
+            start: end,
+            streams: p.interpolator_count(),
+            vertices: 3 * n,
+        };
+        end = end
+            .checked_add(block.layout()?.bytes())
+            .filter(|v| *v <= LIMIT)
+            .ok_or(invalid("invalid packed geometry size"))?;
+        blocks.push(block);
+        first.draw.triangle.clear = color;
+        reps.push(first);
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(end - job_bytes)
+        .map_err(io::Error::other)?;
+    data.resize(end - job_bytes, 0);
+    let mut triangles = whole.iter();
+    for &block in &blocks {
+        let layout = block.layout()?;
+        let start = block.start - job_bytes;
+        let dst = &mut data[start..start + layout.bytes()];
+        for i in 0..block.vertices / 3 {
+            let Some(RenderOp::Draw(draw)) = triangles.next() else {
+                return Err(invalid("missing packed vertices"));
+            };
+            layout
+                .write_triangle(dst, i, vertices(draw)?)
+                .map_err(io::Error::other)?;
+        }
+    }
+    Ok(Some((reps, Lists { blocks, data })))
+}
