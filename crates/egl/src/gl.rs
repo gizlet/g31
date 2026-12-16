@@ -395,6 +395,7 @@ mod tests {
             include_str!("../tests/uniforms.c"),
             include_str!("../tests/texels.c"),
             include_str!("../tests/flat.c"),
+            include_str!("../tests/integers.c"),
             include_str!("../tests/primitives.c"),
             include_str!("../tests/polygon.c"),
             include_str!("../tests/geometry.c"),

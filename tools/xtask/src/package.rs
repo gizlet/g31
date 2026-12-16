@@ -196,6 +196,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/uniforms.c", "egl-uniforms.c"),
         ("crates/egl/tests/texels.c", "egl-texels.c"),
         ("crates/egl/tests/flat.c", "egl-flat.c"),
+        ("crates/egl/tests/integers.c", "egl-integers.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -374,6 +375,12 @@ pub fn gles_reference() -> Result<()> {
         "flat selector",
         texels::flat_recorded,
     )?;
+    record_fixture(
+        &inputs.join("egl-integers.c"),
+        &dir.join("integers-record"),
+        "integer texel",
+        texels::integer_recorded,
+    )?;
     for fixture in [
         "compute",
         "indirect",
@@ -381,6 +388,7 @@ pub fn gles_reference() -> Result<()> {
         "uniforms",
         "texels",
         "flat",
+        "integers",
         "sampler",
         "blocks",
         "msaa",
@@ -415,7 +423,7 @@ pub fn gles_reference() -> Result<()> {
         }
         run(cc.arg("-o").arg(&app))?;
         run_gles_reference(fixture, &app, &inputs, false)?;
-        if matches!(fixture, "uniforms" | "texels" | "flat") {
+        if matches!(fixture, "uniforms" | "texels" | "flat" | "integers") {
             // Mesa's 3.1 compatibility override is process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
         }
@@ -534,7 +542,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
         .env("EGL_PLATFORM", "surfaceless")
         .env(
             "LP_NUM_THREADS",
-            if matches!(fixture, "uniforms" | "texels" | "flat") {
+            if matches!(fixture, "uniforms" | "texels" | "flat" | "integers") {
                 "1"
             } else {
                 "2"
@@ -551,7 +559,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
     }
     if matches!(
         fixture,
-        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat"
+        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat" | "integers"
     ) {
         for bits in ["128", "256"] {
             command.env("LP_NATIVE_VECTOR_WIDTH", bits);
@@ -571,6 +579,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
                 "uniforms" => verify_uniforms(&log, bits, compat)?,
                 "texels" => texels::reference(&log, bits, compat)?,
                 "flat" => texels::flat_reference(&log, bits, compat)?,
+                "integers" => texels::integer_reference(&log, bits, compat)?,
                 _ => unreachable!(),
             }
         }

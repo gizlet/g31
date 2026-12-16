@@ -5,6 +5,7 @@ use super::{Context, Result, ensure, renderer};
 enum Selector {
     Texture,
     Flat,
+    Integer,
 }
 
 pub(super) fn recorded(log: &str) -> Result<()> {
@@ -21,6 +22,14 @@ pub(super) fn flat_recorded(log: &str) -> Result<()> {
 
 pub(super) fn flat_reference(log: &str, bits: &str, compat: bool) -> Result<()> {
     verify(log, Some(bits), compat, Selector::Flat)
+}
+
+pub(super) fn integer_recorded(log: &str) -> Result<()> {
+    verify(log, None, false, Selector::Integer)
+}
+
+pub(super) fn integer_reference(log: &str, bits: &str, compat: bool) -> Result<()> {
+    verify(log, Some(bits), compat, Selector::Integer)
 }
 
 fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Result<()> {
@@ -42,6 +51,19 @@ fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Re
                 profile,
                 width,
             )?;
+        }
+        if let Selector::Integer = selector {
+            let (formats, draws) = if profile == "GLES" { (10, 20) } else { (9, 18) };
+            for ty in ["int", "uint"] {
+                let expected = format!(
+                    "{prefix}integers {profile} type={ty} formats={formats} draws={draws} coordinates=literal/ubo/flat bits=8/16/32 alpha=default {result}"
+                );
+                ensure!(
+                    lines.next() == Some(expected.as_str()),
+                    "missing or invalid {profile} {ty} buffer texels"
+                );
+            }
+            continue;
         }
         if let Selector::Flat = selector {
             let (convention, rejected) = if profile == "GL core" {
@@ -81,16 +103,14 @@ fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Re
         );
     }
     let name = match selector {
-        Selector::Texture => "texture",
-        Selector::Flat => "flat",
+        Selector::Texture => "texture selectors",
+        Selector::Flat => "flat selectors",
+        Selector::Integer => "integer texels",
     };
-    let end = format!(
-        "{prefix}{name} selectors verified profiles={}",
-        profiles.len()
-    );
+    let end = format!("{prefix}{name} verified profiles={}", profiles.len());
     ensure!(
         lines.next() == Some(end.as_str()) && lines.next().is_none(),
-        "missing or duplicated {name} selector results"
+        "missing or duplicated {name} results"
     );
     Ok(())
 }
@@ -227,5 +247,65 @@ G31 record flat selectors verified profiles=3";
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn integer_texels_require_each_signedness_width_and_coordinate_route() {
+        const MODERN: &str = "CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+integers GL core type=int formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integers GL core type=uint formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+integers GLES type=int formats=10 draws=20 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integers GLES type=uint formats=10 draws=20 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integer texels verified profiles=2";
+        const LEGACY: &str = "CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+integers GL compat type=int formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integers GL compat type=uint formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integer texels verified profiles=1";
+        let records = MODERN
+            .lines()
+            .chain(LEGACY.lines())
+            .filter(|line| line.starts_with("integers "))
+            .map(|line| {
+                format!(
+                    "G31 record {}\n",
+                    line.replace("pixels=256", "pending=1 pixels=not-read")
+                )
+            })
+            .collect::<String>()
+            + "G31 record integer texels verified profiles=3";
+        integer_recorded(&records).unwrap();
+        assert!(integer_recorded(&records.replace("not-read", "256")).is_err());
+        assert!(integer_recorded(&records.replace("pending=1", "pending=0")).is_err());
+        assert!(integer_recorded(&records.replace("formats=10", "formats=9")).is_err());
+        assert!(integer_recorded(&records.replace("GL compat", "GLES")).is_err());
+        assert!(flat_recorded(&records).is_err() && recorded(&records).is_err());
+        for (data, legacy) in [(MODERN, false), (LEGACY, true)] {
+            integer_reference(data, "128", legacy).unwrap();
+            integer_reference(&data.replace("128 bits", "256 bits"), "256", legacy).unwrap();
+            assert!(integer_reference(data, "128", !legacy).is_err());
+            assert!(integer_reference(data, "256", legacy).is_err());
+            assert!(integer_reference(&records, "128", legacy).is_err());
+            assert!(integer_reference(&format!("{data}\n{data}"), "128", legacy).is_err());
+            assert!(integer_recorded(data).is_err());
+            for (from, to) in [
+                ("type=uint", "type=int"),
+                ("formats=9", "formats=8"),
+                ("draws=18", "draws=9"),
+                ("literal/ubo/flat", "literal/flat"),
+                ("bits=8/16/32", "bits=8/16"),
+                ("alpha=default", "alpha=zero"),
+                ("verified profiles=", "profiles="),
+            ] {
+                assert!(
+                    integer_reference(&data.replacen(from, to, 1), "128", legacy).is_err(),
+                    "{from}"
+                );
+                assert!(
+                    integer_recorded(&records.replacen(from, to, 1)).is_err(),
+                    "{from}"
+                );
+            }
+        }
     }
 }

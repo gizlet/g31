@@ -183,7 +183,7 @@ ES range keeps its requested offset and size, so a draw must recheck the
 current storage even after a successful size query. G31 uses 64-byte
 range alignment and exposes at most 65,536 complete texels per view.
 
-The fragment shader can use one `samplerBuffer` and a single
+The fragment shader can use one buffer sampler and a single
 `texelFetch` with a signed literal or a signed integer from a uniform
 block. The sampler unit selects the view. Filtering and mip settings do
 not apply. Floating-point samplers support the following inputs.
@@ -193,6 +193,27 @@ not apply. Floating-point samplers support the following inputs.
 | GL 3.1 compatibility, GL 3.3 core and ES 3.2 | R, RG, RGBA | 8-bit normalized or 16-bit and 32-bit floating point |
 | Desktop GL | R, RG, RGBA | 16-bit normalized |
 | ES 3.2 | RGB | 32-bit floating point |
+
+The [integer path](../crates/compiler/src/glsl/graphics/buffer.rs)
+uses `isamplerBuffer` for signed data and `usamplerBuffer` for unsigned
+data. The desktop and ES profiles accept R, RG and RGBA with 8, 16
+or 32 bits per channel. ES also accepts RGB32I and RGB32UI. The GL
+binding, linked program and final job graph check the same class.
+The buffer target has its own binding on every texture unit. A
+mismatched sampler and view fail the draw before enqueue.
+
+LD_CVT extends narrow values to 32 bits. A missing color component
+reads as zero and missing alpha reads as integer one. The bounds mask
+can still replace all four components with zero. Integer-to-float
+conversion uses S32_TO_F32 or U32_TO_F32. An explicit constructor
+works in all three profiles. Desktop GLSL allows an implicit conversion
+to floating point on assignment. See [GLSL 1.40 §§4.1.10 and 5.8](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.1.40.pdf),
+[GLSL 3.30 §4.1.10](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.3.30.pdf#page=31)
+and [ESSL 3.20 §4.1](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=32).
+[The integer application](../crates/egl/tests/integers.c) exercises literal
+coordinates, indexed uniform blocks and a flat vertex attribute.
+The tests check both the declared sampler type and the retrieved
+values, including the high bit of a 32-bit component.
 
 The [recorder](../crates/core/src/gl/texture/buffer/capture.rs) freezes the
 complete visible slice. It can reuse a live CPU snapshot of the same
@@ -227,8 +248,7 @@ an extent must have no physical texture references. To compare CPU
 capture and residency with the full path, set
 `G31_GL_TEXEL_EXTENT=full` before linking. The program and its variants
 then retain the full view even though the instructions still issue
-no texel load. Integer
-samplers, vertex texture fetches, arbitrary index expressions and
+no texel load. Vertex texture fetches, arbitrary index expressions and
 combinations with other samplers still require separate work.
 
 ## Indexed instances and flat integer inputs
