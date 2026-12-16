@@ -1,14 +1,20 @@
 //! Exercise the command PFNs and real queue retirement on the host.
 //! Only static ABI fields are observable. No command BO is mapped.
 use super::*;
-use g31_abi::{GraphicsDraw, GraphicsIndirect, GraphicsSampling, IndirectDraw};
+mod count;
+use g31_abi::{
+    CountDraw, GraphicsCount, GraphicsDraw, GraphicsIndirect, GraphicsSampling, IndirectDraw,
+};
 
 pub(in crate::device::graphics::robust::tests) extern "C" fn table() -> *const Graphics {
-    static TABLE: OnceLock<GraphicsIndirect> = OnceLock::new();
-    ptr::from_ref(TABLE.get_or_init(|| GraphicsIndirect {
-        // SAFETY: the immutable fixture prefix contains only function pointers.
-        base: unsafe { ptr::read(super::table().cast::<GraphicsIndexed>()) },
-        submit_indirect: submit,
+    static TABLE: OnceLock<GraphicsCount> = OnceLock::new();
+    ptr::from_ref(TABLE.get_or_init(|| GraphicsCount {
+        submit_count,
+        base: GraphicsIndirect {
+            // SAFETY: the immutable fixture prefix contains only function pointers.
+            base: unsafe { ptr::read(super::table().cast::<GraphicsIndexed>()) },
+            submit_indirect: submit,
+        },
     }))
     .cast()
 }
@@ -18,6 +24,37 @@ unsafe extern "C" fn submit(
     draw: *const GraphicsDraw,
     command: *const IndirectDraw,
     sample: *const GraphicsSampling,
+) -> Token {
+    unsafe { capture(device, program, draw, command, sample, None) }
+}
+unsafe extern "C" fn submit_count(
+    device: Token,
+    program: Token,
+    draw: *const GraphicsDraw,
+    request: *const CountDraw,
+    sample: *const GraphicsSampling,
+) -> Token {
+    let Some(r) = (unsafe { request.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        capture(
+            device,
+            program,
+            draw,
+            &r.base,
+            sample,
+            Some((r.count_buffer.addr(), r.count_offset)),
+        )
+    }
+}
+unsafe fn capture(
+    device: Token,
+    program: Token,
+    draw: *const GraphicsDraw,
+    command: *const IndirectDraw,
+    sample: *const GraphicsSampling,
+    counter: Option<(usize, u64)>,
 ) -> Token {
     if program.is_null() || !sample.is_null() {
         return ptr::null_mut();
@@ -29,6 +66,7 @@ unsafe extern "C" fn submit(
         post(
             device,
             Call::Indirect {
+                counter,
                 argument: r.arguments.addr(),
                 at: r.argument_offset,
                 draw: r.draw_index,
@@ -59,7 +97,7 @@ fn app(multi: bool, first: bool, robust: bool) -> Client {
         Samples::TYPE_1,
         None,
         true,
-        Some([multi, first]),
+        Some([multi, first, false]),
     )
 }
 
@@ -171,6 +209,7 @@ fn single_record_gates_are_independent_and_no_input_words_are_needed() {
                         assert_eq!(
                             call,
                             Call::Indirect {
+                                counter: None,
                                 argument: token,
                                 at: 556,
                                 draw: 0,

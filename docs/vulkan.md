@@ -168,8 +168,19 @@ for its untextured triangle lists. The core negotiates
 report `multiDrawIndirect` and `drawIndirectFirstInstance`. The
 [feature contract](https://docs.vulkan.org/spec/latest/chapters/features.html#features-multiDrawIndirect)
 sets the count limit to one without multi-draw support. The diagnostic
-limit with support is 64 records. Count-buffer entry points are not
-exported by the ICD.
+limit with support is 64 records.
+
+With the 120-byte `G31_GRAPHICS_COUNT` table and an enabled
+`drawIndirectCount`, the core [array](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawIndirectCount.html)
+and [indexed count](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawIndexedIndirectCount.html)
+commands retain a second four-byte span. Recording checks the complete
+`maxDrawCount` argument extent and stride, then bounds the schedule by
+the diagnostic limit. Each GPU invocation compares the count with the
+original ordinal before its first command load. Disabled slots redirect
+that load to an immutable zero record inside the private job. The count
+may lie in argument padding or in a separate allocation. Independent
+[decoder tests](../crates/bifrost/tests/draw_indirect/count.rs) inspect
+all addresses, including redirected index and vertex reads.
 
 The [recorder](../crates/vulkan/src/device/graphics/indirect.rs) retains
 the argument BO, its 16- or 20-byte span, the source bindings and the
@@ -207,9 +218,15 @@ sizes again before each kernel submission.
 The [shared-secondary test](../crates/vulkan/src/device/tests/draw/direct/jm.rs)
 records two dependent compute producers, a device event and an indirect
 draw per primary. Two primaries reuse a simultaneous-use secondary on one
-queue. The two active slots alternate over three submissions. The loader
-records 78 simulated fences. A separate Lavapipe run checks 768 pixels
-per vector width. The [multi-draw reference](../crates/vulkan/src/device/tests/draw/direct/indexed/indirect.rs)
+queue. The active slot alternates over three paired submissions. In the
+counted variant a zero count leaves a fully visible decoy command in the
+argument buffer. Executing it would overwrite the clear. Each variant
+runs 78 simulated loader fences and checks 768 Lavapipe pixels per vector
+width. A [test observer](../crates/vulkan/src/queue/sealed.rs) hashes the
+G31 secondary at recording and checks it after each pair. The digest
+includes local object identities, push bytes, ranges and event scopes.
+Only equality within that recording is meaningful. It excludes GPU data,
+live descriptor contents and queue state. The [multi-draw reference](../crates/vulkan/src/device/tests/draw/direct/indexed/indirect.rs)
 additionally compares fixed and GPU-counted calls on Lavapipe.
 These references leave actual NULL-job behavior, coherency and board
 results open.

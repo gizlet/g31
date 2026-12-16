@@ -172,36 +172,36 @@ unsafe extern "C" fn resolve_region4(
 }
 
 pub(super) extern "C" fn table() -> *const Graphics {
-    static GRAPHICS: OnceLock<g31_abi::GraphicsIndirect> = OnceLock::new();
+    static GRAPHICS: OnceLock<g31_abi::GraphicsCount> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
-        g31_abi::resolve(
-            g31_core::g31_get_api_v1,
-            g31_abi::GRAPHICS_INDIRECT_FEATURES,
-        )
-        .and_then(|root| root.graphics_indirect())
+        g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_COUNT_FEATURES)
+            .and_then(|root| root.graphics_count())
     }) else {
         return ptr::null();
     };
-    let api = &api.base.base;
-    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsIndirect {
-        submit_indirect: indirect::submit,
-        base: g31_abi::GraphicsIndexed {
-            gather: direct::indexed::gather,
-            base: g31_abi::GraphicsParameters {
-                compile_draw: direct::compile,
-                submit_draw: direct::submit,
-                base: Graphics {
-                    compile: api.base.compile,
-                    destroy: direct::destroy,
-                    submit,
-                    submit4,
-                    resolve4,
-                    resolve_region4,
-                    sampled_binding: api.base.sampled_binding,
-                    submit_sampled: sampled::submit,
-                    blit_sampled: sampled::blit,
-                    gpu_revision: crate::device::graphics::fixture_gpu_revision,
+    let api = &api.base.base.base;
+    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsCount {
+        submit_count: indirect::submit_count,
+        base: g31_abi::GraphicsIndirect {
+            submit_indirect: indirect::submit,
+            base: g31_abi::GraphicsIndexed {
+                gather: direct::indexed::gather,
+                base: g31_abi::GraphicsParameters {
+                    compile_draw: direct::compile,
+                    submit_draw: direct::submit,
+                    base: Graphics {
+                        compile: api.base.compile,
+                        destroy: direct::destroy,
+                        submit,
+                        submit4,
+                        resolve4,
+                        resolve_region4,
+                        sampled_binding: api.base.sampled_binding,
+                        submit_sampled: sampled::submit,
+                        blit_sampled: sampled::blit,
+                        gpu_revision: crate::device::graphics::fixture_gpu_revision,
+                    },
                 },
             },
         },

@@ -24,8 +24,8 @@ fn expected(indexed: bool, active: bool) -> [u8; 4] {
 
 /// The loader fixture simulates the two producers and observes the
 /// terminal draw arguments. It does not synthesize a color image.
-pub(in crate::device::tests) fn capture(d: &ash::Device) {
-    unsafe { exercise(d, 1, 256, 0, None) }
+pub(in crate::device::tests) fn capture(d: &ash::Device, counted: bool) {
+    unsafe { exercise(d, 1, 256, 0, None, counted) }
 }
 unsafe fn exercise(
     d: &ash::Device,
@@ -33,6 +33,7 @@ unsafe fn exercise(
     alignment: u64,
     bits: u32,
     readback: Option<&str>,
+    counted: bool,
 ) {
     // SAFETY: a private pool owns all three recordings. Both slots must
     // signal their timeline values before any readback or host mutation.
@@ -87,7 +88,13 @@ unsafe fn exercise(
             )
             .unwrap()
         });
-        inputs.record(d, secondary, event);
+        // Only the G31 test build observes its own sealed command stream.
+        let watch = (readback.is_none() || readback == Some("hardware"))
+            .then(crate::queue::sealed::Watch::start);
+        inputs.record(d, secondary, event, counted);
+        if let Some(w) = &watch {
+            w.verify();
+        }
         for (slot, (&c, image)) in primary.iter().zip(&images).enumerate() {
             d.begin_command_buffer(c, &Default::default()).unwrap();
             if let Some(q) = queries {
@@ -110,16 +117,36 @@ unsafe fn exercise(
             d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipeline);
             d.cmd_bind_vertex_buffers(c, 0, &[inputs.vertices.buffer], &[inputs.vertices.offset]);
             let args = &inputs.draws.args;
-            if slot == 0 {
-                d.cmd_draw_indirect(c, args.buffer, args.offset, 1, 0);
-            } else {
+            if slot != 0 {
                 d.cmd_bind_index_buffer(
                     c,
                     inputs.indices.buffer,
                     inputs.indices.offset,
                     vk::IndexType::UINT16,
                 );
-                d.cmd_draw_indexed_indirect(c, args.buffer, args.offset, 1, 0);
+            }
+            let counter = &inputs.groups.args;
+            match (slot == 0, counted) {
+                (true, false) => d.cmd_draw_indirect(c, args.buffer, args.offset, 1, 0),
+                (false, false) => d.cmd_draw_indexed_indirect(c, args.buffer, args.offset, 1, 0),
+                (true, true) => d.cmd_draw_indirect_count(
+                    c,
+                    args.buffer,
+                    args.offset,
+                    counter.buffer,
+                    counter.offset,
+                    1,
+                    16,
+                ),
+                (false, true) => d.cmd_draw_indexed_indirect_count(
+                    c,
+                    args.buffer,
+                    args.offset,
+                    counter.buffer,
+                    counter.offset,
+                    1,
+                    20,
+                ),
             }
             finish(d, c, image, true);
             let out = [vk::MemoryBarrier2::default()
@@ -190,7 +217,10 @@ unsafe fn exercise(
                     assert!(two[1][0].wrapping_sub(two[0][0]) & mask <= mask / 2);
                 }
             }
-            inputs.inspect(swap);
+            if let Some(w) = &watch {
+                w.verify();
+            }
+            inputs.inspect(swap, counted);
             if readback.is_none() {
                 continue;
             }
@@ -200,6 +230,11 @@ unsafe fn exercise(
                     assert_eq!(*actual, color, "frame {frame} slot {i} pixel {pixel}");
                 }
             }
+        }
+        if watch.is_some() {
+            eprintln!(
+                "G31 shared secondary counted={counted} SHA-256 stable across 3 paired submissions"
+            );
         }
         d.destroy_fence(fence, None);
         d.destroy_semaphore(progress, None);
@@ -215,7 +250,7 @@ unsafe fn exercise(
         }
         if let Some(label) = readback {
             eprintln!(
-                "{label} shared secondary timestamp_bits={bits} primaries=2 executions=6 pixels=768 GPU dispatch and draw records, device event and timeline verified"
+                "{label} shared secondary counted={counted} timestamp_bits={bits} primaries=2 executions=6 pixels=768 GPU dispatch and draw records, device event and timeline verified"
             );
         }
     }
@@ -230,7 +265,9 @@ fn run(
     let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.0])];
     let mut draw =
         vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
-    let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+    let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
+        .timeline_semaphore(true)
+        .draw_indirect_count(true);
     let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true);
@@ -245,7 +282,9 @@ fn run(
     );
     // SAFETY: open supplies a matching device and the run owns it until teardown.
     unsafe {
-        exercise(&d, coherent, alignment, bits, Some(label));
+        for counted in [false, true] {
+            exercise(&d, coherent, alignment, bits, Some(label), counted);
+        }
         d.destroy_device(None);
     }
 }
@@ -325,6 +364,10 @@ impl<'a> Inputs<'a> {
             let at = (n + 2) * 3 + 1;
             data.as_flattened_mut()[at..at + 2].copy_from_slice(&[x.to_bits(), y.to_bits()]);
         }
+        // If an implementation ignores a zero counter, the stale record
+        // [3,3,3,3,3] still yields a visible, full-screen triangle. Its
+        // array indices are 3,4,5 and its indexed vertices are 5,6,7.
+        data.as_flattened_mut().copy_within(6..15, 15);
         vertices.initialize(&data);
         indices.initialize(&[[0xffff_ffff, 0x0002_0001, 0x0004_0003, 0xffff_ffff]]);
         Self {
@@ -349,21 +392,28 @@ impl<'a> Inputs<'a> {
         self.draws.args.initialize(&[[GUARD; 4]; 2]);
     }
 
-    fn inspect(&self, swap: bool) {
-        // The second slot retired last. An empty execution leaves both
-        // zero-filled arguments intact, including the inactive instance.
+    fn inspect(&self, swap: bool, counted: bool) {
+        // The empty second dispatch preserves either the zero record or
+        // the fully valid decoy. Only its separate counter suppresses it.
         self.trigger.verify(&[[u32::from(swap), 1, 1, GUARD]]);
         self.groups.args.inspect(|w| {
             assert_eq!(&w[..7], &[u32::from(swap); 7]);
             assert_eq!(w[7], GUARD);
         });
         self.draws.args.inspect(|w| {
-            assert_eq!(&w[..7], if swap { &ACTIVE } else { &[0; 7] });
+            let stale = if counted { [3; 7] } else { [0; 7] };
+            assert_eq!(&w[..7], if swap { &ACTIVE } else { &stale });
             assert_eq!(w[7], GUARD);
         });
     }
 
-    unsafe fn record(&self, d: &ash::Device, c: vk::CommandBuffer, event: vk::Event) {
+    unsafe fn record(
+        &self,
+        d: &ash::Device,
+        c: vk::CommandBuffer,
+        event: vk::Event,
+        counted: bool,
+    ) {
         // SAFETY: both primaries retain this secondary and all its inputs.
         unsafe {
             let inheritance = vk::CommandBufferInheritanceInfo::default();
@@ -374,8 +424,11 @@ impl<'a> Inputs<'a> {
                     .inheritance_info(&inheritance),
             )
             .unwrap();
-            for storage in [&self.groups.args, &self.draws.args] {
-                d.cmd_fill_buffer(c, storage.buffer, storage.offset, 28, 0);
+            for (storage, value) in [
+                (&self.groups.args, 0),
+                (&self.draws.args, if counted { 3 } else { 0 }),
+            ] {
+                d.cmd_fill_buffer(c, storage.buffer, storage.offset, 28, value);
             }
             let reset = [vk::MemoryBarrier2::default()
                 .src_stage_mask(Stage::ALL_TRANSFER)

@@ -7,7 +7,7 @@ use g31_abi::IndirectDispatch;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
     Copy(usize, u64, usize, [u32; 3]),
-    Fill(usize),
+    Fill(usize, u32),
     Dispatch {
         program: usize,
         args: usize,
@@ -58,7 +58,14 @@ pub(super) fn poll(fence: Token, done: bool) -> Option<i32> {
     Some(i32::from(done))
 }
 
-pub(super) unsafe fn transfer(src: Token, at: u64, dst: Token, offset: u64, len: u64) -> Token {
+pub(super) unsafe fn transfer(
+    src: Token,
+    at: u64,
+    dst: Token,
+    offset: u64,
+    len: u64,
+    pattern: u32,
+) -> Token {
     if src == dst {
         return ptr::null_mut();
     }
@@ -67,8 +74,10 @@ pub(super) unsafe fn transfer(src: Token, at: u64, dst: Token, offset: u64, len:
     let output = unsafe { &mut *dst.cast::<Vec<u8>>() };
     let out = &mut output[offset as usize..][..len as usize];
     if src.is_null() && len == 28 && offset == 512 {
-        out.fill(0);
-        issue(Step::Fill(dst.addr()))
+        for word in out.as_chunks_mut::<4>().0 {
+            *word = pattern.to_le_bytes();
+        }
+        issue(Step::Fill(dst.addr(), pattern))
     } else if !src.is_null() && len == 12 && offset == 272 {
         let input = unsafe { &*src.cast::<Vec<u8>>() };
         out.copy_from_slice(&input[at as usize..][..12]);
@@ -125,15 +134,20 @@ pub(super) fn draw() -> Token {
 }
 
 pub(super) fn exercise(d: &ash::Device) {
+    for counted in [false, true] {
+        replay(d, counted);
+    }
+}
+fn replay(d: &ash::Device, counted: bool) {
     *TRACE.lock().unwrap() = Some(Trace::default());
-    crate::device::tests::draw::direct::jm::capture(d);
+    crate::device::tests::draw::direct::jm::capture(d, counted);
     let trace = TRACE.lock().unwrap().take().unwrap();
     assert!(trace.pending.is_none());
     assert_eq!(trace.steps.len(), 6 * 13);
     let [
         Step::Copy(seed, _, trigger, _),
-        Step::Fill(groups),
-        Step::Fill(draws),
+        Step::Fill(groups, 0),
+        Step::Fill(draws, _),
         Step::Dispatch { program: p, .. },
         Step::Dispatch { program: q, .. },
         ..,
@@ -157,8 +171,8 @@ pub(super) fn exercise(d: &ash::Device) {
             chunk[..5],
             [
                 Step::Copy(seed, at, trigger, [n, 1, 1]),
-                Step::Fill(groups),
-                Step::Fill(draws),
+                Step::Fill(groups, 0),
+                Step::Fill(draws, if counted { 3 } else { 0 }),
                 Step::Dispatch {
                     program: p,
                     args: trigger,
@@ -179,8 +193,8 @@ pub(super) fn exercise(d: &ash::Device) {
         );
         assert_eq!(chunk[5..], [Step::Draw; 8]);
     }
-    graphics::indirect::verify_shared(buffers);
+    graphics::indirect::verify_shared(buffers, counted);
     eprintln!(
-        "loader shared secondary executions=6 copies=6 fills=12 dispatches=12 slices=48 argument replay verified"
+        "loader shared secondary counted={counted} executions=6 copies=6 fills=12 dispatches=12 slices=48 argument replay verified"
     );
 }

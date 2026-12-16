@@ -38,6 +38,7 @@ fn full_prefix_and_one_boundary_triangle_match_whole_attribute_reads() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     Indirect {
+        counter: Option<(usize, u64)>,
         argument: usize,
         at: u64,
         draw: u32,
@@ -191,7 +192,7 @@ extern "C" fn graphics_table() -> *const Graphics {
     })
 }
 
-fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 2]>) -> ash::Device {
+fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> ash::Device {
     static TABLE: OnceLock<Api> = OnceLock::new();
     static INDEXED: OnceLock<Api> = OnceLock::new();
     static INDIRECT: OnceLock<Api> = OnceLock::new();
@@ -217,13 +218,17 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 2]>) -> 
         header: if indirect.is_some() {
             original().header
         } else if indexed {
-            g31_abi::Header::new(original().header.features & !g31_abi::GRAPHICS_INDIRECT)
+            g31_abi::Header::new(
+                original().header.features
+                    & !(g31_abi::GRAPHICS_INDIRECT | g31_abi::GRAPHICS_COUNT),
+            )
         } else {
             g31_abi::Header::new(
                 original().header.features
                     & !(g31_abi::GRAPHICS_PARAMETERS
                         | g31_abi::GRAPHICS_INDEXED
-                        | g31_abi::GRAPHICS_INDIRECT),
+                        | g31_abi::GRAPHICS_INDIRECT
+                        | g31_abi::GRAPHICS_COUNT),
             )
         },
         fence_status: poll,
@@ -240,7 +245,8 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 2]>) -> 
         let mut logical = Logical::new(queue, &*(api.compute)(), false, false);
         logical.robust = enabled;
         logical.dynamic_rendering = true;
-        if let Some([multi, first]) = indirect {
+        if let Some([multi, first, count]) = indirect {
+            logical.draw_indirect_count = count;
             logical.multi_draw_indirect = multi;
             logical.draw_indirect_first_instance = first;
         }
@@ -389,7 +395,7 @@ impl Client {
         samples: Samples,
         alias: Option<u64>,
         indexed: bool,
-        indirect: Option<[bool; 2]>,
+        indirect: Option<[bool; 3]>,
     ) -> Self {
         let log = Log::default();
         let d = host(log.clone(), enabled, indexed, indirect);

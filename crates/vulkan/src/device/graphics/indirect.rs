@@ -55,6 +55,7 @@ impl Region<Arc<memory::Allocation>> {
 
 pub(super) struct Batch<M> {
     arguments: Region<M>,
+    counter: Option<Region<M>>,
     indices: Option<Region<M>>,
     width: u32,
     pub(super) vertex_bytes: u64,
@@ -79,6 +80,11 @@ impl Batch<Weak<memory::Backing>> {
             .transpose()?;
         Ok(Box::new(Batch {
             arguments,
+            counter: self
+                .counter
+                .as_ref()
+                .map(|c| c.resolve(target, level))
+                .transpose()?,
             indices,
             width: self.width,
             vertex_bytes: self.vertex_bytes,
@@ -100,7 +106,13 @@ impl Batch<Arc<memory::Allocation>> {
                     .as_ref()
                     .is_some_and(|owner| Arc::ptr_eq(owner, render))
         };
-        same(&self.arguments) && self.indices.as_ref().is_none_or(same)
+        same(&self.arguments)
+            && self.counter.as_ref().is_none_or(same)
+            && self.indices.as_ref().is_none_or(same)
+    }
+
+    pub(super) fn counter(&self) -> Option<(g31_abi::Handle, u64)> {
+        self.counter.as_ref().map(|c| (c.buffer.bo, c.bytes.start))
     }
 
     pub(super) fn command(&self, p: &Pipeline) -> IndirectDraw {
@@ -132,10 +144,11 @@ impl Batch<Arc<memory::Allocation>> {
 }
 
 impl Invocation {
-    pub(crate) fn indirect_access(&self) -> Option<(Access, Option<Access>)> {
+    pub(crate) fn indirect_access(&self) -> Option<(Access, Option<Access>, Option<Access>)> {
         let batch = self.vertices.as_ref()?.indirect.as_ref()?;
         Some((
             batch.arguments.access(Stage::Indirect),
+            batch.counter.as_ref().map(|r| r.access(Stage::Indirect)),
             batch.indices.as_ref().map(|r| r.access(Stage::Vertex)),
         ))
     }
@@ -152,15 +165,22 @@ pub(super) fn range(
     record: u64,
     multi: bool,
 ) -> Result {
-    if draws > INDIRECT_DRAWS || (draws > 1 && !multi) || !start.is_multiple_of(4) {
+    if draws > INDIRECT_DRAWS || (draws > 1 && !multi) {
+        return Err(INVALID);
+    }
+    span(bytes, start, draws, stride, record, false)
+}
+
+fn span(bytes: u64, start: u64, draws: u32, stride: u32, record: u64, counted: bool) -> Result {
+    let stride = u64::from(stride);
+    // Count commands require a valid stride even with zero or one slots.
+    if !start.is_multiple_of(4)
+        || (counted || draws > 1) && (!stride.is_multiple_of(4) || stride < record)
+    {
         return Err(INVALID);
     }
     if draws == 0 {
         return Ok(());
-    }
-    let stride = u64::from(stride);
-    if draws > 1 && (!stride.is_multiple_of(4) || stride < record) {
-        return Err(INVALID);
     }
     let end = start
         .checked_add(u64::from(draws - 1) * stride)
@@ -178,19 +198,42 @@ pub(super) unsafe extern "system" fn record<const INDEXED: bool>(
     count: u32,
     stride: u32,
 ) {
+    unsafe { schedule::<INDEXED>(cmd, buffer, offset, None, count, stride) }
+}
+
+pub(super) unsafe extern "system" fn counted<const INDEXED: bool>(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    counter: vk::Buffer,
+    at: u64,
+    max: u32,
+    stride: u32,
+) {
+    unsafe { schedule::<INDEXED>(cmd, buffer, offset, Some((counter, at)), max, stride) }
+}
+
+unsafe fn schedule<const INDEXED: bool>(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    counter: Option<(vk::Buffer, u64)>,
+    count: u32,
+    stride: u32,
+) {
     // SAFETY: command recording borrows handles only for this call. The
     // sealed stream owns weak generations. No client pointer escapes.
     unsafe {
         command::record_graphics(cmd, |stream, state, scope| {
             let d = cmd.get()?.device;
             let logical = d.get()?;
-            if !logical
-                .queue
-                .backend
-                .render
-                .as_ref()
-                .is_some_and(|r| r.api.graphics_indirect().is_some())
-            {
+            if !logical.queue.backend.render.as_ref().is_some_and(|r| {
+                if counter.is_some() {
+                    logical.draw_indirect_count && r.api.graphics_count().is_some()
+                } else {
+                    r.api.graphics_indirect().is_some()
+                }
+            }) {
                 return Err(UNSUPPORTED);
             }
             let scope = scope.ok_or(INVALID)?;
@@ -219,14 +262,34 @@ pub(super) unsafe extern "system" fn record<const INDEXED: bool>(
             };
             let source = buffer.get()?;
             let backing = source.backing(d, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
-            range(
-                source.size,
-                offset,
-                count,
-                stride,
-                record,
-                logical.multi_draw_indirect,
-            )?;
+            let (counter, count) = if let Some((buffer, at)) = counter {
+                let word = buffer.get()?;
+                let memory = word.backing(d, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+                if !at.is_multiple_of(4) || at.checked_add(4).is_none_or(|end| end > word.size) {
+                    return Err(INVALID);
+                }
+                // maxDrawCount bounds the entire argument range. Only the
+                // device-read count is limited by maxDrawIndirectCount.
+                span(source.size, offset, count, stride, record, true)?;
+                let start = memory.offset.checked_add(at).ok_or(INVALID)?;
+                (
+                    Some(Region {
+                        buffer: Arc::downgrade(memory),
+                        bytes: start..start.checked_add(4).ok_or(INVALID)?,
+                    }),
+                    count.min(INDIRECT_DRAWS),
+                )
+            } else {
+                range(
+                    source.size,
+                    offset,
+                    count,
+                    stride,
+                    record,
+                    logical.multi_draw_indirect,
+                )?;
+                (None, count)
+            };
             if count == 0 || p.mask == 0 {
                 return Ok(());
             }
@@ -248,6 +311,7 @@ pub(super) unsafe extern "system" fn record<const INDEXED: bool>(
                         let first_lane = n * limit;
                         let batch = Batch {
                             arguments: arguments.clone(),
+                            counter: counter.clone(),
                             indices: indices.clone(),
                             width,
                             vertex_bytes: vertex.end - vertex.offset,

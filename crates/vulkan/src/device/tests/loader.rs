@@ -411,7 +411,7 @@ fn loader_vk04_submit() {
         );
         assert_eq!(features.features.texture_compression_astc_ldr, 1);
         assert_eq!(features.features.texture_compression_bc, 0);
-        assert_eq!(f12.draw_indirect_count, 0);
+        assert_eq!(f12.draw_indirect_count, 1);
         assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
         let mut single = vk::PhysicalDeviceImagelessFramebufferFeatures::default();
@@ -991,8 +991,9 @@ fn loader_vk04_submit() {
             let mut flags = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
                 .dynamic_rendering(true);
-            let mut timeline =
-                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut timeline = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .draw_indirect_count(enabled == Some(false));
             let base = vk::PhysicalDeviceFeatures::default()
                 .draw_indirect_first_instance(enabled == Some(false))
                 .robust_buffer_access(enabled == Some(true));

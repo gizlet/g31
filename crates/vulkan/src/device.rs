@@ -235,6 +235,7 @@ struct Logical {
     dynamic_rendering: bool,
     imageless: bool,
     draw_parameters: bool,
+    draw_indirect_count: bool,
     multi_draw_indirect: bool,
     draw_indirect_first_instance: bool,
     zero_workgroup: bool,
@@ -350,6 +351,7 @@ impl Logical {
             dynamic_rendering: false,
             imageless: false,
             draw_parameters: false,
+            draw_indirect_count: false,
             multi_draw_indirect: false,
             draw_indirect_first_instance: false,
             zero_workgroup: false,
@@ -418,6 +420,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
+        if enabled.draw_indirect_count && !physical.indirect_count() {
+            return Err(UNSUPPORTED);
+        }
         if (enabled.multi_draw_indirect || enabled.draw_indirect_first_instance)
             && !physical.indirect_draw()
         {
@@ -489,6 +494,7 @@ pub(super) unsafe extern "system" fn open(
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;
         logical.draw_parameters = enabled.draw_parameters;
+        logical.draw_indirect_count = enabled.draw_indirect_count;
         logical.multi_draw_indirect = enabled.multi_draw_indirect;
         logical.draw_indirect_first_instance = enabled.draw_indirect_first_instance;
         logical.zero_workgroup = enabled.zero_workgroup;

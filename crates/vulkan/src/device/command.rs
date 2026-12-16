@@ -210,7 +210,12 @@ unsafe extern "system" fn end(cmd: vk::CommandBuffer) -> vk::Result {
             cmd.stream.invalidate_recording();
             return Err(e);
         }
-        cmd.stream.end().map_err(error)
+        cmd.stream.end().map_err(error)?;
+        #[cfg(all(test, target_os = "linux"))]
+        if !cmd.stream.primary() {
+            crate::queue::sealed::observe(&cmd.stream);
+        }
+        Ok(())
     })
 }
 

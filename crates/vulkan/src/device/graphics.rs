@@ -597,9 +597,19 @@ impl Invocation {
             if let Some(v) = self.vertices.as_ref()
                 && let Some(batch) = v.indirect.as_ref()
             {
-                let ops = device.api.graphics_indirect().ok_or(Error::DeviceLost)?;
                 let cmd = batch.command(&v.pipeline);
-                (ops.submit_indirect)(device.device, program, &info, &cmd, ptr::null())
+                if let Some((count_buffer, count_offset)) = batch.counter() {
+                    let ops = device.api.graphics_count().ok_or(Error::DeviceLost)?;
+                    let request = g31_abi::CountDraw {
+                        base: cmd,
+                        count_buffer,
+                        count_offset,
+                    };
+                    (ops.submit_count)(device.device, program, &info, &request, ptr::null())
+                } else {
+                    let ops = device.api.graphics_indirect().ok_or(Error::DeviceLost)?;
+                    (ops.submit_indirect)(device.device, program, &info, &cmd, ptr::null())
+                }
             } else if let Some(values) = self.vertices.as_ref().and_then(|v| v.parameters.as_ref())
             {
                 let draw_ops = device.api.graphics_parameters().ok_or(Error::DeviceLost)?;
@@ -783,6 +793,13 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetViewport" => entry!(set_viewport, vk::PFN_vkCmdSetViewport),
         b"vkCmdSetScissor" => entry!(set_scissor, vk::PFN_vkCmdSetScissor),
         b"vkCmdDraw" => entry!(draw::draw, vk::PFN_vkCmdDraw),
+        b"vkCmdDrawIndirectCount" => {
+            entry!(indirect::counted::<false>, vk::PFN_vkCmdDrawIndirectCount)
+        }
+        b"vkCmdDrawIndexedIndirectCount" => entry!(
+            indirect::counted::<true>,
+            vk::PFN_vkCmdDrawIndexedIndirectCount
+        ),
         b"vkCmdDrawIndirect" => entry!(indirect::record::<false>, vk::PFN_vkCmdDrawIndirect),
         b"vkCmdDrawIndexedIndirect" => {
             entry!(indirect::record::<true>, vk::PFN_vkCmdDrawIndexedIndirect)

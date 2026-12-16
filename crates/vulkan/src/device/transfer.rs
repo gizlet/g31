@@ -27,6 +27,18 @@ pub(crate) type Recorded = Transfer<Weak<Backing>>;
 pub(crate) type Invocation = Transfer<Arc<Allocation>>;
 
 impl Recorded {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn seal(&self, h: &mut sha2::Sha256) -> Option<()> {
+        use sha2::Digest;
+        let Source::Pattern(word) = &self.source else {
+            return None;
+        };
+        h.update(word.to_le_bytes());
+        h.update(self.destination.as_ptr().addr().to_le_bytes());
+        h.update(self.offset.to_le_bytes());
+        h.update(self.bytes.to_le_bytes());
+        Some(())
+    }
     pub(crate) fn retained_bytes(&self) -> usize {
         match &self.source {
             Source::Update(data) => data.capacity() + size_of::<Vec<u8>>(),

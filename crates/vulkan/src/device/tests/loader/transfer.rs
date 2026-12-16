@@ -33,10 +33,13 @@ pub(super) unsafe extern "C" fn capture(
         return ptr::null_mut();
     }
     if jm::active() {
-        if !data.is_null() || pattern != 0 || !src.is_null() && !fits(src, start) {
+        if !data.is_null()
+            || !matches!(pattern, 0 | 3)
+            || !src.is_null() && (!fits(src, start) || pattern != 0)
+        {
             return ptr::null_mut();
         }
-        return unsafe { jm::transfer(src, start, dst, offset, bytes) };
+        return unsafe { jm::transfer(src, start, dst, offset, bytes, pattern) };
     }
     if let Some(fence) =
         unsafe { super::graphics::direct::capture(src, start, dst, offset, bytes, pattern, data) }

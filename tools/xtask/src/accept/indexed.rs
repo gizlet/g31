@@ -91,18 +91,25 @@ pub(super) fn shared_reference(log: &str, bits: &str) -> Result<()> {
     collect_reference(
         log,
         bits,
-        " shared secondary",
+        " shared secondary ",
         SHARED,
-        BTreeSet::from([String::new()]),
+        BTreeSet::from(["counted=false".to_owned(), "counted=true".to_owned()]),
     )
 }
 
 fn loader_cases() -> BTreeSet<String> {
-    let mut required=BTreeSet::from([
-        "loader indirect draw feature gates, zero ranges and empty command clear verified".into(),
-        "loader shared secondary executions=6 copies=6 fills=12 dispatches=12 slices=48 argument replay verified".into(),
+    let mut required = BTreeSet::from([
+        "loader indirect draw feature gates, zero ranges and empty command clear verified"
+            .to_owned(),
     ]);
+    for counted in [false, true] {
+        required.insert(format!("loader shared secondary counted={counted} executions=6 copies=6 fills=12 dispatches=12 slices=48 argument replay verified"));
+        required.insert(format!(
+            "G31 shared secondary counted={counted} SHA-256 stable across 3 paired submissions"
+        ));
+    }
     for width in [0, 2, 4] {
+        required.insert(format!("loader indirect count width={width} records=12 slices=96 separate and shared counter replay verified"));
         for samples in [1, 4] {
             let indexed = width != 0;
             required.insert(format!("loader indirect draw indexed={indexed} width={width} samples={samples} records=12 slices=96 zero and replay verified"));
@@ -114,7 +121,10 @@ fn loader_cases() -> BTreeSet<String> {
 pub(super) fn indirect_loader(log: &str) -> Result<()> {
     let mut required = loader_cases();
     for line in log.lines().filter(|line| {
-        line.starts_with("loader indirect draw ") || line.starts_with("loader shared secondary ")
+        line.starts_with("loader indirect draw ")
+            || line.starts_with("loader indirect count ")
+            || line.starts_with("loader shared secondary ")
+            || line.starts_with("G31 shared secondary ")
     }) {
         ensure!(
             required.remove(line),
@@ -131,7 +141,7 @@ pub(super) fn indirect_loader(log: &str) -> Result<()> {
 #[test]
 fn indirect_loader_requires_all_index_forms_and_both_shared_slots() {
     let log = loader_cases().into_iter().collect::<Vec<_>>().join("\n");
-    assert_eq!(log.lines().count(), 8);
+    assert_eq!(log.lines().count(), 14);
     indirect_loader(&log).unwrap();
     for field in [
         "samples=1",
@@ -143,14 +153,16 @@ fn indirect_loader_requires_all_index_forms_and_both_shared_slots() {
         "fills=12",
         "dispatches=12",
         "zero ranges",
+        "shared counter",
         "slices=48",
+        "SHA-256",
+        "counted=true",
     ] {
         assert!(indirect_loader(&log.replacen(field, "", 1)).is_err());
     }
     assert!(indirect_loader(&format!("{log}\n{log}")).is_err());
-    let record = format!(
-        "software llvmpipe (LLVM, 128 bits), shared secondary timestamp_bits=36 {SHARED}\n"
-    );
+    let record=[false,true].into_iter().map(|c|format!("software llvmpipe (LLVM, 128 bits), shared secondary counted={c} timestamp_bits=36 {SHARED}\n")).collect::<String>();
+    assert!(shared_reference(record.lines().next().unwrap(), "128").is_err());
     shared_reference(&record, "128").unwrap();
     assert!(shared_reference(&record, "256").is_err());
     assert!(shared_reference(&record.repeat(2), "128").is_err());

@@ -120,6 +120,44 @@ pub(crate) struct Recorded {
 }
 
 impl Recorded {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn seal(&self, h: &mut sha2::Sha256) -> Option<()> {
+        use sha2::Digest;
+        h.update(self.events.len().to_le_bytes());
+        for e in &self.events {
+            h.update(e.as_ptr().addr().to_le_bytes());
+        }
+        let deps: &[Dependency] = match &self.action {
+            Action::Reset => {
+                h.update([0]);
+                &[]
+            }
+            Action::Set(Signal::Modern(dep)) => {
+                h.update([1]);
+                std::slice::from_ref(dep.as_ref())
+            }
+            Action::ModernWait(deps) => {
+                h.update([2]);
+                deps
+            }
+            _ => return None,
+        };
+        h.update(deps.len().to_le_bytes());
+        for dep in deps {
+            h.update(dep.0.len().to_le_bytes());
+            for s in &dep.0 {
+                if s.buffer.is_some() {
+                    return None;
+                }
+                h.update(s.src.as_raw().to_le_bytes());
+                h.update(s.read.as_raw().to_le_bytes());
+                h.update(s.dst.as_raw().to_le_bytes());
+                h.update(s.write.as_raw().to_le_bytes());
+            }
+        }
+        Some(())
+    }
+
     fn resources(&self) -> impl Iterator<Item = &Weak<memory::Backing>> {
         let deps: &[Dependency] = match &self.action {
             Action::Set(Signal::Modern(dep)) => std::slice::from_ref(dep.as_ref()),

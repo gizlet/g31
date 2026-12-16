@@ -144,6 +144,25 @@ impl Kernel {
 }
 
 impl Recorded {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn seal(&self, h: &mut sha2::Sha256) -> Option<()> {
+        use sha2::Digest;
+        let (indirect, at) = self.indirect.as_ref()?;
+        h.update(indirect.as_ptr().addr().to_le_bytes());
+        h.update(at.to_le_bytes());
+        h.update(Arc::as_ptr(&self.kernel).addr().to_le_bytes());
+        h.update(self.groups_x.to_le_bytes());
+        h.update(self.push.len().to_le_bytes());
+        h.update(&self.push);
+        self.binding.seal(h)?;
+        h.update(self.inputs.len().to_le_bytes());
+        for (index, input) in &self.inputs {
+            h.update(index.to_le_bytes());
+            input.seal(h)?;
+        }
+        Some(())
+    }
+
     pub(crate) fn live(&self) -> bool {
         self.indirect
             .as_ref()

@@ -4,6 +4,8 @@
 
 mod layouts;
 mod render;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod sealed;
 #[cfg(test)]
 mod tests;
 use crate::device::{address, event, query, transfer};
@@ -491,9 +493,20 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if let Some(draw) = packet.resolve_for(false)? {
             let (vertices, target) = draw.accesses();
-            if let Some((args, index)) = draw.indirect_access() {
+            if let Some((args, counter, index)) = draw.indirect_access() {
                 if draw.sampled_access()?.is_some() {
                     return Err(Error::InvalidRange);
+                }
+                if let Some(c) = counter {
+                    return match (vertices, index) {
+                        (Some(v), Some(i)) => {
+                            data.push(Op::Graphics(packet), &[args, c, i, v, target])
+                        }
+                        (Some(v), None) | (None, Some(v)) => {
+                            data.push(Op::Graphics(packet), &[args, c, v, target])
+                        }
+                        (None, None) => data.push(Op::Graphics(packet), &[args, c, target]),
+                    };
                 }
                 return match (vertices, index) {
                     (Some(v), Some(i)) => data.push(Op::Graphics(packet), &[args, i, v, target]),

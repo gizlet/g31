@@ -108,7 +108,8 @@ fn callbacks(enabled: bool) -> &'static Api {
         let mut header = original.header;
         header.features &= !(g31_abi::GRAPHICS_PARAMETERS
             | g31_abi::GRAPHICS_INDEXED
-            | g31_abi::GRAPHICS_INDIRECT);
+            | g31_abi::GRAPHICS_INDIRECT
+            | g31_abi::GRAPHICS_COUNT);
         if !enabled {
             header.features &= !g31_abi::BUFFER_TRANSFER;
         }

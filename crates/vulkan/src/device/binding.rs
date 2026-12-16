@@ -92,6 +92,18 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn seal(&self, h: &mut sha2::Sha256) -> Option<()> {
+        use sha2::Digest;
+        h.update(Arc::as_ptr(self.set.as_ref()?).addr().to_le_bytes());
+        h.update(Arc::as_ptr(&self.layout).addr().to_le_bytes());
+        h.update(self.revision.to_le_bytes());
+        for n in self.deltas {
+            h.update(n.to_le_bytes());
+        }
+        Some(())
+    }
+
     pub(super) unsafe fn capture(
         handle: vk::DescriptorSet,
         pipeline: &Arc<PipelineLayout>,

@@ -30,6 +30,10 @@ impl Physical {
         (ok && info.reserved == 0 && info.frequency_hz != 0 && (36..=64).contains(&info.valid_bits))
             .then_some(info)
     }
+    pub(super) fn indirect_count(&self) -> bool {
+        // SAFETY: the live render object pins the full negotiated table.
+        unsafe { self.render.api.graphics_count().is_some() }
+    }
     pub(super) fn indirect_draw(&self) -> bool {
         // SAFETY: the live render object pins the negotiated table.
         unsafe { self.render.api.graphics_indirect().is_some() }
@@ -244,6 +248,7 @@ unsafe extern "system" fn features2(
             physical.is_some_and(Physical::graphics),
             physical.is_some_and(Physical::workgroup),
             physical.is_some_and(Physical::draw_parameters),
+            physical.is_some_and(Physical::indirect_count),
         )
     };
 }
