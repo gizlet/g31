@@ -103,9 +103,19 @@ static bool load_core(void)
 #define CHECK_GL() do { GLenum error = glGetError(); if (error != GL_NO_ERROR) { \
     fprintf(stderr, "line %d unexpected GL error 0x%x\n", __LINE__, error); return false; } } while (0)
 
-enum { CORE, ES, COMPAT };
+enum { CORE, ES, COMPAT, ES31 };
 enum { SIDE = 16 };
-static const char *const label[] = {"GL core", "GLES", "GL compat"};
+static const char *const label[] = {"GL core", "GLES", "GL compat", "GLES 3.1"};
+
+/* The last profile needs a separate process for Mesa's version override. */
+#ifdef PROBE_ES_ONLY
+static const unsigned profiles[] = {ES, ES31};
+#define ALT_MODE "es31-"
+#else
+static const unsigned profiles[] = {CORE, ES, COMPAT};
+#define ALT_MODE "compat-"
+#endif
+enum { PROFILE_COUNT = sizeof(profiles) / sizeof(profiles[0]) };
 
 static bool probe(unsigned profile, bool reference, unsigned scene);
 
@@ -129,9 +139,9 @@ static bool shader_source(GLuint p, GLenum stage, unsigned profile, GLsizei n, c
     return true;
 }
 
-static bool link_program(GLuint p, unsigned profile)
+static bool link_stages(GLuint p, unsigned profile, bool graphics)
 {
-    if (profile == COMPAT)
+    if (graphics && profile == COMPAT)
         glBindAttribLocation(p, 0, "position");
     glLinkProgram(p);
     GLint ok = GL_FALSE;
@@ -141,10 +151,15 @@ static bool link_program(GLuint p, unsigned profile)
         glGetProgramInfoLog(p, sizeof(why), NULL, why);
         fprintf(stderr, "%s link %s\n", label[profile], why);
     }
-    TEST(ok && glGetAttribLocation(p, "position") == 0);
+    TEST(ok && (!graphics || glGetAttribLocation(p, "position") == 0));
     glUseProgram(p);
     CHECK_GL();
     return true;
+}
+
+static inline bool link_program(GLuint p, unsigned profile)
+{
+    return link_stages(p, profile, true);
 }
 
 static bool integer(GLenum pname, GLint expected)
@@ -192,16 +207,21 @@ int main(int argc, char **argv)
 {
     if (argc != 2 || strcmp(argv[1], "--record") || !load_core())
         return 2;
-    const uint32_t clients[] = {0x30a2, 0x30a0, G31_DESKTOP_COMPAT};
-    for (unsigned i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i) {
+    const uint32_t clients[] = {0x30a2, 0x30a0, G31_DESKTOP_COMPAT, 0x30a0};
+    for (unsigned i = 0; i < PROFILE_COUNT; ++i) {
+        unsigned profile = profiles[i];
         for (unsigned scene = 0; scene < PROBE_SCENES; ++scene) {
-            if (!recorded(clients[i], i, scene)) {
-                fprintf(stderr, "Failed G31 %s " PROBE_NAME " recording\n", label[i]);
+            if (!recorded(clients[profile], profile, scene)) {
+                fprintf(stderr, "Failed G31 %s " PROBE_NAME " recording\n", label[profile]);
                 return 1;
             }
         }
     }
+#ifdef PROBE_ES_ONLY
+    puts("G31 record " PROBE_NAME " verified shaders=2");
+#else
     puts("G31 record " PROBE_NAME " verified profiles=3");
+#endif
     return 0;
 }
 #else
@@ -244,7 +264,7 @@ static int render_node(const char *path)
 
 static int run(EGLDisplay display, bool reference, unsigned profile)
 {
-    const bool es = profile == ES;
+    const bool es = profile == ES || profile == ES31;
     int result = 2;
     EGLenum api = es ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
     EGLContext ctx = EGL_NO_CONTEXT;
@@ -259,7 +279,8 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3,
         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE
     };
-    const EGLint gles[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    const EGLint gles[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION,
+                           profile == ES31 ? 1 : 2, EGL_NONE};
     const EGLint compat[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
     EGLConfig config = NULL;
     EGLint n = 0, client = 0, major = 0;
@@ -284,7 +305,7 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         goto done;
     }
     if (reference && (!integer(GL_MAJOR_VERSION, 3) ||
-                      !integer(GL_MINOR_VERSION, profile == CORE ? 3 : es ? 2 : 1)))
+                      !integer(GL_MINOR_VERSION, profile == CORE ? 3 : profile == ES ? 2 : 1)))
         goto done;
     if (reference && profile == CORE && !integer(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_CORE_PROFILE_BIT))
         goto done;
@@ -311,19 +332,22 @@ done:
 
 int main(int argc, char **argv)
 {
-    bool compat = argc > 1 && (!strcmp(argv[1], "--compat-reference") || !strcmp(argv[1], "--compat-board"));
-    bool reference = argc == 2 && !strcmp(argv[1], compat ? "--compat-reference" : "--reference");
-    bool board = argc == 3 && !strcmp(argv[1], compat ? "--compat-board" : "--board");
+    bool alternate = argc > 1 && (!strcmp(argv[1], "--" ALT_MODE "reference") ||
+                                  !strcmp(argv[1], "--" ALT_MODE "board"));
+    bool reference = argc == 2 && !strcmp(argv[1], alternate ? "--" ALT_MODE "reference" : "--reference");
+    bool board = argc == 3 && !strcmp(argv[1], alternate ? "--" ALT_MODE "board" : "--board");
     if (!reference && !board) {
-        fprintf(stderr, "Usage: %s (--[compat-]reference | --[compat-]board /dev/dri/renderDNNN)\n", argv[0]);
+        fprintf(stderr, "Usage: %s (--[" ALT_MODE "]reference | --[" ALT_MODE "]board /dev/dri/renderDNNN)\n", argv[0]);
         return 2;
     }
+    unsigned first = alternate ? PROFILE_COUNT - 1 : 0;
+    unsigned count = alternate ? 1 : PROFILE_COUNT - 1;
     int fd = -1, result = 2;
     struct gbm_device *gbm = NULL;
     EGLDisplay display = EGL_NO_DISPLAY;
     if (reference) {
-        if (!reference_env() || setenv("MESA_GL_VERSION_OVERRIDE", compat ? "3.1COMPAT" : "3.3", 1) ||
-            setenv("MESA_GLES_VERSION_OVERRIDE", "3.2", 1))
+        if (!reference_env() || setenv("MESA_GL_VERSION_OVERRIDE", profiles[first] == COMPAT ? "3.1COMPAT" : "3.3", 1) ||
+            setenv("MESA_GLES_VERSION_OVERRIDE", profiles[first] == ES31 ? "3.1" : "3.2", 1))
             return 2;
         display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
     } else {
@@ -351,9 +375,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Unexpected EGL vendor %s\n", vendor ? vendor : "(null)");
         goto done;
     }
-    result = run(display, reference, compat ? COMPAT : CORE);
-    if (!result && !compat)
-        result = run(display, reference, ES);
+    result = 0;
+    for (unsigned i = first; !result && i < first + count; ++i)
+        result = run(display, reference, profiles[i]);
 done:
     if (result == 2)
         fprintf(stderr, "Required EGL/GL provider unavailable (EGL 0x%04x)\n", eglGetError());
@@ -364,7 +388,7 @@ done:
     if (fd >= 0)
         close(fd);
     if (!result)
-        puts(compat ? PROBE_NAME " verified profiles=1" : PROBE_NAME " verified profiles=2");
+        printf(PROBE_NAME " verified profiles=%u\n", count);
     return result;
 }
 #endif

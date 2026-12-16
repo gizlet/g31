@@ -881,12 +881,12 @@ GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
 explicit location gaps. One std430 output block can select one of eight
 binding points. Its member holds a single 32-bit float or uint, or a
 trailing array of those scalars indexed by `gl_GlobalInvocationID.x`.
-The indexed path supports 1–64 invocations per group and up to 65,535
+The SSBO indexed path supports 1–64 invocations per group and up to 65,535
 groups along X. Y and Z must both be one for nonempty work. The scalar
-path writes one word. Arbitrary indexing, storage reads, shader images,
+path writes one word. Arbitrary SSBO indexing, storage reads,
 shared memory and shader-side barriers remain unsupported.
 
-Direct and indirect dispatch share range and mapping checks. Each job
+Direct and indirect SSBO dispatch share range and mapping checks. Each job
 owns its GPU output until completion. The [buffer store](../crates/core/src/gl/vertex/storage.rs)
 tracks written intervals across sharing, rebinding and deletion. A CPU
 read, indirect command or vertex read waits for earlier writes covering
@@ -922,6 +922,64 @@ four-byte minimum block and active compute references. It requires an
 explicit render node, the packaged vendor manifest and diagnostic mode.
 No board runs as part of the CPU check. A separate ABI test rejects a
 nonempty submission on a G31 context without a render file.
+
+### Compute image stores
+
+The [image compiler](../crates/compiler/src/glsl/image.rs) accepts GLSL
+ES 3.10 and 3.20 direct dispatches with one write-only, highp RGBA8
+image2D. A single store uses the invocation's XY coordinates. The four
+channels can use constant or uniform floats, global coordinates, vector
+swizzles, arithmetic and ES 3.20 fma. Unused scalar uniforms are omitted.
+The reflected image unit is fixed at link time. Its namespace is separate
+from the texture sampling unit and the SSBO binding point.
+
+There are eight [image units](../crates/core/src/gl/texture/image.rs).
+The current executable limits are one compute image uniform, one combined
+image uniform and zero fragment image uniforms. These are below the ES
+3.2 minimums. An image must select an accessible level of immutable 2D
+RGBA8 storage. A missing level or unbound destination discards the write.
+Unit queries preserve the full signed mip index. A name reserved by
+glGenTextures remains invalid until it identifies an object. An invalid
+access enum yields INVALID_ENUM. The reference driver can differ on
+these errors. See [ES 3.2 §§7.6, 7.11, 8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=235)
+and [ESSL 3.20 workgroup layout](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=76).
+
+The [v7 job](../crates/bifrost/src/image.rs) uses two-dimensional groups.
+A missing local axis defaults to one. The local product is at most 64,
+group counts along X and Y are at most 65,535 per axis, and Z is one.
+Any zero group count suppresses dispatch after limit validation.
+Nonempty jobs must fit the v7 invocation descriptor's 32 packed bits.
+Image dimensions are at most 4,096 per axis on this path. The shader
+converts the computed color to normalized RGBA8. Every invocation
+outside the target is redirected to its own private word. No extra
+allocation is needed for fully covered rectangular grids with no excess
+invocations. [Submission](../crates/linux/src/image.rs) validates the
+target stride, range, code and any edge allocation before the kernel
+receives the complete handle list. The texture and the edge allocation
+are charged in whole pages until retirement.
+
+Each dispatch owns a fresh plane. A partial write first initializes
+the untouched texels from the prior level. The [completion queue](../crates/core/src/gl/vertex/storage/image.rs)
+retains the captured object, mip and generation. Rebinding the image
+unit cannot redirect the pending store. A later write to the same mip
+waits for its predecessor, then captures the published level again.
+The image, texture fetch, texture update and framebuffer barriers drain
+pending image stores. A successful fence allows publication only if
+the old level still belongs to the captured object. A stale level cannot
+overwrite a newer one or prevent another completed mip from publishing.
+A failed fence loses the context. Final context destruction drains
+remaining image work. Ordinary context changes can keep it queued.
+
+[The application](../crates/egl/tests/images.c) writes two textures over
+three mip levels. Each run includes three empty grids, five nonempty
+dispatches and 18 sampled readbacks. The packaged core checks image
+bindings, program reflection and the absence of a render device.
+The [instruction model](../crates/compiler/tests/image_store.rs) decodes
+the application's actual compute shader. llvmpipe separately checks
+the sampled pixels at both vector widths. These checks leave physical
+visibility and timing for the boards. Layered destinations, image
+loads, atomics, indirect image jobs, arbitrary shader addressing and
+other internal formats remain outside this implementation.
 
 ## GLES indirect draws
 

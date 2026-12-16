@@ -1,3 +1,4 @@
+mod images;
 mod notice;
 pub(crate) mod sdk;
 mod texels;
@@ -197,6 +198,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/texels.c", "egl-texels.c"),
         ("crates/egl/tests/flat.c", "egl-flat.c"),
         ("crates/egl/tests/integers.c", "egl-integers.c"),
+        ("crates/egl/tests/images.c", "egl-images.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -357,30 +359,25 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
-    record_fixture(
-        &inputs.join("egl-uniforms.c"),
-        &dir.join("uniforms-record"),
-        "UBO",
-        verify_recorded_uniforms,
-    )?;
-    record_fixture(
-        &inputs.join("egl-texels.c"),
-        &dir.join("texels-record"),
-        "texture selector",
-        texels::recorded,
-    )?;
-    record_fixture(
-        &inputs.join("egl-flat.c"),
-        &dir.join("flat-record"),
-        "flat selector",
-        texels::flat_recorded,
-    )?;
-    record_fixture(
-        &inputs.join("egl-integers.c"),
-        &dir.join("integers-record"),
-        "integer texel",
-        texels::integer_recorded,
-    )?;
+    for (fixture, name, verify) in [
+        (
+            "uniforms",
+            "UBO",
+            verify_recorded_uniforms as fn(&str) -> Result<()>,
+        ),
+        ("texels", "texture selector", texels::recorded),
+        ("flat", "flat selector", texels::flat_recorded),
+        ("integers", "integer texel", texels::integer_recorded),
+        ("images", "image store", images::recorded),
+    ] {
+        record_fixture(
+            &inputs.join(format!("egl-{fixture}.c")),
+            &dir.join(format!("{fixture}-record")),
+            name,
+            verify,
+            fixture != "images",
+        )?;
+    }
     for fixture in [
         "compute",
         "indirect",
@@ -389,6 +386,7 @@ pub fn gles_reference() -> Result<()> {
         "texels",
         "flat",
         "integers",
+        "images",
         "sampler",
         "blocks",
         "msaa",
@@ -423,8 +421,11 @@ pub fn gles_reference() -> Result<()> {
         }
         run(cc.arg("-o").arg(&app))?;
         run_gles_reference(fixture, &app, &inputs, false)?;
-        if matches!(fixture, "uniforms" | "texels" | "flat" | "integers") {
-            // Mesa's 3.1 compatibility override is process-wide.
+        if matches!(
+            fixture,
+            "uniforms" | "texels" | "flat" | "integers" | "images"
+        ) {
+            // Mesa version overrides are process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
         }
     }
@@ -468,6 +469,7 @@ fn record_fixture(
     app: &Path,
     name: &str,
     verify: fn(&str) -> Result<()>,
+    uses_ubo: bool,
 ) -> Result<()> {
     let runtime = Path::new("dist/runtime/lib").canonicalize()?;
     let core = LIBS[0].1;
@@ -515,13 +517,17 @@ fn record_fixture(
         Ok(log)
     };
     let direct = check(false)?;
-    ensure!(direct == check(true)?, "inconsistent {name} recordings");
+    if uses_ubo {
+        ensure!(direct == check(true)?, "inconsistent {name} recordings");
+    }
     print!("{direct}");
-    println!("G31 {name} recording matched general gather");
+    if uses_ubo {
+        println!("G31 {name} recording matched general gather");
+    }
     Ok(())
 }
 
-fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) -> Result<()> {
+fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool) -> Result<()> {
     let mut command = Command::new("timeout");
     command
         // The cold blend run compiles all sixteen logic operations
@@ -542,14 +548,19 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
         .env("EGL_PLATFORM", "surfaceless")
         .env(
             "LP_NUM_THREADS",
-            if matches!(fixture, "uniforms" | "texels" | "flat" | "integers") {
+            if matches!(
+                fixture,
+                "uniforms" | "texels" | "flat" | "integers" | "images"
+            ) {
                 "1"
             } else {
                 "2"
             },
         )
         .env("MESA_SHADER_CACHE_DISABLE", "true")
-        .arg(if compat {
+        .arg(if alternate && fixture == "images" {
+            "--es31-reference"
+        } else if alternate {
             "--compat-reference"
         } else {
             "--reference"
@@ -559,7 +570,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
     }
     if matches!(
         fixture,
-        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat" | "integers"
+        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat" | "integers" | "images"
     ) {
         for bits in ["128", "256"] {
             command.env("LP_NATIVE_VECTOR_WIDTH", bits);
@@ -576,10 +587,11 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
                 "feedback" => verify_feedback(&log, bits)?,
                 "indirect" => verify_indirect(&log, bits)?,
                 "copy" => verify_copy(&log, bits)?,
-                "uniforms" => verify_uniforms(&log, bits, compat)?,
-                "texels" => texels::reference(&log, bits, compat)?,
-                "flat" => texels::flat_reference(&log, bits, compat)?,
-                "integers" => texels::integer_reference(&log, bits, compat)?,
+                "uniforms" => verify_uniforms(&log, bits, alternate)?,
+                "texels" => texels::reference(&log, bits, alternate)?,
+                "flat" => texels::flat_reference(&log, bits, alternate)?,
+                "integers" => texels::integer_reference(&log, bits, alternate)?,
+                "images" => images::reference(&log, bits, alternate)?,
                 _ => unreachable!(),
             }
         }
