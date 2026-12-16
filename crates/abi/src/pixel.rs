@@ -53,6 +53,10 @@ pub struct Request {
 }
 
 fn channels(format: u32, ty: u32, es: bool) -> Result<&'static [usize]> {
+    let order = color_channels(format, es);
+    if matches!(order, Err(ENUM)) {
+        return Err(ENUM);
+    }
     if ty != 0x1401 {
         return Err(
             if matches!(ty,0x1400..=0x1406|0x140b|0x8033..=0x8036|0x8363..=0x8368) {
@@ -62,6 +66,9 @@ fn channels(format: u32, ty: u32, es: bool) -> Result<&'static [usize]> {
             },
         );
     }
+    order
+}
+fn color_channels(format: u32, es: bool) -> Result<&'static [usize]> {
     match format {
         0x1908 => Ok(&[0, 1, 2, 3]),
         0x80e1 if !es => Ok(&[2, 1, 0, 3]),
@@ -113,6 +120,7 @@ pub fn normalized_rows(pack: Pack, request: Request) -> Result<NormalizedRows> {
 }
 
 struct Layout {
+    pixel: usize,
     channels: &'static [usize],
     stride: usize,
     start: usize,
@@ -122,6 +130,28 @@ struct Layout {
 impl Layout {
     fn new(pack: Pack, request: Request, es: bool) -> Result<Self> {
         Self::with_bytes(pack, request, es, 1)
+    }
+    fn word(pack: Pack, request: Request) -> Result<Self> {
+        // R32UI has four source bytes per pixel. Preserve them together,
+        // then expand only when the caller selects RGBA_INTEGER.
+        let scalar = match (request.format, request.ty) {
+            (0x8d94, 0x1405) => 1, // RED_INTEGER
+            (0x8d99, 0x1405) => 4, // RGBA_INTEGER
+            _ if matches!(channels(request.format, request.ty, true), Err(ENUM)) => {
+                return Err(ENUM);
+            }
+            _ => return Err(OP),
+        };
+        Self::with_bytes(
+            pack,
+            Request {
+                format: 0x1908,
+                ty: 0x1401,
+                ..request
+            },
+            true,
+            scalar,
+        )
     }
     fn with_bytes(pack: Pack, request: Request, es: bool, scalar: usize) -> Result<Self> {
         let [_, _, width, height] = request.rect;
@@ -139,6 +169,7 @@ impl Layout {
         if w == 0 || h == 0 {
             return Ok(Self {
                 channels,
+                pixel: channels.len() * scalar,
                 stride: 0,
                 start: 0,
                 required: 0,
@@ -163,6 +194,7 @@ impl Layout {
         let required = span(start, stride, w, h, pixel)?;
         Ok(Self {
             channels,
+            pixel,
             stride,
             start,
             required,
@@ -190,9 +222,9 @@ impl Layout {
         let start = self
             .start
             .checked_add(bottom.checked_mul(self.stride).ok_or(OP)?)
-            .and_then(|n| n.checked_add(left * self.channels.len()))
+            .and_then(|n| n.checked_add(left.checked_mul(self.pixel)?))
             .ok_or(OP)?;
-        let end = span(start, self.stride, w, h, self.channels.len())?;
+        let end = span(start, self.stride, w, h, self.pixel)?;
         if end > self.required {
             return Err(OP);
         }
@@ -271,6 +303,17 @@ impl Region {
         Ok(staging)
     }
     fn rows(&self, layout: &Layout, staging: &[u8], mut write: impl FnMut(usize, &[u8])) {
+        if layout.pixel == 16 {
+            let mut rgba = [0u8; 16];
+            rgba[12..].copy_from_slice(&1u32.to_ne_bytes());
+            for (j, row) in staging.chunks_exact(self.w * 4).enumerate() {
+                for (i, red) in row.as_chunks::<4>().0.iter().enumerate() {
+                    rgba[..4].copy_from_slice(red);
+                    write(j * layout.stride + i * 16, &rgba);
+                }
+            }
+            return;
+        }
         let width = self.w * layout.channels.len();
         if width == self.w * 4 && width == layout.stride {
             debug_assert_eq!(self.bytes, staging.len());
@@ -330,6 +373,38 @@ pub unsafe fn read_locked(
     fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<()> {
     let layout = Layout::new(pack, request, es)?;
+    // SAFETY: forwarding the validated normalized framebuffer layout.
+    unsafe { read_layout(layout, request, src, destination, fetch) }
+}
+
+/// Read a raw single-channel 32-bit unsigned plane. This is a Rust-only
+/// entry point. The ordinary surface path remains normalized.
+///
+/// # Safety
+/// Without a PBO, request.data must be writable through the last packed
+/// integer component. The caller must verify the attachment format.
+pub unsafe fn read_word_locked(
+    pack: Pack,
+    request: Request,
+    src: Source,
+    destination: Option<&mut [u8]>,
+    fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    if src.bgra || src.opaque || destination.is_some() && !request.data.addr().is_multiple_of(4) {
+        return Err(OP);
+    }
+    let layout = Layout::word(pack, request)?;
+    // SAFETY: the caller provides the integer pack destination.
+    unsafe { read_layout(layout, request, src, destination, fetch) }
+}
+
+unsafe fn read_layout(
+    layout: Layout,
+    request: Request,
+    src: Source,
+    destination: Option<&mut [u8]>,
+    fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
     if layout.required == 0 {
         return Ok(());
     }
@@ -396,7 +471,13 @@ where
 pub unsafe fn check_limit(api: &GlApi, request: Request, es: bool, capacity: i32) -> Result<()> {
     let capacity = usize::try_from(capacity).map_err(|_| VALUE)?;
     let pack = unsafe { context(api)? };
-    let layout = Layout::new(pack, request, es)?;
+    // glReadnPixels checks the entire requested destination before
+    // resolving the FBO. The attachment still validates the format.
+    let layout = if es && matches!(request.format, 0x8d94 | 0x8d99) && request.ty == 0x1405 {
+        Layout::word(pack, request)?
+    } else {
+        Layout::new(pack, request, es)?
+    };
     if layout.required > capacity {
         return Err(OP);
     }
@@ -653,3 +734,6 @@ mod tests {
         assert_eq!(dst, [GUARD; 32]);
     }
 }
+
+#[cfg(test)]
+mod word;
