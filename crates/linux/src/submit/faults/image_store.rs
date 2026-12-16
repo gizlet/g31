@@ -1,6 +1,7 @@
 //! Image dispatch uses the same multi-output reservation as vertex
 //! feedback. Fault injection uses inert file descriptors exclusively.
 use super::*;
+mod read;
 
 #[test]
 fn image_store_releases_both_output_leases_only_after_confirmed_success() {

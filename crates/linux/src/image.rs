@@ -1,12 +1,12 @@
-//! One JS1 job for a write-only linear RGBA8 image. The exact coverage
-//! and any redirected edge words are checked before either BO is writable.
+//! One JS1 job for linear RGBA8 images. The exact coverage of the
+//! readonly source, destination and edge sink is checked before submission.
 use crate::{
     Buffer, Device, Fence, ImageStoreGrid, ImageStoreKernel, MemoryKind, Stage, invalid,
     require_g31, submit::ImageUse,
 };
 use g31_bifrost::{
     COMPUTE_BYTES,
-    image::{Addresses, OUTPUT_OFFSET, Prepared, SCRATCH_OFFSET, Target},
+    image::{Addresses, OUTPUT_OFFSET, Prepared, SCRATCH_OFFSET, SOURCE_OFFSET, Target},
 };
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::io;
@@ -14,11 +14,30 @@ use std::io;
 #[cfg(test)]
 mod tests;
 
+/// A readonly linear RGBA8 view. The first byte and row pitch are byte
+/// counts independent of those of the destination.
+#[derive(Clone, Copy)]
+pub struct ImageStoreSource<'a> {
+    pub buffer: &'a Buffer,
+    pub offset: u64,
+    pub size: [u32; 2],
+    pub stride: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Plane {
+    bo: Mapping,
+    offset: u64,
+    size: [u32; 2],
+    stride: u32,
+}
+
 #[derive(Clone, Copy)]
 struct Launch<'a> {
     kernel: &'a ImageStoreKernel,
     grid: ImageStoreGrid,
     words: &'a [u32],
+    source: Option<Plane>,
     offset: u64,
     size: [u32; 2],
     stride: u32,
@@ -31,18 +50,18 @@ struct Maps {
     scratch: Option<Mapping>,
 }
 
-impl Launch<'_> {
-    fn validate(self, dst: Mapping) -> io::Result<(Target, u64)> {
-        let sink = self.grid.scratch_bytes(self.size).map_err(invalid_image)?;
+impl Plane {
+    fn target(self) -> io::Result<Target> {
         let [width, height] = self.size;
-        if self.words.len() != self.kernel.input_words()
+        if !self.size.into_iter().all(|n| (1..=4096).contains(&n))
             || self.stride < 4 * width
             || !self.stride.is_multiple_of(4)
             || !self.offset.is_multiple_of(4)
         {
-            return Err(invalid("invalid image store layout or uniforms"));
+            return Err(invalid("invalid image layout"));
         }
-        let bytes = dst
+        let bytes = self
+            .bo
             .size
             .checked_sub(self.offset)
             .ok_or(invalid("image offset exceeds storage"))?;
@@ -50,23 +69,41 @@ impl Launch<'_> {
         if last > bytes {
             return Err(invalid("image span exceeds storage"));
         }
-        let gpu = dst
+        let gpu = self
+            .bo
             .gpu_va
             .checked_add(self.offset)
             .ok_or(invalid("image address overflow"))?;
-        Ok((
-            Target {
-                gpu,
-                bytes,
-                size: self.size,
-                stride: self.stride,
-            },
-            sink,
-        ))
+        Ok(Target {
+            gpu,
+            bytes,
+            size: self.size,
+            stride: self.stride,
+        })
+    }
+}
+
+impl Launch<'_> {
+    fn validate(self, dst: Mapping) -> io::Result<(Target, Option<Target>, u64)> {
+        if self.words.len() != self.kernel.input_words()
+            || (self.source.is_some() && !self.kernel.reads_image())
+        {
+            return Err(invalid("unexpected image source or uniforms"));
+        }
+        let output = Plane {
+            bo: dst,
+            offset: self.offset,
+            size: self.size,
+            stride: self.stride,
+        }
+        .target()?;
+        let input = self.source.map(Plane::target).transpose()?;
+        let sink = self.grid.scratch_bytes(self.size).map_err(invalid_image)?;
+        Ok((output, input, sink))
     }
 
     fn prepare(self, m: Maps) -> io::Result<Prepared> {
-        let (target, bytes) = self.validate(m.dst)?;
+        let (target, source, bytes) = self.validate(m.dst)?;
         if m.job.size < COMPUTE_BYTES as u64
             || m.scratch.is_some() != (bytes != 0)
             || m.scratch.is_some_and(|s| s.size < bytes)
@@ -74,7 +111,10 @@ impl Launch<'_> {
             return Err(invalid("image store allocation does not cover the job"));
         }
         m.code
-            .executable(0, self.kernel.code().len() as u64)
+            .executable(
+                0,
+                self.kernel.code_for_source(source.is_some()).len() as u64,
+            )
             .map_err(io::Error::other)?;
         let a = Addresses {
             job: m.job.gpu_va,
@@ -82,7 +122,7 @@ impl Launch<'_> {
             scratch: m.scratch.map(|s| s.gpu_va),
         };
         self.kernel
-            .prepare(self.grid, target, a, self.words)
+            .prepare_with_source(self.grid, source, target, a, self.words)
             .map_err(invalid_image)
     }
 
@@ -93,14 +133,21 @@ impl Launch<'_> {
         expected.validate(image, code).map_err(invalid_image)?;
         let refs = expected.refs();
         let mut space = AddressSpace::new(m.job.file);
-        let roles = [m.job, m.code, m.dst, m.scratch.unwrap_or(m.dst)];
-        for (i, bo) in roles[..3 + usize::from(m.scratch.is_some())]
-            .iter()
-            .enumerate()
-        {
+        let roles = [
+            Some(m.job),
+            Some(m.code),
+            Some(m.dst),
+            m.scratch,
+            self.source.map(|s| s.bo),
+        ];
+        for (i, role) in roles.iter().enumerate() {
+            let Some(bo) = role else {
+                continue;
+            };
             if bo.generation == 0
                 || roles[..i]
                     .iter()
+                    .flatten()
                     .any(|other| bo.handle == other.handle || bo.reservation == other.reservation)
             {
                 return Err(invalid("image store roles must be distinct"));
@@ -142,6 +189,23 @@ impl Launch<'_> {
             (None, None) if ptr(SCRATCH_OFFSET) == 0 => (),
             _ => return Err(invalid("stale image edge storage")),
         }
+        match (self.source, refs.source) {
+            (Some(src), Some(span)) => {
+                let [w, h] = self.grid.written(src.size);
+                let bytes = u64::from(h - 1) * u64::from(src.stride) + 4 * u64::from(w);
+                if span.va != ptr(SOURCE_OFFSET) || span.bytes != bytes {
+                    return Err(invalid("incorrect image read span"));
+                }
+                chain.reference(
+                    push,
+                    Address::new(src.bo.bo(), src.offset, bytes),
+                    ptr(SOURCE_OFFSET),
+                );
+            }
+            // Pure stores may use the same FAU pair for scalar uniforms.
+            (None, None) => (),
+            _ => return Err(invalid("unexpected image read reference")),
+        }
         Ok((space, chain))
     }
 }
@@ -171,20 +235,53 @@ impl Device {
         stride: u32,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
+        self.dispatch_image_with_source(kernel, grid, words, None, dst, offset, size, stride, deps)
+    }
+
+    /// Bind a distinct readonly BO for the lifetime of the job. An unbound
+    /// image returns zero and does not add a BO or a LOAD to the dispatch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The optional read view accompanies the original image dispatch arguments"
+    )]
+    pub fn dispatch_image_with_source(
+        &self,
+        kernel: &ImageStoreKernel,
+        grid: ImageStoreGrid,
+        words: &[u32],
+        src: Option<ImageStoreSource<'_>>,
+        dst: &Buffer,
+        offset: u64,
+        size: [u32; 2],
+        stride: u32,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
         let info = self.info();
         require_g31(info.gpu_id.into(), info.js_present, info.shader_present)?;
         if dst.file_id() != self.id() || !dst.transfer_data() {
             return Err(invalid("invalid image store destination"));
         }
+        let reader = src.map(|s| s.buffer);
+        if reader
+            .is_some_and(|b| b.file_id() != self.id() || !b.transfer_data() || b.shares_image(dst))
+        {
+            return Err(invalid("invalid image load source"));
+        }
         let launch = Launch {
             kernel,
             grid,
             words,
+            source: src.map(|s| Plane {
+                bo: s.buffer.mapping(),
+                offset: s.offset,
+                size: s.size,
+                stride: s.stride,
+            }),
             offset,
             size,
             stride,
         };
-        let (_, edge) = launch.validate(dst.mapping())?;
+        let (_, _, edge) = launch.validate(dst.mapping())?;
         // Reserve before any GEM allocation. A rejected job drops this
         // BO and its token; an accepted job transfers both to Pending.
         let scratch = dst
@@ -197,7 +294,8 @@ impl Device {
             .transpose()?;
         let job = self.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
         let code = self.allocate(
-            u32::try_from(kernel.code().len()).map_err(|_| invalid("oversized image shader"))?,
+            u32::try_from(kernel.code_for_source(src.is_some()).len())
+                .map_err(|_| invalid("oversized image shader"))?,
             MemoryKind::Code,
         )?;
         let maps = Maps {
@@ -211,17 +309,24 @@ impl Device {
         let checked = space.check(&chain).map_err(io::Error::other)?;
         code.write(0, p.code())?;
         job.write(0, p.job())?;
-        let bos = [&job, &code, dst, scratch.as_ref().unwrap_or(dst)];
-        let active = &bos[..3 + usize::from(scratch.is_some())];
-        // The feedback reservation already handles multiple write-only
-        // outputs atomically. Pending retains both sink and image plus
-        // control BOs even if the application drops its fence.
-        self.submit_inner(
-            &checked,
-            active,
-            deps,
-            Stage::VertexTiler,
-            ImageUse::Feedback(&active[2..]),
-        )
+        let mut bos = [&job, &code, dst, dst, dst];
+        let mut count = 3;
+        if let Some(sink) = &scratch {
+            bos[count] = sink;
+            count += 1;
+        }
+        let outputs = count;
+        if let Some(source) = reader {
+            bos[count] = source;
+            count += 1;
+        }
+        // Use the same atomic writer set with an additional shared read.
+        // Pending owns all leases even if the caller drops the fence.
+        let writers = &bos[2..outputs];
+        let usage = match reader {
+            Some(source) => ImageUse::AddressWithReader(writers, source),
+            None => ImageUse::Feedback(writers),
+        };
+        self.submit_inner(&checked, &bos[..count], deps, Stage::VertexTiler, usage)
     }
 }

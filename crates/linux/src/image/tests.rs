@@ -1,5 +1,6 @@
 use super::*;
 use g31_bifrost::image::{Expr::*, OUTPUT_OFFSET, SCRATCH_OFFSET};
+mod source;
 
 fn kernel() -> ImageStoreKernel {
     ImageStoreKernel::new(
@@ -22,6 +23,7 @@ fn launch(k: &ImageStoreKernel) -> Launch<'_> {
         kernel: k,
         grid: ImageStoreGrid::new([4; 2], [4, 2]).unwrap(),
         words: &WORDS,
+        source: None,
         offset: 64,
         size: [13, 7],
         stride: 64,
