@@ -27,6 +27,7 @@ mod tile;
 mod transfer;
 pub mod triangle;
 pub mod visibility;
+pub mod workgroup;
 pub use decode::{ClearRgba8, WriteJob};
 pub use storage::{Scratch, TILER_BYTES, Tiler, Workgroups};
 pub use tile::{MAX_COLORS, Samples, TILE_PLANE_BYTES, TileLayout};

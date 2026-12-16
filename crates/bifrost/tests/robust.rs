@@ -222,7 +222,7 @@ fn control_regions_and_every_literal_are_bound_to_a_specific_job() {
     for bad in [0, 32 * 21, 32 * 21 + 1, u64::MAX] {
         assert!(Plan::new(grid, 32, bad, SINK).is_err());
     }
-    for bad in [0, 8, 24, 256, u64::MAX] {
+    for bad in [0, 12, 24, 256, u64::MAX] {
         assert_eq!(Plan::new(grid, bad, 1, SINK), Err(Error::InvalidStride));
     }
     for bad in [0, SINK + 2, END - 64 * 32 + 4, u64::MAX - 3] {

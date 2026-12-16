@@ -25,7 +25,7 @@ impl Plan {
     /// For a short but otherwise valid binding. Each job owns a distinct
     /// zeroed scratch allocation of at least 64 * stride bytes until retirement.
     pub fn new(grid: Dispatch1D, stride: u64, range: u64, scratch: u64) -> Result<Self, Error> {
-        if !matches!(stride, 4 | 16 | 32 | 64 | 128) {
+        if !matches!(stride, 4 | 8 | 16 | 32 | 64 | 128) {
             return Err(Error::InvalidStride);
         }
         if range == 0 || range >= grid.output_bytes() / 4 * stride {
@@ -122,7 +122,18 @@ impl Plan {
             return Err(Error::InvalidJob);
         }
         let mut refs = Vec::new();
-        let mut at = 0;
+        let mut at = if self.stride == crate::workgroup::STRIDE {
+            // WLS accesses are relative to the local-storage descriptor,
+            // not the private SSBO sink. Check the workgroup program before
+            // skipping its three barriers and four segment-relative messages.
+            let program = crate::workgroup::Program::new(self.live.dimensions().1)?;
+            if program.robust_code(self)? != code {
+                return Err(Error::InvalidJob);
+            }
+            crate::workgroup::OUTPUT_OFFSET
+        } else {
+            0
+        };
         let mut previous = 0;
         let mut stores = 0;
         while at < body.len() {
@@ -143,7 +154,7 @@ impl Plan {
                     let result = (w >> 101) & 63;
                     (0, u8::from(result == 0), if result == 12 { 13 } else { 12 })
                 }
-                (32 | 64 | 128, _, 6) if stores < self.stride / 4 => (4 * stores, 0, 12),
+                (8 | 32 | 64 | 128, _, 6) if stores < self.stride / 4 => (4 * stores, 0, 12),
                 _ => return Err(Error::InvalidJob),
             };
             previous = msg;
