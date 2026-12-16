@@ -8,8 +8,10 @@ use crate::{
 use g31_bifrost::{
     COMPUTE_BYTES, JobHeader, JobType, dot, isa::PREFETCH_PADDING, subgroup, visibility::Step,
 };
-use g31_execution::{Address, AddressSpace, Chain, Mapping};
+use g31_execution::{Address, AddressSpace, Chain, CheckedChain, Mapping};
 use std::{borrow::Cow, io, sync::OnceLock};
+
+pub(super) mod robust;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +26,44 @@ pub(super) enum Program<'a> {
     Subgroup,
     Ballot(BallotOperation, [u32; 2]),
     Dot(DotShape, &'a [u32]),
+}
+
+impl Program<'_> {
+    fn stride(self) -> io::Result<u64> {
+        Ok(match self {
+            Self::Visibility(..) => 16,
+            Self::Subgroup => subgroup::STRIDE,
+            Self::Dot(shape, params) => {
+                if params.len() != shape.push_words() {
+                    return Err(invalid("invalid dot product operands"));
+                }
+                dot::STRIDE
+            }
+            Self::Ballot(op, [source, predicate]) => {
+                if source >= subgroup::SIZE
+                    || matches!(op, BallotOperation::Packed { .. }) && predicate != 0
+                {
+                    return Err(invalid("invalid ballot parameters"));
+                }
+                op.stride()
+            }
+        })
+    }
+
+    fn registers(&self) -> (u32, &[u32]) {
+        match self {
+            Self::Visibility(_, params) => (0x19000, params),
+            // One FAU pair (output VA), local XY in r55, global X in r60.
+            Self::Subgroup => (0x9080, &[]),
+            // u0 = SSBO address, u1 = source lane and predicate. Only
+            // global X is preloaded. Hardware lane IDs come from FAU 1.
+            Self::Ballot(_, params) => (0x11000, params),
+            Self::Dot(shape, params) => {
+                let pairs = 1 + shape.push_words().div_ceil(2) as u32;
+                ((pairs << 15) | (1 << 12), params)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,24 +152,7 @@ impl Launch<'_> {
     }
 
     pub(super) fn span(self, target: Mapping) -> io::Result<(u64, u64)> {
-        let stride = match self.program {
-            Program::Visibility(..) => 16,
-            Program::Subgroup => subgroup::STRIDE,
-            Program::Dot(shape, params) => {
-                if params.len() != shape.push_words() {
-                    return Err(invalid("invalid dot product operands"));
-                }
-                dot::STRIDE
-            }
-            Program::Ballot(op, [source, predicate]) => {
-                if source >= subgroup::SIZE
-                    || matches!(op, BallotOperation::Packed { .. }) && predicate != 0
-                {
-                    return Err(invalid("invalid ballot parameters"));
-                }
-                op.stride()
-            }
-        };
+        let stride = self.program.stride()?;
         let (groups, local) = self.grid.dimensions();
         let bytes = u64::from(groups) * u64::from(local) * stride;
         let base = target
@@ -170,6 +193,57 @@ impl Launch<'_> {
         expected: &[u8],
     ) -> io::Result<(AddressSpace, Chain)> {
         let (base, bytes) = self.span(target)?;
+        let (preload, params) = self.program.registers();
+        Command {
+            grid: self.grid,
+            job,
+            code,
+            target,
+            offset: self.offset,
+            bytes,
+            preload,
+            params,
+            literals: 0,
+        }
+        .graph(shader, expected, image, || {
+            self.image(job.gpu_va, code.gpu_va, base)
+        })
+    }
+}
+
+/// The grid actually encoded in JM and the byte range the shader may
+/// address are distinct for a protected last group.
+struct Command<'a> {
+    grid: Dispatch1D,
+    job: Mapping,
+    code: Mapping,
+    target: Mapping,
+    offset: u64,
+    bytes: u64,
+    preload: u32,
+    params: &'a [u32],
+    literals: usize,
+}
+
+impl Command<'_> {
+    fn graph(
+        self,
+        shader: &[u8],
+        expected: &[u8],
+        image: &[u8; COMPUTE_BYTES],
+        encode: impl FnOnce() -> io::Result<[u8; COMPUTE_BYTES]>,
+    ) -> io::Result<(AddressSpace, Chain)> {
+        let Self {
+            job,
+            code,
+            target,
+            grid,
+            offset,
+            bytes,
+            preload,
+            params,
+            literals,
+        } = self;
         if job.bda
             || code.bda
             || job.handle == code.handle
@@ -188,21 +262,9 @@ impl Launch<'_> {
         let word = |i: usize| u32::from_le_bytes(image[i..i + 4].try_into().unwrap());
         let pointer = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
         let header = JobHeader::decode(image).map_err(io::Error::other)?;
-        let (groups, local) = self.grid.dimensions();
+        let (groups, local) = grid.dimensions();
         let x = local.next_power_of_two().ilog2();
         let y = x + groups.next_power_of_two().ilog2();
-        let (preload, params): (u32, &[u32]) = match &self.program {
-            Program::Visibility(_, params) => (0x19000, params),
-            // One FAU pair (output VA), local XY in r55, global X in r60.
-            Program::Subgroup => (0x9080, &[]),
-            // u0 = SSBO address, u1 = source lane and predicate. Only
-            // global X is preloaded. Hardware lane IDs come from FAU 1.
-            Program::Ballot(_, params) => (0x11000, params),
-            Program::Dot(shape, params) => {
-                let pairs = 1 + shape.push_words().div_ceil(2) as u32;
-                ((pairs << 15) | (1 << 12), params)
-            }
-        };
         if header.kind != JobType::Compute
             || !probe::fresh(header)
             || !header.barrier
@@ -216,12 +278,15 @@ impl Launch<'_> {
             || word(208) != 2 << 12
             || word(240) != preload
             || word(260) != 31
+            || params.len() + literals > (COMPUTE_BYTES - 328) / 4
             || params
                 .iter()
                 .enumerate()
                 .any(|(i, &p)| word(328 + i * 4) != p)
-            || image[328 + 4 * params.len()..].iter().any(|&b| b != 0)
-            || *image != self.image(job.gpu_va, code.gpu_va, base)?
+            || image[328 + 4 * (params.len() + literals)..]
+                .iter()
+                .any(|&b| b != 0)
+            || *image != encode()?
         {
             return Err(invalid("compute record command image changed"));
         }
@@ -241,10 +306,12 @@ impl Launch<'_> {
             Address::new(executable, 0, shader.len() as u64),
             pointer(192),
         );
-        chain.reference(push, Address::new(ssbo, self.offset, bytes), pointer(320));
+        chain.reference(push, Address::new(ssbo, offset, bytes), pointer(320));
         Ok((space, chain))
     }
+}
 
+impl Launch<'_> {
     pub(super) fn prepare(self, d: &Device, target: Mapping) -> io::Result<Prepared> {
         if matches!(self.program, Program::Dot(..)) {
             self.prepare_staged(d, target, &mut [0; DOT_STAGING_BYTES])
@@ -276,15 +343,44 @@ impl Launch<'_> {
             code,
             space,
             chain,
+            scratch: None,
         })
     }
 }
 
 pub(super) struct Prepared {
-    pub job: Buffer,
-    pub code: Buffer,
+    job: Buffer,
+    code: Buffer,
     pub space: AddressSpace,
     pub chain: Chain,
+    scratch: Option<Buffer>,
+}
+
+impl Prepared {
+    pub(super) fn submit(
+        &self,
+        d: &Device,
+        chain: &CheckedChain<'_>,
+        buffer: &Buffer,
+        deps: &[&Fence],
+        usage: submit::ImageUse<'_>,
+        reservation: Option<submit::Reservation>,
+    ) -> io::Result<Fence> {
+        let buffers = [
+            &self.job,
+            &self.code,
+            buffer,
+            self.scratch.as_ref().unwrap_or(buffer),
+        ];
+        d.submit_reserved(
+            chain,
+            &buffers[..3 + usize::from(self.scratch.is_some())],
+            deps,
+            crate::Stage::VertexTiler,
+            usage,
+            reservation,
+        )
+    }
 }
 
 impl Device {

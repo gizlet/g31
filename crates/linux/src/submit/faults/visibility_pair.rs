@@ -164,6 +164,62 @@ fn unknown_completion_quarantines_either_half_until_it_really_stops() {
 }
 
 #[test]
+fn protected_compute_scratch_follows_each_accepted_job_until_retirement() {
+    for outcome in [
+        Status::Success,
+        Status::Failed(libc::ECANCELED),
+        Status::Failed(libc::EIO),
+        Status::Unknown,
+    ] {
+        let d = fixture();
+        let dst = Buffer::retirement_fixture_at(&d, 3);
+        // The sink is private to the job. It does not take a lease from
+        // the application or share storage with the other phase.
+        let mut jobs = Vec::new();
+        let mut pins = Vec::new();
+        let result = sequence(&dst, &[], |phase, deps, usage| {
+            let mut job = accept(&d, phase, &dst, deps, usage);
+            let scratch = Buffer::retirement_fixture_at(&d, 30 + jobs.len() as u32);
+            pins.push(Arc::downgrade(&scratch.0));
+            job.buffers.push(scratch);
+            let fence = job.fence.clone();
+            jobs.push(job);
+            Ok(fence)
+        })
+        .unwrap();
+        let [mut head, mut tail]: [Pending; 2] = jobs.try_into().ok().unwrap();
+        assert!(!tail.advance_with(export, |_| Ok(Status::Success), ready));
+        assert!(pins.iter().all(|p| p.strong_count() == 1));
+        if outcome == Status::Unknown {
+            assert!(!head.advance_with(export, |_| Ok(Status::Unknown), |_| false));
+            assert!(tail.advance_with(|_| unreachable!(), |_| unreachable!(), ready));
+            assert_eq!(pins[1].strong_count(), 0);
+            assert_eq!(pins[0].strong_count(), 1);
+            busy(&dst);
+            assert!(head.advance_with(|_| unreachable!(), |_| unreachable!(), ready));
+        } else {
+            assert!(head.advance_with(export, |_| Ok(outcome), ready));
+            assert_eq!(pins[0].strong_count(), 0);
+            assert_eq!(pins[1].strong_count(), 1);
+            busy(&dst);
+            assert!(tail.advance_with(|_| unreachable!(), |_| unreachable!(), ready));
+        }
+        // A fatal head fault marks the device lost before polling the tail.
+        assert_eq!(d.is_lost(), outcome == Status::Failed(libc::EIO));
+        assert_eq!(
+            result.status(),
+            if d.is_lost() {
+                Status::Failed(libc::ENODEV)
+            } else {
+                outcome
+            }
+        );
+        assert_eq!(dst.image_failed(), outcome != Status::Success);
+        assert!(pins.iter().all(|p| p.strong_count() == 0));
+    }
+}
+
+#[test]
 fn observer_loss_after_acceptance_cannot_unlock_or_validate_the_ssbo() {
     for lost in [Phase::First, Phase::Final] {
         let d = fixture();
@@ -217,6 +273,15 @@ fn one_free_slot_refuses_both_jobs_before_allocating_or_publishing() {
             &[],
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let protected = d.dispatch_robust(
+            crate::RobustProgram::Visibility(producer, [1, 2, 3]),
+            crate::Dispatch1D::new(1, 7).unwrap(),
+            &dst,
+            0,
+            7,
+            &[],
+        );
+        assert_eq!(protected.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(service.count.load(Ordering::Acquire), 127);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         dst.begin_image_write(None).unwrap().complete();

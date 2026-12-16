@@ -32,6 +32,7 @@ pub use g31_bifrost::texture::{
 };
 pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
+pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status};
 pub use timing::ClockReport;
 pub use triangle::batch::BatchDraw;

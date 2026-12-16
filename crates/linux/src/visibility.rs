@@ -4,8 +4,8 @@
 //! optimization. A link between descriptors within a single job would not
 //! cross that boundary. panfrost_drv.c:268-277 consumes the explicit fence.
 use crate::{
-    Buffer, Device, Dispatch1D, Fence, Stage, invalid,
-    records::{Launch, Program},
+    Buffer, Device, Dispatch1D, Fence, invalid,
+    records::{Launch, Prepared, Program},
     submit::{self, ImageUse, RenderWrite},
 };
 use g31_bifrost::visibility::Step;
@@ -20,7 +20,7 @@ pub(super) enum Phase {
     Final,
 }
 
-fn steps(producer: bool) -> [Step; 2] {
+pub(super) fn steps(producer: bool) -> [Step; 2] {
     if producer {
         [Step::Payload, Step::Release]
     } else {
@@ -79,11 +79,21 @@ impl Device {
             submit::dependencies(self.id(), deps)?;
         }
         head.span(target)?;
+        self.submit_visibility_pair(buffer, deps, || {
+            Ok([head.prepare(self, target)?, tail.prepare(self, target)?])
+        })
+    }
+
+    pub(super) fn submit_visibility_pair(
+        &self,
+        buffer: &Buffer,
+        deps: &[&Fence],
+        prepare: impl FnOnce() -> io::Result<[Prepared; 2]>,
+    ) -> io::Result<Fence> {
         let mut reservations = self.reserve_visibility()?.into_iter();
         // Preflight both chains before submitting either. Allocation, shader
         // validation or upload failure cannot leave an accepted prefix.
-        let first = head.prepare(self, target)?;
-        let last = tail.prepare(self, target)?;
+        let [first, last] = prepare()?;
         let a = first.space.check(&first.chain).map_err(io::Error::other)?;
         let b = last.space.check(&last.chain).map_err(io::Error::other)?;
         sequence(buffer, deps, |phase, waits, usage| {
@@ -91,14 +101,7 @@ impl Device {
                 Phase::First => (&first, &a),
                 Phase::Final => (&last, &b),
             };
-            self.submit_reserved(
-                chain,
-                &[&job.job, &job.code, buffer],
-                waits,
-                Stage::VertexTiler,
-                usage,
-                reservations.next(),
-            )
+            job.submit(self, chain, buffer, waits, usage, reservations.next())
         })
     }
 }
