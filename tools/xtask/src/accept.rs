@@ -67,6 +67,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         indexed::reference(&indexed_draws, bits)?;
+        let indirect_draws = fixture_with_env(
+            "device::tests::draw::direct::indexed::indirect::software_indirect_draw_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        indexed::indirect_reference(&indirect_draws, bits)?;
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,

@@ -21,26 +21,98 @@ fn cases() -> BTreeSet<String> {
 const PROOF: &str =
     "modules=8 submissions=24 pixels=3072 A/B/A signed offsets, timeline and guards verified";
 pub(super) fn reference(log: &str, bits: &str) -> Result<()> {
-    let mut missing = cases();
+    collect_reference(log, bits, " indexed draw ", PROOF, cases())
+}
+
+fn indirect_cases() -> BTreeSet<String> {
+    let mut cases = BTreeSet::new();
+    for shape in ["Arrays", "U16", "U32"] {
+        for count in [false, true] {
+            for dynamic in [false, true] {
+                for format in [37, 44] {
+                    cases.insert(format!(
+                        "{shape} count_buffer={count} dynamic={dynamic} format={format}"
+                    ));
+                }
+            }
+        }
+    }
+    cases
+}
+
+const INDIRECT_PROOF: &str =
+    "modules=8 submissions=24 pixels=3072 producer, DrawIndex, timeline and guards verified";
+
+pub(super) fn indirect_reference(log: &str, bits: &str) -> Result<()> {
+    // A machine that can only run fixed-count control draws cannot
+    // supply the cross-check against a GPU-produced draw count.
+    ensure!(
+        !log.contains("indirect count commands skipped"),
+        "indirect draw count reference unavailable"
+    );
+    collect_reference(
+        log,
+        bits,
+        " indirect draw ",
+        INDIRECT_PROOF,
+        indirect_cases(),
+    )
+}
+
+fn collect_reference(
+    log: &str,
+    bits: &str,
+    marker: &str,
+    proof: &str,
+    mut missing: BTreeSet<String>,
+) -> Result<()> {
     let mut clock = None;
-    for (name, rest) in log.lines().filter_map(|s| s.split_once(" indexed draw ")) {
-        let (case, stats) = rest
-            .split_once(" timestamp_bits=")
-            .context("indexed draw clock")?;
-        let (width, result) = stats.split_once(' ').context("indexed draw results")?;
+    for (name, rest) in log.lines().filter_map(|s| s.split_once(marker)) {
+        let (case, stats) = rest.split_once(" timestamp_bits=").context("draw clock")?;
+        let (width, result) = stats.split_once(' ').context("draw results")?;
         let width = width.parse::<u32>()?;
         ensure!(
             name.starts_with("software llvmpipe (")
                 && name.ends_with(&format!(", {bits} bits),"))
                 && matches!(width, 0 | 36..=64)
                 && *clock.get_or_insert(width) == width
-                && result == PROOF
+                && result == proof
                 && missing.remove(case),
-            "unexpected indexed draw {rest}"
+            "unexpected{marker}{rest}"
         );
     }
-    ensure!(missing.is_empty(), "missing indexed draws {missing:?}");
+    ensure!(missing.is_empty(), "missing{marker}cases {missing:?}");
     Ok(())
+}
+
+#[test]
+fn indirect_reference_requires_live_producers_and_both_count_forms() {
+    let log=indirect_cases().into_iter().map(|case|format!("software llvmpipe (LLVM, 256 bits), indirect draw {case} timestamp_bits=64 {INDIRECT_PROOF}\n")).collect::<String>();
+    assert_eq!(log.lines().count(), 24);
+    indirect_reference(&log, "256").unwrap();
+    assert!(indirect_reference(&log, "128").is_err());
+    assert!(indirect_reference(&log.repeat(2), "256").is_err());
+    assert!(indirect_reference(log.split_once('\n').unwrap().1, "256").is_err());
+    assert!(
+        indirect_reference(
+            &format!(
+                "{log}software indirect count commands skipped, drawIndirectCount unavailable"
+            ),
+            "256"
+        )
+        .is_err()
+    );
+    for field in [
+        "count_buffer=true",
+        "count_buffer=false",
+        "producer",
+        "DrawIndex",
+        "timestamp_bits=64",
+        "dynamic=false",
+        "U32",
+    ] {
+        assert!(indirect_reference(&log.replacen(field, "", 1), "256").is_err());
+    }
 }
 
 const CAPTURE: &str =
