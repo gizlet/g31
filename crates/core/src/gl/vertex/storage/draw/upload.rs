@@ -101,6 +101,50 @@ fn complete(device: &Device, source: Frozen<Source>) -> Result<Buffer> {
     Ok(buffer)
 }
 
+// The command can be orphaned, deleted or overwritten as soon as the
+// call returns. Pin its precise input and its charge like an indirect draw.
+// Never keep a GL store lock during a producer wait, import or transfer.
+pub(super) fn stage_command<T>(
+    store: &Store,
+    span: Range<usize>,
+    capture: impl FnOnce(&Window<'_>) -> Result<T>,
+) -> Result<T> {
+    let bytes = lock(store);
+    // Revalidate the window if a shared context changed the data store
+    // after the initial offset check.
+    if bytes.mapping.is_some() || span.end > bytes.data.len() {
+        return Err(INVALID_OPERATION);
+    }
+    if bytes
+        .writes
+        .iter()
+        .any(|w| w.failed.load(Ordering::Acquire))
+    {
+        return Err(CONTEXT_LOST);
+    }
+    capture(&Window {
+        store: &bytes,
+        span,
+    })
+}
+
+pub(in crate::gl::vertex::storage) fn freeze_command(
+    device: &Device,
+    store: &Store,
+    span: Range<usize>,
+) -> Result<Frozen> {
+    let pending = stage_command(store, span, |w| stage(device, w))?;
+    let offset = pending.offset;
+    let bytes = pending.bytes;
+    let charge = pending._charge.clone();
+    Ok(Frozen {
+        buffer: complete(device, pending)?,
+        offset,
+        bytes,
+        _charge: charge,
+    })
+}
+
 // Plan::freeze calls stage once per distinct window. Preserve its subview
 // offsets and budget references while replacing each source with its slot.
 // Three slots cover all command, vertex and optional index inputs.

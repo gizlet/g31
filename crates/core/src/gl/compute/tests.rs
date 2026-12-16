@@ -629,3 +629,84 @@ fn two_image_locations_survive_sparse_numeric_relinks_and_unbound_dispatches() {
     assert_eq!([gl.uint(p, 0), gl.uint(p, 61)], [0, 0]);
     gl.expect(0);
 }
+
+// A device receives only the command window even when its contents look
+// like an illegal dispatch to the separate CPU-only ABI fixture.
+#[test]
+fn indirect_image_validates_the_window_without_interpreting_command_words() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    for source in [
+        "#version 310 es
+          layout(local_size_x=3,local_size_y=5)in;
+          layout(binding=2,rgba8) writeonly uniform highp image2D dst;
+          void main(){imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(1.0));}",
+        "#version 320 es
+          layout(local_size_x=3,local_size_y=5)in;
+          layout(binding=7,rgba8) readonly uniform highp image2D src;
+          layout(binding=2,rgba8) writeonly uniform highp image2D dst;
+          layout(location=53) uniform float gain;
+          void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+            imageStore(dst,p,vec4(imageLoad(src,p).bgr*gain,1.0));}",
+    ] {
+        gl.install(source);
+        let issue = |offset| {
+            super::current(|c| {
+                let program = c.compute_program()?;
+                Ok(Some(program.dispatch(c, super::Dispatch::Indirect(offset))))
+            })
+            .unwrap()
+        };
+        assert_eq!(issue(0), Err(INVALID_OPERATION));
+        let data = [
+            3,
+            1,
+            1,
+            0,
+            65535,
+            1,
+            65535,
+            0,
+            1,
+            65535,
+            65535,
+            0,
+            u32::MAX,
+            2,
+            1,
+        ];
+        let name = gl.buffer(INDIRECT, &data);
+        // No destination. The GPU branch must discard even the last
+        // command without copying or examining any of its three words.
+        for offset in [0, 12, 24, 36, 48] {
+            assert_eq!(issue(offset), Ok(()));
+        }
+        for (offset, error) in [
+            (-4, INVALID_VALUE),
+            (1, INVALID_VALUE),
+            (52, INVALID_OPERATION),
+            (isize::MAX - 3, INVALID_OPERATION),
+        ] {
+            assert_eq!(issue(offset), Err(error));
+        }
+        // The headless entry point can only use unmodified CPU inputs.
+        for offset in [0, 12, 24, 36] {
+            (gl.indirect)(offset);
+            gl.expect(0);
+        }
+        (gl.indirect)(48);
+        gl.expect(INVALID_VALUE);
+        let ptr = (gl.map)(INDIRECT, 0, size_of_val(&data) as isize, 1);
+        assert!(!ptr.is_null());
+        assert_eq!(issue(0), Err(INVALID_OPERATION));
+        // SAFETY: all fifteen input words are mapped for reading.
+        assert_eq!(unsafe { ptr.cast::<[u32; 15]>().read_unaligned() }, data);
+        assert_eq!((gl.unmap)(INDIRECT), 1);
+        assert_eq!(issue(48), Ok(()));
+        // SAFETY: a single live GL buffer name.
+        unsafe { (gl.delete)(1, &name) };
+        assert_eq!(issue(0), Err(INVALID_OPERATION));
+        assert_eq!((api().finish_compute)(), 0);
+        gl.expect(0);
+    }
+}

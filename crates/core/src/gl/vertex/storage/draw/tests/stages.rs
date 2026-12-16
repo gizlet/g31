@@ -184,3 +184,79 @@ fn pinned_history_survives_store_replacement_and_preserves_overlapping_byte_orde
     drop(pending);
     assert!(refs.iter().all(|r| r.strong_count() == 0));
 }
+#[test]
+fn image_dispatch_freezes_only_the_requested_words_and_keeps_the_charge() {
+    context(|_| {
+        let mut name = 0;
+        // SAFETY: a single writable name followed by a 64-byte copy.
+        unsafe {
+            generate(1, &mut name);
+            bind_buffer(INDIRECT, name);
+            let words = std::array::from_fn::<_, 16, _>(|i| i as u32);
+            data(INDIRECT, 64, words.as_ptr().cast(), 0x88e8);
+        }
+        let (store, span) = current(|c| arguments(c, 52).map(Some)).unwrap();
+        assert_eq!(span, 52..64);
+        let charged = lock(&store).gpu_budget.clone();
+        let source = upload::stage_command(&store, span.clone(), |w| {
+            assert!(matches!(
+                store.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert_eq!(w.span, 52..64);
+            Ok(Frozen {
+                buffer: w.store.data[w.span.clone()].to_vec(),
+                offset: 0,
+                bytes: 12,
+                _charge: Arc::new(Charge::reserve(&w.store.gpu_budget, 4096)?),
+            })
+        })
+        .unwrap();
+        // No store lock may remain while waiting or copying prior writes.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut peer = store.try_lock().expect("GL lock held across completion");
+                    peer.resize(63).unwrap();
+                    peer.data.fill(0x77);
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(
+            source.buffer,
+            [13u32, 14, 15].map(u32::to_le_bytes).as_flattened()
+        );
+        assert_eq!(charged.load(Ordering::Acquire), 4096);
+        assert_eq!(
+            upload::stage_command(&store, span, |_| -> Result<()> {
+                panic!("truncated before staging")
+            }),
+            Err(INVALID_OPERATION)
+        );
+        drop(source);
+        assert_eq!(charged.load(Ordering::Acquire), 0);
+        // SAFETY: entry signatures match the corresponding GL calls.
+        unsafe {
+            let map = entry!(
+                c"glMapBufferRange",
+                extern "C" fn(u32, isize, isize, u32) -> Handle
+            );
+            let unmap = entry!(c"glUnmapBuffer", extern "C" fn(u32) -> u8);
+            assert!(!map(INDIRECT, 0, 4, 1).is_null());
+            assert_eq!(
+                upload::stage_command(&store, 4..16, |_| -> Result<()> {
+                    panic!("mapped command")
+                }),
+                Err(INVALID_OPERATION)
+            );
+            assert_eq!(unmap(INDIRECT), 1);
+        }
+        let failed = upload::stage_command(&store, 4..16, |w| -> Result<()> {
+            let _charge = Charge::reserve(&w.store.gpu_budget, 4096)?;
+            Err(OUT_OF_MEMORY)
+        });
+        assert_eq!(failed, Err(OUT_OF_MEMORY));
+        assert_eq!(charged.load(Ordering::Acquire), 0);
+    });
+}

@@ -38,6 +38,13 @@ pub(super) struct Storage {
     pub indexed: bool,
 }
 
+/// The device path never inspects indirect command words on the CPU.
+#[derive(Clone, Copy)]
+pub(super) enum Dispatch {
+    Direct([u32; 3]),
+    Indirect(isize),
+}
+
 enum Output {
     Buffer(Box<Storage>),
     Image {
@@ -184,38 +191,39 @@ impl ComputeProgram {
         }
     }
 
-    fn dispatch(&self, c: &mut Binding, groups: [u32; 3]) -> Result<()> {
-        if groups.iter().zip(MAX_GROUPS).any(|(&n, max)| n > max) {
-            return Err(INVALID_VALUE);
+    fn dispatch(&self, c: &mut Binding, request: Dispatch) -> Result<()> {
+        if let Dispatch::Direct(groups) = request {
+            if groups.iter().zip(MAX_GROUPS).any(|(&n, max)| n > max) {
+                return Err(INVALID_VALUE);
+            }
+            if groups.contains(&0) {
+                return Ok(());
+            }
         }
-        if groups.contains(&0) {
-            return Ok(());
-        }
+        // Keep the same linked uniform snapshot through command capture and
+        // any wait for a previous GPU producer.
         let words = *lock(&self.words);
         match &self.output {
             Output::Buffer(b) => {
-                if groups[1] != 1 || !b.indexed && groups != [1; 3] {
-                    return Err(INVALID_OPERATION);
+                let inputs = &words[..usize::from(b.kernel.stats().input_words)];
+                match request {
+                    Dispatch::Direct(groups) => {
+                        if groups[1] != 1 || !b.indexed && groups != [1; 3] {
+                            return Err(INVALID_OPERATION);
+                        }
+                        vertex::dispatch(
+                            c, self.slot, &b.kernel, inputs, self.local, groups, b.indexed,
+                        )
+                    }
+                    Dispatch::Indirect(offset) => vertex::dispatch_indirect(
+                        c, self.slot, &b.kernel, inputs, self.local, offset,
+                    ),
                 }
-                vertex::dispatch(
-                    c,
-                    self.slot,
-                    &b.kernel,
-                    &words[..usize::from(b.kernel.stats().input_words)],
-                    self.local,
-                    groups,
-                    b.indexed,
-                )
             }
             Output::Image {
                 kernel,
                 source_unit,
             } => {
-                let grid = g31_linux::ImageStoreGrid::new(
-                    [groups[0], groups[1]],
-                    [self.local[0], self.local[1]],
-                )
-                .map_err(|_| INVALID_OPERATION)?;
                 let mut inputs = [0u32; 62];
                 for (dst, src) in inputs[..kernel.input_words()]
                     .iter_mut()
@@ -228,7 +236,8 @@ impl ComputeProgram {
                     self.slot,
                     *source_unit,
                     kernel,
-                    grid,
+                    [self.local[0], self.local[1]],
+                    request,
                     &inputs[..kernel.input_words()],
                 )
             }
@@ -245,7 +254,8 @@ fn check(c: &Binding) -> Result<()> {
 extern "C" fn dispatch(x: u32, y: u32, z: u32) {
     current(|c| {
         check(c)?;
-        c.compute_program()?.dispatch(c, [x, y, z])
+        c.compute_program()?
+            .dispatch(c, Dispatch::Direct([x, y, z]))
     })
 }
 extern "C" fn indirect(offset: isize) {
@@ -256,18 +266,9 @@ extern "C" fn indirect(offset: isize) {
             // A headless context can validate CPU-only calls but never
             // executes a nonempty dispatch. Do not route a GPU BO here.
             let groups = vertex::indirect(c, offset)?;
-            return program.dispatch(c, groups);
+            return program.dispatch(c, Dispatch::Direct(groups));
         }
-        let storage = program.storage().ok_or(INVALID_OPERATION)?;
-        let words = *lock(&program.words);
-        vertex::dispatch_indirect(
-            c,
-            program.slot,
-            &storage.kernel,
-            &words[..usize::from(storage.kernel.stats().input_words)],
-            program.local,
-            offset,
-        )
+        program.dispatch(c, Dispatch::Indirect(offset))
     })
 }
 extern "C" fn set_uint(location: i32, value: u32) {

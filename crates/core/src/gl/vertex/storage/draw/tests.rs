@@ -1,7 +1,6 @@
 //! Use real ES names, shared contexts and VAOs. The backend-free probe
 //! records only source intervals. It never decodes a simulated command.
 use super::*;
-mod stages;
 use crate::gl::dispatch::table;
 use std::ptr::{null_mut, without_provenance};
 
@@ -12,6 +11,8 @@ macro_rules! entry {
         std::mem::transmute::<*const c_void, $sig>(p)
     }};
 }
+
+mod stages;
 
 fn inspect(at: usize, width: u32) -> Result<DrawInputs<usize>> {
     current(|c| Ok(Some(storage::inspect_draw(c, at, width)))).unwrap()

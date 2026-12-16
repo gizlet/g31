@@ -3,6 +3,7 @@
 use super::*;
 
 mod upload;
+pub(super) use upload::freeze_command;
 
 #[cfg(test)]
 mod tests;

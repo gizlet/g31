@@ -2,12 +2,21 @@
 //! real JS1 fence succeeds. No texture lock crosses submission or waiting.
 use super::*;
 use crate::gl::{
+    compute::Dispatch,
     framebuffer::Plane,
     texture::image::{LoadPlan, StorePlan},
 };
-use g31_linux::{ImageStoreGrid, ImageStoreKernel, ImageStoreSource};
+use g31_linux::{ImageStoreGrid, ImageStoreKernel, ImageStoreSource, IndirectImageResult};
+
+struct Indirect {
+    // The Buffer pins the physical generation. Frozen also keeps the GL
+    // page charge until the helper can no longer read this command.
+    _command: draw::Frozen,
+    result: IndirectImageResult,
+}
 
 struct Pending {
+    indirect: Option<Indirect>,
     // Pin a CPU-backed source generation (and its upload charge) until
     // the kernel has finished reading. Later subuploads must copy on write.
     _source: Option<LoadPlan>,
@@ -58,6 +67,13 @@ fn retire<T>(
 impl Pending {
     fn complete(self, timeout: Duration) -> Result<()> {
         self.fence.wait(timeout).map_err(|_| CONTEXT_LOST)?;
+        if let Some(indirect) = self.indirect
+            && !indirect.result.executed().map_err(|_| CONTEXT_LOST)?
+        {
+            // A legal zero grid has a completed fence but no write. Keep
+            // the old identity, including any newer shared-context upload.
+            return Ok(());
+        }
         self.output.initialized.store(true, Ordering::Release);
         self.target.publish(self.output)
     }
@@ -132,14 +148,65 @@ impl Access {
     }
 }
 
+enum Launch {
+    Direct(ImageStoreGrid),
+    Indirect(Store, Range<usize>),
+}
+
+impl Launch {
+    fn capture(c: &Binding, local: [u32; 2], request: Dispatch) -> Result<Self> {
+        match request {
+            Dispatch::Direct([x, y, _]) => ImageStoreGrid::new([x, y], local)
+                .map(Self::Direct)
+                .map_err(|_| INVALID_OPERATION),
+            Dispatch::Indirect(offset) => {
+                // Validate the command even if the destination is unbound.
+                let (store, span) = arguments(c, offset)?;
+                Ok(Self::Indirect(store, span))
+            }
+        }
+    }
+
+    fn full_write(&self, size: [u32; 2]) -> Result<bool> {
+        let Self::Direct(grid) = self else {
+            // The group's actual extent is unknown until the helper runs.
+            // Always preserve the previous contents, including for NULL.
+            return Ok(false);
+        };
+        if grid.scratch_bytes(size).map_err(|_| OUT_OF_MEMORY)?
+            > crate::gl::texture::MAX_STORAGE as u64
+        {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(grid.written(size) == size)
+    }
+}
+
 pub(in crate::gl) fn dispatch_image(
     c: &mut Binding,
     unit: u32,
     source_unit: Option<u32>,
     kernel: &ImageStoreKernel,
-    grid: ImageStoreGrid,
+    local: [u32; 2],
+    request: Dispatch,
     words: &[u32],
 ) -> Result<()> {
+    // Producer waits and partial-level seeding can fail before submission.
+    // Any lost-device error must poison subsequent progress as well.
+    let result = issue(c, unit, source_unit, kernel, local, request, words);
+    observe(c, result)
+}
+
+fn issue(
+    c: &mut Binding,
+    unit: u32,
+    source_unit: Option<u32>,
+    kernel: &ImageStoreKernel,
+    local: [u32; 2],
+    request: Dispatch,
+    words: &[u32],
+) -> Result<()> {
+    let launch = Launch::capture(c, local, request)?;
     progress(c, false)?;
     if source_unit.is_some() != kernel.reads_image() {
         return Err(INVALID_OPERATION);
@@ -148,8 +215,7 @@ pub(in crate::gl) fn dispatch_image(
         return Ok(());
     };
     let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
-    let changed = c.inputs.storage.images.before_write(&access);
-    if observe(c, changed)? {
+    if c.inputs.storage.images.before_write(&access)? {
         // Reacquire BOTH levels after publication. The source and the
         // untouched destination texels may depend on different writers.
         drop(access);
@@ -160,10 +226,7 @@ pub(in crate::gl) fn dispatch_image(
     }
     let Access { store: plan, load } = access;
     let size = plan.size();
-    if grid.scratch_bytes(size).map_err(|_| OUT_OF_MEMORY)? > crate::gl::texture::MAX_STORAGE as u64
-    {
-        return Err(OUT_OF_MEMORY);
-    }
+    let full = launch.full_write(size)?;
 
     // The temporary read guard spans preparation and submission. A
     // successful submission takes its own lease on the source buffer.
@@ -174,25 +237,52 @@ pub(in crate::gl) fn dispatch_image(
         size: p.plane.size,
         stride: p.plane.stride,
     });
-    let plane = plan.prepare(&device, grid.written(size) == size)?;
-    let fence = device
-        .dispatch_image_with_source(
-            kernel,
-            grid,
-            words,
-            source,
-            &plane.buffer,
-            u64::from(plane.offset),
-            size,
-            plane.stride,
-            &[],
-        )
-        .map_err(|e| {
-            let err = classify(&device, e);
-            c.inputs.submission_failed |= err == CONTEXT_LOST;
-            err
-        })?;
+    let plane = plan.prepare(&device, full)?;
+    let offset = u64::from(plane.offset);
+    let submitted = match launch {
+        Launch::Direct(grid) => device
+            .dispatch_image_with_source(
+                kernel,
+                grid,
+                words,
+                source,
+                &plane.buffer,
+                offset,
+                size,
+                plane.stride,
+                &[],
+            )
+            .map(|f| (f, None)),
+        Launch::Indirect(store, span) => {
+            let command = draw::freeze_command(&device, &store, span)?;
+            device
+                .dispatch_image_indirect(
+                    kernel,
+                    local,
+                    words,
+                    source,
+                    &plane.buffer,
+                    offset,
+                    size,
+                    plane.stride,
+                    &command.buffer,
+                    command.offset,
+                    &[],
+                )
+                .map(|(f, result)| {
+                    (
+                        f,
+                        Some(Indirect {
+                            _command: command,
+                            result,
+                        }),
+                    )
+                })
+        }
+    };
+    let (fence, indirect) = submitted.map_err(|e| classify(&device, e))?;
     c.inputs.storage.images.0.push_back(Pending {
+        indirect,
         _source: load,
         target: plan,
         output: plane,
