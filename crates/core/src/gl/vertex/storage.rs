@@ -5,6 +5,7 @@ use super::*;
 mod draw;
 mod geometry;
 mod indirect;
+pub(super) mod uniform;
 #[cfg(test)]
 pub(super) use draw::inspect_draw;
 pub(super) use draw::{DrawInputs, draw_inputs};
@@ -274,6 +275,9 @@ pub(in crate::gl) extern "C" fn finish() -> u32 {
 
 fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {
     command(|c| {
+        if target == uniform::TARGET {
+            return uniform::bind(c, index, name, range);
+        }
         if target == feedback::BUFFER {
             return feedback::bind_buffer(c, index, name, range);
         }
@@ -319,6 +323,9 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
 }
 
 fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
+    if matches!(name, 0x8a28..=0x8a2a) {
+        return c.inputs.uniform.indexed(c.client, name, index);
+    }
     if matches!(name, 0x8c8f | 0x8c84 | 0x8c85) {
         return c.inputs.feedback.indexed(c.client, name, index);
     }

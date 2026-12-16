@@ -178,6 +178,7 @@ impl Names {
 pub(super) struct Inputs {
     budget: budget::Usage,
     storage: storage::Bindings,
+    uniform: storage::uniform::Bindings,
     feedback: feedback::Bindings,
     queries: query::Queries,
     submission_failed: bool,
@@ -255,6 +256,7 @@ impl Inputs {
             0x8f37 => Ok(&mut self.copy_write),
             0x88eb => Ok(&mut self.pixel_pack),
             0x88ec => Ok(&mut self.pixel_unpack),
+            storage::uniform::TARGET => Ok(&mut self.uniform.generic),
             storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
             storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
             storage::DRAW if client == Client::Es => Ok(&mut self.storage.draw),
@@ -273,6 +275,7 @@ impl Inputs {
         forget(&mut self.pixel_pack);
         forget(&mut self.pixel_unpack);
         self.storage.forget(store);
+        self.uniform.forget(store);
         self.feedback.forget(store);
         if let Ok(array) = self.vaos.active_mut() {
             forget(&mut array.element);
@@ -315,6 +318,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8f37 => Ok(number(&c.inputs.copy_write)),
         0x88ed => Ok(number(&c.inputs.pixel_pack)),
         0x88ef => Ok(number(&c.inputs.pixel_unpack)),
+        0x8a28 | 0x8a2f | 0x8a30 | 0x8a34 => storage::uniform::integer(c, name),
         _ if c.client == Client::Es => storage::integer(c, name),
         _ if c.compatibility => vao::conventional::integer(c, name),
         _ => Err(INVALID_ENUM),
