@@ -12,6 +12,7 @@ use g31_execution::{Address, AddressSpace, Chain, CheckedChain, Mapping};
 use std::{borrow::Cow, io, sync::OnceLock};
 
 pub(super) mod robust;
+pub(super) mod workgroup;
 
 #[cfg(test)]
 mod tests;
@@ -204,6 +205,7 @@ impl Launch<'_> {
             preload,
             params,
             literals: 0,
+            wls: None,
         }
         .graph(shader, expected, image, || {
             self.image(job.gpu_va, code.gpu_va, base)
@@ -223,6 +225,7 @@ struct Command<'a> {
     preload: u32,
     params: &'a [u32],
     literals: usize,
+    wls: Option<workgroup::Local>,
 }
 
 impl Command<'_> {
@@ -243,6 +246,7 @@ impl Command<'_> {
             preload,
             params,
             literals,
+            wls,
         } = self;
         if job.bda
             || code.bda
@@ -275,9 +279,9 @@ impl Command<'_> {
             || word(36) != (x | x << 5 | x << 10 | y << 16 | y << 22 | x << 28)
             || word(40) != ((local.ilog2() + 3) << 26)
             || word(64) != 3
-            || word(208) != 2 << 12
+            || word(208) != (2 << 12 | (u32::from(wls.is_some()) << 11))
             || word(240) != preload
-            || word(260) != 31
+            || word(260) != wls.map_or(31, |w| w.control)
             || params.len() + literals > (COMPUTE_BYTES - 328) / 4
             || params
                 .iter()
@@ -300,7 +304,16 @@ impl Command<'_> {
         let mut chain = Chain::new(root);
         chain.reference(root, push, pointer(112));
         chain.reference(root, rsd, pointer(120));
-        chain.reference(root, Address::new(control, 256, 32), pointer(176));
+        let local_storage = Address::new(control, 256, 32);
+        chain.reference(root, local_storage, pointer(176));
+        if let Some(w) = wls {
+            let local = space.insert(w.mapping).map_err(io::Error::other)?;
+            chain.reference(
+                local_storage,
+                Address::new(local, 0, u64::from(w.bytes)),
+                pointer(272),
+            );
+        }
         chain.reference(
             rsd,
             Address::new(executable, 0, shader.len() as u64),

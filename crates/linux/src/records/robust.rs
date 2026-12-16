@@ -115,15 +115,15 @@ impl Kernel<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Output {
-    grid: Dispatch1D,
-    target: Mapping,
-    offset: u64,
-    range: u64,
+pub(super) struct Output {
+    pub grid: Dispatch1D,
+    pub target: Mapping,
+    pub offset: u64,
+    pub range: u64,
 }
 
 impl Output {
-    fn base(self) -> io::Result<u64> {
+    pub(super) fn base(self) -> io::Result<u64> {
         let base = self
             .target
             .gpu_va
@@ -144,7 +144,10 @@ impl Output {
     }
 
     fn plan(self, kernel: Kernel<'_>, scratch: Mapping) -> io::Result<Plan> {
-        let stride = kernel.stride()?;
+        self.guard(kernel.stride()?, scratch)
+    }
+
+    pub(super) fn guard(self, stride: u64, scratch: Mapping) -> io::Result<Plan> {
         let plan =
             Plan::new(self.grid, stride, self.range, scratch.gpu_va).map_err(io::Error::other)?;
         let (groups, local) = self.grid.dimensions();
@@ -204,14 +207,36 @@ impl Output {
             preload,
             params,
             literals,
+            wls: None,
         }
         .graph(shader, &kernel.code(plan)?, image, || {
             kernel.image(job.gpu_va, code.gpu_va, base, plan)
         })?;
+        Self::attach(
+            &mut space,
+            &mut chain,
+            code,
+            scratch,
+            shader,
+            plan,
+            kernel.fields(plan),
+        )?;
+        Ok((space, chain))
+    }
+
+    pub(super) fn attach(
+        space: &mut AddressSpace,
+        chain: &mut Chain,
+        code: Mapping,
+        scratch: Mapping,
+        shader: &[u8],
+        plan: Plan,
+        fields: (u64, Option<u64>),
+    ) -> io::Result<()> {
         let sink = space.insert(scratch).map_err(io::Error::other)?;
         let binary = Address::new(code.bo(), 0, shader.len() as u64);
         let refs = plan.scratch_refs(shader).map_err(io::Error::other)?;
-        let (start, boundary) = kernel.fields(plan);
+        let (start, boundary) = fields;
         if refs
             .iter()
             .map(|&(k, _)| k)
@@ -222,7 +247,7 @@ impl Output {
         for (k, va) in refs {
             chain.reference(binary, Address::new(sink, k, plan.scratch_bytes() - k), va);
         }
-        Ok((space, chain))
+        Ok(())
     }
 
     fn prepare(self, d: &Device, kernel: Kernel<'_>) -> io::Result<Prepared> {

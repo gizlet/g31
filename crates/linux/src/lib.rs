@@ -96,6 +96,7 @@ struct Render {
     fd: File,
     id: u64,
     info: DeviceInfo,
+    workgroup: Option<records::workgroup::Limits>,
     buffers: memory::Registry,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     lost: std::sync::atomic::AtomicBool,
@@ -136,8 +137,12 @@ impl Device {
                 fd,
                 |d| &d.fd,
                 |fd| {
+                    let info = DeviceInfo::query(&fd)?;
+                    // Missing optional thread properties disable only WLS.
+                    let workgroup = records::workgroup::Limits::query(&info, |key| param(&fd, key));
                     Ok(Render {
-                        info: DeviceInfo::query(&fd)?,
+                        info,
+                        workgroup,
                         fd,
                         id: next_id()?,
                         buffers: Default::default(),

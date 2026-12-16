@@ -1040,6 +1040,7 @@ pub(crate) mod faults {
     use crate::{Coherency, DeviceInfo};
 
     mod visibility_pair;
+    mod workgroup;
 
     // Real reference counting and file lifetimes, but no GPU. The inert file
     // is one end of an unconnected pair, never a DRM device.
@@ -1051,6 +1052,7 @@ pub(crate) mod faults {
             buffers: Default::default(),
             progress: Default::default(),
             lost: Default::default(),
+            workgroup: None,
             info: DeviceInfo {
                 drm_version: [1, 6, 0],
                 gpu_id: 0x7003,
