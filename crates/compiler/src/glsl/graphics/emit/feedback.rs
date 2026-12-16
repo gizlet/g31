@@ -90,6 +90,9 @@ impl FeedbackProgram {
                 Push::Literal(v) => v,
                 Push::Draw(_) => return Err(error(1, "draw system input in vertex feedback")),
                 Push::PrimitiveId => return Err(error(1, "fragment input in vertex feedback")),
+                Push::TexelCount => {
+                    return Err(error(1, "texel buffer only valid in fragment shader"));
+                }
                 Push::Uniform(i) => values[i as usize].to_bits(),
                 Push::Block(_) => return Err(error(1, "unresolved feedback block word")),
                 // The first three register pairs remain reserved but no

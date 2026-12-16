@@ -393,6 +393,18 @@ pub enum GraphicsOp {
     DiscardNegative(u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
+    /// r8 is the original signed index. Use an unsigned comparison to
+    /// redirect negative and oversized coordinates to texel zero in r9.
+    TexelIndex(u8),
+    /// FS attribute zero, instance zero. The conversion descriptor and
+    /// address in r4..6 feed the next LD_CVT directly.
+    TexelAddress,
+    TexelLoad,
+    /// Mask out a texel redirected by TexelIndex. Preserve in-range bits.
+    TexelMask {
+        lane: u8,
+        limit: u8,
+    },
     /// Read the second view of the same D24S8 surface into r4..7.
     SampleDepth,
     /// Round the rescaled 8-bit stencil value in r6 into r5.
@@ -442,6 +454,8 @@ impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
             Self::Attribute | Self::AttributeAt(_) | Self::VaryingAddress(_) => 2,
+            Self::TexelAddress => 2,
+            Self::TexelLoad => 5,
             Self::Interpolate
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
@@ -560,6 +574,33 @@ impl GraphicsOp {
                     0xc8ca0,
                     header,
                 )
+            }
+            TexelIndex(limit) | TexelMask { limit, .. } => {
+                if limit >= 64 {
+                    return Err(Error::InvalidUniform);
+                }
+                let dst = match self {
+                    TexelMask { lane, .. } if lane < 4 => lane,
+                    TexelIndex(_) => 9,
+                    _ => return Err(Error::InvalidRegister),
+                };
+                let keep = if dst == 9 { 8 } else { dst };
+                let (regs, s) = ports(dst, &[8, keep], false)?;
+                let op =
+                    0x2e7000 | (s & 7) | (4 + u32::from(limit & 1)) << 3 | 3 << 6 | (s >> 3) << 9;
+                clause(regs | u128::from(0x80 + limit / 2), op, ADD_NOP, header)
+            }
+            TexelAddress => {
+                if next != Some(TexelLoad) {
+                    return Err(Error::InvalidJob);
+                }
+                // LEA_ATTR_IMM.auto at attribute zero. FAU zero supplies
+                // the instance argument, with only port 0 enabled.
+                clause((9 << 20) | (32 << 25), FMA_NOP, 0xc8020, header | (4 << 18))
+            }
+            TexelLoad => {
+                let regs = (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31);
+                clause(regs, FMA_NOP, 0xc9688, header)
             }
             Sample2D => clause((8 << 20) | (9 << 25) | (8 << 31), FMA_NOP, 0x58008, header),
             SampleDepth => clause(

@@ -3,10 +3,11 @@ use super::{
     Qualifiers, Result, STAGE_BLOCKS, Scalar, Shape, error,
 };
 
-fn name<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
+fn name<'a>(p: &mut Parser<'a>, language: Language) -> Result<&'a str> {
     let line = p.current().line;
     let name = p.name()?;
     if Shape::parse(name).is_some()
+        || language.buffer_keyword(name)
         || matches!(
             name,
             "sampler2D" | "samplerCube" | "sampler3D" | "atomic_uint" | "double"
@@ -147,7 +148,7 @@ impl Declarations {
             }
             let dimensions = self.dimensions(p)?;
             loop {
-                let field = name(p)?;
+                let field = name(p, self.language)?;
                 if fields.iter().any(|(s, _)| s == field) {
                     return Err(error(line, "duplicate uniform member"));
                 }
@@ -201,7 +202,7 @@ impl Declarations {
         }
         if structure {
             p.take()?;
-            let ty = name(p)?;
+            let ty = name(p, self.language)?;
             self.global(ty, line)?;
             let fields = self.fields(p, false)?;
             p.expect(";")?;
@@ -230,7 +231,7 @@ impl Declarations {
             };
             return Ok(true);
         }
-        let ty = name(p)?;
+        let ty = name(p, self.language)?;
         self.global(ty, line)?;
         let fields = self.fields(p, true)?;
         let record = Node::record(ty, &fields, usize::from(row_major.unwrap_or(false)), line)?;
@@ -246,7 +247,7 @@ impl Declarations {
             if self.language == Language::Desktop(140) {
                 return Err(error(line, "block instances require GLSL 1.50"));
             }
-            let instance = name(p)?;
+            let instance = name(p, self.language)?;
             self.global(instance, line)?;
             let dims = self.dimensions(p)?;
             p.expect(";")?;

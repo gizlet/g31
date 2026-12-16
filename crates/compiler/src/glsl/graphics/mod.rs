@@ -23,6 +23,12 @@ pub enum Stage {
     Fragment,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Fetch {
+    Literal(u32),
+    Block(usize),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     Es(u16),
@@ -31,6 +37,17 @@ pub enum Language {
 }
 
 impl Language {
+    // GLSL 1.30 reserves only samplerBuffer. ES 3.00 and 3.10 reserve
+    // all three names even before the ES 3.20 sampler types are available.
+    fn buffer_keyword(self, name: &str) -> bool {
+        match self {
+            Self::Desktop(130) => name == "samplerBuffer",
+            Self::Desktop(140..) | Self::Es(300..) => {
+                matches!(name, "samplerBuffer" | "isamplerBuffer" | "usamplerBuffer")
+            }
+            _ => false,
+        }
+    }
     fn modern(self) -> bool {
         matches!(self, Self::Es(300..) | Self::Desktop(130..))
     }
@@ -115,6 +132,7 @@ pub struct Shader<'a> {
     sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
+    fetch: Option<Fetch>,
     sampled_binding: Option<(u32, u32)>,
     uv: Option<Decl<'a>>,
     color: Option<Decl<'a>>,
@@ -203,6 +221,8 @@ struct Reader<'a> {
     profile: Profile,
     compat_fragment: bool,
     sampler: Option<&'a str>,
+    buffer_sampler: bool,
+    fetch: Option<Fetch>,
     sampled: bool,
     sample_point: bool,
     uv: Option<Decl<'a>>,
@@ -449,6 +469,13 @@ impl<'a> Reader<'a> {
         let ty = self.p.take()?;
         let width = if self.profile == Profile::Sampled && ty.text == "sampler2D" {
             0
+        } else if self.profile == Profile::Sampled
+            && ty.text == "samplerBuffer"
+            && matches!(self.language, Language::Desktop(140..) | Language::Es(320))
+            && (precision || !matches!(self.language, Language::Es(_)))
+        {
+            self.buffer_sampler = true;
+            0
         } else if !precision && !self.default_precision {
             return Err(error(line, "expected explicit floating-point precision"));
         } else if ty.text == "mat4" {
@@ -472,7 +499,8 @@ impl<'a> Reader<'a> {
             || self.extra.iter().any(|(d, _)| d.name == name)
             || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
-            || name == "sampler2D"
+            || self.language.buffer_keyword(name)
+            || matches!(name, "sampler2D" | "texelFetch")
             || (self.profile == Profile::Compatibility && name == "ftransform")
             || (self.profile == Profile::Sampled && matches!(name, "texture" | "texture2D"))
         {
@@ -486,7 +514,41 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn buffer_fetch(&mut self, line: usize) -> Result<Value> {
+        if !self.buffer_sampler || self.sampled {
+            return Err(error(line, "expected one samplerBuffer fetch"));
+        }
+        self.p.expect("(")?;
+        if Some(self.p.name()?) != self.sampler {
+            return Err(error(line, "unknown buffer sampler"));
+        }
+        self.p.expect(",")?;
+        let root = self.p.current();
+        self.fetch = Some(
+            if self.lookup(root.text).is_none()
+                && let Some(index) = self.blocks.operand(&mut self.p)?
+            {
+                if index.shape.scalar != blocks::Scalar::Int || index.slots.len() != 1 {
+                    return Err(error(line, "expected a signed integer texel index"));
+                }
+                Fetch::Block(self.block_node(index.slots[0], line)?)
+            } else {
+                let neg = self.p.eat("-");
+                let n = self.p.decimal()?;
+                if n > i32::MAX as u32 + u32::from(neg) {
+                    return Err(error(line, "texel index out of range"));
+                }
+                Fetch::Literal(if neg { n.wrapping_neg() } else { n })
+            },
+        );
+        self.p.expect(")")?;
+        self.texel(line)
+    }
+
     fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
+        if self.buffer_sampler {
+            return Err(error(line, "samplerBuffer requires texelFetch"));
+        }
         if self.sampled || (self.language.modern() != modern && !(self.compat_fragment && !modern))
         {
             return Err(error(
@@ -505,6 +567,10 @@ impl<'a> Reader<'a> {
             return Err(error(line, "unknown texture coordinates"));
         }
         self.p.expect(")")?;
+        self.texel(line)
+    }
+
+    fn texel(&mut self, line: usize) -> Result<Value> {
         self.sampled = true;
         let mut value = Value {
             idx: [0; 16],
@@ -686,6 +752,7 @@ impl<'a> Reader<'a> {
                 let matrix = self.compat_matrix(t.line)?;
                 self.multiply(matrix, vertex, t.line)?
             }
+            "texelFetch" if self.profile == Profile::Sampled => self.buffer_fetch(t.line)?,
             "texture" | "texture2D" if self.profile == Profile::Sampled => {
                 self.sample(t.line, t.text == "texture")?
             }
@@ -1077,6 +1144,7 @@ impl<'a> Reader<'a> {
             sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
+            fetch: self.fetch,
             sampled_binding: None,
             uv: self.uv,
             color: self.color,
@@ -1093,6 +1161,9 @@ impl<'a> Reader<'a> {
             ),
         };
         if self.profile == Profile::Sampled {
+            if self.fetch.is_some() && (self.input.is_some() || self.color_varying.is_some()) {
+                return Err(error(tail.line, "buffer texture with varyings unsupported"));
+            }
             let live = emit::live_inputs(&shader, None);
             if !self.sampled || live & 15 == 0 {
                 return Err(error(tail.line, "expected live texture lookup"));
@@ -1181,8 +1252,10 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
             profile = if p.tokens[p.at..]
                 .iter()
                 .take_while(|t| t.text != "void")
-                .any(|t| t.text == "sampler2D")
-            {
+                .any(|t| {
+                    t.text == "sampler2D"
+                        || (language == Language::Desktop(140) && t.text == "samplerBuffer")
+                }) {
                 Profile::Sampled
             } else {
                 Profile::Plain
@@ -1227,6 +1300,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         profile,
         compat_fragment,
         sampler: None,
+        buffer_sampler: false,
+        fetch: None,
         sampled: false,
         sample_point: false,
         uv: None,

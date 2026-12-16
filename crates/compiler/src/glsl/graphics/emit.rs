@@ -32,6 +32,7 @@ enum Push {
     // ordinary uniforms. The final link replaces every such entry.
     Block(usize),
     PrimitiveId,
+    TexelCount,
     Draw(u8),
     Literal(u32),
     Viewport(u8),
@@ -263,7 +264,39 @@ impl Program {
         values: &[f32],
         id: u32,
     ) -> Result<Vec<u32>> {
-        self.resolve_push(stage, viewport, values, id, None)
+        self.resolve_push(stage, viewport, values, id, None, None)
+    }
+    pub fn buffer_sampler(&self) -> bool {
+        self.fragment_push.contains(&Push::TexelCount)
+    }
+    /// Exact 64-bit pairs in the fragment renderer state's FAU preload.
+    pub fn fragment_push_pairs(&self) -> u32 {
+        self.fragment_push.len().div_ceil(2) as u32
+    }
+    pub fn texel_count_slot(&self) -> Option<u8> {
+        self.fragment_push
+            .iter()
+            .position(|w| *w == Push::TexelCount)
+            .map(|i| i as u8)
+    }
+    pub fn push_for_buffer(
+        &self,
+        viewport: [u32; 2],
+        values: &[f32],
+        id: u32,
+        view: &g31_bifrost::texel::Prepared,
+    ) -> Result<Vec<u32>> {
+        if !self.buffer_sampler() {
+            return Err(error(1, "missing buffer sampler"));
+        }
+        self.resolve_push(
+            Stage::Fragment,
+            viewport,
+            values,
+            id,
+            None,
+            Some(view.texels()),
+        )
     }
     /// Stage-local word offsets in BaseVertex, BaseInstance, DrawIndex order.
     /// An unused field has no storage. These are distinct from literals.
@@ -276,7 +309,7 @@ impl Program {
         })
     }
     pub fn push_for_draw(&self, viewport: [u32; 2], params: DrawParameters) -> Result<Vec<u32>> {
-        self.resolve_push(Stage::Vertex, viewport, &[], 0, Some(params))
+        self.resolve_push(Stage::Vertex, viewport, &[], 0, Some(params), None)
     }
     fn resolve_push(
         &self,
@@ -285,6 +318,7 @@ impl Program {
         values: &[f32],
         id: u32,
         draw: Option<DrawParameters>,
+        texels: Option<u32>,
     ) -> Result<Vec<u32>> {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
             if stage == Stage::Fragment {
@@ -308,6 +342,7 @@ impl Program {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::Block(_) => return Err(error(1, "unresolved block word")),
                 Push::PrimitiveId => (id as f32).to_bits(),
+                Push::TexelCount => texels.ok_or(error(1, "missing texel buffer descriptor"))?,
                 Push::Draw(index) => {
                     let p = draw.ok_or(error(1, "missing vertex draw parameters"))?;
                     [p.base_vertex, p.base_instance, p.draw_index][usize::from(index)]
@@ -563,7 +598,34 @@ impl Emitter<'_> {
                 })?;
             }
         }
-        if inputs & 15 != 0 {
+        if inputs & 15 != 0
+            && let Some(fetch) = self.shader.fetch
+        {
+            let index = match fetch {
+                super::Fetch::Literal(bits) => self.literal(8, bits, 1)?,
+                super::Fetch::Block(id) => Op::Push {
+                    dst: 8,
+                    word: self.block_word(id, 1)?,
+                },
+            };
+            self.emit(index)?;
+            let limit = self
+                .slots
+                .iter()
+                .position(|p| *p == Push::TexelCount)
+                .ok_or(error(1, "unbound texel count"))? as u8;
+            self.emit(Op::TexelIndex(limit))?;
+            self.emit(Op::TexelAddress)?;
+            self.emit(Op::TexelLoad)?;
+            for lane in 0..4 {
+                self.emit(Op::TexelMask { lane, limit })?;
+            }
+            if !direct {
+                for i in 0..4 {
+                    self.emit(Op::Move { dst: 8 + i, src: i })?;
+                }
+            }
+        } else if inputs & 15 != 0 {
             self.emit(if self.shader.sample_point {
                 Op::PointCoord
             } else if self
@@ -783,6 +845,11 @@ fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u128 {
         }
         if let Expr::Input(_, index) = node {
             mask |= 1 << index;
+            if index < 4
+                && let Some(super::Fetch::Block(id)) = shader.fetch
+            {
+                live[id] = true;
+            }
             if index == super::TABLE_INPUT
                 && let Ok(n) = shader.tables.binary_search_by_key(&i, |t| t.output)
             {
@@ -868,6 +935,12 @@ fn prepare<'a>(
             }
             slots.push(Push::Block(slot));
         }
+    }
+    if shader.fetch.is_some() {
+        if slots.len() >= 64 {
+            return Err(error(1, "no texel count push word"));
+        }
+        slots.push(Push::TexelCount);
     }
     let primitive_slot = if primitive {
         if shader.stage != Stage::Fragment || slots.len() >= 64 {

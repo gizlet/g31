@@ -1,0 +1,149 @@
+pub fn word(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn address(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+fn half(raw: u16) -> u32 {
+    let sign = u32::from(raw & 0x8000) << 16;
+    let fraction = u32::from(raw & 1023);
+    sign | match (raw >> 10) & 31 {
+        0 => ((fraction as f32) / 16_777_216.).to_bits(),
+        31 => 0x7f800000 | fraction << 13,
+        biased => (u32::from(biased) + 112) << 23 | fraction << 13,
+    }
+}
+
+/// Decode the v7 format family and channel-count bits directly. The
+/// production format enum is deliberately unavailable to this model.
+fn convert(attribute: u32, format: u32, pixel: &[u8]) -> [u32; 4] {
+    let channels = ((format >> 3) & 3) as usize + 1;
+    let family = format & !0x18;
+    assert_eq!((attribute >> 10) & 4095, if channels < 4 { 16 } else { 0 });
+    assert!(channels != 3 || family == 167);
+    let bytes = match family {
+        163 => 1,
+        164 | 199 => 2,
+        167 => 4,
+        _ => panic!("unsupported v7 texel format"),
+    };
+    assert_eq!(pixel.len(), channels * bytes);
+    let mut out = [0, 0, 0, 1f32.to_bits()];
+    for (channel, src) in out.iter_mut().zip(pixel.chunks_exact(bytes)) {
+        *channel = match family {
+            163 => (f32::from(src[0]) / 255.).to_bits(),
+            164 => (f32::from(u16::from_le_bytes(src.try_into().unwrap())) / 65535.).to_bits(),
+            199 => half(u16::from_le_bytes(src.try_into().unwrap())),
+            167 => word(src, 0),
+            _ => unreachable!(),
+        };
+    }
+    out
+}
+
+/// Four independent GPU regions. Decode the linked entry point, table,
+/// staged size and index from the submitted bytes.
+pub struct Memory<'a> {
+    pub geometry: u64,
+    pub shader: (u64, &'a [u8]),
+    pub descriptor: (u64, &'a [u8]),
+    pub data: (u64, &'a [u8]),
+}
+impl Memory<'_> {
+    pub fn run(&self, job: &[u8]) -> ([u32; 4], usize) {
+        let (code_base, code) = self.shader;
+        let (descriptor_base, table) = self.descriptor;
+        let (source_base, memory) = self.data;
+        assert_eq!(address(job, 376), self.geometry + 512);
+        assert_eq!(word(job, 524) & 65535, 1);
+        assert_eq!(word(job, 520), 0);
+        assert_eq!(address(job, 384), descriptor_base);
+        assert_eq!(address(job, 392), descriptor_base + 32);
+        assert_eq!(&table[16..32], &[0; 16]);
+        let attribute = word(table, 32);
+        assert_eq!(attribute & 1023, 0);
+        assert_eq!(word(table, 36), 0);
+        let fmt = attribute >> 22;
+        let stride = word(table, 8) as usize;
+        let bytes = word(table, 12) as usize;
+        let gpu = address(table, 0);
+        assert_eq!(gpu & 63, 1);
+        let base = ((gpu & !63) - source_base) as usize;
+        let push = (address(job, 368) - self.geometry) as usize;
+        let pairs = (word(job, 560) >> 15) & 127;
+        let start = (address(job, 512) - code_base) as usize;
+        let mut r = [0xdeadbeef; 16];
+        let mut addr = None;
+        let mut msg = 0;
+        let mut alpha = false;
+        let mut out = None;
+        for c in code[start..].as_chunks::<16>().0 {
+            let (a, b, x, d) = (word(c, 0), word(c, 4), word(c, 8), word(c, 12));
+            assert_eq!(a & 0xf8, 0x48);
+            let fma = (b >> 11) | (x & 3) << 21;
+            let add = (x >> 2) & 0x1ffff | (a & 7) << 17;
+            let sr = (d >> 5) & 63;
+            assert_eq!((d >> 22) & 31, msg);
+            let regs = [(a >> 28) | ((b & 1) << 4), (b >> 1) & 63, (a >> 22) & 63];
+            let read = |s: u32| match s & 7 {
+                id @ 0..=2 => r[regs[id as usize] as usize],
+                3 => 0,
+                id @ (4 | 5) => {
+                    let pair = ((a >> 8) & 255).checked_sub(128).unwrap();
+                    assert!(pair < pairs);
+                    word(job, push + (8 * pair + 4 * (id & 1)) as usize)
+                }
+                _ => panic!("unknown port"),
+            };
+            let dst = ((a >> 16) & 63) as usize;
+            match add {
+                0x3d964 if fma & !7 == 0x701968 => r[dst] = read(fma),
+                0x3d964 if fma & !63 == 0x2c0000 => {
+                    r[dst] = (f32::from_bits(read(fma)) + f32::from_bits(read(fma >> 3))).to_bits();
+                }
+                0x3d964 if fma & !0xfff == 0x2e7000 => {
+                    r[dst] = if read(fma) >= read(fma >> 3) {
+                        read(fma >> 6)
+                    } else {
+                        read(fma >> 9)
+                    };
+                }
+                0xc8020 => {
+                    assert_eq!((msg, sr, fma, (a >> 8) & 255), (2, 4, 0x701963, 0));
+                    assert_ne!(d & (1 << 11), 0);
+                    let index = read(add) as usize;
+                    assert!(index < bytes / stride, "out-of-bounds LEA_ATTR");
+                    let ptr = base + stride * index;
+                    assert!(ptr + stride <= memory.len());
+                    addr = Some(ptr);
+                    r[4..7].copy_from_slice(&[ptr as u32, 0, fmt]);
+                }
+                0xc9688 => {
+                    assert_eq!((msg, sr, fma, regs), (5, 0, 0x701963, [4, 5, 6]));
+                    assert_ne!(d & (1 << 11), 0);
+                    let at = read(add) as usize;
+                    assert_eq!(read(add >> 3), 0);
+                    assert_eq!(Some(at), addr);
+                    let rgba = convert(attribute, read(add >> 6), &memory[at..at + stride]);
+                    r[..4].copy_from_slice(&rgba);
+                }
+                0xc8f41 => {
+                    assert_eq!(msg, 13);
+                    alpha = true;
+                }
+                0xca960 => {
+                    assert!(alpha);
+                    assert_eq!(msg, 9);
+                    out = Some(r[..4].try_into().unwrap());
+                }
+                _ => panic!("unknown v7 clause {add:x} {fma:x}"),
+            }
+            msg = d >> 27;
+            if (x >> 30) | ((d & 1) << 2) == 0 {
+                break;
+            }
+        }
+        (out.unwrap(), addr.unwrap())
+    }
+}

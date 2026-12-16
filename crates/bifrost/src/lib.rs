@@ -25,6 +25,7 @@ pub mod raster;
 pub mod robust;
 mod storage;
 pub mod subgroup;
+pub mod texel;
 pub mod texture;
 mod tile;
 mod transfer;

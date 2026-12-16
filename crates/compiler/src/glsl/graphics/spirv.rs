@@ -584,6 +584,7 @@ impl<'a> Module<'a> {
             main,
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),
+            fetch: None,
             sampled_binding: self.sampled_binding,
             uv: None,
             color: None,
