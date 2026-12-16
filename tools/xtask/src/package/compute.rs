@@ -1,5 +1,5 @@
 //! Verify compute readback and reflection from the staged EGL application.
-//! The ES 3.1 run skips only the ES 3.2 floating-point fma shader.
+//! The ES 3.1 run omits the ES 3.2 fma and image atomic shaders.
 use super::{Context, Result, ensure};
 use std::str::Lines;
 
@@ -87,6 +87,16 @@ pub(super) fn reference(text: &str, bits: &str, es31: bool) -> Result<()> {
         ),
     )?;
     if !es31 {
+        for storage in ["R32UI", "RGBA8"] {
+            expect(
+                &mut log,
+                &format!(
+                    "image-atomics glsl=320 storage={storage} view=R32UI unit=3 mip=1 xy=2,1 \
+                 ops=8 returned=287 discarded=21 queries=3 invalid=6 indirect=0/5/2/1 \
+                 args=matched guards=1798 pixels=2576 final=245"
+                ),
+            )?;
+        }
         block(&mut log, "Results", "pixels", 1, true)?;
         let mut bias = None;
         for indirect in [false, true] {
@@ -127,6 +137,8 @@ mod tests {
   bias location=4 type=0x1405
   indirect groups=5 local=32 words=160 guards=16+17 matched
   generated indirect groups=1/5/0/2, mixed arguments and preserved suffix verified\n";
+    const IMAGES: &str = "image-atomics glsl=320 storage=R32UI view=R32UI unit=3 mip=1 xy=2,1 ops=8 returned=287 discarded=21 queries=3 invalid=6 indirect=0/5/2/1 args=matched guards=1798 pixels=2576 final=245
+image-atomics glsl=320 storage=RGBA8 view=R32UI unit=3 mip=1 xy=2,1 ops=8 returned=287 discarded=21 queries=3 invalid=6 indirect=0/5/2/1 args=matched guards=1798 pixels=2576 final=245\n";
     const FMA: &str = "Results binding=1 dataSize=16 active=1 variable=0 compute=0
   pixels[0] type=0x1406 size=0 offset=0 stride=4 block=0 topSize=1 topStride=0 compute=0
   x location=2 type=0x1406
@@ -151,10 +163,43 @@ llvmpipe compute reference passed";
         s.push_str(&BLOCK.replace("compute=1", "compute=0"));
         s.push_str(&format!("atomics glsl={} local=7 binding=2 offset=64 ops=8 returned=287 discarded=21 indirect=0/5/2/1 wraps=1 cas=245 guards=16+17 args=matched\n",if es31 {310}else{320}));
         if !es31 {
+            s.push_str(IMAGES);
             s.push_str(FMA);
         }
         s.push_str(END);
         s
+    }
+
+    #[test]
+    fn image_atomics_require_both_views_and_core_es_32() {
+        let s = sample(false);
+        for token in [
+            "storage=R32UI",
+            "storage=RGBA8",
+            "view=R32UI",
+            "unit=3",
+            "mip=1",
+            "xy=2,1",
+            "queries=3",
+            "invalid=6",
+            "guards=1798",
+            "pixels=2576",
+            "final=245",
+        ] {
+            assert!(
+                reference(&s.replacen(token, "", 1), "128", false).is_err(),
+                "{token}"
+            );
+        }
+        assert!(reference(&s.replace("storage=RGBA8", "storage=R32UI"), "128", false).is_err());
+        assert!(
+            reference(
+                &sample(true).replace(END, &format!("{IMAGES}{END}")),
+                "128",
+                true
+            )
+            .is_err()
+        );
     }
 
     #[test]

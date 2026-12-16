@@ -974,8 +974,18 @@ discarded results. The latter feed an indirect dispatch without a CPU
 read in between. [Host instruction tests](../crates/compiler/tests/atomic.rs)
 decode the same shaders. Software reference results, disassembly and
 simulated serialization do not establish physical atomicity, cache
-visibility or contention cost. Signed, image and shared-memory atomics,
+visibility or contention cost. Signed and shared-memory atomics,
 invocation-dependent operands and general SSBO access remain unsupported.
+
+To compare GPU copies when preparing atomic counters and result arrays,
+set `G31_GL_ATOMIC_COPY=prune` before context creation. The default
+copies each overlapping predecessor in issue order. The opt-in path
+skips a transfer only when a single later write covers every byte that
+earlier write would supply. The [preparation loop](../crates/core/src/gl/vertex/storage/atomic.rs)
+still waits for that producer, propagates errors, retains its lifetime
+and checks the same generation history. Both paths use the same CPU
+gap filling and memory budgets. Fewer transfers in an offline test do
+not establish a performance improvement on a device.
 
 ### Compute image stores
 
@@ -1051,9 +1061,9 @@ The packaged core checks bindings, reflection and rejection of
 nonempty submissions without a render device. The [instruction model](../crates/compiler/tests/image/load.rs)
 decodes the actual shaders and follows the chain across distinct pitches.
 llvmpipe separately checks the sampled pixels at both vector widths.
-Physical visibility and timing remain for board tests. Layered images,
-atomics, general addressing and other internal formats remain outside
-this implementation.
+Physical visibility and timing remain for board tests. This RGBA8
+path is distinct from the integer operations below. Layered images
+and general addressing remain unsupported.
 
 ### Indirect image dispatch
 
@@ -1101,6 +1111,60 @@ and 133 guards after the last consumer. The [compiler regression](../crates/comp
 decodes producer stores, helper execution and the resulting image jobs.
 The software reference and descriptor models cannot establish prefetch,
 cache visibility or NULL retirement on a board.
+
+### Unsigned image atomics
+
+The [unsigned image compiler](../crates/compiler/src/glsl/compute/word.rs)
+accepts ESSL 3.20 imageAtomicAdd, Min, Max, And, Or, Xor, Exchange and
+CompSwap on one r32ui highp uimage2D. Optional old values go to an
+independent std430 uint array indexed by global X starting at element
+zero. The coordinate is an ivec2 of signed integer literals. Supported
+data operands are the same as for [SSBO atomics](#gles-storage-buffer-atomics).
+A standalone atomic keeps its side effect. Reading the red component
+with imageLoad is available in this subset in ESSL 3.10 and 3.20.
+This implementation does not advertise GL_OES_shader_image_atomic
+for 3.1. See [ESSL 3.20 §8.12](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=168).
+
+Immutable R32UI storage and a same-size R32UI view of immutable RGBA8
+storage use the texture's original format on publication, following
+[ES 3.2 §8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=238).
+Only the image unit interprets the shared word as uint. The storage
+format determines [filter completeness](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=224).
+For R32UI use NEAREST magnification and NEAREST or
+NEAREST_MIPMAP_NEAREST minification. Missing or incomplete images,
+absent mip levels and out-of-bounds texels return zero to the stream
+without touching an image. The [v7 program](../crates/bifrost/src/word.rs)
+has no image memory instruction in the invalid case. Atomic access
+requires READ_WRITE. A load can also use READ_ONLY.
+
+[Submission](../crates/linux/src/records/indirect/word.rs) validates the
+exact four-byte pixel reference separately from the result window.
+The direct and indirect grids are one-dimensional with up to 65,535
+groups of 1–64 invocations. Every invocation that targets a valid pixel
+must execute even when the image has only one texel. No clipping by
+image size is permitted. An insufficient result range cannot reduce
+the number of side effects. The helper can retire an empty command
+with no result binding. A NULL or failed command cannot publish a mip.
+The [queue](../crates/core/src/gl/vertex/storage/image.rs) uses one
+checked fence for both the result stream and the captured image.
+A write starts from an exact copy of all visible texel words. The
+[GPU row copy](../crates/linux/src/blit/rows.rs) handles both pitches
+and leaves padding untouched. There is no normalized color conversion.
+
+R32UI uploads use RED_INTEGER and UNSIGNED_INT. The [readback path](../crates/abi/src/pixel.rs)
+supports RED_INTEGER and RGBA_INTEGER with UNSIGNED_INT, returning
+(r, 0, 0, 1) for an expanded texel. Row skips, packing, clipped regions,
+buffer offsets and bounded read limits include the full integer width.
+Normalized draws, filtered sampling, normalized blits and generated
+mipmaps are unavailable for these integer levels.
+
+The [application](../crates/egl/tests/compute.c) exercises both storage
+types with a 13 × 7 texture, three levels, and all groups contending at
+(2, 1) in level 1. Each format checks 287 returned values, 21 discarded
+updates, two add-zero queries, one load, six invalid accesses, 1,798
+stream guards and 2,576 framebuffer pixels. The indirect arguments
+include an empty grid and GPU-written counts. The host tests cannot
+establish actual cache visibility, prefetch or physical contention.
 
 ## GLES indirect draws
 

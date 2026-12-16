@@ -2,7 +2,7 @@
  * software renderer. The G31 route requires a caller-selected render node.
  * Both routes take indexed-es, indexed-fma-es and indexed-local-es sources
  * in that order. Link with -lEGL -lGLESv2 -lgbm. Use --reference on CI.
- * --es31-reference selects the ES 3.1 subset, which omits the ES 3.2 fma.
+ * --es31-reference selects the ES 3.1 subset, without fma or image atomics.
  * --board PATH requires G31_DIAGNOSTIC=1 and the runtime's single
  * 50_g31.json in __EGL_VENDOR_LIBRARY_FILENAMES. */
 #define _POSIX_C_SOURCE 200809L
@@ -418,33 +418,90 @@ static int ascending(const void *aa, const void *bb)
 
 /* Compare the old values as a multiset, including duplicate results of
  * idempotent operations. Keep the observed order for future suffix checks. */
-static bool check_tickets(GLuint expected[OUT_WORDS], GLuint old[TICKETS],
-                          GLuint n, enum operation op)
+static bool check_stream(GLuint *expected, GLuint old[TICKETS], GLuint n,
+                         GLuint first, const char *label)
 {
     GLuint data[OUT_WORDS], observed[TICKETS];
+    const GLuint words = first + TICKETS + SUFFIX;
+    TEST(words <= OUT_WORDS && n <= TICKETS);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    const void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), GL_MAP_READ_BIT);
+    const void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, 4 * words, GL_MAP_READ_BIT);
     TEST(mapped);
-    memcpy(data, mapped, sizeof(data));
+    memcpy(data, mapped, 4 * words);
     TEST(glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE);
     CHECK_GL();
-    memcpy(observed, &data[PREFIX + 1], 4 * n);
+    memcpy(observed, &data[first], 4 * n);
     qsort(observed, n, sizeof(GLuint), ascending);
     qsort(old, n, sizeof(GLuint), ascending);
     for (GLuint i = 0; i < n; ++i) {
         if (observed[i] != old[i]) {
             fprintf(stderr, "%s sorted old[%u] got %08x expected %08x\n",
-                    names[op], i, observed[i], old[i]);
+                    label, i, observed[i], old[i]);
             return false;
         }
     }
-    memcpy(&expected[PREFIX + 1], &data[PREFIX + 1], 4 * n);
-    for (GLuint i = 0; i < OUT_WORDS; ++i) {
+    memcpy(&expected[first], &data[first], 4 * n);
+    for (GLuint i = 0; i < words; ++i) {
         if (data[i] != expected[i]) {
-            fprintf(stderr, "%s output[%u] got %08x expected %08x\n", names[op], i, data[i], expected[i]);
+            fprintf(stderr, "%s output[%u] got %08x expected %08x\n", label, i, data[i], expected[i]);
             return false;
         }
     }
+    return true;
+}
+
+static const struct {
+    enum operation op;
+    GLuint groups, value;
+    bool indirect;
+} steps[] = {
+    {ADD, 9, 3, false}, {ADD, 0, 17, true},
+    {DISCARD, 3, 13, false}, {ADD, 5, 5, true}, {ADD, 2, 7, true}, {ADD, 1, 1, true},
+    {UMAX, 3, 0x80000011u, false}, {UMIN, 3, 123, false},
+    {AND, 3, 0x70, false}, {OR, 3, 0x80000003u, false},
+    {XOR, 3, 0xaaaa5555u, false}, {EXCHANGE, 3, 123, false},
+    {CAS, 3, 245, false}, {CAS, 3, 246, false}
+};
+
+static void init_args(GLuint args, GLuint cmd[CMD_WORDS])
+{
+    for (GLuint i = 0; i < CMD_WORDS; ++i)
+        cmd[i] = 0x59b30000u ^ i;
+    /* A stale CPU value would launch one group instead of zero. */
+    for (GLuint i = PREFIX; i < PREFIX + PRODUCED + 2; ++i)
+        cmd[i] = 1;
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, args);
+    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, 4 * CMD_WORDS, cmd, GL_DYNAMIC_DRAW);
+}
+
+static bool produce_args(GLuint producer, GLuint args, GLuint groups)
+{
+    /* For X=1 consume an interior triple of GPU words. Otherwise
+     * the last GPU word supplies X, the next two CPU words Y/Z. */
+    glUseProgram(producer);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, args, PREFIX * 4, PRODUCED * 4);
+    glUniform1ui(1, 0);
+    glUniform1ui(4, groups);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    CHECK_GL();
+    return true;
+}
+
+static GLintptr command_offset(GLuint groups)
+{
+    return 4 * (PREFIX + (groups == 1 ? 3 : PRODUCED - 1));
+}
+
+static bool check_args(GLuint cmd[CMD_WORDS], GLuint groups)
+{
+    for (GLuint j = PREFIX; j < PREFIX + PRODUCED; ++j)
+        cmd[j] = groups;
+    const void *data = glMapBufferRange(GL_DISPATCH_INDIRECT_BUFFER, 0,
+                                        4 * CMD_WORDS, GL_MAP_READ_BIT);
+    TEST(data);
+    bool ok = !memcmp(data, cmd, 4 * CMD_WORDS);
+    TEST(glUnmapBuffer(GL_DISPATCH_INDIRECT_BUFFER) == GL_TRUE && ok);
     return true;
 }
 
@@ -461,43 +518,17 @@ static bool atomics(GLuint producer, GLuint out, GLuint args, bool es31, bool re
     for (GLuint i = 0; i < OUT_WORDS; ++i)
         expected[i] = 0xc05a0000u ^ i;
     expected[PREFIX] = UINT32_MAX - 28u;
-    for (GLuint i = 0; i < CMD_WORDS; ++i)
-        cmd[i] = 0x59b30000u ^ i;
-    /* A stale CPU value would launch one group instead of zero. */
-    for (GLuint i = PREFIX; i < PREFIX + PRODUCED + 2; ++i)
-        cmd[i] = 1;
-    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, args);
-    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, sizeof(cmd), cmd, GL_DYNAMIC_DRAW);
+    init_args(args, cmd);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
     glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(expected), expected, GL_DYNAMIC_DRAW);
     CHECK_GL();
 
-    const struct {
-        enum operation op;
-        GLuint groups, value;
-        bool indirect;
-    } steps[] = {
-        {ADD, 9, 3, false}, {ADD, 0, 17, true},
-        {DISCARD, 3, 13, false}, {ADD, 5, 5, true}, {ADD, 2, 7, true}, {ADD, 1, 1, true},
-        {UMAX, 3, 0x80000011u, false}, {UMIN, 3, 123, false},
-        {AND, 3, 0x70, false}, {OR, 3, 0x80000003u, false},
-        {XOR, 3, 0xaaaa5555u, false}, {EXCHANGE, 3, 123, false},
-        {CAS, 3, 245, false}, {CAS, 3, 246, false}
-    };
     GLuint returns = 0, dropped = 0, indirect = 0;
     for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
         const enum operation op = steps[i].op;
         const GLuint x = steps[i].value, groups = steps[i].groups;
         if (steps[i].indirect) {
-            /* For X=1 consume an interior triple of GPU words. Otherwise
-             * the last GPU word supplies X, the next two CPU words Y/Z. */
-            glUseProgram(producer);
-            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, args, PREFIX * 4, PRODUCED * 4);
-            glUniform1ui(1, 0);
-            glUniform1ui(4, groups);
-            glDispatchCompute(1, 1, 1);
-            glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
-            CHECK_GL();
+            TEST(produce_args(producer, args, groups));
             ++indirect;
         }
         glUseProgram(programs[op]);
@@ -509,7 +540,7 @@ static bool atomics(GLuint producer, GLuint out, GLuint args, bool es31, bool re
             TEST(got == x);
         }
         if (steps[i].indirect)
-            glDispatchComputeIndirect(4 * (PREFIX + (groups == 1 ? 3 : PRODUCED - 1)));
+            glDispatchComputeIndirect(command_offset(groups));
         else
             glDispatchCompute(groups, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
@@ -526,16 +557,10 @@ static bool atomics(GLuint producer, GLuint out, GLuint args, bool es31, bool re
             dropped += n;
             continue;
         }
-        TEST(check_tickets(expected, old, n, op));
+        TEST(check_stream(expected, old, n, PREFIX + 1, names[op]));
         returns += n;
         if (steps[i].indirect) {
-            for (GLuint j = PREFIX; j < PREFIX + PRODUCED; ++j)
-                cmd[j] = groups;
-            const void *data = glMapBufferRange(GL_DISPATCH_INDIRECT_BUFFER, 0,
-                                                sizeof(cmd), GL_MAP_READ_BIT);
-            TEST(data);
-            bool ok = !memcmp(data, cmd, sizeof(cmd));
-            TEST(glUnmapBuffer(GL_DISPATCH_INDIRECT_BUFFER) == GL_TRUE && ok);
+            TEST(check_args(cmd, groups));
         }
         CHECK_GL();
     }
@@ -550,6 +575,269 @@ static bool atomics(GLuint producer, GLuint out, GLuint args, bool es31, bool re
     return true;
 }
 
+/* ES 3.2 core only. Keep the same wire format for both immutable storage
+ * formats and use a separate SSBO for the original value of each operation. */
+static const char cs_word[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(r32ui,binding=3) uniform highp uimage2D img;\n"
+    "layout(std430,binding=2) buffer Stream { uint value[]; } dst;\n"
+    "layout(location=4) uniform highp uint step;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x]=imageAtomicAdd(img,ivec2(2,1),step);}\n";
+static const char cs_word_cas[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(r32ui,binding=3) uniform highp uimage2D img;\n"
+    "layout(std430,binding=2) buffer Stream { uint value[]; } dst;\n"
+    "layout(location=4) uniform highp uint step;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x]=imageAtomicCompSwap(img,ivec2(2,1),123u,step);}\n";
+static const char cs_word_discard[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(r32ui,binding=3) uniform highp uimage2D img;\n"
+    "void main(){imageAtomicAdd(img,ivec2(2,1),13u);}\n";
+static const char cs_word_query[] =
+    "precision highp int;\n"
+    "layout(local_size_x=1) in;\n"
+    "layout(r32ui,binding=3) uniform highp uimage2D img;\n"
+    "layout(std430,binding=2) buffer Stream { uint value[]; } dst;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x]=imageAtomicAdd(img,ivec2(2,1),0u);}\n";
+static const char cs_word_load[] =
+    "precision highp int;\n"
+    "layout(local_size_x=1) in;\n"
+    "layout(r32ui,binding=3) readonly uniform highp uimage2D img;\n"
+    "layout(std430,binding=2) buffer Stream { uint value[]; } dst;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x]=imageLoad(img,ivec2(2,1)).r;}\n";
+
+enum { QUERY = PROGRAMS, LOAD, WORD_PROGRAMS, WIDTH = 13, HEIGHT = 7,
+       LEVELS = 3, MIP = 1, IMAGE = 3, X = 2, Y = 1, STREAM_WORDS = OUT_WORDS - 1 };
+struct word_state {
+    bool rgba;
+    GLuint tex, fbo, out, args, producer;
+    GLuint programs[WORD_PROGRAMS], expected[STREAM_WORDS], cmd[CMD_WORDS];
+    GLuint levels[LEVELS][WIDTH * HEIGHT];
+    unsigned pixels, guards, returned, discarded, queries, invalid;
+};
+
+static bool word_program(GLuint p, unsigned op)
+{
+    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    TEST(p && shader);
+    char variant[sizeof(cs_word) + 32];
+    const char *body = op == LOAD ? cs_word_load : op == QUERY ? cs_word_query :
+                       op == DISCARD ? cs_word_discard : op == CAS ? cs_word_cas : cs_word;
+    if (op > ADD && op < CAS) {
+        const char *at = strstr(cs_word, "imageAtomicAdd");
+        TEST(at);
+        int n = snprintf(variant, sizeof(variant), "%.*simageAtomic%s%s", (int)(at - cs_word),
+                         cs_word, names[op] + strlen("atomic"), at + strlen("imageAtomicAdd"));
+        TEST(n > 0 && (size_t)n < sizeof(variant));
+        body = variant;
+    }
+    const GLchar *parts[] = {"#version 320 es\n", body};
+    glShaderSource(shader, 2, parts, NULL);
+    bool ok = compile_stage(p, shader, "image atomic");
+    glDeleteShader(shader);
+    TEST(ok);
+
+    GLint grid[3] = {0}, unit = -1, uniforms = -1, blocks = -1;
+    glGetProgramiv(p, GL_COMPUTE_WORK_GROUP_SIZE, grid);
+    glGetProgramInterfaceiv(p, GL_UNIFORM, GL_ACTIVE_RESOURCES, &uniforms);
+    glGetProgramInterfaceiv(p, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &blocks);
+    TEST(grid[0] == (op < QUERY ? LANES : 1) && grid[1] == 1 && grid[2] == 1);
+    TEST(uniforms == (op < DISCARD ? 2 : 1) && blocks == (op != DISCARD));
+    TEST(glGetUniformLocation(p, "step") == (op < DISCARD ? 4 : -1));
+    GLint location = glGetUniformLocation(p, "img");
+    TEST(location >= 0 && glGetProgramResourceLocation(p, GL_UNIFORM, "img") == location);
+    GLuint index = 0;
+    TEST(resource(p, GL_UNIFORM, "img", &index));
+    const GLenum props[] = {GL_TYPE, GL_ARRAY_SIZE, GL_LOCATION, GL_REFERENCED_BY_COMPUTE_SHADER};
+    GLint info[4] = {0};
+    GLsizei n = 0;
+    glGetProgramResourceiv(p, GL_UNIFORM, index, 4, props, 4, &n, info);
+    TEST(n == 4 && info[0] == GL_UNSIGNED_INT_IMAGE_2D && info[1] == 1);
+    TEST(info[2] == location && info[3] == 1);
+    glGetUniformiv(p, location, &unit);
+    CHECK_GL();
+    TEST(unit == IMAGE);
+    glUniform1i(location, 0);
+    TEST(glGetError() == GL_INVALID_OPERATION);
+    glGetUniformiv(p, location, &unit);
+    TEST(unit == IMAGE);
+    CHECK_GL();
+    return true;
+}
+
+static bool word_levels(struct word_state *s)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    for (int m = 0; m < LEVELS; ++m) {
+        const int w = WIDTH >> m, h = HEIGHT >> m;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, m);
+        TEST(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+        GLuint data[WIDTH * HEIGHT][4] = {0};
+        if (s->rgba) {
+            GLubyte bytes[WIDTH * HEIGHT][4] = {0};
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
+            for (int i = 0; i < w * h; ++i) {
+                for (int j = 0; j < 4; ++j)
+                    data[i][0] |= (GLuint)bytes[i][j] << (8 * j);
+                data[i][3] = 1;
+            }
+        } else {
+            glReadPixels(0, 0, w, h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, data);
+        }
+        CHECK_GL();
+        for (int i = 0; i < w * h; ++i) {
+            if (data[i][0] != s->levels[m][i] || data[i][1] || data[i][2] || data[i][3] != 1) {
+                fprintf(stderr, "word storage=%s mip=%d pixel=%d got %08x/%x/%x/%x expected %08x/0/0/1\n",
+                        s->rgba ? "RGBA8" : "R32UI", m, i, data[i][0], data[i][1], data[i][2],
+                        data[i][3], s->levels[m][i]);
+                return false;
+            }
+            ++s->pixels;
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    CHECK_GL();
+    return true;
+}
+
+static bool word_prepare(struct word_state *s)
+{
+    for (unsigned i = 0; i < WORD_PROGRAMS; ++i) {
+        s->programs[i] = glCreateProgram();
+        TEST(word_program(s->programs[i], i));
+    }
+    glGenTextures(1, &s->tex);
+    glGenFramebuffers(1, &s->fbo);
+    TEST(s->tex && s->fbo);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glTexStorage2D(GL_TEXTURE_2D, LEVELS, s->rgba ? GL_RGBA8 : GL_R32UI, WIDTH, HEIGHT);
+    GLint compatibility = 0;
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_IMAGE_FORMAT_COMPATIBILITY_TYPE, &compatibility);
+    TEST(compatibility == GL_IMAGE_FORMAT_COMPATIBILITY_BY_SIZE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (int m = 0; m < LEVELS; ++m) {
+        const int w = WIDTH >> m, h = HEIGHT >> m;
+        for (int i = 0; i < w * h; ++i)
+            s->levels[m][i] = 0xa5a50000u ^ (GLuint)(m << 12) ^ (GLuint)i;
+        if (m == MIP)
+            s->levels[m][Y * w + X] = UINT32_MAX - 28u;
+        if (s->rgba) {
+            GLubyte bytes[WIDTH * HEIGHT][4];
+            for (int i = 0; i < w * h; ++i)
+                for (int j = 0; j < 4; ++j)
+                    bytes[i][j] = (GLubyte)(s->levels[m][i] >> (8 * j));
+            glTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, m, 0, 0, w, h, GL_RED_INTEGER, GL_UNSIGNED_INT,
+                            s->levels[m]);
+        }
+    }
+    init_args(s->args, s->cmd);
+    for (unsigned i = 0; i < STREAM_WORDS; ++i)
+        s->expected[i] = 0xc05a0000u ^ i;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, s->out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(s->expected), s->expected, GL_DYNAMIC_DRAW);
+    CHECK_GL();
+    return word_levels(s);
+}
+
+static bool word_step(struct word_state *s, unsigned op, GLuint groups, GLuint operand,
+                      bool indirect, int level)
+{
+    const bool valid = level == MIP;
+    const GLuint texture = level < 0 ? 0 : s->tex;
+    const GLint mip = level < 0 ? 0 : level;
+    const GLuint n = groups * (op < QUERY ? LANES : 1);
+    TEST(n <= TICKETS);
+    if (indirect)
+        TEST(produce_args(s->producer, s->args, groups));
+    glUseProgram(s->programs[op]);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, s->out, PREFIX * 4, TICKETS * 4);
+    if (!valid || op >= QUERY) {
+        /* Poison the stream before each query. Adjacent successful reads
+         * can return the same word, and all invalid reads return zero. */
+        for (GLuint i = 0; i < n; ++i)
+            s->expected[PREFIX + i] = 0xdead0000u + i;
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, PREFIX * 4, n * 4, s->expected + PREFIX);
+    }
+    glBindImageTexture(IMAGE, texture, mip, GL_FALSE, 0,
+                       op == LOAD ? GL_READ_ONLY : GL_READ_WRITE, GL_R32UI);
+    GLint name = -1, bound = -1, format = 0;
+    glGetIntegeri_v(GL_IMAGE_BINDING_NAME, IMAGE, &name);
+    glGetIntegeri_v(GL_IMAGE_BINDING_LEVEL, IMAGE, &bound);
+    glGetIntegeri_v(GL_IMAGE_BINDING_FORMAT, IMAGE, &format);
+    TEST((GLuint)name == texture && bound == mip && format == GL_R32UI);
+    if (op < DISCARD)
+        glUniform1ui(4, operand);
+    if (indirect)
+        glDispatchComputeIndirect(command_offset(groups));
+    else
+        glDispatchCompute(groups, 1, 1);
+    /* Rebinding must not redirect writes that are still in flight. */
+    glBindImageTexture(IMAGE, s->tex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
+                    GL_FRAMEBUFFER_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+    CHECK_GL();
+    GLuint *value = &s->levels[MIP][Y * (WIDTH >> MIP) + X], old[TICKETS];
+    for (GLuint i = 0; i < n; ++i) {
+        old[i] = valid ? *value : 0;
+        if (valid && op < QUERY)
+            *value = advance((enum operation)op, *value, operand);
+    }
+    if (op == DISCARD) {
+        s->discarded += n;
+        return true;
+    }
+    TEST(check_stream(s->expected, old, n, PREFIX, op < QUERY ? names[op] : "image query"));
+    if (indirect)
+        TEST(check_args(s->cmd, groups));
+    s->guards += STREAM_WORDS - n;
+    if (!valid)
+        ++s->invalid;
+    else if (op >= QUERY)
+        s->queries += n;
+    else
+        s->returned += n;
+    return word_levels(s);
+}
+
+static bool word_images(GLuint producer, GLuint out, GLuint args, bool rgba)
+{
+    struct word_state s = {.rgba = rgba, .out = out, .args = args, .producer = producer};
+    TEST(word_prepare(&s));
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        TEST(word_step(&s, steps[i].op, steps[i].groups, steps[i].value, steps[i].indirect, MIP));
+        if (steps[i].op == DISCARD)
+            TEST(word_step(&s, QUERY, 1, 0, false, MIP));
+    }
+    TEST(word_step(&s, QUERY, 1, 0, false, MIP));
+    TEST(word_step(&s, LOAD, 1, 0, false, MIP));
+    /* Absent binding, absent level and an existing 3x1 level with Y outside. */
+    const int invalid[] = {-1, LEVELS, LEVELS - 1};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        TEST(word_step(&s, LOAD, 1, 0, false, invalid[i]));
+        TEST(word_step(&s, ADD, 1, 3, false, invalid[i]));
+    }
+    TEST(s.returned == 287 && s.discarded == 21 && s.queries == 3 && s.invalid == 6);
+    TEST(s.pixels == 2576 && s.guards == 1798 && s.levels[MIP][Y * (WIDTH >> MIP) + X] == 245);
+    glUseProgram(0);
+    glBindImageTexture(IMAGE, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+    for (unsigned i = 0; i < WORD_PROGRAMS; ++i)
+        glDeleteProgram(s.programs[i]);
+    glDeleteFramebuffers(1, &s.fbo);
+    glDeleteTextures(1, &s.tex);
+    CHECK_GL();
+    printf("image-atomics glsl=320 storage=%s view=R32UI unit=3 mip=1 xy=2,1 ops=8 "
+           "returned=%u discarded=%u queries=%u invalid=%u indirect=0/5/2/1 args=matched "
+           "guards=%u pixels=%u final=245\n",
+           rgba ? "RGBA8" : "R32UI", s.returned, s.discarded, s.queries, s.invalid, s.guards, s.pixels);
+    return true;
+}
+
 static bool exercise(enum workload work, const char *path, bool es31, bool reference)
 {
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
@@ -561,7 +849,9 @@ static bool exercise(enum workload work, const char *path, bool es31, bool refer
         dispatch(program, work, buffers[0], buffers[1], false) &&
         dispatch(program, work, buffers[0], buffers[1], true) &&
         (work != GAIN || (generated_commands(buffers[0], buffers[1]) &&
-                          atomics(program, buffers[0], buffers[1], es31, reference)));
+                          atomics(program, buffers[0], buffers[1], es31, reference) &&
+                          (es31 || (word_images(program, buffers[0], buffers[1], false) &&
+                                    word_images(program, buffers[0], buffers[1], true)))));
     glUseProgram(0);
     glDeleteBuffers(2, buffers);
     glDeleteProgram(program);

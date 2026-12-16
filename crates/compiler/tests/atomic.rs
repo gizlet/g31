@@ -293,3 +293,6 @@ fn atomic_builtins_cannot_be_called_through_shadowing_variables() {
         assert!(compile_compute_stage(&src.replace("dst", "atomicAdd")).is_err());
     }
 }
+
+#[path = "atomic/word.rs"]
+mod word;

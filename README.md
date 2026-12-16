@@ -83,8 +83,9 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [geometry emission, scans and atomic counts](docs/architecture.md#geometry-shaders),
 [ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation),
 [GPU-generated GLES draws](docs/architecture.md#gles-indirect-draws),
-[compute shader writes](docs/architecture.md#gles-compute) and
-[unsigned SSBO atomics](docs/architecture.md#gles-storage-buffer-atomics).
+[compute shader writes](docs/architecture.md#gles-compute),
+[unsigned SSBO atomics](docs/architecture.md#gles-storage-buffer-atomics) and
+[R32UI image atomics](docs/architecture.md#unsigned-image-atomics).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
 DRI driver and the system GBM library. The ARM64 job also runs
 [uniform block](docs/architecture.md#uniform-buffer-objects),
@@ -95,8 +96,9 @@ tests. The image tests chain RGBA8 compute passes across mip levels
 and check in-place reads, partial writes and missing inputs. The
 [indirect image test](docs/architecture.md#indirect-image-dispatch)
 uses shader-generated group counts and commands with a mix of host
-and GPU words.
-The same fixtures check direct recordings against the packaged core
+and GPU words. The ES 3.2 atomic scene compares native R32UI storage
+with a same-size image view of RGBA8 storage.
+The image-store and vertex fixtures also check recordings against the packaged core
 without opening a render node. Only the independent software arm reads
 rendered pixels on the host.
 Set `G31_TEST_GLES_REFERENCE=1` to include them in local
