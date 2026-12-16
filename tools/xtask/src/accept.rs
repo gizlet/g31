@@ -52,6 +52,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         timestamps(&clock, Some(bits))?;
+        let draws = fixture_with_env(
+            "device::tests::draw::direct::software_direct_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        draw_parameters(&draws, Some(bits))?;
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,
@@ -414,6 +421,65 @@ fn robust_buffers(log: &str, software: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+fn draw_parameters(log: &str, vector: Option<&str>) -> Result<()> {
+    let mut expected = std::collections::BTreeSet::new();
+    let (suffix, tail) = if vector.is_some() {
+        (
+            "pixels=3072 A/B/A base values and guards verified",
+            "two instances and guards verified",
+        )
+    } else {
+        expected.insert("disabled, 8 modules rejected".to_owned());
+        (
+            "batches=192 split and resources verified",
+            "staged vertices and identity verified",
+        )
+    };
+    for promoted in [false, true] {
+        for dynamic in [false, true] {
+            for format in [37, 44] {
+                expected.insert(format!("promoted={promoted} dynamic={dynamic} format={format} modules=8 submissions=24 {suffix}"));
+            }
+        }
+    }
+    expected.insert(format!("robust tail, {tail}"));
+    for line in log.lines() {
+        let Some((device, proof)) = line.split_once(" direct parameters ") else {
+            continue;
+        };
+        let matches = match vector {
+            Some(bits) => {
+                device.starts_with("software llvmpipe (")
+                    && device.ends_with(&format!(", {bits} bits),"))
+            }
+            None => device == "loader",
+        };
+        ensure!(
+            matches && expected.remove(proof),
+            "unexpected draw parameters result {line}"
+        );
+    }
+    ensure!(
+        expected.is_empty(),
+        "missing draw parameters checks {expected:?}"
+    );
+    Ok(())
+}
+
+fn indirect_dispatch(log: &str) -> Result<()> {
+    for expected in [
+        "loader indirect slots=[12, 6, 194, 6, 12, 6] fences=236 zero=90 failed=7 address=1 early_cpu_reads=0",
+        "loader indirect ABI, 12-byte arguments, guarded replay, zero-work fences and rejected grids verified",
+        "loader subgroup indirect replay 3 -> 4 rejected the short range at fence completion",
+    ] {
+        ensure!(
+            log.lines().filter(|line| *line == expected).count() == 1,
+            "missing or duplicate indirect trace: {expected}"
+        );
+    }
+    Ok(())
+}
+
 fn timestamps(log: &str, vector: Option<&str>) -> Result<()> {
     let rows = log
         .lines()
@@ -672,6 +738,8 @@ pub fn vk_commands() -> Result<()> {
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     timestamps(&proof, None)?;
+    draw_parameters(&proof, None)?;
+    indirect_dispatch(&proof)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;
     robust_vertices(&proof, false)?;
@@ -699,7 +767,6 @@ pub fn vk_commands() -> Result<()> {
     )?;
     ensure!(cache.contains("cross-process cache, application isolation, revision, corruption and memory fallback verified"),"missing pipeline cache recovery checks");
     for signal in [
-        "loader subgroup indirect replay 3 -> 4 reread the command and rejected the short range before submit",
         "loader address closure verified for 2 direct, 3 publish and 4 indirect allocations",
         "loader indirect dispatch, disjoint suballocations and surviving alias verified",
         "loader dynamic=false, sampled views, transfers and blits verified for 54 formats",
@@ -835,6 +902,61 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_and_indirect_evidence_cannot_cross_devices_or_hide_an_early_cpu_read() {
+        let mut loader = String::from(
+            "loader direct parameters disabled, 8 modules rejected\nloader direct parameters robust tail, staged vertices and identity verified\n",
+        );
+        let mut cpu = String::from(
+            "software llvmpipe (LLVM 20, 128 bits), direct parameters robust tail, two instances and guards verified\n",
+        );
+        for promoted in [true, false] {
+            for dynamic in [true, false] {
+                for format in [44, 37] {
+                    let tag = format!(
+                        "direct parameters promoted={promoted} dynamic={dynamic} format={format} modules=8 submissions=24"
+                    );
+                    loader.push_str(&format!(
+                        "loader {tag} batches=192 split and resources verified\n"
+                    ));
+                    cpu.push_str(&format!("software llvmpipe (LLVM 20, 128 bits), {tag} pixels=3072 A/B/A base values and guards verified\n"));
+                }
+            }
+        }
+        for (s, bits) in [(&loader, None), (&cpu, Some("128"))] {
+            draw_parameters(s, bits).unwrap();
+            for field in [
+                "format=37",
+                "modules=8",
+                "submissions=24",
+                "robust tail",
+                "promoted=true",
+                "dynamic=false",
+            ] {
+                assert!(draw_parameters(&s.replacen(field, "absent", 1), bits).is_err());
+            }
+            assert!(draw_parameters(&s.repeat(2), bits).is_err());
+            assert!(draw_parameters(s, Some("256")).is_err());
+        }
+        let indirect = concat!(
+            "loader indirect ABI, 12-byte arguments, guarded replay, zero-work fences and rejected grids verified\n",
+            "loader subgroup indirect replay 3 -> 4 rejected the short range at fence completion\n",
+            "loader indirect slots=[12, 6, 194, 6, 12, 6] fences=236 zero=90 failed=7 address=1 early_cpu_reads=0\n",
+        );
+        indirect_dispatch(indirect).unwrap();
+        assert!(indirect_dispatch(&indirect.repeat(2)).is_err());
+        for field in [
+            "zero=90",
+            "failed=7",
+            "address=1",
+            "early_cpu_reads=0",
+            "12-byte",
+            "fence completion",
+        ] {
+            assert!(indirect_dispatch(&indirect.replace(field, "")).is_err());
+        }
+    }
+
     #[test]
     fn timestamp_evidence_needs_consistent_width_both_resets_and_render_scopes() {
         let mut loader = String::new();

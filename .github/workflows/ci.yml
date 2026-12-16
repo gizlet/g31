@@ -138,6 +138,8 @@ jobs:
         run: cargo xtask fetch
       - run: cargo xtask verify
       - run: cargo clippy --workspace --offline --locked --all-targets -- -D warnings
+      - name: Check every supported indirect grid and local size in the v7 instruction model
+        run: cargo test --offline --locked --release -p g31-bifrost --test indirect
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
       - name: Link and run the public SDK examples without a display or device
@@ -160,7 +162,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
-      - name: Check Vulkan timestamps, buffer bounds, workgroups, layouts, dispatch, vertices and imageless targets through the loader
+      - name: Check draw parameters, indirect dispatch, timestamps, workgroups and buffer bounds through the Vulkan loader
         run: cargo xtask probe-vk-commands
       - name: Exercise Vulkan swapchain ownership and private X11 events
         run: cargo xtask probe-wsi
@@ -171,7 +173,7 @@ jobs:
           else
             echo "::notice::Wayland protocol tests require libwayland-client 1.23 or newer"
           fi
-      - name: Validate timestamps, workgroup zeroing, imageless targets, buffer bounds, dot products, subgroups and presentation on Lavapipe
+      - name: Validate draw parameters, timestamps, workgroups, imageless targets, buffer bounds and subgroups on Lavapipe
         run: cargo xtask probe-vk-reference
       - name: Record the exact tested inputs and package digest
         id: identity

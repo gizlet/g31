@@ -87,6 +87,36 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
+## Draw parameters
+
+The diagnostic graphics device implements `shaderDrawParameters` for
+its supported vertex programs. The standalone and Vulkan 1.1 feature
+forms require the optional `G31_GRAPHICS_PARAMETERS` callbacks. A disabled
+logical device rejects a shader declaring DrawParameters, including on
+pipeline cache import. The original graphics table remains 80 bytes.
+The extended table adds separate compile and submit callbacks. The shader
+program can outlive its input bytecode and is shared across draws.
+
+For `vkCmdDraw` the [command stream](../crates/vulkan/src/device/graphics.rs)
+captures [BaseVertex](https://docs.vulkan.org/refpages/latest/refpages/source/BaseVertex.html)
+from firstVertex and [BaseInstance](https://docs.vulkan.org/refpages/latest/refpages/source/BaseInstance.html)
+from firstInstance. [DrawIndex](https://docs.vulkan.org/refpages/latest/refpages/source/DrawIndex.html)
+is zero. Each instance starts again at the same vertex byte offset.
+The supported input rate is per vertex. Built-in values retain all 32 bits
+until shader conversion. Internal attachment restores, repeated command
+buffers, batch splitting and the private tail used for robust vertex fetch
+do not change these values.
+
+The [offline compiler tests](../crates/compiler/tests/graphics/draw.rs)
+include signed conversion, high instance bits, inactive inputs and exact
+VS push locations. The [draw workload](../crates/vulkan/src/device/tests/draw/direct.rs)
+spans a 3,072-vertex draw, several instances, empty draws and a short
+vertex buffer. The [loader recorder](../crates/vulkan/src/device/tests/loader/graphics/direct.rs)
+checks the actual callback arguments. Lavapipe checks pixels independently
+in classic and dynamic rendering, with both color formats. Indexed and
+indirect graphics commands, instance-rate vertex streams and complete
+JM-15 hardware validation remain open.
+
 ## Robust buffer access
 
 The diagnostic device reports `robustBufferAccess` through both base
@@ -94,8 +124,8 @@ feature queries. Each logical device opts in independently. The two
 descriptor indexing property structures report
 `robustBufferAccessUpdateAfterBind`. A late binding is resolved again
 at admission. Range changes cannot alter an already admitted command.
-An indirect dispatch reads its three counts when it executes, including
-on replay.
+An indirect dispatch reads its three counts on the GPU when it executes,
+including on replay.
 
 | Resource | G31 policy |
 | --- | --- |
@@ -487,8 +517,9 @@ specializes every X size from 1 to 64. It replays indirect commands with
 zero, partial and full dispatch counts. The loader verifies the ABI calls.
 An independent negative test on the recorder expands an indirect dispatch
 from three to four groups with space for only three in its descriptor.
-The backing allocation is large enough for four. No fourth-group write
-may reach submission. The [readback checks](../crates/vulkan/src/device/tests/subgroups/output.rs)
+The backing allocation is large enough for four. The helper must suppress
+the unsafe consumer and the fence must report failure.
+The [readback checks](../crates/vulkan/src/device/tests/subgroups/output.rs)
 track unique lanes, the elected lane and all padding without assuming
 that the local X order is the physical lane order. The reference probe
 starts Lavapipe separately at 128 and 256 vector bits and checks that
@@ -646,9 +677,9 @@ a dedicated [v7 instruction sequence](../crates/bifrost/src/address.rs).
 | Publish | One invocation stores the source and destination pointers in a 16-byte table | The table and both address values |
 | Indirect | Load both 64-bit pointers from the table on the GPU and perform the indexed calculation | All four address-capable allocations, including one never bound to a buffer |
 
-A transfer or compute write can precede a dispatch. The ICD separately
-reads indirect **dispatch counts** after earlier commands retire.
-It never reads the pointer table to infer which allocations to keep.
+A transfer or compute write can precede a dispatch. The GPU reads indirect
+dispatch counts after earlier commands retire. The ICD never reads the
+pointer table to infer which allocations to keep.
 Table dispatches pin address-capable storage at admission. The worker
 also includes newly available allocations after timeline waits and freezes
 the list through kernel acceptance. Programs with only explicit roots can
@@ -657,6 +688,12 @@ adds the job and executable buffers to each submission, checks the final
 descriptor graph and holds all references through retirement. This protects
 the lifetime of legal targets. Applications remain responsible for the
 validity and synchronization of the addresses they put in GPU memory.
+The largest live addressable binding limits a table dispatch. That bound
+cannot prove the spans of the individual dynamic pointers. For explicit
+source and destination addresses, both available lengths and any separation
+limit the number of safe groups. A stale explicit root reduces the valid
+domain to zero. The worker must still execute the helper to distinguish
+an empty dispatch from an invalid positive count.
 
 The [reference workloads](../crates/vulkan/src/device/tests/address.rs)
 use nonzero binding and pointer offsets, a producer-to-consumer barrier,
@@ -793,12 +830,38 @@ The Y and Z dimensions each support a single invocation and group.
 
 `vkCmdDispatch` captures push data when recorded. Static descriptors are
 checked during recording and rechecked on submission. Update-after-bind
-descriptors resolve at submission. `vkCmdDispatchIndirect` retains the
-command allocation and reads its three words only after preceding queue
-operations retire. Zero work needs no GPU submission. Invalid indirect
-counts or writes extending beyond the effective descriptor range stop
-the accepted queue with device loss. The private `G31_COMPUTE_1D` feature
-gates the appended compute callbacks.
+descriptors resolve at submission. A direct zero grid needs no GPU job.
+
+## GPU indirect dispatch
+
+`vkCmdDispatchIndirect` retains a 12-byte argument span, the effective
+descriptor range and all other resources through submission. The
+`G31_COMPUTE_INDIRECT` table provides typed entry points for scalar and
+indexed stores, subgroup, ballot, visibility, dot, workgroup and physical
+address programs. Each replay builds a private job pair. The ICD never
+maps an argument buffer to determine the work count.
+
+The [G31 helper](../crates/bifrost/src/indirect.rs) runs one lane on JS1.
+Its job suppresses prefetch of a dependent NOT_STARTED job. It reads three
+words from the argument BO, then patches the consumer header and invocation
+fields. A valid zero dimension produces a NULL job. Invalid dimensions or
+unsafe ordinary writes also suppress execution and leave a failure marker.
+Robust programs retain all lanes of the last required workgroup. The
+[Linux submit path](../crates/linux/src/records/indirect.rs) checks the
+complete graph before upload. Two-phase visibility dispatches share a
+GPU snapshot of the argument words. Workgroup memory is sized for the
+largest admitted execution. After a successful kernel fence the driver
+checks the two private job images before publishing a successful result.
+
+The self-hosted job runs the complete model sweep separately in release mode.
+
+```console
+cargo test --offline --locked --release -p g31-bifrost --test indirect
+```
+
+The sweep covers X from 0 through 65,535 and local X from 1 through 64.
+Suppression of early descriptor fetch, cache visibility, NULL completion
+status and header contents following preemption require board validation.
 
 The loader recorder covers both dispatch forms, including command data
 written after recording and late failures. The separate
@@ -807,7 +870,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_timestamp_readback`, `hardware_workgroup_readback`,
+The explicitly ignored `hardware_direct_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
 `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,

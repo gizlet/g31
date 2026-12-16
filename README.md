@@ -90,6 +90,10 @@ Set `G31_TEST_GLES_REFERENCE=1` to include them in local
 
 For [Vulkan diagnostic coverage](docs/vulkan.md), the ARM64 workflow also
 checks transfers, draw calls and blits through the system Vulkan loader.
+The [draw parameter tests](docs/vulkan.md#draw-parameters) exercise original
+vertex and instance values across triangle batches. The
+[indirect dispatch checks](docs/vulkan.md#gpu-indirect-dispatch) cover
+GPU patching, zero work, dynamic bounds, replay and fence failures.
 The [robust buffer tests](docs/vulkan.md#robust-buffer-access) exercise
 incomplete storage and uniform words, descriptor updates after recording,
 indirect replay and missing vertex attributes.
