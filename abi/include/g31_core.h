@@ -37,6 +37,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_DOT (UINT64_C(1) << 31)
 #define G31_COMPUTE_ROBUST (UINT64_C(1) << 32)
 #define G31_COMPUTE_WORKGROUP (UINT64_C(1) << 33)
+#define G31_COMPUTE_TIMESTAMP (UINT64_C(1) << 34)
 #define G31_WORKGROUP_STRIDE UINT64_C(8)
 enum { G31_DOT_STRIDE = 32 };
 enum {
@@ -215,6 +216,19 @@ struct g31_compute_workgroup {
                                const uint32_t *specs, size_t pairs, struct g31_workgroup_info *info);
     void (*destroy_workgroup)(void *program);
     g31_robust_submit submit_workgroup;
+};
+struct g31_timestamp_info {
+    uint64_t frequency_hz;
+    uint32_t valid_bits, reserved;
+};
+/* write_timestamp returns a regular fence and an independent marker.
+ * Read raw ticks after fence success. Release each token exactly once. */
+struct g31_compute_timestamp {
+    struct g31_compute_workgroup base;
+    bool (*timestamp_info)(void *device, struct g31_timestamp_info *out);
+    void *(*write_timestamp)(void *device, void **marker);
+    bool (*read_timestamp)(void *marker, uint64_t *ticks);
+    void (*destroy_timestamp)(void *marker);
 };
 struct g31_pixel_request {
     int32_t rect[4];

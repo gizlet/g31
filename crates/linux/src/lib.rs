@@ -34,7 +34,7 @@ pub use g31_bifrost::triangle::Triangle;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status};
-pub use timing::ClockReport;
+pub use timing::{ClockReport, Timestamp};
 pub use triangle::batch::BatchDraw;
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -97,6 +97,7 @@ struct Render {
     id: u64,
     info: DeviceInfo,
     workgroup: Option<records::workgroup::Limits>,
+    timestamp: Option<g31_abi::TimestampInfo>,
     buffers: memory::Registry,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     lost: std::sync::atomic::AtomicBool,
@@ -140,9 +141,11 @@ impl Device {
                     let info = DeviceInfo::query(&fd)?;
                     // Missing optional thread properties disable only WLS.
                     let workgroup = records::workgroup::Limits::query(&info, |key| param(&fd, key));
+                    let timestamp = timing::clock(&info, || param(&fd, 41));
                     Ok(Render {
                         info,
                         workgroup,
+                        timestamp,
                         fd,
                         id: next_id()?,
                         buffers: Default::default(),
@@ -308,7 +311,7 @@ impl DeviceInfo {
             syncobj,
             timeline: cap(fd, 0x14)?,
             timestamp_frequency: if v.minor >= 3 {
-                Some(param(fd, 42)?).filter(|hz| *hz > 0)
+                param(fd, 42).ok().filter(|hz| *hz > 0)
             } else {
                 None
             },

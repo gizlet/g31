@@ -51,6 +51,8 @@ pub const COMPUTE_ROBUST: u64 = 1 << 32;
 pub const ROBUST_FEATURES: u64 = DOT_FEATURES | COMPUTE_ROBUST;
 pub const COMPUTE_WORKGROUP: u64 = 1 << 33;
 pub const WORKGROUP_FEATURES: u64 = ROBUST_FEATURES | COMPUTE_WORKGROUP;
+pub const COMPUTE_TIMESTAMP: u64 = 1 << 34;
+pub const TIMESTAMP_FEATURES: u64 = WORKGROUP_FEATURES | COMPUTE_TIMESTAMP;
 pub const WORKGROUP_STRIDE: u64 = 8;
 pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
 pub const DOT_FEATURES: u64 = LAYOUT_FEATURES | COMPUTE_DOT;
@@ -533,7 +535,42 @@ pub struct ComputeWorkgroup {
     pub submit_workgroup: RobustSubmit,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimestampInfo {
+    pub frequency_hz: u64,
+    pub valid_bits: u32,
+    pub reserved: u32,
+}
+
+/// The regular fence and marker token have independent ownership.
+/// Read a marker only after the corresponding fence reports success.
+#[repr(C)]
+pub struct ComputeTimestamp {
+    pub base: ComputeWorkgroup,
+    pub timestamp_info: unsafe extern "C" fn(Handle, *mut TimestampInfo) -> bool,
+    pub write_timestamp: unsafe extern "C" fn(Handle, *mut Handle) -> Handle,
+    pub read_timestamp: unsafe extern "C" fn(Handle, *mut u64) -> bool,
+    pub destroy_timestamp: unsafe extern "C" fn(Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The provider keeps the negotiated compute table live and immutable.
+    pub unsafe fn compute_timestamp(&self) -> Option<&ComputeTimestamp> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, TIMESTAMP_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.compute)().cast::<ComputeTimestamp>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The negotiated compute table must be immutable and live for this borrow.
     pub unsafe fn compute_workgroup(&self) -> Option<&ComputeWorkgroup> {
@@ -841,6 +878,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ComputeLayout, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeLayout, compile_layout), 200);
         assert_eq!(size_of::<DotInfo>(), 28);
+        assert_eq!(size_of::<TimestampInfo>(), 16);
+        assert_eq!(std::mem::offset_of!(TimestampInfo, valid_bits), 8);
+        assert_eq!(size_of::<ComputeTimestamp>(), 344);
+        assert_eq!(std::mem::offset_of!(ComputeTimestamp, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeTimestamp, timestamp_info), 312);
+        assert_eq!(std::mem::offset_of!(ComputeTimestamp, write_timestamp), 320);
+        assert_eq!(std::mem::offset_of!(ComputeTimestamp, read_timestamp), 328);
+        assert_eq!(
+            std::mem::offset_of!(ComputeTimestamp, destroy_timestamp),
+            336
+        );
         assert_eq!(size_of::<WorkgroupInfo>(), 16);
         assert_eq!(size_of::<ComputeWorkgroup>(), 312);
         assert_eq!(std::mem::offset_of!(ComputeWorkgroup, base), 0);

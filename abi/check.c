@@ -44,6 +44,14 @@ _Static_assert(offsetof(struct g31_compute_layout,base)==0,"compute ballot prefi
 _Static_assert(offsetof(struct g31_compute_layout,compile_layout)==200,"layout compile");
 _Static_assert(sizeof(struct g31_dot_info)==28,"dot metadata");
 _Static_assert(sizeof(struct g31_workgroup_info)==16,"workgroup metadata");
+_Static_assert(sizeof(struct g31_timestamp_info)==16,"timestamp metadata");
+_Static_assert(offsetof(struct g31_timestamp_info,valid_bits)==8,"timestamp width");
+_Static_assert(sizeof(struct g31_compute_timestamp)==344,"timestamp extension");
+_Static_assert(offsetof(struct g31_compute_timestamp,base)==0,"workgroup prefix");
+_Static_assert(offsetof(struct g31_compute_timestamp,timestamp_info)==312,"clock capabilities");
+_Static_assert(offsetof(struct g31_compute_timestamp,write_timestamp)==320,"write timestamp");
+_Static_assert(offsetof(struct g31_compute_timestamp,read_timestamp)==328,"read timestamp");
+_Static_assert(offsetof(struct g31_compute_timestamp,destroy_timestamp)==336,"destroy timestamp");
 _Static_assert(sizeof(struct g31_compute_workgroup)==312,"workgroup extension");
 _Static_assert(offsetof(struct g31_compute_workgroup,base)==0,"robust prefix");
 _Static_assert(offsetof(struct g31_compute_workgroup,workgroup_limit)==280,"workgroup limit");
@@ -892,7 +900,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -956,6 +964,14 @@ int main(void) {
         info.set || info.binding || info.local_x || info.maintenance4 ||
         wg->submit_workgroup(NULL,NULL,NULL,0,NULL,0,1,G31_WORKGROUP_STRIDE)) return 21;
     wg->destroy_workgroup(NULL);
+    const struct g31_compute_timestamp *ts=(const void *)api->compute();
+    struct g31_timestamp_info timer={0};
+    void *marker=NULL;
+    uint64_t ticks=0;
+    if (!ts->timestamp_info || !ts->write_timestamp || !ts->read_timestamp ||
+        !ts->destroy_timestamp || ts->timestamp_info(NULL,&timer) ||
+        ts->write_timestamp(NULL,&marker) || marker || ts->read_timestamp(NULL,&ticks)) return 22;
+    ts->destroy_timestamp(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

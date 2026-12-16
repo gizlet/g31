@@ -25,6 +25,10 @@ pub enum Stage {
     Fragment,
 }
 
+fn requirements(stage: Stage, clock: bool) -> u32 {
+    u32::from(stage == Stage::Fragment) | (u32::from(clock) << 1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Active,
@@ -869,7 +873,7 @@ impl Device {
                 .len()
                 .try_into()
                 .map_err(|_| invalid("too many BOs"))?,
-            requirements: u32::from(stage == Stage::Fragment) | u32::from(chain.cycle_count()) << 1,
+            requirements: requirements(stage, chain.cycle_count()),
             ..Default::default()
         };
         // Hold map locks in handle order so a CPU transfer cannot start
@@ -1039,6 +1043,7 @@ pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
 
+    mod timestamp;
     mod visibility_pair;
     mod workgroup;
 
@@ -1053,6 +1058,7 @@ pub(crate) mod faults {
             progress: Default::default(),
             lost: Default::default(),
             workgroup: None,
+            timestamp: None,
             info: DeviceInfo {
                 drm_version: [1, 6, 0],
                 gpu_id: 0x7003,

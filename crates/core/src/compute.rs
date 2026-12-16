@@ -15,59 +15,66 @@ mod ballot;
 mod dot;
 mod robust;
 mod subgroup;
+mod timestamp;
 mod visibility;
 mod workgroup;
 
-static TABLE: g31_abi::ComputeWorkgroup = g31_abi::ComputeWorkgroup {
-    workgroup_limit: workgroup::limit,
-    compile_workgroup: workgroup::compile,
-    destroy_workgroup: workgroup::destroy,
-    submit_workgroup: workgroup::submit,
-    base: g31_abi::ComputeRobust {
-        standard: robust::STANDARD,
-        visibility: robust::VISIBILITY,
-        subgroup: robust::SUBGROUP,
-        ballot: robust::BALLOT,
-        dot: robust::DOT,
-        uniform_block,
-        base: g31_abi::ComputeDot {
-            compile_dot: dot::compile,
-            destroy_dot: dot::destroy,
-            submit_dot: dot::submit,
-            base: g31_abi::ComputeLayout {
-                compile_layout,
-                base: g31_abi::ComputeBallot {
-                    compile_ballot: ballot::compile,
-                    destroy_ballot: ballot::destroy,
-                    submit_ballot: ballot::submit,
-                    base: g31_abi::ComputeSubgroup {
-                        compile_subgroup: subgroup::compile,
-                        destroy_subgroup: subgroup::destroy,
-                        submit_subgroup: subgroup::submit,
-                        base: g31_abi::ComputeVisibility {
-                            compile_visibility: visibility::compile,
-                            destroy_visibility: visibility::destroy,
-                            submit_visibility: visibility::submit,
-                            base: g31_abi::ComputeAddress {
-                                buffer_address: address::buffer_address,
-                                compile_address: address::compile,
-                                destroy_address: address::destroy,
-                                submit_address: address::submit,
-                                base: ComputeUniforms {
-                                    base: Compute {
-                                        compile,
-                                        reflect,
-                                        destroy,
-                                        submit,
-                                        map,
-                                        unmap,
-                                        gpu_id,
-                                        grid,
-                                        submit_1d,
-                                        read_dispatch,
+static TABLE: g31_abi::ComputeTimestamp = g31_abi::ComputeTimestamp {
+    timestamp_info: timestamp::info,
+    write_timestamp: timestamp::write,
+    read_timestamp: timestamp::read,
+    destroy_timestamp: timestamp::destroy,
+    base: g31_abi::ComputeWorkgroup {
+        workgroup_limit: workgroup::limit,
+        compile_workgroup: workgroup::compile,
+        destroy_workgroup: workgroup::destroy,
+        submit_workgroup: workgroup::submit,
+        base: g31_abi::ComputeRobust {
+            standard: robust::STANDARD,
+            visibility: robust::VISIBILITY,
+            subgroup: robust::SUBGROUP,
+            ballot: robust::BALLOT,
+            dot: robust::DOT,
+            uniform_block,
+            base: g31_abi::ComputeDot {
+                compile_dot: dot::compile,
+                destroy_dot: dot::destroy,
+                submit_dot: dot::submit,
+                base: g31_abi::ComputeLayout {
+                    compile_layout,
+                    base: g31_abi::ComputeBallot {
+                        compile_ballot: ballot::compile,
+                        destroy_ballot: ballot::destroy,
+                        submit_ballot: ballot::submit,
+                        base: g31_abi::ComputeSubgroup {
+                            compile_subgroup: subgroup::compile,
+                            destroy_subgroup: subgroup::destroy,
+                            submit_subgroup: subgroup::submit,
+                            base: g31_abi::ComputeVisibility {
+                                compile_visibility: visibility::compile,
+                                destroy_visibility: visibility::destroy,
+                                submit_visibility: visibility::submit,
+                                base: g31_abi::ComputeAddress {
+                                    buffer_address: address::buffer_address,
+                                    compile_address: address::compile,
+                                    destroy_address: address::destroy,
+                                    submit_address: address::submit,
+                                    base: ComputeUniforms {
+                                        base: Compute {
+                                            compile,
+                                            reflect,
+                                            destroy,
+                                            submit,
+                                            map,
+                                            unmap,
+                                            gpu_id,
+                                            grid,
+                                            submit_1d,
+                                            read_dispatch,
+                                        },
+                                        uniforms,
+                                        read_uniform,
                                     },
-                                    uniforms,
-                                    read_uniform,
                                 },
                             },
                         },

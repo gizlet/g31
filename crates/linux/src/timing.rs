@@ -8,6 +8,10 @@ use g31_bifrost::{
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{io, time::Duration};
 
+mod marker;
+pub use marker::Timestamp;
+pub(crate) use marker::clock;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockReport {
     pub frequency_hz: u64,

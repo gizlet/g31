@@ -37,6 +37,7 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE_DOT
             | g31_abi::COMPUTE_ROBUST
             | g31_abi::COMPUTE_WORKGROUP
+            | g31_abi::COMPUTE_TIMESTAMP
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE
