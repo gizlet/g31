@@ -1,0 +1,146 @@
+use super::{
+    Block, Declarations, Definition, Interface, Kind, Node, Result, Stage, Uniform, error,
+};
+use std::collections::BTreeMap;
+
+impl Definition {
+    fn check_match(&self, other: &Self) -> Result<()> {
+        if self.instance.is_some() != other.instance.is_some()
+            || self.dimensions != other.dimensions
+            || self.packing != other.packing
+            || self.record != other.record
+            || self.binding != other.binding
+        {
+            return Err(error(other.line, "uniform blocks do not match"));
+        }
+        Ok(())
+    }
+
+    fn resource_name(&self, mut element: u32) -> String {
+        let mut name = self.name.clone();
+        let mut stride = self.count;
+        for dim in &self.dimensions {
+            stride /= dim;
+            name.push_str(&format!("[{}]", element / stride));
+            element %= stride;
+        }
+        name
+    }
+}
+
+impl Node {
+    fn reflect(&self, out: &mut Vec<Uniform>, block: usize, name: &str, offset: u32) {
+        match &self.kind {
+            Kind::Record(_, fields) => {
+                for f in fields {
+                    let path = if name.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{name}.{}", f.name)
+                    };
+                    f.node.reflect(out, block, &path, offset + f.offset);
+                }
+            }
+            Kind::Array(child, count, stride) => {
+                if matches!(child.kind, Kind::Value(..)) {
+                    child.reflect(out, block, &format!("{name}[0]"), offset);
+                    let last = out.last_mut().expect("value appends one uniform");
+                    last.array_size = *count;
+                    last.array_stride = *stride;
+                } else {
+                    for i in 0..*count {
+                        child.reflect(out, block, &format!("{name}[{i}]"), offset + i * stride);
+                    }
+                }
+            }
+            Kind::Value(shape, row_major, _) => out.push(Uniform {
+                name: name.to_owned(),
+                block,
+                shape: *shape,
+                offset,
+                array_size: 1,
+                array_stride: 0,
+                matrix_stride: if shape.columns > 1 { 16 } else { 0 },
+                row_major: *row_major,
+            }),
+        }
+    }
+}
+
+impl Interface {
+    /// Merge declarations even when a stage did not read the member. Instance
+    /// names may differ. Distinct blocks can share a binding point.
+    pub fn link(vertex: &Declarations, fragment: &Declarations) -> Result<Self> {
+        if vertex.stage != Stage::Vertex
+            || fragment.stage != Stage::Fragment
+            || vertex.language != fragment.language
+        {
+            return Err(error(1, "incompatible uniform block stages"));
+        }
+        let mut result = Self::default();
+        let mut known = BTreeMap::<&str, (&Definition, usize)>::new();
+        let mut bare = BTreeMap::new();
+        let mut words = BTreeMap::new();
+        for (stage, decls) in [vertex, fragment].into_iter().enumerate() {
+            let mut blocks = Vec::new();
+            for d in &decls.definitions {
+                if let Some(&(first, start)) = known.get(d.name.as_str()) {
+                    first.check_match(d)?;
+                    for i in 0..d.count as usize {
+                        let b = &mut result.blocks[start + i];
+                        b.fragment = true;
+                        blocks.push(start + i);
+                    }
+                    continue;
+                }
+                let start = result.blocks.len();
+                known.insert(&d.name, (d, start));
+                let prefix = if d.instance.is_some() {
+                    d.name.as_str()
+                } else {
+                    for field in d.record.members() {
+                        if bare.insert(&field.name, start).is_some()
+                            || vertex.default_uniforms.contains(&field.name)
+                            || fragment.default_uniforms.contains(&field.name)
+                        {
+                            return Err(error(
+                                d.line,
+                                "block member conflicts with a global uniform",
+                            ));
+                        }
+                    }
+                    ""
+                };
+                let base = result.uniforms.len();
+                d.record.reflect(&mut result.uniforms, start, prefix, 0);
+                for i in 0..d.count {
+                    blocks.push(result.blocks.len());
+                    result.blocks.push(Block {
+                        name: d.resource_name(i),
+                        size: d.record.bytes,
+                        binding: d.binding.map_or(0, |b| b + i),
+                        members: base..result.uniforms.len(),
+                        vertex: stage == 0,
+                        fragment: stage == 1,
+                    });
+                }
+            }
+            for w in &decls.words {
+                let mut word = *w;
+                word.block = blocks[word.block];
+                let slot = words.entry((word.block, word.offset)).or_insert_with(|| {
+                    let index = result.words.len();
+                    result.words.push(word);
+                    index
+                });
+                result.slots[stage].push(*slot);
+            }
+        }
+        Ok(result)
+    }
+
+    /// For a Selection in this stage, map each local slot to its linked word.
+    pub fn slots(&self, stage: Stage) -> &[usize] {
+        &self.slots[usize::from(stage == Stage::Fragment)]
+    }
+}

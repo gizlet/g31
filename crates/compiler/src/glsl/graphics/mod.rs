@@ -1,6 +1,7 @@
 //! Floating-point shader pairs with up to eight color exports. Smooth varyings occupy
 //! RGBA32F records and matrices are column-major. Unsupported constructs
 //! produce source-line diagnostics before a job is assembled.
+pub mod blocks;
 mod emit;
 mod spirv;
 mod targets;
