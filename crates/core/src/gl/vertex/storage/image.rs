@@ -2,7 +2,7 @@
 //! real JS1 fence succeeds. No texture lock crosses submission or waiting.
 use super::*;
 use crate::gl::{
-    compute::Dispatch,
+    compute::{Dispatch, WordTarget},
     framebuffer::Plane,
     texture::image::{self as texture_image, LoadPlan, StorePlan, WordPlan},
 };
@@ -310,12 +310,11 @@ pub(in crate::gl) fn dispatch_word(
     c: &mut Binding,
     slot: u32,
     program: g31_linux::ImageWord,
-    unit: u32,
-    xy: [i32; 2],
+    target: WordTarget,
     local: u32,
     request: Dispatch,
 ) -> Result<()> {
-    let result = issue_word(c, slot, program, unit, xy, local, request);
+    let result = issue_word(c, slot, program, target, local, request);
     observe(c, result)
 }
 
@@ -323,8 +322,7 @@ fn issue_word(
     c: &mut Binding,
     slot: u32,
     program: g31_linux::ImageWord,
-    unit: u32,
-    xy: [i32; 2],
+    target: WordTarget,
     local: u32,
     request: Dispatch,
 ) -> Result<()> {
@@ -332,8 +330,9 @@ fn issue_word(
         arguments(c, at)?;
     }
     progress(c, false)?;
+    let WordTarget { unit, xy, signed } = target;
     let write = matches!(program, g31_linux::ImageWord::Atomic(_));
-    let mut plan = WordPlan::capture(c, unit, xy, write)?;
+    let mut plan = WordPlan::capture_typed(c, unit, xy, write, signed)?;
     let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
     if c.inputs
         .storage
@@ -342,7 +341,7 @@ fn issue_word(
     {
         // Reload the published level, even for atomicAdd(...,0u).
         drop(plan);
-        plan = WordPlan::capture(c, unit, xy, write)?;
+        plan = WordPlan::capture_typed(c, unit, xy, write, signed)?;
     }
     // If a required result slot is unbound, an indirect dispatch can
     // only be NULL. Keep the argument audit but avoid copying the mip.

@@ -671,8 +671,12 @@ unsafe extern "C" fn get_uniform<const INTEGER: bool>(p: u32, location: i32, out
             match value {
                 UniformValue::Uint(n) if INTEGER => out.cast::<i32>().write_unaligned(n as i32),
                 UniformValue::Uint(n) => out.cast::<f32>().write_unaligned(n as f32),
-                UniformValue::Sampler(n) if INTEGER => out.cast::<i32>().write_unaligned(n),
-                UniformValue::Sampler(n) => out.cast::<f32>().write_unaligned(n as f32),
+                UniformValue::Int(n) | UniformValue::Sampler(n) if INTEGER => {
+                    out.cast::<i32>().write_unaligned(n)
+                }
+                UniformValue::Int(n) | UniformValue::Sampler(n) => {
+                    out.cast::<f32>().write_unaligned(n as f32)
+                }
                 UniformValue::Numeric(values, n) => {
                     for (i, &v) in values[..n].iter().enumerate() {
                         if INTEGER {
@@ -724,7 +728,7 @@ unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
 }
 extern "C" fn uniform1i(location: i32, unit: i32) {
-    current(|c| c.sampler(location, unit))
+    current(|c| c.integer_uniform(location, unit))
 }
 unsafe extern "C" fn uniform1iv(location: i32, count: i32, unit: *const i32) {
     if count < 0 {

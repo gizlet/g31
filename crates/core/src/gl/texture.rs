@@ -35,8 +35,11 @@ pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
+pub(super) const R32I: u32 = 0x8235;
 pub(super) const R32UI: u32 = 0x8236;
 const RED_INTEGER: u32 = 0x8d94;
+const RGBA_INTEGER: u32 = 0x8d99;
+const INT: u32 = 0x1404;
 const UINT: u32 = 0x1405;
 const R8: u32 = 0x8229;
 const RG8: u32 = 0x822b;
@@ -137,9 +140,17 @@ impl Level {
         matches!(self.internal, SRGB8 | SRGB8_ALPHA8) || self.block().is_some_and(|info| info.srgb)
     }
     fn color_attachment(&self) -> bool {
-        self.internal == R32UI || self.renderable()
+        word_type(self.internal).is_some() || self.renderable()
     }
-    // Normalized drawing and sampling must never treat R32UI words as
+    // A mip chain must agree on its component type. Equal byte size
+    // permits an image-unit view but does not establish mip completeness.
+    fn same_mip_format(&self, other: &Self) -> bool {
+        self.channels() == other.channels()
+            && word_type(self.internal) == word_type(other.internal)
+            && self.srgb() == other.srgb()
+            && self.block() == other.block()
+    }
+    // Normalized drawing and sampling must never treat integer words as
     // RGBA8 colors. Only integer-aware paths may access those levels.
     fn renderable(&self) -> bool {
         self.block().is_none()
@@ -147,9 +158,18 @@ impl Level {
             && (self.channels() == 4 || matches!(self.source, Source::External(_)))
     }
 }
+// Storage determines the signedness of host uploads and readbacks.
+// The independent image-unit format controls shader interpretation.
+pub(super) fn word_type(internal: u32) -> Option<u32> {
+    match internal {
+        R32I => Some(INT),
+        R32UI => Some(UINT),
+        _ => None,
+    }
+}
 fn components(format: u32) -> u32 {
     match format {
-        RED | R8 | R32UI => 1,
+        RED | R8 | R32I | R32UI => 1,
         RG | RG8 => 2,
         RGB | RGB8 | SRGB8 => 3,
         _ => 4,
@@ -157,7 +177,7 @@ fn components(format: u32) -> u32 {
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
     let mut pixels = Pixels::new(budget, size)?;
-    if internal != R32UI && components(internal) < 4 {
+    if word_type(internal).is_none() && components(internal) < 4 {
         for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
@@ -470,7 +490,7 @@ impl Texture {
             plane.stride,
             plane.offset,
             plane.bgra(),
-            image.internal != R32UI && image.channels() < 4,
+            word_type(image.internal).is_none() && image.channels() < 4,
             |offset, dst| {
                 plane
                     .buffer
@@ -491,7 +511,7 @@ impl Texture {
         let Some(base) = self.at(first).cloned() else {
             return Ok(None);
         };
-        if base.internal == R32UI {
+        if word_type(base.internal).is_some() {
             return Err(INVALID_OPERATION);
         }
         if base.size.contains(&0) {
@@ -523,11 +543,7 @@ impl Texture {
                 let Some(level) = self.at(first + i) else {
                     return Ok(None);
                 };
-                if level.size != mip_extent(base.size, i)
-                    || level.channels() != base.channels()
-                    || level.srgb() != base.srgb()
-                    || level.block() != base.block()
-                {
+                if level.size != mip_extent(base.size, i) || !level.same_mip_format(&base) {
                     return Ok(None);
                 }
                 levels.push(level.clone());
@@ -603,10 +619,7 @@ pub(super) fn es_attachment_complete(slot: &Slot, level: i32) -> bool {
     index == first
         || (first + 1..=last).all(|n| {
             t.at(n).is_some_and(|image| {
-                image.size == mip_extent(base.size, n - first)
-                    && image.channels() == base.channels()
-                    && image.srgb() == base.srgb()
-                    && image.block() == base.block()
+                image.size == mip_extent(base.size, n - first) && image.same_mip_format(base)
             })
         })
 }
@@ -750,10 +763,13 @@ struct Rows {
     pitch: usize,
     row_bytes: usize,
     format: u32,
+    integer: Option<u32>,
 }
 impl Unpack {
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        if (format == RED_INTEGER && ty != UINT) || (format != RED_INTEGER && ty != U8) {
+        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
+            || (format != RED_INTEGER && ty != U8)
+        {
             return Err(INVALID_ENUM);
         }
         let bpp = match format {
@@ -794,6 +810,7 @@ impl Unpack {
             pitch,
             row_bytes,
             format,
+            integer: (format == RED_INTEGER).then_some(ty),
         })
     }
 }
@@ -1091,7 +1108,7 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         }
         let compressed = blocks::supported(c.client, format);
         if compressed.is_none()
-            && !(format == R32UI && c.client == Client::Es)
+            && !(word_type(format).is_some() && c.client == Client::Es)
             && !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8)
         {
             return Err(INVALID_ENUM);
@@ -1230,7 +1247,8 @@ extern "C" fn generate_mipmap(target: u32) {
         let mut tex = lock(&texture);
         let (first, last) = tex.window();
         let base = tex.at(first).ok_or(INVALID_OPERATION)?;
-        if base.internal == R32UI || (base.block().is_some() && c.client == Client::Es) {
+        if word_type(base.internal).is_some() || (base.block().is_some() && c.client == Client::Es)
+        {
             return Err(INVALID_OPERATION);
         }
         let max = levels_for(base.size)

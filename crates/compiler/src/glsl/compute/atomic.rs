@@ -1,4 +1,4 @@
-//! Single-word unsigned RMW with optional old values at 1 + global X.
+//! Single-word integer RMW with optional old values at 1 + global X.
 //! Only literals and uniform arithmetic can feed the instruction. All
 //! reads of SSBO values, including add-zero, stay in the GPU program.
 use super::*;
@@ -9,6 +9,7 @@ const MAX_TERMS: usize = 64;
 #[derive(Debug)]
 pub struct AtomicModule<'a> {
     pub kernel: AtomicKernel,
+    pub ty: Type,
     pub version: u16,
     pub local_size: [u32; 3],
     pub block: &'a str,
@@ -28,19 +29,52 @@ enum Term {
     Mul(u8, u8),
 }
 
+// Scalar integer expressions that are invariant across invocations.
+// All roots use one dispatch snapshot and preserve raw bits through casts.
 #[derive(Debug)]
-pub struct AtomicKernel {
-    op: Operation,
+pub(super) struct Terms<const N: usize> {
     terms: Vec<Term>,
-    step: u8,
-    compare: Option<u8>,
-    return_values: bool,
+    outputs: [u8; N],
 }
+impl<const N: usize> Terms<N> {
+    pub(super) fn new(p: &Parser<'_>, roots: [usize; N], line: usize) -> Result<Self> {
+        let live = p.live(&roots);
+        let mut indices = [0u8; MAX_NODES];
+        let mut terms =
+            reserve(p.nodes.len().min(MAX_TERMS)).map_err(|_| error(line, "out of memory"))?;
+        for (i, &e) in p.nodes.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
+            if let Expr::ToSigned(src) | Expr::ToUnsigned(src) = e {
+                indices[i] = indices[src];
+                continue;
+            }
+            if terms.len() == MAX_TERMS {
+                return Err(error(p.lines[i], "atomic operand too large"));
+            }
+            indices[i] = terms.len() as u8;
+            terms.push(match e {
+                Expr::Input(Type::U32 | Type::I32, at) => Term::Uniform(at),
+                Expr::Literal(Type::U32 | Type::I32, v) => Term::Word(v),
+                Expr::SAdd(a, b) | Expr::IAdd(a, b) => Term::Add(indices[a], indices[b]),
+                Expr::SSub(a, b) | Expr::ISub(a, b) => Term::Sub(indices[a], indices[b]),
+                Expr::SMul(a, b) | Expr::IMul(a, b) => Term::Mul(indices[a], indices[b]),
+                _ => {
+                    return Err(error(
+                        p.lines[i],
+                        "expected uniform or constant integer arithmetic",
+                    ));
+                }
+            })
+        }
 
-impl AtomicKernel {
-    /// Snapshot only invocation-invariant uint operands. A compare-and-swap
-    /// uses compare followed by replacement in the source language.
-    pub fn resolve(&self, words: &[u32]) -> Option<Program> {
+        Ok(Self {
+            terms,
+            outputs: roots.map(|r| indices[r]),
+        })
+    }
+    pub(super) fn resolve(&self, words: &[u32]) -> Option<[u32; N]> {
         let mut values = [0u32; MAX_TERMS];
         for (i, &term) in self.terms.iter().enumerate() {
             values[i] = match term {
@@ -51,15 +85,68 @@ impl AtomicKernel {
                 Term::Mul(a, b) => values[a as usize].wrapping_mul(values[b as usize]),
             }
         }
+
+        Some(self.outputs.map(|i| values[usize::from(i)]))
+    }
+}
+
+#[derive(Debug)]
+pub struct AtomicKernel {
+    op: Operation,
+    operands: Terms<2>,
+    return_values: bool,
+}
+impl AtomicKernel {
+    pub(super) fn new(
+        p: &Parser<'_>,
+        op: Operation,
+        step: usize,
+        compare: Option<usize>,
+        return_values: bool,
+        line: usize,
+    ) -> Result<Self> {
+        Ok(Self {
+            op,
+            operands: Terms::new(p, [step, compare.unwrap_or(step)], line)?,
+            return_values,
+        })
+    }
+    /// Compare-and-swap takes compare then replacement in the source language.
+    pub fn resolve(&self, words: &[u32]) -> Option<Program> {
+        let [step, compare] = self.operands.resolve(words)?;
         Some(Program {
             op: self.op,
-            step: values[self.step as usize],
-            compare: self.compare.map_or(0, |i| values[i as usize]),
+            step,
+            compare: if self.op == Operation::CompSwap {
+                compare
+            } else {
+                0
+            },
             return_values: self.return_values,
         })
     }
 }
 
+// Only ordered comparisons depend on the signed interpretation of
+// the 32-bit word. Equality, bitwise operations and addition use raw bits.
+pub(super) fn typed(op: Operation, ty: Type) -> Operation {
+    match (op, ty) {
+        (Operation::Min, Type::I32) => Operation::SignedMin,
+        (Operation::Max, Type::I32) => Operation::SignedMax,
+        _ => op,
+    }
+}
+pub(super) fn operand(p: &mut Parser<'_>, ty: Type) -> Result<usize> {
+    let line = p.current().line;
+    let node = p.expr(0, 0)?;
+    if p.nodes[node].ty() != ty {
+        return Err(error(
+            line,
+            "atomic operand must match the integer storage type",
+        ));
+    }
+    Ok(node)
+}
 fn operation(name: &str) -> Option<Operation> {
     suffix(name.strip_prefix("atomic")?)
 }
@@ -95,13 +182,18 @@ fn result_place(p: &mut Parser<'_>, s: &Storage<'_>) -> Result<()> {
     }
     p.expect("[")?;
     let index = p.expr(0, 0)?;
-    let Expr::IAdd(a, b) = p.nodes[index] else {
+    let (Expr::IAdd(a, b) | Expr::SAdd(a, b)) = p.index_base(index) else {
         return Err(error(line, "expected atomic result at global X plus one"));
     };
     if !matches!(
-        (p.nodes[a], p.nodes[b]),
-        (Expr::GlobalInvocationX, Expr::Literal(Type::U32, 1))
-            | (Expr::Literal(Type::U32, 1), Expr::GlobalInvocationX)
+        (p.index_base(a), p.index_base(b)),
+        (
+            Expr::GlobalInvocationX,
+            Expr::Literal(Type::U32 | Type::I32, 1)
+        ) | (
+            Expr::Literal(Type::U32 | Type::I32, 1),
+            Expr::GlobalInvocationX
+        )
     ) {
         return Err(error(line, "atomic result may alias another invocation"));
     }
@@ -115,13 +207,13 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
         .storage
         .as_ref()
         .ok_or(error(p.current().line, "missing atomic block"))?;
-    if s.write_only || s.ty != Type::U32 {
+    if s.write_only || s.ty == Type::F32 {
         return Err(error(
             p.current().line,
-            "expected a read/write highp uint storage block",
+            "expected a read/write highp integer storage block",
         ));
     }
-    let old = p.prologue(Some(s))?;
+    let old = p.prologue(Some(s), s.ty)?;
     let inline = old.is_none() && !call_here(&p);
     if inline {
         result_place(&mut p, s)?;
@@ -135,12 +227,17 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
     {
         return Err(error(id.line, "atomic built-in shadowed by a variable"));
     }
-    let op = operation(id.text).ok_or(error(id.line, "expected one atomic memory operation"))?;
+    let op = typed(
+        operation(id.text).ok_or(error(id.line, "expected one atomic memory operation"))?,
+        s.ty,
+    );
     p.expect("(")?;
     p.storage_name(s)?;
     if s.indexed {
         p.expect("[")?;
-        if !p.eat("0") && !p.eat("0u") {
+        // No uniform may select a different word after the range check.
+        let index = p.expr(0, 0)?;
+        if Terms::new(&p, [index], id.line)?.resolve(&[]) != Some([0]) {
             return Err(error(
                 p.current().line,
                 "expected the shared counter at index zero",
@@ -150,13 +247,13 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
     }
     p.expect(",")?;
     let compare = if op == Operation::CompSwap {
-        let lhs = p.expr(0, 0)?;
+        let lhs = operand(&mut p, s.ty)?;
         p.expect(",")?;
         Some(lhs)
     } else {
         None
     };
-    let step = p.expr(0, 0)?;
+    let step = operand(&mut p, s.ty)?;
     p.expect(")")?;
     p.expect(";")?;
     let mut return_values = inline;
@@ -178,17 +275,12 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
             "extra tokens after atomic operation",
         ));
     }
-    let (kernel, uniforms) = lower(
-        &mut p,
-        &interface,
-        op,
-        step,
-        compare,
-        return_values,
-        id.line,
-    )?;
+    let live = p.live(&[step, compare.unwrap_or(step)]);
+    let uniforms = p.assign(&interface, &live)?;
+    let kernel = AtomicKernel::new(&p, op, step, compare, return_values, id.line)?;
     Ok(AtomicModule {
         kernel,
+        ty: s.ty,
         version: p.version,
         local_size: interface.local_size,
         binding: s.binding,
@@ -198,52 +290,4 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
         indexed: s.indexed,
         uniforms,
     })
-}
-
-pub(super) fn lower<'a>(
-    p: &mut Parser<'a>,
-    interface: &Interface<'a>,
-    op: Operation,
-    step: usize,
-    compare: Option<usize>,
-    return_values: bool,
-    line: usize,
-) -> Result<(AtomicKernel, Vec<Uniform<'a>>)> {
-    let live = p.live(&[step, compare.unwrap_or(step)]);
-    let uniforms = p.assign(interface, &live)?;
-    let mut indices = [0u8; MAX_NODES];
-    let mut terms =
-        reserve(p.nodes.len().min(MAX_TERMS)).map_err(|_| error(line, "out of memory"))?;
-    for (i, &e) in p.nodes.iter().enumerate() {
-        if !live[i] {
-            continue;
-        }
-        if terms.len() == MAX_TERMS {
-            return Err(error(p.lines[i], "atomic operand too large"));
-        }
-        indices[i] = terms.len() as u8;
-        terms.push(match e {
-            Expr::Input(Type::U32, at) => Term::Uniform(at),
-            Expr::Literal(Type::U32, v) => Term::Word(v),
-            Expr::IAdd(a, b) => Term::Add(indices[a], indices[b]),
-            Expr::ISub(a, b) => Term::Sub(indices[a], indices[b]),
-            Expr::IMul(a, b) => Term::Mul(indices[a], indices[b]),
-            _ => {
-                return Err(error(
-                    p.lines[i],
-                    "expected uniform or constant uint arithmetic",
-                ));
-            }
-        })
-    }
-    Ok((
-        AtomicKernel {
-            op,
-            terms,
-            step: indices[step],
-            compare: compare.map(|i| indices[i]),
-            return_values,
-        },
-        uniforms,
-    ))
 }

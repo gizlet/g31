@@ -55,6 +55,7 @@ impl From<g31_bifrost::Error> for Error {
 pub enum Type {
     U32,
     F32,
+    I32,
 }
 
 /// Source operands are earlier indices into the same expression list.
@@ -68,6 +69,13 @@ pub enum Expr {
     IAdd(usize, usize),
     ISub(usize, usize),
     IMul(usize, usize),
+    SAdd(usize, usize),
+    SSub(usize, usize),
+    SMul(usize, usize),
+    /// Explicit int/uint constructor. A typed SSA boundary, with no
+    /// change to the bits in the register or the uniform block.
+    ToSigned(usize),
+    ToUnsigned(usize),
     Bitwise(isa::Bitwise, usize, usize),
     /// Interpret the input word as signed or unsigned and convert its value.
     IntegerToFloat {
@@ -85,7 +93,10 @@ impl Expr {
         use Expr::*;
         match self {
             Input(t, _) | Literal(t, _) => t,
-            GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) | Bitwise(..) => Type::U32,
+            SAdd(..) | SSub(..) | SMul(..) | ToSigned(..) => Type::I32,
+            ToUnsigned(..) | GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) | Bitwise(..) => {
+                Type::U32
+            }
             IntegerToFloat { .. } => Type::F32,
             FAdd(..) | FSub(..) | FMul(..) | Fma(..) => Type::F32,
         }
@@ -96,11 +107,14 @@ impl Expr {
         let mut src = [0; 3];
         let n = match self {
             GlobalInvocationX | Input(..) | Literal(..) => 0,
-            IntegerToFloat { input, .. } => {
+            ToSigned(input) | ToUnsigned(input) | IntegerToFloat { input, .. } => {
                 src[0] = input;
                 1
             }
-            Bitwise(_, a, b)
+            SAdd(a, b)
+            | SSub(a, b)
+            | SMul(a, b)
+            | Bitwise(_, a, b)
             | IAdd(a, b)
             | ISub(a, b)
             | IMul(a, b)
@@ -122,6 +136,11 @@ impl Expr {
         use Expr::*;
         match self {
             GlobalInvocationX | Input(..) | Literal(..) => self,
+            ToSigned(a) => ToSigned(map[a]),
+            ToUnsigned(a) => ToUnsigned(map[a]),
+            SAdd(a, b) => SAdd(map[a], map[b]),
+            SSub(a, b) => SSub(map[a], map[b]),
+            SMul(a, b) => SMul(map[a], map[b]),
             IAdd(a, b) => IAdd(map[a], map[b]),
             ISub(a, b) => ISub(map[a], map[b]),
             IMul(a, b) => IMul(map[a], map[b]),
@@ -140,7 +159,13 @@ impl Expr {
     fn fold(self, nodes: &[Expr]) -> Self {
         use Expr::*;
         let (x, y) = match self {
-            Bitwise(_, a, b) | IAdd(a, b) | ISub(a, b) | IMul(a, b) => (nodes[a], nodes[b]),
+            SAdd(a, b)
+            | SSub(a, b)
+            | SMul(a, b)
+            | Bitwise(_, a, b)
+            | IAdd(a, b)
+            | ISub(a, b)
+            | IMul(a, b) => (nodes[a], nodes[b]),
             // Preserve f32 operations, including rounding points and NaNs.
             _ => return self,
         };
@@ -148,11 +173,11 @@ impl Expr {
             return self;
         };
         Literal(
-            Type::U32,
+            self.ty(),
             match self {
-                IAdd(..) => a.wrapping_add(b),
-                ISub(..) => a.wrapping_sub(b),
-                IMul(..) => a.wrapping_mul(b),
+                SAdd(..) | IAdd(..) => a.wrapping_add(b),
+                SSub(..) | ISub(..) => a.wrapping_sub(b),
+                SMul(..) | IMul(..) => a.wrapping_mul(b),
                 Bitwise(kind, ..) => match kind {
                     isa::Bitwise::Shl if b < 32 => a << b,
                     isa::Bitwise::Shr if b < 32 => a >> b,
@@ -368,7 +393,8 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
                 return Err(Error::InvalidReference { node: i, reference });
             }
             let operand = match expr {
-                Expr::IntegerToFloat { .. } => Type::U32,
+                Expr::ToSigned(_) | Expr::IntegerToFloat { .. } => Type::U32,
+                Expr::ToUnsigned(_) => Type::I32,
                 _ => expr.ty(),
             };
             if source[reference].ty() != operand {
@@ -376,11 +402,18 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
             }
         }
         let remapped = expr.remap(&map);
+        // Validate against the typed source above, then reuse the
+        // original word. This also avoids spending a register on a cast.
+        if let Expr::ToSigned(word) | Expr::ToUnsigned(word) = remapped {
+            map.push(word);
+            continue;
+        }
         // Validate the folded count before eliminating dead nodes. The
-        // physical shift reads only the low byte of the register.
+        // physical shift reads only the low byte of the register. The
+        // validated uint count can alias a signed literal after a cast.
         if let Expr::Bitwise(isa::Bitwise::Shl | isa::Bitwise::Shr | isa::Bitwise::AShr, _, count) =
             remapped
-            && !matches!(nodes[count], Expr::Literal(Type::U32, 0..=31))
+            && !matches!(nodes[count], Expr::Literal(Type::U32 | Type::I32, 0..=31))
         {
             return Err(Error::InvalidShift { node: i });
         }
@@ -391,10 +424,15 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
         });
         map.push(canonical);
     }
-    emit(&nodes, map[output], indexed)
+    emit(&nodes, map[output], indexed, source[output].ty())
 }
 
-fn emit(nodes: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Error> {
+fn emit(
+    nodes: &[Expr],
+    output: usize,
+    indexed: bool,
+    output_type: Type,
+) -> Result<ScalarKernel, Error> {
     let mut live = reserve(nodes.len())?;
     live.resize(nodes.len(), 0usize);
     live[output] = 1;
@@ -440,9 +478,12 @@ fn emit(nodes: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Er
                 next_uniform += 1;
                 Alu::Uniform(slot)
             }
-            Expr::IAdd(a, b) => Alu::Add(r(a), r(b)),
-            Expr::ISub(a, b) => Alu::Sub(r(a), r(b)),
-            Expr::IMul(a, b) => Alu::Mul(r(a), r(b)),
+            Expr::ToSigned(_) | Expr::ToUnsigned(_) => {
+                unreachable!("integer constructors are register aliases")
+            }
+            Expr::SAdd(a, b) | Expr::IAdd(a, b) => Alu::Add(r(a), r(b)),
+            Expr::SSub(a, b) | Expr::ISub(a, b) => Alu::Sub(r(a), r(b)),
+            Expr::SMul(a, b) | Expr::IMul(a, b) => Alu::Mul(r(a), r(b)),
             Expr::Bitwise(op, a, b) => Alu::Bitwise {
                 left: r(a),
                 right: r(b),
@@ -478,7 +519,7 @@ fn emit(nodes: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Er
         peak_registers: peak,
         input_words: inputs,
         literal_words: next_uniform - inputs,
-        output: nodes[output].ty(),
+        output: output_type,
     };
     code.resize(code.len() + isa::PREFETCH_PADDING, 0);
     Ok(ScalarKernel {

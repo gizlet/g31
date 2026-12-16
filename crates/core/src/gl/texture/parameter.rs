@@ -270,16 +270,15 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
         }
         let image = tex.at(level as usize);
         let channels = image.map_or(0, |v| v.channels());
+        let integer = image.and_then(|v| word_type(v.internal));
         let block = image.and_then(|v| v.block());
         let value = match p {
             0x1000 | 0x1001 => image.map_or(0, |v| v.size[(p - 0x1000) as usize] as i32),
             0x1003 => image.map_or(RGBA, |v| v.internal) as i32,
-            0x805c..=0x805f if image.is_some_and(|i| i.internal == R32UI) => {
-                i32::from(p == 0x805c) * 32
-            }
-            0x8c10..=0x8c13 if image.is_some_and(|i| i.internal == R32UI) => {
+            0x805c..=0x805f if integer.is_some() => i32::from(p == 0x805c) * 32,
+            0x8c10..=0x8c13 if integer.is_some() => {
                 if p == 0x8c10 {
-                    UINT as i32
+                    integer.unwrap_or_default() as i32
                 } else {
                     0
                 }

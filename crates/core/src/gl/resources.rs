@@ -473,6 +473,53 @@ mod tests {
     }
 
     #[test]
+    fn signed_atomic_resources_report_storage_and_image_types_separately() {
+        bound(|| {
+            let template = "#version 320 es
+                layout(local_size_x=7)in;
+                layout(std430,binding=2) buffer Results{int old[];} dst;
+                layout(binding=3,location=61,r32i)uniform highp iimage2D img;
+                layout(location=4)uniform int step;
+                void main(){dst.old[gl_GlobalInvocationID.x]=imageAtomicMin(img,ivec2(2,1),step);}";
+            for signed in [true, false] {
+                let source = if signed {
+                    template.to_string()
+                } else {
+                    template
+                        .replace("int old", "uint old")
+                        .replace("int step", "uint step")
+                        .replace("r32i", "r32ui")
+                        .replace("iimage2D", "uimage2D")
+                };
+                let p = program(&[(ShaderKind::Compute, &source)]);
+                let ty = if signed { 0x1404 } else { 0x1405 };
+                // SAFETY: all uniform and block names are terminated.
+                unsafe {
+                    let image = resource_index(p, UNIFORM, c"img".as_ptr());
+                    let step = resource_index(p, UNIFORM, c"step".as_ptr());
+                    assert!(image < 2 && step < 2 && image != step);
+                    assert_eq!(
+                        values(p, UNIFORM, image, [0x92fa, 0x930e, 0x930b]),
+                        [if signed { 0x9058 } else { 0x9063 }, 61, 1]
+                    );
+                    assert_eq!(
+                        values(p, UNIFORM, step, [0x92fa, 0x930e, 0x930b]),
+                        [ty, 4, 1]
+                    );
+                    assert_eq!(resource_index(p, MEMBER, c"Results.old[0]".as_ptr()), 0);
+                    assert_eq!(
+                        values(p, MEMBER, 0, [0x92fa, 0x92fc, 0x92fe, 0x930b]),
+                        [ty, 0, 4, 1]
+                    );
+                    assert_eq!(
+                        values(p, BLOCK, 0, [0x9302, 0x9303, 0x9304, 0x930b]),
+                        [2, 4, 1, 1]
+                    );
+                }
+            }
+        })
+    }
+    #[test]
     fn block_instance_and_dense_uniform_indices() {
         bound(|| {
             let p = program(&[(

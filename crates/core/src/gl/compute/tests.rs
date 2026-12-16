@@ -94,6 +94,8 @@ commands! {
     ui: extern "C" fn(i32, u32) = c"glUniform1ui";
     uiv: unsafe extern "C" fn(i32, i32, *const u32) = c"glUniform1uiv";
     i: extern "C" fn(i32, i32) = c"glUniform1i";
+    iv:unsafe extern "C" fn(i32,i32,*const i32)=c"glUniform1iv";
+    get_i:unsafe extern "C" fn(u32,i32,*mut i32)=c"glGetUniformiv";
     f: extern "C" fn(i32, f32) = c"glUniform1f";
     fv: unsafe extern "C" fn(i32, i32, *const f32) = c"glUniform1fv";
     vec2: extern "C" fn(i32, f32, f32) = c"glUniform2f";
@@ -204,6 +206,15 @@ impl Gl {
         assert_eq!(unsafe { (self.location)(p, c"absent".as_ptr()) }, -1);
         self.expect(0);
     }
+    fn int(&self, p: u32, at: i32) -> i32 {
+        let mut out = [0x5555_5555; 3];
+        // SAFETY: one writable scalar between two guards.
+        unsafe { (self.get_i)(p, at, out.as_mut_ptr().add(1)) }
+        self.expect(0);
+        assert_eq!([out[0], out[2]], [0x5555_5555; 2]);
+        out[1]
+    }
+
     fn uint(&self, p: u32, location: i32) -> u32 {
         let mut out = [0x5555_5555; 3];
         // SAFETY: one unsigned scalar between two guards.
@@ -846,5 +857,108 @@ fn word_image_binding_and_stream_relink_independently() {
     (gl.indirect)(0);
     gl.expect(INVALID_OPERATION);
     assert_eq!((api().finish_compute)(), 0);
+    gl.expect(0);
+}
+#[test]
+fn signed_scalar_uniforms_roundtrip_every_bit_and_reject_other_setter_types() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let src = "#version 310 es
+        layout(local_size_x=7)in;
+        layout(std430,binding=2) buffer Output{int value[];} dst;
+        layout(location=61)uniform highp int step;
+        void main(){dst.value[int(gl_GlobalInvocationID.x)+1]=atomicMax(dst.value[0],step);}";
+    let (p, s) = gl.install(src);
+    gl.uniforms(p, 0x1404, &[(c"step", 61)]);
+    assert_eq!(gl.int(p, 61), 0);
+    for n in [i32::MIN, i32::MAX, -1, 0, 1, -16_777_217, 16_777_217] {
+        (gl.i)(61, n);
+        gl.expect(0);
+        assert_eq!(gl.int(p, 61), n);
+        let input = [0x5555_5555, !n, 0];
+        // SAFETY: one GLint beginning at the second slot.
+        unsafe { (gl.iv)(61, 1, input.as_ptr().add(1)) }
+        assert_eq!(gl.int(p, 61), !n);
+        for setter in [0, 1, 2] {
+            match setter {
+                0 => (gl.ui)(61, 1),
+                1 => (gl.f)(61, 3.),
+                // SAFETY: two valid words, rejected for a nonarray uniform.
+                _ => unsafe { (gl.iv)(61, 2, input.as_ptr()) },
+            }
+            gl.expect(INVALID_OPERATION);
+            assert_eq!(gl.int(p, 61), !n);
+        }
+    }
+    // SAFETY: all commands below must handle a null pointer without loading it.
+    unsafe {
+        (gl.iv)(61, 0, null());
+        gl.expect(0);
+        (gl.iv)(-1, 1, null());
+        gl.expect(0);
+        (gl.iv)(61, 1, null());
+        gl.expect(INVALID_VALUE);
+        (gl.iv)(61, -1, null());
+        gl.expect(INVALID_VALUE);
+    }
+    gl.recompile(s, &src.replace("int step", "uint step"));
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 0);
+    (gl.i)(61, i32::MIN);
+    gl.expect(0);
+    (gl.direct)(0, 2, 1);
+    gl.expect(0);
+    gl.recompile(s, src);
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!(gl.int(p, 61), 0);
+    gl.recompile(
+        s,
+        &src.replace("int value", "uint value")
+            .replace("int step", "uint step"),
+    );
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    (gl.i)(61, -7);
+    gl.expect(INVALID_OPERATION);
+    assert_eq!(gl.uint(p, 61), 0);
+}
+#[test]
+fn signed_image_units_are_immutable_and_indirect_counts_remain_unsigned() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let source="#version 320 es
+        layout(local_size_x=7)in;
+        layout(r32i,location=2,binding=3)uniform highp iimage2D image;
+        layout(std430,binding=3)buffer S{int value[];} dst;
+        layout(location=1)uniform highp int change;
+        void main(){dst.value[gl_GlobalInvocationID.x]=imageAtomicCompSwap(image,ivec2(2,1),-7,change);}";
+    let (p, s) = gl.install(source);
+    (gl.i)(1, -16_777_217);
+    assert_eq!(gl.int(p, 1), -16_777_217);
+    assert_eq!(gl.int(p, 2), 3);
+    (gl.i)(2, 4);
+    gl.expect(INVALID_OPERATION);
+    assert_eq!(gl.int(p, 2), 3);
+    let args = gl.buffer(INDIRECT, &[0, 1, 1, u32::MAX, 1, 1, 1, 1, 1]);
+    for (off, expected) in [
+        (0, 0),
+        (12, INVALID_VALUE),
+        (24, INVALID_OPERATION),
+        (28, INVALID_OPERATION),
+    ] {
+        (gl.indirect)(off);
+        gl.expect(expected);
+    }
+    gl.recompile(s, &source.replace("r32i,", "r32ui,"));
+    assert_eq!(gl.shader_parameter(s, 0x8b81), 0);
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 0);
+    (gl.i)(1, -1);
+    gl.expect(0);
+    // SAFETY: args is a single live name.
+    unsafe {
+        (gl.delete)(1, &args);
+    }
     gl.expect(0);
 }

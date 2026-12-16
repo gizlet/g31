@@ -399,6 +399,7 @@ impl Link {
 pub(super) enum UniformValue {
     Numeric([f32; 16], usize),
     Sampler(i32),
+    Int(i32),
     Uint(u32),
 }
 
@@ -992,6 +993,13 @@ impl Binding {
         let start = usize::from(u.word);
         lock(&bin.values).numeric[start..start + values.len()].copy_from_slice(values);
         Ok(())
+    }
+    pub(super) fn integer_uniform(&self, location: i32, value: i32) -> Result<()> {
+        if let Some((_, Installed::Compute(program))) = &self.bound {
+            // Never take a signed uniform through the f32 graphics bank.
+            return program.set(location, g31_compiler::Type::I32, value as u32);
+        }
+        self.sampler(location, value)
     }
     pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;

@@ -40,7 +40,12 @@ fn staged_image_shaders_address_one_pixel_and_a_separate_old_value_stream() {
         let text = shader(320, variant).replace("imageAtomicAdd", &format!("imageAtomic{op:?}"));
         let m = parse(&text);
         assert_eq!(
-            (m.version, m.image.name, m.image.binding, m.xy),
+            (
+                m.version,
+                m.image.name,
+                m.image.binding,
+                m.xy.resolve(&[]).unwrap()
+            ),
             (320, "img", 3, [2, 1])
         );
         let query = matches!(variant, "cs_word_load" | "cs_word_query");
@@ -72,7 +77,8 @@ fn staged_image_shaders_address_one_pixel_and_a_separate_old_value_stream() {
         );
         let g = Dispatch1D::new(groups, local).unwrap();
         let n = groups * local;
-        let address = IMAGE + m.xy[1] as u64 * 64 + m.xy[0] as u64 * 4;
+        let [x, y] = m.xy.resolve(&[]).unwrap();
+        let address = IMAGE + y as u64 * 64 + x as u64 * 4;
         assert_eq!(address, IMAGE + 4 * 18);
         let out = if program.return_values() { BASE } else { 0 };
         let job = program.job(JOB, CODE, g, out, Some(address)).unwrap();
@@ -127,9 +133,9 @@ fn global_coordinates_cannot_silently_replace_fixed_image_coordinates() {
         ("highp uimage2D", "mediump uimage2D"),
         ("highp uimage2D", "uimage2D"),
         ("ivec2(2,1)", "ivec2(gl_GlobalInvocationID.xy)"),
-        ("ivec2(2,1)", "ivec2(2147483648,1)"),
+        ("ivec2(2,1)", "ivec2(4294967296,1)"),
         ("ivec2(2,1)", "ivec2(1,2,3)"),
-        ("ivec2(2,1)", "ivec2(2u,1u)"),
+        ("ivec2(2,1)", "ivec2(int(gl_GlobalInvocationID.x),1)"),
         ("img,ivec2", "dst,ivec2"),
         ("step;", "img;"),
         ("step);", "step,step);"),
@@ -190,7 +196,11 @@ fn sparse_image_unit_and_counter_inputs_are_distinct_from_the_storage_slot() {
         }";
     let m = parse(text);
     assert_eq!(
-        (m.image.location, m.image.binding, m.xy),
+        (
+            m.image.location,
+            m.image.binding,
+            m.xy.resolve(&[]).unwrap()
+        ),
         (61, 7, [-1, i32::MAX])
     );
     assert_eq!(
@@ -223,4 +233,75 @@ fn sparse_image_unit_and_counter_inputs_are_distinct_from_the_storage_slot() {
             return_values: false
         }))
     );
+}
+
+#[test]
+fn integer_coordinates_match_ivec2_conversions_for_both_view_types() {
+    for name in ["cs_word", "cs_iword", "cs_iword_load", "cs_word_load"] {
+        let src = shader(320, name);
+        for (expr, expected) in [
+            ("2u,1u", [2, 1]),
+            ("0x2,01", [2, 1]),
+            ("int(2u),1", [2, 1]),
+            ("1+1,1", [2, 1]),
+            ("2147483648,1", [i32::MIN, 1]),
+            ("0xffffffff,1", [-1, 1]),
+            ("-1,1", [-1, 1]),
+            ("0xFFFFFFFFU", [-1; 2]),
+        ] {
+            let text = src.replace("ivec2(2,1)", &format!("ivec2({expr})"));
+            assert_ne!(src, text);
+            assert_eq!(parse(&text).xy.resolve(&[]), Some(expected), "{text}");
+        }
+    }
+}
+
+#[test]
+fn coordinates_and_atomic_operands_share_live_uniform_locations() {
+    let src = shader(320, "cs_iword_cas")
+        .replace(
+            "void main(){",
+            "uniform int dead; uniform int x;
+             layout(location=61) uniform uint y;
+             void main(){int col=x+1;",
+        )
+        .replace("ivec2(2,1),-7,step", "ivec2(col,y-1u),int(y)-9,step+x");
+    let m = parse(&src);
+    assert_eq!(m.image.location, 0);
+    assert_eq!(
+        m.uniforms
+            .iter()
+            .map(|u| (u.name, u.location))
+            .collect::<Vec<_>>(),
+        [("step", 4), ("x", 1), ("y", 61)]
+    );
+    let mut words = [0; 62];
+    words[4] = i32::MAX as u32;
+    assert!(m.resolve(&words[..61]).is_none());
+    for (x, y, xy, replacement, compare) in [
+        (1, 2, [2, 1], i32::MIN, -7),
+        (-2, 0, [-1, -1], i32::MAX - 2, -9),
+    ] {
+        words[1] = x as u32;
+        words[61] = y;
+        assert_eq!(m.xy.resolve(&words), Some(xy));
+        assert_eq!(
+            m.resolve(&words),
+            Some(Word::Atomic(Program {
+                op: CompSwap,
+                step: replacement as u32,
+                compare: compare as u32,
+                return_values: true,
+            }))
+        );
+    }
+    let read = shader(310, "cs_iword_load")
+        .replace("void main", "layout(location=60) uniform int pos;void main")
+        .replace("ivec2(2,1)", "ivec2(uint(pos))");
+    let load = parse(&read);
+    assert_eq!(load.uniforms.len(), 1);
+    assert!(load.resolve(&words[..60]).is_none());
+    words[60] = (-3i32) as u32;
+    assert_eq!(load.xy.resolve(&words), Some([-3, -3]));
+    assert_eq!(load.resolve(&words), Some(Word::Load));
 }

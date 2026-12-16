@@ -44,7 +44,7 @@ fn bits(format: u32) -> Result<[u32; 6]> {
         0x1903 | 0x8229 => [8, 0, 0, 0, 0, 0],
         0x8227 | 0x822b => [8, 8, 0, 0, 0, 0],
         0x1907 | RGB8 | SRGB8 => [8, 8, 8, 0, 0, 0],
-        texture::R32UI => [32, 0, 0, 0, 0, 0],
+        texture::R32I | texture::R32UI => [32, 0, 0, 0, 0, 0],
         RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
         DEPTH24 => [0, 0, 0, 0, 24, 0],
         D24S8 => [0, 0, 0, 0, 24, 8],
@@ -137,6 +137,7 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
         TEXTURE_LEVEL if image.kind == TEXTURE => image.level,
         CUBE_FACE | TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
+        COMPONENT_TYPE if image.format == texture::R32I => 0x1404,
         COMPONENT_TYPE if image.format == texture::R32UI => 0x1405,
         COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
         COMPONENT_TYPE => {

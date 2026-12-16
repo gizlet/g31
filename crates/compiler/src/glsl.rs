@@ -5,8 +5,8 @@ use std::fmt;
 mod compute;
 mod image;
 pub use compute::{
-    AtomicKernel, AtomicModule, ComputeStage, WordModule, WordStream, compile_compute,
-    compile_compute_stage,
+    AtomicKernel, AtomicModule, ComputeStage, WordCoordinates, WordModule, WordStream,
+    compile_compute, compile_compute_stage,
 };
 pub use image::{ImageInput, ImageStore};
 pub mod geometry;
@@ -170,6 +170,17 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             {
                 end += 1;
             }
+        } else if b.starts_with(b"0x") || b.starts_with(b"0X") {
+            end = 2;
+            while b.get(end).is_some_and(u8::is_ascii_hexdigit) {
+                end += 1;
+            }
+            if end == 2 {
+                return Err(error(line, "empty hexadecimal integer"));
+            }
+            if matches!(b.get(end), Some(b'u' | b'U')) {
+                end += 1;
+            }
         } else if c.is_ascii_digit() {
             while b.get(end).is_some_and(u8::is_ascii_digit) {
                 end += 1;
@@ -179,7 +190,7 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 while b.get(end).is_some_and(u8::is_ascii_digit) {
                     end += 1;
                 }
-            } else if b.get(end) == Some(&b'u') {
+            } else if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
         } else if b.starts_with(b"<<") || b.starts_with(b">>") {
@@ -310,9 +321,10 @@ impl<'a> Parser<'a> {
         let t = self.take()?;
         match t.text {
             "uint" => Ok(Type::U32),
+            "int" => Ok(Type::I32),
             "float" => Ok(Type::F32),
             "mediump" | "lowp" => Err(error(t.line, "only highp compute values are supported")),
-            _ => Err(error(t.line, "expected float or uint")),
+            _ => Err(error(t.line, "expected float, int or uint")),
         }
     }
     fn define(&mut self, name: &'a str, index: usize, line: usize) -> Result<()> {
@@ -363,25 +375,62 @@ impl<'a> Parser<'a> {
                 return Err(error(t.line, "fma expects three float operands"));
             }
             self.push(Fma(x, y, z), t.line)?
-        } else if t.text.as_bytes().first().is_some_and(u8::is_ascii_digit) || t.text == "-" {
-            let negative = self.eat("-");
+        } else if matches!(t.text, "int" | "uint") {
+            let ty = self.ty()?;
+            self.expect("(")?;
+            let value = self.expr(0, depth + 1)?;
+            self.expect(")")?;
+            match (ty, self.nodes[value].ty()) {
+                (Type::I32, Type::U32) => self.push(ToSigned(value), t.line)?,
+                (Type::U32, Type::I32) => self.push(ToUnsigned(value), t.line)?,
+                (a, b) if a == b => value,
+                _ => return Err(error(t.line, "expected an integer constructor operand")),
+            }
+        } else if self.eat("-") {
+            let i = self.expr(3, depth + 1)?;
+            let ty = self.nodes[i].ty();
+            if let Literal(_, bits) = self.nodes[i] {
+                let raw = if ty == Type::F32 {
+                    bits ^ (1 << 31)
+                } else {
+                    bits.wrapping_neg()
+                };
+                self.push(Literal(ty, raw), t.line)?
+            } else {
+                let zero = self.push(Literal(ty, 0), t.line)?;
+                let negate = match ty {
+                    Type::I32 => SSub(zero, i),
+                    Type::U32 => ISub(zero, i),
+                    Type::F32 => return Err(error(t.line, "expected a floating literal")),
+                };
+                self.push(negate, t.line)?
+            }
+        } else if t.text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             let n = self.take()?;
-            let literal = if let Some(s) = n.text.strip_suffix('u') {
-                if negative || (s.starts_with('0') && s.len() > 1) {
-                    return Err(error(n.line, "unsupported uint literal"));
-                }
-                Literal(
-                    Type::U32,
-                    s.parse().map_err(|_| error(n.line, "uint out of range"))?,
-                )
-            } else if n.text.contains('.') {
+            let literal = if n.text.contains('.') {
                 let value: f32 = n.text.parse().map_err(|_| error(n.line, "invalid float"))?;
                 if !value.is_finite() {
                     return Err(error(n.line, "float out of range"));
                 }
-                Literal(Type::F32, (if negative { -value } else { value }).to_bits())
+                Literal(Type::F32, value.to_bits())
             } else {
-                return Err(error(n.line, "expected decimal uint or float literal"));
+                // ESSL §4.1.3 uses the complete 32-bit pattern even for
+                // signed constants. A leading minus is a separate operator.
+                let (ty, digits) = if let Some(s) = n.text.strip_suffix(['u', 'U']) {
+                    (Type::U32, s)
+                } else {
+                    (Type::I32, n.text)
+                };
+                let (radix, s) = if digits.starts_with("0x") || digits.starts_with("0X") {
+                    (16, &digits[2..])
+                } else if digits.starts_with('0') && (digits.len() > 1) {
+                    (8, digits)
+                } else {
+                    (10, digits)
+                };
+                let word = u32::from_str_radix(s, radix)
+                    .map_err(|_| error(n.line, "invalid or oversized integer"))?;
+                Literal(ty, word)
             };
             self.push(literal, t.line)?
         } else {
@@ -408,6 +457,9 @@ impl<'a> Parser<'a> {
                 return Err(error(op.line, "operand types differ"));
             }
             let operation = match (ty, op.text) {
+                (Type::I32, "+") => SAdd(lhs, rhs),
+                (Type::I32, "-") => SSub(lhs, rhs),
+                (Type::I32, "*") => SMul(lhs, rhs),
                 (Type::U32, "+") => IAdd(lhs, rhs),
                 (Type::U32, "-") => ISub(lhs, rhs),
                 (Type::U32, "*") => IMul(lhs, rhs),

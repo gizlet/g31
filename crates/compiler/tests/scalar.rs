@@ -491,7 +491,7 @@ fn es_rejects_invalid_layout_precision_and_syntax() {
         ("highp uint word", "highp float word", 11),
         ("a * b", "a * mystery", 10),
         ("product + c", "product + 1.5", 11),
-        ("product + c", "product + 040u", 11),
+        ("product + c", "product + 048u", 11),
         ("product + c", "product + 4294967296u", 11),
         ("product + c", "product + /*", 11),
         ("result.word", "result.other", 11),
@@ -511,3 +511,6 @@ fn es_rejects_invalid_layout_precision_and_syntax() {
     assert!(compile_compute(&ADDITIVE_ES.replace("product + c", &deep)).is_err());
     assert!(compile_compute(&" ".repeat(128 * 1024 + 1)).is_err());
 }
+
+#[path = "scalar/signed.rs"]
+mod signed;

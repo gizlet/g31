@@ -18,6 +18,7 @@ pub(super) const MAX_GROUPS: [u32; 3] = [65535, 65535, 1];
 pub(super) const MAX_LOCAL: [u32; 3] = [64, 64, 1];
 const IMAGE_2D: u32 = 0x904d;
 const UINT_IMAGE_2D: u32 = 0x9063;
+const INT_IMAGE_2D: u32 = 0x9058;
 
 pub(super) struct Uniform {
     pub name: String,
@@ -26,6 +27,7 @@ pub(super) struct Uniform {
 }
 pub(super) fn gl_type(ty: Type) -> u32 {
     match ty {
+        Type::I32 => 0x1404,
         Type::U32 => 0x1405,
         Type::F32 => 0x1406,
     }
@@ -73,12 +75,22 @@ impl Storage {
         }
     }
 }
+// Signedness belongs to the image view, even when the backing mip
+// has the same byte width but a different storage format.
+#[derive(Clone, Copy)]
+pub(super) struct WordTarget {
+    pub unit: u32,
+    pub xy: [i32; 2],
+    pub signed: bool,
+}
+
 enum Output {
     Buffer(BufferKernel, Storage),
     Word {
         kernel: Option<glsl::AtomicKernel>,
         unit: u32,
-        xy: [i32; 2],
+        xy: glsl::WordCoordinates,
+        signed: bool,
         stream: Option<Storage>,
     },
     Image {
@@ -132,7 +144,7 @@ impl ComputeProgram {
                 if m.binding >= 8 || m.uniforms.iter().any(|u| u.location >= 62) {
                     return Err("atomic block binding or location exceeds device limits".into());
                 }
-                let storage = Storage::new(m.block, m.instance, m.member, Type::U32, m.indexed);
+                let storage = Storage::new(m.block, m.instance, m.member, m.ty, m.indexed);
                 (
                     m.binding,
                     m.local_size,
@@ -148,16 +160,17 @@ impl ComputeProgram {
                     return Err("image or result binding exceeds the device limit".into());
                 }
                 let mut uniforms = m.uniforms.into_iter().map(scalar).collect::<Vec<_>>();
+                let signed = m.ty == Type::I32;
                 words[usize::from(image.location)] = image.binding;
                 uniforms.push(Uniform {
                     name: image.name.to_owned(),
                     location: image.location,
-                    ty: UINT_IMAGE_2D,
+                    ty: if signed { INT_IMAGE_2D } else { UINT_IMAGE_2D },
                 });
                 let slot = m.stream.as_ref().map_or(0, |s| s.binding);
                 let stream = m
                     .stream
-                    .map(|s| Storage::new(s.block, s.instance, s.member, Type::U32, true));
+                    .map(|s| Storage::new(s.block, s.instance, s.member, m.ty, true));
                 (
                     slot,
                     m.local_size,
@@ -166,6 +179,7 @@ impl ComputeProgram {
                         kernel: m.kernel,
                         unit: image.binding,
                         xy: m.xy,
+                        signed,
                         stream,
                     },
                 )
@@ -243,7 +257,8 @@ impl ComputeProgram {
         let u = self.uniform(location)?;
         let word = lock(&self.words)[usize::from(u.location)];
         match u.ty {
-            IMAGE_2D | UINT_IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
+            IMAGE_2D | UINT_IMAGE_2D | INT_IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
+            0x1404 => Ok(UniformValue::Int(word as i32)),
             0x1405 => Ok(UniformValue::Uint(word)),
             0x1406 => {
                 let mut data = [0.; 16];
@@ -268,15 +283,24 @@ impl ComputeProgram {
         let words = *lock(&self.words);
         match &self.output {
             Output::Word {
-                kernel, unit, xy, ..
+                kernel,
+                unit,
+                xy,
+                signed,
+                ..
             } => {
+                let target = WordTarget {
+                    unit: *unit,
+                    xy: xy.resolve(&words).ok_or(INVALID_OPERATION)?,
+                    signed: *signed,
+                };
                 let program = match kernel {
                     Some(k) => {
                         g31_linux::ImageWord::Atomic(k.resolve(&words).ok_or(INVALID_OPERATION)?)
                     }
                     None => g31_linux::ImageWord::Load,
                 };
-                vertex::dispatch_word(c, self.slot, program, *unit, *xy, self.local[0], request)
+                vertex::dispatch_word(c, self.slot, program, target, self.local[0], request)
             }
             Output::Buffer(buffer, b) => {
                 let kernel = match buffer {
@@ -398,7 +422,7 @@ unsafe extern "C" fn get_uint(program: u32, location: i32, out: *mut u32) {
         unsafe {
             match value {
                 UniformValue::Uint(v) => out.write_unaligned(v),
-                UniformValue::Sampler(v) => out.write_unaligned(v as u32),
+                UniformValue::Int(v) | UniformValue::Sampler(v) => out.write_unaligned(v as u32),
                 UniformValue::Numeric(data, n) => {
                     for (i, v) in data[..n].iter().enumerate() {
                         out.add(i).write_unaligned(v.round() as u32)

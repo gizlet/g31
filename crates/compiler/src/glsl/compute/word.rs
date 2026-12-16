@@ -1,5 +1,5 @@
-//! An unsigned image word can be shared by all workgroups. Its address
-//! comes from the selected immutable level and two checked signed literals.
+//! An integer image word can be shared by all workgroups. Its address
+//! comes from the selected immutable level and two dispatch-invariant integer expressions.
 //! Optional output words go to an entirely separate std430 stream.
 use super::*;
 use crate::glsl::ImageInput;
@@ -12,18 +12,29 @@ pub struct WordStream<'a> {
     pub member: &'a str,
     pub instance: Option<&'a str>,
 }
+/// The image address is resolved once per dispatch, before waiting on any producer.
+#[derive(Debug)]
+pub struct WordCoordinates(atomic::Terms<2>);
+impl WordCoordinates {
+    pub fn resolve(&self, words: &[u32]) -> Option<[i32; 2]> {
+        Some(self.0.resolve(words)?.map(|v| v as i32))
+    }
+}
+
 #[derive(Debug)]
 pub struct WordModule<'a> {
     pub version: u16,
+    pub ty: Type,
     pub image: ImageInput<'a>,
     pub stream: Option<WordStream<'a>>,
-    pub xy: [i32; 2],
+    pub xy: WordCoordinates,
     pub local_size: [u32; 3],
     pub uniforms: Vec<Uniform<'a>>,
     pub kernel: Option<AtomicKernel>,
 }
 impl WordModule<'_> {
     pub fn resolve(&self, words: &[u32]) -> Option<Program> {
+        self.xy.resolve(words)?;
         Some(match &self.kernel {
             Some(k) => Program::Atomic(k.resolve(words)?),
             None => Program::Load,
@@ -31,7 +42,14 @@ impl WordModule<'_> {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct Precision {
+    pub signed: bool,
+    pub unsigned: bool,
+}
+
 pub(super) struct Declaration<'a> {
+    ty: Type,
     name: &'a str,
     location: Option<u8>,
     binding: u32,
@@ -40,13 +58,14 @@ pub(super) struct Declaration<'a> {
 pub(super) fn declaration<'a>(
     p: &mut Parser<'a>,
     occupied: &mut u64,
-    default_high: bool,
+    default_high: Precision,
 ) -> Result<Declaration<'a>> {
     let line = p.current().line;
-    let (mut format, mut binding, mut location) = (false, None, None);
+    let (mut format, mut binding, mut location) = (None, None, None);
     loop {
         match p.take()?.text {
-            "r32ui" if !format => format = true,
+            "r32ui" if format.is_none() => format = Some(Type::U32),
+            "r32i" if format.is_none() => format = Some(Type::I32),
             "binding" if binding.is_none() => {
                 p.expect("=")?;
                 binding = Some(p.decimal()?);
@@ -60,7 +79,7 @@ pub(super) fn declaration<'a>(
                 *occupied |= 1 << n;
                 location = Some(n as u8);
             }
-            _ => return Err(error(line, "invalid R32UI layout")),
+            _ => return Err(error(line, "invalid integer image layout")),
         }
         if !p.eat(",") {
             break;
@@ -80,13 +99,19 @@ pub(super) fn declaration<'a>(
         }
         p.take()?;
     }
-    if !format || !uniform || !(high || default_high) {
-        return Err(error(line, "expected highp r32ui uniform"));
+    let (name, ty, default_precision) = match format {
+        Some(Type::I32) => ("iimage2D", Type::I32, default_high.signed),
+        Some(Type::U32) => ("uimage2D", Type::U32, default_high.unsigned),
+        _ => return Err(error(line, "expected r32i or r32ui layout")),
+    };
+    if !uniform || !(high || default_precision) {
+        return Err(error(line, "expected highp integer image uniform"));
     }
-    p.expect("uimage2D")?;
+    p.expect(name)?;
     let name = compute_identifier(p)?;
     p.expect(";")?;
     Ok(Declaration {
+        ty,
         name,
         binding: binding.unwrap_or(0),
         location,
@@ -101,20 +126,13 @@ pub(super) fn call_here(p: &Parser<'_>) -> bool {
     (id == "imageLoad" || operation(id).is_some())
         && p.tokens.get(p.at + 1).is_some_and(|t| t.text == "(")
 }
-fn coordinate(p: &mut Parser<'_>) -> Result<i32> {
-    let line = p.current().line;
-    let negative = p.eat("-");
-    let n = i64::from(p.decimal()?);
-    i32::try_from(if negative { -n } else { n })
-        .map_err(|_| error(line, "image coordinate outside signed range"))
-}
 fn destination(p: &mut Parser<'_>, s: Option<&Storage<'_>>) -> Result<()> {
     let line = p.current().line;
     let s = s.ok_or(error(line, "missing output storage"))?;
     p.storage_name(s)?;
     p.expect("[")?;
     let index = p.expr(0, 0)?;
-    if p.nodes[index] != Expr::GlobalInvocationX {
+    if p.index_base(index) != Expr::GlobalInvocationX {
         return Err(error(line, "image result requires global X"));
     }
     p.expect("]")?;
@@ -126,7 +144,7 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<WordModule<'_>> {
     let decl = interface
         .image
         .take()
-        .ok_or(error(line, "expected R32UI image"))?;
+        .ok_or(error(line, "expected r32i or r32ui image"))?;
     let location = if let Some(n) = decl.location {
         n
     } else {
@@ -144,14 +162,14 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<WordModule<'_>> {
     };
     let block = interface.storage.as_ref();
     if block.is_some_and(|s| {
-        !s.indexed || s.ty != Type::U32 || s.exposed() == decl.name || s.block == decl.name
+        !s.indexed || s.ty != decl.ty || s.exposed() == decl.name || s.block == decl.name
     }) {
         return Err(error(
             line,
-            "expected a distinct uint array for image results",
+            "expected a distinct array matching the image integer type",
         ));
     }
-    let old = p.prologue(block)?;
+    let old = p.prologue(block, decl.ty)?;
     if old == Some(decl.name) || p.names.iter().any(|&(n, _)| n == decl.name) {
         return Err(error(line, "image name redeclared"));
     }
@@ -169,13 +187,13 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<WordModule<'_>> {
     }
     p.expect("(")?;
     if p.take()?.text != decl.name {
-        return Err(error(id.line, "expected the declared unsigned image"));
+        return Err(error(id.line, "expected the declared integer image"));
     }
     p.expect(",")?;
     p.expect("ivec2")?;
     p.expect("(")?;
-    let x = coordinate(&mut p)?;
-    let y = if p.eat(",") { coordinate(&mut p)? } else { x };
+    let x = p.expr(0, 0)?;
+    let y = if p.eat(",") { p.expr(0, 0)? } else { x };
     p.expect(")")?;
     let args = if id.text == "imageLoad" {
         p.expect(")")?;
@@ -191,16 +209,19 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<WordModule<'_>> {
                 "image atomic requires ESSL 3.20 and a read/write image",
             ));
         }
-        let op = operation(id.text).ok_or(error(id.line, "unsupported image operation"))?;
+        let op = atomic::typed(
+            operation(id.text).ok_or(error(id.line, "unsupported image operation"))?,
+            decl.ty,
+        );
         p.expect(",")?;
         let compare = if op == Operation::CompSwap {
-            let term = p.expr(0, 0)?;
+            let term = atomic::operand(&mut p, decl.ty)?;
             p.expect(",")?;
             Some(term)
         } else {
             None
         };
-        let step = p.expr(0, 0)?;
+        let step = atomic::operand(&mut p, decl.ty)?;
         p.expect(")")?;
         Some((op, step, compare))
     };
@@ -235,18 +256,22 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<WordModule<'_>> {
         member: s.member,
         instance: s.instance,
     });
-    let (kernel, uniforms) = match args {
-        None => (None, Vec::new()),
-        Some((op, step, compare)) => {
-            let (k, u) = atomic::lower(&mut p, &interface, op, step, compare, returns, id.line)?;
-            (Some(k), u)
-        }
+    // Include coordinates even for imageLoad, which has no atomic operands.
+    let live = match args {
+        Some((_, step, compare)) => p.live(&[x, y, step, compare.unwrap_or(step)]),
+        None => p.live(&[x, y]),
     };
+    let uniforms = p.assign(&interface, &live)?;
+    let xy = WordCoordinates(atomic::Terms::new(&p, [x, y], id.line)?);
+    let kernel = args
+        .map(|(op, step, compare)| AtomicKernel::new(&p, op, step, compare, returns, id.line))
+        .transpose()?;
     Ok(WordModule {
         version: p.version,
+        ty: decl.ty,
         image,
         stream,
-        xy: [x, y],
+        xy,
         local_size: interface.local_size,
         uniforms,
         kernel,

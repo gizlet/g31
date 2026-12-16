@@ -22,8 +22,8 @@ pub(super) fn set(c: &mut Binding, name: u32, value: i32) -> Result<()> {
 pub(super) fn get(c: &Binding, name: u32) -> Result<i32> {
     if matches!(name, 0x8b9a | 0x8b9b) {
         c.frames.require_read()?;
-        if c.frames.reads_unsigned() {
-            return Ok(if name == 0x8b9a { 0x1405 } else { 0x8d94 });
+        if let Some(ty) = c.frames.read_integer_type() {
+            return Ok(if name == 0x8b9a { ty as i32 } else { 0x8d94 });
         }
     }
     match name {

@@ -106,17 +106,16 @@ pub(super) unsafe extern "C" fn image(
         }
         let internal = internal as u32;
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
-        if (format == RED_INTEGER || internal == R32UI)
+        if (matches!(format, RED_INTEGER | RGBA_INTEGER) || word_type(internal).is_some())
             && (c.client != Client::Es
-                || internal != R32UI
+                || word_type(internal) != Some(ty)
                 || format != RED_INTEGER
-                || ty != UINT
                 || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
         {
             return Err(INVALID_OPERATION);
         }
         let accepted = rgtc.is_some()
-            || internal == R32UI
+            || word_type(internal).is_some()
             || matches!(
                 (internal, format),
                 (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
@@ -206,9 +205,10 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
-        if format == RED_INTEGER
+        if matches!(format, RED_INTEGER | RGBA_INTEGER)
             && (c.client != Client::Es
-                || ty != UINT
+                || format != RED_INTEGER
+                || !matches!(ty, INT | UINT)
                 || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
         {
             return Err(INVALID_OPERATION);
@@ -261,7 +261,7 @@ fn patch(
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
-    if (old.internal == R32UI) != (rows.format == RED_INTEGER) {
+    if word_type(old.internal) != rows.integer {
         return Err(INVALID_OPERATION);
     }
     let signed = match input {
@@ -337,7 +337,7 @@ fn patch(
         drop(tex);
         let replacement = Plane::texture(device, full, &budget)?;
         if size != full {
-            if previous.internal == R32UI {
+            if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;
             } else {
                 copy::seed(device, &previous, &replacement)?;

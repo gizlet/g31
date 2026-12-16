@@ -58,7 +58,7 @@ fn legal_format(format: u32) -> bool {
             | 0x8d82
             | 0x8d88
             | 0x8d8e
-            | 0x8235
+            | R32I
             | RGBA8
             | 0x8f97
     )
@@ -148,8 +148,7 @@ pub(in crate::gl) struct PreparedLoad {
 enum Operation {
     Load,
     Store,
-    WordRead,
-    WordAtomic,
+    Word { write: bool, signed: bool },
 }
 
 struct BoundLevel {
@@ -171,12 +170,16 @@ impl BoundLevel {
         };
         let level = binding.level;
         let allowed = match op {
-            Operation::Load | Operation::WordRead => binding.access != WRITE_ONLY,
-            Operation::WordAtomic => binding.access == READ_WRITE,
+            Operation::Load | Operation::Word { write: false, .. } => binding.access != WRITE_ONLY,
+            Operation::Word { write: true, .. } => binding.access == READ_WRITE,
             Operation::Store => binding.access != READ_ONLY,
         };
-        let word = matches!(op, Operation::WordRead | Operation::WordAtomic);
-        if !allowed || binding.format != if word { R32UI } else { RGBA8 } {
+        let required = match op {
+            Operation::Word { signed: true, .. } => R32I,
+            Operation::Word { signed: false, .. } => R32UI,
+            Operation::Load | Operation::Store => RGBA8,
+        };
+        if !allowed || binding.format != required {
             return Err(INVALID_OPERATION);
         }
         // Flush a preceding draw of this exact attachment before capturing
@@ -197,22 +200,17 @@ impl BoundLevel {
             if image.size.contains(&0) {
                 return Ok(None);
             }
-            // GL-allocated immutable storage uses BY_SIZE. Keep a
-            // compatible RGBA8 view byte-exact throughout an R32UI update.
-            if word {
-                // ES 3.2 §§8.17, 8.23. Image units use the texture's
-                // own completeness, independent of any sampler object.
-                if image.internal == R32UI && !texture.params.sampling.integer_complete() {
-                    return Ok(None);
-                }
-                if !matches!(image.internal, R32UI | RGBA8) {
+            // Immutable textures use BY_SIZE. Check completeness against
+            // the storage format, even through a normalized image view.
+            if word_type(image.internal).is_some() {
+                if !texture.params.sampling.integer_complete() {
                     return Ok(None);
                 }
             } else if image.internal != RGBA8 {
-                return if matches!(op, Operation::Store) {
-                    Ok(None)
-                } else {
+                return if matches!(op, Operation::Load) {
                     Err(INVALID_OPERATION)
+                } else {
+                    Ok(None)
                 };
             }
             if image.source.buffer().is_some_and(|b| b.image_failed()) {
@@ -280,7 +278,11 @@ impl StorePlan {
             // full-sized grids must preserve the counter and its neighbors.
             seed_word(device, &self.previous, &plane)?;
         } else if !full {
-            copy::seed(device, &self.previous, &plane)?;
+            if word_type(self.previous.internal).is_some() {
+                seed_word(device, &self.previous, &plane)?;
+            } else {
+                copy::seed(device, &self.previous, &plane)?;
+            }
         }
         self.prepared
             .set(Self::identity(&plane))
@@ -326,17 +328,23 @@ pub(in crate::gl) enum WordPlan {
     Modify(StorePlan),
 }
 impl WordPlan {
+    #[cfg(test)]
     pub(in crate::gl) fn capture(
         c: &mut Binding,
         unit: u32,
         xy: [i32; 2],
         write: bool,
     ) -> Result<Option<Self>> {
-        let op = if write {
-            Operation::WordAtomic
-        } else {
-            Operation::WordRead
-        };
+        Self::capture_typed(c, unit, xy, write, false)
+    }
+    pub(in crate::gl) fn capture_typed(
+        c: &mut Binding,
+        unit: u32,
+        xy: [i32; 2],
+        write: bool,
+        signed: bool,
+    ) -> Result<Option<Self>> {
+        let op = Operation::Word { write, signed };
         let Some(bound) = BoundLevel::capture(c, unit, op)? else {
             return Ok(None);
         };

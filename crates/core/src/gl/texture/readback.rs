@@ -80,7 +80,7 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         bgra: plane.as_ref().is_some_and(Plane::bgra),
         opaque: level
             .as_ref()
-            .is_some_and(|l| l.internal != R32UI && l.channels() < 4),
+            .is_some_and(|l| word_type(l.internal).is_none() && l.channels() < 4),
     };
     let fetch = |at: u64, row: &mut [u8]| {
         if let Some(p) = &plane {
@@ -100,8 +100,11 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     };
     // SAFETY: GL supplies the selected output layout or a pack buffer
     // offset. The same checked staging path is used by framebuffer reads.
-    if level.is_some_and(|l| l.internal == R32UI) {
-        // SAFETY: a retained R32UI level always stores one raw word per
+    if let Some(ty) = level.and_then(|l| word_type(l.internal)) {
+        if matches!(request.ty, INT | UINT) && request.ty != ty {
+            return Err(INVALID_OPERATION);
+        }
+        // SAFETY: a retained integer level always stores one raw word per
         // pixel. The common pack code validates all rows and PBO limits.
         return super::super::vertex::with_pack(c, |dst| unsafe {
             g31_abi::pixel::read_word_locked(c.pack, request, layout, dst, fetch)

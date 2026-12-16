@@ -5,7 +5,7 @@ mod word;
 use super::*;
 use crate::{compile, compile_indexed};
 pub use atomic::{AtomicKernel, AtomicModule};
-pub use word::{WordModule, WordStream};
+pub use word::{WordCoordinates, WordModule, WordStream};
 
 const SLOTS: usize = g31_bifrost::isa::MAX_INPUT_WORDS as usize;
 
@@ -145,14 +145,16 @@ impl<'a> Parser<'a> {
         let mut occupied = 0u64;
         let mut storage = None;
         let mut image = None;
-        let mut high_image = false;
+        let mut high_image = word::Precision::default();
         let mut local = None;
         while self.current().text != "void" {
             let line = self.current().line;
             if self.eat("precision") {
                 self.expect("highp")?;
                 if allow_image && self.eat("uimage2D") {
-                    high_image = true;
+                    high_image.unsigned = true;
+                } else if allow_image && self.eat("iimage2D") {
+                    high_image.signed = true;
                 } else if !self.eat("int") && !self.eat("float") {
                     return Err(error(line, "expected an int or float default precision"));
                 }
@@ -166,10 +168,10 @@ impl<'a> Parser<'a> {
                     && self.tokens[self.at..]
                         .iter()
                         .take_while(|t| t.text != ")")
-                        .any(|t| t.text == "r32ui")
+                        .any(|t| matches!(t.text, "r32ui" | "r32i"))
                 {
                     if image.is_some() {
-                        return Err(error(line, "only one R32UI image is supported"));
+                        return Err(error(line, "only one integer image is supported"));
                     }
                     image = Some(word::declaration(self, &mut occupied, high_image)?);
                     continue;
@@ -243,6 +245,15 @@ impl<'a> Parser<'a> {
         })
     }
 
+    // Explicit int/uint constructors preserve all 32 bits. Every legal
+    // global X and X+1 in this one-dimensional subset fits in either type.
+    fn index_base(&self, mut i: usize) -> Expr {
+        while let Expr::ToSigned(j) | Expr::ToUnsigned(j) = self.nodes[i] {
+            i = j;
+        }
+        self.nodes[i]
+    }
+
     fn live(&self, roots: &[usize]) -> [bool; MAX_NODES] {
         let mut live = [false; MAX_NODES];
         for &root in roots {
@@ -300,7 +311,11 @@ impl<'a> Parser<'a> {
 
     // Stop just before an atomic local initializer. It is a side effect,
     // never a dead arithmetic node, even if its old value goes unused.
-    fn prologue(&mut self, output: Option<&Storage<'a>>) -> Result<Option<&'a str>> {
+    fn prologue(
+        &mut self,
+        output: Option<&Storage<'a>>,
+        result_type: Type,
+    ) -> Result<Option<&'a str>> {
         self.expect("void")?;
         self.expect("main")?;
         self.expect("(")?;
@@ -319,7 +334,7 @@ impl<'a> Parser<'a> {
             }
             self.expect("=")?;
             if atomic::call_here(self) || word::call_here(self) {
-                if ty != Type::U32 || self.names.iter().any(|&(n, _)| n == name) {
+                if ty != result_type || self.names.iter().any(|&(n, _)| n == name) {
                     return Err(error(line, "invalid atomic result variable"));
                 }
                 return Ok(Some(name));
@@ -352,7 +367,7 @@ impl<'a> Parser<'a> {
     }
 
     fn body(&mut self, output: &Storage<'a>) -> Result<(usize, usize)> {
-        if self.prologue(Some(output))?.is_some() {
+        if self.prologue(Some(output), output.ty)?.is_some() {
             return Err(error(
                 self.current().line,
                 "atomic operation requires atomic lowering",
@@ -363,7 +378,7 @@ impl<'a> Parser<'a> {
             self.expect("[")?;
             let line = self.current().line;
             let index = self.expr(0, 0)?;
-            if self.nodes[index] != Expr::GlobalInvocationX {
+            if self.index_base(index) != Expr::GlobalInvocationX {
                 return Err(error(
                     line,
                     "expected gl_GlobalInvocationID.x as the exact output index",
@@ -479,7 +494,11 @@ pub fn compile_compute_stage(source: &str) -> Result<ComputeStage<'_>> {
     let p = parser(source)?;
     if p.tokens.iter().any(|t| t.text == "image2D") {
         super::image::compile(p).map(ComputeStage::Image)
-    } else if p.tokens.iter().any(|t| t.text == "uimage2D") {
+    } else if p
+        .tokens
+        .iter()
+        .any(|t| matches!(t.text, "uimage2D" | "iimage2D"))
+    {
         word::compile(p).map(Box::new).map(ComputeStage::Word)
     } else if atomic::has_call(&p) {
         atomic::compile(p).map(Box::new).map(ComputeStage::Atomic)
