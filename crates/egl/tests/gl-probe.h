@@ -336,6 +336,12 @@ int main(int argc, char **argv)
                                   !strcmp(argv[1], "--" ALT_MODE "board"));
     bool reference = argc == 2 && !strcmp(argv[1], alternate ? "--" ALT_MODE "reference" : "--reference");
     bool board = argc == 3 && !strcmp(argv[1], alternate ? "--" ALT_MODE "board" : "--board");
+#ifdef PROBE_REFERENCE_ONLY
+    if (!reference || alternate) {
+        fprintf(stderr, "Usage: %s --reference\n", argv[0]);
+        return 2;
+    }
+#endif
     if (!reference && !board) {
         fprintf(stderr, "Usage: %s (--[" ALT_MODE "]reference | --[" ALT_MODE "]board /dev/dri/renderDNNN)\n", argv[0]);
         return 2;
