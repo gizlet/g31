@@ -83,22 +83,22 @@ struct Dispatch {
     bias: u32,
 }
 #[derive(Clone, Copy)]
-struct Config {
+pub(super) struct Config {
     shader: Shader,
-    storage: Storage,
-    control: u32,
+    pub(super) storage: Storage,
+    pub(super) control: u32,
     guard: Option<Plan>,
 }
 
 impl Config {
-    fn code(self) -> io::Result<Vec<u8>> {
+    pub(super) fn code(self) -> io::Result<Vec<u8>> {
         match self.guard {
             Some(plan) => self.shader.robust_code(plan).map_err(io::Error::other),
             None => Ok(self.shader.code()),
         }
     }
 
-    fn image(
+    pub(super) fn image(
         self,
         job: u64,
         code: u64,
@@ -136,15 +136,23 @@ impl Dispatch {
         }
         let guard = sink.map(|m| self.output.guard(STRIDE, m)).transpose()?;
         let grid = guard.map_or(self.output.grid, Plan::grid);
+        self.limits.configure(grid, guard)
+    }
+}
+
+impl Limits {
+    /// The encoded grid bounds the instance count even if an indirect
+    /// dispatch later reduces the number of active groups.
+    pub(super) fn configure(self, grid: Dispatch1D, guard: Option<Plan>) -> io::Result<Config> {
         let (groups, local) = grid.dimensions();
-        let resident = self.limits.resident(local)?;
+        let resident = self.resident(local)?;
         let shader = Shader::new(local).map_err(io::Error::other)?;
         let storage = shader
-            .scratch(grid, self.limits.present, resident)
+            .scratch(grid, self.present, resident)
             .map_err(io::Error::other)?;
         // Check the descriptor independently of the encoder. Physical
         // core indices include holes, and even one uint consumes 128 B.
-        let cores = 64 - self.limits.present.leading_zeros();
+        let cores = 64 - self.present.leading_zeros();
         let bytes = (local * 4).max(128).next_power_of_two();
         let instances = resident.min(groups).next_power_of_two();
         let total = bytes
@@ -162,7 +170,9 @@ impl Dispatch {
             guard,
         })
     }
+}
 
+impl Dispatch {
     fn graph(
         self,
         [job, code, wls]: [Mapping; 3],

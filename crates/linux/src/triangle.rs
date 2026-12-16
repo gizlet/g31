@@ -4,7 +4,7 @@ pub(super) mod batch;
 mod clip;
 #[cfg(test)]
 #[path = "../../bifrost/tests/polygon/decode.rs"]
-mod decode;
+pub(crate) mod decode;
 pub(super) mod geometry;
 pub(super) mod input;
 mod interface;

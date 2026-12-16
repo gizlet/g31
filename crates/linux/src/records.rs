@@ -11,6 +11,7 @@ use g31_bifrost::{
 use g31_execution::{Address, AddressSpace, Chain, CheckedChain, Mapping};
 use std::{borrow::Cow, io, sync::OnceLock};
 
+pub(crate) mod indirect;
 pub(super) mod robust;
 pub(super) mod workgroup;
 

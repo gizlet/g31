@@ -17,6 +17,7 @@ use std::{
 
 pub const MAX_ADDRESS_BUFFERS: usize = 4096;
 
+mod indirect;
 #[cfg(test)]
 mod tests;
 
@@ -163,11 +164,21 @@ impl<'a> Plan<'a> {
     }
 
     fn graph(
+        self,
+        job: Mapping,
+        code: Mapping,
+        binary: &[u8],
+        image: &[u8; COMPUTE_BYTES],
+    ) -> io::Result<(AddressSpace, Chain)> {
+        self.graph_with(job, code, binary, image, None)
+    }
+    fn graph_with(
         mut self,
         job: Mapping,
         code: Mapping,
         binary: &[u8],
         image: &[u8; COMPUTE_BYTES],
+        patch: Option<indirect::Patch<'_>>,
     ) -> io::Result<(AddressSpace, Chain)> {
         if job.bda
             || code.bda
@@ -216,7 +227,22 @@ impl<'a> Plan<'a> {
         let root = Address::new(descriptor, 0, 192);
         let rsd = Address::new(descriptor, 192, 64);
         let uniforms = Address::new(descriptor, 320, 256);
-        let mut chain = Chain::new(root);
+        // The normal image above is the verified immutable template.
+        // Only the private header and Invocation fields may differ in
+        // the armed consumer. Its pointer graph remains identical.
+        let mut chain = if let Some(patch) = patch {
+            if patch.expected.grid() != self.grid {
+                return Err(invalid("address patch grid mismatch"));
+            }
+            let first = match self.access {
+                Access::Direct(p, _) | Access::Publish(p, _, _) | Access::Indirect(p) => {
+                    p.address.bytes
+                }
+            };
+            patch.attach(&mut self.space, job, code, image, binary, first)?
+        } else {
+            Chain::new(root)
+        };
         chain.uses_bda = true;
         chain.reference(root, uniforms, wide(image, 112));
         chain.reference(root, rsd, wide(image, 120));

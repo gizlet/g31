@@ -335,6 +335,8 @@ pub(super) enum ImageUse<'a> {
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Feedback(&'a [&'a Buffer]),
     Address(&'a [&'a Buffer]),
+    AddressWithReader(&'a [&'a Buffer], &'a Buffer),
+    AddressTransfer(&'a Buffer, Option<&'a Buffer>, &'a Buffer),
     Vertex(&'a Buffer, Option<Arc<RenderWrite>>),
     Fragment {
         samples: SampleReads,
@@ -367,6 +369,9 @@ impl SampleReads {
 
 #[derive(Default)]
 struct Leases {
+    // Only indirect dispatch needs a private GPU writeback checked before
+    // publishing the destination. A failed fence never runs this check.
+    check: Option<CompletionCheck>,
     _samples: SampleReads,
     _read: Option<crate::ImageRead>,
     write: Option<crate::ImageWrite>,
@@ -396,6 +401,24 @@ impl ImageUse<'_> {
             Self::Transfer(dst, src) => {
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::AddressTransfer(dst, src, args) => {
+                if !args.shares_image(dst) && src.is_none_or(|src| !args.shares_image(src)) {
+                    leases._samples = SampleReads::acquire(&[args])?;
+                }
+                leases._read = src.map(Buffer::image_read).transpose()?;
+                leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::AddressWithReader(writers, args) => {
+                // An existing exclusive domain covers its own argument read.
+                // Other argument buffers must stay readable through retirement.
+                let read = if writers.iter().any(|writer| writer.shares_image(args)) {
+                    None
+                } else {
+                    Some(args.image_read()?)
+                };
+                leases = Self::Address(writers).reserve()?;
+                leases._read = read;
             }
             Self::Feedback(outputs) | Self::Address(outputs) => {
                 let bound = if matches!(self, Self::Address(_)) {
@@ -534,9 +557,17 @@ impl Pending {
                 render.lost.store(true, Ordering::Release);
             }
         }
-        let result = combine(self.deps.iter().map(Fence::status).chain([self.observed]));
+        let mut result = combine(self.deps.iter().map(Fence::status).chain([self.observed]));
         if result == Status::Active {
             return false;
+        }
+        if result == Status::Success
+            && self.fence.status() == Status::Active
+            && let Some(check) = self.leases.check.take()
+            && check().is_err()
+        {
+            render.lost.store(true, Ordering::Release);
+            result = Status::Failed(libc::EIO);
         }
         // Release each job's image leases before waking the client.
         // The next queue item may immediately reuse either BO. A failed
@@ -718,6 +749,8 @@ fn validate(chain: &CheckedChain<'_>, file: u64, buffers: &[Mapping]) -> io::Res
     Ok(())
 }
 
+pub(super) type CompletionCheck = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
 impl Device {
     fn progress(&self) -> io::Result<Arc<Progress>> {
         let mut guard = self.0.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -825,6 +858,23 @@ impl Device {
         usage: ImageUse<'_>,
         reservation: Option<Reservation>,
     ) -> io::Result<Fence> {
+        self.submit_checked(chain, bos, inputs, stage, usage, reservation, None)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One optional post-fence check on the same reserved submission"
+    )]
+    pub(super) fn submit_checked(
+        &self,
+        chain: &CheckedChain<'_>,
+        bos: &[&Buffer],
+        inputs: &[&Fence],
+        stage: Stage,
+        usage: ImageUse<'_>,
+        reservation: Option<Reservation>,
+        check: Option<CompletionCheck>,
+    ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -887,6 +937,7 @@ impl Device {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
         pending.leases = usage.reserve()?;
+        pending.leases.check = check;
         memory::memory_barrier();
         if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
             // Cancel only this ioctl's reservations. A visibility write
@@ -1043,6 +1094,7 @@ pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
 
+    mod indirect;
     mod timestamp;
     mod visibility_pair;
     mod workgroup;

@@ -20,13 +20,13 @@ pub enum RobustProgram<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Kernel<'a> {
+pub(super) enum Kernel<'a> {
     Word(&'a ScalarKernel, &'a [u32]),
     Record(Program<'a>),
 }
 
 impl<'a> RobustProgram<'a> {
-    fn kernels(self, grid: Dispatch1D) -> io::Result<(Kernel<'a>, Option<Kernel<'a>>)> {
+    pub(super) fn kernels(self, grid: Dispatch1D) -> io::Result<(Kernel<'a>, Option<Kernel<'a>>)> {
         let one = match self {
             Self::Scalar(kernel, values) | Self::Indexed(kernel, values) => {
                 if kernel.indexed() != matches!(self, Self::Indexed(..))
@@ -51,7 +51,7 @@ impl<'a> RobustProgram<'a> {
 }
 
 impl Kernel<'_> {
-    fn stride(self) -> io::Result<u64> {
+    pub(super) fn stride(self) -> io::Result<u64> {
         match self {
             Self::Word(..) => Ok(4),
             Self::Record(p) => p.stride(),
@@ -62,7 +62,7 @@ impl Kernel<'_> {
     // advance the selected address, so only the first incomplete field
     // after real words needs another selection. Visibility computes each
     // address independently, including both sides of a returning atomic.
-    fn fields(self, plan: Plan) -> (u64, Option<u64>) {
+    pub(super) fn fields(self, plan: Plan) -> (u64, Option<u64>) {
         let words = match self {
             Self::Word(..) => 1,
             Self::Record(Program::Visibility(step, _)) => {
@@ -85,7 +85,7 @@ impl Kernel<'_> {
         )
     }
 
-    fn code(self, plan: Plan) -> io::Result<Vec<u8>> {
+    pub(super) fn code(self, plan: Plan) -> io::Result<Vec<u8>> {
         match self {
             Self::Word(k, _) => k.robust_code(plan).map_err(io::Error::other),
             Self::Record(p) => match p {
@@ -98,7 +98,13 @@ impl Kernel<'_> {
         }
     }
 
-    fn image(self, job: u64, code: u64, base: u64, plan: Plan) -> io::Result<[u8; COMPUTE_BYTES]> {
+    pub(super) fn image(
+        self,
+        job: u64,
+        code: u64,
+        base: u64,
+        plan: Plan,
+    ) -> io::Result<[u8; COMPUTE_BYTES]> {
         match self {
             Self::Word(k, values) => k
                 .robust_job(job, code, base, plan, values)

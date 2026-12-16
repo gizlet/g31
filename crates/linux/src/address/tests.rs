@@ -31,6 +31,87 @@ fn input(op: Op, grid: Dispatch1D) -> Vec<u8> {
 }
 
 #[test]
+fn indirect_dispatch_joins_the_helper_and_every_address_generation() {
+    let job = mapping(100);
+    let code = mapping(101);
+    let helper = mapping(102);
+    let patch = mapping(103);
+    let input_bo = mapping(104);
+    let data = [mapping(4), mapping(2), mapping(8), mapping(9)];
+    for op in [Op::Publish, Op::Direct, Op::Indirect] {
+        let (local, groups) = if op == Op::Publish { (1, 1) } else { (7, 13) };
+        let shape = g31_bifrost::indirect::Plan::address(local, groups).unwrap();
+        let push = input(op, shape.grid());
+        let binary = op.code();
+        for args in [input_bo, data[1]] {
+            let a = g31_bifrost::indirect::Addresses {
+                helper: helper.gpu_va,
+                helper_code: patch.gpu_va,
+                consumer: job.gpu_va,
+                consumer_code: code.gpu_va,
+                arguments: args.gpu_va + 12,
+                output: wide(&push, 0),
+                sink: 0,
+            };
+            let direct = shape.address_template(a, op, &push).unwrap();
+            let prepared = shape
+                .prepare_address(a, op, &push, &direct, &binary)
+                .unwrap();
+            let graph = |offset, program| {
+                let info = indirect::Patch {
+                    expected: shape,
+                    helper,
+                    patch,
+                    args,
+                    offset,
+                    prepared: &prepared,
+                };
+                Plan::new(6, op, shape.grid(), &push, &data)?.graph_with(
+                    job,
+                    code,
+                    &binary,
+                    &program,
+                    Some(info),
+                )
+            };
+            let (mut space, chain) = graph(12, direct).unwrap();
+            assert!(chain.uses_bda);
+            let checked = space.check(&chain).unwrap();
+            assert_eq!(checked.jc(), helper.gpu_va);
+            assert_eq!(checked.handles().len(), 8 + usize::from(args.handle == 104));
+            assert!(graph(16, direct).is_err());
+            let foreign = indirect::Patch {
+                expected: g31_bifrost::indirect::Plan::address(local, 0).unwrap(),
+                helper,
+                patch,
+                args,
+                offset: 12,
+                prepared: &prepared,
+            };
+            assert!(
+                Plan::new(6, op, shape.grid(), &push, &data)
+                    .unwrap()
+                    .graph_with(job, code, &binary, &direct, Some(foreign))
+                    .is_err()
+            );
+            for i in [
+                0, 16, 24, 32, 36, 40, 112, 120, 176, 192, 320, 328, 352, 575,
+            ] {
+                let mut bad = direct;
+                bad[i] ^= 1;
+                assert!(graph(12, bad).is_err());
+            }
+            for m in [helper, patch, job, code, args, data[3]] {
+                space.remove(m.bo()).unwrap();
+                assert!(space.check(&chain).is_err());
+                space.insert(m).unwrap();
+                space.check(&chain).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn each_real_address_job_covers_control_and_all_candidate_generations() {
     let (job, code) = (mapping(100), mapping(101));
     // Candidate #25 is never present in the immediate fields. It shares
