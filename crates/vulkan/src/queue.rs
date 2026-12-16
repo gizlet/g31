@@ -291,7 +291,11 @@ impl Batch {
         let Recording::Sealed(stream) = &data.recording else {
             return Err(Error::InvalidSync);
         };
+        // Local to this recording and admission. Any intervening op,
+        // even one without GPU work, breaks a run of identical gathers.
+        let mut prepared = None;
         for (op, _) in stream.iter() {
+            let prior = prepared.take();
             self.budget = self.budget.after(op)?;
             self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             match op {
@@ -314,7 +318,17 @@ impl Batch {
                                 .try_reserve(1 + packet.preparation_ops())
                                 .map_err(|_| Error::OutOfMemory)?;
                             if let Some(gather) = draw.prepare_indices(&mut self.vertices)? {
-                                self.work.push(Work::Gather(gather));
+                                // The first gather remains a dependency of every
+                                // raster in its run. A failed fence stops them all.
+                                if let Some(i) = prior
+                                    && let Some(Work::Gather(old)) = self.work.get(i)
+                                    && gather.repeats(old)
+                                {
+                                    prepared = Some(i);
+                                } else {
+                                    prepared = Some(self.work.len());
+                                    self.work.push(Work::Gather(gather));
+                                }
                             } else {
                                 let ops = draw.prepare_vertices(&mut self.vertices)?;
                                 self.work

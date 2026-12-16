@@ -122,7 +122,6 @@ fn indexed_then_partial_direct_then_indexed_reuses_the_large_stream_with_distinc
             [
                 gather(2, 518, -15),
                 draw(GATHER_OFFSET, Some(CLEAR)),
-                gather(2, 518, -15),
                 draw(GATHER_OFFSET, None),
                 Call::Fill(scratch, 0, 24, 0),
                 Call::Copy(src, 140, scratch, 0, 8),
@@ -265,7 +264,7 @@ fn stale_index_handle_cannot_replay_through_a_live_alias() {
 
 #[test]
 fn failed_gather_or_draw_stops_later_commands_and_releases_scratch() {
-    for fail_step in [1, 2] {
+    for fail_step in [1, 2, 3] {
         let app = indexed(Samples::TYPE_1);
         let ib = Indices::shared(&app);
         app.commands(|cmd| unsafe {
@@ -290,4 +289,185 @@ fn failed_gather_or_draw_stops_later_commands_and_releases_scratch() {
         assert_eq!(state.calls.len(), fail_step);
         assert_eq!((state.allocations, state.active), (0, 0));
     }
+}
+
+#[test]
+fn consecutive_indexed_commands_and_replays_each_own_their_gather() {
+    for (samples, robust) in [
+        (Samples::TYPE_1, false),
+        (Samples::TYPE_1, true),
+        (Samples::TYPE_4, true),
+    ] {
+        let app = Client::configured(robust, 96, 12, samples, None, true);
+        let ib = Indices::new(&app, 2112, Some((app.memory, 512)));
+        let d = &app.d;
+        app.commands(|cmd| unsafe {
+            d.cmd_bind_index_buffer(cmd, ib.1, 0, Index::UINT16);
+            // Same range, state and arguments. The second API draw must
+            // still schedule its own gather, even with no intervening op.
+            for _ in 0..2 {
+                d.cmd_draw_indexed(cmd, 1056, 68, 0, 0, 9);
+            }
+        })
+        .unwrap();
+        for _ in 0..2 {
+            app.run().unwrap();
+            let calls = std::mem::take(&mut app.log.lock().unwrap().calls);
+            assert_eq!(calls.len(), 138);
+            for (batch, group) in calls.as_chunks::<69>().0.iter().enumerate() {
+                let Call::Gather {
+                    request, scratch, ..
+                } = group[0]
+                else {
+                    panic!()
+                };
+                assert_eq!(
+                    (request.width, request.count, request.robust),
+                    (2, 1056, u32::from(robust))
+                );
+                for (n, cmd) in group[1..].iter().enumerate() {
+                    assert!(
+                        matches!(cmd,Call::Draw{source,start:GATHER_OFFSET,stride:8,count:1056,clear,..}
+                        if *source==scratch&&*clear==(batch==0&&n==0).then_some(CLEAR))
+                    );
+                }
+            }
+            assert!(!app.log.lock().unwrap().raced);
+        }
+    }
+}
+
+#[test]
+fn indexed_slices_and_same_allocation_targets_keep_all_gathers() {
+    let app = indexed(Samples::TYPE_1);
+    let d = &app.d;
+    let memory = unsafe {
+        d.allocate_memory(
+            &vk::MemoryAllocateInfo::default().allocation_size(8192),
+            None,
+        )
+        .unwrap()
+    };
+    let ib = Indices::new(&app, 6144, Some((memory, 0)));
+    app.commands(|cmd| unsafe {
+        d.cmd_bind_index_buffer(cmd, ib.1, 0, Index::UINT16);
+        d.cmd_draw_indexed(cmd, 3072, 3, 0, 0, 0);
+    })
+    .unwrap();
+    app.run().unwrap();
+    let calls = std::mem::take(&mut app.log.lock().unwrap().calls);
+    assert_eq!(calls.len(), 12);
+    for (i, pair) in calls.as_chunks::<2>().0.iter().enumerate() {
+        let Call::Gather { request, .. } = pair[0] else {
+            panic!()
+        };
+        let (n, off) = if i % 2 == 0 { (3066, 0) } else { (6, 6132) };
+        assert_eq!((request.count, request.index_offset), (n, off));
+        assert!(matches!(pair[1],Call::Draw{count,..} if count==n));
+    }
+    drop(ib);
+    unsafe { d.free_memory(memory, None) };
+    let app = Client::configured(true, 24, 4, Samples::TYPE_1, Some(2048), true);
+    let ib = Indices::shared(&app);
+    app.commands(|cmd| unsafe {
+        app.d.cmd_bind_index_buffer(cmd, ib.1, 0, Index::UINT16);
+        app.d.cmd_draw_indexed(cmd, 3, 2, 0, 0, 0);
+    })
+    .unwrap();
+    app.run().unwrap();
+    let calls = std::mem::take(&mut app.log.lock().unwrap().calls);
+    assert!(matches!(
+        &calls[..],
+        [
+            Call::Gather { .. },
+            Call::Draw { .. },
+            Call::Gather { .. },
+            Call::Draw { .. }
+        ]
+    ));
+}
+
+#[test]
+fn a_fill_between_draws_forces_another_gather_before_raster() {
+    let app = indexed(Samples::TYPE_1);
+    let d = &app.d;
+    let ib = unsafe {
+        let buffer = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(24)
+                    .usage(Usage::INDEX_BUFFER | Usage::TRANSFER_DST),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(buffer, app.memory, 512).unwrap();
+        Indices(d, buffer)
+    };
+    app.commands(|cmd| unsafe {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        d.cmd_bind_index_buffer(cmd, ib.1, 0, Index::UINT32);
+        d.cmd_draw_indexed(cmd, 3, 2, 0, 0, 0);
+        d.cmd_end_rendering(cmd);
+        let barrier = |from, to, src, dst| {
+            d.cmd_pipeline_barrier(
+                cmd,
+                from,
+                to,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)],
+                &[],
+                &[],
+            );
+        };
+        barrier(
+            Stage::VERTEX_INPUT,
+            Stage::TRANSFER,
+            Access::INDEX_READ,
+            Access::TRANSFER_WRITE,
+        );
+        d.cmd_fill_buffer(cmd, ib.1, 0, 12, 1);
+        barrier(
+            Stage::TRANSFER,
+            Stage::VERTEX_INPUT,
+            Access::TRANSFER_WRITE,
+            Access::INDEX_READ,
+        );
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(app.view)
+            .image_layout(Layout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        d.cmd_begin_rendering(
+            cmd,
+            &vk::RenderingInfo::default()
+                .render_area(AREA)
+                .layer_count(1)
+                .color_attachments(&attachments),
+        );
+        d.cmd_draw_indexed(cmd, 3, 2, 0, 0, 0);
+    })
+    .unwrap();
+    app.run().unwrap();
+    let calls = std::mem::take(&mut app.log.lock().unwrap().calls);
+    assert!(
+        matches!(
+            &calls[..],
+            [
+                Call::Gather { .. },
+                Call::Draw {
+                    clear: Some(CLEAR),
+                    ..
+                },
+                Call::Draw { clear: None, .. },
+                Call::Fill(_, 512, 12, 1),
+                Call::Gather { .. },
+                Call::Draw { clear: None, .. },
+                Call::Draw { clear: None, .. }
+            ]
+        ),
+        "{calls:?}"
+    );
+    assert!(!app.log.lock().unwrap().raced);
 }

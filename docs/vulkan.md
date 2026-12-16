@@ -158,6 +158,16 @@ and `fullDrawIndexUint32` remain disabled.
 A signed vertexOffset supplies BaseVertex. The byte offset of the index
 binding, firstIndex in elements and batch position each apply once.
 
+Within a single direct, single-slice indexed draw, consecutive instances
+of the standard XY pipeline can share the first checked gather. The
+[queue](../crates/vulkan/src/queue.rs) resolves each instance and checks
+the complete request, both source allocations and the scratch allocation
+before reusing that result. All raster commands remain in order. A new
+draw, barrier, different command, multi-slice input, indirect command,
+sampled pipeline, draw parameters or a source sharing the target
+allocation keeps separate gathers. Replaying a command buffer starts a
+fresh run. This optimization concerns input preparation only.
+
 The ICD negotiates `G31_GRAPHICS_INDEXED` before accessing the 104-byte
 graphics table. Its first 96 bytes retain the draw-parameter ABI.
 Each submission resolves both source bindings again. The current alias

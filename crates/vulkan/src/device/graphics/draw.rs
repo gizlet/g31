@@ -121,9 +121,17 @@ unsafe fn record(
                     alpha_to_coverage: p.alpha_to_coverage.into(),
                 },
             );
-            let mut emit = |at, n, fetch, skip| {
+            // One immutable, per-vertex RG32F input. Only a single-slice
+            // indexed command can reuse its gather without a later slice
+            // overwriting the private stream. Keep the full recording budget.
+            let repeatable = index.is_some()
+                && batches == 1
+                && bound.is_none()
+                && matches!(p.program.profile, cache::Profile::Standard);
+            let mut emit = |at, n, fetch, skip, repeat| {
                 let indices = index.map(|(bound, width, offset, base)| indexed::Source {
                     buffer: bound.binding.clone(),
+                    repeat,
                     request: g31_abi::VertexGather {
                         index_offset: offset + u64::from(skip) * u64::from(width),
                         vertex_offset: input.offset,
@@ -161,17 +169,23 @@ unsafe fn record(
             };
             // The current pipeline has per-vertex input only. Each
             // instance replays the same geometry and original BaseInstance.
-            for _ in 0..instances {
+            for instance in 0..instances {
                 let mut at = start;
                 let mut left = count;
                 while left > 0 {
                     let n = left.min(per_batch);
-                    emit(at, n, Fetch::Direct, count - left)?;
+                    emit(
+                        at,
+                        n,
+                        Fetch::Direct,
+                        count - left,
+                        repeatable && instance != 0,
+                    )?;
                     at += u64::from(n) * stride;
                     left -= n;
                 }
                 if let Some(n) = tail {
-                    emit(at, 3, Fetch::Boundary(n), 0)?;
+                    emit(at, 3, Fetch::Boundary(n), 0, false)?;
                 }
             }
             Ok(())

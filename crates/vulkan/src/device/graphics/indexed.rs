@@ -1,5 +1,6 @@
-//! Replay a typed, bounded gather on the same queue before each indexed
-//! batch. The application index and position BOs stay on the device.
+//! Replay a typed, bounded gather on the same queue. Only consecutive
+//! instances of one recorded draw may share the private XY stream.
+//! The application index and position BOs stay on the device.
 use super::*;
 use g31_abi::{GATHER_BYTES, GATHER_OFFSET, VertexGather};
 use std::ops::Range;
@@ -43,6 +44,7 @@ pub(super) unsafe extern "system" fn bind(
 pub(super) struct Source<M> {
     pub buffer: M,
     pub request: VertexGather,
+    pub repeat: bool,
 }
 
 impl<M> Source<M> {
@@ -74,6 +76,7 @@ impl Source<Weak<memory::Backing>> {
         Ok(Source {
             buffer: binding.memory.clone(),
             request: self.request,
+            repeat: self.repeat,
         })
     }
 }
@@ -109,7 +112,7 @@ impl Invocation {
         let Some(v) = &mut self.vertices else {
             return Ok(None);
         };
-        let Some(input) = v.indices.take() else {
+        let Some(mut input) = v.indices.take() else {
             return Ok(None);
         };
         if input.request.vertex_bytes == 0 {
@@ -129,6 +132,10 @@ impl Invocation {
         if unsafe { render.api.graphics_indexed() }.is_none() {
             return Err(Error::DeviceLost);
         }
+        // Keep aliases on the original path even if the individual
+        // byte ranges validated as disjoint during admission.
+        let target = &self.target.backing.memory;
+        input.repeat &= !Arc::ptr_eq(&v.buffer, target) && !Arc::ptr_eq(&input.buffer, target);
         let dst = scratch.stream(v.pipeline.device, render, GATHER_BYTES)?;
         let work = Gather {
             input,
@@ -145,6 +152,13 @@ impl Invocation {
     }
 }
 impl Gather {
+    pub(crate) fn repeats(&self, previous: &Self) -> bool {
+        self.input.repeat
+            && self.input.request == previous.input.request
+            && Arc::ptr_eq(&self.input.buffer, &previous.input.buffer)
+            && Arc::ptr_eq(&self.positions, &previous.positions)
+            && Arc::ptr_eq(&self.scratch, &previous.scratch)
+    }
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         [&self.input.buffer, &self.positions, &self.scratch]
             .into_iter()
