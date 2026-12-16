@@ -862,6 +862,10 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>) {
         } else {
             50
         };
+        let ms = jobs
+            .iter()
+            .filter_map(|job| job.stream.as_deref())
+            .fold(ms, |limit, stream| stream.poll_ms(limit));
         // SAFETY: poll receives a contiguous array of live, borrowed fds.
         if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) } > 0 && fds[0].revents != 0 {
             let _ = wake.read(&mut [0; MAX_PENDING]);
@@ -1291,6 +1295,7 @@ pub(crate) mod faults {
     mod gather;
     mod image_store;
     mod indirect;
+    mod observe;
     mod streams;
     mod tiles;
     mod timestamp;

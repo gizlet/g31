@@ -23,7 +23,7 @@ pub struct StreamPermit {
 type Step = Box<dyn FnMut(Option<&Fence>) -> io::Result<Option<Fence>> + Send>;
 
 pub(super) struct Stream {
-    _permit: Permit,
+    permit: Option<Permit>,
     budget: usize,
     service: std::sync::Weak<Progress>,
     owner: std::sync::Weak<Render>,
@@ -35,7 +35,17 @@ pub(super) struct Stream {
 }
 
 impl Stream {
+    // A stream's deadline may precede the service's next idle poll.
+    // Round up rather than spinning during the last fractional millisecond.
+    pub(super) fn poll_ms(&self, limit: i32) -> i32 {
+        let left = self.timeout.saturating_sub(self.started.elapsed());
+        left.as_nanos().div_ceil(1_000_000).min(limit as u128) as i32
+    }
+
     pub(super) fn advance(&mut self) -> bool {
+        if self.notify.is_none() {
+            return true;
+        }
         let result = self.resume();
         if matches!(result, Ok(false)) {
             return false;
@@ -60,6 +70,14 @@ impl Stream {
                 return Ok(false);
             }
             status.result()?;
+            if self.step.is_none() {
+                // An observer never launches work or consumes hardware
+                // credits. Status includes all predecessors and audits.
+                if owner.lost.load(Ordering::Acquire) {
+                    return Err(io::Error::from_raw_os_error(libc::ENODEV));
+                }
+                return Ok(true);
+            }
         }
         let service = self
             .service
@@ -89,6 +107,7 @@ impl Stream {
         // own BO pins and image leases through actual retirement.
         self.previous.take();
         self.step.take();
+        self.permit.take();
         if let Some(done) = self.notify.take() {
             done(ok);
         }
@@ -140,19 +159,56 @@ impl StreamPermit {
         step: impl FnMut(Option<&Fence>) -> io::Result<Option<Fence>> + Send + 'static,
         done: impl FnOnce(bool) + Send + 'static,
     ) -> io::Result<()> {
+        self.enqueue(timeout, None, Some(Box::new(step)), done)
+    }
+
+    /// Notify retirement of an already submitted fence on this render file.
+    /// A logical permit bounds registration even when no hardware credits
+    /// are available. The caller must reserve before submitting the pass.
+    ///
+    /// Exactly one notification, including false on registration failure,
+    /// timeout, unknown completion or device loss. The callback may run
+    /// before this method returns. It must not block or reenter GL. Failure
+    /// does not cancel hardware work and never permits replay.
+    pub fn observe(
+        self,
+        fence: Fence,
+        timeout: Duration,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> io::Result<()> {
+        self.enqueue(timeout, Some(fence), None, done)
+    }
+
+    fn enqueue(
+        self,
+        timeout: Duration,
+        previous: Option<Fence>,
+        step: Option<Step>,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) -> io::Result<()> {
+        let stream = Box::new(Stream {
+            permit: Some(self.permit),
+            budget: self.budget,
+            service: Arc::downgrade(&self.service),
+            owner: self.owner,
+            started: Instant::now(),
+            timeout,
+            previous,
+            step,
+            notify: Some(Box::new(done)),
+        });
+        if let Some(fence) = &stream.previous {
+            if !stream.owner.ptr_eq(&Arc::downgrade(&fence.0.render)) {
+                return Err(invalid("foreign observed fence"));
+            }
+            fence.require_attached()?;
+            if fence.0.render.lost.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
+        }
         self.service.send(Accepted {
             job: None,
-            stream: Some(Box::new(Stream {
-                _permit: self.permit,
-                budget: self.budget,
-                service: Arc::downgrade(&self.service),
-                owner: self.owner,
-                started: Instant::now(),
-                timeout,
-                previous: None,
-                step: Some(Box::new(step)),
-                notify: Some(Box::new(done)),
-            })),
+            stream: Some(stream),
             quarantine: self.service.quarantine.clone(),
         })
     }
