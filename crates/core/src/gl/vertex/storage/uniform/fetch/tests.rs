@@ -1,4 +1,35 @@
 use super::*;
+mod multi;
+
+// Keep capture separate from resolution in tests that replace a store
+// between those two operations.
+struct Single(Snapshot);
+impl Single {
+    fn resolve(mut self) -> Result<Vec<u32>> {
+        let mut dst = vec![0.; self.0.routes.len()];
+        self.0.resolve(Instant::now())?;
+        self.0.publish(&mut dst);
+        Ok(dst.into_iter().map(f32::to_bits).collect())
+    }
+}
+impl Bindings {
+    fn capture(&self, binding: u32, size: usize, offsets: &[u32]) -> Result<Single> {
+        let lanes = (0..offsets.len()).collect::<Vec<_>>();
+        let req = UniformRead {
+            binding,
+            size,
+            offsets,
+            lanes: &lanes,
+        };
+        let [snapshot] = self
+            .snapshots(&[req], lanes.len())?
+            .try_into()
+            .ok()
+            .unwrap();
+        Ok(Single(snapshot))
+    }
+}
+
 #[test]
 fn cross_stage_reflection_and_range_capture_reach_the_last_legal_word() {
     use g31_compiler::graphics::{
@@ -86,8 +117,8 @@ fn sparse_tail_is_captured_before_orphaning_and_range_resize() {
 
 #[test]
 fn overlapping_producers_preserve_unselected_bytes_and_read_order() {
-    let offsets = [8, 0, 16, 8, 32];
-    let mut data = [0x55555555; 5];
+    let offsets = [0, 8, 16, 32];
+    let mut data = [0x55555555; 4];
     let mut expected = [0x55u8; 36];
     let writes = [5..10, 32..33, 3..21, 10..16, 9..11, 20..25];
     for range in &writes {
@@ -97,8 +128,9 @@ fn overlapping_producers_preserve_unselected_bytes_and_read_order() {
         expected[range.clone()].copy_from_slice(&patch);
     }
     overlay(
+        Instant::now(),
         &mut data,
-        offsets.to_vec(),
+        &offsets,
         &writes,
         |r| r,
         |_, _| Ok(()),
@@ -117,18 +149,19 @@ fn overlapping_producers_preserve_unselected_bytes_and_read_order() {
 
 #[test]
 fn only_live_gpu_bytes_are_requested_and_a_producer_is_waited_once() {
-    let words = vec![44, 12, 4, 20, 16, 8, 4, 36, 0];
-    let mut data = [0x55555555; 9];
+    let words = [0, 4, 8, 12, 16, 20, 36, 44];
+    let mut data = [0x55555555; 8];
     let writes = [0..48, 0..24, 36..48, 60..84];
     let mut waited = Vec::new();
     let mut reads = Vec::new();
     overlay(
+        Instant::now() - Duration::from_secs(3),
         &mut data,
-        words.clone(),
+        &words,
         &writes,
         |w| w,
         |w, budget| {
-            assert!(budget <= TIMEOUT);
+            assert!(budget <= Duration::from_secs(2));
             waited.push(w.clone());
             Ok(())
         },
@@ -143,7 +176,7 @@ fn only_live_gpu_bytes_are_requested_and_a_producer_is_waited_once() {
     )
     .unwrap();
     assert_eq!(waited, [0..24, 36..48]);
-    // The duplicate is read once. Bytes 24..36 and 40..44 are never read.
+    // Bytes 24..36 and 40..44 are never read.
     assert_eq!(reads, [0..24, 36..40, 44..48]);
     for (word, offset) in data.into_iter().zip(words) {
         assert_eq!(
@@ -163,8 +196,9 @@ fn a_failed_wait_or_read_does_not_scatter_an_earlier_success() {
         let mut data = [17, 18, 19];
         let mut read_count = 0;
         let outcome = overlay(
+            Instant::now(),
             &mut data,
-            vec![0, 4, 8],
+            &[0, 4, 8],
             &[0..4, 4..8, 8..12],
             |w| w,
             |w, _| {
@@ -227,13 +261,16 @@ fn a_sweep_of_arbitrary_overlays_only_reads_the_last_writer_of_each_live_byte() 
                 expected[start..end].fill(id as u8);
                 producers.push((id, start..end));
             }
-            let words: Vec<_> = (0..17).map(|_| 4 * (next() % 32)).collect();
-            let mut values = [0u32; 17];
+            let mut words: Vec<_> = (0..17).map(|_| 4 * (next() % 32)).collect();
+            words.sort_unstable();
+            words.dedup();
+            let mut values = vec![0u32; words.len()];
             let mut waited = [false; MAX_PENDING];
             let mut fetched = [false; 128];
             let used = overlay(
+                Instant::now(),
                 &mut values,
-                words.clone(),
+                &words,
                 &producers,
                 |p| &p.1,
                 |(id, _), _| {

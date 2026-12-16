@@ -56,22 +56,23 @@ impl Gather {
     }
 
     pub(super) fn fill(
-        &self,
+        plan: &[Self],
         c: &Binding,
         program: &Program,
         bindings: &[u32],
         dst: &mut [f32],
     ) -> Result<()> {
-        let info = &program.blocks().blocks[self.block];
-        let bits =
-            vertex::uniform_words(c, bindings[self.block], info.size as usize, &self.offsets)?;
-        if bits.len() != self.lanes.len() {
-            return Err(INVALID_OPERATION);
+        let mut requests = [vertex::UniformRead::default(); COMBINED];
+        let active = requests.get_mut(..plan.len()).ok_or(INVALID_OPERATION)?;
+        for (req, input) in active.iter_mut().zip(plan) {
+            *req = vertex::UniformRead {
+                binding: bindings[input.block],
+                size: program.blocks().blocks[input.block].size as usize,
+                offsets: &input.offsets,
+                lanes: &input.lanes,
+            };
         }
-        for (&index, word) in self.lanes.iter().zip(bits) {
-            dst[index] = f32::from_bits(word);
-        }
-        Ok(())
+        vertex::gather_uniforms(c, active, dst)
     }
 }
 

@@ -118,6 +118,8 @@ pub(super) fn bind(
     Ok(())
 }
 mod fetch;
-pub(in crate::gl) use fetch::uniform_words;
+#[cfg(test)]
+use fetch::uniform_words;
+pub(in crate::gl) use fetch::{UniformRead, gather_uniforms};
 #[cfg(test)]
 mod tests;

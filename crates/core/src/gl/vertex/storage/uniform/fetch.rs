@@ -1,21 +1,35 @@
-//! Sparse, statically selected uniform block members.
-//! Hold shared store locks only to capture the original bytes and write identities.
+//! All active uniform blocks of a draw share a single capture boundary.
+//! Only CPU bytes and immutable producer identities survive the store locks.
 use super::*;
 
 #[cfg(test)]
 mod tests;
 
-/// Return raw words in the linker's order. Offsets are byte offsets
-/// relative to the selected block, independent of its binding offset.
-pub(in crate::gl) fn uniform_words(
+#[derive(Clone, Copy, Default)]
+pub(in crate::gl) struct UniformRead<'a> {
+    pub binding: u32,
+    pub size: usize,
+    /// Byte offsets within this logical block.
+    pub offsets: &'a [u32],
+    /// Matching destinations in the linked program's block-only tail.
+    pub lanes: &'a [usize],
+}
+
+pub(in crate::gl) fn gather_uniforms(
     c: &Binding,
-    binding: u32,
-    block_size: usize,
-    offsets: &[u32],
-) -> Result<Vec<u32>> {
-    if binding >= points(c.client) {
-        return Err(INVALID_VALUE);
-    }
+    inputs: &[UniformRead<'_>],
+    dst: &mut [f32],
+) -> Result<()> {
+    gather_with(c, inputs, dst, Snapshot::resolve)
+}
+
+fn gather_with(
+    c: &Binding,
+    inputs: &[UniformRead<'_>],
+    dst: &mut [f32],
+    mut resolve: impl FnMut(&mut Snapshot, Instant) -> Result<()>,
+) -> Result<()> {
+    let start = Instant::now();
     let failed = || {
         c.inputs.submission_failed
             || c.inputs.storage.failed.load(Ordering::Acquire)
@@ -24,95 +38,199 @@ pub(in crate::gl) fn uniform_words(
     if failed() {
         return Err(CONTEXT_LOST);
     }
-    let captured = c.inputs.uniform.capture(binding, block_size, offsets)?;
-    let result = captured.resolve();
-    if failed() || matches!(result, Err(CONTEXT_LOST)) {
+    if inputs.iter().any(|r| r.binding >= points(c.client)) {
+        return Err(INVALID_VALUE);
+    }
+    let mut snapshots = c.inputs.uniform.snapshots(inputs, dst.len())?;
+    let result = snapshots.iter_mut().try_for_each(|s| resolve(s, start));
+    if failed() || matches!(result, Err(CONTEXT_LOST)) || snapshots.iter().any(Snapshot::failed) {
         c.inputs.storage.failed.store(true, Ordering::Release);
         return Err(CONTEXT_LOST);
     }
-    result
+    result?;
+    // Publish no lane until every block has completed successfully.
+    for snapshot in snapshots {
+        snapshot.publish(dst);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn uniform_words(
+    c: &Binding,
+    binding: u32,
+    block_size: usize,
+    offsets: &[u32],
+) -> Result<Vec<u32>> {
+    let lanes: Vec<_> = (0..offsets.len()).collect();
+    let mut words = vec![0.; lanes.len()];
+    gather_uniforms(
+        c,
+        &[UniformRead {
+            binding,
+            size: block_size,
+            offsets,
+            lanes: &lanes,
+        }],
+        &mut words,
+    )?;
+    Ok(words.into_iter().map(f32::to_bits).collect())
+}
+
+struct Need<'a> {
+    store: &'a Store,
+    address: usize,
+    block_end: usize,
+    lane: usize,
+}
+
+fn same_store(a: &Need<'_>, b: &Need<'_>) -> bool {
+    Arc::ptr_eq(a.store, b.store)
 }
 
 struct Snapshot {
+    block_end: usize,
     values: Vec<u32>,
     addresses: Vec<usize>,
     writes: Vec<Arc<Write>>,
+    used: [bool; MAX_PENDING],
+    routes: Vec<(usize, usize)>,
+}
+
+fn reserved<T>(count: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
+    Ok(v)
 }
 
 impl Bindings {
-    fn capture(&self, point: u32, block: usize, words: &[u32]) -> Result<Snapshot> {
-        if !(4..=BLOCK_SIZE).contains(&block) || words.len() > BLOCK_SIZE / 4 {
-            return Err(INVALID_OPERATION);
-        }
-        let binding = self
-            .slots
-            .get(point as usize)
-            .and_then(Option::as_ref)
-            .ok_or(INVALID_OPERATION)?;
-        let mut values = Vec::new();
-        let mut addresses = Vec::new();
-        let mut writes = Vec::new();
-        values
-            .try_reserve_exact(words.len())
-            .map_err(|_| OUT_OF_MEMORY)?;
-        let store = lock(&binding.store);
-        if store.mapping.is_some() {
-            return Err(INVALID_OPERATION);
-        }
-        // Validate the whole linked block, including std140 tail padding.
-        // An explicitly bound range does not grow with the backing store.
-        let bound = binding.output(store.data.len(), block)?;
-        if !store.writes.is_empty() {
-            addresses
-                .try_reserve_exact(words.len())
-                .map_err(|_| OUT_OF_MEMORY)?;
-        }
-        for &offset in words {
-            let offset = offset as usize;
-            if !offset.is_multiple_of(4) || offset > block - 4 {
+    fn snapshots(&self, inputs: &[UniformRead<'_>], lanes: usize) -> Result<Vec<Snapshot>> {
+        let mut needs = reserved(lanes)?;
+        for read in inputs {
+            if read.offsets.len() != read.lanes.len() || read.offsets.len() > BLOCK_SIZE / 4 {
                 return Err(INVALID_OPERATION);
             }
-            let first = bound.start + offset;
-            values.push(u32::from_ne_bytes(
-                store.data[first..first + 4].try_into().unwrap(),
-            ));
-            if !store.writes.is_empty() {
-                addresses.push(first);
+            if read.offsets.is_empty() {
+                continue;
+            }
+            if !(4..=BLOCK_SIZE).contains(&read.size) {
+                return Err(INVALID_OPERATION);
+            }
+            let binding = self
+                .slots
+                .get(read.binding as usize)
+                .and_then(Option::as_ref)
+                .ok_or(INVALID_OPERATION)?;
+            // Explicit ranges retain the bound size. Check the current
+            // allocation separately once every participating store is held.
+            let block = binding.output(usize::MAX, read.size)?;
+            needs
+                .try_reserve(read.offsets.len())
+                .map_err(|_| OUT_OF_MEMORY)?;
+            for (&offset, &lane) in read.offsets.iter().zip(read.lanes) {
+                if !offset.is_multiple_of(4) || offset as usize > read.size - 4 || lane >= lanes {
+                    return Err(INVALID_OPERATION);
+                }
+                needs.push(Need {
+                    store: &binding.store,
+                    address: block.start + offset as usize,
+                    block_end: block.end,
+                    lane,
+                });
             }
         }
-        // No mapping or fence wait under the shared store lock. Each
-        // retained producer owns its BO and its original memory charge.
-        writes
-            .try_reserve_exact(store.writes.len())
-            .map_err(|_| OUT_OF_MEMORY)?;
-        writes.extend(
-            store
-                .writes
-                .iter()
-                .filter(|w| {
-                    addresses
-                        .iter()
-                        .any(|&first| first < w.target.end && first + 4 > w.target.start)
-                })
-                .cloned(),
-        );
-        Ok(Snapshot {
-            values,
-            addresses,
-            writes,
-        })
+        needs.sort_unstable_by_key(|r| r.lane);
+        if needs.windows(2).any(|p| {
+            p[0].lane == p[1].lane && (p[0].address != p[1].address || !same_store(&p[0], &p[1]))
+        }) {
+            return Err(INVALID_OPERATION);
+        }
+        // Identical to GL copy and feedback lock ordering. Aliases of a
+        // store can bind distinct windows, or reuse the same physical word.
+        needs.sort_unstable_by_key(|r| (Arc::as_ptr(r.store), r.address));
+        let mut output = reserved(inputs.len())?;
+        for group in needs.chunk_by(same_store) {
+            output.push(Snapshot::plan(group)?);
+        }
+        // No allocation, waits or device operations while holding these locks.
+        let mut guards = reserved(output.len())?;
+        for group in needs.chunk_by(same_store) {
+            guards.push(lock(group[0].store));
+        }
+        for (snapshot, store) in output.iter_mut().zip(&guards) {
+            snapshot.capture(store)?;
+        }
+        Ok(output)
     }
 }
 
 impl Snapshot {
-    fn resolve(mut self) -> Result<Vec<u32>> {
+    fn plan(group: &[Need<'_>]) -> Result<Self> {
+        let mut routes = reserved(group.len())?;
+        let mut addresses = reserved(group.len())?;
+        let mut block_end = 0;
+        for word in group {
+            block_end = block_end.max(word.block_end);
+            if addresses.last() != Some(&word.address) {
+                addresses.push(word.address);
+            }
+            routes.push((word.lane, addresses.len() - 1));
+        }
+        Ok(Self {
+            block_end,
+            values: reserved(addresses.len())?,
+            routes,
+            addresses,
+            writes: reserved(MAX_PENDING)?,
+            used: [false; MAX_PENDING],
+        })
+    }
+    fn capture(&mut self, store: &Bytes) -> Result<()> {
+        if store.mapping.is_some()
+            || self.block_end > store.data.len()
+            || store.writes.len() > MAX_PENDING
+        {
+            return Err(INVALID_OPERATION);
+        }
+        for &at in &self.addresses {
+            self.values.push(u32::from_ne_bytes(
+                store.data[at..at + 4].try_into().unwrap(),
+            ));
+        }
+        for w in &store.writes {
+            let first = self
+                .addresses
+                .partition_point(|&at| at + 4 <= w.target.start);
+            if self
+                .addresses
+                .get(first)
+                .is_some_and(|&at| at < w.target.end)
+            {
+                self.writes.push(w.clone());
+            }
+        }
+        Ok(())
+    }
+    fn publish(self, dst: &mut [f32]) {
+        for (lane, index) in self.routes {
+            dst[lane] = f32::from_bits(self.values[index]);
+        }
+    }
+    fn failed(&self) -> bool {
+        self.writes
+            .iter()
+            .zip(self.used)
+            .any(|(w, touched)| touched && w.failed.load(Ordering::Acquire))
+    }
+    fn resolve(&mut self, start: Instant) -> Result<()> {
         if !self.writes.is_empty() {
-            let used = overlay(
+            self.used = overlay(
+                start,
                 &mut self.values,
-                self.addresses,
+                &self.addresses,
                 &self.writes,
                 |w| &w.target,
-                |w, left| w.wait(left),
+                |w, budget| w.wait(budget),
                 |w, range, out| {
                     // A transform-feedback projection can cross several
                     // physical fields even in a contiguous logical request.
@@ -128,27 +246,17 @@ impl Snapshot {
                     })
                 },
             )?;
-            // A producer can belong to another context. Recheck its
-            // shared failure latch after the last read, too.
-            if self
-                .writes
-                .iter()
-                .zip(used)
-                .any(|(w, touched)| touched && w.failed.load(Ordering::Acquire))
-            {
-                return Err(CONTEXT_LOST);
-            }
         }
-        Ok(self.values)
+        Ok(())
     }
 }
-
 // Retain only requested words, even when far apart in a 16 KiB block.
 // One byte owner is enough for each selected byte. Later writes replace
 // earlier owners, so an obsolete producer never causes a wait or read.
 fn overlay<W>(
+    start: Instant,
     values: &mut [u32],
-    addresses: Vec<usize>,
+    addresses: &[usize],
     writes: &[W],
     target: impl Fn(&W) -> &Range<usize>,
     mut wait: impl FnMut(&W, Duration) -> Result<()>,
@@ -159,40 +267,28 @@ fn overlay<W>(
     if writes.len() > MAX_PENDING || values.len() != addresses.len() {
         return Err(INVALID_OPERATION);
     }
-    let mut unique = Vec::new();
-    unique
-        .try_reserve_exact(addresses.len())
-        .map_err(|_| OUT_OF_MEMORY)?;
-    unique.extend_from_slice(&addresses);
-    unique.sort_unstable();
-    unique.dedup();
-    let mut data = Vec::new();
-    data.try_reserve_exact(unique.len())
-        .map_err(|_| OUT_OF_MEMORY)?;
-    data.resize(unique.len(), [0u8; 4]);
-    let index = |at| unique.binary_search(&at).map_err(|_| INVALID_OPERATION);
-    for (&addr, &value) in addresses.iter().zip(values.iter()) {
-        data[index(addr)?] = value.to_ne_bytes();
+    // Plan already sorted and coalesced physical words before capture.
+    debug_assert!(addresses.windows(2).all(|w| w[0] + 4 <= w[1]));
+    let mut data = reserved(values.len())?;
+    for &value in values.iter() {
+        data.push(value.to_ne_bytes());
     }
-    let mut owners = Vec::new();
-    owners
-        .try_reserve_exact(unique.len())
-        .map_err(|_| OUT_OF_MEMORY)?;
-    owners.resize(unique.len(), [HOST; 4]);
+    let mut owners = reserved(addresses.len() * 4)?;
+    owners.resize(addresses.len() * 4, HOST);
     for (i, w) in writes.iter().enumerate() {
         let range = target(w);
-        for (&first, bytes) in unique.iter().zip(&mut owners) {
-            let lo = first.max(range.start);
-            let hi = (first + 4).min(range.end);
-            if lo < hi {
-                bytes[lo - first..hi - first].fill(i as u8);
-            }
+        let first = addresses.partition_point(|&at| at + 4 <= range.start);
+        let end = addresses.partition_point(|&at| at < range.end);
+        if first < end && !range.is_empty() {
+            // Gaps are absent from this packed byte-owner table. Split at
+            // every physical gap when asking a producer for the live bytes.
+            let lo = 4 * first + range.start.saturating_sub(addresses[first]);
+            let hi = 4 * (end - 1) + (range.end - addresses[end - 1]).min(4);
+            owners[lo..hi].fill(i as u8);
         }
     }
-    let source = |i: usize| unique[i / 4] + i % 4;
-    let begin = Instant::now();
+    let source = |i: usize| addresses[i / 4] + i % 4;
     let mut ready = [false; MAX_PENDING];
-    let owners = owners.as_flattened();
     let mut i = 0;
     while i < owners.len() {
         let owner = owners[i];
@@ -202,7 +298,7 @@ fn overlay<W>(
         }
         let writer = &writes[owner as usize];
         if !ready[owner as usize] {
-            wait(writer, TIMEOUT.saturating_sub(begin.elapsed()))?;
+            wait(writer, TIMEOUT.saturating_sub(start.elapsed()))?;
             ready[owner as usize] = true;
         }
         let at = source(i);
@@ -217,8 +313,8 @@ fn overlay<W>(
         )?;
         i = end;
     }
-    for (addr, dst) in addresses.into_iter().zip(values) {
-        *dst = u32::from_ne_bytes(data[index(addr)?]);
+    for (bytes, dst) in data.into_iter().zip(values) {
+        *dst = u32::from_ne_bytes(bytes);
     }
     Ok(ready)
 }

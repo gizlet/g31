@@ -1025,9 +1025,7 @@ impl Binding {
         if let Some(bindings) = bindings {
             let base = values.len();
             values.resize(program.uniform_words(), 0.);
-            for input in &bin.gather {
-                input.fill(self, &program, &bindings, &mut values[base..])?;
-            }
+            blocks::Gather::fill(&bin.gather, self, &program, &bindings, &mut values[base..])?;
         }
         if let Some(word) = bin.builtin_mvp {
             // Fixed-function matrices are per-context. Save the current
