@@ -3,7 +3,7 @@
 use crate::{COMPUTE_BYTES, Dispatch1D, Error, compute::compute_record, double, end, isa, word};
 
 pub const CODE_BYTES: usize = 256;
-const _: () = assert!(7 * 16 + isa::PREFETCH_PADDING <= CODE_BYTES);
+const _: () = assert!(9 * 16 + isa::PREFETCH_PADDING <= CODE_BYTES);
 const LOCAL: u64 = 64;
 const MAX_GROUPS: u64 = 65535;
 
@@ -13,12 +13,20 @@ pub enum Source {
     Fill(u32),
 }
 
+/// Saturate only the integer values outside the destination's range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordConversion {
+    SignedToUnsigned,
+    UnsignedToSigned,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Blit {
     src: Source,
     dst: u64,
     bytes: u64,
     width: u64,
+    conversion: Option<WordConversion>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,11 +63,28 @@ impl Blit {
             dst,
             bytes,
             width,
+            conversion: None,
         })
     }
 
+    pub fn clamped(mut self, conversion: WordConversion) -> Result<Self, Error> {
+        if !matches!(self.src, Source::Copy(_)) || self.width != 4 || self.conversion.is_some() {
+            return Err(Error::InvalidJob);
+        }
+        self.conversion = Some(conversion);
+        Ok(self)
+    }
+
+    pub fn conversion(self) -> Option<WordConversion> {
+        self.conversion
+    }
+
     pub fn code(self) -> [u8; CODE_BYTES] {
-        isa::blit_program(matches!(self.src, Source::Copy(_)), self.width == 1)
+        isa::blit_program(
+            matches!(self.src, Source::Copy(_)),
+            self.width == 1,
+            self.conversion,
+        )
     }
 
     pub fn element_bytes(self) -> u64 {

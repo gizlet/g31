@@ -2,6 +2,10 @@ use g31_bifrost::{
     COMPUTE_BYTES, Error, JobHeader, JobType,
     blit::{Blit, Source::*},
 };
+#[path = "blit/clamp.rs"]
+mod clamp;
+#[path = "blit/decode.rs"]
+mod decode;
 
 const JOB: u64 = 0x02000000;
 const CODE: u64 = 0x03000000;
