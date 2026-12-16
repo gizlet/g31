@@ -51,6 +51,7 @@ pub(super) enum Profile {
     Standard,
     CompactUniform,
     Dot(g31_abi::DotInfo),
+    Workgroup(g31_abi::WorkgroupInfo),
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
     Subgroup(g31_abi::SubgroupInfo),
@@ -78,6 +79,7 @@ struct Compiler {
     compute: &'static g31_abi::Compute,
     layout: Option<&'static g31_abi::ComputeLayout>,
     dots: Option<&'static g31_abi::ComputeDot>,
+    workgroup: Option<&'static g31_abi::ComputeWorkgroup>,
     arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
     address: Option<&'static g31_abi::ComputeAddress>,
@@ -92,6 +94,15 @@ impl Compiler {
     fn check(self, profile: Profile) -> Result {
         match profile {
             Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
+            Profile::Workgroup(info) => {
+                if self.workgroup.is_none() || info.maintenance4 != 0 && !self.maintenance4 {
+                    return Err(UNSUPPORTED);
+                }
+                if info.maintenance4 > 1 || !(1..=subgroup::MAX_LOCAL).contains(&info.local_x) {
+                    return Err(INVALID);
+                }
+                Ok(())
+            }
             Profile::Dot(info) => self
                 .arithmetic
                 .dot_bytes(info, self.maintenance4)
@@ -108,6 +119,13 @@ impl Compiler {
                 .render
                 .as_ref()
                 .and_then(|r| unsafe { r.api.compute_layout() }),
+            workgroup: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .filter(|_| d.zero_workgroup)
+                .and_then(|r| unsafe { r.api.compute_workgroup() }),
             dots: d
                 .queue
                 .backend
@@ -174,6 +192,7 @@ impl Stage {
 #[derive(Default, PartialEq, Eq)]
 struct Requirements {
     dot: bool,
+    workgroup: bool,
     byte_vectors: bool,
     short_vectors: bool,
     physical: bool,
@@ -197,6 +216,9 @@ impl Requirements {
                 break;
             }
             match (word & 0xffff, &code[1..n]) {
+                // OpVariable in Workgroup storage. Route even an unused
+                // declaration through the compiler that checks its initializer.
+                (59, [_, _, 4, ..]) => req.workgroup = true,
                 (17, [6016..=6019]) => req.dot = true,
                 (17, [39]) => req.byte_vectors = true,
                 (17, [22]) => req.short_vectors = true,
@@ -227,6 +249,7 @@ impl Requirements {
 
     fn supported(&self, device: Compiler) -> bool {
         (device.maintenance4 || !self.local_size_id)
+            && (!self.workgroup || device.workgroup.is_some())
             && (!self.dot
                 || device.dots.is_some()
                     && device.arithmetic.dot
@@ -281,7 +304,9 @@ impl Key {
         match &*self.0 {
             Input::Compute(s, _) => s.requirements.supported(device),
             Input::Graphics(v, f) => {
-                !v.requirements.dot
+                !v.requirements.workgroup
+                    && !f.requirements.workgroup
+                    && !v.requirements.dot
                     && !f.requirements.dot
                     && !v.requirements.subgroup
                     && !f.requirements.subgroup
@@ -296,6 +321,23 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.requirements.workgroup => {
+                    let ops = device.workgroup.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::WorkgroupInfo::default();
+                    let raw = (ops.compile_workgroup)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        profile: Profile::Workgroup(info),
+                        raw,
+                        destroy: ops.destroy_workgroup,
+                    }
+                }
                 Input::Compute(s, specs) if s.requirements.dot => {
                     let ops = device.dots.ok_or(UNSUPPORTED)?;
                     let mut info = g31_abi::DotInfo::default();

@@ -20,6 +20,14 @@ pub(super) struct Physical {
     pub(crate) displays: crate::wsi::display::Displays,
 }
 impl Physical {
+    pub(super) fn workgroup(&self) -> bool {
+        // SAFETY: the optional table and open device share the lifetime of Render.
+        unsafe {
+            self.render.api.compute_workgroup().is_some_and(|ops| {
+                (ops.workgroup_limit)(self.render.device) >= crate::device::subgroup::MAX_LOCAL
+            })
+        }
+    }
     fn graphics(&self) -> bool {
         crate::device::graphics::table(&self.render).is_some()
     }
@@ -212,6 +220,7 @@ unsafe extern "system" fn features2(
             out.p_next,
             physical.is_some(),
             physical.is_some_and(Physical::graphics),
+            physical.is_some_and(Physical::workgroup),
         )
     };
 }
@@ -248,6 +257,10 @@ unsafe extern "system" fn properties(
     }
     let l = &mut out.limits;
     l.max_memory_allocation_count = super::device::address::LIMIT;
+    // Only one shared u32 per invocation is currently lowered.
+    if device.workgroup() {
+        l.max_compute_shared_memory_size = crate::device::subgroup::MAX_LOCAL * 4;
+    }
     l.max_compute_work_group_count = [65535, 1, 1];
     l.max_compute_work_group_size = [crate::device::subgroup::MAX_LOCAL, 1, 1];
     l.max_compute_work_group_invocations = crate::device::subgroup::MAX_LOCAL;

@@ -267,6 +267,7 @@ fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
             compute: &*(api.compute)(),
             layout: api.compute_layout(),
             dots: api.compute_dot(),
+            workgroup: None,
             arithmetic: arithmetic::Enabled::default(),
             graphics: Some(&*(api.graphics)()),
             address: api.compute_address(),

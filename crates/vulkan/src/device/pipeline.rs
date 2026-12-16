@@ -131,6 +131,7 @@ impl Kernel {
                     cache::Profile::Ballot(info) => u64::from(info.stride),
                     cache::Profile::Standard | cache::Profile::CompactUniform => 4,
                     cache::Profile::Dot(_) => g31_abi::DOT_STRIDE,
+                    cache::Profile::Workgroup(_) => g31_abi::WORKGROUP_STRIDE,
                     cache::Profile::Address(_) => return Err(Error::InvalidRange),
                 };
                 Ok(u64::from(x) * u64::from(self.local_x) * stride)
@@ -265,7 +266,21 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if self.kernel.layout.robust {
+            if matches!(self.kernel.program.profile, cache::Profile::Workgroup(_)) {
+                // A short range has already required robustBufferAccess above.
+                // The shared-memory callback keeps complete participating groups.
+                let ops = render.api.compute_workgroup().ok_or(Error::DeviceLost)?;
+                (ops.submit_workgroup)(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if self.kernel.layout.robust {
                 // Only enabled logical devices can take this path. BDA
                 // dispatches use a separate address and lifetime contract.
                 let robust = render.api.compute_robust().ok_or(Error::DeviceLost)?;
@@ -275,7 +290,9 @@ impl Invocation {
                     cache::Profile::Ballot(_) => robust.ballot,
                     cache::Profile::Dot(_) => robust.dot,
                     cache::Profile::Visibility(_) => robust.visibility,
-                    cache::Profile::Address(_) => return Err(Error::InvalidRange),
+                    cache::Profile::Address(_) | cache::Profile::Workgroup(_) => {
+                        return Err(Error::InvalidRange);
+                    }
                 };
                 submit(
                     render.device,
@@ -494,6 +511,14 @@ unsafe fn compile(
         )?));
     }
     let storage = match program.profile {
+        cache::Profile::Workgroup(info) => {
+            if !request.logical.zero_workgroup
+                || info.maintenance4 != 0 && !request.logical.maintenance4
+            {
+                return Err(UNSUPPORTED);
+            }
+            Some((info.local_x, info.set, info.binding, 4))
+        }
         cache::Profile::Dot(info) => {
             let size = request
                 .logical

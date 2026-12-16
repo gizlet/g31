@@ -177,7 +177,8 @@ fn device(enabled: bool, trace: Trace) -> ash::Device {
                     | g31_abi::COMPUTE_BALLOT
                     | g31_abi::COMPUTE_LAYOUT
                     | g31_abi::COMPUTE_DOT
-                    | g31_abi::COMPUTE_ROBUST),
+                    | g31_abi::COMPUTE_ROBUST
+                    | g31_abi::COMPUTE_WORKGROUP),
         ),
         close,
         fence_status: poll,

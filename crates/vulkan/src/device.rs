@@ -234,6 +234,7 @@ struct Logical {
     synchronization2: bool,
     dynamic_rendering: bool,
     imageless: bool,
+    zero_workgroup: bool,
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -343,6 +344,7 @@ impl Logical {
             synchronization2: false,
             dynamic_rendering: false,
             imageless: false,
+            zero_workgroup: false,
         }
     }
 }
@@ -406,6 +408,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
+        if enabled.zero_workgroup && !physical.workgroup() {
+            return Err(UNSUPPORTED);
+        }
         if (enabled.dynamic_rendering
             || enabled.imageless
             || enabled.etc2
@@ -465,6 +470,7 @@ pub(super) unsafe extern "system" fn open(
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;
+        logical.zero_workgroup = enabled.zero_workgroup;
         logical.max_buffer_size = physical.buffer_limit();
         logical.queue.synchronization2 = enabled.synchronization2;
         logical.queue.swapchain = info.enabled_extension_count != 0;

@@ -31,6 +31,7 @@ mod uniform;
 mod uniform_reference;
 #[cfg(target_os = "linux")]
 mod visibility;
+mod workgroup;
 
 thread_local! {
     static LOADER: std::cell::Cell<Option<vk::PFN_vkGetDeviceProcAddr>> = const {std::cell::Cell::new(None)};
