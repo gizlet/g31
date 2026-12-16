@@ -119,7 +119,7 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
         })
         .chain(p.sampler().map(|name| Variable {
             name,
-            ty: if p.buffer_sampler() { 0x8dc2 } else { 0x8b5e },
+            ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
             index: p.uniforms().len(),
         }))
 }

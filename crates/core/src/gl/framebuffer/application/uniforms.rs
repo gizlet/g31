@@ -593,3 +593,6 @@ mod flat;
 
 #[path = "uniforms/extent.rs"]
 mod extent;
+
+#[path = "uniforms/integer_samplers.rs"]
+mod integer_samplers;

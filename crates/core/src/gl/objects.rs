@@ -250,7 +250,7 @@ impl Executable {
         if compiled.uniforms() != self.program.uniforms()
             || compiled.blocks() != self.program.blocks()
             || compiled.sampler() != self.program.sampler()
-            || compiled.buffer_sampler() != self.program.buffer_sampler()
+            || compiled.buffer_sampler_type() != self.program.buffer_sampler_type()
             || compiled.size_only() != self.program.size_only()
             || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
             || compiled.flat_integer_location() != self.program.flat_integer_location()
@@ -1057,10 +1057,15 @@ impl Binding {
         let (texture, texel_extent) = if discard || program.sampler().is_none() {
             (None, None)
         } else if program.size_only() {
-            (None, Some(super::texture::texel_extent(self, sampler)?))
+            let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
+            (
+                None,
+                Some(super::texture::texel_extent(self, sampler, class)?),
+            )
         } else if program.needs_sampled_image() {
             let image = if program.buffer_sampler() {
-                super::texture::capture_texels(self, sampler)?
+                let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
+                super::texture::capture_texels(self, sampler, class)?
             } else {
                 self.textures.capture(sampler)?
             };

@@ -1,8 +1,8 @@
 use super::*;
-use g31_linux::TexelFormat;
+use g31_linux::{TexelClass, TexelFormat};
 
 fn capture(unit: i32) -> Result<Sample> {
-    current(|c| Ok(Some(capture_texels(c, unit)))).unwrap()
+    current(|c| Ok(Some(capture_texels(c, unit, TexelClass::Float)))).unwrap()
 }
 fn bytes(sample: &Sample) -> &[u8] {
     let Source::Owned(p) = &sample.level.source else {
@@ -156,7 +156,7 @@ fn float_sampler_freezes_exactly_the_visible_texels_for_each_profile() {
 #[test]
 fn extent_has_no_pixel_budget_and_rechecks_type_mapping_and_live_capacity() {
     context(ES, |_| {
-        let size = || current(|c| Ok(Some(texel_extent(c, 0)))).unwrap();
+        let size = || current(|c| Ok(Some(texel_extent(c, 0, TexelClass::Float)))).unwrap();
         let budget = current(|c| Ok(Some(lock(&c.objects).textures.budget.clone()))).unwrap();
         let a = storage(256);
         texture();
@@ -190,3 +190,5 @@ fn extent_has_no_pixel_budget_and_rechecks_type_mapping_and_live_capacity() {
         assert_eq!(budget.load(Ordering::Acquire), 0);
     });
 }
+
+mod integers;

@@ -451,3 +451,66 @@ fn preflight_separates_count_only_buffer_and_2d_sources() {
         }
     }
 }
+
+// The texture view can be replaced without changing the descriptor VA,
+// stride, extent or data VA. Revalidate its conversion class at graph time.
+#[test]
+fn an_integer_sampler_rejects_a_different_interpretation_of_the_same_bytes() {
+    use crate::triangle::texel::matches_image;
+    let vs = compile_shader(
+        ShaderStage::Vertex,
+        "#version 330 core
+    in vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}",
+    )
+    .unwrap();
+    let three = [
+        ("samplerBuffer", Format::Rgba8Unorm),
+        ("isamplerBuffer", Format::Rgba8Sint),
+        ("usamplerBuffer", Format::Rgba8Uint),
+    ];
+    let memory = [0, 0, 0, 0, 128, 255, 1, 42];
+    for (i, (ty, format)) in three.into_iter().enumerate() {
+        let src = format!(
+            "#version 330 core\nuniform {ty} t;out vec4 result;
+            void main(){{result=vec4(texelFetch(t,1));}}"
+        );
+        let fs = compile_sampled_fragment(&src).unwrap();
+        let p = link(&vs, &fs).unwrap();
+        let draws = [BatchDraw {
+            program: &p,
+            triangle: INPUT,
+            uniforms: &[],
+        }];
+        let mut plan = Plan::new(&draws).unwrap();
+        let expected = binding(6, &memory, format);
+        plan.textures[0] = Some(expected);
+        let encoded = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&encoded, map()).unwrap();
+        assert_eq!(space.check(&vt).unwrap().handles(), [1, 3, 4, 6, 7]);
+        assert_eq!(space.check(&fs).unwrap().handles(), [1, 2, 3, 4, 5, 6, 7]);
+        let b = expected.texels().unwrap();
+        let (out, at) = decode::Memory {
+            geometry: BASE.geometry,
+            shader: (BASE.code, &plan.code),
+            descriptor: (b.table.gpu_va, &b.descriptor),
+            data: (b.source.gpu_va, &memory),
+        }
+        .run(&encoded.draws[0]);
+        assert_eq!(at, 4);
+        assert_eq!(
+            out.map(f32::from_bits),
+            [
+                [128. / 255., 1., 1. / 255., 42. / 255.],
+                [-128., -1., 1., 42.],
+                [128., 255., 1., 42.]
+            ][i]
+        );
+        for (j, (_, other)) in three.into_iter().enumerate() {
+            let texture = Some(binding(6, &memory, other));
+            plan.textures[0] = texture;
+            assert_eq!(matches_image(&p, texture), i == j);
+            assert_eq!(plan.encode(BASE, 0x809).is_ok(), i == j);
+            assert_eq!(plan.graph(&encoded, map()).is_ok(), i == j);
+        }
+    }
+}

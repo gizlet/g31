@@ -56,6 +56,9 @@ impl Binding {
         let g = record.geometry;
         let expected = self.prepare()?;
         let program = record.program.ok_or(invalid("missing texel shader"))?;
+        if program.buffer_sampler_class() != Some(expected.class()) {
+            return Err(invalid("texel data and shader sampler types differ"));
+        }
         if ((ptr(g, 560) >> 15) & 127) != u64::from(program.fragment_push_pairs()) {
             return Err(invalid("unexpected texel preload count"));
         }
@@ -174,7 +177,11 @@ pub(super) fn check_extent(record: &Record<'_>) -> io::Result<()> {
 /// Reject a late mismatch before an earlier batch can reach the GPU.
 /// Both sampling paths can keep their descriptors in a SampledImage.
 pub(super) fn matches_image(program: &Program, image: Option<raster::TextureInfo>) -> bool {
-    program.needs_sampled_image() == image.is_some()
-        && program.texel_count_slot().is_some()
-            == image.and_then(raster::TextureInfo::texels).is_some()
+    if !program.needs_sampled_image() {
+        return image.is_none();
+    }
+    let Some(image) = image else {
+        return false;
+    };
+    program.buffer_sampler_class() == image.texels().map(|view| view.format.class())
 }
