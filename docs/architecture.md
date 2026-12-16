@@ -87,6 +87,12 @@ reorders locations. Direct triangles normally use the streaming path.
 The CPU expands indices and instances before submission. Large meshes
 can span multiple batches with color and depth snapshots.
 
+During a single [VBO read](../crates/core/src/gl/vertex/vao.rs), the
+recorder decodes a divisor attribute once for all instances sharing that
+element. Repeated per-vertex indices can reuse a full-index match in a
+bounded local cache. The cache expires before the buffer lock is released.
+Client pointer reads keep their original order and frequency.
+
 Set `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=mesh` before creating the GL
 context to try [larger lists](../crates/linux/src/triangle/batch/packed.rs).
 A cleared, single-sample pass with four-input geometry can also contain
@@ -98,6 +104,12 @@ pass. Unsupported passes retain the existing path. A successful packed
 pass uses one geometry chain and one fragment chain without intermediate
 attachment snapshots.
 
+The recorder passes [assembled attribute arrays](../crates/linux/src/triangle/batch/packed/arrays.rs)
+to the list writer with one raster state per draw. It checks column lengths
+and instance boundaries before materializing list heads. Only a pre-submit
+decline can return to the ordinary path. Both representations use the same
+command validation and buffer lifetime rules.
+
 The [heap budget](../crates/linux/src/triangle/batch/packed/heap.rs)
 reserves 2 MiB of GPU address space per 1,024 primitives, rounded up,
 with a 64 MiB maximum. Both submission and graph validation compute the
@@ -106,8 +118,9 @@ and rendering speed require board measurements.
 
 Run `cargo test --locked --offline --release -p g31-linux --lib
 mesh_command_profile -- --ignored --nocapture` to compare host command
-construction and validation. It uses identical assembled input, the two
-job chain checks and alternating order. It excludes GL recording,
+construction and validation for individual triangles, lists built from
+triangle records and lists built from arrays. It uses identical assembled
+input, the two job chain checks and rotating order. It excludes GL recording,
 device uploads, kernel submission, GPU execution and presentation.
 
 The [GLSL front end](../crates/compiler/src/glsl/graphics/loops.rs)
@@ -115,6 +128,14 @@ accepts bounded ascending fragment loops with a total budget of 64
 iterations. It unrolls these loops and preserves the sequence of dependent
 assignments. [Arithmetic checks](../crates/compiler/tests/graphics/loops.rs)
 exercise range reduction, sine and cosine tables, and live accumulators.
+
+The [joint fragment scheduler](../crates/compiler/src/glsl/graphics/emit/joint.rs)
+can reuse equal pure expressions. Keys include exact literal bits,
+types and operand order. If sharing extends live ranges beyond the
+register budget the compiler discards the tentative schedule and retries
+without sharing. Eligible floating-point operations can read a single
+push word through the fast access unit (FAU). Other sources retain their
+original order and arithmetic semantics.
 
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and

@@ -37,6 +37,40 @@ impl Device {
         else {
             return Ok(None);
         };
+        self.submit_lists(
+            PreparedLists {
+                draws,
+                lists,
+                size: dst.size,
+                stride: dst.stride,
+                depth: depth.is_some(),
+            },
+            dst,
+            offset,
+            depth,
+            inputs,
+        )
+        .map(Some)
+    }
+
+    /// Submit one prepared clear pass exactly once. Validate the target again
+    /// before constructing either chain. Errors may follow a partial submit.
+    pub fn submit_lists(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        if dst.bgra
+            || dst.size != batch.size
+            || dst.stride != batch.stride
+            || depth.is_some() != batch.depth
+        {
+            return Err(invalid("packed list attachment changed"));
+        }
+        let PreparedLists { draws, lists, .. } = batch;
         let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
         dst.validate(self, offset)?;
         if let Some(d) = depth
@@ -52,20 +86,23 @@ impl Device {
         let mut commands = Vec::new();
         commands
             .try_reserve_exact(draws.len())
-            .map_err(io::Error::other)?;
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         commands.extend(draws.iter().map(|d| d.draw));
         let mut plan = Plan::new(&commands)?;
         plan.packed = Some(&lists);
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
-            .map(|s| Some(s.finish))
+            .map(|s| s.finish)
     }
 }
 
 use crate::triangle::pass;
 use triangle::list::{Layout, Vertex};
 mod addresses;
+mod arrays;
+use arrays::Group;
+pub use arrays::{PreparedLists, TriangleArrays};
 mod heap;
 pub(in crate::triangle) use heap::heap_bytes;
 #[cfg(test)]
@@ -294,19 +331,6 @@ fn matches(
         && item.draw.triangle.color == first.draw.triangle.color
 }
 
-fn vertices(draw: &RasterDraw<'_>) -> [Vertex; 3] {
-    let s = draw.state;
-    let uv = s.uv.unwrap_or([[0.; 2]; 3]);
-    std::array::from_fn(|i| {
-        let [x, y] = draw.draw.triangle.points[i];
-        Vertex {
-            position: [x, y, s.position_z.map_or(0., |z| z[i]), 1.],
-            uv: uv[i],
-            color: s.colors.map_or([1.; 4], |c| c[i]),
-        }
-    })
-}
-
 fn capture<'a>(
     size: [u32; 2],
     stride: u32,
@@ -315,23 +339,53 @@ fn capture<'a>(
     sizes: &[usize],
     depth: bool,
 ) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
-    if sizes.is_empty()
-        || sizes.len() > MAX_PACKED_DRAWS
-        || ops.len() > MAX_MESH_PASS_TRIANGLES
+    if sizes.is_empty() || sizes.len() > MAX_PACKED_DRAWS || ops.len() > MAX_MESH_PASS_TRIANGLES {
+        return Ok(None);
+    }
+    let mut groups = Vec::new();
+    groups
+        .try_reserve_exact(sizes.len())
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    for &n in sizes {
+        let Some((draw, tail)) = ops.split_at_checked(n) else {
+            return Ok(None);
+        };
+        groups.push(Group::Rows(draw));
+        ops = tail;
+    }
+    if !ops.is_empty() {
+        return Ok(None);
+    }
+    pack(size, stride, color, &groups, sizes, depth)
+}
+
+fn pack<'a>(
+    size: [u32; 2],
+    stride: u32,
+    color: [u8; 4],
+    groups: &[Group<'_, 'a>],
+    sizes: &[usize],
+    depth: bool,
+) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+    if sizes.len() != groups.len()
         || sizes
             .iter()
             .any(|n| !(2..=MAX_MESH_PASS_TRIANGLES).contains(n))
-        || sizes.iter().sum::<usize>() != ops.len()
     {
         return Ok(None);
     }
-    let mesh = ops
-        .iter()
-        .any(|op| matches!(op, RenderOp::Draw(r) if r.draw.program.four_attributes().is_some()));
+    let total = sizes.iter().sum::<usize>();
+    if total > MAX_MESH_PASS_TRIANGLES {
+        return Ok(None);
+    }
+    let mesh = groups.iter().any(|g| {
+        g.head(0, size, stride)
+            .is_some_and(|d| d.draw.program.four_attributes().is_some())
+    });
     let jobs = sizes.iter().map(|n| n.div_ceil(LIST_LIMIT)).sum::<usize>();
     if jobs > MAX_PACKED_DRAWS
         || !mesh
-            && (ops.len() > MAX_PACKED_PASS_TRIANGLES
+            && (total > MAX_PACKED_PASS_TRIANGLES
                 || sizes.iter().any(|n| *n > MAX_PACKED_TRIANGLES))
     {
         return Ok(None);
@@ -341,7 +395,7 @@ fn capture<'a>(
     // primitive budget. Ordinary lists keep the single page and may use
     // the existing scissor allowance.
     let pages = if mesh {
-        ops.len().div_ceil(input::MAX_BATCH_DRAWS)
+        total.div_ceil(input::MAX_BATCH_DRAWS)
     } else {
         1
     };
@@ -349,15 +403,15 @@ fn capture<'a>(
     let mut budget = blends::CodeBudget::default();
     let mut reps = Vec::new();
     let mut blocks = Vec::new();
-    reps.try_reserve_exact(jobs).map_err(io::Error::other)?;
-    blocks.try_reserve_exact(jobs).map_err(io::Error::other)?;
+    reps.try_reserve_exact(jobs)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    blocks
+        .try_reserve_exact(jobs)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
-    let whole = ops;
-    for &n in sizes {
-        let (group, next) = ops.split_at(n);
-        ops = next;
-        let RenderOp::Draw(first) = group[0] else {
+    for (&group, &n) in groups.iter().zip(sizes) {
+        let Some(first) = group.head(0, size, stride) else {
             return Ok(None);
         };
         let p = first.draw.program;
@@ -392,42 +446,8 @@ fn capture<'a>(
         if !mesh && inputs == Inputs::Position {
             return Ok(None);
         }
-        // Core already resolved divisors in instance-major order. IDs and
-        // side effects are ineligible, but still check the entire sequence.
-        let per_instance = if inputs == Inputs::Four {
-            group
-                .iter()
-                .position(|op| matches!(op, RenderOp::Draw(d) if d.state.instance_id != 0))
-                .unwrap_or(n)
-        } else {
-            n
-        };
-        if per_instance == 0 || !n.is_multiple_of(per_instance) {
+        if !group.check(&first, size, stride, inputs)? {
             return Ok(None);
-        }
-        for (index, op) in group.iter().enumerate() {
-            let RenderOp::Draw(item) = op else {
-                return Ok(None);
-            };
-            if !matches(&first, item, index, per_instance) {
-                return Ok(None);
-            }
-            let t = item.draw.triangle;
-            if t.size != size
-                || t.stride != stride
-                || item.draw.uniforms.len() != p.uniform_words()
-                || t.points.iter().flatten().any(|x| !x.is_finite())
-            {
-                return Err(invalid("invalid packed vertex or draw bindings"));
-            }
-            vertex_bindings(p, &item.state)?;
-            item.validate_extra()?;
-            if item
-                .extra
-                .is_some_and(|attrs| attrs[0].iter().any(|normal| normal[3] != 1.))
-            {
-                return Ok(None);
-            }
         }
         // Balance a long draw so e.g. 1025 primitives do not leave a
         // single trailing primitive. No block ever crosses an API draw.
@@ -435,7 +455,7 @@ fn capture<'a>(
         let mut offset = 0;
         for k in 0..parts {
             let count = n / parts + usize::from(k < n % parts);
-            let RenderOp::Draw(mut rep) = group[offset] else {
+            let Some(mut rep) = group.head(offset, size, stride) else {
                 return Err(invalid("missing packed list head"));
             };
             let block = Block {
@@ -459,27 +479,20 @@ fn capture<'a>(
     }
     let mut data = Vec::new();
     data.try_reserve_exact(end - job_bytes)
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     data.resize(end - job_bytes, 0);
-    let mut triangles = whole.iter();
-    for &block in &blocks {
-        let layout = block.layout()?;
-        let start = block.start - job_bytes;
-        let dst = &mut data[start..start + layout.bytes()];
-        for i in 0..block.vertices / 3 {
-            let Some(RenderOp::Draw(draw)) = triangles.next() else {
-                return Err(invalid("missing packed vertices"));
-            };
-            let vertices = vertices(draw);
-            if let Some(extra) = draw.extra {
-                let rows = std::array::from_fn(|j| {
-                    [vertices[j].position, extra[0][j], extra[1][j], extra[2][j]]
-                });
-                layout.write_four_triangle(dst, i, rows)
-            } else {
-                layout.write_triangle(dst, i, vertices)
+    let mut remaining = blocks.iter();
+    for (&group, &n) in groups.iter().zip(sizes) {
+        let mut index = 0;
+        while index < n {
+            let block = remaining.next().ok_or(invalid("missing packed block"))?;
+            let layout = block.layout()?;
+            let start = block.start - job_bytes;
+            let dst = &mut data[start..start + layout.bytes()];
+            for i in 0..block.vertices / 3 {
+                group.write(index, layout, dst, i)?;
+                index += 1;
             }
-            .map_err(io::Error::other)?;
         }
     }
     Ok(Some((reps, Lists { blocks, data })))

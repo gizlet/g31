@@ -170,7 +170,9 @@ impl CodeBudget {
         colors: [Option<ColorState>; 8],
         mode: SampleMode,
     ) -> io::Result<bool> {
-        self.shaders.try_reserve(1).map_err(io::Error::other)?;
+        self.shaders
+            .try_reserve(1)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         if self.shaders.insert(std::ptr::from_ref(draw.draw.program)) {
             self.bytes += draw.draw.program.code().len();
         }
@@ -178,7 +180,9 @@ impl CodeBudget {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
             };
-            self.blends.try_reserve(1).map_err(io::Error::other)?;
+            self.blends
+                .try_reserve(1)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             if self.blends.insert(Key::new(slot, color, &draw.state, mode)) {
                 self.bytes += blend::MAX_BYTES;
             }
@@ -225,7 +229,7 @@ impl Plan<'_> {
                 self.blends
                     .kernels
                     .try_reserve(1)
-                    .map_err(io::Error::other)?;
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 self.code.extend_from_slice(&bytes);
                 self.blends.kernels.insert(
                     key,

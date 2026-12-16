@@ -8,6 +8,7 @@ mod indirect;
 pub(super) mod packed;
 pub use packed::{
     MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
+    PreparedLists, TriangleArrays,
 };
 mod tiles;
 mod verify;

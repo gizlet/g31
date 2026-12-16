@@ -148,6 +148,74 @@ pub(super) struct Commands<'a> {
     pub mrt: Vec<MrtOp<'a>>,
 }
 impl Layout {
+    fn raster(&self, packet: &Packet, height: u32, samples: u32) -> Result<g31_linux::RasterState> {
+        let mut state = packet.raster.resolve(height, self.flip_y, self.attached)?;
+        packet.raster.samples.apply(&mut state, samples);
+        if !self.has_depth {
+            state.depth_bias = None;
+            state.depth = None;
+        }
+        if !self.has_stencil {
+            state.stencil = None;
+        }
+        Ok(state)
+    }
+
+    // Bind each captured program, uniform bank, texture and raster state
+    // once. The Linux list writer consumes the already assembled slices
+    // directly and validates all columns, including the last instance.
+    pub(super) fn lists<'a>(
+        &self,
+        size: [u32; 2],
+        stride: u32,
+        clear: [u8; 4],
+        packets: &'a [Packet],
+        images: &'a [Option<Prepared>],
+    ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
+        if self.multi
+            || images.len() != packets.len()
+            || packets.len() > g31_linux::MAX_PACKED_DRAWS
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let mut arrays = Vec::new();
+        arrays
+            .try_reserve_exact(packets.len())
+            .map_err(|_| OUT_OF_MEMORY)?;
+        for (packet, image) in packets.iter().zip(images) {
+            let state = self.raster(packet, size[1], 0)?;
+            let (mut state, external) =
+                polygon::state_for(packet, state, 0, 0, size, self.has_depth)?;
+            if external {
+                return Ok(None);
+            }
+            state.uv = None;
+            state.colors = None;
+            state.position_z = None;
+            arrays.push(g31_linux::TriangleArrays {
+                program: &packet.state.program,
+                uniforms: &packet.state.values,
+                texture: image.as_ref().map(|t| &t.image),
+                state,
+                per_instance: packet.per_instance,
+                points: &packet.vertices,
+                z: packet.position_z.as_deref(),
+                uv: packet.uv.as_deref(),
+                colors: packet.colors.as_deref(),
+                extra: packet.extra.as_deref(),
+            });
+        }
+        g31_linux::PreparedLists::prepare(size, stride, clear, &arrays, self.attached).map_err(
+            |e| {
+                if e.kind() == io::ErrorKind::OutOfMemory {
+                    OUT_OF_MEMORY
+                } else {
+                    INVALID_OPERATION
+                }
+            },
+        )
+    }
+
     pub(super) fn commands<'a>(
         &self,
         dst: &Plane,
@@ -161,8 +229,8 @@ impl Layout {
             flip_y,
             attached,
             has_depth,
-            has_stencil,
             operations,
+            ..
         } = *self;
         let height = dst.size[1];
         let mut ops = Vec::new();
@@ -197,15 +265,7 @@ impl Layout {
             let Some(packet) = packets.get(index) else {
                 break;
             };
-            let mut state = packet.raster.resolve(height, flip_y, attached)?;
-            packet.raster.samples.apply(&mut state, dst.samples);
-            if !has_depth {
-                state.depth_bias = None;
-                state.depth = None
-            }
-            if !has_stencil {
-                state.stencil = None
-            }
+            let state = self.raster(packet, height, dst.samples)?;
             for v in 0..packet.primitives() {
                 let points = if packet.generated.is_some() {
                     [[0.; 2]; 3]

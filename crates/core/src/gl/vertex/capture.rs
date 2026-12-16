@@ -707,6 +707,20 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
         let packet = &c.inputs.pending[0];
         assert_eq!(packet.vertices.len(), 23_936);
         assert_eq!(packet.per_instance, 352);
+        let layout = stream::Layout {
+            multi: false,
+            flip_y: false,
+            attached: true,
+            has_depth: true,
+            has_stencil: true,
+            operations: c.inputs.operation_count(),
+        };
+        let images = [None];
+        assert!(
+            layout
+                .lists([640, 480], 2560, [0; 4], &c.inputs.pending, &images)?
+                .is_some()
+        );
         let mut counts = [0; g31_linux::MAX_PACKED_DRAWS];
         assert!(c.inputs.triangle_runs(23_936, &mut counts, false).is_none());
         assert_eq!(

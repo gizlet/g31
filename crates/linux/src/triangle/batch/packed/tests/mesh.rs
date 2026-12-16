@@ -70,6 +70,46 @@ fn instance_lists_split_only_between_complete_primitives_and_keep_both_chains() 
     let (draws, lists) = capture([640, 480], 2560, INPUT.clear, &ops, &[n], true)
         .unwrap()
         .unwrap();
+    let xy = vec![INPUT.points; n];
+    let z = vec![[0., 0.5, 1.]; n];
+    let compact = TriangleArrays {
+        program: &p,
+        uniforms: &u,
+        texture: None,
+        state: RasterState::default(),
+        per_instance: 352,
+        points: &xy,
+        z: Some(&z),
+        uv: None,
+        colors: None,
+        extra: Some(&attributes),
+    };
+    let prepare = |columns: &TriangleArrays<'_>| {
+        PreparedLists::prepare(
+            [640, 480],
+            2560,
+            INPUT.clear,
+            std::slice::from_ref(columns),
+            true,
+        )
+        .map(|b| b.map(|v| v.lists.data))
+    };
+    assert!(prepare(&compact).unwrap().unwrap() == lists.data);
+    let mut invalid = compact;
+    invalid.z = Some(&z[..n - 1]);
+    assert!(prepare(&invalid).is_err());
+    invalid.z = Some(&z);
+    let mut tail = attributes.clone();
+    tail[n - 1][2][2][3] = f32::NAN;
+    invalid.extra = Some(&tail);
+    assert!(prepare(&invalid).is_err());
+    let mut tail = attributes.clone();
+    tail[n - 1][0][2][3] = 0.5;
+    invalid.extra = Some(&tail);
+    assert!(prepare(&invalid).unwrap().is_none());
+    invalid.extra = Some(&attributes);
+    invalid.per_instance = 0;
+    assert!(prepare(&invalid).is_err());
     assert_eq!(draws.len(), 24);
     assert_eq!(lists.blocks.len(), 24);
     let headers = GEOMETRY_BYTES * draws.len();
@@ -213,6 +253,86 @@ fn mixed_positions_instances_and_textured_lists_preserve_draw_boundaries() {
     ops.extend(group(&q, &image, &u, 24));
     ops.extend(group(&q, &image, &u, 46));
     let (reps, lists) = collect(&ops, &[2, 252 * 64, 640, 24, 46]).unwrap().unwrap();
+    let xy = vec![INPUT.points; attrs.len()];
+    let altitude = vec![[0., 0.5, 1.]; attrs.len()];
+    let ground_z = [[0., 1., 0.]; 2];
+    let uv: Vec<_> = (0..640)
+        .map(|i| [[0., 0.], [1., 0.], [i as f32, 1.]])
+        .collect();
+    let colors: Vec<_> = (0..640)
+        .map(|i| [[i as f32 / 64., 0., 1., 1.]; 3])
+        .collect();
+    let flat = TriangleArrays {
+        program: &terrain,
+        uniforms: &[],
+        texture: None,
+        state: Default::default(),
+        per_instance: 2,
+        points: &xy[..2],
+        z: Some(&ground_z),
+        uv: None,
+        colors: None,
+        extra: None,
+    };
+    let mesh = TriangleArrays {
+        program: &p,
+        uniforms: &u,
+        texture: None,
+        state: Default::default(),
+        per_instance: 252,
+        points: &xy,
+        z: Some(&altitude),
+        uv: None,
+        colors: None,
+        extra: Some(&attrs),
+    };
+    let colored_z = vec![[0., 0.5, 0.75]; 640];
+    let colored = |n| TriangleArrays {
+        program: &q,
+        uniforms: &u[..q.uniform_words()],
+        texture: Some(&image),
+        state: RasterState {
+            blend: BlendMode::SrcAlpha,
+            ..Default::default()
+        },
+        per_instance: n,
+        points: &xy[..n],
+        z: Some(&colored_z[..n]),
+        uv: Some(&uv[..n]),
+        colors: Some(&colors[..n]),
+        extra: None,
+    };
+    let compact = PreparedLists::prepare(
+        INPUT.size,
+        INPUT.stride,
+        [1, 2, 3, 4],
+        &[flat, mesh, colored(640), colored(24), colored(46)],
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(compact.lists.data.len(), lists.data.len());
+    assert_eq!(
+        compact
+            .lists
+            .data
+            .iter()
+            .zip(&lists.data)
+            .position(|(a, b)| a != b),
+        None
+    );
+    assert_eq!(compact.draws.len(), reps.len());
+    for (left, right) in compact.draws.iter().zip(&reps) {
+        assert_eq!(left.state, right.state);
+        assert_eq!(left.extra, right.extra);
+        assert_eq!(left.draw.triangle.points, right.draw.triangle.points);
+        assert!(std::ptr::eq(left.draw.program, right.draw.program));
+        assert!(std::ptr::eq(left.draw.uniforms, right.draw.uniforms));
+        assert!(
+            matches!((left.texture, right.texture), (None, None))
+                || matches!((left.texture,right.texture),(Some(a),Some(b)) if std::ptr::eq(a,b))
+        );
+    }
     assert_eq!(reps.len(), 20);
     assert_eq!(lists.blocks[0].inputs, Inputs::Position);
     assert_eq!(lists.blocks[16].inputs, Inputs::Four);
@@ -275,9 +395,34 @@ fn mesh_command_profile() {
             t.size = [640, 480];
             t.stride = 2560;
         }
-        let measure = |packed: bool| {
+        let xy = vec![INPUT.points; n];
+        let z = vec![[0., 0.5, 1.]; n];
+        let compact = [TriangleArrays {
+            program: &p,
+            uniforms: &uniforms,
+            texture: None,
+            state: Default::default(),
+            per_instance: per,
+            points: &xy,
+            z: Some(&z),
+            uv: None,
+            colors: None,
+            extra: Some(&attributes[..n]),
+        }];
+        let measure = |variant: usize| {
             let start = Instant::now();
-            let (draws, lists) = if packed {
+            let (draws, lists) = if variant == 2 {
+                let ready = PreparedLists::prepare(
+                    [640, 480],
+                    2560,
+                    INPUT.clear,
+                    black_box(&compact),
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                (ready.draws, Some(ready.lists))
+            } else if variant == 1 {
                 let (draws, lists) =
                     capture([640, 480], 2560, INPUT.clear, black_box(&ops), &[n], true)
                         .unwrap()
@@ -324,15 +469,15 @@ fn mesh_command_profile() {
             let pins = check(&plan, &image, maps).unwrap();
             let elapsed = start.elapsed().as_nanos();
             assert_eq!(pins, [vec![1, 3, 4], vec![1, 2, 3, 4, 5, 8]]);
-            assert_eq!(image.draws.len(), if packed { 1 } else { n });
+            assert_eq!(image.draws.len(), if variant == 0 { n } else { 1 });
             (elapsed, bytes)
         };
-        let mut samples = [vec![], vec![]];
-        let mut upload = [0; 2];
+        let mut samples = [vec![], vec![], vec![]];
+        let mut upload = [0; 3];
         for step in 0..18 {
-            for packed in [step % 2 == 0, step % 2 != 0] {
-                let i = usize::from(packed);
-                let (ns, bytes) = measure(packed);
+            for slot in 0..3 {
+                let i = (slot + step) % 3;
+                let (ns, bytes) = measure(i);
                 if step >= 3 {
                     samples[i].push(ns);
                     upload[i] = bytes;
@@ -342,9 +487,10 @@ fn mesh_command_profile() {
         for sample in &mut samples {
             sample.sort_unstable();
         }
+        assert_eq!(upload[1], upload[2]);
         eprintln!(
-            "mesh_commands triangles={n} n=15 ordinary_ns={} list_ns={} ordinary_bytes={} list_bytes={}",
-            samples[0][7], samples[1][7], upload[0], upload[1]
+            "mesh_commands triangles={n} n=15 ordinary_ns={} list_ns={} compact_ns={} ordinary_bytes={} list_bytes={}",
+            samples[0][7], samples[1][7], samples[2][7], upload[0], upload[1]
         );
     }
 }

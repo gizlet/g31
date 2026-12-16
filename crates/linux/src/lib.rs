@@ -46,7 +46,7 @@ pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
     BatchDraw, IndirectBatch, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
-    MAX_PACKED_TRIANGLES,
+    MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{

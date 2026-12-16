@@ -1786,10 +1786,43 @@ fn submit_bound(
         has_stencil,
         operations: i.operation_count(),
     };
+    enum Direct<'a> {
+        Lists(g31_linux::PreparedLists<'a>),
+        Ordered(stream::Commands<'a>),
+    }
     let commands = if deferred {
         None
     } else {
-        Some(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
+        let mut counts = [0; g31_linux::MAX_PACKED_DRAWS];
+        let lists = if c.mesh_lists
+            && c.packed_triangles
+            && !multi
+            && dst.samples == 0
+            && !dst.bgra()
+            && !needs_bands
+            && !c.force_tile_rows
+            && (ds.is_none() || i.reset_zs)
+            && i.pending.iter().any(|p| p.extra.is_some())
+            && let Some(color) = i.clear
+            && i.triangle_runs(layout.operations, &mut counts, true)
+                .is_some()
+        {
+            layout.lists(
+                dst.size,
+                dst.stride,
+                color.to_le_bytes(),
+                &i.pending,
+                &images,
+            )?
+        } else {
+            None
+        };
+        Some(match lists {
+            Some(batch) => Direct::Lists(batch),
+            None => {
+                Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
+            }
+        })
     };
     let load = i
         .clear
@@ -1821,7 +1854,7 @@ fn submit_bound(
         .filter(|_| !deferred)
         .map(|e| device.with_batch_encoder(e));
     let device = threaded.as_ref().unwrap_or(device);
-    let Some(stream::Commands { ops, mrt }) = commands else {
+    let Some(commands) = commands else {
         let submission = stream::Submission {
             permit: permit.ok_or(INVALID_OPERATION)?,
             images,
@@ -1835,73 +1868,79 @@ fn submit_bound(
         };
         return Ok(submission.start(device, i));
     };
-    let submitted = if multi {
-        let targets = colors.each_ref().map(|p| {
-            p.as_ref().map(|plane| MrtColor {
-                opaque: plane.opaque(),
-                target: stream::color(plane),
-                offset: u64::from(plane.offset),
-                load,
-            })
-        });
-        device.render_pass_streamed_mrt_ordered(
-            &targets[..count],
-            &mrt,
-            ds,
-            restore,
-            dst.samples,
-            &[],
-            &i.barriers,
-        )
-    } else if dst.samples == 4 {
-        device.render_pass_streamed_msaa4(
-            target,
-            u64::from(dst.offset),
-            load,
-            &ops,
-            ds,
-            restore,
-            &[],
-        )
-    } else {
-        let offset = u64::from(dst.offset);
-        let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
-        let tiled = if needs_bands || c.force_tile_rows {
-            device.try_render_tiled(
-                target,
-                offset,
-                load,
-                &ops,
-                ds,
-                restore,
-                &[],
-                c.force_tile_rows,
-            )
-        } else {
-            Ok(None)
-        };
-        let candidate = match tiled {
-            Ok(None) if needs_bands || c.force_tile_rows => return Err(INVALID_OPERATION),
-            Ok(None)
-                if c.packed_triangles
-                    && !restore
-                    && !dst.bgra()
-                    && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
-            {
-                device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+    let submitted = match commands {
+        Direct::Lists(batch) => device.submit_lists(batch, target, u64::from(dst.offset), ds, &[]),
+        Direct::Ordered(stream::Commands { ops, mrt }) => {
+            if multi {
+                let targets = colors.each_ref().map(|p| {
+                    p.as_ref().map(|plane| MrtColor {
+                        opaque: plane.opaque(),
+                        target: stream::color(plane),
+                        offset: u64::from(plane.offset),
+                        load,
+                    })
+                });
+                device.render_pass_streamed_mrt_ordered(
+                    &targets[..count],
+                    &mrt,
+                    ds,
+                    restore,
+                    dst.samples,
+                    &[],
+                    &i.barriers,
+                )
+            } else if dst.samples == 4 {
+                device.render_pass_streamed_msaa4(
+                    target,
+                    u64::from(dst.offset),
+                    load,
+                    &ops,
+                    ds,
+                    restore,
+                    &[],
+                )
+            } else {
+                let offset = u64::from(dst.offset);
+                let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
+                let tiled = if needs_bands || c.force_tile_rows {
+                    device.try_render_tiled(
+                        target,
+                        offset,
+                        load,
+                        &ops,
+                        ds,
+                        restore,
+                        &[],
+                        c.force_tile_rows,
+                    )
+                } else {
+                    Ok(None)
+                };
+                let candidate = match tiled {
+                    Ok(None) if needs_bands || c.force_tile_rows => return Err(INVALID_OPERATION),
+                    Ok(None)
+                        if c.packed_triangles
+                            && !restore
+                            && !dst.bgra()
+                            && let Some(runs) =
+                                i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
+                    {
+                        device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+                    }
+                    other => other,
+                };
+                // Only a preflight decline may replay through the per-triangle
+                // path. A submit error could already have written the attachment.
+                match candidate {
+                    Ok(Some(fence)) => Ok(fence),
+                    Ok(None) => {
+                        device.render_pass_streamed(target, offset, load, &ops, ds, restore, &[])
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            other => other,
-        };
-        // Only a preflight decline may replay through the per-triangle
-        // path. A submit error could already have written the attachment.
-        match candidate {
-            Ok(Some(fence)) => Ok(fence),
-            Ok(None) => device.render_pass_streamed(target, offset, load, &ops, ds, restore, &[]),
-            Err(e) => Err(e),
         }
     };
-    drop(ops);
-    drop(mrt);
     drop(expanded);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.

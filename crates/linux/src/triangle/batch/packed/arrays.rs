@@ -1,0 +1,224 @@
+//! Compact immutable attribute arrays. Only a list head needs a fully
+//! assembled raster state. Ordinary row-based clients share the same
+//! admission checks, layout, resource proof and command encoder.
+use super::*;
+use crate::SampledImage;
+
+/// One original draw after index assembly and divisor resolution. Attribute
+/// slices follow primitive order. The common state contains no vertex data.
+pub struct TriangleArrays<'a> {
+    pub program: &'a Program,
+    pub uniforms: &'a [f32],
+    pub texture: Option<&'a SampledImage>,
+    pub state: RasterState,
+    pub per_instance: usize,
+    pub points: &'a [[[f32; 2]; 3]],
+    pub z: Option<&'a [[f32; 3]]>,
+    pub uv: Option<&'a [[[f32; 2]; 3]]>,
+    pub colors: Option<&'a [[[f32; 4]; 3]]>,
+    pub extra: Option<&'a [[[[f32; 4]; 3]; 3]]>,
+}
+
+impl<'a> TriangleArrays<'a> {
+    fn valid_shape(&self) -> bool {
+        let n = self.points.len();
+        (2..=MAX_MESH_PASS_TRIANGLES).contains(&n)
+            && self.per_instance != 0
+            && n.is_multiple_of(self.per_instance)
+            && (self.extra.is_some() || self.per_instance == n)
+            && self.state == fixed(self.state)
+            && self.z.is_none_or(|z| z.len() == n)
+            && self.uv.is_none_or(|uv| uv.len() == n)
+            && self.colors.is_none_or(|c| c.len() == n)
+            && self.extra.is_none_or(|e| e.len() == n)
+    }
+
+    fn head(&self, at: usize, size: [u32; 2], stride: u32) -> RasterDraw<'a> {
+        RasterDraw {
+            draw: BatchDraw {
+                program: self.program,
+                uniforms: self.uniforms,
+                triangle: Triangle {
+                    size,
+                    stride,
+                    points: self.points[at],
+                    color: [0; 4],
+                    clear: [0; 4],
+                },
+            },
+            state: RasterState {
+                position_z: self.z.map(|rows| rows[at]),
+                uv: self.uv.map(|rows| rows[at]),
+                colors: self.colors.map(|rows| rows[at]),
+                ..self.state
+            },
+            texture: self.texture,
+            extra: self.extra.map(|e| &e[at]),
+            occlusion: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Group<'s, 'a> {
+    Rows(&'s [RenderOp<'a>]),
+    Arrays(&'s TriangleArrays<'a>),
+}
+impl<'a> Group<'_, 'a> {
+    pub(super) fn head(self, index: usize, size: [u32; 2], stride: u32) -> Option<RasterDraw<'a>> {
+        match self {
+            Self::Rows(rows) => match rows.get(index)? {
+                RenderOp::Draw(d) => Some(*d),
+                _ => None,
+            },
+            Self::Arrays(a) => Some(a.head(index, size, stride)),
+        }
+    }
+
+    pub(super) fn check(
+        self,
+        first: &RasterDraw<'_>,
+        size: [u32; 2],
+        stride: u32,
+        inputs: Inputs,
+    ) -> io::Result<bool> {
+        let validate = |item: &RasterDraw<'_>| -> io::Result<bool> {
+            let t = item.draw.triangle;
+            if t.size != size
+                || t.stride != stride
+                || item.draw.uniforms.len() != item.draw.program.uniform_words()
+                || t.points.iter().flatten().any(|x| !x.is_finite())
+            {
+                return Err(invalid("invalid packed vertex or draw bindings"));
+            }
+            vertex_bindings(item.draw.program, &item.state)?;
+            item.validate_extra()?;
+            Ok(!item
+                .extra
+                .is_some_and(|attrs| attrs[0].iter().any(|normal| normal[3] != 1.)))
+        };
+        let Self::Rows(rows) = self else {
+            // Lengths and shared state have been checked. The list writer
+            // checks every component for finiteness, including the last row.
+            if let Self::Arrays(array) = self
+                && array
+                    .extra
+                    .is_some_and(|attrs| attrs.iter().any(|a| a[0].iter().any(|v| v[3] != 1.)))
+            {
+                return Ok(false);
+            }
+            return validate(first);
+        };
+        let per = if inputs == Inputs::Four {
+            rows.iter()
+                .position(|op| matches!(op,RenderOp::Draw(d) if d.state.instance_id!=0))
+                .unwrap_or(rows.len())
+        } else {
+            rows.len()
+        };
+        if per == 0 || !rows.len().is_multiple_of(per) {
+            return Ok(false);
+        }
+        for (index, op) in rows.iter().enumerate() {
+            let RenderOp::Draw(item) = op else {
+                return Ok(false);
+            };
+            if !matches(first, item, index, per) || !validate(item)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn write(
+        self,
+        index: usize,
+        layout: Layout,
+        dst: &mut [u8],
+        slot: usize,
+    ) -> io::Result<()> {
+        let (points, z, uv, colors, extra) = match self {
+            Self::Rows(rows) => {
+                let RenderOp::Draw(item) = &rows[index] else {
+                    return Err(invalid("missing packed vertices"));
+                };
+                (
+                    item.draw.triangle.points,
+                    item.state.position_z,
+                    item.state.uv,
+                    item.state.colors,
+                    item.extra,
+                )
+            }
+            Self::Arrays(a) => (
+                a.points[index],
+                a.z.map(|v| v[index]),
+                a.uv.map(|v| v[index]),
+                a.colors.map(|v| v[index]),
+                a.extra.map(|v| &v[index]),
+            ),
+        };
+        let position = |j: usize| [points[j][0], points[j][1], z.map_or(0., |v| v[j]), 1.];
+        if let Some(attrs) = extra {
+            let rows =
+                std::array::from_fn(|j| [position(j), attrs[0][j], attrs[1][j], attrs[2][j]]);
+            layout.write_four_triangle(dst, slot, rows)
+        } else {
+            let vertices = std::array::from_fn(|j| Vertex {
+                position: position(j),
+                uv: uv.map_or([0.; 2], |v| v[j]),
+                color: colors.map_or([1.; 4], |v| v[j]),
+            });
+            layout.write_triangle(dst, slot, vertices)
+        }
+        .map_err(io::Error::other)
+    }
+}
+
+/// A fully checked, immutable pass. No ioctl has been issued yet.
+pub struct PreparedLists<'a> {
+    pub(super) draws: Vec<RasterDraw<'a>>,
+    pub(super) lists: Lists,
+    pub(super) size: [u32; 2],
+    pub(super) stride: u32,
+    pub(super) depth: bool,
+}
+
+impl<'a> PreparedLists<'a> {
+    /// Prepare a cleared, single-sample RGBA8 pass. Only an admission
+    /// decline returns None. A malformed array never submits a prefix.
+    pub fn prepare(
+        size: [u32; 2],
+        stride: u32,
+        clear: [u8; 4],
+        arrays: &[TriangleArrays<'a>],
+        depth: bool,
+    ) -> io::Result<Option<Self>> {
+        if arrays.is_empty() || arrays.len() > MAX_PACKED_DRAWS {
+            return Ok(None);
+        }
+        let mut groups = Vec::new();
+        groups
+            .try_reserve_exact(arrays.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        let mut counts = [0; MAX_PACKED_DRAWS];
+        for (a, n) in arrays.iter().zip(&mut counts) {
+            if !a.valid_shape() {
+                return Err(invalid("inconsistent packed attribute arrays"));
+            }
+            *n = a.points.len();
+            groups.push(Group::Arrays(a));
+        }
+        Ok(
+            pack(size, stride, clear, &groups, &counts[..arrays.len()], depth)?.map(
+                |(draws, lists)| Self {
+                    draws,
+                    lists,
+                    size,
+                    stride,
+                    depth,
+                },
+            ),
+        )
+    }
+}
