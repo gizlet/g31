@@ -298,6 +298,101 @@ directories. The default paths are `/data/device/runtime/1` and
 A missing file and an absent reviewed checksum are separate blockers. The
 preflight cannot create checksums for the plan or substitute host test data.
 
+## Command recording on the host
+
+Run `cargo xtask bench --profile host --plan profiles/bench.toml` from the
+workspace root. The `commands.matrix` section covers 1, 64 and 1,024 draws
+per frame with 0%, 25% and 100% scissor changes. A complete cycle spans
+multiple frames in the one-draw case. Each draw count uses a common calibrated
+batch size for all three rates. The runner rotates the first rate and keeps
+36 samples per group. It records wall time and thread CPU time for recording,
+sealing and resolving snapshots, expansion, v7 encoding and the final checks
+on both job chains. Each encoded triangle must retain its selected pixel.
+
+For allocation counts, run a separate instrumented build.
+
+```console
+cargo run --release --offline --locked -p xtask --features bench-alloc -- bench --profile host --plan profiles/bench.toml
+```
+
+This mode measures allocations in an additional replay. Keep its timings
+separate from the normal release build. The report preserves raw samples,
+empty-loop times and copy counts with their scope. Submission, GPU work and
+presentation require real hardware. The host runner opens no render node.
+
+## Hardware performance evidence
+
+The coordinator and the verifier both recompute performance from raw capture
+files. A collector's summary, offline analysis report or asserted pass cannot
+replace the trace. The [policy pin](bench.toml) remains unset until the
+actual scenarios, budgets and comparison builds have been reviewed.
+
+### Freezing the experiment
+
+Prepare one UTF-8 JSON file named `benchmark_policy` in the configured
+asset directory. Pin its exact bytes as `policy_sha256` in `bench.toml`
+before collecting results. Use schema 1 with a `scenes` array. Include at
+least one scenario per board for each of `CPU-COMMAND`, `GPU-MEMORY` and
+`END-TO-END`. List every workload needed for that case. All listed scenes
+must pass individually. The [typed definitions](../tools/xtask/src/stats/qualification.rs)
+and [end-to-end test](../tools/xtask/src/verdict/index/tests/dispatch/benchmark.rs)
+describe the format. The test uses synthetic inputs and deliberately
+artificial thresholds.
+
+| Scene field | Meaning |
+| --- | --- |
+| `id`, `case`, `feature` | A unique local ID, a required case and the one intervention under test. Use 1–128 ASCII letters, digits, hyphens or underscores for the ID. The name `policy` is reserved. |
+| `conditions_sha256` | Digest of the reviewed deployment conditions, computed in the same order as the stage receipt. |
+| `group` | The complete analysis group from [stats.rs](../tools/xtask/src/stats.rs), including the board revision, kernel, common runtime, tools, queue, cache, workload, display and power settings. |
+| `output` | Exact `resolution` as width and height, `format`, `samples` and `quality`. |
+| `timeline` | Ordered contiguous windows of `[start_ns, end_ns, units]`. Every replay must perform the prescribed work at these input positions. |
+| `unit`, `primary_limit` | Use `ns_per_unit` for a maximum or `units_per_second` for a minimum. The limit applies to each candidate replay and the unit must agree with `plan.throughput`. |
+| `plan` | The frozen analysis plan. Include the seed, confidence, resampling counts, noise and effect limits, block lengths and all frame, latency, memory and queue guards. |
+| `baseline` | Set `kind` explicitly to `first` for an initial configuration. Set it to `history` with the approved `driver_sha256` and `image_sha256` once a baseline exists. Missing history cannot implicitly select an initial run. |
+
+Use the SHA-256 of the full graphics manifest for `driver_sha256`. Keep
+that digest and the complete image digest out of the group key. The
+candidate image must match the device probe. The feature comparison uses
+one build and image with the feature disabled in A and enabled in B.
+The historical comparison keeps the feature enabled and uses the pinned
+reference driver and image in A.
+
+### Collecting and replaying a case
+
+A benchmark capture carries a `performance` object with `policy_sha256`,
+`conditions_sha256` and `trials`. Each entry in `trials` has its scene
+`id` and a `sha256` of the original trial file. Place `policy.json`, a
+byte-for-byte copy of the policy, and every `<id>.json` trial under
+`bench/<case>/` next to `capture.json`. Only regular pinned files up to
+128 MiB each are accepted. A checkpoint preserves these under
+`raw/<board>/bench/<case>/` so a retry can be assessed after the original
+adapter directory is gone.
+
+A trial carries schema 1, `board`, `case`, `probe_sha256`, `id`,
+`output`, `warmup_frames`, `optimization` and, when required, `history`.
+Each comparison contains the complete analysis input described below.
+Also provide `controls.optimization` and, for a pinned historical comparison,
+`controls.history`. Each has its exact `reference` arm and two arrays named
+`experiment` and `confirmation`. Each entry holds a unique `id` and `arms`,
+a pair of window arrays for two independent reference replays. The
+verifier recalculates each A/A metric and checks its order and exposure.
+An A/A interval cannot overlap another measurement.
+Map each independent A/A and A/B round ID to its two warmup counts. Require at least
+120 warmup frames, 1,800 distinct completed frames and 30 seconds between
+the first and last actual flip in each arm. Repeated displays contribute
+to the stall and repeat guards. The actual timestamps must confirm the
+declared AB or BA order and the separate confirmation. Compare timestamps
+within each comparison's clock domain. Check the measured cadence against
+the unwrapped KMS sequence.
+
+Include at least two ordered presentation checkpoints per comparison in
+the capture's `frames`. Match each to the final candidate frame of its
+window by frame ID, input time, flip time and readback SHA-256. A checkpoint
+must have a distinct submission ID within its comparison. Keep measured
+failures even if the collector reported success. Unmatched conditions,
+missing scenarios or inconclusive intervals require another run. The
+verdict exposes per-scene analyses under `benchmarks`.
+
 ## Offline measurements
 
 Join `CLOCK-23` to `CPU-COMMAND`, `GPU-MEMORY` and `END-TO-END` in the

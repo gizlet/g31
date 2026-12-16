@@ -19,6 +19,7 @@ struct Evidence<'a> {
     qpa: BTreeMap<String, CaseId>,
     reused: BTreeSet<CaseId>,
     deployments: BTreeMap<CaseId, recovery::Deployment>,
+    benchmarks: Vec<Value>,
 }
 
 impl Evidence<'_> {
@@ -98,6 +99,28 @@ impl Evidence<'_> {
         if outcome == Outcome::Fail {
             return Ok(Some(Observation::Fail));
         }
+        if mode == "benchmark" {
+            let result = performance::evaluate(
+                &capture,
+                &probe.data,
+                self.candidate,
+                self.matrix,
+                |leaf| {
+                    let name = format!("raw/{}/bench/{}/{}", key.0, key.1, leaf);
+                    ensure!(
+                        self.files.insert(name.clone()),
+                        "duplicate benchmark file {name}"
+                    );
+                    performance::read_bounded(&regular(self.root, &name)?)
+                },
+                &mut self.benchmarks,
+            )?;
+            match result {
+                Outcome::Fail => return Ok(Some(Observation::Fail)),
+                Outcome::Incomplete => return Ok(None),
+                Outcome::Pass => (),
+            }
+        }
         let (recovery, deployment) = recovery::check(
             &record.case,
             capture.recovery.as_ref(),
@@ -156,6 +179,7 @@ impl Report {
             qpa: BTreeMap::new(),
             reused: BTreeSet::new(),
             deployments: BTreeMap::new(),
+            benchmarks: Vec::new(),
         };
         let mut boards = BTreeMap::<_, Vec<_>>::new();
         for r in index.probes {
@@ -207,6 +231,7 @@ impl Report {
                 Err(e) => self.incomplete.push(format!("{name}: {e:#}")),
             }
         }
+        self.benchmarks = input.benchmarks;
         let mut first = BTreeMap::new();
         let mut ambiguous = BTreeSet::new();
         for ((board, _), pair) in &input.deployments {

@@ -245,7 +245,12 @@ impl Journal {
         ensure!(previous.is_none() || self.retry(task), "duplicate attempt");
         let raw = self.evidence.join("raw").join(&task.board);
         let replacement = previous.is_some();
-        let cts_root = raw.join("cts").join(&task.case);
+        let suite = if task.mode == "benchmark" {
+            "bench"
+        } else {
+            "cts"
+        };
+        let case_root = raw.join(suite).join(&task.case);
         let mut incoming = None;
         // Only copy pinned test lists and QPA logs, never unrelated files.
         if task.case.starts_with("CTS-")
@@ -278,9 +283,39 @@ impl Journal {
                 }
             }
         }
-        if replacement && cts_root.exists() {
+        // A direct failure needs no measurements. A statistically derived
+        // failure, including one in a partially collected capture, does.
+        if task.mode == "benchmark"
+            && !capture.explicit_failure()
+            && let Some(value) = &capture.performance
+        {
+            let files = performance::files(value)?;
+            folder(&raw, "bench")?;
+            let dir = unique(
+                self.evidence.parent().unwrap(),
+                &format!("bench-{}", stamp()?),
+            )?;
+            for (leaf, digest) in files {
+                let data = protocol::bench_file(origin, &task.case, &leaf)?;
+                ensure!(
+                    build::digest(&data) == digest,
+                    "changed benchmark input {leaf}"
+                );
+                let dst = dir.join(&leaf);
+                write(&dst, &data)?;
+                ensure!(
+                    stream_digest(&dst)? == digest,
+                    "changed benchmark copy {leaf}"
+                );
+            }
+            File::open(&dir)?.sync_all()?;
+            incoming = Some(dir);
+        }
+        // Do not touch any previous failed attempt until every replacement
+        // artifact has been copied and independently rehashed.
+        if replacement && case_root.exists() {
             fs::rename(
-                &cts_root,
+                &case_root,
                 self.evidence
                     .parent()
                     .unwrap()
@@ -288,7 +323,7 @@ impl Journal {
             )?;
         }
         if let Some(new) = incoming {
-            fs::rename(new, &cts_root)?;
+            fs::rename(new, &case_root)?;
         }
         let dst = raw.join(format!("{}.json", task.case));
         if let Some(at) = previous {

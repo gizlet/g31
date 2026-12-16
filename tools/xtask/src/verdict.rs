@@ -13,6 +13,7 @@ use std::{
 
 pub(crate) mod dispatch;
 mod index;
+mod performance;
 mod plan;
 mod recovery;
 mod strict;
@@ -53,6 +54,7 @@ struct Game {
 struct Bench {
     schema: u32,
     minimum_pairs: usize,
+    sampling: crate::stats::qualification::Sampling,
     policy_sha256: String,
 }
 #[derive(Deserialize)]
@@ -95,7 +97,11 @@ impl Matrix {
             "wrong P0 identity"
         );
         ensure!(
-            bench.schema == 1 && bench.minimum_pairs >= 7,
+            bench.schema == 1
+                && bench.minimum_pairs >= 7
+                && bench.sampling.warmup_frames >= 120
+                && bench.sampling.minimum_frames >= 1800
+                && bench.sampling.minimum_duration_ns >= 30_000_000_000,
             "invalid benchmark plan"
         );
         ensure!(
@@ -200,6 +206,26 @@ impl Matrix {
             missing,
         })
     }
+}
+
+/// Check the same immutable policy that will later be collected with the traces.
+pub(crate) fn verify_benchmark_policy(path: &Path, profile: &str) -> Result<()> {
+    let matrix = Matrix::load()?;
+    ensure!(
+        !path.is_symlink() && path.is_file(),
+        "benchmark policy is not a regular file"
+    );
+    let raw = performance::read_bounded(path)?;
+    let policy = performance::policy(&raw, &matrix)?;
+    for ((board, case), mode) in &matrix.tasks {
+        if mode == "benchmark" && (profile == "all" || profile == board) {
+            ensure!(
+                policy.cases(board, case).next().is_some(),
+                "missing benchmark policy for {board}/{case}"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn verify_plan() -> Result<()> {
@@ -446,7 +472,7 @@ struct Capture {
     frames: Vec<Frame>,
     game: Option<World>,
     cts: Option<Cts>,
-    performance: Option<Performance>,
+    performance: Option<Value>,
 }
 
 /// One concrete device limit or capability, its boundary inputs and the
@@ -555,16 +581,20 @@ struct Cts {
     unsupported: u64,
     crash: u64,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Performance {
-    policy_sha256: String,
-    aa: Vec<[f64; 2]>,
-    ab: Vec<[f64; 2]>,
-    confirmation: Vec<[f64; 2]>,
-}
-
 impl Capture {
+    fn explicit_failure(&self) -> bool {
+        if self.result == Outcome::Fail {
+            return true;
+        }
+        let mut names = BTreeMap::new();
+        for check in &self.checks {
+            *names.entry(&check.name).or_insert(0usize) += 1;
+        }
+        self.checks
+            .iter()
+            .any(|c| c.valid() && names[&c.name] == 1 && c.expected != c.observed)
+    }
+
     fn check(
         &self,
         record: &Record,
@@ -586,21 +616,10 @@ impl Capture {
                 && self.result == record.result,
             "record does not match raw data"
         );
-        let mut names = BTreeSet::new();
-        let mut duplicates = BTreeSet::new();
-        for check in &self.checks {
-            if !names.insert(&check.name) {
-                duplicates.insert(&check.name);
-            }
-        }
         // Only a matching collector, device, mode and candidate can
         // establish failure. An interrupted run can already have failed
         // an assertion before its remaining observations were collected.
-        if self.result == Outcome::Fail
-            || self
-                .checks
-                .iter()
-                .any(|c| c.valid() && !duplicates.contains(&c.name) && c.expected != c.observed)
+        if self.explicit_failure()
             || self.case.starts_with("CTS-")
                 && self.cts.as_ref().is_some_and(|cts| {
                     hash(&cts.suite_sha256)
@@ -613,8 +632,11 @@ impl Capture {
         if self.result == Outcome::Incomplete {
             return Ok(Outcome::Incomplete);
         }
+        let names: BTreeSet<_> = self.checks.iter().map(|c| &c.name).collect();
         ensure!(
-            !names.is_empty() && duplicates.is_empty() && self.checks.iter().all(Check::valid),
+            !names.is_empty()
+                && names.len() == self.checks.len()
+                && self.checks.iter().all(Check::valid),
             "missing, malformed or duplicate assertions"
         );
         let rows: Vec<Boundary> = self
@@ -642,7 +664,7 @@ impl Capture {
             ensure!(
                 frame.frame_id > 0
                     && frame.submit_id > 0
-                    && submissions.insert(frame.submit_id)
+                    && (self.mode == "benchmark" || submissions.insert(frame.submit_id))
                     && frame.input_ns > 0
                     && frame.input_ns < frame.flip_ns
                     && hash(&frame.readback_sha256),
@@ -650,9 +672,11 @@ impl Capture {
             );
         }
         ensure!(
-            self.frames
-                .windows(2)
-                .all(|w| w[0].frame_id < w[1].frame_id && w[0].flip_ns < w[1].flip_ns),
+            self.mode == "benchmark"
+                || self
+                    .frames
+                    .windows(2)
+                    .all(|w| w[0].frame_id < w[1].frame_id && w[0].flip_ns < w[1].flip_ns),
             "out-of-order frame evidence"
         );
         ensure!(
@@ -701,19 +725,6 @@ impl Capture {
                 "required CTS cases missing"
             );
         }
-        if let Some(perf) = &self.performance {
-            ensure!(
-                hash(&perf.policy_sha256) && perf.policy_sha256 == matrix.bench.policy_sha256,
-                "unknown benchmark policy"
-            );
-            for pairs in [&perf.aa, &perf.ab, &perf.confirmation] {
-                ensure!(
-                    pairs.len() >= matrix.bench.minimum_pairs
-                        && pairs.iter().flatten().all(|x| x.is_finite() && *x > 0.0),
-                    "insufficient paired runs"
-                );
-            }
-        }
         Ok(Outcome::Pass)
     }
 }
@@ -731,6 +742,7 @@ enum Observation {
 #[derive(Default)]
 struct Report {
     observations: BTreeMap<CaseId, Observation>,
+    benchmarks: Vec<Value>,
     failures: Vec<String>,
     incomplete: Vec<String>,
 }
@@ -775,7 +787,7 @@ impl Report {
                 "manifest_sha256":candidate.map(|c| &c.digest), "plan_sha256":matrix.digest,
                 "requirements_sha256":build::digest(REQUIREMENTS.as_bytes()),
                 "required":matrix.tasks.len(),"passed":passed,
-                "pending":pending,"verified":verified,
+                "pending":pending,"verified":verified,"benchmarks":self.benchmarks,
                 "cases":cases,
                 "failures":self.failures,"incomplete":self.incomplete
             }),

@@ -236,6 +236,7 @@ fn a_reused_qpa_invalidates_every_owner_including_the_first() {
         qpa: BTreeMap::new(),
         reused: BTreeSet::new(),
         deployments: BTreeMap::new(),
+        benchmarks: Vec::new(),
     };
     let keys = ["r36s", "r36max2", "h700"].map(|b| (b.to_string(), "CTS-VK13".to_string()));
     let hash = build::digest(b"reused");

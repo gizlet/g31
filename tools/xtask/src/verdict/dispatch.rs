@@ -450,3 +450,6 @@ pub(crate) fn probe() -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::roundtrip::roundtrip;

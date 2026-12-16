@@ -109,6 +109,20 @@ fn output(dir: &Path, name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Collector and checkpoint paths have the same layout. Keep each trial
+/// inside its case and cap individual reads on both execution and resume.
+pub(super) fn bench_file(dir: &Path, case: &str, leaf: &str) -> Result<Vec<u8>> {
+    ensure!(
+        leaf.strip_suffix(".json").is_some_and(|id| !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))),
+        "invalid benchmark filename"
+    );
+    let path = regular(dir, &format!("bench/{case}/{leaf}"))?;
+    performance::read_bounded(&path)
+}
+
 pub(super) struct Round<'a> {
     pub(super) manifest: &'a Path,
     pub(super) adapter: &'a dyn Adapter,
@@ -184,7 +198,32 @@ impl Round<'_> {
             result: capture.result,
             sha256: digest,
         };
-        let outcome = capture.check(&record, probe, self.candidate, self.matrix)?;
+        let mut outcome = capture.check(&record, probe, self.candidate, self.matrix)?;
+        if outcome != Outcome::Fail && task.mode == "benchmark" {
+            ensure!(
+                build::digest(&live.probe) == probe,
+                "unrelated benchmark probe"
+            );
+            ensure!(
+                capture
+                    .performance
+                    .as_ref()
+                    .and_then(|v| v["conditions_sha256"].as_str())
+                    == Some(live.conditions.as_str()),
+                "benchmark conditions differ from staged board"
+            );
+            let observed: Probe = strict::decode(&live.probe)?;
+            ensure!(observed.board == task.board, "foreign benchmark probe");
+            let measured =
+                performance::check(&capture, &observed, self.candidate, self.matrix, |leaf| {
+                    bench_file(dir, &task.case, leaf)
+                })?;
+            // An actual budget violation survives an interrupted trial set.
+            // Conversely, valid measurements cannot complete a partial capture.
+            if measured != Outcome::Pass {
+                outcome = measured;
+            }
+        }
         // A measured failure survives an interrupted follow-up observation.
         // A successful capture cannot erase an execution or transport error.
         ensure!(

@@ -342,3 +342,7 @@ fn changed_source_or_snapshot_invalidates_even_in_flight_passes() {
         assert_eq!(t.execute(Scope::Test).attempted, 6);
     }
 }
+
+mod benchmark;
+
+pub(super) mod roundtrip;

@@ -282,11 +282,15 @@ fn inspect_host(host: Host<'_>, profile: &str) -> Result<Value> {
         .iter()
         .map(|(k, v)| asset(host.assets, k, v))
         .collect::<Vec<_>>();
-    assets.push(asset(
-        host.assets,
-        "benchmark_policy",
-        &budget.policy_sha256,
-    ));
+    let mut reviewed = asset(host.assets, "benchmark_policy", &budget.policy_sha256);
+    if reviewed["verified"] == true
+        && let Err(e) =
+            crate::verdict::verify_benchmark_policy(&host.assets.join("benchmark_policy"), profile)
+    {
+        reviewed["verified"] = json!(false);
+        reviewed["blockers"] = json!([format!("invalid reviewed benchmark policy: {e:#}")]);
+    }
+    assets.push(reviewed);
     let (model, compatible) = device_tree(root);
     let kernel = text(&root.join("proc/sys/kernel/osrelease"));
     let nodes = render_nodes(root);

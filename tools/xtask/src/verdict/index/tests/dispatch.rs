@@ -234,7 +234,7 @@ fn an_absent_package_is_not_a_candidate() {
 }
 
 #[test]
-fn bench_checks_policy_and_all_three_measurements_before_reuse() {
+fn summary_pairs_cannot_qualify_or_hide_a_measured_failure() {
     let mut f = Fixture::new("bench-resume");
     let digest = build::digest(b"benchmark policy fixture");
     f.matrix.bench.policy_sha256 = digest.clone();
@@ -263,11 +263,24 @@ fn bench_checks_policy_and_all_three_measurements_before_reuse() {
         f.assess(std::slice::from_ref(&f.probe), &[f.row(capture)]);
         f.preview(Scope::Bench, &[("r36s", &bytes)])
     };
-    let good = preview(&item);
-    assert!(matches!(
-        select(&good, "CPU-COMMAND").action,
-        Action::Reuse { .. }
-    ));
+    for ab in [[0.5, 0.5], [1., 1000.]] {
+        item["performance"]["ab"] = json!(vec![ab; 7]);
+        assert_eq!(
+            select(&preview(&item), "CPU-COMMAND").action,
+            Action::Run {
+                reason: Reason::Incomplete
+            }
+        );
+    }
+    let mut failed = item.clone();
+    failed["checks"][0]["observed"] = json!(0);
+    failed["performance"] = json!({"malformed":"independent failure"});
+    assert_eq!(
+        select(&preview(&failed), "CPU-COMMAND").action,
+        Action::Run {
+            reason: Reason::Failed
+        }
+    );
     for k in ["aa", "ab", "confirmation", "policy_sha256"] {
         let mut wrong = item.clone();
         if k == "policy_sha256" {
@@ -478,3 +491,5 @@ fn unverified_or_mismatched_failures_never_decide_another_case() {
             .any(|s| s.contains("r36s/BUF-01: previous failure"))
     );
 }
+
+mod benchmark;

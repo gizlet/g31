@@ -3,3 +3,11 @@ minimum_pairs = 7
 # Freeze per-scene budgets, benchmark inputs and analysis policy before running.
 # An empty value cannot be filled by a candidate's evidence.
 policy_sha256 = ""
+
+# Minimum steady-state exposure for each arm of each P0 replay.
+# The pinned JSON policy supplies per-scene inputs, absolute limits,
+# sampling plans and the explicit first or historical baseline selection.
+[sampling]
+warmup_frames = 120
+minimum_frames = 1800
+minimum_duration_ns = 30000000000
