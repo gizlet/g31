@@ -180,14 +180,13 @@ impl<C> Jobs<C> {
             return Err(Error::InvalidTarget);
         }
         self.bind_streams(gpu, streams, CLIP_BUFFERS)?;
-        // Discards affect coverage. Force late Z/S writes so clipped
-        // samples cannot update depth, stencil or occlusion state.
-        word(
-            &mut self.geometry,
-            FS + 16,
-            (2 << 8) | (2 << 12) | (1 << 16) | (3 << 21) | (3 << 23),
-        );
+        self.apply_discard();
         Ok(())
+    }
+
+    /// A fragment discard changes coverage even without a varying table.
+    pub fn apply_discard(&mut self) {
+        crate::raster::late_fragment(&mut self.geometry, true);
     }
 
     fn bind_streams(&mut self, gpu: u64, streams: usize, table: usize) -> Result<(), Error> {
@@ -410,7 +409,7 @@ impl Triangle {
         word(b, VS + 16, 2 << 12);
         word(b, VS + 48, (3 << 13) | (2 << 15)); // vertex/instance ID and two uniform pairs
         double(b, FS, a.code + isa::FRAGMENT_ENTRY as u64);
-        word(b, FS + 16, (2 << 8) | (2 << 12)); // fixed depth source and split register file
+        word(b, FS + 16, crate::raster::FIXED_FRAGMENT);
         let msaa = u32::from(mode.samples() == Samples::Four) << 16;
         word(
             b,

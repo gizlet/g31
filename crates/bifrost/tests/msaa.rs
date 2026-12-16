@@ -401,3 +401,69 @@ fn mixed_patterns_or_stale_private_contexts_reject_the_entire_chain() {
         Err(Error::InvalidSamples)
     );
 }
+
+#[test]
+fn fragment_coverage_is_independent_of_varyings_and_fixed_function_alpha() {
+    for mode in [
+        SampleMode::Single,
+        SampleMode::Resolve4,
+        SampleMode::Layered4,
+    ] {
+        for multisample in [true, false] {
+            for alpha_to_coverage in [true, false] {
+                let state = RasterState {
+                    multisample,
+                    alpha_to_coverage,
+                    ..Default::default()
+                };
+                let alpha = alpha_to_coverage && multisample && mode != SampleMode::Single;
+                for discard in [true, false] {
+                    let mut jobs = DRAW.encode_with_samples(A, 0x809, mode).unwrap();
+                    if discard {
+                        jobs.apply_discard();
+                    }
+                    state.apply(&mut jobs.geometry, DRAW.size, false).unwrap();
+                    let expected = match (discard, alpha) {
+                        (true, _) => 0x01e1_2200,
+                        (false, true) => 0x01e0_2200,
+                        (false, false) => 0x2200,
+                    };
+                    assert_eq!(wd(&jobs.geometry, 528), expected);
+                    assert_eq!(wd(&jobs.geometry, 548) >> 17 & 3, u32::from(alpha));
+                    state
+                        .validate_fragment_properties(&jobs.geometry, mode, discard, false)
+                        .unwrap();
+                    assert!(
+                        state
+                            .validate_fragment_properties(&jobs.geometry, mode, !discard, false)
+                            .is_err()
+                    );
+                    assert!(
+                        state
+                            .validate_fragment_properties(&jobs.geometry, mode, false, true)
+                            .is_err()
+                    );
+                }
+                let mut jobs = DRAW.encode_with_samples(A, 0x809, mode).unwrap();
+                state.apply(&mut jobs.geometry, DRAW.size, false).unwrap();
+                jobs.apply_discard();
+                state
+                    .validate_fragment_properties(&jobs.geometry, mode, true, false)
+                    .unwrap();
+                RasterState::apply_depth_restore(&mut jobs.geometry);
+                assert_eq!(wd(&jobs.geometry, 528), 0x11e0_2300);
+                assert_eq!(
+                    state
+                        .validate_fragment_properties(&jobs.geometry, mode, false, true)
+                        .is_ok(),
+                    !alpha
+                );
+                assert!(
+                    state
+                        .validate_fragment_properties(&jobs.geometry, mode, true, true)
+                        .is_err()
+                );
+            }
+        }
+    }
+}

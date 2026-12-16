@@ -15,6 +15,25 @@ use crate::{
 // triangles require per-fragment near/far discard. Fix both depth ranges.
 pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);
 
+// v7 Renderer Properties. A2C alone is a fixed-function operation.
+// A shader DISCARD additionally requires Shader modifies coverage.
+pub(crate) const FIXED_FRAGMENT: u32 = (2 << 8) | (2 << 12);
+const COVERAGE: u32 = 1 << 16;
+const FORCE_LATE: u32 = (3 << 21) | (3 << 23);
+const RESTORE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE | (1 << 28);
+
+pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
+    let at = FS + 16;
+    let properties = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    // Disable forward kills and delay both pixel kill and Z/S updates.
+    // Either order of the shader and A2C setup preserves the shader flag.
+    word(
+        b,
+        at,
+        (properties & !(0x3f << 19)) | FORCE_LATE | u32::from(discard) << 16,
+    );
+}
+
 pub const MAX_POINT_SIZE: f32 = 4094.;
 pub const MAX_LINE_WIDTH: f32 = 4095.;
 
@@ -470,6 +489,31 @@ impl RasterState {
         }
         Ok(())
     }
+    /// Check the complete renderer word against immutable draw inputs.
+    /// Depth restore emits Z/S from the shader and cannot be an application
+    /// coverage-changing draw. Color restore uses ordinary fixed depth.
+    pub fn validate_fragment_properties(
+        &self,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        depth_restore: bool,
+    ) -> Result<(), Error> {
+        let (_, alpha) = self.coverage(mode != SampleMode::Single);
+        let expected = match (depth_restore, discard, alpha) {
+            (true, false, false) => RESTORE_FRAGMENT,
+            (true, _, _) => return Err(Error::InvalidJob),
+            (false, true, _) => FIXED_FRAGMENT | COVERAGE | FORCE_LATE,
+            (false, false, true) => FIXED_FRAGMENT | FORCE_LATE,
+            (false, false, false) => FIXED_FRAGMENT,
+        };
+        let expected = expected | (u32::from(self.point_origin_max_y()) << 27);
+        if b[FS + 16..FS + 20] != expected.to_le_bytes() {
+            return Err(Error::InvalidJob);
+        }
+        Ok(())
+    }
+
     /// Validate captured lanes before a streamed pass submits its first job.
     /// Z selects the independent RGBA32F fetch. The packed XYUV stream
     /// cannot also carry a homogeneous coordinate.
@@ -516,11 +560,7 @@ impl RasterState {
     pub fn apply_depth_restore(b: &mut [u8; GEOMETRY_BYTES]) {
         // Select depth and stencil emitted by the shader. Z/S updates
         // and pixel kill are both forced late, with no forward pixel kill.
-        word(
-            b,
-            528,
-            (3 << 8) | (2 << 12) | (3 << 21) | (3 << 23) | (1 << 28),
-        );
+        word(b, FS + 16, RESTORE_FRAGMENT);
     }
     /// Check fixed-function raster state without allocating geometry.
     /// Streamed submissions can check all draws before publishing a prefix.
@@ -657,8 +697,7 @@ impl RasterState {
         if alpha {
             // The shader's alpha determines final coverage. Defer both
             // kill and Z/S writes and disallow forward pixel kill.
-            let properties = u32::from_le_bytes(b[528..532].try_into().unwrap());
-            word(b, 528, (properties & !(0x3f << 19)) | (0xf << 21));
+            late_fragment(b, false);
         }
         self.patch_primitive(b, size, four && self.multisample)
     }

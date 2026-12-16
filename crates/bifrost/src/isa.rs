@@ -378,6 +378,16 @@ pub fn flat_shaders() -> [u8; GRAPHICS_CODE_BYTES] {
     b
 }
 
+/// Native FP32 comparisons supported by the v7 DISCARD instruction.
+/// Reverse greater-than and greater-or-equal operands in the frontend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardComparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+}
+
 /// Scalar graphics clauses. r8..11 hold the attribute or interpolated
 /// varying. r0..3 are the staging vector for both ST_CVT and BLEND.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +403,8 @@ pub enum GraphicsOp {
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
     InterpolateFlat(u8),
     DiscardNegative(u8),
+    /// Remove coverage without writing either source.
+    Discard(DiscardComparison, u8, u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
     /// r8 is the original signed index. Use an unsigned comparison to
@@ -515,7 +527,7 @@ impl GraphicsOp {
             }
         } else if !matches!(
             self,
-            StoreVarying | StoreVaryingN(_) | Blend | BlendTarget(_) | EmitDepthStencil
+            StoreVarying | StoreVaryingN(_) | Blend | BlendTarget(_) | AlphaTest | EmitDepthStencil
         ) {
             return Err(Error::InvalidJob);
         }
@@ -574,6 +586,33 @@ impl GraphicsOp {
                     (32 << 25) | (u128::from(8 + lane) << 20),
                     FMA_NOP,
                     0xc8ca0,
+                    header,
+                )
+            }
+            Discard(cmp, left, right) => {
+                if left >= 16 || right >= 16 {
+                    return Err(Error::InvalidRegister);
+                }
+                // The DISCARD tuple has no register write and no logical
+                // message. Port 0 is the lower register, even for GT.
+                let low = left.min(right);
+                let high = left.max(right);
+                let (mode, selectors) = if low == high {
+                    (32 << 25, 0)
+                } else {
+                    let mode = (8 << 31) | (u128::from(high) << 25);
+                    (mode, if low == left { 1 << 3 } else { 1 })
+                };
+                let compare = match cmp {
+                    DiscardComparison::Equal => 0,
+                    DiscardComparison::NotEqual => 1,
+                    DiscardComparison::Less => 2,
+                    DiscardComparison::LessEqual => 3,
+                };
+                clause(
+                    mode | (u128::from(low) << 20),
+                    FMA_NOP,
+                    0xc8c00 | compare << 6 | selectors,
                     header,
                 )
             }
@@ -701,7 +740,9 @@ impl GraphicsOp {
                 )
             }
             AlphaTest => {
-                if !restart && !matches!(next, Some(Blend | BlendTarget(_) | EmitDepthStencil)) {
+                if !restart
+                    && !matches!(next, None | Some(Blend | BlendTarget(_) | EmitDepthStencil))
+                {
                     return Err(Error::InvalidJob);
                 }
                 clause(

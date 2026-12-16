@@ -165,9 +165,15 @@ fn point_coordinate_orientation_and_flat_reads_survive_blend_restarts() {
                 point_coord_lower_left: lower,
                 ..Default::default()
             };
-            let mut b = linked(&code, 0, SampleMode::Single).geometry;
-            s.apply(&mut b, DRAW.size, false).unwrap();
-            assert_eq!((w(&b, 528) >> 27) & 1, u32::from(lower == flip));
+            let mut jobs = linked(&code, 0, SampleMode::Single);
+            s.apply(&mut jobs.geometry, DRAW.size, false).unwrap();
+            s.validate_fragment_properties(&jobs.geometry, SampleMode::Single, false, false)
+                .unwrap();
+            jobs.apply_discard();
+            let b = jobs.geometry;
+            s.validate_fragment_properties(&b, SampleMode::Single, true, false)
+                .unwrap();
+            assert_eq!(w(&b, 528), 0x01e1_2200 | (u32::from(lower == flip) << 27));
             assert_eq!(
                 w(&b, VS_PUSH + 8),
                 if flip {

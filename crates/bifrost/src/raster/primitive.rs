@@ -118,6 +118,11 @@ impl RasterState {
         Ok(())
     }
 
+    pub(super) fn point_origin_max_y(&self) -> bool {
+        // Max Y is the lower edge in a top-down presentation buffer.
+        self.primitive == Primitive::Points && (self.point_coord_lower_left ^ !self.flip_y)
+    }
+
     pub(super) fn patch_primitive(
         &self,
         b: &mut [u8; GEOMETRY_BYTES],
@@ -126,7 +131,6 @@ impl RasterState {
     ) -> Result<(), Error> {
         let n = self.primitive.vertices() as u32;
         let line = self.primitive == Primitive::Lines;
-        let point = self.primitive == Primitive::Points;
         let first = line || self.first_provoking;
         let array_size = self.programmable_point_size;
         let mut width = u64::from(self.primitive_size.to_bits());
@@ -202,9 +206,7 @@ impl RasterState {
             | ((u32::from(self.depth_bias.is_some()) * 3) << 28)
             | (u32::from(line && !msaa) << 30);
         word(b, 548, flags);
-        // Max Y is the lower edge in a top-down presentation buffer.
-        let origin = point && (self.point_coord_lower_left ^ !self.flip_y);
-        b[531] = (b[531] & !8) | (u8::from(origin) << 3);
+        b[531] = (b[531] & !8) | (u8::from(self.point_origin_max_y()) << 3);
         self.patch_window(b, size);
         Ok(())
     }
