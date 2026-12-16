@@ -4,6 +4,7 @@
 
 use crate::Error;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// A handle is scoped to one open DRM file and may be recycled after close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -150,6 +151,18 @@ impl AddressSpace {
             .resolve(address.offset, address.bytes)
     }
 
+    /// Retain the exact verified mapping set across deferred submission.
+    /// Each proof keeps an immutable owner, so no object or device-address
+    /// candidate can be inserted or removed after graph traversal. The
+    /// backend must still compare its actual buffer leases at submit time.
+    pub fn check_shared(self: &Arc<Self>, chain: &Chain) -> Result<CheckedChain<'static>, Error> {
+        let checked = self.check(chain)?;
+        Ok(CheckedChain {
+            space: Space::Shared(Arc::clone(self)),
+            ..checked
+        })
+    }
+
     /// Traverse all reachable descriptor addresses, rejecting stale patches.
     /// A checked chain borrows this address space until submitted so the BDA
     /// candidate set cannot change under the submission.
@@ -207,7 +220,7 @@ impl AddressSpace {
             objects.len()
         };
         let mut checked = CheckedChain {
-            space: self,
+            space: Space::Borrowed(self),
             jc,
             cycle_count: chain.cycle_count,
             handles: Vec::with_capacity(capacity),
@@ -505,11 +518,25 @@ impl Chain {
     }
 }
 
+#[derive(Debug)]
+enum Space<'a> {
+    Borrowed(&'a AddressSpace),
+    Shared(Arc<AddressSpace>),
+}
+impl Space<'_> {
+    fn get(&self) -> &AddressSpace {
+        match self {
+            Self::Borrowed(space) => space,
+            Self::Shared(space) => space,
+        }
+    }
+}
+
 /// Immutable and nonempty. Separate objects sharing a reservation stay in the
 /// list because their GPU mappings require separate kernel job references.
 #[derive(Debug)]
 pub struct CheckedChain<'a> {
-    space: &'a AddressSpace,
+    space: Space<'a>,
     jc: u64,
     cycle_count: bool,
     handles: Vec<u32>,
@@ -520,7 +547,7 @@ pub struct CheckedChain<'a> {
 
 impl CheckedChain<'_> {
     pub fn file(&self) -> u64 {
-        self.space.file
+        self.space.get().file
     }
     pub fn jc(&self) -> u64 {
         self.jc
@@ -560,6 +587,6 @@ impl CheckedChain<'_> {
     pub fn reservations(&self) -> impl Iterator<Item = u64> + '_ {
         self.handles
             .iter()
-            .map(|handle| self.space.objects[handle].reservation)
+            .map(|handle| self.space.get().objects[handle].reservation)
     }
 }

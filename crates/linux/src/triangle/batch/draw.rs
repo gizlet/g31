@@ -238,9 +238,8 @@ fn references(chain: &CheckedChain<'_>, pool: &[&Buffer]) -> io::Result<Vec<Buff
 // Own the already validated graph, native programs and all render leases.
 // No caller-owned binding, shader or command pointer crosses retirement.
 pub(super) struct Graphics {
-    space: AddressSpace,
-    first: Chain,
-    second: Chain,
+    first: CheckedChain<'static>,
+    second: CheckedChain<'static>,
     vt: Vec<Buffer>,
     fs: Vec<Buffer>,
     samples: SampleReads,
@@ -253,10 +252,14 @@ impl Graphics {
         samples: SampleReads,
         writer: Arc<RenderWrite>,
     ) -> io::Result<Self> {
-        let vt = references(&space.check(&first).map_err(io::Error::other)?, pool)?;
-        let fs = references(&space.check(&second).map_err(io::Error::other)?, pool)?;
+        // Traverse on the submitting thread, before arming the helper.
+        // Retain compact proofs and BO pins, never the large edge lists.
+        let space = Arc::new(space);
+        let first = space.check_shared(&first).map_err(io::Error::other)?;
+        let second = space.check_shared(&second).map_err(io::Error::other)?;
+        let vt = references(&first, pool)?;
+        let fs = references(&second, pool)?;
         Ok(Self {
-            space,
             first,
             second,
             vt,
@@ -272,15 +275,15 @@ impl Graphics {
         vertex: Reservation,
         fragment: Reservation,
     ) -> io::Result<Fence> {
-        let vt = self.space.check(&self.first).map_err(io::Error::other)?;
-        let fs = self.space.check(&self.second).map_err(io::Error::other)?;
+        // submit_reserved rechecks handles, generations, VAs and sizes
+        // against the allocations still pinned by these two stages.
         crate::submit::resume_graphics(
             ready,
             self.writer,
             self.samples,
             |dep, usage| {
                 d.submit_reserved(
-                    &vt,
+                    &self.first,
                     &self.vt.iter().collect::<Vec<_>>(),
                     &[dep],
                     Stage::VertexTiler,
@@ -290,7 +293,7 @@ impl Graphics {
             },
             |dep, usage| {
                 d.submit_reserved(
-                    &fs,
+                    &self.second,
                     &self.fs.iter().collect::<Vec<_>>(),
                     &[dep],
                     Stage::Fragment,

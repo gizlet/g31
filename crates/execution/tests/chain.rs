@@ -13,6 +13,49 @@ fn mapping(handle: u32) -> Mapping {
 }
 
 #[test]
+fn shared_proofs_only_pin_the_original_mapping_set_through_retirement() {
+    use std::sync::Arc;
+    let mut space = AddressSpace::new(4);
+    let head = Address::new(space.insert(mapping(1)).unwrap(), 0, 64);
+    let source = Address::new(space.insert(mapping(2)).unwrap(), 64, 128);
+    space
+        .insert(Mapping {
+            bda: true,
+            ..mapping(3)
+        })
+        .unwrap();
+    let mut space = Arc::new(space);
+    let mut vt = Chain::new(head);
+    let mut fs = Chain::new(source);
+    let va = space.resolve(source).unwrap();
+    vt.reference(head, source, va);
+    fs.uses_bda = true;
+    let a = space.check_shared(&vt).unwrap();
+    let b = space.check_shared(&fs).unwrap();
+    assert!(Arc::get_mut(&mut space).is_none());
+    // A later faulty graph must not acquire the proof of the first one.
+    vt.reference(head, source, va + 4);
+    assert_eq!(
+        space.check_shared(&vt).unwrap_err(),
+        Error::UncoveredAddress
+    );
+    drop(space);
+    drop(vt);
+    drop(fs);
+    let (a, b) = std::thread::spawn(move || (a, b)).join().unwrap();
+    assert_eq!(a.handles(), [1, 2]);
+    assert_eq!(b.handles(), [2, 3]);
+    assert_eq!(a.gpu_vas(), [mapping(1).gpu_va, mapping(2).gpu_va]);
+    assert_eq!(a.generations(), [12, 12]);
+    assert_eq!(b.sizes(), [4096, 4096]);
+    assert_eq!(b.jc(), va);
+    assert!(a.verify_handles(4, b.handles()).is_err());
+    assert!(b.verify_handles(7, b.handles()).is_err());
+    drop(a);
+    assert_eq!(b.reservations().collect::<Vec<_>>(), [1, 1]);
+}
+
+#[test]
 fn bo_life_each_chain_covers_transitive_private_and_indirect_targets() {
     let mut space = AddressSpace::new(4);
     let mut add =
