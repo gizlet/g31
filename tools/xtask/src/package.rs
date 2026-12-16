@@ -352,6 +352,7 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
+    record_uniforms(&inputs.join("egl-uniforms.c"), &dir.join("uniforms-record"))?;
     for fixture in [
         "compute",
         "indirect",
@@ -397,6 +398,56 @@ pub fn gles_reference() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Link the packaged core directly. This arm has no window system or
+// renderer and does not associate a render device with the GL contexts.
+fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
+    let runtime = Path::new("dist/runtime/lib").canonicalize()?;
+    let core = LIBS[0].1;
+    run(Command::new("cc")
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wpedantic",
+            "-DG31_UBO_RECORD",
+            "-Idist/sdk/include",
+        ])
+        .arg(source)
+        .arg(runtime.join(core))
+        .arg("-o")
+        .arg(app))?;
+    let bytes = fs::read(app)?;
+    let elf = goblin::elf::Elf::parse(&bytes)?;
+    ensure!(
+        elf.rpaths.is_empty()
+            && elf.runpaths.is_empty()
+            && elf.libraries.contains(&core)
+            && elf
+                .libraries
+                .iter()
+                .all(|&lib| lib == core || lib == "libc.so.6"),
+        "unexpected UBO recorder linkage {:?}",
+        elf.libraries
+    );
+    let output = Command::new("timeout")
+        .arg("30")
+        .arg(app)
+        .arg("--record")
+        .env_clear()
+        .env("LD_LIBRARY_PATH", runtime)
+        .output()?;
+    let log = std::str::from_utf8(&output.stdout)?;
+    print!("{log}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    ensure!(
+        output.status.success(),
+        "G31 UBO recorder returned {}",
+        output.status
+    );
+    verify_recorded_uniforms(log)
 }
 
 fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) -> Result<()> {
@@ -470,6 +521,39 @@ fn renderer(provider: &str, profile: &str, bits: &str) -> Result<()> {
     Ok(())
 }
 
+fn uniform_result(profile: &str, record: bool) -> String {
+    let namespace = if profile == "GL compat" {
+        "plain"
+    } else {
+        "qualified"
+    };
+    let (prefix, check) = if record {
+        ("G31 record ", "pending=1 pixels=not-read")
+    } else {
+        ("", "pixels=256")
+    };
+    format!(
+        "{prefix}uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 {check} buffer_bytes=768"
+    )
+}
+
+fn verify_recorded_uniforms(log: &str) -> Result<()> {
+    let mut lines = log.lines();
+    for profile in ["GL core", "GLES", "GL compat"] {
+        let expected = uniform_result(profile, true);
+        ensure!(
+            lines.next() == Some(expected.as_str()),
+            "missing or invalid recorded {profile} UBO result"
+        );
+    }
+    ensure!(
+        lines.next() == Some("G31 record uniform blocks verified profiles=3")
+            && lines.next().is_none(),
+        "missing or duplicate G31 UBO recording results"
+    );
+    Ok(())
+}
+
 fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
     let mut lines = log.lines();
     let profiles: &[&str] = if compat {
@@ -477,12 +561,9 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
     } else {
         &["GL core", "GLES"]
     };
-    let namespace = if compat { "plain" } else { "qualified" };
     for &profile in profiles {
         renderer(lines.next().context("missing UBO renderer")?, profile, bits)?;
-        let expected = format!(
-            "uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768"
-        );
+        let expected = uniform_result(profile, false);
         let alternate = expected.replace("nonzero=invalid", "nonzero=mesa-alias");
         let observed = lines.next();
         ensure!(
@@ -496,6 +577,31 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
         "missing or duplicate UBO results"
     );
     Ok(())
+}
+
+#[test]
+fn packaged_uniform_recording_requires_three_strict_non_pixel_profiles() {
+    let log="G31 record uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record uniform blocks verified profiles=3";
+    verify_recorded_uniforms(log).unwrap();
+    for (from, to) in [
+        ("nonzero=invalid", "nonzero=mesa-alias"),
+        ("pixels=not-read", "pixels=256"),
+        ("pending=1", "pending=0"),
+        ("buffer_bytes=768", "buffer_bytes=767"),
+        ("GLES", "GL core"),
+        ("GL compat", "GLES"),
+        ("profiles=3", "profiles=2"),
+    ] {
+        assert!(
+            verify_recorded_uniforms(&log.replacen(from, to, 1)).is_err(),
+            "{from}"
+        );
+    }
+    assert!(verify_recorded_uniforms(&format!("{log}\n{log}")).is_err());
+    assert!(verify_uniforms(log, "128", false).is_err());
 }
 
 #[test]

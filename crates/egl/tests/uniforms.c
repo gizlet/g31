@@ -2,24 +2,106 @@
  * --reference selects Mesa GL core and ES. --compat-reference uses a
  * separate 3.1 compatibility process with an unnamed block instance.
  * Both board modes require G31_DIAGNOSTIC=1 and a single 50_g31.json.
- * Link with -lEGL -lOpenGL -lGLESv2 -lgbm. */
+ * Link with -lEGL -lOpenGL -lGLESv2 -lgbm. With G31_UBO_RECORD, link
+ * only the packaged core and use --record for a CPU-only ABI check. */
 #define _POSIX_C_SOURCE 200809L
+#ifdef G31_UBO_RECORD
+#include <g31_core.h>
+#else
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #define GL_GLEXT_PROTOTYPES 1
-#include <GL/glcorearb.h>
 #include <gbm.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#endif
+#include <GL/glcorearb.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/sysmacros.h>
-#include <unistd.h>
 
+#ifdef G31_UBO_RECORD
+/* Resolve exactly the GL procedures used by the shared non-pixel path.
+ * These contexts are never associated with a render file. */
+static const struct g31_gl_api *dispatch;
+#define PROCEDURES(X) \
+    X(glAttachShader, PFNGLATTACHSHADERPROC) \
+    X(glBindAttribLocation, PFNGLBINDATTRIBLOCATIONPROC) \
+    X(glBindBuffer, PFNGLBINDBUFFERPROC) \
+    X(glBindBufferBase, PFNGLBINDBUFFERBASEPROC) \
+    X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC) \
+    X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC) \
+    X(glBufferData, PFNGLBUFFERDATAPROC) \
+    X(glCompileShader, PFNGLCOMPILESHADERPROC) \
+    X(glCreateProgram, PFNGLCREATEPROGRAMPROC) \
+    X(glCreateShader, PFNGLCREATESHADERPROC) \
+    X(glDeleteBuffers, PFNGLDELETEBUFFERSPROC) \
+    X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
+    X(glDeleteShader, PFNGLDELETESHADERPROC) \
+    X(glDeleteVertexArrays, PFNGLDELETEVERTEXARRAYSPROC) \
+    X(glDrawArrays, PFNGLDRAWARRAYSPROC) \
+    X(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC) \
+    X(glGenBuffers, PFNGLGENBUFFERSPROC) \
+    X(glGenVertexArrays, PFNGLGENVERTEXARRAYSPROC) \
+    X(glGetActiveUniform, PFNGLGETACTIVEUNIFORMPROC) \
+    X(glGetActiveUniformBlockName, PFNGLGETACTIVEUNIFORMBLOCKNAMEPROC) \
+    X(glGetActiveUniformBlockiv, PFNGLGETACTIVEUNIFORMBLOCKIVPROC) \
+    X(glGetActiveUniformsiv, PFNGLGETACTIVEUNIFORMSIVPROC) \
+    X(glGetAttribLocation, PFNGLGETATTRIBLOCATIONPROC) \
+    X(glGetError, PFNGLGETERRORPROC) \
+    X(glGetIntegeri_v, PFNGLGETINTEGERI_VPROC) \
+    X(glGetIntegerv, PFNGLGETINTEGERVPROC) \
+    X(glGetProgramInfoLog, PFNGLGETPROGRAMINFOLOGPROC) \
+    X(glGetProgramiv, PFNGLGETPROGRAMIVPROC) \
+    X(glGetShaderInfoLog, PFNGLGETSHADERINFOLOGPROC) \
+    X(glGetShaderiv, PFNGLGETSHADERIVPROC) \
+    X(glGetUniformBlockIndex, PFNGLGETUNIFORMBLOCKINDEXPROC) \
+    X(glGetUniformIndices, PFNGLGETUNIFORMINDICESPROC) \
+    X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC) \
+    X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
+    X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
+    X(glShaderSource, PFNGLSHADERSOURCEPROC) \
+    X(glUniform4f, PFNGLUNIFORM4FPROC) \
+    X(glUniformBlockBinding, PFNGLUNIFORMBLOCKBINDINGPROC) \
+    X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \
+    X(glUseProgram, PFNGLUSEPROGRAMPROC) \
+    X(glVertexAttribPointer, PFNGLVERTEXATTRIBPOINTERPROC) \
+    X(glViewport, PFNGLVIEWPORTPROC)
+#define DECLARE(name, type) static type name;
+PROCEDURES(DECLARE)
+#undef DECLARE
+
+static bool load_core(void)
+{
+    const uint64_t required = G31_SHADER_OBJECTS | G31_CONDITIONAL_BIND |
+        G31_LINEAR_DRAWS | G31_RASTER | G31_FRAMEBUFFER | G31_LEGACY_STATE;
+    const struct g31_api_v1 *api = (const void *)g31_get_api_v1(1, 0, sizeof(*api), required);
+    if (!api || !api->gl || !(dispatch = api->gl()) || !dispatch->create ||
+        !dispatch->bind || !dispatch->unbind || !dispatch->destroy || !dispatch->get_proc ||
+        !dispatch->configure || !dispatch->pending || !dispatch->is_current)
+        return false;
+#define LOAD(name, type) do { \
+    const void *p = dispatch->get_proc(#name); \
+    if (!p) { fprintf(stderr, "missing G31 command %s\n", #name); return false; } \
+    _Static_assert(sizeof(type) == sizeof(p), "GL function pointer width"); \
+    memcpy(&name, &p, sizeof(p)); \
+} while (0);
+    PROCEDURES(LOAD)
+#undef LOAD
+    return true;
+}
+#define PREFIX "G31 record "
+#define RESULT "pending=1 pixels=not-read"
+#else
 #define MESA_JSON "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+#define PREFIX ""
+#define RESULT "pixels=256"
+#endif
+
 #define TEST(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d failed %s (GL 0x%x)\n", __LINE__, #condition, glGetError()); \
     return false; } } while (0)
@@ -277,7 +359,7 @@ static void record(GLfloat *dst, unsigned tile)
     dst[10] = 2.f;
     memcpy(dst + 16, colors[tile], sizeof(colors[tile]));
 }
-static void draw(GLint bias, unsigned tile)
+static bool draw(GLint bias, unsigned tile)
 {
     static const GLfloat add[4][4] = {
         {.5f, 0, 0, 0}, {0, .25f, 0, .5f}, {0, 0, .5f, 0}, {.75f, 0, 0, .25f}
@@ -285,8 +367,14 @@ static void draw(GLint bias, unsigned tile)
     const GLfloat *v = add[tile];
     glUniform4f(bias, v[0], v[1], v[2], v[3]);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_GL();
+#ifdef G31_UBO_RECORD
+    TEST(dispatch->pending());
+#endif
+    return true;
 }
 
+#ifndef G31_UBO_RECORD
 static bool pixels(void)
 {
     const GLubyte want[][4] = {
@@ -307,6 +395,8 @@ static bool pixels(void)
     }
     return true;
 }
+
+#endif
 
 static bool exercise(unsigned profile, bool reference)
 {
@@ -336,8 +426,10 @@ static bool exercise(unsigned profile, bool reference)
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(vertices[0]), NULL);
     glEnableVertexAttribArray(0);
     glViewport(0, 0, SIDE, SIDE);
+#ifndef G31_UBO_RECORD
     glClearColor(1, 0, 1, 0);
     glClear(GL_COLOR_BUFFER_BIT);
+#endif
 
     GLfloat arena[3 * STEP / sizeof(GLfloat)];
     for (size_t i = 0; i < sizeof(arena) / sizeof(arena[0]); ++i) arena[i] = -37.f;
@@ -361,10 +453,13 @@ static bool exercise(unsigned profile, bool reference)
 
     /* Change program binding, then slot, then orphan the same store.
      * No finish or readback between any of the four draws. */
-    draw(bias, 0);
+#ifdef G31_UBO_RECORD
+    TEST(!dispatch->pending());
+#endif
+    TEST(draw(bias, 0));
     glUniformBlockBinding(p, block_id, OTHER);
     TEST(block_value(p, block_id, GL_UNIFORM_BLOCK_BINDING, OTHER));
-    draw(bias, 1);
+    TEST(draw(bias, 1));
     GLfloat second[WORDS];
     for (int i = 0; i < WORDS; ++i) second[i] = -83.f;
     record(second, 2);
@@ -374,14 +469,16 @@ static bool exercise(unsigned profile, bool reference)
     TEST(indexed(OTHER, GL_UNIFORM_BUFFER_BINDING, (GLint)names[2]));
     TEST(indexed(OTHER, GL_UNIFORM_BUFFER_START, 0));
     TEST(integer(GL_UNIFORM_BUFFER_BINDING, (GLint)names[2]));
-    draw(bias, 2);
+    TEST(draw(bias, 2));
     record(second, 3);
     glBufferData(GL_UNIFORM_BUFFER, sizeof(second), second, GL_DYNAMIC_DRAW);
-    draw(bias, 3);
+    TEST(draw(bias, 3));
     glUniform4f(bias, 1, 0, 1, 0);
     glDeleteBuffers(1, &names[2]);
     TEST(indexed(OTHER, GL_UNIFORM_BUFFER_BINDING, 0));
+#ifndef G31_UBO_RECORD
     TEST(pixels());
+#endif
 
     glBindBuffer(GL_UNIFORM_BUFFER, names[1]);
     const void *saved = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(arena), GL_MAP_READ_BIT);
@@ -393,14 +490,41 @@ static bool exercise(unsigned profile, bool reference)
     glUseProgram(0);
     glDeleteProgram(p);
     CHECK_GL();
-    printf("uniforms %s namespace=%s block=Scene bytes=80 offsets=0/32/40/48 "
+    printf(PREFIX "uniforms %s namespace=%s block=Scene bytes=80 offsets=0/32/40/48 "
            "matrix=16 array=16 active=5 aliases=2 nonzero=%s draws=4 rebinds=2 orphans=1 "
-           "rejected=3 pixels=256 buffer_bytes=768\n",
+           "rejected=3 " RESULT " buffer_bytes=768\n",
            label[profile], profile == COMPAT ? "plain" : "qualified",
            nonzero_alias ? "mesa-alias" : "invalid");
     return true;
 }
 
+#ifdef G31_UBO_RECORD
+int main(int argc, char **argv)
+{
+    if (argc != 2 || strcmp(argv[1], "--record") || !load_core())
+        return 2;
+    const uint32_t clients[] = {0x30a2, 0x30a0, G31_DESKTOP_COMPAT};
+    for (unsigned i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i) {
+        void *ctx = dispatch->create(clients[i], NULL);
+        if (!ctx)
+            return 2;
+        bool ok = dispatch->bind(ctx);
+        if (ok) {
+            dispatch->configure(SIDE, SIDE, false);
+            ok = dispatch->is_current(ctx) && exercise(i, false);
+            if (!dispatch->unbind(ctx))
+                ok = false;
+        }
+        dispatch->destroy(ctx);
+        if (!ok) {
+            fprintf(stderr, "Failed G31 %s uniform block recording\n", label[i]);
+            return 1;
+        }
+    }
+    puts("G31 record uniform blocks verified profiles=3");
+    return 0;
+}
+#else
 static bool reference_env(void)
 {
     /* Select the software stack before making any EGL or GL call. */
@@ -559,3 +683,4 @@ done:
         puts(compat ? "uniform blocks verified profiles=1" : "uniform blocks verified profiles=2");
     return result;
 }
+#endif
