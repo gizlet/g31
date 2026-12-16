@@ -375,15 +375,34 @@ have separate conversion rules. The implemented subset copies normalized
 and SRGB8_ALPHA8 from a linear source. Both profiles can update those
 existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
-multisampled read FBO requires an explicit resolve first. Renderable
-attachments remain limited to the supported four-channel and external
-formats. Integer, compressed and depth copies and cube faces are outside
-this path.
+multisampled read FBO requires an explicit resolve first. Compressed and depth
+copies and cube faces are outside this path.
+
+The [GLES integer path](../crates/core/src/gl/texture/copy/word.rs) reads a
+single-channel R32I or R32UI framebuffer attachment. CopyTexImage2D needs
+the source and requested integer formats to match, regardless of what was
+previously at the destination. CopyTexSubImage2D keeps the destination
+format. It preserves equal types bit for bit. Following the llvmpipe
+reference, it clamps negative values to zero when writing to R32UI and
+values above 2,147,483,647 to that limit when writing to R32I. A normalized
+color attachment and an integer texture cannot be mixed. A copy with its
+own destination level attached for reading has undefined application
+behavior under [ES 3.2 section 8.6.1](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=195).
+Tests check that this driver isolates the prior generation in that case.
+
+A host-to-host copy works on whole 32-bit values. With a GPU source,
+[the row transfer](../crates/linux/src/blit/rows.rs) starts from the
+selected mip and applies each pitch and offset independently. For
+opposite signedness, the [v7 program](../crates/bifrost/src/isa/blit.rs)
+selects a limit after LOAD and before STORE using an unsigned comparison
+against 0x80000000. All other values pass through unchanged. For a host
+source and a partially preserved GPU destination, the driver uploads
+only the converted intersection after seeding the new destination.
 
 A [texture generation](../crates/core/src/gl/texture/copy.rs) pins one
 absolute mip level. If both images are host-backed, a private replacement
-gets the exact selected rows. A rendered image or default surface uses
-the GPU blit program with nearest sampling. Partial copies first preserve
+gets the exact selected rows. For normalized copies from a
+rendered image or default surface, the GPU blit uses nearest sampling. Partial copies first preserve
 the destination's untouched pixels. The new level becomes visible after
 the final fence and an identity check. An imported subimage updates the
 existing sibling storage. GPU-backed levels charge the padded row pitch
@@ -406,7 +425,10 @@ list also reports them during its initial execution.
 [The packaged probe](../crates/egl/tests/copy.c) checks 21 images of
 16 × 16 pixels in each profile using distinct read and draw bindings,
 mutable and immutable levels, undersized PBOs, errors and channel rules.
-The software reference runs twice, with the two llvmpipe vector widths.
+The GLES integer cases check 16 format and command combinations, including
+six clamped pixels and ten errors with unchanged destinations. They read
+180 words across all cases. The software reference runs twice, with the
+two llvmpipe vector widths.
 Only an explicit board run can test G31 execution and actual display memory.
 
 ## Compressed 2D textures
@@ -1168,8 +1190,9 @@ and RGBA_INTEGER with the corresponding component type, returning
 (r, 0, 0, 1) for an expanded texel. Row skips, packing, clipped regions,
 buffer offsets and bounded read limits include the full integer width.
 Every level of a mip chain must match the component type at its base.
-Normalized draws, filtered sampling, framebuffer-to-texture copies, blits
-and generated mipmaps are unavailable for these integer levels.
+These levels support [integer texture copies](#framebuffer-copies-to-textures).
+Normalized draws, filtered sampling, framebuffer blits and generated
+mipmaps are unavailable for them.
 
 The [application](../crates/egl/tests/compute.c) exercises unsigned
 views of R32UI and RGBA8 with a 13 × 7 texture, three levels, and all groups contending at

@@ -499,6 +499,97 @@ static bool formats(struct scene *s, bool es)
     return true;
 }
 
+/* Copying from a non-base integer attachment must preserve all 32 bits.
+ * A definition needs the same signedness. Subimages convert numerically. */
+static bool integer_copies(void)
+{
+    static const struct {
+        GLenum storage, format, type;
+    } formats[] = {
+        {GL_R32I, GL_RED_INTEGER, GL_INT},
+        {GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT},
+        {GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE}
+    };
+    const GLuint source[12] = {
+        0, 1, 2, 3,
+        4, 0xffffffffu, 0x80000000u, 0xfeffffffu,
+        8, 0x01000001u, 0x7fffffffu, 0x7fc11223u
+    };
+    GLuint fbo = 0, initial[12];
+    for (unsigned i = 0; i < 12; ++i)
+        initial[i] = 0xc05a0000u ^ i;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    unsigned accepted[2] = {0}, rejected = 0, words = 0, clamped = 0;
+    for (unsigned a = 0; a < 3; ++a) {
+        GLuint src = texture();
+        glTexStorage2D(GL_TEXTURE_2D, 2, formats[a].storage, 8, 6);
+        glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 4, 3, formats[a].format, formats[a].type, source);
+        for (unsigned b = 0; b < 3; ++b) {
+            const bool rgba = formats[b].storage == GL_RGBA8;
+            if (rgba && a == b)
+                continue;
+            GLuint dst = texture();
+            for (unsigned sub = 0; sub <= 1; ++sub) {
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 1);
+                TEST(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+                glTexImage2D(GL_TEXTURE_2D, 0, formats[b].storage, 4, 3, 0, formats[b].format,
+                             formats[b].type, initial);
+                CHECK_GL();
+                if (sub)
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, 3, 2);
+                else
+                    glCopyTexImage2D(GL_TEXTURE_2D, 0, formats[b].storage, 1, 1, 3, 2, 0);
+                const bool ok = a == b || (sub && !rgba && formats[a].storage != GL_RGBA8);
+                TEST(glGetError() == (ok ? GL_NO_ERROR : GL_INVALID_OPERATION));
+                if (ok)
+                    ++accepted[sub];
+                else
+                    ++rejected;
+                const int w = ok && !sub ? 3 : 4, h = ok && !sub ? 2 : 3;
+                GLint width = 0, height = 0, internal = 0;
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &internal);
+                TEST(width == w && height == h && (GLenum)internal == formats[b].storage);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst, 0);
+                TEST(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+                GLuint data[48] = {0};
+                glReadPixels(0, 0, w, h, rgba ? GL_RGBA : GL_RGBA_INTEGER, formats[b].type, data);
+                CHECK_GL();
+                for (int i = 0; i < w * h; ++i) {
+                    GLuint expected = initial[i];
+                    const int x = i % w - (int)sub, y = i / w;
+                    if (ok && x >= 0 && y < 2) {
+                        expected = source[(y + 1) * 4 + x + 1];
+                        if (a != b && expected > INT32_MAX) {
+                            expected = formats[b].storage == GL_R32I ? INT32_MAX : 0;
+                            ++clamped;
+                        }
+                    }
+                    if (!rgba)
+                        TEST(!data[4 * i + 1] && !data[4 * i + 2] && data[4 * i + 3] == 1);
+                    const GLuint got = data[rgba ? i : 4 * i];
+                    if (got != expected) {
+                        fprintf(stderr, "copy %#x to %#x sub=%u at %d,%d got %08x expected %08x\n",
+                                formats[a].storage, formats[b].storage, sub, i % w, y, got, expected);
+                        return false;
+                    }
+                    ++words;
+                }
+            }
+            glDeleteTextures(1, &dst);
+        }
+        glDeleteTextures(1, &src);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    CHECK_GL();
+    TEST(accepted[0] == 2 && accepted[1] == 4 && clamped == 6 && rejected == 10 && words == 180);
+    puts("copy integers GLES source-mip=1 full=2 sub=4 clamped=6 rejected=10 words=180");
+    return true;
+}
+
 static bool exercise(bool es)
 {
     struct scene s = {0};
@@ -529,7 +620,7 @@ static bool exercise(bool es)
     printf("copy texture %s full=%u sub=%u rejected=%u checks=%u pixels=%u "
            "mips=3 pbo=2 srgb=55/30/90/109\n",
            es ? "GLES" : "GL", s.copies, s.patches, s.rejected, s.checks, s.pixels);
-    return true;
+    return !es || integer_copies();
 }
 
 static bool reference_env(void)

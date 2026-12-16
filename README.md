@@ -83,6 +83,7 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [geometry emission, scans and atomic counts](docs/architecture.md#geometry-shaders),
 [ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation),
 [GPU-generated GLES draws](docs/architecture.md#gles-indirect-draws),
+[normalized and integer texture copies](docs/architecture.md#framebuffer-copies-to-textures),
 [compute shader writes](docs/architecture.md#gles-compute),
 [signed and unsigned SSBO atomics](docs/architecture.md#gles-storage-buffer-atomics) and
 [R32I and R32UI image atomics](docs/architecture.md#integer-image-atomics).

@@ -798,6 +798,11 @@ fn verify_copy(log: &str, bits: &str) -> Result<()> {
         );
     }
     ensure!(
+        lines.next()
+            == Some("copy integers GLES source-mip=1 full=2 sub=4 clamped=6 rejected=10 words=180"),
+        "incomplete GLES integer texture copy results"
+    );
+    ensure!(
         lines.next() == Some("copy texture verified profiles=2") && lines.next().is_none(),
         "missing or duplicate texture copy results"
     );
@@ -810,6 +815,7 @@ fn texture_copy_requires_both_profiles_and_all_results_at_the_selected_width() {
 copy texture GL full=8 sub=12 rejected=11 checks=21 pixels=5376 mips=3 pbo=2 srgb=55/30/90/109
 CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
 copy texture GLES full=6 sub=12 rejected=13 checks=21 pixels=5376 mips=3 pbo=2 srgb=55/30/90/109
+copy integers GLES source-mip=1 full=2 sub=4 clamped=6 rejected=10 words=180
 copy texture verified profiles=2";
     verify_copy(log, "128").unwrap();
     verify_copy(&log.replace("128 bits", "256 bits"), "256").unwrap();
@@ -832,6 +838,13 @@ copy texture verified profiles=2";
         "mips=3",
         "pbo=2",
         "srgb=55/30/90/109",
+        "copy integers GLES",
+        "source-mip=1",
+        "full=2",
+        "sub=4",
+        "clamped=6",
+        "rejected=10",
+        "words=180",
         "profiles=2",
     ] {
         assert!(
