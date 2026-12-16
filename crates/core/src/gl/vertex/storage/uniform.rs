@@ -2,12 +2,12 @@
 //! indices; buffer offsets and name lifetimes are resolved at draw time.
 use super::*;
 pub(in crate::gl::vertex) const TARGET: u32 = 0x8a11;
-const BINDING: u32 = 0x8a28;
+pub(super) const BINDING: u32 = 0x8a28;
 const START: u32 = 0x8a29;
 const SIZE: u32 = 0x8a2a;
 const ALIGNMENT: isize = 16;
 const BLOCK_SIZE: usize = 16384;
-fn points(client: Client) -> u32 {
+pub(in crate::gl) fn points(client: Client) -> u32 {
     match client {
         Client::Es => 72,
         Client::Desktop => 36,
@@ -88,15 +88,26 @@ pub(super) fn bind(
             .try_reserve_exact(idx + 1 - bindings.slots.len())
             .map_err(|_| OUT_OF_MEMORY)?;
     }
-    let buffer = lock(&c.objects)
-        .buffers
-        .bind(name, c.client == Client::Es || c.compatibility)?;
-    if c.client == Client::Desktop
-        && let (Some(buf), Some(r)) = (&buffer, &span)
-        && r.end > lock(buf).data.len()
-    {
-        return Err(INVALID_VALUE);
-    }
+    let buffer = if let (Client::Desktop, Some(r)) = (c.client, &span) {
+        // GL 3.3 §2.9.1 checks the current extent. A failed bind must
+        // not materialize a generated name or a compatibility object.
+        let store = {
+            let group = lock(&c.objects);
+            match group.buffers.buffers.get(&name) {
+                Some(Some(store)) => store.clone(),
+                None if !c.compatibility => return Err(INVALID_OPERATION),
+                _ => return Err(INVALID_VALUE),
+            }
+        };
+        if r.end > lock(&store).data.len() {
+            return Err(INVALID_VALUE);
+        }
+        Some(store)
+    } else {
+        lock(&c.objects)
+            .buffers
+            .bind(name, c.client == Client::Es || c.compatibility)?
+    };
     if buffer.is_some() && idx >= bindings.slots.len() {
         bindings.slots.resize_with(idx + 1, || None);
     }
@@ -106,7 +117,7 @@ pub(super) fn bind(
     }
     Ok(())
 }
-#[cfg(test)]
 mod fetch;
+pub(in crate::gl) use fetch::uniform_words;
 #[cfg(test)]
 mod tests;

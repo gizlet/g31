@@ -29,6 +29,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+pub(in crate::gl) use storage::uniform::{points as uniform_binding_limit, uniform_words};
 pub(super) use storage::{dispatch, dispatch_indirect, finish, indirect};
 
 const INVALID_ENUM: u32 = 0x500;

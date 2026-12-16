@@ -12,6 +12,8 @@ macro_rules! get {
     }};
 }
 
+mod binding;
+
 #[test]
 fn indexed_ubo_names_ranges_profiles_and_delete_reuse() {
     // SAFETY: both live CPU contexts use their own TLS bindings.
@@ -64,8 +66,21 @@ fn indexed_ubo_names_ranges_profiles_and_delete_reuse() {
             let mut names = [0; 2];
             generate_buffers(2, names.as_mut_ptr());
             let [first, other] = names;
+            if !es {
+                let exists = get!(c"glIsBuffer", extern "C" fn(u32) -> u8);
+                range(TARGET, idx, first, 0, 1);
+                assert_eq!(err(), INVALID_VALUE);
+                assert_eq!(exists(first), 0);
+                assert_eq!(integer(BINDING), 0);
+            }
             generic(TARGET, first);
             data(TARGET, 128, std::ptr::null(), 0x88e8);
+            let first_bits = 0x7fc0_1234u32;
+            let replace = get!(
+                c"glBufferSubData",
+                unsafe extern "C" fn(u32, isize, isize, *const c_void)
+            );
+            replace(TARGET, 0, 4, std::ptr::from_ref(&first_bits).cast());
             range(TARGET, idx, first, 16, 79);
             assert_eq!((at(START, idx), at(SIZE, idx)), (16, 79));
             assert_eq!(err(), 0);
@@ -110,11 +125,16 @@ fn indexed_ubo_names_ranges_profiles_and_delete_reuse() {
             generate_buffers(1, &mut recycled);
             assert_eq!(first, recycled);
             base(TARGET, idx, recycled);
+            let next_bits = 0x8000_0000u32;
+            data(TARGET, 4, std::ptr::from_ref(&next_bits).cast(), 0x88e8);
+            let word = || current(|c| Ok(super::uniform_words(c, idx, 4, &[0])?[0]));
+            assert_eq!(word(), next_bits);
             assert!(!current(|c| Ok(Arc::ptr_eq(
                 &original,
                 &c.inputs.uniform.slots[idx as usize].as_ref().unwrap().store
             ))));
             assert!((gl.bind)(b));
+            assert_eq!(word(), first_bits);
             assert!(current(|c| Ok(Arc::ptr_eq(
                 &original,
                 &c.inputs.uniform.slots[idx as usize].as_ref().unwrap().store

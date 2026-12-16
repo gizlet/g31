@@ -116,15 +116,72 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
 pub(super) fn max_name<'a>(vars: impl Iterator<Item = Variable<'a>>) -> i32 {
     vars.map(|v| v.name.len() as i32 + 1).max().unwrap_or(0)
 }
-pub(super) fn linked_uniforms(link: &super::objects::Link) -> impl Iterator<Item = Variable<'_>> {
-    link.binary().into_iter().flat_map(uniforms).chain(
-        link.compute()
-            .into_iter()
-            .flat_map(|p| p.uniforms.iter())
-            .map(|u| Variable {
-                name: &u.name,
-                ty: super::compute::gl_type(u.ty),
-                index: usize::from(u.location),
-            }),
-    )
+pub(super) fn block_type(shape: g31_compiler::graphics::blocks::Shape) -> u32 {
+    use g31_compiler::graphics::blocks::Scalar;
+    match (shape.columns, shape.rows) {
+        (1, n @ 1..=4) => {
+            let row = match shape.scalar {
+                Scalar::Float => [0x1406, 0x8b50, 0x8b51, 0x8b52],
+                Scalar::Int => [0x1404, 0x8b53, 0x8b54, 0x8b55],
+                Scalar::Uint => [0x1405, 0x8dc6, 0x8dc7, 0x8dc8],
+                Scalar::Bool => [0x8b56, 0x8b57, 0x8b58, 0x8b59],
+            };
+            row[usize::from(n - 1)]
+        }
+        (2, 2) => 0x8b5a,
+        (3, 3) => 0x8b5b,
+        (4, 4) => 0x8b5c,
+        (2, 3) => 0x8b65,
+        (2, 4) => 0x8b66,
+        (3, 2) => 0x8b67,
+        (3, 4) => 0x8b68,
+        (4, 2) => 0x8b69,
+        (4, 3) => 0x8b6a,
+        _ => unreachable!("invalid linked block member shape"),
+    }
+}
+
+/// The public active index space also contains named block members.
+/// Default-block locations above and compute locations may be sparse.
+pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>> {
+    let first = link.member_base();
+    let members = link
+        .binary()
+        .into_iter()
+        .flat_map(|p| &p.blocks().uniforms)
+        .enumerate()
+        .map(move |(i, u)| Variable {
+            name: &u.name,
+            ty: block_type(u.shape),
+            index: first + i,
+        });
+    link.binary()
+        .into_iter()
+        .flat_map(uniforms)
+        .chain(members)
+        .chain(
+            link.compute()
+                .into_iter()
+                .flat_map(|p| p.uniforms.iter())
+                .map(|u| Variable {
+                    name: &u.name,
+                    ty: super::compute::gl_type(u.ty),
+                    index: usize::from(u.location),
+                }),
+        )
+}
+
+pub(super) fn uniform_at(link: &Link, index: u32) -> Result<Variable<'_>> {
+    let index = index as usize;
+    if let Some(member) = link.member(index) {
+        return Ok(Variable {
+            name: &member.name,
+            ty: block_type(member.shape),
+            index,
+        });
+    }
+    if link.binary().is_ok() && index >= link.member_base() {
+        return Err(INVALID_VALUE);
+    }
+    linked_uniforms(link).nth(index).ok_or(INVALID_VALUE)
 }

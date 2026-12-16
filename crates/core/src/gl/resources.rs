@@ -2,6 +2,7 @@
 //! Locations and SSBO binding points belong to a particular link and can
 //! have holes. SSBO members use a block prefix only for an instanced
 //! block, never the instance name (ES 3.2 §7.3).
+mod uniform;
 use super::{
     compute::gl_type,
     dispatch::{current, string_output},
@@ -49,6 +50,16 @@ impl<'a> Interface<'a> {
             .then_some(link)
             .into_iter()
             .flat_map(interface::linked_uniforms);
+        let blocks = (self.kind == UNIFORM_BLOCK)
+            .then_some(link.blocks())
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, b)| Variable {
+                name: &b.name,
+                ty: 0,
+                index,
+            });
         let inputs = graphics
             .filter(|_| self.kind == INPUT)
             .into_iter()
@@ -92,12 +103,16 @@ impl<'a> Interface<'a> {
                 index,
             });
         uniforms
+            .chain(blocks)
             .chain(inputs)
             .chain(output)
             .chain(storage)
             .chain(feedback)
     }
     fn resource(&self, index: u32) -> Result<Variable<'a>> {
+        if self.kind == UNIFORM {
+            return interface::uniform_at(self.link, index);
+        }
         self.variables().nth(index as usize).ok_or(INVALID_VALUE)
     }
     fn find(&self, name: &[u8]) -> Result<Option<(usize, Variable<'a>)>> {
@@ -105,6 +120,11 @@ impl<'a> Interface<'a> {
             return Err(INVALID_ENUM);
         }
         Ok(self.variables().enumerate().find(|(_, v)| {
+            if self.kind == UNIFORM
+                && let Some(member) = self.link.member(v.index)
+            {
+                return uniform::matches_name(member, name);
+            }
             let key = v.name.as_bytes();
             key == name || (self.kind != FEEDBACK && key.strip_suffix(b"[0]") == Some(name))
         }))
@@ -115,6 +135,7 @@ impl<'a> Interface<'a> {
                 .link
                 .attribute(var.name.as_bytes())?
                 .ok_or(INVALID_OPERATION),
+            UNIFORM if self.link.member(var.index).is_some() => Ok(-1),
             UNIFORM | OUTPUT => Ok(var.index as i32),
             _ => Err(INVALID_OPERATION),
         }
@@ -126,7 +147,14 @@ impl<'a> Interface<'a> {
             0x92f6 => Ok(interface::max_name(self.variables())),
             0x92f7 => match self.kind {
                 BLOCK => Ok(self.variables().next().is_some().into()),
-                UNIFORM_BLOCK | ATOMIC => Ok(0),
+                UNIFORM_BLOCK => Ok(self
+                    .link
+                    .blocks()
+                    .iter()
+                    .map(|b| b.members.len() as i32)
+                    .max()
+                    .unwrap_or(0)),
+                ATOMIC => Ok(0),
                 _ => Err(INVALID_OPERATION),
             },
             _ => Err(INVALID_ENUM),
@@ -138,13 +166,18 @@ impl<'a> Interface<'a> {
         let array = kind == MEMBER && compute.is_some_and(|p| p.indexed);
         let value = match key {
             0x92f9 => var.name.len() as i32 + 1,
-            0x92fa if kind != BLOCK => var.ty as i32,
+            0x92fa if !matches!(kind, BLOCK | UNIFORM_BLOCK) => var.ty as i32,
+            0x92fb if kind == UNIFORM => uniform::property(self.link, var, 0x8a38)?,
             0x92fb if kind == FEEDBACK => super::feedback_program::varyings(self.link)[var.index]
                 .size
                 .into(),
-            0x92fb if kind != BLOCK => i32::from(!array),
-            // Default-block uniforms have no buffer offset, stride or block.
-            0x92fc..=0x92ff | 0x9301 if kind == UNIFORM => -1,
+            0x92fb if !matches!(kind, BLOCK | UNIFORM_BLOCK) => i32::from(!array),
+            0x92fc if kind == UNIFORM => uniform::property(self.link, var, 0x8a3b)?,
+            0x92fd if kind == UNIFORM => uniform::property(self.link, var, 0x8a3a)?,
+            0x92fe..=0x9300 if kind == UNIFORM => {
+                uniform::property(self.link, var, 0x8a3c + key - 0x92fe)?
+            }
+            0x9301 if kind == UNIFORM => -1,
             0x92fc | 0x92fd | 0x92ff if kind == MEMBER => 0,
             0x92fe if kind == MEMBER => {
                 if array {
@@ -153,7 +186,10 @@ impl<'a> Interface<'a> {
                     0
                 }
             }
-            0x9300 if matches!(kind, MEMBER | UNIFORM) => 0,
+            0x9300 if kind == MEMBER => 0,
+            0x9302 if kind == UNIFORM_BLOCK => self.link.block_binding(var.index)? as i32,
+            0x9303 if kind == UNIFORM_BLOCK => self.link.blocks()[var.index].size as i32,
+            0x9304 if kind == UNIFORM_BLOCK => self.link.blocks()[var.index].members.len() as i32,
             0x9302 if kind == BLOCK => compute
                 .map(|p| p.slot)
                 .or_else(|| self.counter().map(|c| c.binding))
@@ -176,13 +212,15 @@ impl<'a> Interface<'a> {
                     .into(),
                 (0x930b, _) => compute.is_some().into(),
                 (0x9306, INPUT) | (0x930a, OUTPUT) => 1,
+                (0x9306, UNIFORM_BLOCK) => self.link.blocks()[var.index].vertex.into(),
+                (0x930a, UNIFORM_BLOCK) => self.link.blocks()[var.index].fragment.into(),
                 (0x9306 | 0x930a, UNIFORM) if compute.is_none() => {
                     let stage = if key == 0x9306 {
                         Stage::Vertex
                     } else {
                         Stage::Fragment
                     };
-                    self.link.binary()?.uses_uniform(stage, var.index).into()
+                    uniform::referenced(self.link, stage, var.index)?.into()
                 }
                 _ => 0,
             },
@@ -279,20 +317,28 @@ unsafe extern "C" fn resource_iv(
             return Err(INVALID_VALUE);
         }
         let var = list.resource(index)?;
-        let written = count.min(capacity) as usize;
+        let capacity = capacity as usize;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(written)
+            .try_reserve_exact(capacity.min(count as usize))
             .map_err(|_| OUT_OF_MEMORY)?;
         for i in 0..count as usize {
             // SAFETY: props contains count input enums. Validate the full
             // list before publishing any output, even when it is truncated.
             let key = unsafe { props.add(i).read_unaligned() };
-            let value = list.property(&var, key)?;
-            if i < written {
-                values.push(value);
+            if kind == UNIFORM_BLOCK && key == 0x9305 {
+                let ids = uniform::indices(list.link, var.index)?;
+                let n = ids.len().min(capacity - values.len());
+                values.try_reserve(n).map_err(|_| OUT_OF_MEMORY)?;
+                values.extend(ids.take(n).map(|i| i as i32));
+            } else {
+                let value = list.property(&var, key)?;
+                if values.len() < capacity {
+                    values.push(value);
+                }
             }
         }
+        let written = values.len();
         // SAFETY: capacity counts GLint words. A non-null length points to
         // one GLsizei. No input pointer is used after the first write.
         unsafe {
@@ -314,14 +360,14 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glGetProgramResourceLocation" => resource_location as _,
         b"glGetProgramResourceName" => resource_name as _,
         b"glGetProgramResourceiv" => resource_iv as _,
-        _ => std::ptr::null(),
+        _ => uniform::lookup(name),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn program(shaders: &[(ShaderKind, &str)]) -> u32 {
+    pub(super) fn program(shaders: &[(ShaderKind, &str)]) -> u32 {
         current(|c| {
             let mut table = lock(&c.objects);
             let p = table.new_program()?;
@@ -345,7 +391,7 @@ mod tests {
             Ok(p)
         })
     }
-    fn bound(f: impl FnOnce()) {
+    pub(super) fn bound(f: impl FnOnce()) {
         // SAFETY: one newly allocated context, retired on this thread.
         unsafe {
             let api = &*crate::gl::table();
@@ -356,7 +402,12 @@ mod tests {
             (api.destroy)(ctx);
         }
     }
-    fn values<const N: usize>(p: u32, kind: u32, index: u32, keys: [u32; N]) -> [i32; N] {
+    pub(super) fn values<const N: usize>(
+        p: u32,
+        kind: u32,
+        index: u32,
+        keys: [u32; N],
+    ) -> [i32; N] {
         let mut result = [-1; N];
         let mut used = -1;
         // SAFETY: counts match the two fixed-size arrays.

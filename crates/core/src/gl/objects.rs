@@ -2,6 +2,7 @@
 //! relink invalidates the link status without revoking code already installed
 //! on a context. Uniform words are copied before recording work.
 use super::compute::ComputeProgram;
+pub(super) mod blocks;
 mod patches;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
@@ -188,6 +189,7 @@ struct Executable {
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
     variants: Mutex<Vec<(VariantKey, Arc<Program>)>>,
+    gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,6 +244,8 @@ impl Executable {
         )
         .map_err(|_| INVALID_OPERATION)?;
         if compiled.uniforms() != self.program.uniforms()
+            || compiled.blocks() != self.program.blocks()
+            || compiled.uniform_words() != self.program.uniform_words()
             || !compiled
                 .indexed_targets()
                 .eq(self.program.indexed_targets())
@@ -259,6 +263,7 @@ impl Executable {
     }
 }
 struct Values {
+    bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
     sampler: i32,
 }
@@ -842,6 +847,14 @@ impl Binding {
                 if self.client == Client::Es && program.vertex_only() {
                     return Err("GLES graphics program lacks a fragment shader".into());
                 }
+                let layout = program.blocks();
+                let limit = super::vertex::uniform_binding_limit(self.client);
+                if layout.blocks.len() > blocks::COMBINED
+                    || layout.blocks.iter().any(|b| b.binding >= limit)
+                    || layout.words.len() > program.uniform_words()
+                {
+                    return Err("invalid uniform block interface or binding".into());
+                }
                 let locations = table.programs[&name].bindings.resolve(program)?;
                 Ok((stages, locations))
             });
@@ -856,11 +869,17 @@ impl Binding {
                 },
                 locations,
             )) => {
+                let gather = blocks::Gather::plan(&program)?;
+                let mut bindings = [0; blocks::COMBINED];
+                for (dst, b) in bindings.iter_mut().zip(&program.blocks().blocks) {
+                    *dst = b.binding;
+                }
+                let default_words = program.uniform_words() - program.blocks().words.len();
                 let mut values = Vec::new();
                 values
-                    .try_reserve_exact(program.uniform_words())
+                    .try_reserve_exact(default_words)
                     .map_err(|_| OUT_OF_MEMORY)?;
-                values.resize(program.uniform_words(), 0.);
+                values.resize(default_words, 0.);
                 let builtin_mvp = program
                     .uniforms()
                     .iter()
@@ -881,7 +900,9 @@ impl Binding {
                     locations,
                     sources,
                     variants: Mutex::default(),
+                    gather,
                     values: Mutex::new(Values {
+                        bindings,
                         numeric: values,
                         sampler: 0,
                     }),
@@ -990,12 +1011,24 @@ impl Binding {
         } else {
             bin.variant(self.clip_mask, self.frames.draw_slots())?
         };
-        let src = lock(&bin.values);
         let mut values = Vec::new();
         values
-            .try_reserve_exact(src.numeric.len())
+            .try_reserve_exact(program.uniform_words())
             .map_err(|_| OUT_OF_MEMORY)?;
-        values.extend_from_slice(&src.numeric);
+        let (sampler, bindings) = {
+            let src = lock(&bin.values);
+            values.extend_from_slice(&src.numeric);
+            (src.sampler, (!bin.gather.is_empty()).then(|| src.bindings))
+        };
+        // Never wait on an SSBO producer or texture while holding a
+        // shared program lock. The installed executable pins this layout.
+        if let Some(bindings) = bindings {
+            let base = values.len();
+            values.resize(program.uniform_words(), 0.);
+            for input in &bin.gather {
+                input.fill(self, &program, &bindings, &mut values[base..])?;
+            }
+        }
         if let Some(word) = bin.builtin_mvp {
             // Fixed-function matrices are per-context. Save the current
             // value in this packet without mutating shared program uniforms.
@@ -1008,7 +1041,7 @@ impl Binding {
             .program
             .sampler()
             .filter(|_| !discard)
-            .map(|_| self.textures.capture(src.sampler))
+            .map(|_| self.textures.capture(sampler))
             .transpose()?;
         Ok(Recorded {
             program,

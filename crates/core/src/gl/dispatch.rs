@@ -491,6 +491,13 @@ fn parameter(t: &Objects, name: u32, pname: u32, is_shader: bool) -> Result<i32>
             0x8b83 => program.validated.into(),
             0x8b84 => len(&program.log),
             0x8b85 => program.shaders().len() as i32,
+            0x8a35 => program
+                .blocks()
+                .iter()
+                .map(|b| len(&b.name))
+                .max()
+                .unwrap_or(0),
+            0x8a36 => program.blocks().len() as i32,
             0x8b86 => interface::linked_uniforms(program).count() as i32,
             0x8b87 => interface::max_name(interface::linked_uniforms(program)),
             0x8b89 => program
@@ -609,7 +616,7 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         let table = lock(&c.objects);
         let link = table.program(p)?;
         let var = if UNIFORM {
-            interface::linked_uniforms(link).nth(index as usize)
+            Some(interface::uniform_at(link, index)?)
         } else {
             link.binary()
                 .ok()
@@ -617,10 +624,14 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         }
         .ok_or(INVALID_VALUE)?;
         string_output(var.name, capacity, length, name)?;
-        // SAFETY: two mandatory scalar outputs, validated above. The
-        // compiler currently accepts only non-array attributes and uniforms.
+        let count = if UNIFORM {
+            link.member(var.index).map_or(1, |u| u.array_size as i32)
+        } else {
+            1
+        };
+        // SAFETY: two mandatory scalar outputs, validated above.
         unsafe {
-            size.write_unaligned(1);
+            size.write_unaligned(count);
             ty.write_unaligned(var.ty)
         }
         Ok(())
@@ -787,6 +798,9 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x0cf2..=0x0cf5 | 0x0d33 | 0x8b4d | 0x84e0 | 0x8069 | 0x8919 | 0x84fd => {
             super::texture::integer(c, name)?
         }
+        // Only vertex and fragment programs accept uniform blocks here.
+        0x8a2b | 0x8a2d => super::objects::blocks::PER_STAGE as i32,
+        0x8a2e => (2 * super::objects::blocks::PER_STAGE) as i32,
         // Diagnostic geometry limits track the actual compiler. SSBO
         // atomics are independent of the atomic counter buffer interface.
         0x8de0 if !c.compatibility => 64,

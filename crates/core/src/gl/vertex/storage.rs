@@ -375,7 +375,7 @@ unsafe extern "C" fn query(name: u32, index: u32, out: *mut i32) {
             return Ok(());
         }
         let v = indexed(c, name, index)?;
-        let value = if name == BINDING {
+        let value = if matches!(name, BINDING | uniform::BINDING) {
             v as i32
         } else {
             i32::try_from(v).unwrap_or(i32::MAX)
@@ -433,8 +433,17 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
             unsafe { out.cast::<[i64; 4]>().write_unaligned(value) }
             return Ok(());
         }
-        let value = super::super::dispatch::integer(c, name)?;
-        unsafe { out.write_unaligned(i64::from(value)) }
+        let value = if name == uniform::BINDING {
+            // Do not sign-extend a GLuint name through a GLint query.
+            c.inputs
+                .uniform
+                .generic
+                .as_ref()
+                .map_or(0, |s| i64::from(lock(s).name))
+        } else {
+            i64::from(super::super::dispatch::integer(c, name)?)
+        };
+        unsafe { out.write_unaligned(value) }
         Ok(())
     })
 }
