@@ -481,10 +481,12 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
     for &profile in profiles {
         renderer(lines.next().context("missing UBO renderer")?, profile, bits)?;
         let expected = format!(
-            "uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768"
+            "uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768"
         );
+        let alternate = expected.replace("nonzero=invalid", "nonzero=mesa-alias");
+        let observed = lines.next();
         ensure!(
-            lines.next() == Some(expected.as_str()),
+            observed == Some(expected.as_str()) || observed == Some(alternate.as_str()),
             "incomplete {profile} UBO results"
         );
     }
@@ -499,15 +501,29 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
 #[test]
 fn uniform_blocks_require_complete_reflection_and_pixels_for_each_profile() {
     let log="CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
-uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
 CPU reference GLES vendor=Mesa/X.org renderer=llvmpipe (LLVM, 128 bits)
-uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
 uniform blocks verified profiles=2";
     let legacy="CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
-uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
 uniform blocks verified profiles=1";
     for (data, compat) in [(log, false), (legacy, true)] {
         verify_uniforms(data, "128", compat).unwrap();
+        verify_uniforms(
+            &data.replace("nonzero=invalid", "nonzero=mesa-alias"),
+            "128",
+            compat,
+        )
+        .unwrap();
+        assert!(
+            verify_uniforms(
+                &data.replace("nonzero=invalid", "nonzero=unrelated"),
+                "128",
+                compat
+            )
+            .is_err()
+        );
         verify_uniforms(&data.replace("128 bits", "256 bits"), "256", compat).unwrap();
         assert!(verify_uniforms(data, "256", compat).is_err());
         assert!(verify_uniforms(data, "128", !compat).is_err());

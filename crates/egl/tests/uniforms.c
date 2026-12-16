@@ -126,7 +126,8 @@ static bool block_value(GLuint program, GLuint block_id, GLenum key, GLint expec
     return true;
 }
 
-static bool reflect(GLuint p, unsigned profile, GLuint block_id, GLint *bias)
+static bool reflect(GLuint p, unsigned profile, GLuint block_id, GLint *bias,
+                    bool reference, bool *nonzero_alias)
 {
     const bool plain = profile == COMPAT;
     GLint n = -1;
@@ -189,7 +190,12 @@ static bool reflect(GLuint p, unsigned profile, GLuint block_id, GLint *bias)
     };
     GLuint queried[6];
     glGetUniformIndices(p, 6, aliases, queried);
-    TEST(queried[0] == ids[3] && queried[1] == ids[3]);
+    TEST(queried[0] == ids[3]);
+    /* ES 3.2 sections 7.3.1 and 7.6 identify this array by tint or
+     * tint[0]. Some software drivers also accept nonzero elements.
+     * Record their behavior separately from the driver requirement. */
+    *nonzero_alias = queried[1] == ids[3];
+    TEST(queried[1] == GL_INVALID_INDEX || (reference && *nonzero_alias));
     for (int i = 2; i < 6; ++i)
         TEST(queried[i] == GL_INVALID_INDEX);
     CHECK_GL();
@@ -302,13 +308,14 @@ static bool pixels(void)
     return true;
 }
 
-static bool exercise(unsigned profile)
+static bool exercise(unsigned profile, bool reference)
 {
     GLuint p = glCreateProgram();
     TEST(p && link_scene(p, profile));
     const GLuint block_id = glGetUniformBlockIndex(p, "Scene");
     GLint bias = -1;
-    TEST(reflect(p, profile, block_id, &bias));
+    bool nonzero_alias = false;
+    TEST(reflect(p, profile, block_id, &bias, reference, &nonzero_alias));
     GLint align = 0, capacity = 0, limit = 0;
     glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
     glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &capacity);
@@ -387,9 +394,10 @@ static bool exercise(unsigned profile)
     glDeleteProgram(p);
     CHECK_GL();
     printf("uniforms %s namespace=%s block=Scene bytes=80 offsets=0/32/40/48 "
-           "matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 "
+           "matrix=16 array=16 active=5 aliases=2 nonzero=%s draws=4 rebinds=2 orphans=1 "
            "rejected=3 pixels=256 buffer_bytes=768\n",
-           label[profile], profile == COMPAT ? "plain" : "qualified");
+           label[profile], profile == COMPAT ? "plain" : "qualified",
+           nonzero_alias ? "mesa-alias" : "invalid");
     return true;
 }
 
@@ -478,7 +486,7 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         goto done;
     printf("%s %s vendor=%s renderer=%s\n", reference ? "CPU reference" : "G31 diagnostic",
            label[profile], vendor, renderer);
-    result = exercise(profile) ? 0 : 1;
+    result = exercise(profile, reference) ? 0 : 1;
 done:
     if (result)
         fprintf(stderr, "Failed %s uniform block test (EGL 0x%04x)\n", label[profile], eglGetError());

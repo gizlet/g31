@@ -57,6 +57,9 @@ fn interface_indices_and_member_layouts_are_distinct_from_locations() {
                 c"Paint.rgba[-1]",
             ]
             .map(|s| s.as_ptr());
+            for name in [c"Paint.rgba[1]", c"Paint.rgba[00]", c"Paint.rgba[+0]"] {
+                assert_eq!(resource_index(p, UNIFORM, name.as_ptr()), u32::MAX);
+            }
             let mut ids = [99; 12];
             get_indices(p, 11, names.as_ptr(), ids.as_mut_ptr());
             assert_eq!(
@@ -68,7 +71,7 @@ fn interface_indices_and_member_layouts_are_distinct_from_locations() {
                     3,
                     4,
                     2,
-                    2,
+                    u32::MAX,
                     u32::MAX,
                     u32::MAX,
                     u32::MAX,

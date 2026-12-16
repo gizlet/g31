@@ -1,7 +1,6 @@
 //! Active uniform enumeration shared by desktop GL and GLES. A resource
 //! index addresses a linked variable, never a scalar slot in a draw.
 use super::*;
-use g31_compiler::graphics::blocks::Uniform;
 use std::ops::Range;
 
 #[cfg(test)]
@@ -38,34 +37,6 @@ fn with_link<T: Default>(program: u32, f: impl FnOnce(&Link, &Binding) -> Result
         let objects = lock(&c.objects);
         f(objects.program(program)?, c)
     })
-}
-
-pub(super) fn matches_name(member: &Uniform, name: &[u8]) -> bool {
-    let key = member.name.as_bytes();
-    if key == name {
-        return true;
-    }
-    let Some(root) = key.strip_suffix(b"[0]") else {
-        return false;
-    };
-    if root == name {
-        return true;
-    }
-    let Some(digits) = name
-        .strip_prefix(root)
-        .and_then(|s| s.strip_prefix(b"["))
-        .and_then(|s| s.strip_suffix(b"]"))
-    else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits.iter().all(u8::is_ascii_digit)
-        && digits
-            .iter()
-            .try_fold(0u32, |n, d| {
-                n.checked_mul(10)?.checked_add(u32::from(*d - b'0'))
-            })
-            .is_some_and(|i| i < member.array_size)
 }
 
 pub(super) fn indices(link: &Link, index: usize) -> Result<Range<usize>> {

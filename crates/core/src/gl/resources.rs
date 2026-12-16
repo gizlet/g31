@@ -120,11 +120,9 @@ impl<'a> Interface<'a> {
             return Err(INVALID_ENUM);
         }
         Ok(self.variables().enumerate().find(|(_, v)| {
-            if self.kind == UNIFORM
-                && let Some(member) = self.link.member(v.index)
-            {
-                return uniform::matches_name(member, name);
-            }
+            // ES 3.2 §7.3.1: only an exact active name or its final
+            // [0] suffix omitted. Block arrays have distinct resources,
+            // whereas a primitive member array has just one entry.
             let key = v.name.as_bytes();
             key == name || (self.kind != FEEDBACK && key.strip_suffix(b"[0]") == Some(name))
         }))
