@@ -1573,6 +1573,13 @@ fn submit_bound<'a>(
     };
     let restore =
         ds.is_some() && !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
+    // Use a local view. Context ownership serializes successive passes,
+    // and submissions through other views of the same file stay independent.
+    let threaded = c
+        .batch_encoder
+        .as_ref()
+        .map(|e| device.with_batch_encoder(e));
+    let device = threaded.as_ref().unwrap_or(device);
     let submitted = if multi {
         let targets = colors.each_ref().map(|p| {
             p.as_ref().map(|plane| MrtColor {

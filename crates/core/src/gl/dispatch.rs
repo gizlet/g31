@@ -66,6 +66,13 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
 }
 
 unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
+    let threaded = std::env::var_os("G31_GL_BATCH_CHECKS").as_deref()
+        == Some(std::ffi::OsStr::new("threaded"));
+    // SAFETY: pass through the window system's retained share handle.
+    unsafe { create_with_checks(client, share, threaded) }
+}
+
+unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Handle {
     let compatibility = client == g31_abi::DESKTOP_COMPAT;
     let client = match client {
         0x30a0 => Client::Es,
@@ -84,6 +91,12 @@ unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
     };
     let mut binding = Binding::new(client, group);
     binding.compatibility = compatibility;
+    if threaded {
+        let Ok(encoder) = g31_linux::BatchEncoder::shared() else {
+            return null_mut();
+        };
+        binding.batch_encoder = Some(encoder);
+    }
     allocate(Arc::new(Session {
         owner: Mutex::new(None),
         state: Mutex::new(State { binding, error: 0 }),
@@ -1062,6 +1075,36 @@ mod tests {
             assert_eq!(is_shader(s), 0);
             destroy(glx);
             destroy(egl);
+        }
+    }
+    #[test]
+    fn batch_mode_follows_context_handoff_and_is_independent_of_shared_objects() {
+        // SAFETY: both handles remain live until the new owner unbinds
+        // and the joining thread regains exclusive access.
+        unsafe {
+            for api in [0x30a0, 0x30a2, g31_abi::DESKTOP_COMPAT] {
+                let direct = create_with_checks(api, null_mut(), false);
+                assert!(bind(direct));
+                let threaded = create_with_checks(api, direct, true);
+                assert!(!threaded.is_null());
+                assert!(!current(|c| Ok(c.batch_encoder.is_some())));
+                assert!(bind(threaded));
+                assert!(current(|c| Ok(c.batch_encoder.is_some())));
+                assert!(bind(direct));
+                let key = threaded as usize;
+                std::thread::spawn(move || {
+                    let ctx = key as Handle;
+                    assert!(bind(ctx));
+                    assert!(current(|c| Ok(c.batch_encoder.is_some())));
+                    assert!(unbind(ctx));
+                })
+                .join()
+                .unwrap();
+                assert!(!current(|c| Ok(c.batch_encoder.is_some())));
+                assert!(unbind(direct));
+                destroy(threaded);
+                destroy(direct);
+            }
         }
     }
     #[test]

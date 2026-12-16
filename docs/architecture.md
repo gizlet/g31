@@ -50,6 +50,46 @@ Implementation and test modules serve different parts of the pipeline.
    hardware descriptors with GL. Normal enumeration exposes no physical devices. The opt-in diagnostic
    device reports API version zero.
 
+## GL batch checks
+
+Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`
+before creating a desktop GL or GLES context opts it into an experimental
+[CPU worker](../crates/execution/src/batch.rs). The setting follows
+the context across thread handoff. Shared GL objects and other users of
+the same render file, including Vulkan queues, retain their own mode.
+A requested worker that cannot start causes context creation to fail.
+
+The worker verifies the final address graph of both job chains as one
+unit. It receives only the owned mappings and edges. The caller can
+upload private geometry, code and fragment data while the worker checks
+addresses. Both checks must succeed before either job can be submitted.
+The caller still checks buffer leases at submission. The GL owner resolves
+the result in order. No completion callback or application pointer runs
+on this worker.
+
+[Large batches](../crates/linux/src/triangle/batch/verify.rs) with at
+least 128 draw slots are eligible. Small batches, external vertex streams,
+indirect patches and polygon source batches stay on the caller. One worker
+per loaded driver shares one waiting slot across devices. On saturation
+the caller keeps the original graph and performs both checks directly.
+The last client drains and joins the worker. The independent timeline and
+fence service remains available even with the waiting slot occupied.
+
+Run the [CPU comparison](../crates/linux/src/triangle/batch/tests/threaded.rs)
+in isolation with the following command.
+
+```console
+cargo test --offline --locked --release -p g31-linux --lib triangle::batch::tests::threaded::batch_check_profile -- --ignored --exact --nocapture
+```
+
+The two arms alternate and include a host memory copy. Each emits raw
+nanoseconds after four warmup pairs. The test forces both modes even
+below 128 slots to allow review of the experimental cutoff. Host tests
+have yet to show a consistent benefit. This switch covers address
+verification only. Drawing, descriptor encoding, GPU waits and presentation
+remain outside the worker. Target throughput and latency require board
+measurements.
+
 ## Sampling and pixel transfers
 
 The [texture implementation](../crates/core/src/gl/texture.rs) keeps

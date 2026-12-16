@@ -722,6 +722,7 @@ pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
     pub(super) legacy: super::legacy::State,
     pub(super) compatibility: bool,
+    pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
     pub(super) pack: super::pack::Pack,
@@ -744,6 +745,7 @@ impl Binding {
         Self {
             legacy: Default::default(),
             compatibility: false,
+            batch_encoder: None,
             inputs: Default::default(),
             textures: Default::default(),
             pack: Default::default(),
