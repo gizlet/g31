@@ -3,6 +3,7 @@ use super::*;
 use g31_abi::{Api, FrameApi, GL_COPY_TEX, GlApi, blit::Target};
 use std::sync::OnceLock;
 mod lists;
+mod ownership;
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -23,6 +24,7 @@ struct Trace {
     context_free: bool,
     tls_free: bool,
     rebind: Option<P>,
+    restore: Option<P>,
     old_calls: u32,
 }
 
@@ -61,6 +63,9 @@ extern "C" fn flush() -> i32 {
             // SAFETY: the test keeps both core sessions alive.
             unsafe {
                 (table().bind)(next);
+                if let Some(original) = t.restore.take() {
+                    (table().bind)(original);
+                }
             }
         }
         let rc = std::mem::take(&mut t.flush_failure);

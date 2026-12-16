@@ -509,9 +509,13 @@ pub fn unbind() {
             }
         }
         *b = None;
+        copy::rebound();
     });
 }
 pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
+    if copy::locked() {
+        return Err(BAD_ACCESS);
+    }
     if ctx.is_null() {
         // Validate before touching the old binding. A lost context cannot
         // flush again, but its owning thread must still be able to detach it.
@@ -589,6 +593,7 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                 draw: back,
                 read: front,
             });
+            copy::rebound();
             Ok(())
         })
     })

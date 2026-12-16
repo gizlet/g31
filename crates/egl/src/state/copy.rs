@@ -3,6 +3,56 @@
 use super::*;
 use g31_abi::{FrameCopy, FrameReplay, copy::Request};
 
+thread_local! {
+    static EPOCH:Cell<u64>=const{Cell::new(0)};
+    static LOCKED:Cell<bool>=const{Cell::new(false)};
+}
+
+pub(super) fn rebound() {
+    EPOCH.set(EPOCH.get().wrapping_add(1));
+}
+
+// Re-entering make-current or release-thread here would recursively
+// flush a context or drawable whose mutex is held by this same thread.
+pub(crate) fn locked() -> bool {
+    LOCKED.get()
+}
+struct Guard;
+impl Guard {
+    fn enter() -> Self {
+        LOCKED.set(true);
+        Self
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        LOCKED.set(false);
+    }
+}
+
+struct Binding {
+    epoch: u64,
+    context: Weak<Mutex<Context>>,
+    read: Option<Weak<Mutex<Surface>>>,
+    draw: Option<Weak<Mutex<Surface>>>,
+}
+impl Binding {
+    fn snapshot(c: &Current) -> Self {
+        Self {
+            epoch: EPOCH.get(),
+            context: Arc::downgrade(&c.context),
+            read: c.read.as_ref().map(Arc::downgrade),
+            draw: c.draw.as_ref().map(Arc::downgrade),
+        }
+    }
+    fn matches(&self, c: &Current) -> bool {
+        self.epoch == EPOCH.get()
+            && self.context.as_ptr() == Arc::as_ptr(&c.context)
+            && self.read.as_ref().map(Weak::as_ptr) == c.read.as_ref().map(Arc::as_ptr)
+            && self.draw.as_ref().map(Weak::as_ptr) == c.draw.as_ref().map(Arc::as_ptr)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +138,9 @@ extern "C" fn sub_image(
 }
 
 fn owns(frame: &FrameReplay) -> bool {
+    if locked() {
+        return false;
+    }
     current(false, false, |c, _| {
         let Some(table) = c.gl() else {
             return false;
@@ -134,6 +187,9 @@ unsafe extern "C" fn calls(n: i32, ty: u32, lists: Proc) {
 // Terminal execution, including nested replay. Calling frame.copy here
 // would record the operation a second time during COMPILE_AND_EXECUTE.
 extern "C" fn submit_copy(request: Request) {
+    if locked() {
+        return;
+    }
     let Some(frame) = extension() else { return };
     let Some((owner, table, lost)) = CURRENT.with_borrow(|slot| {
         let bound = slot.as_ref()?;
@@ -141,7 +197,7 @@ extern "C" fn submit_copy(request: Request) {
         if c.stale() {
             return None;
         }
-        Some((Arc::downgrade(&bound.context), c.gl()?, c.lost))
+        Some((Binding::snapshot(bound), c.gl()?, c.lost))
     }) else {
         return;
     };
@@ -156,10 +212,13 @@ extern "C" fn submit_copy(request: Request) {
     }
     // Drop the outer TLS borrow and context lock before resolving server
     // waits. Flush draws only. A copy must not finish unrelated compute.
-    let flushed = flush_current();
+    let flushed = {
+        let _guard = Guard::enter();
+        flush_current()
+    };
     let Some((context, read, handle)) = CURRENT.with_borrow(|slot| {
         let bound = slot.as_ref()?;
-        if owner.as_ptr() != Arc::as_ptr(&bound.context) {
+        if !owner.matches(bound) {
             return None;
         }
         let handle = lock(&bound.context).shader.as_ref()?.handle;
@@ -169,17 +228,25 @@ extern "C" fn submit_copy(request: Request) {
     };
     // SAFETY: the retained context owns the handle. A native back-buffer
     // acquisition can call out to the surface registry before the copy.
-    let active = || unsafe { (table.is_current)(handle) };
+    let active = || {
+        CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|c| owner.matches(c)))
+            && unsafe { (table.is_current)(handle) }
+    };
     if !active() {
         return;
     }
     if let Err(error) = flushed {
         return (table.record_error)(gl_error(error));
     }
-    let error = if (frame.base.bound)(true) {
+    let fbo = (frame.base.bound)(true);
+    if !active() {
+        return;
+    }
+    let error = if fbo {
         // SAFETY: the core resolves its current read FBO itself.
         unsafe { (frame.copy_tex)(request, null()) }
     } else if let Some(read) = read {
+        let _guard = Guard::enter();
         let mut locked = lock(&read);
         match locked.blit_target(false) {
             // SAFETY: the read surface lock keeps storage alive through

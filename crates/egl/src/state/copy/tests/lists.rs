@@ -43,7 +43,7 @@ fn owner(read: bool, client: u32) -> Owner {
     });
     Owner::open(read, client, api, playback_gl())
 }
-fn compatibility(read: bool) -> Owner {
+pub(super) fn compatibility(read: bool) -> Owner {
     owner(read, g31_abi::DESKTOP_COMPAT)
 }
 
