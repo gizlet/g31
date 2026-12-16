@@ -144,6 +144,57 @@ framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
 
+### Framebuffer copies to textures
+
+The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves
+`GL_READ_FRAMEBUFFER` and its selected color attachment. Binding another
+draw FBO does not redirect the source. The EGL read surface and GLX
+read drawable use top-down storage. FBOs and destination texture levels
+use lower-left coordinates. Copies clip only the source intersection
+and keep the corresponding destination offset. Pixel store settings,
+pack and unpack buffers, the viewport and the scissor do not take part.
+
+[GL 3.3 section 3.8.4](https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf#page=168)
+and [ES 3.2 section 8.6](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=191)
+have separate conversion rules. The implemented subset copies normalized
+2D color into R8, RG8, RGB8 and RGBA8. Desktop GL can also define SRGB8
+and SRGB8_ALPHA8 from a linear source. Both profiles can update those
+existing sRGB levels. Stored bytes are preserved through the copy. Sampling
+a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
+multisampled read FBO requires an explicit resolve first. Renderable
+attachments remain limited to the supported four-channel and external
+formats. Integer, compressed and depth copies and cube faces are outside
+this path.
+
+A [texture generation](../crates/core/src/gl/texture/copy.rs) pins one
+absolute mip level. If both images are host-backed, a private replacement
+gets the exact selected rows. A rendered image or default surface uses
+the GPU blit program with nearest sampling. Partial copies first preserve
+the destination's untouched pixels. The new level becomes visible after
+the final fence and an identity check. An imported subimage updates the
+existing sibling storage. GPU-backed levels charge the padded row pitch
+and rounded page allocation until the last driver reference retires.
+[Host uploads](../crates/linux/src/memory/rows.rs) use one image lease
+and cache synchronization interval for all rows in a rectangle.
+
+The core negotiates two independent table tails after the original
+56-byte framebuffer prefix. `GL_COPY_TEX` provides the immediate operation.
+`GL_COPY_LIST` additionally enables [compatibility list playback](../crates/core/src/gl/legacy/replay.rs).
+Compiled copies store the command arguments. During replay the core releases
+its state lock at the copy instruction, asks the current vendor to supply
+the read surface, and checks that the original owner is still current
+before moving to the next instruction. Neither the callback nor the surface
+is stored in a list. Compiling a list does not acquire a read surface.
+As specified for [GL 3.1 with ARB_compatibility](https://registry.khronos.org/OpenGL/specs/gl/glspec31undep.pdf#page=440),
+copy argument errors are reported on each execution. A compile-and-execute
+list also reports them during its initial execution.
+
+[The packaged probe](../crates/egl/tests/copy.c) checks 21 images of
+16 × 16 pixels in each profile using distinct read and draw bindings,
+mutable and immutable levels, undersized PBOs, errors and channel rules.
+The software reference runs twice, with the two llvmpipe vector widths.
+Only an explicit board run can test G31 execution and actual display memory.
+
 ## Compressed 2D textures
 
 The [GL level store](../crates/core/src/gl/texture/blocks.rs) retains

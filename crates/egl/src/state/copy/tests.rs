@@ -2,6 +2,7 @@
 use super::*;
 use g31_abi::{Api, FrameApi, GL_COPY_TEX, GlApi, blit::Target};
 use std::sync::OnceLock;
+mod lists;
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -142,6 +143,8 @@ fn provider(copy: bool) -> &'static Api {
             gl: gl_table,
             ..*core()
         };
+        // This provider stops exactly after the FrameCopy prefix.
+        api.header.features &= !g31_abi::GL_COPY_LIST;
         if copy {
             api.header.features |= GL_COPY_TEX;
         } else {
@@ -164,14 +167,20 @@ fn surface(key: usize, opaque: bool) -> Arc<Mutex<Surface>> {
 struct Owner(Arc<Mutex<Context>>);
 impl Owner {
     fn new(read: bool) -> Self {
+        Self::open(read, 0x30a0, provider(true), table())
+    }
+    fn open(read: bool, client: u32, provider: &'static Api, table: &'static GlApi) -> Self {
         LOG.with_borrow_mut(|t| *t = Trace::default());
-        PROVIDER.set(Some(provider(true)));
-        let table = table();
+        PROVIDER.set(Some(provider));
         // SAFETY: this test owns the context through unbind.
-        let handle = unsafe { (table.create)(0x30a0, null_mut()) };
+        let handle = unsafe { (table.create)(client, null_mut()) };
         assert!(!handle.is_null() && unsafe { (table.bind)(handle) });
         let context = Arc::new(Mutex::new(Context {
-            client: 0x30a0,
+            client: if client == g31_abi::DESKTOP_COMPAT {
+                0x30a2
+            } else {
+                client
+            },
             shader: Some(Shader { table, handle }),
             ..Default::default()
         }));

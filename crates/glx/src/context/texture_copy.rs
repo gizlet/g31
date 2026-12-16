@@ -1,7 +1,7 @@
 //! GL texture copies must follow the current read drawable, which may
 //! differ from the one whose outstanding work is submitted first.
 use super::*;
-use g31_abi::{Api, FrameCopy, blit::Target, copy::Request};
+use g31_abi::{Api, FrameCopy, FrameReplay, blit::Target, copy::Request};
 
 #[cfg(test)]
 mod tests;
@@ -12,10 +12,26 @@ fn extension(api: &Api) -> Option<&FrameCopy> {
     unsafe { api.frame_copy() }
 }
 
+fn replay() -> Option<&'static FrameReplay> {
+    static TABLE: std::sync::OnceLock<Option<&'static FrameReplay>> = std::sync::OnceLock::new();
+    // SAFETY: the negotiated frame table belongs to the resident core.
+    *TABLE.get_or_init(|| unsafe { g31_abi::core(crate::REQUIRED)?.frame_replay() })
+}
+
 pub(crate) fn lookup<'a>(name: &[u8], api: impl FnOnce() -> Option<&'a Api>) -> Option<Proc> {
     let entry = match name {
         b"glCopyTexImage2D" => image as Proc,
         b"glCopyTexSubImage2D" => sub_image as Proc,
+        b"glCallList" | b"glCallLists" => {
+            // SAFETY: only the current lookup borrows this provider. On
+            // older cores let the general resolver find the original PFN.
+            unsafe { api()?.frame_replay()? };
+            return Some(if name == b"glCallList" {
+                call as Proc
+            } else {
+                calls as Proc
+            });
+        }
         _ => return None,
     };
     Some(if api().and_then(extension).is_some() {
@@ -35,7 +51,7 @@ extern "C" fn image(
     height: i32,
     border: i32,
 ) {
-    submit_copy(Request {
+    record_copy(Request {
         target,
         level,
         internal,
@@ -55,7 +71,7 @@ extern "C" fn sub_image(
     width: i32,
     height: i32,
 ) {
-    submit_copy(Request {
+    record_copy(Request {
         target,
         level,
         internal: 0,
@@ -66,9 +82,52 @@ extern "C" fn sub_image(
     });
 }
 
-fn submit_copy(request: Request) {
+fn owns(frame: &FrameReplay) -> bool {
+    with_current(|_, cur, state| {
+        if !std::ptr::eq(cur.context.gl.frame(), &frame.base.base) {
+            state.fail(INVALID_OPERATION);
+            false
+        } else {
+            true
+        }
+    })
+}
+
+fn record_copy(request: Request) {
+    if let Some(frame) = replay() {
+        if owns(frame) {
+            (frame.copy)(request, submit_copy);
+        }
+    } else {
+        submit_copy(request);
+    }
+}
+
+extern "C" fn call(name: u32) {
+    // The GLX state lock must not span playback. submit_copy takes
+    // it only when an actual copy is encountered in the list.
+    if let Some(frame) = replay()
+        && owns(frame)
+    {
+        (frame.call)(name, submit_copy);
+    }
+}
+
+unsafe extern "C" fn calls(n: i32, ty: u32, lists: Proc) {
+    if let Some(frame) = replay()
+        && owns(frame)
+    {
+        // SAFETY: the borrowed offset array is consumed synchronously.
+        unsafe { (frame.calls)(n, ty, lists, submit_copy) }
+    }
+}
+
+extern "C" fn submit_copy(request: Request) {
     with_current(|c, current, state| {
-        let Some(frame) = g31_abi::core(crate::REQUIRED).and_then(extension) else {
+        let Some(frame) = replay()
+            .map(|r| &r.base)
+            .or_else(|| g31_abi::core(crate::REQUIRED).and_then(extension))
+        else {
             return;
         };
         if !std::ptr::eq(current.context.gl.frame(), &frame.base) {

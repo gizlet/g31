@@ -2,6 +2,7 @@
 use super::*;
 use g31_abi::{FrameApi, GL_COPY_TEX, GlApi};
 use std::{cell::Cell, sync::OnceLock};
+mod lists;
 
 thread_local! {
     static READ:Mutex<()> = const {Mutex::new(())};
@@ -53,7 +54,7 @@ extern "C" fn old() -> *const GlApi {
 #[test]
 fn optional_names_require_the_complete_prefix_and_a_current_glx_owner() {
     let mut api = Api { gl: old, ..*core() };
-    api.header.features &= !GL_COPY_TEX;
+    api.header.features &= !(GL_COPY_TEX | g31_abi::GL_COPY_LIST);
     let names = [
         b"glCopyTexImage2D".as_slice(),
         b"glCopyTexSubImage2D".as_slice(),
@@ -62,9 +63,16 @@ fn optional_names_require_the_complete_prefix_and_a_current_glx_owner() {
         assert_eq!(lookup(name, || None), Some(null()));
         assert_eq!(lookup(name, || Some(&api)), Some(null()));
     }
+    for name in [b"glCallList".as_slice(), b"glCallLists".as_slice()] {
+        assert_eq!(lookup(name, || None), None);
+        assert_eq!(lookup(name, || Some(&api)), None);
+    }
     assert_eq!(OLD_CALLS.get(), 0);
     api.header.features |= GL_COPY_TEX;
     api.gl = gl;
+    for name in [b"glCallList".as_slice(), b"glCallLists".as_slice()] {
+        assert_eq!(lookup(name, || Some(&api)), None);
+    }
     let [a, b] = names.map(|n| lookup(n, || Some(&api)).unwrap());
     assert!(!a.is_null() && !b.is_null());
     assert!(lookup(b"glReadPixels", || panic!()).is_none());
