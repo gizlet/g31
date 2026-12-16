@@ -255,6 +255,52 @@ fn status_and_all_guard_regions_must_survive_a_complete_job() {
 }
 
 #[test]
+fn guard_blocks_and_their_unaligned_tails_reject_corruption() {
+    for count in [3, 6, 96, 3048, 3066] {
+        let p = Plan::new(2, count, -15, 4, 12, true)
+            .unwrap()
+            .prepare(Addresses {
+                indices: Span {
+                    va: DEFAULT.indices.va,
+                    bytes: u64::from(count) * 2,
+                },
+                vertices: Span {
+                    va: DEFAULT.vertices.va,
+                    bytes: 0x20000,
+                },
+                ..DEFAULT
+            })
+            .unwrap();
+        let job = retired(&p);
+        let mut mem = vec![0; SCRATCH_BYTES as usize];
+        p.initialize(&mut mem).unwrap();
+        let start = (p.status().va - DEFAULT.scratch) as usize;
+        let after = start + p.status().bytes as usize;
+        let stream_end = (STREAM_OFFSET + p.stream().bytes) as usize;
+        mem[start..after].fill(0);
+        mem[STREAM_OFFSET as usize..stream_end].fill(0x7d);
+        p.completed(&job, &mem).unwrap();
+        for range in [stream_end..start, start..after, after..mem.len()] {
+            for block in range.clone().step_by(64) {
+                for i in [block, (block + 63).min(range.end - 1)] {
+                    mem[i] ^= 128;
+                    assert_eq!(
+                        p.completed(&job, &mem),
+                        Err(Error::InvalidScratch),
+                        "count={count}, byte={i}"
+                    );
+                    mem[i] ^= 128;
+                }
+            }
+        }
+        // A nonzero status still takes the per-lane path, even if it
+        // appears in the last incomplete block.
+        mem[after - 4] = 1;
+        p.completed(&job, &mem).unwrap();
+    }
+}
+
+#[test]
 fn status_must_be_possible_for_the_declared_binding() {
     let mut mem = vec![0; SCRATCH_BYTES as usize];
     for stride in [0, 4] {

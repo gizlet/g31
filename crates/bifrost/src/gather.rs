@@ -221,6 +221,13 @@ impl Plan {
     }
 }
 
+// Retain every guard byte. A fixed-size equality check lets the compiler
+// use wide loads even when a short stream leaves almost 40 KiB of padding.
+fn uniform<const BYTE: u8>(bytes: &[u8]) -> bool {
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    blocks.iter().all(|b| *b == [BYTE; 64]) && tail.iter().all(|&b| b == BYTE)
+}
+
 impl Prepared {
     pub fn job(&self) -> &[u8; COMPUTE_BYTES] {
         &self.job
@@ -289,8 +296,13 @@ impl Prepared {
         let skip = (self.status.va - self.stream.va - self.stream.bytes) as usize;
         let (before, rest) = suffix.split_at(skip);
         let (statuses, after) = rest.split_at(self.status.bytes as usize);
-        if before.iter().chain(after).any(|&b| b != GUARD) {
+        if !uniform::<GUARD>(before) || !uniform::<GUARD>(after) {
             return Err(Error::InvalidScratch);
+        }
+        // Most batches have valid input in every lane. If a single
+        // status is exceptional, use the precise per-lane rules below.
+        if self.vertices.is_some() && uniform::<0>(statuses) {
+            return Ok(());
         }
         for word in statuses.as_chunks::<4>().0 {
             match u32::from_le_bytes(*word) {
