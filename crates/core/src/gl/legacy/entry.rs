@@ -28,7 +28,7 @@ extern "C" fn is_list(id: u32) -> u8 {
     immediate(|c| Ok(lock(&c.objects).lists.names.contains_key(&id) as u8))
 }
 extern "C" fn call_list(id: u32) {
-    emit(Op::Call(id));
+    replay::call(id, crate::gl::framebuffer::direct_copy);
 }
 extern "C" fn edge_flag(v: u8) {
     emit(Op::Edge(v != 0))
@@ -91,18 +91,8 @@ pub(super) unsafe fn offsets(n: i32, format: u32, src: *const c_void) -> Result<
     Ok(result.into())
 }
 unsafe extern "C" fn call_lists(n: i32, format: u32, src: *const c_void) {
-    current(|c| {
-        // Reject an unsupported profile before touching the client array.
-        if !c.compatibility {
-            return Err(INVALID_OPERATION);
-        }
-        let op = match unsafe { offsets(n, format, src) } {
-            Ok(names) if names.is_empty() => return Ok(()),
-            Ok(names) => Op::Calls(names),
-            Err(e) => Op::Invalid(e),
-        };
-        issue(c, op, super::super::legacy_draw::submit)
-    })
+    // SAFETY: forward the original input pointer to the synchronous decoder.
+    unsafe { replay::calls(n, format, src, crate::gl::framebuffer::direct_copy) }
 }
 
 extern "C" fn begin(mode: u32) {

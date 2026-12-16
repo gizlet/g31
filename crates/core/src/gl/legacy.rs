@@ -17,6 +17,7 @@ use std::{
 mod arrays_test;
 mod entry;
 mod matrix;
+pub(super) mod replay;
 pub(super) use entry::lookup;
 #[cfg(test)]
 mod routing_tests;
@@ -53,6 +54,7 @@ enum Op {
     ActiveTexture(u32),
     TextureParameter(u32, u32, texture::Value),
     Upload(Arc<texture::Upload>),
+    Copy(g31_abi::copy::Request),
     Normal([f32; 3]),
     Edge(bool),
     Matrix(Arc<matrix::Op>),
@@ -430,29 +432,35 @@ struct Execution {
     error: Option<u32>,
 }
 impl Execution {
-    fn call(&mut self, c: &mut Binding, name: u32, depth: usize) {
+    fn call(&mut self, scope: &mut impl replay::Context, name: u32, depth: usize) {
         if depth == MAX_NESTING {
             return;
         }
         // Release the shared namespace before evaluating commands or drawing.
-        let list = lock(&c.objects).lists.names.get(&name).cloned().flatten();
+        let list = lock(&scope.binding().objects)
+            .lists
+            .names
+            .get(&name)
+            .cloned()
+            .flatten();
         if let Some(list) = list {
             for command in &list.ops {
                 if self.left == 0 {
                     self.error.get_or_insert(OUT_OF_MEMORY);
                     break;
                 }
-                self.visit(c, command, depth + 1);
+                self.visit(scope, command, depth + 1);
             }
         }
     }
 
-    fn visit(&mut self, c: &mut Binding, op: &Op, depth: usize) {
+    fn visit(&mut self, scope: &mut impl replay::Context, op: &Op, depth: usize) {
         if self.left == 0 {
             self.error.get_or_insert(OUT_OF_MEMORY);
             return;
         }
         self.left -= 1;
+        let c = scope.binding();
         let result = match op {
             Op::Edge(edge) => {
                 c.legacy.current.edge = *edge;
@@ -486,7 +494,7 @@ impl Execution {
             Op::Invalid(e) => Err(*e),
             Op::Call(0) => Err(INVALID_VALUE),
             Op::Call(name) => {
-                self.call(c, *name, depth);
+                self.call(scope, *name, depth);
                 Ok(())
             }
             Op::Calls(names) => {
@@ -500,7 +508,7 @@ impl Execution {
                         break;
                     }
                     self.left -= 1;
-                    self.call(c, base.wrapping_add(offset), depth);
+                    self.call(scope, base.wrapping_add(offset), depth);
                 }
                 Ok(())
             }
@@ -558,6 +566,11 @@ impl Execution {
             Op::DrawBuffers(modes) => c.apply_draw_buffers(modes, true),
             Op::ColorState(slot, change) => change.apply(c, *slot),
             Op::PrimitiveChange(change) => change.apply(c),
+            Op::Copy(request) => request.validate().map(|()| {
+                if !scope.copy(*request, &mut self.error) {
+                    self.left = 0;
+                }
+            }),
             Op::Upload(data) => {
                 // Nested calls can repeatedly reference the same payload.
                 // Bound copied bytes per top-level replay as well as the
@@ -579,6 +592,11 @@ impl Execution {
 }
 
 fn issue(c: &mut Binding, command: Op, draw: Draw) -> Result<()> {
+    play(c, command, draw)
+}
+
+fn play(scope: &mut impl replay::Context, command: Op, draw: Draw) -> Result<()> {
+    let c = scope.binding();
     if !c.compatibility {
         return Err(INVALID_OPERATION);
     }
@@ -610,7 +628,7 @@ fn issue(c: &mut Binding, command: Op, draw: Draw) -> Result<()> {
         left: REPLAY_BUDGET,
         error: None,
     };
-    execution.visit(c, &command, 0);
+    execution.visit(scope, &command, 0);
     execution.error.map_or(Ok(()), Err)
 }
 

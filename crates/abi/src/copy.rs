@@ -1,6 +1,9 @@
 //! A synchronous framebuffer-to-texture transfer. The source rectangle is
 //! in GL coordinates, independent of the client's pixel pack/unpack state.
 
+/// Apply one already resolved command. Never stored by the core.
+pub type Apply = extern "C" fn(Request);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {

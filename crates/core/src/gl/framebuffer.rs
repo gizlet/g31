@@ -48,20 +48,26 @@ const INCOMPLETE_READ_BUFFER: u32 = 0x8cdc;
 const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
-static API: g31_abi::FrameCopy = g31_abi::FrameCopy {
-    base: FrameApi {
-        associate,
-        bound,
-        flush,
-        read,
-        bind,
-        flush_depth: vertex::flush_depth,
-        blit: blit::invoke,
+pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
+static API: g31_abi::FrameReplay = g31_abi::FrameReplay {
+    base: g31_abi::FrameCopy {
+        base: FrameApi {
+            associate,
+            bound,
+            flush,
+            read,
+            bind,
+            flush_depth: vertex::flush_depth,
+            blit: blit::invoke,
+        },
+        copy_tex: blit::copy::invoke,
     },
-    copy_tex: blit::copy::invoke,
+    copy: super::legacy::replay::copy,
+    call: super::legacy::replay::call,
+    calls: super::legacy::replay::calls,
 };
 pub(super) extern "C" fn table() -> *const FrameApi {
-    &API.base
+    std::ptr::addr_of!(API).cast()
 }
 
 #[derive(Clone)]

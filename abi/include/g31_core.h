@@ -44,6 +44,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GRAPHICS_INDIRECT (UINT64_C(1) << 38)
 #define G31_GRAPHICS_COUNT (UINT64_C(1) << 39)
 #define G31_GL_COPY_TEX (UINT64_C(1) << 40)
+#define G31_GL_COPY_LIST (UINT64_C(1) << 41)
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
 #define G31_INDIRECT_DRAWS 64u
@@ -95,6 +96,16 @@ struct g31_frame_copy {
     /* Borrow the default read target until return, or NULL for an FBO.
      * Returns a GL error or zero. */
     uint32_t (*copy_tex)(struct g31_copy_request, const struct g31_blit_target *read);
+};
+/* GL_COPY_LIST borrows apply only during the command. A display list
+ * retains GL arguments alone. At execution the vendor resolves the
+ * current read surface and calls base.copy_tex synchronously. */
+typedef void (*g31_apply_copy)(struct g31_copy_request);
+struct g31_frame_replay {
+    struct g31_frame_copy base;
+    void (*copy)(struct g31_copy_request, g31_apply_copy apply);
+    void (*call)(uint32_t name, g31_apply_copy apply);
+    void (*calls)(int32_t n, uint32_t type, const void *names, g31_apply_copy apply);
 };
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,

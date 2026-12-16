@@ -51,6 +51,40 @@ fn region(
     .ok_or(INVALID_OPERATION)
 }
 
+#[test]
+fn default_and_offscreen_copies_visit_the_same_logical_texel_centers() {
+    // Include narrow mip levels and non-power-of-two padded surfaces.
+    for src in [[1, 1], [13, 17], [1023, 769], [16_384, 16_383]] {
+        for top_down in [false, true] {
+            for start in [[0, 0], src.map(|n| n / 3), src.map(|n| n - 1)] {
+                let size = std::array::from_fn(|i| (src[i] - start[i]).min(17));
+                let area = texture::copy::Rect {
+                    src: start,
+                    dst: [7, 13],
+                    size,
+                };
+                let clipped = region(area, src, [30, 36], top_down).unwrap();
+                assert_eq!(clipped.area, [7, 13, size[0] as i32, size[1] as i32]);
+                for axis in 0..2 {
+                    let a = clipped.uv[0][axis];
+                    let b = clipped.uv[1 << axis][axis];
+                    for i in 0..size[axis] {
+                        let center = (i as f32 + 0.5) / size[axis] as f32;
+                        let sample = ((a + (b - a) * center) * src[axis] as f32).floor() as u32;
+                        let logical = start[axis] + i;
+                        let physical = if axis == 1 && top_down {
+                            src[axis] - 1 - logical
+                        } else {
+                            logical
+                        };
+                        assert_eq!(sample, physical);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn submit(device: &Device, job: Job) -> Result<()> {
     if device.is_lost() {
         return Err(LOST);
@@ -110,7 +144,16 @@ pub(in crate::gl) unsafe extern "C" fn invoke(req: TexCopy, target: *const Targe
     .unwrap_or(INVALID_OPERATION)
 }
 
-fn direct(req: TexCopy) {
+pub(in crate::gl) fn copy_fbo(c: &mut Binding, req: TexCopy) -> Result<()> {
+    // SAFETY: no window system tokens are passed.
+    let result = unsafe { run(c, req, null()) };
+    if result == Err(LOST) {
+        vertex::lose(c)
+    }
+    result
+}
+
+pub(in crate::gl) extern "C" fn direct(req: TexCopy) {
     // SAFETY: raw core calls have no window system read surface.
     let err = unsafe { invoke(req, null()) };
     if err != 0 {
@@ -127,15 +170,18 @@ pub(in crate::gl) extern "C" fn image(
     h: i32,
     border: i32,
 ) {
-    direct(TexCopy {
-        target,
-        level,
-        internal,
-        border,
-        rect: [x, y, w, h],
-        dst: [0, 0],
-        sub: false,
-    })
+    crate::gl::legacy::replay::copy(
+        TexCopy {
+            target,
+            level,
+            internal,
+            border,
+            rect: [x, y, w, h],
+            dst: [0, 0],
+            sub: false,
+        },
+        direct,
+    )
 }
 pub(in crate::gl) extern "C" fn sub(
     target: u32,
@@ -147,13 +193,16 @@ pub(in crate::gl) extern "C" fn sub(
     w: i32,
     h: i32,
 ) {
-    direct(TexCopy {
-        target,
-        level,
-        internal: 0,
-        border: 0,
-        rect: [x, y, w, h],
-        dst: [dx, dy],
-        sub: true,
-    })
+    crate::gl::legacy::replay::copy(
+        TexCopy {
+            target,
+            level,
+            internal: 0,
+            border: 0,
+            rect: [x, y, w, h],
+            dst: [dx, dy],
+            sub: true,
+        },
+        direct,
+    )
 }

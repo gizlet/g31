@@ -180,6 +180,12 @@ _Static_assert(G31_GL_COPY_TEX == (UINT64_C(1)<<40), "copy texture feature");
 _Static_assert(sizeof(struct g31_copy_request)==44, "texture copy request");
 _Static_assert(offsetof(struct g31_copy_request,sub)==40, "subimage selector");
 _Static_assert(sizeof(struct g31_frame_copy)==64, "extended framebuffer table");
+_Static_assert(G31_GL_COPY_LIST == (UINT64_C(1)<<41), "display list copy feature");
+_Static_assert(sizeof(struct g31_frame_replay)==88, "display list table");
+_Static_assert(offsetof(struct g31_frame_replay,base)==0,"texture copy prefix");
+_Static_assert(offsetof(struct g31_frame_replay,copy)==64,"copy entry");
+_Static_assert(offsetof(struct g31_frame_replay,call)==72,"call entry");
+_Static_assert(offsetof(struct g31_frame_replay,calls)==80,"call array entry");
 _Static_assert(offsetof(struct g31_frame_copy,base)==0, "framebuffer prefix");
 _Static_assert(offsetof(struct g31_frame_copy,copy_tex)==56, "copy texture callback");
 _Static_assert(sizeof(struct g31_blit_request)==40 && sizeof(struct g31_blit_target)==32, "blit argument layouts");
@@ -657,6 +663,21 @@ static int blits(const struct g31_gl_api *gl) {
     return glGetError() ? 69 : 0;
 }
 
+static _Thread_local const struct g31_gl_api *copy_gl;
+static _Thread_local unsigned replayed, unexpected;
+static void replay_copy(struct g31_copy_request r) {
+    const struct g31_frame_copy *frame=(const void *)copy_gl->framebuffer();
+    /* This calls back into the current context. The list runner must have
+     * released its state lock before asking the vendor for the image. */
+    uint32_t e=frame->copy_tex(r,NULL);
+    if (e) copy_gl->record_error(e);
+    ++replayed;
+}
+static void wrong_provider(struct g31_copy_request r) {
+    (void)r;
+    ++unexpected;
+}
+
 /* Check the actual installed core without a display or a DRM file. Distinct
  * uploaded pixels catch implementations that always read attachment zero. */
 static int color_slots(const struct g31_gl_api *gl, uint32_t client) {
@@ -739,6 +760,51 @@ static int color_slots(const struct g31_gl_api *gl, uint32_t client) {
     glReadBuffer(FIRST);
     frame->read(0,0,1,1,RGBA,BYTE,&got);
     if (glGetError() || got!=pixels[6]) return 152;
+    if (client==G31_DESKTOP_COMPAT) {
+        LOAD(void, glNewList,U,U);
+        LOAD(void, glEndList,void);
+        LOAD(void, glCallList,U);
+        LOAD(void, glCallLists,int,U,const void *);
+        LOAD(void, glListBase,U);
+        const struct g31_frame_replay *list=(const void *)frame;
+        if (!list->copy || !list->call || !list->calls) return 153;
+        copy_gl=gl;
+        glReadBuffer(0);
+        glNewList(42,0x1300);
+        list->copy(req,wrong_provider);
+        glEndList();
+        U ids[2]={1,1};
+        glNewList(47,0x1300);
+        glListBase(41);
+        glCallLists(2,0x1405,ids);
+        glEndList();
+        ids[0]=ids[1]=99;
+        if (replayed || unexpected || glGetError()) return 154;
+        glReadBuffer(FIRST+2);
+        list->call(47,replay_copy);
+        if (glGetError() || replayed!=2 || unexpected) return 155;
+        glReadBuffer(FIRST);
+        frame->read(0,0,1,1,RGBA,BYTE,&got);
+        if (glGetError() || got!=pixels[2]) return 156;
+        glReadBuffer(FIRST+5);
+        glNewList(42,0x1301);
+        list->copy(req,replay_copy);
+        glEndList();
+        if (replayed!=3 || glGetError()) return 157;
+        glReadBuffer(FIRST+1);
+        const uint8_t names[]={6};
+        list->calls(1,BYTE,names,replay_copy);
+        if (replayed!=5 || unexpected || glGetError()) return 158;
+        glReadBuffer(FIRST);
+        frame->read(0,0,1,1,RGBA,BYTE,&got);
+        if (glGetError() || got!=pixels[1]) return 159;
+        glReadBuffer(FIRST+4);
+        glCallList(42);
+        glReadBuffer(FIRST);
+        frame->read(0,0,1,1,RGBA,BYTE,&got);
+        if (glGetError() || got!=pixels[4]) return 160;
+        copy_gl=NULL;
+    }
     if (glGetError() || !gl->unbind(ctx)) return 89;
     gl->destroy(ctx);
     return 0;
@@ -1006,7 +1072,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX|G31_GL_COPY_LIST);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -1123,6 +1189,8 @@ int main(void) {
     result = legacy(api->gl());
     if (result) return result;
     result = color_slots(api->gl(), 0x30a0);
+    if (result) return result;
+    result = color_slots(api->gl(), G31_DESKTOP_COMPAT);
     if (result) return result;
     result = color_slots(api->gl(), 0x30a2);
     if (result) return result;

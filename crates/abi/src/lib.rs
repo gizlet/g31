@@ -61,6 +61,8 @@ pub const GRAPHICS_INDIRECT_FEATURES: u64 = GRAPHICS_INDEXED_FEATURES | GRAPHICS
 pub const GRAPHICS_COUNT: u64 = 1 << 39;
 /// A framebuffer table with a synchronous texture copy tail.
 pub const GL_COPY_TEX: u64 = 1 << 40;
+/// A copy callback loaned for one legacy display list execution.
+pub const GL_COPY_LIST: u64 = 1 << 41;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
@@ -1010,6 +1012,14 @@ pub struct GlApi {
 }
 
 #[repr(C)]
+pub struct FrameReplay {
+    pub base: FrameCopy,
+    pub copy: extern "C" fn(copy::Request, copy::Apply),
+    pub call: extern "C" fn(u32, copy::Apply),
+    pub calls: unsafe extern "C" fn(i32, u32, *const c_void, copy::Apply),
+}
+
+#[repr(C)]
 pub struct FrameCopy {
     pub base: FrameApi,
     /// Pass null for a user framebuffer. The vendor pins the default read
@@ -1019,8 +1029,28 @@ pub struct FrameCopy {
 
 impl Api {
     /// # Safety
+    /// The provider must retain the negotiated frame and replay tables.
+    pub unsafe fn frame_replay(&self) -> Option<&FrameReplay> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GL_COPY_LIST | LEGACY_STATE)
+        {
+            return None;
+        }
+        // SAFETY: both extension bits are checked before widening the
+        // prefix. The provider retains the complete FrameReplay object.
+        let frame = unsafe { self.copy_table()? }.cast::<FrameReplay>();
+        unsafe { frame.as_ref() }
+    }
+
+    /// # Safety
     /// The provider must keep both negotiated tables live for this borrow.
     pub unsafe fn frame_copy(&self) -> Option<&FrameCopy> {
+        // SAFETY: the negotiated provider pins its original table.
+        unsafe { self.copy_table()?.as_ref() }
+    }
+
+    unsafe fn copy_table(&self) -> Option<*const FrameCopy> {
         let required =
             SHADER_OBJECTS | FRAMEBUFFER | GL_PIXEL_TRANSFER | GL_FRAME_BLIT | GL_COPY_TEX;
         if !self.header.supports(MAJOR, MINOR, API_BYTES, required) {
@@ -1035,8 +1065,7 @@ impl Api {
         if !frame.is_aligned() {
             return None;
         }
-        // SAFETY: GL_COPY_TEX guarantees a complete extended frame table.
-        unsafe { frame.as_ref() }
+        Some(frame)
     }
 }
 
@@ -1344,6 +1373,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FrameCopy, base), 0);
         assert_eq!(std::mem::offset_of!(FrameCopy, copy_tex), 56);
         assert_eq!(size_of::<FrameCopy>(), 64);
+        assert_eq!(std::mem::offset_of!(FrameReplay, base), 0);
+        assert_eq!(std::mem::offset_of!(FrameReplay, copy), 64);
+        assert_eq!(std::mem::offset_of!(FrameReplay, call), 72);
+        assert_eq!(std::mem::offset_of!(FrameReplay, calls), 80);
+        assert_eq!(size_of::<FrameReplay>(), 88);
         assert_eq!(size_of::<copy::Request>(), 44);
         assert_eq!(std::mem::offset_of!(copy::Request, sub), 40);
         assert_eq!(size_of::<blit::Request>(), 40);

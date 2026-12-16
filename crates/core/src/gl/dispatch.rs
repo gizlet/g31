@@ -164,6 +164,65 @@ pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) 
         }
     })
 }
+/// A list retains its original session and program counter while a vendor
+/// resolves the current read surface. It never lends a GL state lock to
+/// the vendor. Ordinary list opcodes use one guard for the entire run.
+pub(super) struct Playback<'a> {
+    session: &'a Arc<Session>,
+    state: Option<std::sync::MutexGuard<'a, State>>,
+    apply: g31_abi::copy::Apply,
+}
+
+impl Playback<'_> {
+    pub(super) fn binding(&mut self) -> &mut Binding {
+        &mut self.state.as_mut().unwrap().binding
+    }
+
+    fn record(&mut self, error: u32) {
+        if let Some(state) = self.state.as_mut()
+            && state.error == 0
+        {
+            state.error = error;
+        }
+    }
+
+    pub(super) fn copy(
+        &mut self,
+        request: g31_abi::copy::Request,
+        prior: &mut Option<u32>,
+    ) -> bool {
+        if let Some(error) = prior.take() {
+            self.record(error);
+        }
+        drop(self.state.take());
+        (self.apply)(request);
+        if !CURRENT.with_borrow(|b| b.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, self.session))) {
+            // A native callback changed owner. There must be no visit to
+            // a subsequent instruction, including one in an outer list.
+            return false;
+        }
+        self.state = Some(lock(&self.session.state));
+        true
+    }
+}
+
+pub(super) fn playback(
+    apply: g31_abi::copy::Apply,
+    f: impl FnOnce(&mut Playback<'_>) -> Result<()>,
+) {
+    let Some(session) = CURRENT.with_borrow(|b| b.as_ref().map(|b| b.0.clone())) else {
+        return;
+    };
+    let mut scope = Playback {
+        session: &session,
+        state: Some(lock(&session.state)),
+        apply,
+    };
+    if let Err(e) = f(&mut scope) {
+        scope.record(e);
+    }
+}
+
 pub(super) extern "C" fn record_error(error: u32) {
     current::<()>(|_| Err(error))
 }
