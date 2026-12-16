@@ -48,6 +48,7 @@ static TABLE: Api = Api {
             | g31_abi::GL_FRAME_BLIT
             | g31_abi::GL_COPY_TEX
             | g31_abi::GL_COPY_LIST
+            | g31_abi::GL_FRAME_HANDOFF
             | g31_abi::GL_OCCLUSION
             | g31_abi::BUFFER_TRANSFER
             | g31_abi::GRAPHICS_COUNT_FEATURES,

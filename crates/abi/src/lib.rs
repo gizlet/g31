@@ -67,6 +67,10 @@ pub const GL_COPY_LIST: u64 = 1 << 41;
 pub const COMPUTE_ATOMIC: u64 = 1 << 42;
 /// The GL table appends a submission predicate and poll for occlusion queries.
 pub const GL_OCCLUSION: u64 = 1 << 43;
+/// The framebuffer replay table appends an optional FBO binding operation.
+pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
+/// No binding change or submission. Use the ordinary vendor flush and bind.
+pub const FRAME_DECLINED: i32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
 pub const OCCLUSION_PENDING: i32 = 1;
 /// No new batch accepted. Keep the recorded commands for another poll.
@@ -1106,6 +1110,38 @@ impl Api {
 }
 
 #[repr(C)]
+pub struct FrameHandoff {
+    pub base: FrameReplay,
+    /// The vendor must have no unresolved markers, external waits, indirect
+    /// draw or outstanding poll. Zero completes the bind. A negative flush
+    /// status leaves it unchanged and never permits replay.
+    pub try_bind: extern "C" fn(u32, u32) -> i32,
+}
+
+impl FrameHandoff {
+    /// A vendor is linked against one resident, immutable Core. Cache
+    /// absence too, so an old provider needs no repeated negotiation.
+    pub fn resident() -> Option<&'static Self> {
+        static TABLE: std::sync::OnceLock<Option<&'static FrameHandoff>> =
+            std::sync::OnceLock::new();
+        *TABLE.get_or_init(|| {
+            let provider = core(GL_FRAME_HANDOFF)?;
+            // SAFETY: the linked provider retains its negotiated prefixes.
+            unsafe { provider.frame_handoff() }
+        })
+    }
+
+    /// Never dispatch a current context through another framebuffer table.
+    pub fn switch(&self, current: &FrameApi, target: u32, name: u32) -> Option<i32> {
+        if !std::ptr::eq(current, &self.base.base.base) {
+            return None;
+        }
+        let code = (self.try_bind)(target, name);
+        (code != FRAME_DECLINED).then_some(code)
+    }
+}
+
+#[repr(C)]
 pub struct FrameReplay {
     pub base: FrameCopy,
     pub copy: extern "C" fn(copy::Request, copy::Apply),
@@ -1122,6 +1158,26 @@ pub struct FrameCopy {
 }
 
 impl Api {
+    /// # Safety
+    /// The provider must retain every advertised GL and framebuffer prefix.
+    pub unsafe fn frame_handoff(&self) -> Option<&FrameHandoff> {
+        if !self.header.supports(
+            MAJOR,
+            MINOR,
+            API_BYTES,
+            GL_FRAME_HANDOFF | GL_COMPUTE | GL_OCCLUSION | CONDITIONAL_BIND | LINEAR_DRAWS | RASTER,
+        ) {
+            return None;
+        }
+        // SAFETY: validate the nested prefixes before obtaining the pointer
+        // from the provider. Only the extended object includes try_bind.
+        let required = GL_COPY_LIST | LEGACY_STATE;
+        if !self.header.supports(MAJOR, MINOR, API_BYTES, required) {
+            return None;
+        }
+        unsafe { self.copy_table()?.cast::<FrameHandoff>().as_ref() }
+    }
+
     /// # Safety
     /// The provider must retain the negotiated frame and replay tables.
     pub unsafe fn frame_replay(&self) -> Option<&FrameReplay> {
@@ -1495,6 +1551,9 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FrameReplay, call), 72);
         assert_eq!(std::mem::offset_of!(FrameReplay, calls), 80);
         assert_eq!(size_of::<FrameReplay>(), 88);
+        assert_eq!(std::mem::offset_of!(FrameHandoff, base), 0);
+        assert_eq!(std::mem::offset_of!(FrameHandoff, try_bind), 88);
+        assert_eq!(size_of::<FrameHandoff>(), 96);
         assert_eq!(size_of::<copy::Request>(), 44);
         assert_eq!(std::mem::offset_of!(copy::Request, sub), 40);
         assert_eq!(size_of::<blit::Request>(), 40);

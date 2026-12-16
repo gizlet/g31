@@ -327,6 +327,10 @@ extern "C" fn blit_framebuffer(
     state::blit(request);
 }
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
+    if let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name)) {
+        submitted(result);
+        return;
+    }
     if let Some(api) = current(false, None, |c, _| c.gl())
         && submitted(state::flush_current())
     {

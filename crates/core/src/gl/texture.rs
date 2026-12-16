@@ -662,6 +662,11 @@ pub(super) fn info(slot: &Slot, level: i32) -> Option<([u32; 2], u32)> {
     let image = tex.at(level as usize)?;
     Some((image.size, image.internal))
 }
+pub(super) fn local_target(slot: &Slot, level: i32) -> bool {
+    lock(slot)
+        .at(level as usize)
+        .is_some_and(|image| matches!(image.source, Source::Owned(_) | Source::Rendered(_)))
+}
 pub(super) fn backing(slot: &Slot, level: i32) -> Option<g31_linux::Buffer> {
     lock(slot).at(level as usize)?.source.buffer().cloned()
 }
@@ -921,6 +926,16 @@ impl Units {
             return Err(INVALID_ENUM);
         }
         Ok(self.unit(self.active))
+    }
+    pub(super) fn has_gpu_level(&self, index: i32) -> bool {
+        if !(0..UNITS as i32).contains(&index) {
+            return false;
+        }
+        let t = lock(self.unit(index as usize));
+        t.level
+            .iter()
+            .chain(t.higher.iter().flatten())
+            .any(|v| v.source.buffer().is_some())
     }
     pub(super) fn selected(&self, index: i32) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {

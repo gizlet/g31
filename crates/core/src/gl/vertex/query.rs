@@ -38,6 +38,9 @@ struct Query {
 }
 
 impl Queries {
+    pub(super) fn can_detach(&self) -> bool {
+        self.active == [0; 4] && self.occlusion().is_none()
+    }
     pub fn needs_generated(&self) -> bool {
         self.active[0] != 0
     }

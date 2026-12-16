@@ -203,6 +203,10 @@ _Static_assert(offsetof(struct g31_copy_request,sub)==40, "subimage selector");
 _Static_assert(sizeof(struct g31_frame_copy)==64, "extended framebuffer table");
 _Static_assert(G31_GL_COPY_LIST == (UINT64_C(1)<<41), "display list copy feature");
 _Static_assert(sizeof(struct g31_frame_replay)==88, "display list table");
+_Static_assert(G31_GL_FRAME_HANDOFF == (UINT64_C(1)<<44), "FBO handoff feature");
+_Static_assert(sizeof(struct g31_frame_handoff)==96, "FBO handoff table");
+_Static_assert(offsetof(struct g31_frame_handoff,base)==0, "display list prefix");
+_Static_assert(offsetof(struct g31_frame_handoff,try_bind)==88, "FBO handoff entry");
 _Static_assert(offsetof(struct g31_frame_replay,base)==0,"texture copy prefix");
 _Static_assert(offsetof(struct g31_frame_replay,copy)==64,"copy entry");
 _Static_assert(offsetof(struct g31_frame_replay,call)==72,"call entry");
@@ -1228,6 +1232,10 @@ int main(void) {
     api->destroy(NULL);
     const struct g31_gl_occlusion *queries=(const void *)api->gl();
     if (!queries || !queries->pending || !queries->poll || queries->pending(1,false,false)) return 62;
+    if (g31_get_api_v1(1,0,sizeof(*api),G31_GL_FRAME_HANDOFF)!=h) return 198;
+    const struct g31_frame_handoff *transition=(const void *)api->gl()->framebuffer();
+    if (!transition || !transition->try_bind ||
+        transition->try_bind(0x8d40,0)!=G31_FRAME_DECLINED) return 199;
     int result=shaders(api->gl());
     if (result) return result;
     result = legacy(api->gl());

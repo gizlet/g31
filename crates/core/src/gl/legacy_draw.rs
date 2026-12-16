@@ -149,7 +149,10 @@ pub(super) fn submit(
     }
     let stage = c.legacy.texture_stage()?;
     let sample = stage
-        .map(|unit| c.textures.selected(unit as i32))
+        .map(|unit| {
+            super::vertex::handoff::before_sample(c, unit as i32)?;
+            c.textures.selected(unit as i32)
+        })
         .transpose()?
         .flatten();
     let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0)?;

@@ -49,23 +49,27 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
-static API: g31_abi::FrameReplay = g31_abi::FrameReplay {
-    base: g31_abi::FrameCopy {
-        base: FrameApi {
-            associate,
-            bound,
-            flush,
-            read,
-            bind,
-            flush_depth: vertex::flush_depth,
-            blit: blit::invoke,
+static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
+    base: g31_abi::FrameReplay {
+        base: g31_abi::FrameCopy {
+            base: FrameApi {
+                associate,
+                bound,
+                flush,
+                read,
+                bind,
+                flush_depth: vertex::flush_depth,
+                blit: blit::invoke,
+            },
+            copy_tex: blit::copy::invoke,
         },
-        copy_tex: blit::copy::invoke,
+        copy: super::legacy::replay::copy,
+        call: super::legacy::replay::call,
+        calls: super::legacy::replay::calls,
     },
-    copy: super::legacy::replay::copy,
-    call: super::legacy::replay::call,
-    calls: super::legacy::replay::calls,
+    try_bind: handoff::try_bind,
 };
+mod handoff;
 pub(super) extern "C" fn table() -> *const FrameApi {
     std::ptr::addr_of!(API).cast()
 }
@@ -589,7 +593,10 @@ fn flush_result(status: i32) -> Result<()> {
 }
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
-        return true;
+        return current(|c| {
+            vertex::handoff::join(c)?;
+            Ok(true)
+        });
     }
     if let Err(e) = flush_result(flush()) {
         super::dispatch::record_error(e);
@@ -608,6 +615,7 @@ pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
     before_change(c, slot, None)
 }
 fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+    vertex::handoff::join(c)?;
     if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
     }

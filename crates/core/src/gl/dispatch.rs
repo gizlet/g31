@@ -136,6 +136,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
+    binding.fbo_handoff = std::env::var_os("G31_DIAGNOSTIC").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("G31_GL_FBO_HANDOFF").as_deref() == Some(std::ffi::OsStr::new("1"));
     binding.force_tile_rows = std::env::var_os("G31_DIAGNOSTIC").as_deref()
         == Some(std::ffi::OsStr::new("1"))
         && std::env::var_os("G31_GL_TILE_ROWS").as_deref() == Some(std::ffi::OsStr::new("force"));
@@ -211,6 +214,11 @@ pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) 
         match call(&mut state.binding) {
             Ok(v) => v,
             Err(error) => {
+                // A read-only sampling call can observe a failed writer
+                // before it has a mutable binding to retire its token.
+                if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
+                    super::vertex::lose(&mut state.binding);
+                }
                 if state.error == 0 {
                     state.error = error
                 };

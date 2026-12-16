@@ -323,6 +323,31 @@ impl Context {
         }
     }
 
+    // The optional callback owns only user framebuffer transitions.
+    // Marker, dependency and indirect paths go through submit unchanged.
+    pub(super) fn switch_fbo(&mut self, target: u32, name: u32) -> Option<Result<()>> {
+        self.switch_with(|context| {
+            let switch = g31_abi::FrameHandoff::resident()?;
+            switch.switch(frames(context.gl()?), target, name)
+        })
+    }
+
+    pub(super) fn switch_with(
+        &mut self,
+        bind: impl FnOnce(&Self) -> Option<i32>,
+    ) -> Option<Result<()>> {
+        if self.lost
+            || self.indirect_pending
+            || self.poll_draw.is_some()
+            || !self.dependencies.is_empty()
+            || !self.markers.is_empty()
+        {
+            return None;
+        }
+        let code = bind(self)?;
+        Some(self.framebuffer_result(code))
+    }
+
     fn framebuffer_result(&mut self, code: i32) -> Result<()> {
         match code {
             0 => Ok(()),
@@ -568,7 +593,9 @@ fn submit(wait: bool, indirect: bool) -> Result<()> {
                 return Err(e);
             }
             context.poll_draw = None;
-        } else if pending {
+        } else if pending && (table.pending)() {
+            // finish_compute can retire a detached user framebuffer.
+            // A remaining default pass still requires a draw surface.
             return Err(BAD_SURFACE);
         }
         context.indirect_pending = false;

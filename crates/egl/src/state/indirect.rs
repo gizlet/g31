@@ -8,6 +8,7 @@ use std::ffi::{CStr, c_char};
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Step {
     Clear,
+    Bind(u32, u32),
     Configure,
     Arrays(u32, usize),
     Elements(u32, u32, usize),
@@ -23,6 +24,7 @@ use Step::*;
 struct Trace {
     bound: bool,
     pending: bool,
+    retire_on_drain: bool,
     failure: i32,
     steps: Vec<Step>,
 }
@@ -50,7 +52,12 @@ extern "C" fn pending() -> bool {
     LOG.with_borrow(|t| t.pending)
 }
 extern "C" fn drain() -> u32 {
-    LOG.with_borrow_mut(|t| t.steps.push(Drain));
+    LOG.with_borrow_mut(|t| {
+        t.steps.push(Drain);
+        if std::mem::take(&mut t.retire_on_drain) {
+            t.pending = false;
+        }
+    });
     0
 }
 extern "C" fn bound(_: bool) -> bool {
@@ -98,10 +105,14 @@ extern "C" fn frame() -> *const FrameApi {
     unsafe extern "C" fn associate(_: P, device: P) -> bool {
         device.is_null()
     }
+    extern "C" fn bind(target: u32, name: u32) {
+        LOG.with_borrow_mut(|t| t.steps.push(Bind(target, name)));
+    }
     static TABLE: std::sync::OnceLock<FrameApi> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| FrameApi {
         associate,
         bound,
+        bind,
         flush: flush_fbo,
         flush_depth,
         // SAFETY: the real framebuffer table is permanently resident.
@@ -535,4 +546,129 @@ fn a_thread_exit_cannot_reassign_a_submitted_default_surface() {
         lock(&DISPLAYS).remove(&key);
         assert!(ctx.upgrade().is_none() && target.upgrade().is_none());
     }
+}
+
+#[test]
+fn handoff_checks_every_optional_prefix_and_the_current_frame_table() {
+    use g31_abi as abi;
+    use std::cell::Cell;
+    thread_local! {
+        static TOUCHED: Cell<bool> = const {Cell::new(false)};
+        static CALL: Cell<Option<(u32,u32)>> = const {Cell::new(None)};
+        static STATUS: Cell<i32> = const {Cell::new(0)};
+    }
+    extern "C" fn unexpected() -> *const GlApi {
+        TOUCHED.set(true);
+        null()
+    }
+    extern "C" fn attempt(target: u32, name: u32) -> i32 {
+        CALL.set(Some((target, name)));
+        STATUS.get()
+    }
+    let api = core();
+    for bit in [
+        abi::GL_FRAME_HANDOFF,
+        abi::GL_OCCLUSION,
+        abi::GL_COMPUTE,
+        abi::GL_PIXEL_TRANSFER,
+        abi::GL_FRAME_BLIT,
+        abi::GL_COPY_LIST,
+        abi::GL_COPY_TEX,
+        abi::LEGACY_STATE,
+        abi::SHADER_OBJECTS,
+        abi::CONDITIONAL_BIND,
+        abi::LINEAR_DRAWS,
+        abi::RASTER,
+        abi::FRAMEBUFFER,
+    ] {
+        let old = Api {
+            header: abi::Header {
+                features: api.header.features & !bit,
+                ..api.header
+            },
+            gl: unexpected,
+            ..*api
+        };
+        // SAFETY: missing features must decline before the null GL prefix.
+        assert!(unsafe { old.frame_handoff() }.is_none());
+        assert!(!TOUCHED.get(), "inspected an old GL table without {bit:#x}");
+    }
+    // SAFETY: the linked core keeps all advertised tables resident.
+    let current = unsafe { api.frame_handoff() }.unwrap();
+    let handoff = abi::FrameHandoff {
+        base: abi::FrameReplay {
+            base: abi::FrameCopy {
+                base: FrameApi {
+                    ..current.base.base.base
+                },
+                ..current.base.base
+            },
+            ..current.base
+        },
+        try_bind: attempt,
+    };
+    let mut ctx = Context::default();
+    let try_bind = |ctx: &mut Context, frame: &FrameApi| {
+        ctx.switch_with(|_| handoff.switch(frame, 0x8d40, 17))
+    };
+    assert_eq!(try_bind(&mut ctx, frames(real())), None);
+    assert_eq!(CALL.get(), None);
+    for (rc, want) in [
+        (abi::FRAME_DECLINED, None),
+        (0, Some(Ok(()))),
+        (abi::NO_MEMORY, Some(Err(BAD_ALLOC))),
+        (abi::INVALID_LAYOUT, Some(Err(BAD_SURFACE))),
+        (-1, Some(Err(CONTEXT_LOST))),
+    ] {
+        STATUS.set(rc);
+        assert_eq!(try_bind(&mut ctx, &handoff.base.base.base), want);
+        assert_eq!(CALL.take(), Some((0x8d40, 17)));
+        assert_eq!(ctx.lost, rc == -1);
+    }
+    assert!(try_bind(&mut ctx, &handoff.base.base.base).is_none());
+    assert_eq!(CALL.get(), None);
+}
+
+#[test]
+fn handoff_defers_indirect_and_poll_state_to_the_ordinary_bind() {
+    let owner = Owner::new(0x30a0, None, true);
+    let f = gl::proc(c"glBindFramebuffer");
+    assert!(!f.is_null());
+    assert_eq!(gl::proc(c"glBindFramebufferEXT"), f);
+    // SAFETY: public GL framebuffer binding signature.
+    let bind = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32, u32)>(f) };
+    {
+        let mut ctx = lock(&owner.0);
+        ctx.poll_draw = Some(Weak::new());
+        assert!(ctx.switch_with(|_| panic!("active poll")).is_none());
+        assert!(ctx.poll_draw.take().is_some());
+        ctx.indirect_pending = true;
+        assert!(ctx.switch_with(|_| panic!("pending indirect")).is_none());
+        assert!(ctx.indirect_pending);
+    }
+    log(Clear);
+    bind(0x8d40, 3);
+    assert_eq!(steps(), [Clear, Drain, Fbo, Bind(0x8d40, 3)]);
+    assert!(!lock(&owner.0).indirect_pending);
+    // Missing or foreign optional tables must use the same synchronous path.
+    log(Clear);
+    LOG.with_borrow_mut(|t| t.failure = g31_abi::NO_MEMORY);
+    bind(0x8d40, 4);
+    assert_eq!(steps(), [Clear, Drain, Fbo]);
+    assert_eq!(error(), 0x505);
+    assert!(pending());
+}
+
+#[test]
+fn surfaceless_retirement_only_accepts_a_drained_detached_pass() {
+    let _owner = Owner::new(0x30a0, None, false);
+    log(Clear);
+    LOG.with_borrow_mut(|t| t.retire_on_drain = true);
+    assert_eq!(flush_current(), Ok(()));
+    assert_eq!(steps(), [Clear, Drain]);
+    assert!(!pending());
+    log(Clear);
+    assert_eq!(flush_current(), Err(BAD_SURFACE));
+    assert_eq!(steps(), [Clear, Drain]);
+    assert!(pending());
 }

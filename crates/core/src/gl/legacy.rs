@@ -539,6 +539,11 @@ impl Execution {
                     while pending != 0 {
                         let unit = pending.trailing_zeros();
                         pending &= pending - 1;
+                        if let Err(e) = super::vertex::handoff::before_sample(c, unit as i32) {
+                            super::vertex::lose(c);
+                            self.error.get_or_insert(e);
+                            return;
+                        }
                         if matches!(c.textures.selected(unit as i32), Ok(None)) {
                             mask &= !(1 << unit);
                         }

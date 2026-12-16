@@ -540,12 +540,19 @@ fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -
 
 fn realize(c: &Arc<Client>, current: &Current, state: &mut State, point: SyncPoint) -> bool {
     let gl = &current.context.gl;
-    let pending = (gl.api.pending)();
+    let mut pending = (gl.api.pending)();
     let ok = state.submit(
         point,
         pending,
         || (gl.api.finish_compute)(),
         || {
+            // Storage completion may have retired the only outstanding
+            // pass on a detached user FBO. Do not acquire or initialize a
+            // default drawable for work which never targeted it.
+            pending = (gl.api.pending)();
+            if !pending {
+                return Ok(());
+            }
             let fb = gl.frame();
             if (fb.bound)(false) {
                 super::present::flush_result((fb.flush)())
@@ -607,8 +614,26 @@ extern "C" fn blit_framebuffer(
     })
 }
 
+impl State {
+    fn switch_fbo(&mut self, bind: impl FnOnce() -> Option<i32>) -> bool {
+        if self.poll_draw.is_some() {
+            return false;
+        }
+        let Some(rc) = bind() else { return false };
+        if let Err(e) = super::present::flush_result(rc) {
+            self.fail(e);
+        }
+        true
+    }
+}
+
 extern "C" fn bind_framebuffer(target: u32, id: u32) {
     with_current(|c, current, state| {
+        if state.switch_fbo(|| {
+            g31_abi::FrameHandoff::resident()?.switch(current.context.gl.frame(), target, id)
+        }) {
+            return;
+        }
         if !realize(c, current, state, SyncPoint::Flush) {
             return;
         }
@@ -832,6 +857,37 @@ pub fn proc(name: &[u8]) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framebuffer_switch_only_retries_when_the_extension_declines() {
+        use std::cell::Cell;
+        thread_local! {static ERROR:Cell<u32>=const {Cell::new(0)};}
+        extern "C" fn record(error: u32) {
+            ERROR.set(error);
+        }
+        assert_eq!(proc(b"glBindFramebuffer"), bind_framebuffer as Proc);
+        assert_eq!(proc(b"glBindFramebufferEXT"), bind_framebuffer as Proc);
+        let mut state = State {
+            color: [0; 4],
+            lost: false,
+            record_error: record,
+            poll_draw: Some(Weak::new()),
+        };
+        assert!(!state.switch_fbo(|| panic!("drawable poll still active")));
+        assert!(state.poll_draw.take().is_some());
+        assert!(!state.switch_fbo(|| None));
+        for (status, error) in [
+            (0, 0),
+            (g31_abi::NO_MEMORY, 0x505),
+            (g31_abi::INVALID_LAYOUT, INVALID_OPERATION),
+            (-1, CONTEXT_LOST),
+        ] {
+            // A handled error must not enter realize() or legacy bind.
+            assert!(state.switch_fbo(|| Some(status)));
+            assert_eq!(ERROR.replace(0), error);
+            assert_eq!(state.lost, status == -1);
+        }
+    }
 
     #[test]
     fn pure_feedback_flush_is_nonblocking_but_finish_wait_and_switch_drain() {

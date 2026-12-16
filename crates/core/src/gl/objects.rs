@@ -771,6 +771,7 @@ pub struct Binding {
     pub(super) packed_triangles: bool,
     pub(super) mesh_lists: bool,
     pub(super) force_tile_rows: bool,
+    pub(super) fbo_handoff: bool,
     pub(super) prune_atomic_copies: bool,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
@@ -804,6 +805,7 @@ impl Binding {
             packed_triangles: true,
             mesh_lists: false,
             force_tile_rows: false,
+            fbo_handoff: false,
             prune_atomic_copies: false,
             inputs: Default::default(),
             textures: Default::default(),
@@ -1123,6 +1125,7 @@ impl Binding {
                 let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                 super::texture::capture_texels(self, sampler, class)?
             } else {
+                super::vertex::handoff::before_sample(self, sampler)?;
                 self.textures.capture(sampler)?
             };
             (Some(image), None)
@@ -1132,6 +1135,7 @@ impl Binding {
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
         let second_texture = if !discard && program.second_sampler().is_some() {
+            super::vertex::handoff::before_sample(self, other)?;
             Some(Box::new(self.textures.capture(other)?))
         } else {
             None

@@ -353,7 +353,6 @@ mod tests {
         let producer = Arc::new(Published::default());
         let marker = Arc::new(Published::default());
         let mut context = state::Context::default();
-        context.markers.0.push(Arc::downgrade(&marker));
         context.dependencies.push(Arc::new(Sync {
             table,
             key: 0,
@@ -361,6 +360,12 @@ mod tests {
             original: None,
             submitted: producer.clone(),
         }));
+        assert!(
+            context
+                .switch_with(|_| panic!("unresolved dependency"))
+                .is_none()
+        );
+        context.markers.0.push(Arc::downgrade(&marker));
         context
             .poll_raster(|_| panic!("unpublished producer"))
             .unwrap();
@@ -375,10 +380,12 @@ mod tests {
         for status in [g31_abi::OCCLUSION_RETRY, g31_abi::OCCLUSION_PENDING, 0] {
             context.poll_raster(|_| Ok(status)).unwrap();
             assert!(context.dependencies.is_empty());
+            assert!(context.switch_with(|_| panic!("pending marker")).is_none());
             assert_eq!(marker.wait(0), Ok(None));
         }
         // Only the regular full-context submission may publish success.
         context.markers.settle(Ok(()));
+        assert_eq!(context.switch_with(|_| Some(0)), Some(Ok(())));
         assert_eq!(marker.wait(0), Ok(Some(0)));
         let failed = Arc::new(Published::default());
         context.markers.0.push(Arc::downgrade(&failed));

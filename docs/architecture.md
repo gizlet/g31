@@ -153,6 +153,31 @@ a test context to require partitioning for a lightweight coverage check.
 Use a compatible, sufficiently large cleared RGBA8 target. This mode
 rejects passes that cannot use multiple tile rows.
 
+## Offscreen framebuffer handoff
+
+Set `G31_DIAGNOSTIC=1` and `G31_GL_FBO_HANDOFF=1` when creating a test
+context to overlap CPU recording with completion of one previous user
+framebuffer. EGL and GLX negotiate the optional `G31_GL_FRAME_HANDOFF`
+tail of the framebuffer table. Older tables retain ordinary synchronous
+binding. Only a pre-submit decline can retry through the existing bind.
+
+The [binding check](../crates/core/src/gl/framebuffer/handoff.rs) requires
+a combined read/draw change from a local single-sample texture target to
+framebuffer zero. The pass must start with a full clear, including depth
+and stencil when attached. There must be no active queries, queued
+indirect draws, pending vendor markers or unresolved external waits.
+Rebinding an existing user framebuffer can proceed during retirement
+when the default target has no pending draws.
+
+The [completion service](../crates/linux/src/submit/streams.rs) observes
+the submitted fence without reserving another hardware job. The
+[context](../crates/core/src/gl/vertex/handoff.rs) holds sampled leases
+and write ownership through completion. Subsequent submissions, reads
+of GPU-backed levels, updates and explicit finishes join the previous
+pass. An availability poll can retry without marking a default surface
+as submitted. Failed completion leaves the writer invalid and reports
+context loss. Measuring GPU execution overlap requires board timestamps.
+
 ## GL batch checks
 
 Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`
@@ -440,6 +465,12 @@ The draw retains both bindings, including when they alias the same image.
 Dependent reads and two-sampler polygon expansion are unsupported.
 The [sampler tests](../crates/compiler/tests/graphics/samples.rs)
 cover inactive bindings, swizzles and values kept across successive reads.
+With enough free registers the compiler saves the interpolated coordinates
+in r14 and r15 across independent texture messages. If other live values
+need these slots the compiler reverts to per-lookup interpolation. Both
+paths keep lookup order and implicit derivatives. Linux checks each
+immutable mip span once and records the same dependency on both GPU
+chains, including both samplers when present.
 
 Before submitting geometry the [Linux batch](../crates/linux/src/triangle/batch.rs)
 reserves one shared read per distinct external sampled plane. Fragment

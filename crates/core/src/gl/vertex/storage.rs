@@ -300,6 +300,7 @@ pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
 }
 
 pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
+    super::handoff::ready(c, all)?;
     if c.inputs.submission_failed
         || c.inputs.storage.failed.load(Ordering::Acquire)
         || c.frames.device.as_ref().is_some_and(Device::is_lost)

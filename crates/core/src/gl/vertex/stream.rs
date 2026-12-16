@@ -60,6 +60,13 @@ pub(super) fn before_bound(c: &mut Binding, wait: bool) -> Option<i32> {
     if lost(c) {
         return Some(fail(c));
     }
+    match handoff::ready(c, wait) {
+        Ok(true) => (),
+        // An earlier user FBO is still completing. The current target has
+        // not submitted anything, so it must not acquire a depth/owner pin.
+        Ok(false) => return Some(RETRY),
+        Err(_) => return Some(fail(c)),
+    }
     if let Some(flight) = &c.inputs.flight {
         match flight.retire(wait) {
             Ok(false) => return Some(PENDING),

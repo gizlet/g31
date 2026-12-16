@@ -47,6 +47,8 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GL_COPY_LIST (UINT64_C(1) << 41)
 #define G31_COMPUTE_ATOMIC (UINT64_C(1) << 42)
 #define G31_GL_OCCLUSION (UINT64_C(1) << 43)
+#define G31_GL_FRAME_HANDOFF (UINT64_C(1) << 44)
+#define G31_FRAME_DECLINED 1
 enum { G31_OCCLUSION_PENDING = 1, G31_OCCLUSION_RETRY = 2 };
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
@@ -109,6 +111,15 @@ struct g31_frame_replay {
     void (*copy)(struct g31_copy_request, g31_apply_copy apply);
     void (*call)(uint32_t name, g31_apply_copy apply);
     void (*calls)(int32_t n, uint32_t type, const void *names, g31_apply_copy apply);
+};
+/* Optional G31_GL_FRAME_HANDOFF tail. A vendor can try a binding change
+ * only with no pending markers, dependencies, indirect draw or poll.
+ * Zero means bound. Only G31_FRAME_DECLINED permits the standard flush and
+ * bind. Negative flush status must not replay the request. A detached pass
+ * remains pending until finish_compute or another synchronization point. */
+struct g31_frame_handoff {
+    struct g31_frame_replay base;
+    int32_t (*try_bind)(uint32_t target, uint32_t name);
 };
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,

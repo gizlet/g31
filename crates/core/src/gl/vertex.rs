@@ -13,6 +13,7 @@ mod clears;
 mod feedback;
 mod geometry;
 mod gpu_draw;
+pub(super) mod handoff;
 mod multi;
 mod polygon;
 pub(super) mod query;
@@ -213,6 +214,7 @@ pub(super) struct Inputs {
     queries: query::Queries,
     submission_failed: bool,
     flight: Option<stream::Flight>,
+    detached: Option<gpu_draw::Running>,
     client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
@@ -1391,7 +1393,7 @@ pub(super) fn lost(c: &Binding) -> bool {
     c.inputs.submission_failed
 }
 pub(super) extern "C" fn pending() -> bool {
-    current(|c| Ok(has_work(c)))
+    current(|c| Ok(has_work(c) || handoff::pending(c)))
 }
 pub(super) unsafe extern "C" fn flush(
     render: Handle,
