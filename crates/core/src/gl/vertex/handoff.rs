@@ -5,6 +5,8 @@ use super::super::framebuffer::{Colors, Plane};
 use super::*;
 use g31_linux::Device;
 use std::time::Duration;
+mod batch;
+pub(super) use batch::OpenBatches;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,12 +14,14 @@ pub(in crate::gl) enum Mode {
     Off,
     Single,
     Pair,
+    Batch,
 }
 impl Mode {
     pub(in crate::gl) fn select(diagnostic: bool, value: Option<&std::ffi::OsStr>) -> Self {
         match (diagnostic, value.and_then(|s| s.to_str())) {
             (true, Some("1")) => Self::Single,
             (true, Some("2")) => Self::Pair,
+            (true, Some("batch")) => Self::Batch,
             _ => Self::Off,
         }
     }
@@ -25,7 +29,7 @@ impl Mode {
 
 // A reservation follows the allocation through PRIME aliases and is not
 // recycled with a framebuffer name, texture level or GEM handle.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Outputs {
     file: u64,
     color: u64,
@@ -91,7 +95,7 @@ impl Queue {
 /// These passes have left their framebuffers. They do not belong to the
 /// current attachment's dirty mask or participate in its discard logic.
 pub(in crate::gl) fn pending(c: &Binding) -> bool {
-    c.inputs.detached.0.iter().any(Option::is_some)
+    c.inputs.open_batches.pending() || c.inputs.detached.0.iter().any(Option::is_some)
 }
 
 fn advance(c: &mut Binding, count: usize) -> Result<()> {
@@ -103,6 +107,9 @@ fn advance(c: &mut Binding, count: usize) -> Result<()> {
 }
 
 pub(in crate::gl) fn ready(c: &mut Binding, wait: bool) -> Result<bool> {
+    if wait {
+        dispatch_batches(c)?;
+    }
     if pending(c) {
         advance(c, if wait { 2 } else { 0 })?;
     }
@@ -116,6 +123,10 @@ pub(in crate::gl) fn join(c: &mut Binding) -> Result<()> {
 /// before the next submission. Never wait while holding a texture lock.
 pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
     if pending(c) && c.textures.has_gpu_level(unit) {
+        if lost(c) {
+            return Err(0x507);
+        }
+        c.inputs.open_batches.finish()?;
         c.inputs.detached.wait(2).map_err(|_| 0x507u32)?;
     }
     Ok(())
@@ -127,7 +138,7 @@ fn local_outputs(
     color: &Plane,
     depth: Option<&Plane>,
 ) -> Option<Outputs> {
-    if c.fbo_handoff != Mode::Pair
+    if !matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
         || c.trace_lists
         || color.buffer.is_imported()
         || color.buffer.file_id() != device.id()
@@ -187,6 +198,22 @@ pub(in crate::gl) fn submit(
     let outputs = colors[0]
         .as_ref()
         .and_then(|color| local_outputs(c, device, color, depth));
+    if c.fbo_handoff == Mode::Batch
+        && let (Some(key), Some(plane)) = (outputs, &colors[0])
+    {
+        match batch::append(c, device, key, plane, depth) {
+            Ok(true) => return 0,
+            Ok(false) => (),
+            Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
+            Err(_) => {
+                lose(c);
+                return -1;
+            }
+        }
+    }
+    if dispatch_batches(c).is_err() {
+        return -1;
+    }
     let prefix = c.inputs.detached.prefix(outputs);
     if advance(c, prefix).is_err() {
         return -1;
@@ -217,19 +244,10 @@ pub(in crate::gl) fn submit(
     else {
         return job.wait(depth, || lose(c));
     };
-    let initialized = depth.map(|p| p.initialized.clone());
     let (token, done) = gpu_draw::Running::pair();
+    let publish = publish_writes(depth, write);
     let registration = permit.observe(fence, TIMEOUT, move |ok| {
-        if ok {
-            if let Some(z) = initialized {
-                z.store(true, Ordering::Release);
-            }
-            for lease in write {
-                lease.complete();
-            }
-        } else {
-            drop(write);
-        }
+        publish(ok);
         drop(_reads);
         done(ok);
     });
@@ -241,11 +259,41 @@ pub(in crate::gl) fn submit(
     0
 }
 
+fn publish_writes(
+    depth: Option<&Plane>,
+    write: Vec<g31_linux::ImageWrite>,
+) -> impl FnOnce(bool) + Send + 'static {
+    let initialized = depth.map(|p| p.initialized.clone());
+    move |ok| {
+        if ok {
+            if let Some(z) = initialized {
+                z.store(true, Ordering::Release);
+            }
+            for lease in write {
+                lease.complete();
+            }
+        } else {
+            drop(write);
+        }
+    }
+}
+
 pub(in crate::gl) fn prior(c: &mut Binding) -> Result<()> {
-    if c.fbo_handoff == Mode::Pair && storage::raster_ready(c)? {
+    if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) && storage::raster_ready(c)? {
         return Ok(());
     }
     storage::progress(c, true)
+}
+
+pub(in crate::gl) fn dispatch_batches(c: &mut Binding) -> Result<()> {
+    if c.inputs.open_batches.pending() {
+        if lost(c) || c.inputs.detached.0.iter().any(Option::is_some) {
+            lose(c);
+            return Err(0x507);
+        }
+        c.inputs.detached = c.inputs.open_batches.submit().inspect_err(|_| lose(c))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

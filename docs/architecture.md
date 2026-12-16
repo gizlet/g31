@@ -254,6 +254,35 @@ This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
+### Repeated clears and opaque overdraw
+
+With diagnostics enabled, `G31_GL_FBO_HANDOFF=batch` keeps up to two
+[open passes](../crates/core/src/gl/vertex/handoff/batch.rs) for local
+framebuffers. A pass can resume only with the same render file,
+reservation and generation of each plane, extent, pitch, offset and
+depth/stencil attachment selection. Its write leases cover recording
+through GPU completion. Sampling a rendered level, an explicit finish
+or a conflicting attachment forces the older work to be submitted.
+The first clear is the attachment load. Later clears expand to two
+triangles each, in the recorded order. Color, depth and stencil
+remain observable across intervening draws.
+
+Admission requires room for at least two passes of the initial size.
+Per target the limits are 64 draw packets, 128 triangles including
+clears, 2 MiB of packet data and the [tile work limit](../crates/linux/src/triangle/batch/tiles.rs).
+The bounds are independent of expected hidden pixels. Long fragment
+programs, programmable blending, query draws, nonlocal reads and
+indirect operations use the existing submission paths.
+
+The independent diagnostic `G31_GL_FPK=1` selects a device view that
+can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
+on a single RGBA target. Eligible opaque replacements can both cover and
+be covered. A full explicit clear can cover earlier pixels but remains
+live for depth/stencil writes. The final descriptor check enforces the
+selected permissions. Masked writes, blending, shader discard, queries
+and multisampling do not receive these permissions. Each draw remains
+in the command stream regardless of this setting.
+
 The packaged [EGL board example](../crates/egl/tests/board.c) checks
 both GLES and desktop GL. Run it with `--submit` and diagnostics enabled
 on a dedicated render node, once with handoff disabled and once in
@@ -262,6 +291,9 @@ binds a third framebuffer that reuses the first color image and the
 second depth buffer. A final draw at an intermediate depth must pass
 on one target and fail on the other. These checks cover visibility
 after both an explicit finish and a readback without that finish.
+The example also detaches each D24S8 aspect in turn and checks the
+other aspect after reattachment. A second full clear followed by a
+scissored draw tests sampling both halves without an intervening finish.
 
 ## GL batch checks
 

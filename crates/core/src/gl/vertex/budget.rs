@@ -55,6 +55,10 @@ enum Entry {
 }
 
 impl Inputs {
+    pub(super) fn packet_bytes(&self) -> usize {
+        self.budget.streams + self.pending.len() * size_of::<Packet>()
+    }
+
     pub(super) fn operation_count(&self) -> usize {
         // A clear occupies one RenderOp but generates two GPU triangles.
         self.budget.triangles - self.clears.len()

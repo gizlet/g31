@@ -216,6 +216,7 @@ pub(super) struct Inputs {
     submission_failed: bool,
     flight: Option<stream::Flight>,
     detached: handoff::Queue,
+    open_batches: handoff::OpenBatches,
     client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
@@ -1343,7 +1344,7 @@ pub(super) fn clear_bound(
     if mask & 0x4000 != 0
         && state.full_clear(c.frames.all_slots())
         && !c.inputs.observed()
-        && (!zs || mask == aspects && state.valid_zs_clear(mask))
+        && (!zs || mask == aspects && state.valid_zs_clear(mask) && c.frames.full_zs_view())
     {
         c.inputs.clear = Some(color);
         c.inputs.load_dirty = true;
@@ -1956,6 +1957,9 @@ fn submit_bound(
     // The pool belongs to this context, not its share group. Only pass
     // the view to an entire packed submission. Ordered fallback and
     // deferred continuations still use the original device.
+    let forward = (c.forward_pixels && !multi && dst.samples == 0 && !i.observed() && !restore)
+        .then(|| device.with_forward_pixel_kill());
+    let device = forward.as_ref().unwrap_or(device);
     let pooled = c
         .batch_pool
         .as_ref()

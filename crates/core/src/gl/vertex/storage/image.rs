@@ -219,6 +219,9 @@ fn issue(
     words: &[u32],
 ) -> Result<()> {
     let launch = Launch::capture(c, local, request)?;
+    // A prior offscreen pass may still own a sampled source or the
+    // untouched portion of a partial image store.
+    super::super::handoff::join(c)?;
     progress(c, false)?;
     if source_unit.is_some() != kernel.reads_image() {
         return Err(INVALID_OPERATION);
@@ -329,6 +332,7 @@ fn issue_word(
     if let Dispatch::Indirect(at) = request {
         arguments(c, at)?;
     }
+    super::super::handoff::join(c)?;
     progress(c, false)?;
     let WordTarget { unit, xy, signed } = target;
     let write = matches!(program, g31_linux::ImageWord::Atomic(_));

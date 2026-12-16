@@ -129,14 +129,13 @@ static int image(EGLDisplay d,struct gbm_device *device) {
     return 0;
 }
 
-/* Two disjoint targets followed by a third binding which aliases the
- * first color and second depth. Read every surviving pixel before reuse.
- * Exercise both explicit completion and a direct read after handoff. */
-static int offscreen_passes(int desktop) {
+static int pass_program(int desktop,int sampled,GLuint *out) {
     const char *version=desktop ? "#version 330 core\n" : "#version 300 es\nprecision highp float;\n";
     const char *body[]={
-        "in vec3 pos; void main(){gl_Position=vec4(pos,1.0);}",
-        "uniform vec4 tint; out vec4 frag; void main(){frag=tint;}",
+        sampled ? "in vec2 pos; in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(pos,0.0,1.0);}"
+                : "in vec3 pos; void main(){gl_Position=vec4(pos,1.0);}",
+        sampled ? "in vec2 uv; uniform sampler2D image; out vec4 frag; void main(){frag=texture(image,uv);}"
+                : "uniform vec4 tint; out vec4 frag; void main(){frag=tint;}",
     };
     GLuint program=glCreateProgram();
     CHECK(program);
@@ -153,10 +152,22 @@ static int offscreen_passes(int desktop) {
         glDeleteShader(shader);
     }
     glBindAttribLocation(program,0,"pos");
+    if(sampled) glBindAttribLocation(program,1,"coords");
     glLinkProgram(program);
     GLint ok=0;
     glGetProgramiv(program,GL_LINK_STATUS,&ok);
     CHECK(ok);
+    *out=program;
+    return 0;
+}
+
+/* Two disjoint targets followed by a third binding which aliases the
+ * first color and second depth. Read every surviving pixel before reuse.
+ * Exercise both explicit completion and a direct read after handoff. */
+static int offscreen_passes(int desktop) {
+    GLuint program,sampled;
+    CHECK(!pass_program(desktop,0,&program));
+    CHECK(!pass_program(desktop,1,&sampled));
     GLint tint=glGetUniformLocation(program,"tint");
     CHECK(tint>=0);
     glUseProgram(program);
@@ -180,6 +191,8 @@ static int offscreen_passes(int desktop) {
     for(int i=0;i<3;i++) {
         if(i<2) {
             glBindTexture(GL_TEXTURE_2D,tex[i]);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
             glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,SIDE,SIDE,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
             glBindRenderbuffer(GL_RENDERBUFFER,zs[i]);
             glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH24_STENCIL8,SIDE,SIDE);
@@ -222,7 +235,61 @@ static int offscreen_passes(int desktop) {
         CHECK(!color(colors[i ? 3 : 0]));
     }
     glBindFramebuffer(GL_FRAMEBUFFER,0);
+    /* Temporarily detach one aspect of D24S8. A full clear through
+     * this view must leave the hidden aspect readable on reattachment. */
+    glBindFramebuffer(GL_FRAMEBUFFER,fb[0]);
+    glClearColor(0,0,0,1);
+    glClearStencil(73);
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_STENCIL_ATTACHMENT,GL_RENDERBUFFER,0);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_STENCIL_ATTACHMENT,GL_RENDERBUFFER,zs[0]);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL,73,255);
+    glDrawArrays(GL_TRIANGLES,3,3);
+    CHECK(!color(colors[0]));
+    glDisable(GL_STENCIL_TEST);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,0);
+    glClear(GL_COLOR_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,zs[0]);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    const uint8_t black[]={0,0,0,255};
+    CHECK(!color(black));
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+
+    /* Revisit the same target with a new full clear. The half-width
+     * draw needs the second depth clear to pass. The uncovered half
+     * must keep the new blue background. No finish before sampling. */
+    for(int i=0;i<2;i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER,fb[0]);
+        glClearColor(0,0,(GLfloat)i,1);
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+        glUniform4f(tint,(GLfloat)i,1,0,1);
+        if(i) {
+            glScissor(0,0,SIDE/2,SIDE);
+            glEnable(GL_SCISSOR_TEST);
+        }
+        glDrawArrays(GL_TRIANGLES,i ? 0 : 3,3);
+        glDisable(GL_SCISSOR_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+    }
     glDisable(GL_DEPTH_TEST);
+    glUseProgram(sampled);
+    GLint image=glGetUniformLocation(sampled,"image");
+    CHECK(image>=0);
+    glUniform1i(image,0);
+    glBindTexture(GL_TEXTURE_2D,tex[0]);
+    for(int i=0;i<2;i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER,fb[1]);
+        glClearColor(1,0,0,1);
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+        glVertexAttrib2f(1,i ? 0.75f : 0.25f,0.5f);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        CHECK(!color(colors[i ? 2 : 3]));
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+    }
+    glBindTexture(GL_TEXTURE_2D,0);
     glDeleteFramebuffers(3,fb);
     glDeleteTextures(2,tex);
     glDeleteRenderbuffers(2,zs);
@@ -230,6 +297,7 @@ static int offscreen_passes(int desktop) {
     glDeleteVertexArrays(1,&vao);
     glDeleteBuffers(1,&vbo);
     glUseProgram(0);
+    glDeleteProgram(sampled);
     glDeleteProgram(program);
     CHECK_GL();
     return 0;

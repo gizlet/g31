@@ -197,6 +197,7 @@ fn two_pass_mode_requires_an_explicit_diagnostic_choice() {
     for (value, mode) in [
         ("1", Mode::Single),
         ("2", Mode::Pair),
+        ("batch", Mode::Batch),
         ("3", Mode::Off),
         ("", Mode::Off),
     ] {

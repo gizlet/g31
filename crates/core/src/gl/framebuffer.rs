@@ -487,6 +487,20 @@ impl Bindings {
                 .map_or((false, false), |f| (f.depth.is_some(), f.stencil.is_some()))
         }
     }
+
+    // A hardware load clear initializes the entire packed plane. A view
+    // of just one aspect must preserve the other for later attachments.
+    pub(super) fn full_zs_view(&self) -> bool {
+        if self.draw == 0 {
+            return true;
+        }
+        self.frame(DRAW)
+            .is_ok_and(|f| match (&f.depth, &f.stencil) {
+                (Some(z), None) => lock(z).format == DEPTH24,
+                (None, Some(_)) => false,
+                _ => true,
+            })
+    }
     pub fn require_draw(&self) -> Result<()> {
         if self.draw != 0 && self.frame(DRAW)?.status() != COMPLETE {
             return Err(INVALID_FRAMEBUFFER);
@@ -1025,11 +1039,17 @@ mod tests {
         );
         state.draw = 1;
         assert_eq!(state.aspects(), (true, false));
+        assert!(!state.full_zs_view());
+        lock(&packed).format = DEPTH24;
+        assert!(state.full_zs_view());
+        lock(&packed).format = D24S8;
         let f = state.frame_mut(DRAW).unwrap();
         f.stencil = Some(packed);
         assert_eq!(state.aspects(), (true, true));
+        assert!(state.full_zs_view());
         state.frame_mut(DRAW).unwrap().depth = None;
         assert_eq!(state.aspects(), (false, true));
+        assert!(!state.full_zs_view());
         state.draw = 0;
         assert_eq!(state.aspects(), (false, false));
         state.default_zs = true;

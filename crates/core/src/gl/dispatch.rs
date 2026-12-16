@@ -27,6 +27,7 @@ impl Drop for Session {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let _ = super::vertex::handoff::dispatch_batches(&mut state.binding);
         super::vertex::retire_images(&mut state.binding);
     }
 }
@@ -160,6 +161,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     let enabled = |name: &str| {
         diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
     };
+    binding.forward_pixels = enabled("G31_GL_FPK");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
@@ -1068,6 +1070,7 @@ mod tests {
             let ctx = create(0x30a0, null_mut());
             assert!(bind(ctx));
             assert!(current(|c| {
+                assert_eq!(c.forward_pixels, diagnostic && enabled("G31_GL_FPK"));
                 assert_eq!(
                     c.fragment_alu.dual_alu,
                     diagnostic && enabled("G31_GL_DUAL_ALU")

@@ -60,6 +60,11 @@ pub(super) fn before_bound(c: &mut Binding, wait: bool) -> Option<i32> {
     if lost(c) {
         return Some(fail(c));
     }
+    // Even a nonblocking query poll must give recorded batches a chance
+    // to progress. Ordinary CPU recording only polls completed fences.
+    if handoff::dispatch_batches(c).is_err() {
+        return Some(fail(c));
+    }
     match handoff::ready(c, wait) {
         Ok(true) => (),
         // An earlier user FBO is still completing. The current target has

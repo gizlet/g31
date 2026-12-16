@@ -361,6 +361,7 @@ pub(super) unsafe extern "C" fn invoke(
         if vertex::lost(c) {
             return Err(LOST);
         }
+        vertex::handoff::join(c)?;
         if vertex::has_work(c) {
             // Bad or empty blits must not consume queued draws. Recheck
             // once more after the flush because attachments can be shared.
