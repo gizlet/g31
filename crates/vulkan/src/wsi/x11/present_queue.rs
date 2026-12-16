@@ -383,6 +383,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn until(mut predicate: impl FnMut() -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !predicate() {
@@ -403,6 +404,11 @@ mod tests {
         let retired = first.pixmap.id;
         let second = fixture(&server.conn, window, visual);
         let again = second.signal.clone();
+        let idle = second.fence.id;
+        sync::initialize(app.as_ref(), 3, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
         server.state.register(41, first).unwrap();
         server.state.register(42, second).unwrap();
         let surface = worker::Surface::for_test(server, [41, 42]);
@@ -432,6 +438,18 @@ mod tests {
                 .reply()
                 .is_err()
         });
+        // present(42) only queues the request. The worker can retire 41
+        // before it issues 42, and issue() resets the shared-memory fence.
+        // Mirror the second server fence only after X has released its
+        // pixmap. Observe it from the test client, never the worker socket.
+        until(|| {
+            sync::query_fence(app.as_ref(), idle)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .triggered
+        });
+        assert_eq!(surface.released(42), Ok(false));
         again.trigger();
         until(|| surface.released(42) == Ok(true));
         // Stall the worker in a real X reply wait on the private socket.
