@@ -1,6 +1,6 @@
 //! Uniform-block front end. Resource records describe the whole block. Static
 //! operands independently allocate scalar inputs, indexed locally until link.
-use super::{Language, Parser, Result, Stage, error, lex, preamble, select_precision};
+use super::{Language, Parser, Result, Stage, error, lex, preamble};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -138,10 +138,7 @@ impl Declarations {
 
     /// Binding count belongs to the context, not the shader language.
     pub fn parse_with_bindings(stage: Stage, source: &str, binding_points: u32) -> Result<Self> {
-        let (mut p, language) = preamble(source)?;
-        if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
-            select_precision(&mut p)?;
-        }
+        let (mut p, language) = preamble(stage, source)?;
         let mut result = Self::new(stage, language, binding_points);
         while !p.current().text.is_empty() {
             if !result.declaration(&mut p)? {

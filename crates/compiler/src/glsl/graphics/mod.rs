@@ -3,6 +3,7 @@
 //! produce source-line diagnostics before a job is assembled.
 pub mod blocks;
 mod buffer;
+mod directives;
 mod discard;
 mod emit;
 mod integer;
@@ -1312,7 +1313,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn preamble(source: &str) -> Result<(Parser<'_>, Language)> {
+fn preamble(stage: Stage, source: &str) -> Result<(Parser<'_>, Language)> {
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
@@ -1342,6 +1343,11 @@ fn preamble(source: &str) -> Result<(Parser<'_>, Language)> {
     if p.tokens[p.at - 1].line != first || p.current().line == first {
         return Err(error(first, "malformed version directive"));
     }
+    directives::apply(
+        &mut p,
+        source,
+        stage == Stage::Fragment && matches!(language, Language::Es(_)),
+    )?;
     Ok((p, language))
 }
 
@@ -1375,10 +1381,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
 }
 
 fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
-    let (mut p, language) = preamble(source)?;
-    if stage == Stage::Fragment && matches!(language, Language::Es(_)) {
-        select_precision(&mut p)?;
-    }
+    let (p, language) = preamble(stage, source)?;
     let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
@@ -1450,57 +1453,4 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         locations: [None; 3],
     }
     .parse()
-}
-
-/// Fragment highp is supported by the f32 path. Compact the selected
-/// branch in place, retaining source line numbers and the EOF sentinel.
-fn select_precision(p: &mut Parser<'_>) -> Result<()> {
-    let mut start = None;
-    let mut skip = false;
-    let mut src = p.at;
-    let mut dst = src;
-    while !p.tokens[src].text.is_empty() {
-        let t = p.tokens[src];
-        if t.text != "#" {
-            if !skip {
-                p.tokens[dst] = t;
-                dst += 1;
-            }
-            src += 1;
-            continue;
-        }
-        if p.tokens[src - 1].line == t.line {
-            return Err(error(t.line, "directive must start a line"));
-        }
-        let first = src;
-        while !p.tokens[src].text.is_empty() && p.tokens[src].line == t.line {
-            src += 1;
-        }
-        match &p.tokens[first + 1..src] {
-            [directive, flag]
-                if start.is_none()
-                    && directive.text == "ifdef"
-                    && flag.text == "GL_FRAGMENT_PRECISION_HIGH" =>
-            {
-                start = Some(t.line);
-            }
-            [directive] if start.is_some() && !skip && directive.text == "else" => skip = true,
-            [directive] if start.is_some() && directive.text == "endif" => {
-                start = None;
-                skip = false;
-            }
-            _ => {
-                return Err(error(
-                    t.line,
-                    "unsupported or malformed precision directive",
-                ));
-            }
-        }
-    }
-    if let Some(line) = start {
-        return Err(error(line, "unterminated precision directive"));
-    }
-    p.tokens[dst] = p.tokens[src];
-    p.tokens.truncate(dst + 1);
-    Ok(())
 }

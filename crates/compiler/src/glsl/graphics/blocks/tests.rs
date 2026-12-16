@@ -378,6 +378,7 @@ fn invalid_declarations_are_bounded_and_report_source_lines() {
 #[test]
 fn reader_hooks_preserve_unrelated_tokens_and_static_operand_boundaries() {
     let (mut p, lang) = preamble(
+        Stage::Vertex,
         "#version 330 core\n
       layout(std140) uniform View {mat4 proj;} b;
       layout(location=0) in vec2 pos; uniform vec4 x;
