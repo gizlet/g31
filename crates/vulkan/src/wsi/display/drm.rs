@@ -299,7 +299,8 @@ impl Card {
     pub fn observe(&self, id: u32) -> io::Result<Option<(Output, u32)>> {
         let (crtcs, ports) = self.resources()?;
         if !ports.contains(&id) {
-            return Err(invalid());
+            // A connector can disappear between lease and topology queries.
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
         }
         let p = self.port(id)?;
         if p.status != 1 || p.encoder == 0 {
@@ -427,18 +428,24 @@ impl Card {
     }
 
     pub fn verify(&self, route: Route, expected: u32) -> io::Result<()> {
+        self.matches_route(route, Some(expected))?
+            .then_some(())
+            .ok_or_else(invalid)
+    }
+
+    // A failed commit or wait may leave either FB on the plane. With no
+    // expected FB this is a read-only ownership check, never authorization
+    // for a new commit.
+    pub fn matches_route(&self, route: Route, expected: Option<u32>) -> io::Result<bool> {
         self.authorized(route.output, route.plane)?;
-        let (now, fb) = self
-            .observe(route.output.connector)?
-            .ok_or_else(unsupported)?;
-        if now != route.output || fb != expected {
-            return Err(invalid());
+        let Some((now, fb)) = self.observe(route.output.connector)? else {
+            return Ok(false);
+        };
+        if now != route.output || expected.is_some_and(|id| id != fb) {
+            return Ok(false);
         }
         let props = self.properties(route.plane, PLANE)?;
-        if validate_plane(&props, now.size, now.crtc, fb)? != route.fb_prop {
-            return Err(invalid());
-        }
-        Ok(())
+        Ok(validate_plane(&props, now.size, now.crtc, fb).is_ok_and(|id| id == route.fb_prop))
     }
 
     /// Count-only lease query. No connector reprobe, array allocation,
@@ -670,37 +677,7 @@ fn transaction(
 }
 
 pub(super) struct Flip(File);
-impl Flip {
-    pub fn ready(&self) -> io::Result<bool> {
-        let mut status = SyncInfo::default();
-        // SAFETY: SYNC_IOC_FILE_INFO on the private, single-CRTC fence.
-        unsafe { ioctl(&self.0, 0xc038_3e04, &mut status) }?;
-        match status.status {
-            0 => Ok(false),
-            1 => Ok(true),
-            -4095..=-1 => Err(io::Error::from_raw_os_error(-status.status)),
-            _ => Err(invalid()),
-        }
-    }
-
-    /// Only the explicit release path may wait. Never poll the DRM file.
-    pub fn wait(&self) -> io::Result<()> {
-        let mut p = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one live sync_file and a single writable pollfd.
-        let n = unsafe { libc::poll(&mut p, 1, 1000) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n == 0 || !self.ready()? {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        Ok(())
-    }
-}
+mod wait;
 
 #[cfg(test)]
 pub(super) fn fixture(id: u32) -> Output {
@@ -787,6 +764,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        let mut calls = 0;
+        let interrupted = transaction(route, 95, Some(&mut out), |_| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        });
+        assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, 1);
     }
 
     #[test]

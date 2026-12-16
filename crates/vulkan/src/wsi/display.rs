@@ -227,15 +227,14 @@ unsafe extern "system" fn release(p: vk::PhysicalDevice, id: vk::DisplayKHR) -> 
             .displays
             .0
             .lock()
-            .map_err(|_| INIT)?
+            .map_err(|_| UNKNOWN)?
             .iter_mut()
-            .find(|d| d.display == id)
+            .find(|d| d.display == id && id != vk::DisplayKHR::null())
             .and_then(|d| d.session.take())
-            .ok_or(INIT)?;
-        // Release is complete even when unplug or loss of master prevents
-        // the best-effort restoration. Never claim ownership again here.
-        let _ = lease.release();
-        Ok(())
+            .ok_or(UNKNOWN)?;
+        // Detach exactly once. A restoration error cannot resurrect the
+        // acquisition or authorize a retry of an ambiguous commit.
+        lease.release()
     })
 }
 

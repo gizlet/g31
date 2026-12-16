@@ -53,6 +53,18 @@ registering each image.
 | [Wayland](../crates/vulkan/src/wsi/wayland.rs) | Borrow the specified display and surface, use a dedicated event queue, and require a successful compositor import. The attach and commit requests are issued before the present call returns. FIFO uses frame callbacks. MAILBOX permits superseding commits. | A matching `wl_buffer.release` makes the buffer reusable. A frame callback only governs pacing. |
 | [XCB and Xlib](../crates/vulkan/src/wsi/x11.rs) | Require a local Linux server, verified Unix peer, matching Xauthority, visual, geometry, DRI3 support and linear import. A private connection isolates protocol traffic from the application. Anonymous and remote transports are unsupported. | Present completion governs FIFO pacing. Reuse also requires the matching idle notification and fence. |
 
+[Display release](../crates/vulkan/src/wsi/display/session/restore.rs)
+holds the scanout images until the last wait. The [private fence wait](../crates/vulkan/src/wsi/display/drm/wait.rs)
+retries interrupted poll and status calls against one monotonic deadline
+of one second per fence. A negative fence status is a terminal error.
+A submitted atomic flip is never retried. The driver rechecks ownership
+and framebuffer identity before restoring the previous route. If another
+owner took over or the connector went away, it leaves that state alone.
+A failed wait or restore on a still-owned route reaches
+[the release entry point](https://docs.vulkan.org/refpages/latest/refpages/source/vkReleaseDisplayEXT.html)
+as `VK_ERROR_UNKNOWN`. CPU tests exercise ordering and error reporting.
+Actual scanout release still requires board validation.
+
 With libwayland-client 1.23 or newer, `G31_TEST_WAYLAND_WIRE=1` includes
 the private Wayland tests in `cargo xtask accept`. The headless Vulkan
 surface is compiled only into the test harness. Normal deployment does

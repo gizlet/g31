@@ -1,6 +1,7 @@
 //! A single acquired connector owns a FIFO across swapchain replacement.
 //! The CRTC out-fence retires the *previous* front buffer. GPU completion
 //! or an unrelated event on the caller's DRM fd cannot retire scanout.
+mod restore;
 use super::{
     Caps, External, Frame, Platform, Render, Result,
     drm::{Card, Flip, Route, Scanout},
@@ -122,21 +123,24 @@ impl Active {
             .retain(|k, v| !v.retired || !self.queue.free(*k));
         Ok(())
     }
-    fn restore(mut self) -> Result {
-        if let Some((_, fence, _)) = &self.queue.next {
-            fence.wait().map_err(|_| LOST)?;
-        }
-        self.advance()?;
-        self.verify()?;
-        if self.queue.front.is_some() {
-            // The caller keeps its original framebuffer alive while direct
-            // mode owns this connector. Restore only our own unchanged route.
-            self.card
-                .flip(self.route, self.original)
-                .and_then(|f| f.wait())
-                .map_err(|_| LOST)?;
-        }
-        Ok(())
+    fn restore(self) -> Result {
+        // Keep both generations and the process-local owner pinned until
+        // the private fence and the single restoration attempt are done.
+        self.queue.restore(
+            Flip::wait,
+            |front| {
+                let expected = front
+                    .map(|key| {
+                        self.frames
+                            .get(&key)
+                            .map(|s| s.bo.fb)
+                            .ok_or(io::ErrorKind::InvalidData)
+                    })
+                    .transpose()?;
+                self.card.matches_route(self.route, expected)
+            },
+            || self.card.flip(self.route, self.original),
+        )
     }
     fn caps(&self) -> Caps {
         Caps {
@@ -188,7 +192,13 @@ impl Session {
         self.operate(false, |s| s.verify()).is_ok()
     }
     pub fn release(&self) -> Result {
-        let old = self.active.lock().map_err(|_| LOST)?.take();
+        let old = match self.active.lock() {
+            Ok(mut active) => active.take(),
+            Err(poisoned) => {
+                poisoned.into_inner().take();
+                return Err(super::UNKNOWN);
+            }
+        };
         if let Some(lease) = old {
             lease.restore()?;
         }
