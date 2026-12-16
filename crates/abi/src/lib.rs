@@ -47,6 +47,8 @@ pub const COMPUTE_SUBGROUP: u64 = 1 << 28;
 pub const COMPUTE_BALLOT: u64 = 1 << 29;
 pub const COMPUTE_LAYOUT: u64 = 1 << 30;
 pub const COMPUTE_DOT: u64 = 1 << 31;
+pub const COMPUTE_ROBUST: u64 = 1 << 32;
+pub const ROBUST_FEATURES: u64 = DOT_FEATURES | COMPUTE_ROBUST;
 pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
 pub const DOT_FEATURES: u64 = LAYOUT_FEATURES | COMPUTE_DOT;
 pub const DOT_STRIDE: u64 = 32;
@@ -478,7 +480,49 @@ pub struct ComputeDot {
         unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle,
 }
 
+/// A range-aware submit for an existing typed executable. The last
+/// argument is the effective positive descriptor length in bytes, even
+/// when it covers less than a single scalar. Standard includes both
+/// scalar and indexed programs, with uniform values after push data.
+pub type RobustSubmit =
+    unsafe extern "C" fn(Handle, Handle, *const u8, usize, Handle, u64, u32, u64) -> Handle;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct UniformBlock {
+    pub set: u32,
+    pub binding: u32,
+    pub bytes: u32,
+}
+#[repr(C)]
+pub struct ComputeRobust {
+    pub base: ComputeDot,
+    pub standard: RobustSubmit,
+    pub visibility: RobustSubmit,
+    pub subgroup: RobustSubmit,
+    pub ballot: RobustSubmit,
+    pub dot: RobustSubmit,
+    pub uniform_block: unsafe extern "C" fn(Handle, u32, *mut UniformBlock) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The root and its feature-selected compute prefix must be immutable
+    /// and live for this entire borrow. Never cast a short prefix.
+    pub unsafe fn compute_robust(&self) -> Option<&ComputeRobust> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, ROBUST_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeRobust>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The provider keeps each negotiated table immutable and live for
     /// the lifetime of this root. Check the entire prefix before casting.
@@ -753,6 +797,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ComputeLayout, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeLayout, compile_layout), 200);
         assert_eq!(size_of::<DotInfo>(), 28);
+        assert_eq!(size_of::<ComputeRobust>(), 280);
+        assert_eq!(size_of::<UniformBlock>(), 12);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, uniform_block), 272);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, standard), 232);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, visibility), 240);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, subgroup), 248);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, ballot), 256);
+        assert_eq!(std::mem::offset_of!(ComputeRobust, dot), 264);
         assert_eq!(size_of::<ComputeDot>(), 232);
         assert_eq!(std::mem::offset_of!(ComputeDot, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeDot, compile_dot), 208);

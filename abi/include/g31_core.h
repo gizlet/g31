@@ -35,6 +35,7 @@ enum { G31_COMPUTE_SUBGROUP = 268435456, G31_SUBGROUP_SIZE = 4, G31_SUBGROUP_STR
 enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_LAYOUT (UINT64_C(1) << 30)
 #define G31_COMPUTE_DOT (UINT64_C(1) << 31)
+#define G31_COMPUTE_ROBUST (UINT64_C(1) << 32)
 enum { G31_DOT_STRIDE = 32 };
 enum {
     G31_BALLOT_DYNAMIC = 1, G31_BALLOT_EXTENDED = 2, G31_BALLOT_INT8 = 4,
@@ -182,6 +183,22 @@ struct g31_compute_dot {
     void *(*submit_dot)(void *device, void *program, const uint8_t *push,
                         size_t bytes, void *bo, uint64_t offset, uint32_t groups,
                         uint64_t range);
+};
+/* A robust submit takes an executable from the corresponding original
+ * table and its usual inputs. Supply the effective descriptor byte range
+ * after dynamic offsets, including a final incomplete word. The standard
+ * slot also handles scalars (groups=1). Physical pointers use their own ABI. */
+typedef void *(*g31_robust_submit)(void *device, void *program,
+                                   const uint8_t *inputs, size_t bytes,
+                                   void *bo, uint64_t offset, uint32_t groups,
+                                   uint64_t range);
+struct g31_uniform_block { uint32_t set, binding, bytes; };
+struct g31_compute_robust {
+    struct g31_compute_dot base;
+    g31_robust_submit standard, visibility, subgroup, ballot, dot;
+    /* Query a standard compute token's complete declarations by index.
+     * Returns 1 for a record, 0 at end and -1 for an invalid argument. */
+    int32_t (*uniform_block)(void *program, uint32_t index, struct g31_uniform_block *out);
 };
 struct g31_pixel_request {
     int32_t rect[4];

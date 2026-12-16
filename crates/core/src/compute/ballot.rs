@@ -7,10 +7,10 @@ use g31_linux::{BallotOperation, Dispatch1D};
 #[cfg(test)]
 mod tests;
 
-struct Program {
-    info: BallotInfo,
+pub(super) struct Program {
+    pub(super) info: BallotInfo,
     source: Source,
-    op: BallotOperation,
+    pub(super) op: BallotOperation,
 }
 
 impl Program {
@@ -96,7 +96,7 @@ impl Program {
         Some(grid)
     }
 
-    fn params(&self, read: impl Fn(usize) -> u32) -> Option<[u32; 2]> {
+    pub(super) fn params(&self, read: impl Fn(usize) -> u32) -> Option<[u32; 2]> {
         let lane = match self.source {
             Source::Constant(lane) => lane,
             Source::Push { offset } => read(offset as usize),

@@ -43,6 +43,15 @@ _Static_assert(sizeof(struct g31_compute_layout)==208,"compute layout extension"
 _Static_assert(offsetof(struct g31_compute_layout,base)==0,"compute ballot prefix");
 _Static_assert(offsetof(struct g31_compute_layout,compile_layout)==200,"layout compile");
 _Static_assert(sizeof(struct g31_dot_info)==28,"dot metadata");
+_Static_assert(sizeof(struct g31_compute_robust)==280,"robust extension");
+_Static_assert(sizeof(struct g31_uniform_block)==12,"block extent");
+_Static_assert(offsetof(struct g31_compute_robust,uniform_block)==272,"uniform declaration");
+_Static_assert(offsetof(struct g31_compute_robust,base)==0,"dot prefix");
+_Static_assert(offsetof(struct g31_compute_robust,standard)==232,"robust standard");
+_Static_assert(offsetof(struct g31_compute_robust,visibility)==240,"robust visibility");
+_Static_assert(offsetof(struct g31_compute_robust,subgroup)==248,"robust subgroup");
+_Static_assert(offsetof(struct g31_compute_robust,ballot)==256,"robust ballot");
+_Static_assert(offsetof(struct g31_compute_robust,dot)==264,"robust dot");
 _Static_assert(sizeof(struct g31_compute_dot)==232,"dot extension");
 _Static_assert(offsetof(struct g31_compute_dot,base)==0,"layout prefix");
 _Static_assert(offsetof(struct g31_compute_dot,compile_dot)==208,"dot compile");
@@ -876,7 +885,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -924,6 +933,14 @@ int main(void) {
         dot->compile_dot(NULL,0,NULL,NULL,0,NULL) ||
         dot->submit_dot(NULL,NULL,NULL,0,NULL,0,1,G31_DOT_STRIDE)) return 19;
     dot->destroy_dot(NULL);
+    const struct g31_compute_robust *robust=(const struct g31_compute_robust *)api->compute();
+    if (!robust || !robust->uniform_block) return 20;
+    struct g31_uniform_block block={1,2,3};
+    if (robust->uniform_block(NULL,0,&block)!=-1 || block.bytes!=0) return 20;
+    const g31_robust_submit slots[]={robust->standard,robust->visibility,
+        robust->subgroup,robust->ballot,robust->dot};
+    for (size_t i=0;i<sizeof(slots)/sizeof(*slots);i++)
+        if (!slots[i] || slots[i](NULL,NULL,NULL,0,NULL,0,1,1)) return 20;
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

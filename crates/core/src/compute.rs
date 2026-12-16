@@ -13,46 +13,55 @@ mod address;
 mod arithmetic_tests;
 mod ballot;
 mod dot;
+mod robust;
 mod subgroup;
 mod visibility;
-static TABLE: g31_abi::ComputeDot = g31_abi::ComputeDot {
-    compile_dot: dot::compile,
-    destroy_dot: dot::destroy,
-    submit_dot: dot::submit,
-    base: g31_abi::ComputeLayout {
-        compile_layout,
-        base: g31_abi::ComputeBallot {
-            compile_ballot: ballot::compile,
-            destroy_ballot: ballot::destroy,
-            submit_ballot: ballot::submit,
-            base: g31_abi::ComputeSubgroup {
-                compile_subgroup: subgroup::compile,
-                destroy_subgroup: subgroup::destroy,
-                submit_subgroup: subgroup::submit,
-                base: g31_abi::ComputeVisibility {
-                    compile_visibility: visibility::compile,
-                    destroy_visibility: visibility::destroy,
-                    submit_visibility: visibility::submit,
-                    base: g31_abi::ComputeAddress {
-                        buffer_address: address::buffer_address,
-                        compile_address: address::compile,
-                        destroy_address: address::destroy,
-                        submit_address: address::submit,
-                        base: ComputeUniforms {
-                            base: Compute {
-                                compile,
-                                reflect,
-                                destroy,
-                                submit,
-                                map,
-                                unmap,
-                                gpu_id,
-                                grid,
-                                submit_1d,
-                                read_dispatch,
+static TABLE: g31_abi::ComputeRobust = g31_abi::ComputeRobust {
+    standard: robust::STANDARD,
+    visibility: robust::VISIBILITY,
+    subgroup: robust::SUBGROUP,
+    ballot: robust::BALLOT,
+    dot: robust::DOT,
+    uniform_block,
+    base: g31_abi::ComputeDot {
+        compile_dot: dot::compile,
+        destroy_dot: dot::destroy,
+        submit_dot: dot::submit,
+        base: g31_abi::ComputeLayout {
+            compile_layout,
+            base: g31_abi::ComputeBallot {
+                compile_ballot: ballot::compile,
+                destroy_ballot: ballot::destroy,
+                submit_ballot: ballot::submit,
+                base: g31_abi::ComputeSubgroup {
+                    compile_subgroup: subgroup::compile,
+                    destroy_subgroup: subgroup::destroy,
+                    submit_subgroup: subgroup::submit,
+                    base: g31_abi::ComputeVisibility {
+                        compile_visibility: visibility::compile,
+                        destroy_visibility: visibility::destroy,
+                        submit_visibility: visibility::submit,
+                        base: g31_abi::ComputeAddress {
+                            buffer_address: address::buffer_address,
+                            compile_address: address::compile,
+                            destroy_address: address::destroy,
+                            submit_address: address::submit,
+                            base: ComputeUniforms {
+                                base: Compute {
+                                    compile,
+                                    reflect,
+                                    destroy,
+                                    submit,
+                                    map,
+                                    unmap,
+                                    gpu_id,
+                                    grid,
+                                    submit_1d,
+                                    read_dispatch,
+                                },
+                                uniforms,
+                                read_uniform,
                             },
-                            uniforms,
-                            read_uniform,
                         },
                     },
                 },
@@ -162,6 +171,32 @@ unsafe extern "C" fn reflect(
         bytes.write(module.push_bytes)
     }
     true
+}
+unsafe extern "C" fn uniform_block(
+    kernel: Handle,
+    index: u32,
+    out: *mut g31_abi::UniformBlock,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return -1;
+    }
+    // SAFETY: the caller holds a standard program and a writable record.
+    unsafe { out.write(g31_abi::UniformBlock::default()) };
+    if kernel.is_null() || !kernel.cast::<Module>().is_aligned() {
+        return -1;
+    }
+    let module = unsafe { &*kernel.cast::<Module>() };
+    let Some(block) = module.uniform_blocks.get(index as usize) else {
+        return 0;
+    };
+    unsafe {
+        out.write(g31_abi::UniformBlock {
+            set: block.set,
+            binding: block.binding,
+            bytes: block.bytes,
+        })
+    };
+    1
 }
 unsafe extern "C" fn uniforms(kernel: Handle, out: *mut Uniforms) -> bool {
     if kernel.is_null()
