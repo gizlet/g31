@@ -1,9 +1,11 @@
 //! One std430 scalar store, a one-dimensional runtime-array store, or
 //! an atomic update with an optional per-invocation old-value stream.
 mod atomic;
+mod word;
 use super::*;
 use crate::{compile, compile_indexed};
 pub use atomic::{AtomicKernel, AtomicModule};
+pub use word::{WordModule, WordStream};
 
 const SLOTS: usize = g31_bifrost::isa::MAX_INPUT_WORDS as usize;
 
@@ -33,7 +35,8 @@ impl Storage<'_> {
 struct Interface<'a> {
     declarations: Vec<Declaration<'a>>,
     occupied: u64,
-    storage: Storage<'a>,
+    storage: Option<Storage<'a>>,
+    image: Option<word::Declaration<'a>>,
     local_size: [u32; 3],
 }
 
@@ -137,16 +140,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn interface(&mut self) -> Result<Interface<'a>> {
+    fn interface(&mut self, allow_image: bool) -> Result<Interface<'a>> {
         let mut declarations = reserve(SLOTS).map_err(|_| error(1, "uniform allocation failed"))?;
         let mut occupied = 0u64;
         let mut storage = None;
+        let mut image = None;
+        let mut high_image = false;
         let mut local = None;
         while self.current().text != "void" {
             let line = self.current().line;
             if self.eat("precision") {
                 self.expect("highp")?;
-                if !self.eat("int") && !self.eat("float") {
+                if allow_image && self.eat("uimage2D") {
+                    high_image = true;
+                } else if !self.eat("int") && !self.eat("float") {
                     return Err(error(line, "expected an int or float default precision"));
                 }
                 self.expect(";")?;
@@ -155,6 +162,18 @@ impl<'a> Parser<'a> {
             let mut location = None;
             if self.eat("layout") {
                 self.expect("(")?;
+                if allow_image
+                    && self.tokens[self.at..]
+                        .iter()
+                        .take_while(|t| t.text != ")")
+                        .any(|t| t.text == "r32ui")
+                {
+                    if image.is_some() {
+                        return Err(error(line, "only one R32UI image is supported"));
+                    }
+                    image = Some(word::declaration(self, &mut occupied, high_image)?);
+                    continue;
+                }
                 match self.current().text {
                     "local_size_x" | "local_size_y" | "local_size_z" => {
                         if local.is_some() {
@@ -203,16 +222,20 @@ impl<'a> Parser<'a> {
             });
         }
         let line = self.current().line;
-        let storage = storage.ok_or(error(line, "missing std430 output block"))?;
+        if !allow_image && storage.is_none() {
+            return Err(error(line, "missing std430 output block"));
+        }
         let local_size = local.ok_or(error(line, "missing workgroup size"))?;
-        if storage.block == storage.exposed()
-            || declarations
-                .iter()
-                .any(|d| d.name == storage.exposed() || d.name == storage.block)
-        {
+        if storage.as_ref().is_some_and(|s| {
+            s.block == s.exposed()
+                || declarations
+                    .iter()
+                    .any(|d| d.name == s.exposed() || d.name == s.block)
+        }) {
             return Err(error(line, "conflicting storage declaration"));
         }
         Ok(Interface {
+            image,
             declarations,
             occupied,
             storage,
@@ -277,7 +300,7 @@ impl<'a> Parser<'a> {
 
     // Stop just before an atomic local initializer. It is a side effect,
     // never a dead arithmetic node, even if its old value goes unused.
-    fn prologue(&mut self, output: &Storage<'a>) -> Result<Option<&'a str>> {
+    fn prologue(&mut self, output: Option<&Storage<'a>>) -> Result<Option<&'a str>> {
         self.expect("void")?;
         self.expect("main")?;
         self.expect("(")?;
@@ -291,11 +314,11 @@ impl<'a> Parser<'a> {
             let line = self.current().line;
             let ty = self.ty()?;
             let name = compute_identifier(self)?;
-            if name == output.exposed() || name == output.block {
+            if output.is_some_and(|s| name == s.exposed() || name == s.block) {
                 return Err(error(line, "storage shadowing unsupported"));
             }
             self.expect("=")?;
-            if atomic::call_here(self) {
+            if atomic::call_here(self) || word::call_here(self) {
                 if ty != Type::U32 || self.names.iter().any(|&(n, _)| n == name) {
                     return Err(error(line, "invalid atomic result variable"));
                 }
@@ -329,7 +352,7 @@ impl<'a> Parser<'a> {
     }
 
     fn body(&mut self, output: &Storage<'a>) -> Result<(usize, usize)> {
-        if self.prologue(output)?.is_some() {
+        if self.prologue(Some(output))?.is_some() {
             return Err(error(
                 self.current().line,
                 "atomic operation requires atomic lowering",
@@ -389,16 +412,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse(mut self) -> Result<Module<'a>> {
-        let interface = self.interface()?;
-        if !interface.storage.indexed && interface.local_size[0] != 1 {
+        let interface = self.interface(false)?;
+        let block = interface
+            .storage
+            .as_ref()
+            .ok_or(error(self.current().line, "missing storage block"))?;
+        if !block.indexed && interface.local_size[0] != 1 {
             return Err(error(
                 self.current().line,
                 "scalar output requires one invocation",
             ));
         }
-        let (root, line) = self.body(&interface.storage)?;
+        let (root, line) = self.body(block)?;
         let uniforms = self.assign(&interface, &self.live(&[root]))?;
-        let block = interface.storage;
         let lower = if block.indexed {
             compile_indexed
         } else {
@@ -444,6 +470,7 @@ pub enum ComputeStage<'a> {
     Storage(Box<Module<'a>>),
     Atomic(Box<AtomicModule<'a>>),
     Image(ImageStore<'a>),
+    Word(Box<WordModule<'a>>),
 }
 
 /// Parse the version and tokenize only once. Each supported output
@@ -452,6 +479,8 @@ pub fn compile_compute_stage(source: &str) -> Result<ComputeStage<'_>> {
     let p = parser(source)?;
     if p.tokens.iter().any(|t| t.text == "image2D") {
         super::image::compile(p).map(ComputeStage::Image)
+    } else if p.tokens.iter().any(|t| t.text == "uimage2D") {
+        word::compile(p).map(Box::new).map(ComputeStage::Word)
     } else if atomic::has_call(&p) {
         atomic::compile(p).map(Box::new).map(ComputeStage::Atomic)
     } else {

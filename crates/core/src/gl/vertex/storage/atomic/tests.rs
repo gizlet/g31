@@ -1,13 +1,14 @@
 use super::*;
 use g31_linux::AtomicOperation;
 
-fn make(keep: bool) -> AtomicProgram {
+fn make(keep: bool) -> Operand<'static> {
     AtomicProgram {
         op: AtomicOperation::Add,
         step: u32::MAX,
         compare: 0,
         return_values: keep,
     }
+    .into()
 }
 fn direct(groups: u32, width: u32) -> Launch {
     Launch::Direct(Dispatch1D::new(groups, width).unwrap())
@@ -173,4 +174,134 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
     assert!(!initial.current(&b, &l.layout(make(false), &(0..4), &b).unwrap()));
     drop(initial);
     assert_eq!(b.gpu_budget.load(Ordering::Acquire), 0);
+}
+#[test]
+fn word_stream_index_zero_is_a_result_not_a_counter() {
+    let image = Operand::Image {
+        program: g31_linux::ImageWord::Load,
+        image: None,
+        xy: [-1, 2],
+    };
+    for local in 1..=64u32 {
+        let stride = local as usize * 4;
+        for groups in [1, 3, 65535] {
+            let bytes = groups as usize * stride;
+            let d = direct(groups, local);
+            let upper = Launch::Indirect(local);
+            let span = 64..64 + bytes;
+            assert_eq!(d.range(image, &span, span.end), Ok(span.clone()));
+            assert_eq!(d.range(image, &span, span.end - 1), Err(INVALID_OPERATION));
+            assert_eq!(upper.range(image, &span, span.end), Ok(span.clone()));
+            let before = upper.range(image, &span, span.end - 1).unwrap();
+            assert_eq!(before.len(), bytes - stride);
+            assert!(d.range(make(true), &span, span.end).is_err());
+        }
+    }
+    let mut b = Bytes {
+        texels: Default::default(),
+        mapping: None,
+        writes: VecDeque::new(),
+        gpu_budget: Arc::default(),
+        name: 1,
+        usage: 0x88e4,
+        data: Vec::new(),
+        budget: Arc::default(),
+    };
+    b.resize(320).unwrap();
+    let direct = direct(9, 7).layout(image, &(64..316), &b).unwrap();
+    assert_eq!(direct.target, 64..316);
+    assert!(direct.seed.is_empty());
+    let indirect = Launch::Indirect(7).layout(image, &(64..316), &b).unwrap();
+    assert_eq!(indirect.seed, 64..316);
+    let missing = Launch::Indirect(7).layout(image, &(64..91), &b).unwrap();
+    assert!(missing.target.is_empty() && missing.seed.is_empty());
+}
+#[test]
+fn only_wholly_superseded_spans_can_skip_copy_and_no_failure_can_be_hidden() {
+    let seed = 12..24;
+    let history = [(0, 4..16), (1, 12..16), (2, 14..21), (3, 20..30)];
+    for enabled in [false, true] {
+        let mut waits = Vec::new();
+        let mut copies = Vec::new();
+        overlays(
+            &seed,
+            &history,
+            enabled,
+            |w| &w.1,
+            |w| {
+                waits.push(w.0);
+                Ok(())
+            },
+            |w| {
+                copies.push(w.0);
+                Ok(())
+            },
+        )
+        .unwrap();
+        if enabled {
+            assert_eq!(waits, [0]);
+            assert_eq!(copies, [1, 2, 3]);
+        } else {
+            assert!(waits.is_empty());
+            assert_eq!(copies, [0, 1, 2, 3]);
+        }
+    }
+    assert_eq!(
+        overlays(
+            &seed,
+            &history,
+            true,
+            |w| &w.1,
+            |_| Err(CONTEXT_LOST),
+            |_| panic!("continued after a failed producer")
+        ),
+        Err(CONTEXT_LOST)
+    );
+}
+
+#[test]
+fn pruned_intervals_have_the_same_last_writer_per_byte() {
+    let spans = (0..8)
+        .flat_map(|i| (i + 1..=8).map(move |j| i..j))
+        .collect::<Vec<_>>();
+    let mut skipped = 0;
+    for a in &spans {
+        for b in &spans {
+            for c in &spans {
+                let writes = [(1, a.clone()), (2, b.clone()), (3, c.clone())];
+                for seed in &spans {
+                    let mut actual = [0; 8];
+                    let mut expected = [0; 8];
+                    for (i, r) in &writes {
+                        for x in r.clone() {
+                            if seed.contains(&x) {
+                                expected[x] = *i;
+                            }
+                        }
+                    }
+                    overlays(
+                        seed,
+                        &writes,
+                        true,
+                        |w| &w.1,
+                        |_| {
+                            skipped += 1;
+                            Ok(())
+                        },
+                        |(i, r)| {
+                            for x in r.clone() {
+                                if seed.contains(&x) {
+                                    actual[x] = *i;
+                                }
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+    assert!(skipped > 0);
 }

@@ -126,6 +126,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     let mut binding = Binding::new(client, group);
     binding.compatibility = compatibility;
+    binding.prune_atomic_copies =
+        std::env::var_os("G31_GL_ATOMIC_COPY").as_deref() == Some(std::ffi::OsStr::new("prune"));
     binding.general_ubo_gather =
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     if threaded {

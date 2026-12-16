@@ -61,15 +61,18 @@ impl AtomicKernel {
 }
 
 fn operation(name: &str) -> Option<Operation> {
+    suffix(name.strip_prefix("atomic")?)
+}
+pub(super) fn suffix(name: &str) -> Option<Operation> {
     Some(match name {
-        "atomicAdd" => Operation::Add,
-        "atomicMin" => Operation::Min,
-        "atomicMax" => Operation::Max,
-        "atomicAnd" => Operation::And,
-        "atomicOr" => Operation::Or,
-        "atomicXor" => Operation::Xor,
-        "atomicExchange" => Operation::Exchange,
-        "atomicCompSwap" => Operation::CompSwap,
+        "Add" => Operation::Add,
+        "Min" => Operation::Min,
+        "Max" => Operation::Max,
+        "And" => Operation::And,
+        "Or" => Operation::Or,
+        "Xor" => Operation::Xor,
+        "Exchange" => Operation::Exchange,
+        "CompSwap" => Operation::CompSwap,
         _ => return None,
     })
 }
@@ -107,15 +110,18 @@ fn result_place(p: &mut Parser<'_>, s: &Storage<'_>) -> Result<()> {
 }
 
 pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
-    let interface = p.interface()?;
-    let s = &interface.storage;
+    let interface = p.interface(false)?;
+    let s = interface
+        .storage
+        .as_ref()
+        .ok_or(error(p.current().line, "missing atomic block"))?;
     if s.write_only || s.ty != Type::U32 {
         return Err(error(
             p.current().line,
             "expected a read/write highp uint storage block",
         ));
     }
-    let old = p.prologue(s)?;
+    let old = p.prologue(Some(s))?;
     let inline = old.is_none() && !call_here(&p);
     if inline {
         result_place(&mut p, s)?;
@@ -172,11 +178,42 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
             "extra tokens after atomic operation",
         ));
     }
+    let (kernel, uniforms) = lower(
+        &mut p,
+        &interface,
+        op,
+        step,
+        compare,
+        return_values,
+        id.line,
+    )?;
+    Ok(AtomicModule {
+        kernel,
+        version: p.version,
+        local_size: interface.local_size,
+        binding: s.binding,
+        block: s.block,
+        member: s.member,
+        instance: s.instance,
+        indexed: s.indexed,
+        uniforms,
+    })
+}
+
+pub(super) fn lower<'a>(
+    p: &mut Parser<'a>,
+    interface: &Interface<'a>,
+    op: Operation,
+    step: usize,
+    compare: Option<usize>,
+    return_values: bool,
+    line: usize,
+) -> Result<(AtomicKernel, Vec<Uniform<'a>>)> {
     let live = p.live(&[step, compare.unwrap_or(step)]);
-    let uniforms = p.assign(&interface, &live)?;
+    let uniforms = p.assign(interface, &live)?;
     let mut indices = [0u8; MAX_NODES];
     let mut terms =
-        reserve(p.nodes.len().min(MAX_TERMS)).map_err(|_| error(id.line, "out of memory"))?;
+        reserve(p.nodes.len().min(MAX_TERMS)).map_err(|_| error(line, "out of memory"))?;
     for (i, &e) in p.nodes.iter().enumerate() {
         if !live[i] {
             continue;
@@ -199,21 +236,14 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<AtomicModule<'_>> {
             }
         })
     }
-    Ok(AtomicModule {
-        kernel: AtomicKernel {
+    Ok((
+        AtomicKernel {
             op,
             terms,
             step: indices[step],
             compare: compare.map(|i| indices[i]),
             return_values,
         },
-        version: p.version,
-        local_size: interface.local_size,
-        binding: s.binding,
-        block: s.block,
-        member: s.member,
-        instance: s.instance,
-        indexed: s.indexed,
         uniforms,
-    })
+    ))
 }

@@ -208,3 +208,5 @@ fn desktop_contexts_keep_image_commands_and_queries_disabled() {
 mod plan;
 
 mod load;
+
+mod word;

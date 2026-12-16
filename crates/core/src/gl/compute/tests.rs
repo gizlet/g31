@@ -772,3 +772,79 @@ fn atomic_relink_keeps_old_effects_and_validates_direct_and_indirect_domains() {
     (gl.indirect)(0);
     gl.expect(INVALID_OPERATION);
 }
+#[test]
+fn word_image_binding_and_stream_relink_independently() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let source = "#version 320 es
+        layout(local_size_x=7)in;
+        layout(location=61,binding=7,r32ui)uniform highp uimage2D img;
+        layout(std430,binding=2)buffer Stream{uint value[];} dst;
+        layout(location=20)uniform uint step;
+        void main(){dst.value[gl_GlobalInvocationID.x]=imageAtomicAdd(img,ivec2(2,1),step);}";
+    let (p, s) = gl.install(source);
+    gl.local(p, Some(7));
+    assert_eq!(gl.parameter(p, 0x8b86), 2);
+    assert_eq!(gl.uint(p, 61), 7);
+    (gl.ui)(20, 0x8100_0002);
+    assert_eq!(gl.uint(p, 20), 0x8100_0002);
+    for setter in [0, 1, 2] {
+        match setter {
+            0 => (gl.ui)(61, 3),
+            1 => (gl.i)(61, 3),
+            _ => (gl.f)(61, 3.),
+        };
+        gl.expect(INVALID_OPERATION);
+        assert_eq!(gl.uint(p, 61), 7);
+    }
+    let args = gl.buffer(INDIRECT, &[0, 2, 1, 65535, 65535, 0, 1, 1, 1]);
+    for (at, error) in [
+        (0, 0),
+        (12, 0),
+        (24, INVALID_OPERATION),
+        (28, INVALID_OPERATION),
+        (-4, INVALID_VALUE),
+        (5, INVALID_VALUE),
+    ] {
+        (gl.indirect)(at);
+        gl.expect(error);
+    }
+    (gl.direct)(0, 65535, 1);
+    gl.expect(0);
+    (gl.direct)(1, 1, 1);
+    gl.expect(INVALID_OPERATION);
+    for (from, to) in [
+        ("binding=7", "binding=8"),
+        ("binding=2", "binding=8"),
+        ("320 es", "310 es"),
+    ] {
+        gl.recompile(s, &source.replace(from, to));
+        (gl.link)(p);
+        assert_eq!(gl.parameter(p, 0x8b82), 0);
+        (gl.ui)(20, 7);
+        (gl.indirect)(12);
+        gl.expect(0);
+    }
+    let discard = source
+        .replace(
+            "layout(std430,binding=2)buffer Stream{uint value[];} dst;",
+            "",
+        )
+        .replace("dst.value[gl_GlobalInvocationID.x]=", "")
+        .replace("binding=7", "binding=1");
+    gl.recompile(s, &discard);
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!(gl.uint(p, 61), 1);
+    assert_eq!(gl.uint(p, 20), 0);
+    let is_empty = super::current(|c| Ok(c.compute_program()?.storage().is_none()));
+    assert!(is_empty);
+    (gl.indirect)(0);
+    gl.expect(0);
+    // SAFETY: one live command buffer.
+    unsafe { (gl.delete)(1, &args) }
+    (gl.indirect)(0);
+    gl.expect(INVALID_OPERATION);
+    assert_eq!((api().finish_compute)(), 0);
+    gl.expect(0);
+}

@@ -38,7 +38,14 @@ impl LoadPlan {
             Source::Owned(_) => {
                 // One page-charged upload per Level. Only this generation's
                 // cache is locked; shared object and texture locks are free.
-                let cached = lock(&level.gpu).load(|| image_plane(level, device))?;
+                let cached = lock(&level.gpu).load(|| {
+                    let Source::Owned(pixels) = &level.source else {
+                        unreachable!()
+                    };
+                    let plane = Plane::texture(device, level.size, &pixels.budget)?;
+                    seed_word(device, level, &plane)?;
+                    Ok(plane)
+                })?;
                 cached.local(device)?
             }
             Source::Blocks(_) | Source::External(_) => return Err(INVALID_OPERATION),

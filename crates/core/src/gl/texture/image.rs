@@ -9,7 +9,6 @@ pub(in crate::gl) const LIMIT: u32 = 8;
 const READ_ONLY: u32 = 0x88b8;
 const WRITE_ONLY: u32 = 0x88b9;
 const READ_WRITE: u32 = 0x88ba;
-const R32UI: u32 = 0x8236;
 
 #[derive(Clone)]
 pub(super) struct Unit {
@@ -134,6 +133,7 @@ pub(in crate::gl) struct StorePlan {
     previous: Arc<Level>,
     budget: Arc<AtomicUsize>,
     prepared: OnceLock<(u64, u32, u64, u32)>,
+    word: bool,
 }
 
 pub(in crate::gl) struct LoadPlan(BoundLevel);
@@ -148,6 +148,8 @@ pub(in crate::gl) struct PreparedLoad {
 enum Operation {
     Load,
     Store,
+    WordRead,
+    WordAtomic,
 }
 
 struct BoundLevel {
@@ -169,10 +171,12 @@ impl BoundLevel {
         };
         let level = binding.level;
         let allowed = match op {
-            Operation::Load => binding.access != WRITE_ONLY,
+            Operation::Load | Operation::WordRead => binding.access != WRITE_ONLY,
+            Operation::WordAtomic => binding.access == READ_WRITE,
             Operation::Store => binding.access != READ_ONLY,
         };
-        if !allowed || binding.format != RGBA8 {
+        let word = matches!(op, Operation::WordRead | Operation::WordAtomic);
+        if !allowed || binding.format != if word { R32UI } else { RGBA8 } {
             return Err(INVALID_OPERATION);
         }
         // Flush a preceding draw of this exact attachment before capturing
@@ -193,10 +197,22 @@ impl BoundLevel {
             if image.size.contains(&0) {
                 return Ok(None);
             }
-            if image.internal != RGBA8 {
-                return match op {
-                    Operation::Load => Err(INVALID_OPERATION),
-                    Operation::Store => Ok(None),
+            // GL-allocated immutable storage uses BY_SIZE. Keep a
+            // compatible RGBA8 view byte-exact throughout an R32UI update.
+            if word {
+                // ES 3.2 §§8.17, 8.23. Image units use the texture's
+                // own completeness, independent of any sampler object.
+                if image.internal == R32UI && !texture.params.sampling.integer_complete() {
+                    return Ok(None);
+                }
+                if !matches!(image.internal, R32UI | RGBA8) {
+                    return Ok(None);
+                }
+            } else if image.internal != RGBA8 {
+                return if matches!(op, Operation::Store) {
+                    Ok(None)
+                } else {
+                    Err(INVALID_OPERATION)
                 };
             }
             if image.source.buffer().is_some_and(|b| b.image_failed()) {
@@ -217,22 +233,24 @@ impl StorePlan {
     /// A missing or inaccessible image is a no-op for a pure imageStore.
     /// The supported shader writes an rgba8-qualified image2D.
     pub(in crate::gl) fn new(c: &mut Binding, unit: u32) -> Result<Option<Self>> {
-        let Some(BoundLevel {
+        Ok(BoundLevel::capture(c, unit, Operation::Store)?
+            .map(|level| Self::from_level(c, level, false)))
+    }
+    fn from_level(c: &Binding, level: BoundLevel, word: bool) -> Self {
+        let BoundLevel {
             slot,
             level,
             previous,
-        }) = BoundLevel::capture(c, unit, Operation::Store)?
-        else {
-            return Ok(None);
-        };
+        } = level;
         let budget = lock(&c.objects).textures.budget.clone();
-        Ok(Some(Self {
+        Self {
             slot,
             level,
             previous,
             budget,
             prepared: OnceLock::new(),
-        }))
+            word,
+        }
     }
 
     pub(in crate::gl) fn same_target(&self, other: &Self) -> bool {
@@ -257,7 +275,11 @@ impl StorePlan {
             return Err(INVALID_OPERATION);
         }
         let plane = Plane::texture(device, self.size(), &self.budget)?;
-        if !full {
+        if self.word {
+            // Every invocation can touch only one shared word. Even
+            // full-sized grids must preserve the counter and its neighbors.
+            seed_word(device, &self.previous, &plane)?;
+        } else if !full {
             copy::seed(device, &self.previous, &plane)?;
         }
         self.prepared
@@ -288,10 +310,88 @@ impl StorePlan {
         {
             return Err(INVALID_OPERATION);
         }
-        *image = Some(Arc::new(Level::new(self.previous.size, RGBA8, source)));
+        *image = Some(Arc::new(Level::new(
+            self.previous.size,
+            self.previous.internal,
+            source,
+        )));
         texture.plane_budget = Some(self.budget);
         texture.chain = None;
         Ok(())
+    }
+}
+
+pub(in crate::gl) enum WordPlan {
+    Read(LoadPlan),
+    Modify(StorePlan),
+}
+impl WordPlan {
+    pub(in crate::gl) fn capture(
+        c: &mut Binding,
+        unit: u32,
+        xy: [i32; 2],
+        write: bool,
+    ) -> Result<Option<Self>> {
+        let op = if write {
+            Operation::WordAtomic
+        } else {
+            Operation::WordRead
+        };
+        let Some(bound) = BoundLevel::capture(c, unit, op)? else {
+            return Ok(None);
+        };
+        if xy
+            .into_iter()
+            .zip(bound.previous.size)
+            .any(|(i, limit)| i < 0 || i as u32 >= limit)
+        {
+            // Invalid coordinates read zero. Never redirect an atomic to
+            // the first valid texel as a masked ordinary load could do.
+            return Ok(None);
+        }
+        Ok(Some(if write {
+            Self::Modify(StorePlan::from_level(c, bound, true))
+        } else {
+            Self::Read(LoadPlan(bound))
+        }))
+    }
+    pub(in crate::gl) fn depends_on(&self, other: &StorePlan) -> bool {
+        match self {
+            Self::Read(plan) => plan.same_target(other),
+            Self::Modify(plan) => plan.same_target(other),
+        }
+    }
+}
+
+pub(in crate::gl) fn view(plane: &Plane) -> g31_linux::ImageStoreSource<'_> {
+    g31_linux::ImageStoreSource {
+        buffer: &plane.buffer,
+        offset: u64::from(plane.offset),
+        size: plane.size,
+        stride: plane.stride,
+    }
+}
+pub(super) fn seed_word(device: &Device, level: &Level, dst: &Plane) -> Result<()> {
+    if let Source::Rendered(plane) = &level.source {
+        let src = plane.local(device)?;
+        let fence = device
+            .copy_image_words(view(&src), view(dst), &[])
+            .map_err(|err| {
+                if device.is_lost() {
+                    0x507
+                } else if err.kind() == std::io::ErrorKind::OutOfMemory {
+                    OUT_OF_MEMORY
+                } else {
+                    INVALID_OPERATION
+                }
+            })?;
+        fence
+            .wait(std::time::Duration::from_secs(5))
+            .map_err(|_| 0x507u32)
+    } else if matches!(level.source, Source::Owned(_)) {
+        copy::seed(device, level, dst)
+    } else {
+        Err(INVALID_OPERATION)
     }
 }
 

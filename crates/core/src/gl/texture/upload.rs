@@ -106,7 +106,17 @@ pub(super) unsafe extern "C" fn image(
         }
         let internal = internal as u32;
         let rgtc = blocks::supported(c.client, internal).filter(|_| c.client == Client::Desktop);
+        if (format == RED_INTEGER || internal == R32UI)
+            && (c.client != Client::Es
+                || internal != R32UI
+                || format != RED_INTEGER
+                || ty != UINT
+                || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
+        {
+            return Err(INVALID_OPERATION);
+        }
         let accepted = rgtc.is_some()
+            || internal == R32UI
             || matches!(
                 (internal, format),
                 (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
@@ -196,6 +206,13 @@ pub(super) unsafe extern "C" fn sub(
         }
         let size = extent(w, h)?;
         let at = [x as u32, y as u32];
+        if format == RED_INTEGER
+            && (c.client != Client::Es
+                || ty != UINT
+                || vertex::has_unpack(c) && !src.addr().is_multiple_of(4))
+        {
+            return Err(INVALID_OPERATION);
+        }
         let signed = ty == 0x1400 && c.client == Client::Desktop;
         let rows = c
             .textures
@@ -244,6 +261,9 @@ fn patch(
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
+    if (old.internal == R32UI) != (rows.format == RED_INTEGER) {
+        return Err(INVALID_OPERATION);
+    }
     let signed = match input {
         Input::Saved(_, s) | Input::Client(_, s) => s,
     };
@@ -317,7 +337,11 @@ fn patch(
         drop(tex);
         let replacement = Plane::texture(device, full, &budget)?;
         if size != full {
-            copy::seed(device, &previous, &replacement)?;
+            if previous.internal == R32UI {
+                image::seed_word(device, &previous, &replacement)?;
+            } else {
+                copy::seed(device, &previous, &replacement)?;
+            }
         }
         update(&replacement)?;
         let mut tex = lock(&slot);

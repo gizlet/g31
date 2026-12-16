@@ -274,6 +274,16 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
         let value = match p {
             0x1000 | 0x1001 => image.map_or(0, |v| v.size[(p - 0x1000) as usize] as i32),
             0x1003 => image.map_or(RGBA, |v| v.internal) as i32,
+            0x805c..=0x805f if image.is_some_and(|i| i.internal == R32UI) => {
+                i32::from(p == 0x805c) * 32
+            }
+            0x8c10..=0x8c13 if image.is_some_and(|i| i.internal == R32UI) => {
+                if p == 0x8c10 {
+                    UINT as i32
+                } else {
+                    0
+                }
+            }
             0x805c..=0x805f => block.map_or_else(
                 || i32::from(p - 0x805c < channels) * 8,
                 |s| s.bits(p - 0x805c),

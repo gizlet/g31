@@ -34,6 +34,9 @@ impl Default for Sampling {
     }
 }
 impl Sampling {
+    pub(super) fn integer_complete(&self) -> bool {
+        self.mag == NEAREST && matches!(self.min, NEAREST | 0x2700)
+    }
     pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
         let checked = |valid: fn(i32) -> bool| {
             let v = value.integer()?;

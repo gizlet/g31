@@ -35,6 +35,9 @@ pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
+pub(super) const R32UI: u32 = 0x8236;
+const RED_INTEGER: u32 = 0x8d94;
+const UINT: u32 = 0x1405;
 const R8: u32 = 0x8229;
 const RG8: u32 = 0x822b;
 const RGB8: u32 = 0x8051;
@@ -133,6 +136,11 @@ impl Level {
     fn srgb(&self) -> bool {
         matches!(self.internal, SRGB8 | SRGB8_ALPHA8) || self.block().is_some_and(|info| info.srgb)
     }
+    fn color_attachment(&self) -> bool {
+        self.internal == R32UI || self.renderable()
+    }
+    // Normalized drawing and sampling must never treat R32UI words as
+    // RGBA8 colors. Only integer-aware paths may access those levels.
     fn renderable(&self) -> bool {
         self.block().is_none()
             && !self.srgb()
@@ -141,7 +149,7 @@ impl Level {
 }
 fn components(format: u32) -> u32 {
     match format {
-        RED | R8 => 1,
+        RED | R8 | R32UI => 1,
         RG | RG8 => 2,
         RGB | RGB8 | SRGB8 => 3,
         _ => 4,
@@ -149,7 +157,7 @@ fn components(format: u32) -> u32 {
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
     let mut pixels = Pixels::new(budget, size)?;
-    if components(internal) < 4 {
+    if internal != R32UI && components(internal) < 4 {
         for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
@@ -462,7 +470,7 @@ impl Texture {
             plane.stride,
             plane.offset,
             plane.bgra(),
-            image.channels() < 4,
+            image.internal != R32UI && image.channels() < 4,
             |offset, dst| {
                 plane
                     .buffer
@@ -483,6 +491,9 @@ impl Texture {
         let Some(base) = self.at(first).cloned() else {
             return Ok(None);
         };
+        if base.internal == R32UI {
+            return Err(INVALID_OPERATION);
+        }
         if base.size.contains(&0) {
             return Ok(None);
         }
@@ -611,7 +622,7 @@ pub(super) fn backing(slot: &Slot, level: i32) -> Option<g31_linux::Buffer> {
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
-    image.renderable().then_some(image.size)
+    image.color_attachment().then_some(image.size)
 }
 pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let image = lock(slot)
@@ -742,11 +753,11 @@ struct Rows {
 }
 impl Unpack {
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        if ty != U8 {
+        if (format == RED_INTEGER && ty != UINT) || (format != RED_INTEGER && ty != U8) {
             return Err(INVALID_ENUM);
         }
         let bpp = match format {
-            RGBA | BGRA => 4,
+            RED_INTEGER | RGBA | BGRA => 4,
             RGB => 3,
             RED => 1,
             RG => 2,
@@ -809,7 +820,7 @@ impl Rows {
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            if self.format == RGBA && channels == 4 {
+            if self.format == RED_INTEGER || (self.format == RGBA && channels == 4) {
                 output.copy_from_slice(row);
                 continue;
             }
@@ -1079,7 +1090,9 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
             return Err(INVALID_OPERATION);
         }
         let compressed = blocks::supported(c.client, format);
-        if compressed.is_none() && !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8)
+        if compressed.is_none()
+            && !(format == R32UI && c.client == Client::Es)
+            && !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8)
         {
             return Err(INVALID_ENUM);
         }
@@ -1217,7 +1230,7 @@ extern "C" fn generate_mipmap(target: u32) {
         let mut tex = lock(&texture);
         let (first, last) = tex.window();
         let base = tex.at(first).ok_or(INVALID_OPERATION)?;
-        if base.block().is_some() && c.client == Client::Es {
+        if base.internal == R32UI || (base.block().is_some() && c.client == Client::Es) {
             return Err(INVALID_OPERATION);
         }
         let max = levels_for(base.size)

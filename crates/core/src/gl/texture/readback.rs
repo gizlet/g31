@@ -53,7 +53,7 @@ pub(in crate::gl) unsafe fn attachment(
     level: i32,
 ) -> Result<()> {
     let image = lock(tex).at(level as usize).cloned().ok_or(0x506u32)?;
-    if !image.renderable() {
+    if !image.color_attachment() {
         return Err(0x506);
     }
     // SAFETY: the FBO read already validated its target and supplies the
@@ -78,7 +78,9 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         offset: plane.as_ref().map_or(0, |p| u64::from(p.offset)),
         stride: plane.as_ref().map_or(size[0] * 4, |p| p.stride),
         bgra: plane.as_ref().is_some_and(Plane::bgra),
-        opaque: level.as_ref().is_some_and(|l| l.channels() < 4),
+        opaque: level
+            .as_ref()
+            .is_some_and(|l| l.internal != R32UI && l.channels() < 4),
     };
     let fetch = |at: u64, row: &mut [u8]| {
         if let Some(p) = &plane {
@@ -98,6 +100,13 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     };
     // SAFETY: GL supplies the selected output layout or a pack buffer
     // offset. The same checked staging path is used by framebuffer reads.
+    if level.is_some_and(|l| l.internal == R32UI) {
+        // SAFETY: a retained R32UI level always stores one raw word per
+        // pixel. The common pack code validates all rows and PBO limits.
+        return super::super::vertex::with_pack(c, |dst| unsafe {
+            g31_abi::pixel::read_word_locked(c.pack, request, layout, dst, fetch)
+        });
+    }
     unsafe { super::super::pack::read(c, request, layout, fetch) }
 }
 

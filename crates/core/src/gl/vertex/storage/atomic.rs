@@ -8,6 +8,80 @@ use g31_linux::{AtomicProgram, Dispatch1D};
 #[cfg(test)]
 mod tests;
 
+// Both kinds may return one old word per invocation. An image word
+// lives in another allocation. Its stream has no leading counter.
+#[derive(Clone, Copy)]
+pub(super) enum Operand<'a> {
+    Counter(AtomicProgram),
+    Image {
+        program: g31_linux::ImageWord,
+        image: Option<g31_linux::ImageStoreSource<'a>>,
+        xy: [i32; 2],
+    },
+}
+impl<'a> From<AtomicProgram> for Operand<'a> {
+    fn from(program: AtomicProgram) -> Self {
+        Self::Counter(program)
+    }
+}
+impl Operand<'_> {
+    fn needs_buffer(self) -> bool {
+        match self {
+            Self::Counter(_) => true,
+            Self::Image { program, .. } => program.return_values(),
+        }
+    }
+    fn submit(
+        self,
+        device: &Device,
+        launch: Launch,
+        args: Option<&draw::Frozen>,
+        out: Option<(&Buffer, u64, u64)>,
+        deps: &[&Fence],
+    ) -> Result<(Fence, Option<g31_linux::IndirectImageResult>)> {
+        match (self, launch, args) {
+            (Self::Counter(p), Launch::Direct(grid), None) => {
+                let (buffer, off, len) = out.ok_or(INVALID_OPERATION)?;
+                device
+                    .dispatch_atomic(p, grid, buffer, off, len, deps)
+                    .map(|f| (f, None))
+            }
+            (Self::Counter(p), Launch::Indirect(width), Some(cmd)) => {
+                let (buffer, off, len) = out.ok_or(INVALID_OPERATION)?;
+                device
+                    .dispatch_atomic_indirect(
+                        p,
+                        width,
+                        buffer,
+                        off,
+                        len,
+                        &cmd.buffer,
+                        cmd.offset,
+                        deps,
+                    )
+                    .map(|f| (f, None))
+            }
+            (Self::Image { program, image, xy }, Launch::Direct(grid), None) => device
+                .dispatch_image_word(program, grid, image, xy, out, deps)
+                .map(|f| (f, None)),
+            (Self::Image { program, image, xy }, Launch::Indirect(width), Some(cmd)) => device
+                .dispatch_image_word_indirect(
+                    program,
+                    width,
+                    image,
+                    xy,
+                    out.filter(|o| o.2 != 0),
+                    &cmd.buffer,
+                    cmd.offset,
+                    deps,
+                )
+                .map(|(f, r)| (f, Some(r))),
+            _ => return Err(INVALID_OPERATION),
+        }
+        .map_err(|e| classify(device, e))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Launch {
     Direct(Dispatch1D),
@@ -26,7 +100,7 @@ struct Layout {
 impl Launch {
     fn range(
         self,
-        program: AtomicProgram,
+        program: Operand<'_>,
         span: &Range<usize>,
         capacity: usize,
     ) -> Result<Range<usize>> {
@@ -40,6 +114,25 @@ impl Launch {
                 Self::Direct(_) => Err(INVALID_OPERATION),
             };
         }
+        let program = match program {
+            Operand::Image { program, .. } => {
+                let len = match self {
+                    Self::Direct(grid) => {
+                        usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
+                    }
+                    Self::Indirect(width) => {
+                        let stride = 4 * width as usize;
+                        stride * (n / stride).min(COUNTS[0] as usize)
+                    }
+                };
+                return if len > n {
+                    Err(INVALID_OPERATION)
+                } else {
+                    Ok(start..start + len)
+                };
+            }
+            Operand::Counter(p) => p,
+        };
         let len = match self {
             Self::Direct(grid) => {
                 usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
@@ -59,7 +152,7 @@ impl Launch {
         Ok(start..start + len)
     }
 
-    fn layout(self, program: AtomicProgram, span: &Range<usize>, bytes: &Bytes) -> Result<Layout> {
+    fn layout(self, program: Operand<'_>, span: &Range<usize>, bytes: &Bytes) -> Result<Layout> {
         if bytes.mapping.is_some() {
             return Err(INVALID_OPERATION);
         }
@@ -71,7 +164,15 @@ impl Launch {
             return Err(CONTEXT_LOST);
         }
         let bound = self.range(program, span, bytes.data.len())?;
-        Ok(self.windows(bound, bytes.writes.iter().map(|w| &w.target)))
+        let mut layout = self.windows(bound, bytes.writes.iter().map(|w| &w.target));
+        if matches!(program, Operand::Image { .. })
+            && matches!(self, Self::Direct(_))
+            && layout.bound == layout.target
+        {
+            // Direct image results replace every word of this window.
+            layout.seed = layout.bound.start..layout.bound.start;
+        }
+        Ok(layout)
     }
     fn windows<'a>(
         self,
@@ -130,6 +231,34 @@ fn holes<'a>(
     Ok(())
 }
 
+// A later writer must cover every byte the earlier one contributes
+// to this seed. Always observe producer completion, including failures.
+// Keep the entire history pinned for revalidation and CPU gap filling.
+fn overlays<T>(
+    seed: &Range<usize>,
+    writes: &[T],
+    prune: bool,
+    range: impl Fn(&T) -> &Range<usize>,
+    mut wait: impl FnMut(&T) -> Result<()>,
+    mut copy: impl FnMut(&T) -> Result<()>,
+) -> Result<()> {
+    for (i, w) in writes.iter().enumerate() {
+        if prune && i + 1 < writes.len() {
+            let target = range(w);
+            let part = target.start.max(seed.start)..target.end.min(seed.end);
+            if writes[i + 1..]
+                .iter()
+                .any(|next| covered(&part, range(next)))
+            {
+                wait(w)?;
+                continue;
+            }
+        }
+        copy(w)?;
+    }
+    Ok(())
+}
+
 fn same_writes<'a, T: 'a>(pinned: &[Arc<T>], now: impl Iterator<Item = &'a Arc<T>>) -> bool {
     pinned.iter().map(Arc::as_ptr).eq(now.map(Arc::as_ptr))
 }
@@ -179,7 +308,7 @@ pub(in crate::gl) fn dispatch_atomic(
     local: u32,
     request: Dispatch,
 ) -> Result<()> {
-    let result = issue(c, slot, program, local, request);
+    let result = issue(c, slot, Operand::Counter(program), local, request).map(|_| ());
     if result == Err(CONTEXT_LOST) {
         c.inputs.storage.failed.store(true, Ordering::Release);
         c.inputs.submission_failed = true;
@@ -187,13 +316,13 @@ pub(in crate::gl) fn dispatch_atomic(
     result
 }
 
-fn issue(
+pub(super) fn issue(
     c: &mut Binding,
     slot: u32,
-    program: AtomicProgram,
+    program: Operand<'_>,
     local: u32,
     request: Dispatch,
-) -> Result<()> {
+) -> Result<(Fence, Option<image::Indirect>)> {
     let (launch, command) = match request {
         Dispatch::Direct([x, 1, 1]) => (
             Launch::Direct(Dispatch1D::new(x, local).map_err(|_| INVALID_OPERATION)?),
@@ -204,9 +333,25 @@ fn issue(
         }
         _ => return Err(INVALID_OPERATION),
     };
-    progress(c, false)?;
+    if matches!(program, Operand::Counter(_)) {
+        progress(c, false)?;
+    }
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
     let buffers = &mut c.inputs.storage;
+    if !program.needs_buffer()
+        || (matches!(program, Operand::Image { .. })
+            && buffers
+                .slots
+                .get(slot as usize)
+                .ok_or(INVALID_OPERATION)?
+                .is_none())
+    {
+        let args = command
+            .map(|(s, r)| draw::freeze_command(device, &s, r))
+            .transpose()?;
+        let (fence, outcome) = program.submit(device, launch, args.as_ref(), None, &[])?;
+        return Ok((fence, image::completion(args, outcome)));
+    }
     let (store, span) = match buffers.slots.get(slot as usize).ok_or(INVALID_OPERATION)? {
         Some(b) => (b.store.clone(), b.span.clone().unwrap_or(0..usize::MAX)),
         None => {
@@ -243,9 +388,14 @@ fn issue(
             .map_err(|e| classify(device, e))?;
         // No GL buffer lock crosses an import or a wait. A previous writer
         // can belong to a shared context with a different DRM file.
-        for w in &prepared.writes {
-            indirect::overlay(device, &layout.seed, &output, w, start)?;
-        }
+        overlays(
+            &layout.seed,
+            &prepared.writes,
+            c.prune_atomic_copies,
+            |w| &w.target,
+            |w| w.wait(TIMEOUT.saturating_sub(start.elapsed())),
+            |w| indirect::overlay(device, &layout.seed, &output, w, start),
+        )?;
         let mut b = lock(&store);
         let current = launch.layout(program, &span, &b)?;
         if !prepared.current(&b, &current) {
@@ -276,28 +426,18 @@ fn issue(
             .map(|w| &w.fence);
         let offset = (layout.bound.start - layout.target.start) as u64;
         let len = layout.bound.len() as u64;
-        let fence = match (launch, &args) {
-            (Launch::Direct(grid), None) => {
-                device.dispatch_atomic(program, grid, &output, offset, len, prior.as_slice())
-            }
-            (Launch::Indirect(width), Some(command)) => device.dispatch_atomic_indirect(
-                program,
-                width,
-                &output,
-                offset,
-                len,
-                &command.buffer,
-                command.offset,
-                prior.as_slice(),
-            ),
-            _ => return Err(INVALID_OPERATION),
-        }
-        .map_err(|e| classify(device, e))?;
+        let (fence, outcome) = program.submit(
+            device,
+            launch,
+            args.as_ref(),
+            Some((&output, offset, len)),
+            prior.as_slice(),
+        )?;
         let write = Arc::new(Write {
             projection: None,
             buffer: output,
             target: prepared.layout.target,
-            fence,
+            fence: fence.clone(),
             failed: buffers.failed.clone(),
             _charge: prepared.charge,
         });
@@ -305,8 +445,14 @@ fn issue(
             b.writes.retain(|old| !covered(&old.target, &write.target));
             b.writes.push_back(write.clone());
         }
-        buffers.track(write, args);
+        let indirect = if matches!(program, Operand::Image { .. }) {
+            buffers.track(write, None);
+            image::completion(args, outcome)
+        } else {
+            buffers.track(write, args);
+            None
+        };
         buffers.issued = next;
-        return Ok(());
+        return Ok((fence, indirect));
     }
 }

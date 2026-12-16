@@ -4,15 +4,25 @@ use super::*;
 use crate::gl::{
     compute::Dispatch,
     framebuffer::Plane,
-    texture::image::{LoadPlan, StorePlan},
+    texture::image::{self as texture_image, LoadPlan, StorePlan, WordPlan},
 };
 use g31_linux::{ImageStoreGrid, ImageStoreKernel, ImageStoreSource, IndirectImageResult};
 
-struct Indirect {
+pub(super) struct Indirect {
     // The Buffer pins the physical generation. Frozen also keeps the GL
     // page charge until the helper can no longer read this command.
     _command: draw::Frozen,
     result: IndirectImageResult,
+}
+
+pub(super) fn completion(
+    args: Option<draw::Frozen>,
+    outcome: Option<IndirectImageResult>,
+) -> Option<Indirect> {
+    args.zip(outcome).map(|(command, result)| Indirect {
+        _command: command,
+        result,
+    })
 }
 
 struct Pending {
@@ -20,8 +30,7 @@ struct Pending {
     // Pin a CPU-backed source generation (and its upload charge) until
     // the kernel has finished reading. Later subuploads must copy on write.
     _source: Option<LoadPlan>,
-    target: StorePlan,
-    output: Plane,
+    write: Option<(StorePlan, Plane)>,
     fence: Fence,
 }
 
@@ -74,8 +83,11 @@ impl Pending {
             // the old identity, including any newer shared-context upload.
             return Ok(());
         }
-        self.output.initialized.store(true, Ordering::Release);
-        self.target.publish(self.output)
+        if let Some((target, output)) = self.write {
+            output.initialized.store(true, Ordering::Release);
+            target.publish(output)?;
+        }
+        Ok(())
     }
 }
 
@@ -95,10 +107,10 @@ impl Queue {
         .map(|_| ())
     }
 
-    fn before_write(&mut self, access: &Access) -> Result<bool> {
+    fn before_access(&mut self, depends: impl Fn(&StorePlan) -> bool) -> Result<bool> {
         let changed = retire(
             &mut self.0,
-            |p| access.depends_on(&p.target),
+            |p| p.write.as_ref().is_some_and(|(writer, _)| depends(writer)),
             Pending::complete,
         )?;
         // Back pressure applies to the next image dispatch, never to a
@@ -215,7 +227,11 @@ fn issue(
         return Ok(());
     };
     let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
-    if c.inputs.storage.images.before_write(&access)? {
+    if c.inputs
+        .storage
+        .images
+        .before_access(|p| access.depends_on(p))?
+    {
         // Reacquire BOTH levels after publication. The source and the
         // untouched destination texels may depend on different writers.
         drop(access);
@@ -284,8 +300,91 @@ fn issue(
     c.inputs.storage.images.0.push_back(Pending {
         indirect,
         _source: load,
-        target: plan,
-        output: plane,
+        write: Some((plan, plane)),
+        fence,
+    });
+    Ok(())
+}
+
+pub(in crate::gl) fn dispatch_word(
+    c: &mut Binding,
+    slot: u32,
+    program: g31_linux::ImageWord,
+    unit: u32,
+    xy: [i32; 2],
+    local: u32,
+    request: Dispatch,
+) -> Result<()> {
+    let result = issue_word(c, slot, program, unit, xy, local, request);
+    observe(c, result)
+}
+
+fn issue_word(
+    c: &mut Binding,
+    slot: u32,
+    program: g31_linux::ImageWord,
+    unit: u32,
+    xy: [i32; 2],
+    local: u32,
+    request: Dispatch,
+) -> Result<()> {
+    if let Dispatch::Indirect(at) = request {
+        arguments(c, at)?;
+    }
+    progress(c, false)?;
+    let write = matches!(program, g31_linux::ImageWord::Atomic(_));
+    let mut plan = WordPlan::capture(c, unit, xy, write)?;
+    let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
+    if c.inputs
+        .storage
+        .images
+        .before_access(|p| plan.as_ref().is_some_and(|s| s.depends_on(p)))?
+    {
+        // Reload the published level, even for atomicAdd(...,0u).
+        drop(plan);
+        plan = WordPlan::capture(c, unit, xy, write)?;
+    }
+    // If a required result slot is unbound, an indirect dispatch can
+    // only be NULL. Keep the argument audit but avoid copying the mip.
+    if program.return_values()
+        && c.inputs
+            .storage
+            .slots
+            .get(slot as usize)
+            .ok_or(INVALID_OPERATION)?
+            .is_none()
+    {
+        if matches!(request, Dispatch::Direct(_)) {
+            return Err(INVALID_OPERATION);
+        }
+        plan = None;
+    }
+    let (source, destination) = match plan {
+        Some(WordPlan::Read(s)) => (Some(s), None),
+        Some(WordPlan::Modify(t)) => {
+            let plane = t.prepare(&device, false)?;
+            (None, Some((t, plane)))
+        }
+        // A missing input can still have observable SSBO results.
+        None => (None, None),
+    };
+    let read = source.as_ref().map(|s| s.prepare(&device)).transpose()?;
+    let plane = read
+        .as_ref()
+        .map(|s| &s.plane)
+        .or_else(|| destination.as_ref().map(|(_, p)| p));
+    let operand = atomic::Operand::Image {
+        program,
+        image: plane.map(texture_image::view),
+        xy,
+    };
+    let (fence, indirect) = atomic::issue(c, slot, operand, local, request)?;
+    // The stream and the new mip share one checked fence. Only a live
+    // modifying job will publish an image. Loads keep their source pinned.
+    c.inputs.storage.images.0.push_back(Pending {
+        indirect,
+        _source: source,
+        write: destination,
         fence,
     });
     Ok(())

@@ -17,6 +17,7 @@ pub(super) const WORK_GROUP_SIZE: u32 = 0x8267;
 pub(super) const MAX_GROUPS: [u32; 3] = [65535, 65535, 1];
 pub(super) const MAX_LOCAL: [u32; 3] = [64, 64, 1];
 const IMAGE_2D: u32 = 0x904d;
+const UINT_IMAGE_2D: u32 = 0x9063;
 
 pub(super) struct Uniform {
     pub name: String,
@@ -35,7 +36,6 @@ enum BufferKernel {
     Atomic(glsl::AtomicKernel),
 }
 pub(super) struct Storage {
-    kernel: BufferKernel,
     pub block: String,
     pub member: String,
     pub member_type: Type,
@@ -51,7 +51,6 @@ pub(super) enum Dispatch {
 
 impl Storage {
     fn new(
-        kernel: BufferKernel,
         block: &str,
         instance: Option<&str>,
         member: &str,
@@ -67,7 +66,6 @@ impl Storage {
             name.push_str("[0]");
         }
         Self {
-            kernel,
             block: block.to_owned(),
             member: name,
             member_type,
@@ -76,7 +74,13 @@ impl Storage {
     }
 }
 enum Output {
-    Buffer(Storage),
+    Buffer(BufferKernel, Storage),
+    Word {
+        kernel: Option<glsl::AtomicKernel>,
+        unit: u32,
+        xy: [i32; 2],
+        stream: Option<Storage>,
+    },
     Image {
         kernel: g31_linux::ImageStoreKernel,
         source_unit: Option<u32>,
@@ -93,7 +97,8 @@ pub(super) struct ComputeProgram {
 impl ComputeProgram {
     pub fn storage(&self) -> Option<&Storage> {
         match &self.output {
-            Output::Buffer(b) => Some(b),
+            Output::Buffer(_, b) => Some(b),
+            Output::Word { stream, .. } => stream.as_ref(),
             Output::Image { .. } => None,
         }
     }
@@ -115,38 +120,54 @@ impl ComputeProgram {
                 {
                     return Err("compute uniform layout exceeds the push-word budget".into());
                 }
-                let storage = Storage::new(
-                    BufferKernel::Store(Box::new(m.kernel)),
-                    m.block,
-                    m.instance,
-                    m.member,
-                    m.member_type,
-                    m.indexed,
-                );
+                let storage = Storage::new(m.block, m.instance, m.member, m.member_type, m.indexed);
                 (
                     m.binding,
                     m.local_size,
                     m.uniforms.into_iter().map(scalar).collect(),
-                    Output::Buffer(storage),
+                    Output::Buffer(BufferKernel::Store(Box::new(m.kernel)), storage),
                 )
             }
             glsl::ComputeStage::Atomic(m) => {
                 if m.binding >= 8 || m.uniforms.iter().any(|u| u.location >= 62) {
                     return Err("atomic block binding or location exceeds device limits".into());
                 }
-                let storage = Storage::new(
-                    BufferKernel::Atomic(m.kernel),
-                    m.block,
-                    m.instance,
-                    m.member,
-                    Type::U32,
-                    m.indexed,
-                );
+                let storage = Storage::new(m.block, m.instance, m.member, Type::U32, m.indexed);
                 (
                     m.binding,
                     m.local_size,
                     m.uniforms.into_iter().map(scalar).collect(),
-                    Output::Buffer(storage),
+                    Output::Buffer(BufferKernel::Atomic(m.kernel), storage),
+                )
+            }
+            glsl::ComputeStage::Word(m) => {
+                let image = m.image;
+                if image.binding >= super::texture::image::LIMIT
+                    || m.stream.as_ref().is_some_and(|s| s.binding >= 8)
+                {
+                    return Err("image or result binding exceeds the device limit".into());
+                }
+                let mut uniforms = m.uniforms.into_iter().map(scalar).collect::<Vec<_>>();
+                words[usize::from(image.location)] = image.binding;
+                uniforms.push(Uniform {
+                    name: image.name.to_owned(),
+                    location: image.location,
+                    ty: UINT_IMAGE_2D,
+                });
+                let slot = m.stream.as_ref().map_or(0, |s| s.binding);
+                let stream = m
+                    .stream
+                    .map(|s| Storage::new(s.block, s.instance, s.member, Type::U32, true));
+                (
+                    slot,
+                    m.local_size,
+                    uniforms,
+                    Output::Word {
+                        kernel: m.kernel,
+                        unit: image.binding,
+                        xy: m.xy,
+                        stream,
+                    },
                 )
             }
             glsl::ComputeStage::Image(m) => {
@@ -222,7 +243,7 @@ impl ComputeProgram {
         let u = self.uniform(location)?;
         let word = lock(&self.words)[usize::from(u.location)];
         match u.ty {
-            IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
+            IMAGE_2D | UINT_IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
             0x1405 => Ok(UniformValue::Uint(word)),
             0x1406 => {
                 let mut data = [0.; 16];
@@ -246,8 +267,19 @@ impl ComputeProgram {
         // any wait for a previous GPU producer.
         let words = *lock(&self.words);
         match &self.output {
-            Output::Buffer(b) => {
-                let kernel = match &b.kernel {
+            Output::Word {
+                kernel, unit, xy, ..
+            } => {
+                let program = match kernel {
+                    Some(k) => {
+                        g31_linux::ImageWord::Atomic(k.resolve(&words).ok_or(INVALID_OPERATION)?)
+                    }
+                    None => g31_linux::ImageWord::Load,
+                };
+                vertex::dispatch_word(c, self.slot, program, *unit, *xy, self.local[0], request)
+            }
+            Output::Buffer(buffer, b) => {
+                let kernel = match buffer {
                     BufferKernel::Store(k) => k,
                     BufferKernel::Atomic(k) => {
                         let program = k.resolve(&words).ok_or(INVALID_OPERATION)?;

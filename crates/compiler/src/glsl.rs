@@ -5,7 +5,8 @@ use std::fmt;
 mod compute;
 mod image;
 pub use compute::{
-    AtomicKernel, AtomicModule, ComputeStage, compile_compute, compile_compute_stage,
+    AtomicKernel, AtomicModule, ComputeStage, WordModule, WordStream, compile_compute,
+    compile_compute_stage,
 };
 pub use image::{ImageInput, ImageStore};
 pub mod geometry;

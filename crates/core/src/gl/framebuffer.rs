@@ -489,6 +489,10 @@ impl Bindings {
         }
         Ok(())
     }
+    pub(super) fn reads_unsigned(&self) -> bool {
+        self.read!=0 && self.frame(READ).ok().and_then(Frame::read_attachment).is_some_and(|a|
+            matches!(a,Attachment::Texture(t,i) if texture::info(t,*i).is_some_and(|(_,f)|f==texture::R32UI)))
+    }
     pub(super) fn require_read(&self) -> Result<()> {
         if !self.read_color() {
             return Err(INVALID_OPERATION);

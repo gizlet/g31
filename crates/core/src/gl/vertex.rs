@@ -33,7 +33,8 @@ pub(in crate::gl) use storage::uniform::{
     UniformRead, gather_uniforms, points as uniform_binding_limit,
 };
 pub(super) use storage::{
-    dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, finish, indirect, retire_images,
+    dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_word, finish, indirect,
+    retire_images,
 };
 pub(super) use vao::IntegerAttribute;
 
@@ -386,6 +387,10 @@ pub(super) fn with_pack<T>(
     };
     let mut bytes = storage::readable(store)?;
     f(Some(&mut bytes.data))
+}
+
+pub(super) fn has_unpack(c: &Binding) -> bool {
+    c.inputs.pixel_unpack.is_some()
 }
 
 /// Borrow a GL upload span through the texture copy. With no PBO the GL
