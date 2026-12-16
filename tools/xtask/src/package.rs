@@ -400,6 +400,36 @@ pub fn gles_reference() -> Result<()> {
     Ok(())
 }
 
+// Some AArch64 toolchains list the ELF interpreter in DT_NEEDED as
+// well as PT_INTERP. Neither form needs a system graphics library.
+fn recorder_libraries(needed: &[&str]) -> bool {
+    let core = LIBS[0].1;
+    needed.contains(&core)
+        && needed
+            .iter()
+            .all(|&lib| lib == core || matches!(lib, "libc.so.6" | "ld-linux-aarch64.so.1"))
+}
+
+#[test]
+fn recorder_accepts_the_optional_arm64_loader_but_no_other_provider() {
+    let core = LIBS[0].1;
+    let libc = "libc.so.6";
+    let loader = "ld-linux-aarch64.so.1";
+    assert!(recorder_libraries(&[core, libc]));
+    assert!(recorder_libraries(&[core, libc, loader]));
+    assert!(!recorder_libraries(&[libc, loader]));
+    for other in [
+        "libEGL.so.1",
+        "libOpenGL.so.0",
+        "libGL.so.1",
+        "libGLESv2.so.2",
+        "ld-linux-x86-64.so.2",
+        "/lib/ld-linux-aarch64.so.1",
+    ] {
+        assert!(!recorder_libraries(&[core, libc, loader, other]), "{other}");
+    }
+}
+
 // Link the packaged core directly. This arm has no window system or
 // renderer and does not associate a render device with the GL contexts.
 fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
@@ -422,13 +452,7 @@ fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
     let bytes = fs::read(app)?;
     let elf = goblin::elf::Elf::parse(&bytes)?;
     ensure!(
-        elf.rpaths.is_empty()
-            && elf.runpaths.is_empty()
-            && elf.libraries.contains(&core)
-            && elf
-                .libraries
-                .iter()
-                .all(|&lib| lib == core || lib == "libc.so.6"),
+        elf.rpaths.is_empty() && elf.runpaths.is_empty() && recorder_libraries(&elf.libraries),
         "unexpected UBO recorder linkage {:?}",
         elf.libraries
     );
