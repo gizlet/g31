@@ -6,9 +6,10 @@ use super::{
     pass::msaa, ptr,
 };
 use crate::{
-    BatchDraw, ColorAttachment, ColorLoad, MAX_BATCH_DRAWS, RasterDraw, RasterState, RenderOp,
-    SampledImage, submit::RenderWrite,
+    BatchDraw, ColorAttachment, ColorLoad, IndirectBatch, MAX_BATCH_DRAWS, RasterDraw, RasterState,
+    RenderOp, SampledImage, submit::RenderWrite,
 };
+use g31_bifrost::draw_indirect::{SCRATCH_BYTES, STREAM_OFFSET};
 use g31_compiler::graphics::DrawParameters;
 use std::{io, sync::Arc};
 mod blit;
@@ -210,11 +211,17 @@ impl Fetch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub buffer: &'a Buffer,
+    pub stream: Stream,
+    pub indirect: Option<IndirectBatch<'a>>,
+}
 // Hold the destination exclusively from before an optional Keep copy until
 // JS0 retires. Pre-submit errors leave it unchanged. A successful enqueue
 // transfers the guard to the kernel submission's retirement record.
 pub(super) struct External<'a> {
-    pub input: Option<(&'a Buffer, Stream)>,
+    pub input: Option<Source<'a>>,
     pub writer: Option<Arc<RenderWrite>>,
 }
 
@@ -233,6 +240,67 @@ fn output_span(
 }
 
 impl Device {
+    /// Prepare a private triangle stream from one GPU-resident command.
+    /// The fence covers the helper's status audit and both raster slots.
+    /// Its binary syncobj can be exported once JS0 has entered the kernel.
+    pub fn render_indirect_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        draw: IndirectBatch<'_>,
+        coverage: Option<(u16, bool)>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let mode = if coverage.is_some() {
+            SampleMode::Layered4
+        } else {
+            SampleMode::Single
+        };
+        let (mask, alpha) = coverage.map_or((u16::MAX, false), |(mask, alpha)| (mask & 15, alpha));
+        dst.validate(self, offset)?;
+        validate_shader(draw.program)?;
+        draw.validate(
+            self,
+            dst.buffer,
+            output_span(dst, offset, mode)?,
+            clear.is_none(),
+            mode,
+        )?;
+        let scratch = self.allocate(SCRATCH_BYTES as u32, crate::MemoryKind::Data)?;
+        let vertices = VertexBatch {
+            program: draw.program,
+            draw: Some(DrawParameters {
+                base_vertex: 0,
+                base_instance: 0,
+                draw_index: draw.draw_index,
+            }),
+            buffer: &scratch,
+            offset: STREAM_OFFSET,
+            stride: 8,
+            count: draw.count,
+        };
+        self.render_stream_at(
+            dst,
+            offset,
+            clear,
+            Some(vertices),
+            None,
+            Some(draw),
+            inputs,
+            mode,
+            RasterState {
+                sample_mask: mask,
+                alpha_to_coverage: alpha,
+                first_provoking: true,
+                ..Default::default()
+            },
+        )
+    }
+
     /// Execute one linear color pass using a GPU-resident vertex array.
     /// Missing clear means preserve color. A pass without vertices must
     /// explicitly clear. The returned fence covers both JM slots.
@@ -249,6 +317,7 @@ impl Device {
             offset,
             clear,
             vertices,
+            None,
             None,
             inputs,
             SampleMode::Single,
@@ -281,6 +350,7 @@ impl Device {
             offset,
             clear,
             vertices,
+            None,
             None,
             inputs,
             SampleMode::Layered4,
@@ -317,6 +387,7 @@ impl Device {
             clear,
             Some(vertices),
             Some(sample),
+            None,
             &[],
             mode,
             RasterState {
@@ -339,6 +410,7 @@ impl Device {
         clear: Option<[u8; 4]>,
         vertices: Option<VertexBatch<'_>>,
         texture: Option<&super::raster::SampledImage>,
+        indirect: Option<IndirectBatch<'_>>,
         inputs: &[&Fence],
         mode: SampleMode,
         state: RasterState,
@@ -397,7 +469,11 @@ impl Device {
                     state,
                 }),
             );
-            Some((v.buffer, stream))
+            Some(Source {
+                buffer: v.buffer,
+                stream,
+                indirect,
+            })
         } else {
             None
         };
@@ -437,7 +513,7 @@ impl Device {
         load: ColorLoad<'_>,
         draws: &[RenderOp<'_>],
         mode: SampleMode,
-        input: Option<(&Buffer, Stream)>,
+        input: Option<Source<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
         if mode == SampleMode::Layered4 {

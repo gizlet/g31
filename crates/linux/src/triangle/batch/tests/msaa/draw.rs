@@ -3,6 +3,8 @@
 use super::*;
 use g31_compiler::graphics::{DrawParameters, link_spirv_with_draw_parameters};
 
+mod indirect;
+
 const FIRST: DrawParameters = DrawParameters {
     base_vertex: (-15i32) as u32,
     base_instance: 0xfffc_0009,

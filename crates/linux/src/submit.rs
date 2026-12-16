@@ -18,6 +18,8 @@ use std::{
 
 const MAX_PENDING: usize = 128;
 const SYNC_FILE: u32 = 1;
+mod staged;
+pub(super) use staged::{Continuation, resume_graphics};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -102,6 +104,7 @@ struct Signal {
     id: u64,
     render: Arc<Render>,
     handle: u32,
+    deferred: AtomicBool,
     status: Mutex<Status>,
     wake: Condvar,
 }
@@ -136,6 +139,7 @@ impl Fence {
             id,
             render: device.0.clone(),
             handle: arg.handle,
+            deferred: AtomicBool::new(false),
             status: Mutex::new(if signaled {
                 Status::Success
             } else {
@@ -183,6 +187,7 @@ impl Fence {
     /// Export this exact submission's binary fence. Its own hardware status
     /// is independent of the predecessor diagnostics aggregated by wait().
     pub fn export(&self) -> io::Result<OwnedFd> {
+        self.require_attached()?;
         let mut req = drm::SyncHandle {
             handle: self.0.handle,
             flags: SYNC_FILE,
@@ -343,6 +348,7 @@ pub(super) enum ImageUse<'a> {
     AddressWithReader(&'a [&'a Buffer], &'a Buffer),
     AddressTransfer(&'a Buffer, Option<&'a Buffer>, &'a Buffer),
     Gather(SampleReads, Arc<RenderWrite>),
+    PrepareDraw(SampleReads, Arc<RenderWrite>, Continuation),
     Vertex(&'a Buffer, Option<Arc<RenderWrite>>),
     Fragment {
         samples: SampleReads,
@@ -378,6 +384,7 @@ struct Leases {
     // Some jobs require a private GPU writeback to be checked before
     // publishing the destination. A failed fence never runs this check.
     check: Option<CompletionCheck>,
+    draw: Option<Continuation>,
     _samples: SampleReads,
     _read: Option<crate::ImageRead>,
     write: Option<crate::ImageWrite>,
@@ -458,6 +465,10 @@ impl ImageUse<'_> {
                 writer.failed.store(true, Ordering::Release);
                 leases.target = Some(writer);
             }
+            Self::PrepareDraw(reads, writer, draw) => {
+                leases = Self::Gather(reads, writer).reserve()?;
+                leases.draw = Some(draw);
+            }
             Self::Target(reservation) => {
                 let target = reservation
                     .take()
@@ -531,7 +542,7 @@ impl Pending {
     ) -> bool {
         let render = &self.fence.0.render;
         if render.lost.load(Ordering::Acquire) {
-            self.fence.finish(Status::Failed(libc::ENODEV));
+            self.fail(Status::Failed(libc::ENODEV));
         }
         // Abandoned imported sync_files have no local submission to retire.
         if self.buffers.is_empty() && Arc::strong_count(&self.fence.0) == 1 {
@@ -551,7 +562,7 @@ impl Pending {
                     self.export_attempts = 3;
                     // A binary wait tells us when storage is safe to retire,
                     // but it can never prove success. Quarantine until stopped.
-                    self.fence.finish(Status::Unknown);
+                    self.fail(Status::Unknown);
                     if !stopped(&self.fence) {
                         return false;
                     }
@@ -574,12 +585,18 @@ impl Pending {
         }
         if result == Status::Success
             && self.fence.status() == Status::Active
-            && let Some(check) = self.leases.check.take()
             && !render.lost.load(Ordering::Acquire)
-            && check().is_err()
         {
-            render.lost.store(true, Ordering::Release);
-            result = Status::Failed(libc::EIO);
+            // A draw may rely on GPU-patched records only with positive
+            // evidence. A missing callback is as fatal as a failed audit.
+            let valid = match self.leases.check.take() {
+                Some(check) => check().is_ok(),
+                None => self.leases.draw.is_none(),
+            };
+            if !valid {
+                render.lost.store(true, Ordering::Release);
+                result = Status::Failed(libc::EIO);
+            }
         }
         // Another submission can lose the render file during observation
         // or a CPU readback. Commit success only if it is still live here.
@@ -590,6 +607,7 @@ impl Pending {
         // Release each job's image leases before waking the client.
         // The next queue item may immediately reuse either BO. A failed
         // write must remain invalid, even if its client fence was dropped.
+        let draw = self.leases.draw.take();
         let leases = std::mem::take(&mut self.leases);
         leases.release(result == Status::Success && self.fence.status() == Status::Active);
         // Drop this job's BO pins before publishing completion as well. A
@@ -597,6 +615,9 @@ impl Pending {
         // Other active jobs retain their own Arc for any shared storage.
         self.buffers.clear();
         self.fence.finish(result);
+        if let Some(draw) = draw {
+            draw.advance(&self.fence);
+        }
         true
     }
 }
@@ -636,7 +657,7 @@ impl Drop for Accepted {
             return;
         };
         job.fence.0.render.lost.store(true, Ordering::Release);
-        job.fence.finish(Status::Unknown);
+        job.fail(Status::Unknown);
         if !job.buffers.is_empty() {
             self.quarantine
                 .0
@@ -900,6 +921,9 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        if matches!(usage, ImageUse::PrepareDraw(..)) && check.is_none() {
+            return Err(invalid("indirect helper requires a completion audit"));
+        }
         if chain.cycle_count() && self.info().drm_version[1] < 3 {
             return Err(unsupported("job timestamps require Panfrost 1.3"));
         }
@@ -968,6 +992,7 @@ impl Device {
             return Err(error);
         }
         pending.leases.accepted();
+        pending.fence.0.deferred.store(false, Ordering::Release);
         drop(locks);
         drop(spare);
         pending.file = fence.export().ok();
@@ -995,6 +1020,7 @@ pub(super) fn dependencies(device: u64, inputs: &[&Fence]) -> io::Result<(Vec<u3
         if f.0.render.id != device {
             return Err(invalid("foreign syncobj"));
         }
+        f.require_attached()?;
         if inputs.len() > 1 && !seen.insert(f.id()) {
             continue;
         }
@@ -1116,6 +1142,7 @@ pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
 
+    mod draw;
     mod gather;
     mod indirect;
     mod timestamp;
@@ -1160,6 +1187,7 @@ pub(crate) mod faults {
             id,
             render: device.0.clone(),
             handle: id as u32,
+            deferred: AtomicBool::new(false),
             status: Mutex::new(Status::Active),
             wake: Condvar::new(),
         }));

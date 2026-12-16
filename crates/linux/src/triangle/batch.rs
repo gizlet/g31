@@ -2,6 +2,8 @@
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
+mod draw;
+pub use draw::IndirectBatch;
 mod indirect;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
@@ -634,9 +636,7 @@ impl Device {
         plan.suballocated = external.as_ref().is_some_and(|s| s.writer.is_some());
         plan.mode = mode;
         plan.mrt = mrt;
-        plan.stream = external
-            .as_ref()
-            .and_then(|p| p.input.map(|(_, stream)| stream));
+        plan.stream = external.as_ref().and_then(|p| p.input.map(|s| s.stream));
         plan.output_offset = offset;
         if bgra {
             plan.order = StoreOrder::Bgra;
@@ -715,10 +715,7 @@ impl Device {
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
-        let (space, first, second) = plan.graph(&image, mappings)?;
-        let vt = space.check(&first).map_err(io::Error::other)?;
-        let fs = space.check(&second).map_err(io::Error::other)?;
-        geometry.write(0, image.draws.as_flattened())?;
+        let assembled = plan.graph(&image, mappings)?;
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
         code.write(0, &plan.code)?;
         let mut all = Vec::new();
@@ -734,7 +731,38 @@ impl Device {
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
         let samples = SampleReads::acquire(&plan.sampled_planes)?;
-        let ready = if let Some((src, _)) = external.as_ref().and_then(|p| p.input) {
+        let source = external.as_ref().and_then(|p| p.input);
+        if let Some(src) = source
+            && let Some(request) = src.indirect
+        {
+            if patches.is_some() || plan.mrt.is_some() || depth.is_some() {
+                return Err(invalid("incompatible indirect draw pass"));
+            }
+            let writer = external
+                .and_then(|e| e.writer)
+                .ok_or(invalid("missing indirect target lease"))?;
+            all.extend([src.buffer, &fragment, dst]);
+            let graphics = draw::Graphics::new(assembled, &all, samples, writer)?;
+            let finish = request.submit(
+                self,
+                &geometry,
+                src,
+                dst,
+                &mut image.draws,
+                graphics,
+                inputs,
+            )?;
+            return Ok(super::Submitted {
+                geometry,
+                fragment,
+                finish,
+            });
+        }
+        let (space, first, second) = assembled;
+        let vt = space.check(&first).map_err(io::Error::other)?;
+        let fs = space.check(&second).map_err(io::Error::other)?;
+        geometry.write(0, image.draws.as_flattened())?;
+        let ready = if let Some(src) = source.map(|s| s.buffer) {
             let fixed = all.len();
             if !all.iter().any(|bo| bo.handle() == src.handle()) {
                 all.push(src);
