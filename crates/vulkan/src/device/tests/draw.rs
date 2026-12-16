@@ -356,19 +356,19 @@ pub(super) fn timed(
     readback: bool,
     coherent: u32,
     bits: u32,
-) -> [u64; 4] {
+) -> [u64; 6] {
     // SAFETY: draw_with_vertices waits for its submission before returning.
     unsafe {
         let pool = d
             .create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(4),
+                    .query_count(6),
                 None,
             )
             .unwrap();
         draw_with_vertices(d, dynamic, readback, coherent, false, None, Some(pool));
-        let mut results = [[0u64; 2]; 4];
+        let mut results = [[0u64; 2]; 6];
         d.get_query_pool_results(
             pool,
             0,
@@ -384,7 +384,8 @@ pub(super) fn timed(
             assert!(available != 0 && tick & !mask == 0);
             tick
         });
-        for pair in ticks.windows(2) {
+        // HOST is a pseudo-stage. Do not infer GPU draw order from its two samples.
+        for pair in ticks[..4].windows(2) {
             assert!(
                 pair[1].wrapping_sub(pair[0]) & mask <= mask / 2,
                 "unordered timestamp pair {pair:?}"
@@ -519,7 +520,7 @@ fn draw_with_vertices(
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .unwrap();
         if let Some(q) = timestamps {
-            d.cmd_reset_query_pool(cmd, q, 0, 4);
+            d.cmd_reset_query_pool(cmd, q, 0, 6);
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, q, 0);
         }
         let (vertices, mem) = match vertices_case {
@@ -599,6 +600,8 @@ fn draw_with_vertices(
         }
         if let Some(q) = timestamps {
             d.cmd_write_timestamp2(cmd, Stage::BOTTOM_OF_PIPE, q, 3);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::HOST, q, 4);
+            d.cmd_write_timestamp2(cmd, Stage::HOST, q, 5);
         }
         d.cmd_pipeline_barrier2(
             cmd,

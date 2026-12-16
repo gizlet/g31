@@ -225,7 +225,6 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
     for stage in [
         Stage::empty(),
         Stage::TOP_OF_PIPE | Stage::BOTTOM_OF_PIPE,
-        Stage::HOST,
         Stage::RAY_TRACING_SHADER_KHR,
         Stage::from_raw(1u64 << 63),
     ] {
@@ -238,7 +237,6 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
     }
     for stage in [
         Legacy::empty(),
-        Legacy::HOST,
         Legacy::TOP_OF_PIPE | Legacy::COMPUTE_SHADER,
     ] {
         assert!(
@@ -250,6 +248,7 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
     }
     let cmd = c.record(|cmd| unsafe {
         for stage in [
+            Stage::HOST,
             Stage::COPY,
             Stage::INDEX_INPUT,
             Stage::CLEAR,
@@ -267,7 +266,7 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
     });
     c.submit(cmd).unwrap();
     c.wait().unwrap();
-    assert_eq!(read(d, p, 1, false), available(51));
+    assert_eq!(read(d, p, 1, false), available(52));
     let disabled = Client::configured(Some(64), false, false, Fault::None);
     let d = &disabled.d;
     let p = disabled.pool;
@@ -278,11 +277,13 @@ fn writes_require_a_single_supported_stage_and_the_enabled_command_form() {
         Err(UNSUPPORTED)
     );
     let cmd = disabled.record(|cmd| unsafe {
-        d.cmd_reset_query_pool(cmd, p, 0, 1);
+        d.cmd_reset_query_pool(cmd, p, 0, 2);
         d.cmd_write_timestamp(cmd, Legacy::TRANSFER, p, 0);
+        d.cmd_write_timestamp(cmd, Legacy::HOST, p, 1);
     });
     disabled.submit(cmd).unwrap();
     disabled.wait().unwrap();
+    assert_eq!(read(d, p, 1, false), available(43));
     unsafe { d.reset_query_pool(p, 0, 1) };
     assert_eq!(read(d, p, 0, false), available(42));
 }

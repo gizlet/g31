@@ -226,7 +226,7 @@ fn software_timestamp_reference() {
                 for dynamic in [false, true] {
                     draw::timed(&d, dynamic, true, coherent, bits);
                     eprintln!(
-                        "software {name}, timestamp dynamic={dynamic}, clear and draw pixels verified"
+                        "software {name}, timestamp dynamic={dynamic}, HOST, clear and draw pixels verified"
                     );
                 }
             }
@@ -282,7 +282,7 @@ fn hardware_timestamp_readback() {
                 for dynamic in [false, true] {
                     let ticks = draw::timed(&d, dynamic, true, 1, bits);
                     eprintln!(
-                        "hardware timestamp dynamic={dynamic}, ticks={ticks:?}, clear and draw pixels verified"
+                        "hardware timestamp dynamic={dynamic}, ticks={ticks:?}, HOST, clear and draw pixels verified"
                     );
                 }
             }

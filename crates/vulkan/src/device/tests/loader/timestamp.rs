@@ -208,15 +208,17 @@ pub(super) fn exercise(
                 assert!(TRACE.lock().unwrap().replace(Trace::default()).is_none());
                 let ticks = super::super::draw::timed(&d, dynamic, false, 1, BITS);
                 let trace = TRACE.lock().unwrap().take().unwrap();
-                assert_eq!(ticks, [0, 0, (1 << 32) + 1, (1 << 32) + 4]);
-                assert_eq!(trace.markers.len(), 4);
-                for (marker, count) in trace.markers.iter().zip([0, 1, 2, 2]) {
+                assert_eq!(ticks, [0, 0, (1 << 32) + 1, (1 << 32) + 4, MASK - 1, MASK]);
+                assert_eq!(trace.markers.len(), 6);
+                for (marker, count) in trace.markers.iter().zip([0, 1, 2, 2, 2, 2]) {
                     assert!(marker.complete && marker.read && marker.destroyed);
                     assert_eq!((marker.dispatches, marker.draws), (0, count));
                 }
                 assert!(trace.copies.is_empty());
                 graphics::timed(dynamic);
-                eprintln!("loader timestamp dynamic={dynamic}, clear and draw order captured");
+                eprintln!(
+                    "loader timestamp dynamic={dynamic}, HOST, clear and draw order captured"
+                );
             }
         }
         d.destroy_device(None);

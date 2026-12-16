@@ -396,6 +396,10 @@ The [shared workload](../crates/vulkan/src/device/tests/timestamp.rs)
 submits 21 compute dispatches in three feature configurations. Nine
 reads use WAIT before waiting on the fence. Two additional graphics
 submissions bracket load clears and draws in classic and dynamic rendering.
+Each also checks the legacy and synchronization2 HOST pseudo-stage. HOST
+requires [no queue capability](https://docs.vulkan.org/spec/latest/chapters/synchronization.html#synchronization-pipeline-stages-supported).
+It uses the same device clock. These extra markers are excluded from the
+draw ordering comparison.
 The loader injects known clock values and records transfer payloads.
 Lavapipe independently checks the pixels, compute output, copied query
 bytes and guards at two software vector widths. Neither source measures

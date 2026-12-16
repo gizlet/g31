@@ -185,7 +185,12 @@ unsafe fn record_timestamp(
             // marker, even if the requested stage could execute earlier.
             if !matches!(
                 stage,
-                Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS | Stage::INDEX_INPUT
+                // HOST needs no queue capability for timestamp commands.
+                // The marker still samples the device clock.
+                Stage::HOST
+                    | Stage::EARLY_FRAGMENT_TESTS
+                    | Stage::LATE_FRAGMENT_TESTS
+                    | Stage::INDEX_INPUT
             ) {
                 barrier::queue_stages(stage)?;
             }

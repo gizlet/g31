@@ -465,7 +465,7 @@ fn timestamps(log: &str, vector: Option<&str>) -> Result<()> {
         "order captured"
     };
     for dynamic in [false, true] {
-        let marker = format!("dynamic={dynamic}, clear and draw {proof}");
+        let marker = format!("dynamic={dynamic}, HOST, clear and draw {proof}");
         ensure!(
             rows.contains(&marker.as_str()),
             "missing timestamp {marker}"
@@ -847,7 +847,7 @@ mod tests {
         }
         for dynamic in [false, true] {
             loader.push_str(&format!(
-                "loader timestamp dynamic={dynamic}, clear and draw order captured\n"
+                "loader timestamp dynamic={dynamic}, HOST, clear and draw order captured\n"
             ));
         }
         let software = loader
