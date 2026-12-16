@@ -51,6 +51,60 @@ fn allocate(gl: &Gl, level: i32, dim: i32, internal: u32) {
 }
 
 #[test]
+fn mutable_red_mips_require_the_same_component_type() {
+    const RED: u32 = 0x1903;
+    const R8: u32 = 0x8229;
+    const RED_INTEGER: u32 = 0x8d94;
+    let gl = Gl::open(ES, None);
+    let t = texture(&gl);
+    let [f] = names::<true, 1>();
+    bind(FBO, f);
+    attach_texture(FBO, COLOR0, TEXTURE_2D, t, 1);
+    let define = |level: i32, internal: u32| {
+        let (format, ty) = match internal {
+            texture::R32I => (RED_INTEGER, 0x1404),
+            texture::R32UI => (RED_INTEGER, 0x1405),
+            _ => (RED, BYTE),
+        };
+        let side = 2 >> level;
+        // SAFETY: the texture is mutable, with no unpack PBO or input pixels.
+        unsafe {
+            (gl.image)(
+                TEXTURE_2D,
+                level,
+                internal as i32,
+                side,
+                side,
+                0,
+                format,
+                ty,
+                null(),
+            );
+        }
+        assert_eq!((gl.error)(), 0);
+    };
+    for higher in [texture::R32I, texture::R32UI] {
+        define(1, higher);
+        for base in [R8, texture::R32I, texture::R32UI] {
+            define(0, base);
+            assert_eq!(
+                check(FBO),
+                if base == higher { COMPLETE } else { INCOMPLETE }
+            );
+        }
+    }
+    // Populate the normalized sampling cache. A replacement integer mip
+    // must invalidate it even when the size and channel count match.
+    define(0, R8);
+    for higher in [R8, texture::R32I, RED, texture::R32UI, R8] {
+        define(1, higher);
+        let complete = crate::gl::dispatch::current(|c| Ok(c.textures.selected(0)?.is_some()));
+        assert_eq!((gl.error)(), 0);
+        assert_eq!(complete, matches!(higher, RED | R8));
+    }
+}
+
+#[test]
 fn absolute_mip_selects_the_right_rows_and_preserves_the_other_levels() {
     let attach = entry!(c"glFramebufferTexture2D", Attach);
     let storage = entry!(c"glTexStorage2D", Storage);

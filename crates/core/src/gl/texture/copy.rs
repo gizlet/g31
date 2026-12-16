@@ -13,8 +13,13 @@ pub(in crate::gl) struct Read {
 impl Read {
     pub fn texture(slot: &Slot, level: i32, size: [u32; 2]) -> Result<Self> {
         let image = lock(slot).at(level as usize).cloned().ok_or(0x506u32)?;
-        if !image.renderable() || image.size != size {
+        if !image.color_attachment() || image.size != size {
             return Err(0x506);
+        }
+        // This path implements normalized copies. A complete integer
+        // attachment cannot participate in one.
+        if word_type(image.internal).is_some() {
+            return Err(INVALID_OPERATION);
         }
         Ok(Self {
             image,
@@ -93,7 +98,7 @@ impl Plan {
         let extent = [req.rect[2] as u32, req.rect[3] as u32];
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
-            if old.block().is_some() {
+            if old.block().is_some() || word_type(old.internal).is_some() {
                 return Err(INVALID_OPERATION);
             }
             if (0..2).any(|i| req.dst[i] as u32 + extent[i] > old.size[i]) {
@@ -106,7 +111,15 @@ impl Plan {
             }
             match req.internal {
                 RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 => (),
-                0x8c3d | 0x1902 | 0x84f9 | 0x81a5..=0x81a7 | 0x88f0 | 0x8cac | 0x8cad => {
+                R32I
+                | R32UI
+                | 0x8c3d
+                | 0x1902
+                | 0x84f9
+                | 0x81a5..=0x81a7
+                | 0x88f0
+                | 0x8cac
+                | 0x8cad => {
                     return Err(INVALID_OPERATION);
                 }
                 _ => return Err(INVALID_ENUM),

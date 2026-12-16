@@ -42,6 +42,48 @@ fn run(plan: Plan) -> Result<()> {
 }
 
 #[test]
+fn normalized_copies_cannot_read_or_overwrite_integer_attachments() {
+    let c = Binding::new(Client::Es, Group::default());
+    let slot = c.textures.active(TARGET).unwrap().clone();
+    for internal in [R32I, R32UI] {
+        let mut data = Pixels::new(&Arc::default(), [4, 3]).unwrap();
+        for p in data.bytes.as_chunks_mut::<4>().0 {
+            *p = 0x8123_4567u32.to_ne_bytes();
+        }
+        let old = Arc::new(Level::new([4, 3], internal, Source::Owned(data)));
+        *lock(&slot).at_mut(1).unwrap() = Some(old.clone());
+        for rect in [[0, 0, 4, 3], [0, 0, 1, 1], [-1, 0, 2, 1]] {
+            let req = Request {
+                sub: true,
+                internal: 0,
+                rect,
+                ..request()
+            };
+            let result = Plan::new(&c, req, read()).and_then(run);
+            assert_eq!(result, Err(INVALID_OPERATION));
+            assert!(Arc::ptr_eq(&old, lock(&slot).at(1).unwrap()));
+            assert_eq!(bytes(&old)[..4], 0x8123_4567u32.to_ne_bytes());
+        }
+        assert!(matches!(
+            Read::texture(&slot, 1, [4, 3]),
+            Err(INVALID_OPERATION)
+        ));
+        assert!(matches!(Read::texture(&slot, 1, [5, 3]), Err(0x506)));
+        assert!(matches!(
+            Plan::new(
+                &c,
+                Request {
+                    internal,
+                    ..request()
+                },
+                read()
+            ),
+            Err(INVALID_OPERATION)
+        ));
+    }
+}
+
+#[test]
 fn clipping_preserves_destination_stride_and_prior_sampler_generations() {
     let mut c = Binding::new(Client::Es, Group::default());
     let slot = c.textures.active(TARGET).unwrap().clone();
