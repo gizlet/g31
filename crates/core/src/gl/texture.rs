@@ -46,6 +46,9 @@ const RG8: u32 = 0x822b;
 const RGB8: u32 = 0x8051;
 const SRGB8: u32 = 0x8c41;
 const SRGB8_ALPHA8: u32 = 0x8c43;
+const ALPHA: u32 = 0x1906;
+const LUMINANCE: u32 = 0x1909;
+const LUMINANCE_ALPHA: u32 = 0x190a;
 const RGB: u32 = 0x1907;
 const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
@@ -146,6 +149,8 @@ impl Level {
     // permits an image-unit view but does not establish mip completeness.
     fn same_mip_format(&self, other: &Self) -> bool {
         self.channels() == other.channels()
+            && (!legacy_color(self.internal) && !legacy_color(other.internal)
+                || self.internal == other.internal)
             && word_type(self.internal) == word_type(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
@@ -167,17 +172,23 @@ pub(super) fn word_type(internal: u32) -> Option<u32> {
         _ => None,
     }
 }
+fn legacy_color(format: u32) -> bool {
+    matches!(format, ALPHA | LUMINANCE | LUMINANCE_ALPHA)
+}
 fn components(format: u32) -> u32 {
     match format {
-        RED | R8 | R32I | R32UI => 1,
-        RG | RG8 => 2,
+        ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
+        LUMINANCE_ALPHA | RG | RG8 => 2,
         RGB | RGB8 | SRGB8 => 3,
         _ => 4,
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
     let mut pixels = Pixels::new(budget, size)?;
-    if word_type(internal).is_none() && components(internal) < 4 {
+    if word_type(internal).is_none()
+        && components(internal) < 4
+        && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
+    {
         for pixel in pixels.bytes.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
@@ -565,9 +576,16 @@ impl Texture {
         // One sampler can be used with several different base formats.
         let mut params = sampling.params()?;
         let components = base.channels() as usize;
-        if components < 4 {
-            params.border[components..3].fill(0.);
-            params.border[3] = 1.;
+        let [l, _, _, a] = params.border;
+        match base.internal {
+            ALPHA => params.border = [0., 0., 0., a],
+            LUMINANCE => params.border = [l, l, l, 1.],
+            LUMINANCE_ALPHA => params.border = [l, l, l, a],
+            _ if components < 4 => {
+                params.border[components..3].fill(0.);
+                params.border[3] = 1.;
+            }
+            _ => (),
         }
         Ok(Some(Sample {
             texels: None,
@@ -775,8 +793,8 @@ impl Unpack {
         let bpp = match format {
             RED_INTEGER | RGBA | BGRA => 4,
             RGB => 3,
-            RED => 1,
-            RG => 2,
+            ALPHA | LUMINANCE | RED => 1,
+            LUMINANCE_ALPHA | RG => 2,
             _ => return Err(INVALID_ENUM),
         };
         let [w, h] = size.map(|n| n as usize);
@@ -850,9 +868,14 @@ impl Rows {
                     RGBA => [p[0], p[1], p[2], p[3]],
                     BGRA => [p[2], p[1], p[0], p[3]],
                     RED => [p[0], 0, 0, 255],
+                    ALPHA => [0, 0, 0, p[0]],
+                    LUMINANCE => [p[0], p[0], p[0], 255],
+                    LUMINANCE_ALPHA => [p[0], p[0], p[0], p[1]],
                     _ => [p[0], p[1], 0, 255],
                 };
-                if channels < 4 {
+                // Legacy ES samples already have their specified RGBA
+                // swizzle. Channel count alone would confuse LA with RG.
+                if channels < 4 && !legacy_color(self.format) {
                     rgba[channels as usize..3].fill(0);
                     rgba[3] = 255;
                 }

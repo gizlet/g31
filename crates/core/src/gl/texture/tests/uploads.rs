@@ -30,6 +30,8 @@ macro_rules! entry {
 }
 #[path = "compressed.rs"]
 mod compressed;
+#[path = "legacy_channels.rs"]
+mod legacy_channels;
 fn expect(code: u32) {
     assert_eq!(entry!(c"glGetError", extern "C" fn() -> u32)(), code);
 }

@@ -96,7 +96,9 @@ impl Plan {
         let extent = [req.rect[2] as u32, req.rect[3] as u32];
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
-            if old.block().is_some() {
+            // Legacy luminance and alpha do not use the contiguous
+            // red-first mask assumed by this framebuffer transfer.
+            if old.block().is_some() || legacy_color(old.internal) {
                 return Err(INVALID_OPERATION);
             }
             if (0..2).any(|i| req.dst[i] as u32 + extent[i] > old.size[i]) {

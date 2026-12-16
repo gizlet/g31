@@ -114,7 +114,12 @@ pub(super) unsafe extern "C" fn image(
         {
             return Err(INVALID_OPERATION);
         }
-        let accepted = rgtc.is_some()
+        let legacy = legacy_color(internal) || legacy_color(format);
+        if legacy && (c.client != Client::Es || internal != format) {
+            return Err(INVALID_OPERATION);
+        }
+        let accepted = legacy
+            || rgtc.is_some()
             || word_type(internal).is_some()
             || matches!(
                 (internal, format),
@@ -213,6 +218,9 @@ pub(super) unsafe extern "C" fn sub(
         {
             return Err(INVALID_OPERATION);
         }
+        if legacy_color(format) && c.client != Client::Es {
+            return Err(INVALID_ENUM);
+        }
         let signed = ty == 0x1400 && c.client == Client::Desktop;
         let rows = c
             .textures
@@ -261,7 +269,9 @@ fn patch(
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
-    if word_type(old.internal) != rows.integer {
+    if word_type(old.internal) != rows.integer
+        || (legacy_color(old.internal) || legacy_color(rows.format)) && old.internal != rows.format
+    {
         return Err(INVALID_OPERATION);
     }
     let signed = match input {

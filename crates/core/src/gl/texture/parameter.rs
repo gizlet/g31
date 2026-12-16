@@ -269,7 +269,15 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
             return Err(INVALID_VALUE);
         }
         let image = tex.at(level as usize);
-        let channels = image.map_or(0, |v| v.channels());
+        // Luminance replicates into RGB at sample time. It does not
+        // define independent red, green or blue components.
+        let present = |index: u32| {
+            image.is_some_and(|v| match v.internal {
+                ALPHA | LUMINANCE_ALPHA => index == 3,
+                LUMINANCE => false,
+                _ => index < v.channels(),
+            })
+        };
         let integer = image.and_then(|v| word_type(v.internal));
         let block = image.and_then(|v| v.block());
         let value = match p {
@@ -284,11 +292,11 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
                 }
             }
             0x805c..=0x805f => block.map_or_else(
-                || i32::from(p - 0x805c < channels) * 8,
+                || i32::from(present(p - 0x805c)) * 8,
                 |s| s.bits(p - 0x805c),
             ),
             0x8c10..=0x8c13 => {
-                i32::from(p - 0x8c10 < channels)
+                i32::from(present(p - 0x8c10))
                     * if block.is_some_and(|s| s.signed()) {
                         0x8f9c
                     } else {

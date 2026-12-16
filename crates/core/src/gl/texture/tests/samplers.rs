@@ -326,6 +326,9 @@ fn shared_border_is_expanded_for_each_logical_base_format() {
     // SAFETY: all color vectors hold exactly four elements.
     unsafe { (gl.set_fv)(s, BORDER_COLOR, color.as_ptr().cast()) }
     for (internal, format, want) in [
+        (ALPHA, ALPHA, [0., 0., 0., 0.125]),
+        (LUMINANCE, LUMINANCE, [0.25, 0.25, 0.25, 1.]),
+        (LUMINANCE_ALPHA, LUMINANCE_ALPHA, [0.25, 0.25, 0.25, 0.125]),
         (R8, RED, [0.25, 0., 0., 1.]),
         (RG8, RG, [0.25, 0.5, 0., 1.]),
         (RGB8, RGB, [0.25, 0.5, 0.75, 1.]),
