@@ -291,16 +291,22 @@ static bool step(struct scene *s, int state, int phase)
 {
     emit(s, 0, state, phase);
     emit(s, 1, state, phase);
+    /* A failed producer can leave the deliberately invalid guard in place. */
     glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+    GL_OK();
     /* Neither a host read nor a completion wait occurs before both draws. */
     glUseProgram(s->draw[state == ACTIVE ? RED : WHITE]);
     if (s->reference) glBeginQuery(GL_PRIMITIVES_GENERATED, s->query[0]);
+    GL_OK();
     glDrawArraysIndirect(GL_TRIANGLES, OFFSET(4 * ARRAY_AT));
     if (s->reference) glEndQuery(GL_PRIMITIVES_GENERATED);
+    GL_OK();
     glUseProgram(s->draw[state == ACTIVE ? GREEN : WHITE]);
     if (s->reference) glBeginQuery(GL_PRIMITIVES_GENERATED, s->query[1]);
+    GL_OK();
     glDrawElementsIndirect(GL_TRIANGLES, s->type, OFFSET(4 * INDEX_AT));
     if (s->reference) glEndQuery(GL_PRIMITIVES_GENERATED);
+    GL_OK();
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     glFinish();
     GL_OK();
