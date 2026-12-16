@@ -11,6 +11,7 @@ use std::{
 mod address;
 #[cfg(test)]
 mod arithmetic_tests;
+mod atomic;
 mod ballot;
 mod dot;
 mod indirect;
@@ -20,7 +21,14 @@ mod timestamp;
 mod visibility;
 mod workgroup;
 
-static TABLE: g31_abi::ComputeIndirect = g31_abi::ComputeIndirect {
+static TABLE: g31_abi::ComputeAtomic = g31_abi::ComputeAtomic {
+    base: INDIRECT,
+    compile_atomic: atomic::compile,
+    submit_atomic: atomic::submit,
+    submit_atomic_indirect: indirect::atomic,
+    destroy_atomic: atomic::destroy,
+};
+const INDIRECT: g31_abi::ComputeIndirect = g31_abi::ComputeIndirect {
     base: TIMESTAMPS,
     standard: indirect::STANDARD,
     visibility: indirect::VISIBILITY,
@@ -163,26 +171,28 @@ unsafe extern "C" fn compile_layout(
     }
 }
 
-unsafe fn compile_input(
+// SAFETY: The code, entry and specialization entries are borrowed only
+// through the compiler callback. Word data can be unaligned at the ABI.
+unsafe fn compile_inputs<T, E>(
     code: *const u32,
     words: usize,
     name: *const c_char,
     entries: *const u32,
     count: usize,
-    needs_standard: *mut u32,
-) -> Handle {
+    compiler: impl FnOnce(&[u8], &str, &[(u32, u32)]) -> Result<T, E>,
+) -> Option<T> {
     if code.is_null()
         || !(5..=32768).contains(&words)
         || name.is_null()
         || count > 62
         || (count != 0 && entries.is_null())
     {
-        return null_mut();
+        return None;
     }
     // SAFETY: call-site owns the NUL-terminated entry and the bounded bytecode
     // for this call. No pointer provided by the caller survives compilation.
     let Ok(entry) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-        return null_mut();
+        return None;
     };
     let bytes = unsafe { std::slice::from_raw_parts(code.cast::<u8>(), words * 4) };
     let mut specs = [(0, 0); 62];
@@ -195,7 +205,21 @@ unsafe fn compile_input(
             )
         }
     }
-    let Ok(module) = compile_spirv(bytes, entry, &specs[..count]) else {
+
+    compiler(bytes, entry, &specs[..count]).ok()
+}
+
+unsafe fn compile_input(
+    code: *const u32,
+    words: usize,
+    name: *const c_char,
+    entries: *const u32,
+    count: usize,
+    needs_standard: *mut u32,
+) -> Handle {
+    let Some(module) =
+        (unsafe { compile_inputs(code, words, name, entries, count, compile_spirv) })
+    else {
         return null_mut();
     };
     let compact = module.standard_layout;

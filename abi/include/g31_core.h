@@ -45,6 +45,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GRAPHICS_COUNT (UINT64_C(1) << 39)
 #define G31_GL_COPY_TEX (UINT64_C(1) << 40)
 #define G31_GL_COPY_LIST (UINT64_C(1) << 41)
+#define G31_COMPUTE_ATOMIC (UINT64_C(1) << 42)
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
 #define G31_INDIRECT_DRAWS 64u
@@ -285,6 +286,20 @@ struct g31_compute_indirect {
     void *(*address)(void *device, void *program, const uint8_t *inputs,
                      size_t bytes, uint32_t max_groups, void *const *list,
                      size_t count, const struct g31_indirect_dispatch *command);
+};
+struct g31_atomic_info {
+    uint32_t set, binding, local_x, push_bytes, return_values, reserved;
+    uint64_t push_mask; /* Bit i selects byte offset 4*i. */
+};
+/* Word zero is the counter. When return_values is one, word 1 + global X
+ * receives the old value. Short robust ranges must preserve all atomics. */
+struct g31_compute_atomic {
+    struct g31_compute_indirect base;
+    void *(*compile_atomic)(const uint32_t *spirv, size_t words, const char *entry,
+                            const uint32_t *specs, size_t pairs, struct g31_atomic_info *info);
+    g31_robust_submit submit_atomic;
+    g31_indirect_submit submit_atomic_indirect;
+    void (*destroy_atomic)(void *program);
 };
 struct g31_pixel_request {
     int32_t rect[4];

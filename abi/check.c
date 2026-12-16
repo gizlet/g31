@@ -116,6 +116,21 @@ _Static_assert(offsetof(struct g31_compute_indirect,ballot)==368,"indirect ballo
 _Static_assert(offsetof(struct g31_compute_indirect,dot)==376,"indirect dot");
 _Static_assert(offsetof(struct g31_compute_indirect,workgroup)==384,"indirect workgroup");
 _Static_assert(offsetof(struct g31_compute_indirect,address)==392,"indirect address");
+_Static_assert(G31_COMPUTE_ATOMIC==(UINT64_C(1)<<42),"atomic feature");
+_Static_assert(sizeof(struct g31_atomic_info)==32,"atomic reflection");
+_Static_assert(offsetof(struct g31_atomic_info,set)==0,"atomic descriptor set");
+_Static_assert(offsetof(struct g31_atomic_info,binding)==4,"atomic binding");
+_Static_assert(offsetof(struct g31_atomic_info,local_x)==8,"atomic group width");
+_Static_assert(offsetof(struct g31_atomic_info,push_bytes)==12,"atomic push size");
+_Static_assert(offsetof(struct g31_atomic_info,return_values)==16,"atomic output mode");
+_Static_assert(offsetof(struct g31_atomic_info,reserved)==20,"atomic zero reserved");
+_Static_assert(offsetof(struct g31_atomic_info,push_mask)==24,"atomic live push words");
+_Static_assert(sizeof(struct g31_compute_atomic)==432,"atomic extension");
+_Static_assert(offsetof(struct g31_compute_atomic,base)==0,"indirect prefix");
+_Static_assert(offsetof(struct g31_compute_atomic,compile_atomic)==400,"atomic compile");
+_Static_assert(offsetof(struct g31_compute_atomic,submit_atomic)==408,"atomic submit");
+_Static_assert(offsetof(struct g31_compute_atomic,submit_atomic_indirect)==416,"atomic indirect");
+_Static_assert(offsetof(struct g31_compute_atomic,destroy_atomic)==424,"atomic destroy");
 _Static_assert(offsetof(struct g31_compute_timestamp,base)==0,"workgroup prefix");
 _Static_assert(offsetof(struct g31_compute_timestamp,timestamp_info)==312,"clock capabilities");
 _Static_assert(offsetof(struct g31_compute_timestamp,write_timestamp)==320,"write timestamp");
@@ -1072,7 +1087,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX|G31_GL_COPY_LIST);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX|G31_GL_COPY_LIST|G31_COMPUTE_ATOMIC);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -1166,6 +1181,13 @@ int main(void) {
     if (!ind->address || ind->address(NULL,NULL,NULL,0,0,NULL,0,NULL)) return 24;
     for (size_t i=0;i<sizeof(submits)/sizeof(*submits);i++)
         if (!submits[i] || submits[i](NULL,NULL,NULL,0,NULL,0,4,NULL)) return 24;
+    const struct g31_compute_atomic *atom=(const void *)api->compute();
+    struct g31_atomic_info atomic_info={0};
+    if (!atom || !atom->compile_atomic || !atom->destroy_atomic || !atom->submit_atomic ||
+        !atom->submit_atomic_indirect || atom->compile_atomic(NULL,0,NULL,NULL,0,&atomic_info) ||
+        atom->submit_atomic(NULL,NULL,NULL,0,NULL,0,1,4) ||
+        atom->submit_atomic_indirect(NULL,NULL,NULL,0,NULL,0,4,NULL)) return 25;
+    atom->destroy_atomic(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

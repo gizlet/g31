@@ -63,6 +63,8 @@ pub const GRAPHICS_COUNT: u64 = 1 << 39;
 pub const GL_COPY_TEX: u64 = 1 << 40;
 /// A copy callback loaned for one legacy display list execution.
 pub const GL_COPY_LIST: u64 = 1 << 41;
+pub const COMPUTE_ATOMIC: u64 = 1 << 42;
+pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
@@ -807,7 +809,53 @@ pub struct ComputeIndirect {
     ) -> Handle,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtomicInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+    pub push_bytes: u32,
+    pub return_values: u32,
+    pub reserved: u32,
+    pub push_mask: u64,
+}
+
+/// A single counter at word zero, optionally followed by one previous
+/// value per invocation. A short robust output must not reduce the grid.
+#[repr(C)]
+pub struct ComputeAtomic {
+    pub base: ComputeIndirect,
+    pub compile_atomic: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut AtomicInfo,
+    ) -> Handle,
+    pub submit_atomic: RobustSubmit,
+    pub submit_atomic_indirect: IndirectSubmit,
+    pub destroy_atomic: unsafe extern "C" fn(Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated table must remain immutable and live for this borrow.
+    pub unsafe fn compute_atomic(&self) -> Option<&ComputeAtomic> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, ATOMIC_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.compute)().cast::<ComputeAtomic>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The negotiated table must remain immutable and live for this borrow.
     pub unsafe fn compute_indirect(&self) -> Option<&ComputeIndirect> {
@@ -1273,6 +1321,24 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ComputeIndirect, dot), 376);
         assert_eq!(std::mem::offset_of!(ComputeIndirect, workgroup), 384);
         assert_eq!(std::mem::offset_of!(ComputeIndirect, address), 392);
+        assert_eq!(COMPUTE_ATOMIC, 1 << 42);
+        assert_eq!(size_of::<AtomicInfo>(), 32);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, set), 0);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, binding), 4);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, local_x), 8);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, push_bytes), 12);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, return_values), 16);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, reserved), 20);
+        assert_eq!(std::mem::offset_of!(AtomicInfo, push_mask), 24);
+        assert_eq!(size_of::<ComputeAtomic>(), 432);
+        assert_eq!(std::mem::offset_of!(ComputeAtomic, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeAtomic, compile_atomic), 400);
+        assert_eq!(std::mem::offset_of!(ComputeAtomic, submit_atomic), 408);
+        assert_eq!(
+            std::mem::offset_of!(ComputeAtomic, submit_atomic_indirect),
+            416
+        );
+        assert_eq!(std::mem::offset_of!(ComputeAtomic, destroy_atomic), 424);
         assert_eq!(std::mem::offset_of!(TimestampInfo, valid_bits), 8);
         assert_eq!(size_of::<ComputeTimestamp>(), 344);
         assert_eq!(std::mem::offset_of!(ComputeTimestamp, base), 0);

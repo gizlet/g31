@@ -178,3 +178,42 @@ pub(super) unsafe extern "C" fn workgroup(
         )
     })
 }
+
+pub(super) unsafe extern "C" fn atomic(
+    device: Handle,
+    token: Handle,
+    push: *const u8,
+    bytes: usize,
+    dest: Handle,
+    offset: u64,
+    range: u64,
+    command: *const IndirectDispatch,
+) -> Handle {
+    let Some(Submission {
+        device: d,
+        program: m,
+        output: b,
+        args,
+        cmd,
+    }) =
+        (unsafe { request::<super::atomic::Counter>(device, token, dest, offset, range, command) })
+    else {
+        return null_mut();
+    };
+    let Some((program, local)) = (unsafe { super::atomic::bind(m, push, bytes) }) else {
+        return null_mut();
+    };
+    crate::fence::issue(|| {
+        d.dispatch_atomic_indirect_vk(
+            program,
+            local,
+            b,
+            offset,
+            range,
+            cmd.robust != 0,
+            args,
+            cmd.offset,
+            &[],
+        )
+    })
+}
