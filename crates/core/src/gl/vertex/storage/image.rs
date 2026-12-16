@@ -1,10 +1,16 @@
 //! A GL image store publishes a private immutable plane only after its
 //! real JS1 fence succeeds. No texture lock crosses submission or waiting.
 use super::*;
-use crate::gl::{framebuffer::Plane, texture::image::StorePlan};
-use g31_linux::{ImageStoreGrid, ImageStoreKernel};
+use crate::gl::{
+    framebuffer::Plane,
+    texture::image::{LoadPlan, StorePlan},
+};
+use g31_linux::{ImageStoreGrid, ImageStoreKernel, ImageStoreSource};
 
 struct Pending {
+    // Pin a CPU-backed source generation (and its upload charge) until
+    // the kernel has finished reading. Later subuploads must copy on write.
+    _source: Option<LoadPlan>,
     target: StorePlan,
     output: Plane,
     fence: Fence,
@@ -73,10 +79,10 @@ impl Queue {
         .map(|_| ())
     }
 
-    fn before_write(&mut self, plan: &StorePlan) -> Result<bool> {
+    fn before_write(&mut self, access: &Access) -> Result<bool> {
         let changed = retire(
             &mut self.0,
-            |p| plan.same_target(&p.target),
+            |p| access.depends_on(&p.target),
             Pending::complete,
         )?;
         // Back pressure applies to the next image dispatch, never to a
@@ -106,40 +112,75 @@ pub(super) fn drain(c: &mut Binding) -> Result<()> {
     observe(c, r)
 }
 
+struct Access {
+    store: StorePlan,
+    load: Option<LoadPlan>,
+}
+
+impl Access {
+    fn capture(c: &mut Binding, unit: u32, source: Option<u32>) -> Result<Option<Self>> {
+        // A discarded terminal store has no observable side effects.
+        let Some(store) = StorePlan::new(c, unit)? else {
+            return Ok(None);
+        };
+        let load = source.map(|s| LoadPlan::new(c, s)).transpose()?.flatten();
+        Ok(Some(Self { store, load }))
+    }
+
+    fn depends_on(&self, writer: &StorePlan) -> bool {
+        self.store.same_target(writer) || self.load.as_ref().is_some_and(|s| s.same_target(writer))
+    }
+}
+
 pub(in crate::gl) fn dispatch_image(
     c: &mut Binding,
     unit: u32,
+    source_unit: Option<u32>,
     kernel: &ImageStoreKernel,
     grid: ImageStoreGrid,
     words: &[u32],
 ) -> Result<()> {
     progress(c, false)?;
-    let Some(mut plan) = StorePlan::new(c, unit)? else {
+    if source_unit.is_some() != kernel.reads_image() {
+        return Err(INVALID_OPERATION);
+    }
+    let Some(mut access) = Access::capture(c, unit, source_unit)? else {
         return Ok(());
     };
     let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
-    let changed = c.inputs.storage.images.before_write(&plan);
+    let changed = c.inputs.storage.images.before_write(&access);
     if observe(c, changed)? {
-        // A partial write must see the completed previous version when
-        // initializing its untouched texels. Look up the new Level again.
-        drop(plan);
-        let Some(current) = StorePlan::new(c, unit)? else {
+        // Reacquire BOTH levels after publication. The source and the
+        // untouched destination texels may depend on different writers.
+        drop(access);
+        let Some(current) = Access::capture(c, unit, source_unit)? else {
             return Ok(());
         };
-        plan = current;
+        access = current;
     }
+    let Access { store: plan, load } = access;
     let size = plan.size();
     if grid.scratch_bytes(size).map_err(|_| OUT_OF_MEMORY)? > crate::gl::texture::MAX_STORAGE as u64
     {
         return Err(OUT_OF_MEMORY);
     }
 
+    // The temporary read guard spans preparation and submission. A
+    // successful submission takes its own lease on the source buffer.
+    let input = load.as_ref().map(|s| s.prepare(&device)).transpose()?;
+    let source = input.as_ref().map(|p| ImageStoreSource {
+        buffer: &p.plane.buffer,
+        offset: u64::from(p.plane.offset),
+        size: p.plane.size,
+        stride: p.plane.stride,
+    });
     let plane = plan.prepare(&device, grid.written(size) == size)?;
     let fence = device
-        .dispatch_image(
+        .dispatch_image_with_source(
             kernel,
             grid,
             words,
+            source,
             &plane.buffer,
             u64::from(plane.offset),
             size,
@@ -152,6 +193,7 @@ pub(in crate::gl) fn dispatch_image(
             err
         })?;
     c.inputs.storage.images.0.push_back(Pending {
+        _source: load,
         target: plan,
         output: plane,
         fence,

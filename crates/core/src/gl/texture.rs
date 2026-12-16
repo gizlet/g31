@@ -333,19 +333,23 @@ impl Sample {
 
 // A level or chain keeps two immutable sampler views. Alternating samplers
 // on the same pixels reuses both descriptors and their common backing BO.
-struct Cache<T = SampledImage> {
+struct Cache<T = SampledImage, P = Plane> {
+    // Immutable CPU mip uploads used by imageLoad are independent of
+    // minification filters, sampled descriptors and multi-level views.
+    load_plane: Option<Arc<P>>,
     key: Option<(u64, Option<g31_linux::TextureFormat>)>,
     views: [Option<(Sampler, SamplerParams, blocks::gpu::View<T>)>; 2],
 }
-impl<T> Default for Cache<T> {
+impl<T, P> Default for Cache<T, P> {
     fn default() -> Self {
         Self {
+            load_plane: None,
             key: None,
             views: [None, None],
         }
     }
 }
-impl<T: Clone> Cache<T> {
+impl<T: Clone, P> Cache<T, P> {
     fn resolve(
         &mut self,
         key: (u64, Option<g31_linux::TextureFormat>),
@@ -356,10 +360,10 @@ impl<T: Clone> Cache<T> {
         rebind: impl FnOnce(&T, Option<&Arc<blocks::gpu::Charge>>) -> std::io::Result<T>,
     ) -> std::io::Result<blocks::gpu::View<T>> {
         if self.key != Some(key) {
-            *self = Self {
-                key: Some(key),
-                ..Self::default()
-            };
+            // Changing the sampler device or encoding does not replace
+            // the image generation. A texel update resets the whole cache.
+            self.key = Some(key);
+            self.views = [None, None];
         }
         if let Some(i) = self.views.iter().position(|slot| {
             slot.as_ref()

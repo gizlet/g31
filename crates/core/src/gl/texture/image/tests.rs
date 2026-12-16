@@ -88,8 +88,8 @@ fn unit_limits_and_all_query_types_remain_independent_of_active_texture() {
             (0x90cc, 0),
             (0x90cd, 0),
             (0x90ce, 0),
-            (0x90cf, 1),
-            (0x91bd, 1),
+            (0x90cf, 2),
+            (0x91bd, 2),
         ] {
             assert_eq!(integer(key), n);
         }
@@ -206,3 +206,5 @@ fn desktop_contexts_keep_image_commands_and_queries_disabled() {
 }
 
 mod plan;
+
+mod load;

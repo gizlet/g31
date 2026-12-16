@@ -40,7 +40,10 @@ pub(super) struct Storage {
 
 enum Output {
     Buffer(Box<Storage>),
-    Image(g31_linux::ImageStoreKernel),
+    Image {
+        kernel: g31_linux::ImageStoreKernel,
+        source_unit: Option<u32>,
+    },
 }
 
 pub(super) struct ComputeProgram {
@@ -54,7 +57,7 @@ impl ComputeProgram {
     pub fn storage(&self) -> Option<&Storage> {
         match &self.output {
             Output::Buffer(b) => Some(b),
-            Output::Image(_) => None,
+            Output::Image { .. } => None,
         }
     }
 
@@ -65,6 +68,7 @@ impl ComputeProgram {
             location: v.location,
             ty: gl_type(v.ty),
         };
+        let mut words = [0; 62];
         let (slot, local, uniforms, output) = match module {
             glsl::ComputeStage::Storage(m) => {
                 if m.binding >= 8 {
@@ -98,17 +102,40 @@ impl ComputeProgram {
             }
             glsl::ComputeStage::Image(m) => {
                 if m.binding >= super::texture::image::LIMIT
+                    || m.source
+                        .is_some_and(|u| u.binding >= super::texture::image::LIMIT)
+                    || (m.kernel.reads_image() && m.source.is_none())
                     || m.uniforms.len() != m.kernel.input_words()
                 {
                     return Err("invalid image unit or color inputs".into());
                 }
                 let mut uniforms = m.uniforms.into_iter().map(scalar).collect::<Vec<_>>();
+                // Both linked image units are immutable. Their locations can be
+                // sparse and never double as hardware scalar input positions.
+                let source = m.source.filter(|_| m.kernel.reads_image());
+                if let Some(input) = source {
+                    words[usize::from(input.location)] = input.binding;
+                    uniforms.push(Uniform {
+                        name: input.name.to_owned(),
+                        location: input.location,
+                        ty: IMAGE_2D,
+                    });
+                }
+                words[usize::from(m.location)] = m.binding;
                 uniforms.push(Uniform {
                     name: m.name.to_owned(),
                     location: m.location,
                     ty: IMAGE_2D,
                 });
-                (m.binding, m.local_size, uniforms, Output::Image(m.kernel))
+                (
+                    m.binding,
+                    m.local_size,
+                    uniforms,
+                    Output::Image {
+                        kernel: m.kernel,
+                        source_unit: source.map(|u| u.binding),
+                    },
+                )
             }
         };
         Ok(Self {
@@ -116,7 +143,7 @@ impl ComputeProgram {
             uniforms,
             slot,
             local,
-            words: Mutex::new([0; 62]),
+            words: Mutex::new(words),
         })
     }
     pub fn location(&self, name: &[u8]) -> Option<i32> {
@@ -146,7 +173,7 @@ impl ComputeProgram {
         let u = self.uniform(location)?;
         let word = lock(&self.words)[usize::from(u.location)];
         match u.ty {
-            IMAGE_2D => Ok(UniformValue::Sampler(self.slot as i32)),
+            IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
             0x1405 => Ok(UniformValue::Uint(word)),
             0x1406 => {
                 let mut data = [0.; 16];
@@ -180,17 +207,30 @@ impl ComputeProgram {
                     b.indexed,
                 )
             }
-            Output::Image(kernel) => {
+            Output::Image {
+                kernel,
+                source_unit,
+            } => {
                 let grid = g31_linux::ImageStoreGrid::new(
                     [groups[0], groups[1]],
                     [self.local[0], self.local[1]],
                 )
                 .map_err(|_| INVALID_OPERATION)?;
                 let mut inputs = [0u32; 62];
-                for (dst, src) in inputs.iter_mut().zip(&self.uniforms) {
+                for (dst, src) in inputs[..kernel.input_words()]
+                    .iter_mut()
+                    .zip(&self.uniforms)
+                {
                     *dst = words[usize::from(src.location)];
                 }
-                vertex::dispatch_image(c, self.slot, kernel, grid, &inputs[..kernel.input_words()])
+                vertex::dispatch_image(
+                    c,
+                    self.slot,
+                    *source_unit,
+                    kernel,
+                    grid,
+                    &inputs[..kernel.input_words()],
+                )
             }
         }
     }

@@ -566,3 +566,66 @@ fn image_and_numeric_uniforms_keep_distinct_locations_and_relink_lifetimes() {
     assert_eq!(gl.uint(p, 7), 0);
     gl.expect(0);
 }
+#[test]
+fn two_image_locations_survive_sparse_numeric_relinks_and_unbound_dispatches() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let src = "#version 310 es
+        layout(local_size_x=4,local_size_y=2)in;
+        layout(location=0,rgba8,binding=2) writeonly uniform highp image2D dst;
+        layout(location=37) uniform float gain;
+        layout(location=61,rgba8,binding=7) readonly uniform highp image2D src;
+        void main(){
+            ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+            vec4 v=imageLoad(src,p);
+            imageStore(dst,p,v*gain);
+        }";
+    let (p, s) = gl.install(src);
+    let location = |name: &CStr| {
+        // SAFETY: NUL-terminated name and a live program.
+        unsafe { (gl.location)(p, name.as_ptr()) }
+    };
+    assert_eq!(
+        [location(c"src"), location(c"dst"), location(c"gain")],
+        [61, 0, 37]
+    );
+    assert_eq!(gl.parameter(p, 0x8b86), 3);
+    (gl.f)(37, 0.25);
+    gl.expect(0);
+    for (at, value) in [(0, 2), (61, 7)] {
+        assert_eq!(gl.uint(p, at), value);
+        (gl.i)(at, 1);
+        gl.expect(INVALID_OPERATION);
+        assert_eq!(gl.uint(p, at), value);
+    }
+    for grid in [[1, 1, 1], [0, 3, 1], [1, 0, 1], [1, 1, 0]] {
+        (gl.direct)(grid[0], grid[1], grid[2]);
+        gl.expect(0);
+    }
+    let dead = src.replace("v*gain", "vec4(gain)");
+    for code in [src, dead.as_str()] {
+        gl.recompile(s, &code.replace("binding=7", "binding=8"));
+        (gl.link)(p);
+        assert_eq!(gl.parameter(p, 0x8b82), 0);
+        // The current executable still has its old image locations.
+        (gl.i)(61, 3);
+        gl.expect(INVALID_OPERATION);
+        (gl.f)(37, 0.5);
+        (gl.direct)(1, 1, 1);
+        gl.expect(0);
+    }
+    gl.recompile(s, &dead);
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!(
+        [location(c"src"), location(c"dst"), location(c"gain")],
+        [-1, 0, 37]
+    );
+    assert_eq!(gl.parameter(p, 0x8b86), 2);
+    assert_eq!(gl.uint(p, 0), 2);
+    gl.recompile(s, &src.replace(",binding=7", "").replace(",binding=2", ""));
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!([gl.uint(p, 0), gl.uint(p, 61)], [0, 0]);
+    gl.expect(0);
+}

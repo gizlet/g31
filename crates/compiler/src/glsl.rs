@@ -5,7 +5,7 @@ use std::fmt;
 mod compute;
 mod image;
 pub use compute::{ComputeStage, compile_compute, compile_compute_stage};
-pub use image::ImageStore;
+pub use image::{ImageInput, ImageStore};
 pub mod geometry;
 pub mod graphics;
 pub mod tessellation;

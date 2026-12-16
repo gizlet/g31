@@ -1,10 +1,19 @@
-//! One write-only RGBA8 image, with a destination address determined by
-//! the global invocation coordinates. Color values use a bounded float DAG.
+//! A write-only RGBA8 image and an optional read-only source. Both use
+//! global XY. Each invocation reads its own texel before the terminal store.
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, Type, Uniform, error, reserve};
 use g31_bifrost::image::{Expr, Kernel, MAX_INPUT_WORDS};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageInput<'a> {
+    pub name: &'a str,
+    pub location: u8,
+    pub binding: u32,
+}
+
 #[derive(Debug)]
 pub struct ImageStore<'a> {
+    /// Declared source, including an unused binding that the linker must validate.
+    pub source: Option<ImageInput<'a>>,
     pub kernel: Kernel,
     pub version: u16,
     pub local_size: [u32; 3],
@@ -44,6 +53,8 @@ struct Reader<'a> {
     locals: Vec<(&'a str, Value)>,
     coord: Option<&'a str>,
     image: &'a str,
+    source: Option<&'a str>,
+    loaded: Option<Value>,
 }
 fn width(ty: &str) -> Option<usize> {
     match ty {
@@ -120,6 +131,7 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<ImageStore<'_>> {
     let mut local = None;
     let mut decls = Vec::new();
     let mut image = None;
+    let mut source = None;
     let mut has_precision = false;
     let mut mask = 0u64;
     while p.current().text != "void" {
@@ -164,21 +176,45 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<ImageStore<'_>> {
             }
             p.expect(")")?;
         }
-        let write = p.eat("writeonly");
-        p.expect("uniform")?;
-        let write = write || p.eat("writeonly");
-        let high = p.eat("highp");
+        let (mut access, mut high, mut uniform) = (None, false, false);
+        loop {
+            match p.current().text {
+                "readonly" | "writeonly" if access.is_none() => access = Some(p.take()?.text),
+                "uniform" if !uniform => {
+                    p.take()?;
+                    uniform = true;
+                }
+                "highp" if !high => {
+                    p.take()?;
+                    high = true;
+                }
+                _ => break,
+            }
+        }
         let ty = p.take()?;
-        let unit = match ty.text {
-            "float" if !rgba && !write && binding.is_none() => None,
-            "image2D" if write && rgba && (high || has_precision) && image.is_none() => {
-                image = Some(decls.len());
+        if !uniform {
+            return Err(error(line, "expected a uniform declaration"));
+        }
+        let unit = match (ty.text, access) {
+            ("float", None) if !rgba && binding.is_none() => None,
+            ("image2D", Some(role)) if rgba && (high || has_precision) => {
+                let resource = if role == "readonly" {
+                    &mut source
+                } else {
+                    &mut image
+                };
+                if resource.replace(decls.len()).is_some() {
+                    return Err(error(
+                        line,
+                        "only one image of each access mode is supported",
+                    ));
+                }
                 Some(binding.unwrap_or(0))
             }
             _ => {
                 return Err(error(
                     ty.line,
-                    "expected highp writeonly rgba8 image2D or scalar float",
+                    "expected highp readonly or writeonly rgba8 image2D or scalar float",
                 ));
             }
         };
@@ -203,6 +239,8 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<ImageStore<'_>> {
         locals: Vec::new(),
         coord: None,
         image: decls[image].name,
+        source: source.map(|i| decls[i].name),
+        loaded: None,
     };
     let mut locations = Vec::new();
     let mut uniforms = Vec::new();
@@ -266,8 +304,14 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<ImageStore<'_>> {
     }
     let kernel =
         Kernel::new(&r.nodes, outputs).map_err(|_| error(line, "image kernel lowering failed"))?;
+    let source = source.map(|i| ImageInput {
+        name: decls[i].name,
+        location: locations[i],
+        binding: decls[i].image.unwrap(),
+    });
     Ok(ImageStore {
         kernel,
+        source,
         version: r.p.version,
         local_size,
         name: r.image,
@@ -289,12 +333,52 @@ impl Reader<'_> {
     fn coordinate(&mut self) -> Result<()> {
         if self.coord == Some(self.p.current().text) {
             self.p.take()?;
-            return Ok(());
+        } else {
+            self.p.expect("ivec2")?;
+            self.p.expect("(")?;
+            self.p.expect("gl_GlobalInvocationID")?;
+            self.p.expect(".")?;
+            self.xy()?;
+            self.p.expect(")")?;
         }
-        for t in ["ivec2", "(", "gl_GlobalInvocationID", ".", "xy", ")"] {
-            self.p.expect(t)?;
+        while self.p.eat(".") {
+            self.xy()?;
         }
         Ok(())
+    }
+
+    fn xy(&mut self) -> Result<()> {
+        let pair = self.p.take()?;
+        match pair.text {
+            "xy" | "rg" | "st" => Ok(()),
+            _ => Err(error(
+                pair.line,
+                "expected invocation coordinates in XY order",
+            )),
+        }
+    }
+    fn load(&mut self, line: usize) -> Result<Value> {
+        self.p.expect("(")?;
+        if Some(self.p.take()?.text) != self.source {
+            return Err(error(line, "expected the read-only image uniform"));
+        }
+        self.p.expect(",")?;
+        self.coordinate()?;
+        self.p.expect(")")?;
+        // The straight-line body has no stores or barriers before this
+        // point. Identical reads may share their four channel nodes.
+        if let Some(value) = self.loaded {
+            return Ok(value);
+        }
+        let mut value = Value {
+            lanes: [0; 4],
+            len: 4,
+        };
+        for (i, lane) in value.lanes.iter_mut().enumerate() {
+            *lane = self.node(Expr::Load(i as u8), line)?;
+        }
+        self.loaded = Some(value);
+        Ok(value)
     }
     fn component(&mut self, axis: &str, line: usize) -> Result<usize> {
         self.node(
@@ -312,6 +396,7 @@ impl Reader<'_> {
             return Err(error(t.line, "image expression nesting limit"));
         }
         let mut lhs = match t.text {
+            "imageLoad" => self.load(t.line)?,
             "(" => {
                 let v = self.color(0, d + 1)?;
                 self.p.expect(")")?;
@@ -477,6 +562,7 @@ impl Reader<'_> {
             let name = identifier(&mut self.p)?;
             if self.locals.len() >= 256
                 || name == self.image
+                || Some(name) == self.source
                 || Some(name) == self.coord
                 || self.locals.iter().any(|(s, _)| *s == name)
             {

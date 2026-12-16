@@ -863,7 +863,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8f38 if c.client == Client::Es => super::texture::image::LIMIT as i32,
         0x8f39 if c.client == Client::Es => 8,
         0x90ca | 0x90ce if c.client == Client::Es => 0,
-        0x90cf | 0x91bd if c.client == Client::Es => 1,
+        0x90cf | 0x91bd if c.client == Client::Es => 2,
         0x0b44..=0x0b46 => c.raster.integer(name)?,
         0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
         _ => super::vertex::integer(c, name).or_else(|e| {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::gl::{framebuffer, vertex};
 use std::sync::OnceLock;
+mod load;
 
 pub(in crate::gl) const LIMIT: u32 = 8;
 const READ_ONLY: u32 = 0x88b8;
@@ -135,10 +136,27 @@ pub(in crate::gl) struct StorePlan {
     prepared: OnceLock<(u64, u32, u64, u32)>,
 }
 
-impl StorePlan {
-    /// A missing or inaccessible image is a no-op for a pure imageStore.
-    /// The supported shader writes an rgba8-qualified image2D.
-    pub(in crate::gl) fn new(c: &mut Binding, unit: u32) -> Result<Option<Self>> {
+pub(in crate::gl) struct LoadPlan(BoundLevel);
+
+/// Bridges preparation and submission. The Linux submission retains its
+/// own read lease after acceptance. Neither cache owns an ImageRead.
+pub(in crate::gl) struct PreparedLoad {
+    pub(in crate::gl) plane: Plane,
+    _read: g31_linux::ImageRead,
+}
+
+enum Operation {
+    Load,
+    Store,
+}
+
+struct BoundLevel {
+    slot: Slot,
+    level: i32,
+    previous: Arc<Level>,
+}
+impl BoundLevel {
+    fn capture(c: &mut Binding, unit: u32, op: Operation) -> Result<Option<Self>> {
         if c.client != Client::Es {
             return Err(INVALID_OPERATION);
         }
@@ -150,7 +168,11 @@ impl StorePlan {
             return Ok(None);
         };
         let level = binding.level;
-        if binding.access == READ_ONLY || binding.format != RGBA8 {
+        let allowed = match op {
+            Operation::Load => binding.access != WRITE_ONLY,
+            Operation::Store => binding.access != READ_ONLY,
+        };
+        if !allowed || binding.format != RGBA8 {
             return Err(INVALID_OPERATION);
         }
         // Flush a preceding draw of this exact attachment before capturing
@@ -168,13 +190,40 @@ impl StorePlan {
             let Some(image) = texture.at(level as usize) else {
                 return Ok(None);
             };
-            if image.size.contains(&0) || image.internal != RGBA8 {
+            if image.size.contains(&0) {
                 return Ok(None);
+            }
+            if image.internal != RGBA8 {
+                return match op {
+                    Operation::Load => Err(INVALID_OPERATION),
+                    Operation::Store => Ok(None),
+                };
             }
             if image.source.buffer().is_some_and(|b| b.image_failed()) {
                 return Err(INVALID_OPERATION);
             }
             image.clone()
+        };
+
+        Ok(Some(Self {
+            slot,
+            level,
+            previous,
+        }))
+    }
+}
+
+impl StorePlan {
+    /// A missing or inaccessible image is a no-op for a pure imageStore.
+    /// The supported shader writes an rgba8-qualified image2D.
+    pub(in crate::gl) fn new(c: &mut Binding, unit: u32) -> Result<Option<Self>> {
+        let Some(BoundLevel {
+            slot,
+            level,
+            previous,
+        }) = BoundLevel::capture(c, unit, Operation::Store)?
+        else {
+            return Ok(None);
         };
         let budget = lock(&c.objects).textures.budget.clone();
         Ok(Some(Self {
