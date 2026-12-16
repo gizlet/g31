@@ -4,7 +4,7 @@ use super::{compute, interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
 use g31_compiler::graphics::Stage;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_void},
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
@@ -20,9 +20,30 @@ struct State {
     binding: Binding,
     error: u32,
 }
+// A synchronous vendor callback is allowed to call the immediate copy
+// and normal GL state functions, but cannot start a new list walk. A
+// release of this thread's binding irrevocably invalidates the callback,
+// even if that very same context is made current again before it returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyPhase {
+    Idle,
+    Active,
+    Interrupted,
+}
+thread_local! {
+    static COPY_PHASE: Cell<CopyPhase> = const {Cell::new(CopyPhase::Idle)};
+}
+
+pub(super) fn valid_copy_owner() -> bool {
+    COPY_PHASE.get() != CopyPhase::Interrupted
+}
+
 struct Bound(Arc<Session>);
 impl Drop for Bound {
     fn drop(&mut self) {
+        if COPY_PHASE.get() == CopyPhase::Active {
+            COPY_PHASE.set(CopyPhase::Interrupted);
+        }
         *lock(&self.0.owner) = None;
     }
 }
@@ -112,7 +133,8 @@ unsafe extern "C" fn is_current(expected: Handle) -> bool {
     let Some(expected) = (unsafe { expected.cast::<Arc<Session>>().as_ref() }) else {
         return false;
     };
-    CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)))
+    valid_copy_owner()
+        && CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)))
 }
 unsafe extern "C" fn unbind(expected: Handle) -> bool {
     // SAFETY: the window system retains the expected context until return.
@@ -195,13 +217,20 @@ impl Playback<'_> {
             self.record(error);
         }
         drop(self.state.take());
+        COPY_PHASE.set(CopyPhase::Active);
         (self.apply)(request);
-        if !CURRENT.with_borrow(|b| b.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, self.session))) {
+        if COPY_PHASE.replace(CopyPhase::Idle) == CopyPhase::Interrupted
+            || !CURRENT.with_borrow(|b| b.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, self.session)))
+        {
             // A native callback changed owner. There must be no visit to
             // a subsequent instruction, including one in an outer list.
             return false;
         }
         self.state = Some(lock(&self.session.state));
+        if super::vertex::lost(self.binding()) {
+            self.record(0x507);
+            return false;
+        }
         true
     }
 }
@@ -210,6 +239,11 @@ pub(super) fn playback(
     apply: g31_abi::copy::Apply,
     f: impl FnOnce(&mut Playback<'_>) -> Result<()>,
 ) {
+    match COPY_PHASE.get() {
+        CopyPhase::Active => return record_error(INVALID_OPERATION),
+        CopyPhase::Interrupted => return,
+        CopyPhase::Idle => (),
+    }
     let Some(session) = CURRENT.with_borrow(|b| b.as_ref().map(|b| b.0.clone())) else {
         return;
     };
@@ -218,6 +252,9 @@ pub(super) fn playback(
         state: Some(lock(&session.state)),
         apply,
     };
+    if super::vertex::lost(scope.binding()) {
+        return scope.record(0x507);
+    }
     if let Err(e) = f(&mut scope) {
         scope.record(e);
     }

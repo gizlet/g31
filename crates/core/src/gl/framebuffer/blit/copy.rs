@@ -133,6 +133,9 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
 /// The caller retains a valid default target descriptor and its BO
 /// through return. A user framebuffer requires no vendor handle.
 pub(in crate::gl) unsafe extern "C" fn invoke(req: TexCopy, target: *const Target) -> u32 {
+    if !crate::gl::dispatch::valid_copy_owner() {
+        return INVALID_OPERATION;
+    }
     current(|c| {
         // SAFETY: synchronous call with the vendor's original descriptor.
         let result = unsafe { run(c, req, target) };

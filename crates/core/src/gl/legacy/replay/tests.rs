@@ -80,6 +80,91 @@ fn finish() {
     current(|c| c.legacy.finish_list(&c.objects))
 }
 
+fn record_pair() {
+    start(2, COMPILE);
+    image(1);
+    emit(Op::Base(19));
+    image(2);
+    finish();
+    start(3, COMPILE);
+    call(2, apply);
+    emit(Op::Base(23));
+    finish();
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn bind_away_and_back_cannot_publish_a_copy_or_resume_nested_playback() {
+    thread_local! {
+        static PAIR:Cell<(Handle,Handle)>=const{Cell::new((null_mut(),null_mut()))};
+        static CHECK:Cell<(bool,bool,bool,u32)>=const{Cell::new((false,false,false,0))};
+    }
+    extern "C" fn change(req: Request) {
+        APPLIED.with_borrow_mut(|v| v.push(req.rect[0]));
+        let (a, b) = PAIR.get();
+        // SAFETY: the test retains both tokens, with no native surface.
+        unsafe {
+            let away = (api().bind)(b);
+            let back = (api().bind)(a);
+            let owner = (api().is_current)(a);
+            let frame = &*(api().framebuffer)().cast::<g31_abi::FrameCopy>();
+            let code = (frame.copy_tex)(req, std::ptr::null());
+            CHECK.set((away, back, owner, code));
+        }
+    }
+    let pair = Pair::new();
+    PAIR.set((pair.0, pair.1));
+    record_pair();
+    call(3, change);
+    PAIR.set((null_mut(), null_mut()));
+    assert_eq!(APPLIED.take(), [1]);
+    assert_eq!(CHECK.get(), (true, true, false, INVALID_OPERATION));
+    // SAFETY: after the callback returns the new binding is valid.
+    assert!(unsafe { (api().is_current)(pair.0) });
+    assert_eq!(current(|c| Ok(c.legacy.base)), 0);
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn loss_in_a_copy_stops_outer_and_inner_list_suffixes() {
+    extern "C" fn lose(req: Request) {
+        APPLIED.with_borrow_mut(|v| v.push(req.rect[0]));
+        current(|c| {
+            crate::gl::vertex::lose(c);
+            Ok(())
+        });
+        (api().record_error)(0x507);
+    }
+    let _pair = Pair::new();
+    record_pair();
+    call(3, lose);
+    assert_eq!(APPLIED.take(), [1]);
+    assert_eq!(error(), 0x507);
+    assert_eq!(current(|c| Ok(c.legacy.base)), 0);
+    call(3, lose);
+    assert!(APPLIED.take().is_empty());
+    assert_eq!(error(), 0x507);
+}
+
+#[test]
+fn callback_cannot_recursively_restart_playback_with_a_fresh_budget() {
+    extern "C" fn recurse(req: Request) {
+        APPLIED.with_borrow_mut(|v| v.push(req.rect[0]));
+        if APPLIED.with_borrow(|v| v.len() < 8) {
+            call(9, recurse);
+        }
+    }
+    let _pair = Pair::new();
+    start(9, COMPILE);
+    image(1);
+    finish();
+    call(9, recurse);
+    assert_eq!(APPLIED.take(), [1]);
+    assert_eq!(error(), INVALID_OPERATION);
+    call(9, apply);
+    assert_eq!(APPLIED.take(), [1]);
+}
+
 #[test]
 fn callback_does_not_steal_an_earlier_error_and_cannot_redirect_the_rest_of_a_list() {
     let pair = Pair::new();
