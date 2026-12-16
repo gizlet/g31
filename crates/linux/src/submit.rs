@@ -79,7 +79,7 @@ impl Status {
         }
     }
 
-    fn result(self) -> io::Result<()> {
+    pub(super) fn result(self) -> io::Result<()> {
         match self {
             Self::Active => Err(io::ErrorKind::WouldBlock.into()),
             Self::Success => Ok(()),
@@ -399,6 +399,11 @@ pub(super) enum ImageUse<'a> {
     Feedback(&'a [&'a Buffer]),
     Address(&'a [&'a Buffer]),
     AddressWithReader(&'a [&'a Buffer], &'a Buffer),
+    IndirectImage {
+        outputs: &'a [&'a Buffer],
+        args: &'a Buffer,
+        source: Option<&'a Buffer>,
+    },
     AddressTransfer(&'a Buffer, Option<&'a Buffer>, &'a Buffer),
     Gather(SampleReads, Arc<RenderWrite>),
     PrepareDraw(SampleReads, Arc<RenderWrite>, Continuation),
@@ -474,6 +479,23 @@ impl ImageUse<'_> {
                 }
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::IndirectImage {
+                outputs,
+                args,
+                source,
+            } => {
+                // The source and argument window may share one read
+                // domain, but no writer. Acquire reads before either
+                // target so an unavailable input cannot poison a writer.
+                let read = args.image_read()?;
+                let samples = match source {
+                    Some(b) if !b.shares_image(args) => SampleReads::acquire(&[b])?,
+                    _ => SampleReads::default(),
+                };
+                leases = Self::Feedback(outputs).reserve()?;
+                leases._read = Some(read);
+                leases._samples = samples;
             }
             Self::AddressWithReader(writers, args) => {
                 // An existing exclusive domain covers its own argument read.
@@ -982,7 +1004,11 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        if matches!(usage, ImageUse::PrepareDraw(..)) && check.is_none() {
+        if matches!(
+            usage,
+            ImageUse::PrepareDraw(..) | ImageUse::IndirectImage { .. }
+        ) && check.is_none()
+        {
             return Err(invalid("indirect helper requires a completion audit"));
         }
         if chain.cycle_count() && self.info().drm_version[1] < 3 {

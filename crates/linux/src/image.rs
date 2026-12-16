@@ -11,6 +11,7 @@ use g31_bifrost::{
 use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::io;
 
+pub(super) mod indirect;
 #[cfg(test)]
 mod tests;
 
@@ -131,8 +132,24 @@ impl Launch<'_> {
         // job for another rectangle or grid must fail even with valid VAs.
         let expected = self.prepare(m)?;
         expected.validate(image, code).map_err(invalid_image)?;
-        let refs = expected.refs();
         let mut space = AddressSpace::new(m.job.file);
+        let mut chain = Chain::new(Address::new(m.job.bo(), 0, 192));
+        self.attach(m, &expected, expected.job(), &mut space, &mut chain)?;
+        Ok((space, chain))
+    }
+
+    // The typed validator checks the entire direct or armed job first.
+    // Reach every pointer from the actual consumer descriptor. For an
+    // indirect grid these spans cover every possible smaller launch.
+    fn attach(
+        self,
+        m: Maps,
+        expected: &Prepared,
+        image: &[u8; COMPUTE_BYTES],
+        space: &mut AddressSpace,
+        chain: &mut Chain,
+    ) -> io::Result<()> {
+        let refs = expected.refs();
         let roles = [
             Some(m.job),
             Some(m.code),
@@ -159,13 +176,12 @@ impl Launch<'_> {
         let rsd = job(192, 64);
         let push = job(320, 256);
         let ptr = |i: usize| u64::from_le_bytes(image[i..i + 8].try_into().unwrap());
-        let mut chain = Chain::new(root);
         chain.reference(root, rsd, ptr(120));
         chain.reference(root, job(256, 32), ptr(176));
         chain.reference(root, push, ptr(112));
         chain.reference(
             rsd,
-            Address::new(m.code.bo(), 0, code.len() as u64),
+            Address::new(m.code.bo(), 0, expected.code().len() as u64),
             ptr(192),
         );
         let [w, h] = self.grid.written(self.size);
@@ -206,7 +222,7 @@ impl Launch<'_> {
             (None, None) => (),
             _ => return Err(invalid("unexpected image read reference")),
         }
-        Ok((space, chain))
+        Ok(())
     }
 }
 fn invalid_image(e: g31_bifrost::Error) -> io::Error {
@@ -256,54 +272,14 @@ impl Device {
         stride: u32,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        let info = self.info();
-        require_g31(info.gpu_id.into(), info.js_present, info.shader_present)?;
-        if dst.file_id() != self.id() || !dst.transfer_data() {
-            return Err(invalid("invalid image store destination"));
-        }
         let reader = src.map(|s| s.buffer);
-        if reader
-            .is_some_and(|b| b.file_id() != self.id() || !b.transfer_data() || b.shares_image(dst))
-        {
-            return Err(invalid("invalid image load source"));
-        }
-        let launch = Launch {
-            kernel,
-            grid,
-            words,
-            source: src.map(|s| Plane {
-                bo: s.buffer.mapping(),
-                offset: s.offset,
-                size: s.size,
-                stride: s.stride,
-            }),
-            offset,
-            size,
-            stride,
-        };
-        let (_, _, edge) = launch.validate(dst.mapping())?;
-        // Reserve before any GEM allocation. A rejected job drops this
-        // BO and its token; an accepted job transfers both to Pending.
-        let scratch = dst
-            .image_scratch_charge(edge)?
-            .map(|(pages, charge)| {
-                let mut buffer = self.allocate(pages, MemoryKind::Data)?;
-                buffer.charge_texture(&charge, None)?;
-                Ok::<_, io::Error>(buffer)
-            })
-            .transpose()?;
-        let job = self.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
-        let code = self.allocate(
-            u32::try_from(kernel.code_for_source(src.is_some()).len())
-                .map_err(|_| invalid("oversized image shader"))?,
-            MemoryKind::Code,
-        )?;
-        let maps = Maps {
-            job: job.mapping(),
-            code: code.mapping(),
-            dst: dst.mapping(),
-            scratch: scratch.as_ref().map(Buffer::mapping),
-        };
+        let launch = self.image_launch(kernel, grid, words, src, dst, offset, size, stride)?;
+        let Storage {
+            job,
+            code,
+            scratch,
+            maps,
+        } = launch.allocate(self, dst)?;
         let p = launch.prepare(maps)?;
         let (space, chain) = launch.graph(maps, p.job(), p.code())?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
@@ -328,5 +304,90 @@ impl Device {
             None => ImageUse::Feedback(writers),
         };
         self.submit_inner(&checked, &bos[..count], deps, Stage::VertexTiler, usage)
+    }
+}
+
+struct Storage {
+    job: Buffer,
+    code: Buffer,
+    scratch: Option<Buffer>,
+    maps: Maps,
+}
+
+impl Launch<'_> {
+    fn allocate(self, device: &Device, dst: &Buffer) -> io::Result<Storage> {
+        let (_, _, edge) = self.validate(dst.mapping())?;
+        // Reserve before any GEM allocation. A rejected job drops this
+        // BO and its token; an accepted job transfers both to Pending.
+        let scratch = dst
+            .image_scratch_charge(edge)?
+            .map(|(pages, charge)| {
+                let mut buffer = device.allocate(pages, MemoryKind::Data)?;
+                buffer.charge_texture(&charge, None)?;
+                Ok::<_, io::Error>(buffer)
+            })
+            .transpose()?;
+        let job = device.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
+        let code = device.allocate(
+            u32::try_from(self.kernel.code_for_source(self.source.is_some()).len())
+                .map_err(|_| invalid("oversized image shader"))?,
+            MemoryKind::Code,
+        )?;
+        let maps = Maps {
+            job: job.mapping(),
+            code: code.mapping(),
+            dst: dst.mapping(),
+            scratch: scratch.as_ref().map(Buffer::mapping),
+        };
+        Ok(Storage {
+            job,
+            code,
+            scratch,
+            maps,
+        })
+    }
+}
+
+impl Device {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Image layout and read view are independent"
+    )]
+    fn image_launch<'a>(
+        &self,
+        kernel: &'a ImageStoreKernel,
+        grid: ImageStoreGrid,
+        words: &'a [u32],
+        src: Option<ImageStoreSource<'_>>,
+        dst: &Buffer,
+        offset: u64,
+        size: [u32; 2],
+        stride: u32,
+    ) -> io::Result<Launch<'a>> {
+        let info = self.info();
+        require_g31(info.gpu_id.into(), info.js_present, info.shader_present)?;
+        if dst.file_id() != self.id() || !dst.transfer_data() {
+            return Err(invalid("invalid image store destination"));
+        }
+        let reader = src.map(|s| s.buffer);
+        if reader
+            .is_some_and(|b| b.file_id() != self.id() || !b.transfer_data() || b.shares_image(dst))
+        {
+            return Err(invalid("invalid image load source"));
+        }
+        Ok(Launch {
+            kernel,
+            grid,
+            words,
+            source: src.map(|s| Plane {
+                bo: s.buffer.mapping(),
+                offset: s.offset,
+                size: s.size,
+                stride: s.stride,
+            }),
+            offset,
+            size,
+            stride,
+        })
     }
 }

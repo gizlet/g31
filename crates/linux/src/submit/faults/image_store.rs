@@ -1,6 +1,7 @@
 //! Image dispatch uses the same multi-output reservation as vertex
 //! feedback. Fault injection uses inert file descriptors exclusively.
 use super::*;
+mod indirect;
 mod read;
 
 #[test]

@@ -51,43 +51,83 @@ pub(crate) fn helper_chain(
         || refs.addresses.consumer != consumer.gpu_va
         || refs.addresses.helper_code != patch.gpu_va
         || args.gpu_va.checked_add(arg_offset) != Some(refs.addresses.arguments)
-        || !arg_offset.is_multiple_of(4)
-        || arg_offset
-            .checked_add(ARGUMENT_BYTES)
-            .is_none_or(|end| end > args.size)
-        || helper.size < COMPUTE_BYTES as u64
-        || consumer.size < COMPUTE_BYTES as u64
     {
-        return Err(invalid("invalid indirect helper resources"));
+        return Err(invalid("stale helper job or arguments"));
     }
-    let maps = [args, helper, patch, consumer];
-    for (i, &m) in maps.iter().enumerate() {
-        if m.generation == 0
-            || i != 0 && m.bda
-            || maps[..i]
-                .iter()
-                .any(|other| other.reservation == m.reservation || other.handle == m.handle)
+    HelperGraph {
+        helper,
+        patch,
+        args,
+        arg_offset,
+        consumer,
+    }
+    .chain(space, image, refs.helper_code_bytes)
+}
+
+/// The one- and two-dimensional JS1 argument readers have different
+/// kernels. Both reference the same argument span and JM patch window.
+/// Call only after validating the corresponding typed helper and consumer.
+#[derive(Clone, Copy)]
+pub(crate) struct HelperGraph {
+    pub helper: Mapping,
+    pub patch: Mapping,
+    pub args: Mapping,
+    pub arg_offset: u64,
+    pub consumer: Mapping,
+}
+
+impl HelperGraph {
+    pub(crate) fn chain(
+        self,
+        space: &mut AddressSpace,
+        image: &Job,
+        code_bytes: u64,
+    ) -> io::Result<Chain> {
+        let Self {
+            helper,
+            patch,
+            args,
+            arg_offset,
+            consumer,
+        } = self;
+        if !arg_offset.is_multiple_of(4)
+            || arg_offset
+                .checked_add(ARGUMENT_BYTES)
+                .is_none_or(|end| end > args.size)
+            || helper.size < COMPUTE_BYTES as u64
+            || consumer.size < COMPUTE_BYTES as u64
         {
-            return Err(invalid("aliased helper control allocation"));
+            return Err(invalid("invalid indirect helper resources"));
         }
-        space.insert(m).map_err(io::Error::other)?;
+        let maps = [args, helper, patch, consumer];
+        for (i, &m) in maps.iter().enumerate() {
+            if m.generation == 0
+                || i != 0 && m.bda
+                || maps[..i]
+                    .iter()
+                    .any(|other| other.reservation == m.reservation || other.handle == m.handle)
+            {
+                return Err(invalid("aliased helper control allocation"));
+            }
+            space.insert(m).map_err(io::Error::other)?;
+        }
+        let root = address(helper, 0, 192);
+        let mut chain = Chain::new(root);
+        chain.reference(root, address(consumer, 0, 192), load(image, 24));
+        descriptor(&mut chain, helper, patch, code_bytes, image)?;
+        let push = address(helper, 320, 256);
+        chain.reference(
+            push,
+            address(args, arg_offset, ARGUMENT_BYTES),
+            load(image, 328),
+        );
+        chain.reference(
+            push,
+            address(consumer, PATCH_OFFSET, PATCH_BYTES),
+            load(image, 320),
+        );
+        Ok(chain)
     }
-    let root = address(helper, 0, 192);
-    let mut chain = Chain::new(root);
-    chain.reference(root, address(consumer, 0, 192), load(image, 24));
-    descriptor(&mut chain, helper, patch, refs.helper_code_bytes, image)?;
-    let push = address(helper, 320, 256);
-    chain.reference(
-        push,
-        address(args, arg_offset, ARGUMENT_BYTES),
-        load(image, 328),
-    );
-    chain.reference(
-        push,
-        address(consumer, PATCH_OFFSET, PATCH_BYTES),
-        load(image, 320),
-    );
-    Ok(chain)
 }
 
 #[derive(Clone, Copy)]

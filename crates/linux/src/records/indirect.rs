@@ -15,7 +15,7 @@ use g31_bifrost::indirect::{
 
 mod graph;
 use graph::Private;
-pub(crate) use graph::helper_chain;
+pub(crate) use graph::{HelperGraph, helper_chain};
 
 #[cfg(test)]
 mod tests;
