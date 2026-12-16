@@ -1230,6 +1230,7 @@ mod tests {
         opt_in.fragment_alu = graphics::FragmentAlu {
             dual_alu: true,
             fau_pairs: true,
+            const_fold: true,
         };
         let mut t = lock(&shared);
         let p = t.new_program().unwrap();
@@ -1263,10 +1264,12 @@ mod tests {
         opt_in.use_program(p).unwrap();
         let mut linking = Binding::new(Client::Desktop, shared);
         let scalar = opt_in.bound.as_ref().unwrap().1.graphics().unwrap();
-        for (dual_alu, fau_pairs) in [(false, true), (true, false), (true, true)] {
+        for flags in 1..8 {
+            let [dual_alu, fau_pairs, const_fold] = [1, 2, 4].map(|bit| flags & bit != 0);
             linking.fragment_alu = graphics::FragmentAlu {
                 dual_alu,
                 fau_pairs,
+                const_fold,
             };
             linking.link(p).unwrap();
             normal.use_program(p).unwrap();
@@ -1286,6 +1289,16 @@ mod tests {
                 };
                 assert!(!has_pairs(&a));
                 assert_eq!(has_pairs(&b), fau_pairs);
+                let casts = b.code()[b.fragment_entry()..]
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .filter(|word| {
+                        let raw = u128::from_le_bytes(**word);
+                        (((raw >> 66) & 0x1ffff) | ((raw & 7) << 17)) & !7 == 0x3cbc0
+                    })
+                    .count();
+                assert_eq!(casts, if const_fold { 0 } else { 24 });
                 assert!(Arc::ptr_eq(&a, &scalar.variant(mask, 1).unwrap()));
                 assert!(Arc::ptr_eq(&b, &paired.variant(mask, 1).unwrap()));
             }

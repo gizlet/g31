@@ -2,6 +2,7 @@
 //! This keeps loop-carried values near their next uses. Per-lane DFS can
 //! keep every iteration of one accumulator until another starts.
 use super::*;
+mod fold;
 
 pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Result<Alu> {
     Ok(match e {
@@ -135,23 +136,54 @@ impl Emitter<'_> {
     }
 
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
-        if self.shader.stage == Stage::Fragment
-            && let Some(map) = representatives(&self.shader.nodes)
-        {
+        if self.shader.stage == Stage::Fragment {
+            let map = representatives(&self.shader.nodes);
             // Sharing values can extend live ranges. If that exhausts
             // registers, discard the partial schedule and keep the original.
             let start = self.instructions.len();
             let words = self.slots.len();
-            if self.schedule(value, Some(&map)).is_ok() {
-                return Ok(());
+            if self.shader.fragment_alu.const_fold
+                && self.shader.outputs.entries.len() == 1
+                && self.shader.outputs.builtin.is_none()
+                && let Some(cuts) = fold::plan(
+                    &self.shader.nodes,
+                    map.as_deref(),
+                    &value.idx[..value.len],
+                    &self.slots,
+                )
+            {
+                // Keep the baseline's error boundary. Different literal
+                // pairings can also undo forwarding, so require a net win.
+                let baseline = self.schedule(value, map.as_deref(), None).is_ok();
+                let limit = self.instructions.len();
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                if baseline
+                    && self.schedule(value, map.as_deref(), Some(&cuts)).is_ok()
+                    && self.instructions.len() < limit
+                {
+                    return Ok(());
+                }
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
             }
-            self.instructions.truncate(start);
-            self.slots.truncate(words);
+            if let Some(map) = map {
+                if self.schedule(value, Some(&map), None).is_ok() {
+                    return Ok(());
+                }
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+            }
         }
-        self.schedule(value, None)
+        self.schedule(value, None, None)
     }
 
-    fn schedule(&mut self, mut value: Value, map: Option<&[usize]>) -> Result<()> {
+    fn schedule(
+        &mut self,
+        mut value: Value,
+        map: Option<&[usize]>,
+        cuts: Option<&[Option<u32>]>,
+    ) -> Result<()> {
         let source = self.shader;
         if let Some(map) = map {
             for root in &mut value.idx[..value.len] {
@@ -177,7 +209,7 @@ impl Emitter<'_> {
         }
         let mut fixed = 0u16;
         for (i, node) in ordered.clone().enumerate().rev() {
-            if uses[i] == 0 {
+            if uses[i] == 0 || cuts.is_some_and(|cuts| cuts[i].is_some()) {
                 continue;
             }
             if let Expr::Input(_, slot @ 0..4) = node {
@@ -192,6 +224,20 @@ impl Emitter<'_> {
                 && let Expr::Fma(_, y, z) = node
             {
                 reserve_pair(&mut self.slots, source.nodes[y], source.nodes[z]);
+            } else if source.fragment_alu.dual_alu
+                && let Some(cuts) = cuts
+                && let Expr::FAdd(a, b) | Expr::FSub(a, b) = node
+            {
+                // A new literal must not split both constants of a
+                // potential two-issue multiply and following add.
+                for (input, bias) in [(a, b), (b, a)] {
+                    if cuts[input].is_none()
+                        && let Expr::FMul(x, y) = source.nodes[input]
+                    {
+                        reserve_pair(&mut self.slots, source.nodes[x], source.nodes[bias]);
+                        reserve_pair(&mut self.slots, source.nodes[y], source.nodes[bias]);
+                    }
+                }
             }
             for s in node.sources() {
                 uses[s] += 1;
@@ -200,6 +246,14 @@ impl Emitter<'_> {
         let mut previous = None;
         for (i, node) in ordered.enumerate() {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
+                continue;
+            }
+            if let Some(word) = cuts.and_then(|cuts| cuts[i]) {
+                let dst = allocate(&mut free, source.lines[i])?;
+                let op = self.literal(dst, word, source.lines[i])?;
+                self.emit(op)?;
+                regs[i] = dst;
+                previous = None;
                 continue;
             }
             let forward = source.fragment_alu.dual_alu

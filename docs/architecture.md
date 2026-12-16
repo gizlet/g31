@@ -200,6 +200,18 @@ removes only the two temporary loads for that exact instruction after
 checking operand order, registers and the two literal slots. All four
 option combinations are checked against the same [dynamic loop](../crates/compiler/tests/graphics/loops.rs).
 
+For diagnostic GL links, `G31_GL_CONST_FOLD=1` enables a
+[literal-only fragment pass](../crates/compiler/src/glsl/graphics/emit/joint/fold.rs).
+It accounts for the existing 64-word push limit and ranks disjoint
+constant expressions by the arithmetic that disappears when all their
+uses converge. Supported operations retain their FP32 rounding points,
+including the signed-zero operand of multiplication. Uniform inputs,
+table operations, reciprocals and unsupported floating-point values stay
+in the shader. The compiler requires an already valid baseline and keeps
+the new schedule only if it emits fewer instructions. Comparing schedules
+costs extra link time. This option is independent of FAU pairing and
+intra-tuple forwarding and is captured by the linked executable.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

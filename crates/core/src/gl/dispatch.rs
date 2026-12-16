@@ -165,6 +165,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
+        const_fold: enabled("G31_GL_CONST_FOLD"),
     };
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
@@ -1078,6 +1079,10 @@ mod tests {
                 assert_eq!(
                     c.fragment_alu.fau_pairs,
                     diagnostic && enabled("G31_GL_FAU_PAIRS")
+                );
+                assert_eq!(
+                    c.fragment_alu.const_fold,
+                    diagnostic && enabled("G31_GL_CONST_FOLD")
                 );
                 Ok(true)
             }));

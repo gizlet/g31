@@ -73,10 +73,11 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         assert_eq!(p.fragment_entry(), dual.fragment_entry());
         assert_eq!(p.uniforms(), dual.uniforms());
         let mut vs = compile_shader(Stage::Vertex, VS).unwrap();
-        let mut with_pairs = |dual_alu| {
+        let mut variant = |dual_alu, fau_pairs, const_fold| {
             let opt = g31_compiler::graphics::FragmentAlu {
                 dual_alu,
-                fau_pairs: true,
+                fau_pairs,
+                const_fold,
             };
             vs.set_fragment_alu(opt); // Ignored for vertex shaders.
             fs.set_fragment_alu(opt);
@@ -89,8 +90,14 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             assert_eq!(variant.uniforms(), p.uniforms());
             variant
         };
-        let pairs = with_pairs(false);
-        let both = with_pairs(true);
+        let pairs = variant(false, true, false);
+        let both = variant(true, true, false);
+        let folded = [
+            variant(false, false, true),
+            variant(true, false, true),
+            variant(false, true, true),
+            variant(true, true, true),
+        ];
         assert!(pairs.code().len() < p.code().len());
         assert!(both.code().len() < dual.code().len());
         let code = &pairs.code()[pairs.fragment_entry()..];
@@ -119,6 +126,22 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             p.push(Stage::Fragment, [8, 8], &params).unwrap().len()
         );
         assert_eq!(push[..4], params.map(f32::to_bits));
+        for (old, new) in [&p, &dual, &pairs, &both].into_iter().zip(&folded) {
+            assert!(new.code().len() < old.code().len());
+            let words = new.push(Stage::Fragment, [8, 8], &params).unwrap();
+            assert!(words.len() <= 64);
+            assert_eq!(words[..4], params.map(f32::to_bits));
+            let mut tables = [0; 2];
+            for &word in new.code()[new.fragment_entry()..].as_chunks::<16>().0 {
+                let raw = u128::from_le_bytes(word);
+                let add = ((raw >> 66) & 0x1ffff) | ((raw & 7) << 17);
+                assert_ne!(add & !7, 0x3cbc0);
+                if add & !15 == 0x67a80 {
+                    tables[((add >> 3) & 1) as usize] += 1;
+                }
+            }
+            assert_eq!(tables, [48; 2]);
+        }
         let mut paired = 0;
         for &bytes in words {
             let bits = u128::from_le_bytes(bytes);
@@ -160,7 +183,7 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            for variant in [&dual, &pairs, &both] {
+            for variant in [&dual, &pairs, &both].into_iter().chain(&folded) {
                 assert_eq!(
                     run(variant, xy, params).map(f32::to_bits),
                     result.map(f32::to_bits)

@@ -139,6 +139,7 @@ struct Predicate {
 pub struct FragmentAlu {
     pub dual_alu: bool,
     pub fau_pairs: bool,
+    pub const_fold: bool,
 }
 
 #[derive(Debug)]
