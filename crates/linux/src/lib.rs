@@ -4,6 +4,7 @@ mod address;
 mod blit;
 mod compute;
 mod feedback;
+mod gather;
 pub mod kms;
 mod memory;
 mod probe;
@@ -31,6 +32,7 @@ pub use g31_bifrost::texture::{
     BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,
 };
 pub use g31_bifrost::triangle::Triangle;
+pub use gather::VertexGather;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status};

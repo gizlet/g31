@@ -295,6 +295,11 @@ enum Lifetime {
     },
 }
 impl RenderWrite {
+    pub(super) fn guard(&self) -> io::Result<&crate::ImageWrite> {
+        self.guard
+            .as_ref()
+            .ok_or(invalid("released writeback lease"))
+    }
     pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
         Self::acquire(dst, Lifetime::Direct)
     }
@@ -337,6 +342,7 @@ pub(super) enum ImageUse<'a> {
     Address(&'a [&'a Buffer]),
     AddressWithReader(&'a [&'a Buffer], &'a Buffer),
     AddressTransfer(&'a Buffer, Option<&'a Buffer>, &'a Buffer),
+    Gather(SampleReads, Arc<RenderWrite>),
     Vertex(&'a Buffer, Option<Arc<RenderWrite>>),
     Fragment {
         samples: SampleReads,
@@ -369,7 +375,7 @@ impl SampleReads {
 
 #[derive(Default)]
 struct Leases {
-    // Only indirect dispatch needs a private GPU writeback checked before
+    // Some jobs require a private GPU writeback to be checked before
     // publishing the destination. A failed fence never runs this check.
     check: Option<CompletionCheck>,
     _samples: SampleReads,
@@ -447,6 +453,11 @@ impl ImageUse<'_> {
             }
             Self::Geometry(pin) => leases._pin = Some(pin),
             Self::Visibility(writer, phase) => leases.visibility = Some((writer, phase)),
+            Self::Gather(reads, writer) => {
+                leases._samples = reads;
+                writer.failed.store(true, Ordering::Release);
+                leases.target = Some(writer);
+            }
             Self::Target(reservation) => {
                 let target = reservation
                     .take()
@@ -1098,6 +1109,7 @@ pub(crate) mod faults {
     use super::*;
     use crate::{Coherency, DeviceInfo};
 
+    mod gather;
     mod indirect;
     mod timestamp;
     mod visibility_pair;

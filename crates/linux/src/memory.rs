@@ -575,7 +575,15 @@ impl Buffer {
     /// Caller resolves explicit dependencies first. WAIT_BO additionally
     /// refuses pending implicit GPU accesses without stalling a worker.
     pub fn write(&self, offset: u64, src: &[u8]) -> io::Result<()> {
-        self.access(offset, src.len(), true, |ptr| {
+        self.write_with(offset, src, None)
+    }
+    pub(super) fn write_with(
+        &self,
+        offset: u64,
+        src: &[u8],
+        writer: Option<&ImageWrite>,
+    ) -> io::Result<()> {
+        self.access(offset, src.len(), true, writer, |ptr| {
             // SAFETY: checked mapping range; no other host view is exposed.
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()) }
         })
@@ -600,7 +608,7 @@ impl Buffer {
         {
             return Err(invalid("expected private texture allocation"));
         }
-        self.access(0, len as usize, true, |ptr| {
+        self.access(0, len as usize, true, None, |ptr| {
             // SAFETY: access bounds and exclusively locks the mapped range.
             // The fresh native data BO has not escaped to any client.
             encode(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
@@ -608,7 +616,15 @@ impl Buffer {
     }
 
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        self.access(offset, dst.len(), false, |ptr| {
+        self.read_with(offset, dst, None)
+    }
+    pub(super) fn read_with(
+        &self,
+        offset: u64,
+        dst: &mut [u8],
+        writer: Option<&ImageWrite>,
+    ) -> io::Result<()> {
+        self.access(offset, dst.len(), false, writer, |ptr| {
             // SAFETY: dst is uniquely borrowed and source is within the mapping.
             unsafe { std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len()) }
         })
@@ -619,9 +635,15 @@ impl Buffer {
         offset: u64,
         len: usize,
         write: bool,
+        writer: Option<&ImageWrite>,
         copy: impl FnOnce(*mut u8),
     ) -> io::Result<()> {
-        let (_read, _write) = if write {
+        let (_read, _write) = if let Some(owner) = writer {
+            if !owner.owns(self) {
+                return Err(invalid("foreign writeback lease"));
+            }
+            (None, None)
+        } else if write {
             (None, Some(self.0.image.host_write()?))
         } else {
             (Some(self.image_read()?), None)
