@@ -751,6 +751,66 @@ fn range_elements_captures_compatibility_lists_but_base_requires_a_newer_profile
 }
 
 #[test]
+fn multi_draw_compatibility_lists_copy_client_streams_and_reject_base_vertex() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    wire();
+    let arrays = gl!(
+        c"glMultiDrawArrays",
+        unsafe extern "C" fn(u32, *const i32, *const i32, i32)
+    );
+    let elements = gl!(
+        c"glMultiDrawElements",
+        unsafe extern "C" fn(u32, *const i32, u32, *const *const c_void, i32)
+    );
+    let base = gl!(
+        c"glMultiDrawElementsBaseVertex",
+        unsafe extern "C" fn(u32, *const i32, u32, *const *const c_void, i32, *const i32)
+    );
+    let edge = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let open = gl!(c"glNewList", Bind);
+    let finish = gl!(c"glEndList", extern "C" fn());
+    let call = gl!(c"glCallList", State);
+    let mut flags = [1u8, 0, 1, 0];
+    let mut indices = [[0u16, 1, 2, 3], [1, 2, 3, 0]];
+    let mut offsets = [
+        indices[0].as_ptr().cast(),
+        ptr::null(),
+        indices[1].as_ptr().cast(),
+    ];
+    let mut counts = [4, 0, 4];
+    let first = [0, 0, 0];
+    // SAFETY: two four-index client streams and four edge flags remain
+    // live until the list has captured both parameter tables.
+    unsafe {
+        edge(0, flags.as_ptr().cast());
+        enable(EDGE);
+        base(
+            QUADS,
+            counts.as_ptr(),
+            USHORT,
+            offsets.as_ptr(),
+            3,
+            first.as_ptr(),
+        );
+        expect_error(INVALID_OPERATION);
+        open(11, 0x1300);
+        arrays(QUADS, first.as_ptr(), counts.as_ptr(), 3);
+        elements(QUADS, counts.as_ptr(), USHORT, offsets.as_ptr(), 3);
+        finish();
+    }
+    expect_error(0);
+    indices.fill([0; 4]);
+    flags.fill(0);
+    offsets.fill(ptr::null());
+    counts.fill(0);
+    assert!(edges().is_empty());
+    call(11);
+    expect_error(0);
+    assert_eq!(edges(), [1, 2, 1, 2, 1, 2, 4, 1]);
+}
+
+#[test]
 fn restart_and_instances_preserve_polygon_boundaries_and_list_values() {
     let _ctx = Context::new(DESKTOP_COMPAT);
     wire();

@@ -12,6 +12,7 @@ mod capture;
 mod clears;
 mod feedback;
 mod geometry;
+mod multi;
 mod polygon;
 mod query;
 mod storage;
@@ -646,6 +647,14 @@ struct IndexRange {
     with_base: bool,
 }
 
+struct Draw {
+    first: i32,
+    count: i32,
+    index: Option<(usize, usize)>,
+    instances: i32,
+    base: i32,
+}
+
 /// # Safety
 /// Client indices and enabled client arrays, where allowed by the active
 /// profile, are readable through return for the requested vertices.
@@ -669,6 +678,29 @@ unsafe fn draw(
                 return Err(INVALID_VALUE);
             }
         }
+        let draw = Draw {
+            first,
+            count,
+            index,
+            instances,
+            base,
+        };
+        // SAFETY: the call retains all client storage during capture.
+        unsafe { draw.record(c, mode) }
+    })
+}
+
+impl Draw {
+    /// # Safety
+    /// Every client stream selected by this draw stays readable until return.
+    unsafe fn record(self, c: &mut Binding, mode: u32) -> Result<()> {
+        let Self {
+            first,
+            count,
+            index,
+            instances,
+            base,
+        } = self;
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
@@ -863,7 +895,7 @@ unsafe fn draw(
             order.prepare_raster(packet)
         }
         outcome
-    })
+    }
 }
 
 fn zeros<T: Default>(n: usize) -> Result<Vec<T>> {
@@ -880,6 +912,14 @@ unsafe extern "C" fn arrays(mode: u32, first: i32, count: i32) {
 unsafe extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
     unsafe { draw(mode, first, count, None, instances, 0, None) }
 }
+fn index_width(ty: u32) -> Result<usize> {
+    match ty {
+        0x1401 => Ok(1),
+        0x1403 => Ok(2),
+        0x1405 => Ok(4),
+        _ => Err(INVALID_ENUM),
+    }
+}
 unsafe fn indexed(
     mode: u32,
     count: i32,
@@ -889,11 +929,9 @@ unsafe fn indexed(
     base: i32,
     range: Option<IndexRange>,
 ) {
-    let bytes = match ty {
-        0x1401 => 1,
-        0x1403 => 2,
-        0x1405 => 4,
-        _ => return super::dispatch::record_error(INVALID_ENUM),
+    let bytes = match index_width(ty) {
+        Ok(width) => width,
+        Err(e) => return super::dispatch::record_error(e),
     };
     // SAFETY: the GL caller supplies valid client indices and attributes
     // when the active VAO does not supply corresponding buffer bindings.
@@ -1579,6 +1617,9 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDrawElementsBaseVertex" => base_elements as _,
         b"glDrawRangeElements" => range_elements as _,
         b"glDrawRangeElementsBaseVertex" => range_base_elements as _,
+        b"glMultiDrawArrays" => multi::arrays as _,
+        b"glMultiDrawElements" => multi::elements as _,
+        b"glMultiDrawElementsBaseVertex" => multi::base_elements as _,
         b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" => instanced_arrays as _,
         b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" => instanced_elements as _,
         b"glDrawElementsInstancedBaseVertex" => instanced_base_elements as _,

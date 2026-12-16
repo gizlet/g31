@@ -334,6 +334,32 @@ static bool ranges(const struct scene *s)
     return check("range and base vertex", s->streams[0], 0, false, order, 6, shifted);
 }
 
+/* Desktop 3.3. Each strip starts afresh. An empty middle draw consumes
+ * its own ordinal, without shifting any later offset or signed base. */
+static bool multi_draw(const struct scene *s)
+{
+    TEST(use(s->interleaved, shifted));
+    TEST(bind_range(s->streams[0], 0, WORDS, 20));
+    const GLint first[] = {0, 0, 3}, bases[] = {-4, 0, 1};
+    const GLsizei counts[] = {3, 0, 3};
+    const GLushort indices[] = {65535, 4, 5, 6, 6, 1, 0, 65535};
+    const void *offsets[] = {(const void *)(uintptr_t)2, NULL, (const void *)(uintptr_t)8};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    CHECK_GL();
+    count_begin(s);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glMultiDrawArrays(GL_TRIANGLE_STRIP, first, counts, 3);
+    glMultiDrawElements(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 3);
+    glMultiDrawElementsBaseVertex(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 3, bases);
+    glEndTransformFeedback();
+    TEST(count_end(s, "multi-draw", 6, 6));
+    const int order[] = {0,1,2, 3,4,5, 4,5,6, 6,1,0, 0,1,2, 7,2,1};
+    TEST(check("multi-draw", s->streams[0], 0, false, order, 18, shifted));
+    puts("GL core multi-draw verified 6 primitives, 18 vertices and stream guards");
+    return true;
+}
+
 static bool instances(const struct scene *s)
 {
     TEST(use(s->interleaved, shifted));
@@ -440,8 +466,9 @@ static bool exercise(bool es)
     struct scene s = {.es = es};
     if (es)
         glGenTransformFeedbacks(2, s.objects);
-    bool ok = prepare(&s) && triangles(&s) && lines(&s) && ranges(&s) && instances(&s) &&
-              overflow(&s) && (!es || pause_and_resume(&s)) && simultaneous(&s);
+    bool ok = prepare(&s) && triangles(&s) && lines(&s) && ranges(&s) &&
+              (es || multi_draw(&s)) && instances(&s) && overflow(&s) &&
+              (!es || pause_and_resume(&s)) && simultaneous(&s);
     glFinish();
     glUseProgram(0);
     if (es)

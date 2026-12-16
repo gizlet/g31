@@ -365,6 +365,19 @@ and integer wrap. The [feedback workload](../crates/egl/tests/feedback.c)
 checks both primitive counts and the order of all six captured vertices
 across two range draws.
 
+### Desktop multi-draw
+
+The [multi-draw path](../crates/core/src/gl/vertex/multi.rs) captures
+parallel parameter tables while the client still owns them. It checks
+counts, index-buffer spans and primitive state before emitting the first
+active row. Empty rows preserve the ordinals of later offsets and bases.
+Each active row resets primitive assembly. The compatibility context
+supports arrays and ordinary indexed draws, including display lists.
+The signed base-vertex form is limited to the desktop Core profile.
+[Direct dispatch tests](../crates/core/src/gl/framebuffer/application/multi.rs)
+exercise malformed later rows, mapped buffers and restart boundaries.
+The GL reference checks six primitives and all 18 feedback vertices.
+
 ## Clipped polygon boundaries
 
 Desktop GL accepts `glPolygonMode` for both faces together. Compatibility

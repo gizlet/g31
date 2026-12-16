@@ -543,7 +543,7 @@ impl VertexOrder {
 // Reject null and small residual offsets before pointer arithmetic. The
 // upper bounds and actual lifetime of client storage are the GL caller's
 // responsibility, as for glBufferData and glReadPixels.
-const CLIENT_MIN: usize = 1 << 16;
+pub(super) const CLIENT_MIN: usize = 1 << 16;
 
 /// # Safety
 /// Without a buffer, base + offset must address len readable client bytes

@@ -2,6 +2,9 @@
 //! stream. No renderer or native platform is required for this capture.
 use super::*;
 
+#[path = "multi.rs"]
+mod multi_draw;
+
 type Ranged = unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void);
 type WithBase = unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32);
 type Upload = unsafe extern "C" fn(u32, isize, *const c_void, u32);

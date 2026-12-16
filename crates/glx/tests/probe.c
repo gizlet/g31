@@ -58,6 +58,7 @@ int main(void) {
         "glDrawElements","glDrawElementsInstanced","glDrawElementsInstancedARB",
         "glDrawElementsBaseVertex","glDrawElementsInstancedBaseVertex",
         "glDrawRangeElements","glDrawRangeElementsBaseVertex",
+        "glMultiDrawArrays","glMultiDrawElements","glMultiDrawElementsBaseVertex",
         "glPrimitiveRestartIndex","glMapBufferRange","glUnmapBuffer","glFlush","glFinish",
         "glLineWidth","glPointSize","glPointParameteri","glProvokingVertex","glPolygonOffset",
         "glCompressedTexImage2D","glCompressedTexSubImage2D","glGetCompressedTexImage",
