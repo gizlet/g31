@@ -391,6 +391,7 @@ mod tests {
             include_str!("../tests/feedback.c"),
             include_str!("../tests/indirect.c"),
             include_str!("../tests/copy.c"),
+            include_str!("../tests/uniforms.c"),
             include_str!("../tests/primitives.c"),
             include_str!("../tests/polygon.c"),
             include_str!("../tests/geometry.c"),
@@ -413,6 +414,7 @@ mod tests {
         assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
         assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
         assert!(calls.contains("glBlendBarrier"));
+        assert!(calls.contains("glGetActiveUniformsiv") && calls.contains("glUniformBlockBinding"));
         assert!(calls.contains("glCopyTexImage2D") && calls.contains("glCopyTexSubImage2D"));
         assert!(calls.contains("glDrawArraysIndirect") && calls.contains("glDrawElementsIndirect"));
         assert!(

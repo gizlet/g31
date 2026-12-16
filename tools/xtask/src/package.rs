@@ -191,6 +191,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/indirect.c", "egl-indirect.c"),
         ("crates/egl/tests/copy.c", "egl-copy.c"),
+        ("crates/egl/tests/uniforms.c", "egl-uniforms.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -355,6 +356,7 @@ pub fn gles_reference() -> Result<()> {
         "compute",
         "indirect",
         "copy",
+        "uniforms",
         "sampler",
         "blocks",
         "msaa",
@@ -388,68 +390,142 @@ pub fn gles_reference() -> Result<()> {
             cc.arg("-lm");
         }
         run(cc.arg("-o").arg(&app))?;
-        let mut command = Command::new("timeout");
-        command
-            // The cold blend run compiles all sixteen logic operations
-            // across eight outputs at both single and four-sample counts.
-            .arg(
-                if matches!(fixture, "blend" | "advanced" | "tessellation" | "blocks") {
-                    "240"
-                } else {
-                    "60"
-                },
-            )
-            .arg(app)
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_PRELOAD")
-            .env_remove("G31_DIAGNOSTIC")
-            .env("GALLIUM_DRIVER", "llvmpipe")
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
-            .env("EGL_PLATFORM", "surfaceless")
-            .env("LP_NUM_THREADS", "2")
-            .env("MESA_SHADER_CACHE_DISABLE", "true")
-            .arg("--reference");
-        if fixture == "compute" {
-            command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
-        }
-        if matches!(fixture, "feedback" | "indirect" | "copy") {
-            for bits in ["128", "256"] {
-                command.env("LP_NATIVE_VECTOR_WIDTH", bits);
-                let outcome = command.output()?;
-                let log = String::from_utf8_lossy(&outcome.stdout);
-                print!("{log}");
-                eprint!("{}", String::from_utf8_lossy(&outcome.stderr));
-                ensure!(
-                    outcome.status.success(),
-                    "{fixture} reference returned {}",
-                    outcome.status
-                );
-                match fixture {
-                    "feedback" => verify_feedback(&log, bits)?,
-                    "indirect" => verify_indirect(&log, bits)?,
-                    "copy" => verify_copy(&log, bits)?,
-                    _ => unreachable!(),
-                }
-            }
-        } else {
-            run(&mut command)?;
+        run_gles_reference(fixture, &app, &inputs, false)?;
+        if fixture == "uniforms" {
+            // Mesa's 3.1 compatibility override is process-wide.
+            run_gles_reference(fixture, &app, &inputs, true)?;
         }
     }
     Ok(())
+}
+
+fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) -> Result<()> {
+    let mut command = Command::new("timeout");
+    command
+        // The cold blend run compiles all sixteen logic operations
+        // across eight outputs at both single and four-sample counts.
+        .arg(
+            if matches!(fixture, "blend" | "advanced" | "tessellation" | "blocks") {
+                "240"
+            } else {
+                "60"
+            },
+        )
+        .arg(app)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .env_remove("G31_DIAGNOSTIC")
+        .env("GALLIUM_DRIVER", "llvmpipe")
+        .env("LIBGL_ALWAYS_SOFTWARE", "1")
+        .env("EGL_PLATFORM", "surfaceless")
+        .env(
+            "LP_NUM_THREADS",
+            if fixture == "uniforms" { "1" } else { "2" },
+        )
+        .env("MESA_SHADER_CACHE_DISABLE", "true")
+        .arg(if compat {
+            "--compat-reference"
+        } else {
+            "--reference"
+        });
+    if fixture == "compute" {
+        command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
+    }
+    if matches!(fixture, "feedback" | "indirect" | "copy" | "uniforms") {
+        for bits in ["128", "256"] {
+            command.env("LP_NATIVE_VECTOR_WIDTH", bits);
+            let outcome = command.output()?;
+            let log = String::from_utf8_lossy(&outcome.stdout);
+            print!("{log}");
+            eprint!("{}", String::from_utf8_lossy(&outcome.stderr));
+            ensure!(
+                outcome.status.success(),
+                "{fixture} reference returned {}",
+                outcome.status
+            );
+            match fixture {
+                "feedback" => verify_feedback(&log, bits)?,
+                "indirect" => verify_indirect(&log, bits)?,
+                "copy" => verify_copy(&log, bits)?,
+                "uniforms" => verify_uniforms(&log, bits, compat)?,
+                _ => unreachable!(),
+            }
+        }
+    } else {
+        run(&mut command)?;
+    }
+    Ok(())
+}
+
+fn renderer(provider: &str, profile: &str, bits: &str) -> Result<()> {
+    ensure!(
+        ["Mesa", "Mesa/X.org"]
+            .into_iter()
+            .any(|vendor| provider.starts_with(&format!(
+                "CPU reference {profile} vendor={vendor} renderer=llvmpipe ("
+            )))
+            && provider.ends_with(&format!(", {bits} bits)")),
+        "unexpected {profile} renderer {provider}"
+    );
+    Ok(())
+}
+
+fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
+    let mut lines = log.lines();
+    let profiles: &[&str] = if compat {
+        &["GL compat"]
+    } else {
+        &["GL core", "GLES"]
+    };
+    let namespace = if compat { "plain" } else { "qualified" };
+    for &profile in profiles {
+        renderer(lines.next().context("missing UBO renderer")?, profile, bits)?;
+        let expected = format!(
+            "uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768"
+        );
+        ensure!(
+            lines.next() == Some(expected.as_str()),
+            "incomplete {profile} UBO results"
+        );
+    }
+    let end = format!("uniform blocks verified profiles={}", profiles.len());
+    ensure!(
+        lines.next() == Some(end.as_str()) && lines.next().is_none(),
+        "missing or duplicate UBO results"
+    );
+    Ok(())
+}
+
+#[test]
+fn uniform_blocks_require_complete_reflection_and_pixels_for_each_profile() {
+    let log="CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+CPU reference GLES vendor=Mesa/X.org renderer=llvmpipe (LLVM, 128 bits)
+uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+uniform blocks verified profiles=2";
+    let legacy="CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=3 draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+uniform blocks verified profiles=1";
+    for (data, compat) in [(log, false), (legacy, true)] {
+        verify_uniforms(data, "128", compat).unwrap();
+        verify_uniforms(&data.replace("128 bits", "256 bits"), "256", compat).unwrap();
+        assert!(verify_uniforms(data, "256", compat).is_err());
+        assert!(verify_uniforms(data, "128", !compat).is_err());
+        assert!(verify_uniforms(&format!("{data}\n{data}"), "128", compat).is_err());
+        for field in data.split_whitespace().filter(|f| f.contains('=')) {
+            assert!(
+                verify_uniforms(&data.replacen(field, "", 1), "128", compat).is_err(),
+                "{field}"
+            );
+        }
+    }
 }
 
 fn verify_copy(log: &str, bits: &str) -> Result<()> {
     let mut lines = log.lines();
     for (profile, label, full, rejected) in [("GL core", "GL", 8, 11), ("GLES", "GLES", 6, 13)] {
         let provider = lines.next().context("missing texture copy renderer")?;
-        ensure!(
-            ["Mesa", "Mesa/X.org"].into_iter().any(|vendor| {
-                provider.starts_with(&format!(
-                    "CPU reference {profile} vendor={vendor} renderer=llvmpipe ("
-                ))
-            }) && provider.ends_with(&format!(", {bits} bits)")),
-            "unexpected texture copy renderer {provider}"
-        );
+        renderer(provider, profile, bits)?;
         // GLES rejects the two linear-to-sRGB image definitions. The
         // subimage updates to preallocated storage still succeed.
         let expected = format!(
@@ -507,15 +583,7 @@ copy texture verified profiles=2";
 fn verify_indirect(log: &str, bits: &str) -> Result<()> {
     let mut lines = log.lines();
     let provider = lines.next().context("missing indirect renderer")?;
-    ensure!(
-        ["Mesa", "Mesa/X.org"]
-            .into_iter()
-            .any(|name| provider.starts_with(&format!(
-                "CPU reference GLES vendor={name} renderer=llvmpipe ("
-            )))
-            && provider.ends_with(&format!(", {bits} bits)")),
-        "unexpected GLES indirect renderer {provider}"
-    );
+    renderer(provider, "GLES", bits)?;
     for width in [1, 2, 4] {
         let offset = 2 * width;
         let expected = format!(

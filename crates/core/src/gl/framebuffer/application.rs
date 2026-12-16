@@ -103,6 +103,8 @@ mod feedback;
 mod indirect_draw;
 #[path = "application/mrt.rs"]
 mod mrt;
+#[path = "application/uniforms.rs"]
+mod uniforms;
 
 fn api() -> &'static g31_abi::GlApi {
     // SAFETY: the resident dispatch table has static storage.
