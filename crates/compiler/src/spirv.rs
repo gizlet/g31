@@ -7,6 +7,7 @@ use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, compile_indexed
 use std::fmt;
 mod annotations;
 mod layout;
+mod scalar;
 pub(crate) mod structured;
 use annotations::Offsets;
 use layout::Layout as BlockLayout;
@@ -122,7 +123,6 @@ enum Kind<'a> {
     FunctionType,
     Function,
     Label,
-    SignedIndex,
     Scalar(Type),
     Vector(u32, u32),
     Array(u32, u32, BlockLayout),
@@ -134,7 +134,7 @@ enum Kind<'a> {
     Constant {
         ty: u32,
         word: u32,
-        node: Option<usize>,
+        node: usize,
         spec: bool,
     },
     VectorConstant([u32; 3]),
@@ -233,16 +233,16 @@ fn define<'a>(ids: &mut [Id<'a>], n: u32, kind: Kind<'a>) -> Option<()> {
     Some(())
 }
 
-fn node(ids: &[Id<'_>], n: u32, ty: u32) -> Option<usize> {
+fn value(ids: &[Id<'_>], n: u32) -> Option<(u32, usize)> {
     match id(ids, n)? {
-        Kind::Value { ty: t, node }
-        | Kind::Constant {
-            ty: t,
-            node: Some(node),
-            ..
-        } if t == ty => Some(node),
+        Kind::Value { ty, node } | Kind::Constant { ty, node, .. } => Some((ty, node)),
         _ => None,
     }
+}
+
+fn node(ids: &[Id<'_>], n: u32, ty: u32) -> Option<usize> {
+    let (actual, node) = value(ids, n)?;
+    (ty == actual).then_some(node)
 }
 
 pub(crate) fn string_prefix<'a>(words: &'a [u32], name: &str) -> Option<&'a [u32]> {
@@ -326,7 +326,7 @@ impl GroupSize {
                     };
                     // SPIR-V consumes the scalar as unsigned, independent
                     // of the signedness of its OpTypeInt declaration.
-                    if !matches!(id(ids, ty)?, Kind::Scalar(Type::U32) | Kind::SignedIndex) {
+                    if !matches!(id(ids, ty)?, Kind::Scalar(Type::U32 | Type::I32)) {
                         return None;
                     }
                     *dst = word;
@@ -483,22 +483,8 @@ impl<'a> Parser<'a> {
                 let node = node(&self.ids, *source, *ty)?;
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
             }
-            (Body, 128..=133, [ty, n, x, y]) => {
-                let i = node(&self.ids, *x, *ty)?;
-                let j = node(&self.ids, *y, *ty)?;
-                let e = match op {
-                    128 => Expr::IAdd(i, j),
-                    129 => Expr::FAdd(i, j),
-                    130 => Expr::ISub(i, j),
-                    131 => Expr::FSub(i, j),
-                    132 => Expr::IMul(i, j),
-                    133 => Expr::FMul(i, j),
-                    _ => return None,
-                };
-                if id(&self.ids, *ty)? != Scalar(e.ty()) {
-                    return None;
-                }
-                let node = self.push(e)?;
+            (Body, 124 | 126 | 128..=133, [ty, n, operands @ ..]) => {
+                let node = self.scalar(op, *ty, operands)?;
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
             }
             (Body, 12, [ty, n, ext, 50, x, y, z]) => {
@@ -537,23 +523,23 @@ impl<'a> Parser<'a> {
         else {
             return None;
         };
-        matches!(
-            id(&self.ids, ty)?,
-            Kind::SignedIndex | Kind::Scalar(Type::U32)
-        )
-        .then_some(word as usize)
+        matches!(id(&self.ids, ty)?, Kind::Scalar(Type::U32 | Type::I32)).then_some(word as usize)
     }
 
     fn global_x(&self, index: u32) -> Option<()> {
-        let Kind::Value { ty, node } = id(&self.ids, index)? else {
+        let Kind::Value { ty, mut node } = id(&self.ids, index)? else {
             return None;
         };
-        // The submitter bounds exactly groups_x * local_size_x words.
-        // Arithmetic on the index, even an apparent identity, is outside
-        // that proof. A typed OpCopyObject retains the original SSA node.
-        (id(&self.ids, ty)? == Kind::Scalar(Type::U32)
-            && self.nodes.get(node) == Some(&Expr::GlobalInvocationX))
-        .then_some(())
+        // The admitted X range (65535 * 64 lanes) fits both types.
+        // Copies and 32-bit integer bitcasts preserve the exact index.
+        // Reject arithmetic before folding, including x + 0.
+        if !matches!(id(&self.ids, ty)?, Kind::Scalar(Type::I32 | Type::U32)) {
+            return None;
+        }
+        while let Expr::ToSigned(i) | Expr::ToUnsigned(i) = *self.nodes.get(node)? {
+            node = i;
+        }
+        (self.nodes[node] == Expr::GlobalInvocationX).then_some(())
     }
 
     fn uniform_access(
@@ -639,7 +625,7 @@ impl<'a> Parser<'a> {
         let (n, kind) = match (op, args) {
             (19, [n]) => (*n, Void),
             (21, [n, 32, 0]) => (*n, Scalar(Type::U32)),
-            (21, [n, 32, 1]) => (*n, SignedIndex),
+            (21, [n, 32, 1]) => (*n, Scalar(Type::I32)),
             (22, [n, 32]) => (*n, Scalar(Type::F32)),
             (23, [n, t, width @ 2..=4]) if matches!(id(table, *t)?, Scalar(_)) => {
                 (*n, Vector(*t, *width))
@@ -692,11 +678,10 @@ impl<'a> Parser<'a> {
                 {
                     word = *value;
                 }
-                let value = match id(table, *ty)? {
-                    SignedIndex => None,
-                    Scalar(t) => Some(self.push(Expr::Literal(t, word))?),
-                    _ => return None,
+                let Scalar(t) = id(table, *ty)? else {
+                    return None;
                 };
+                let value = self.push(Expr::Literal(t, word))?;
                 (
                     *n,
                     Constant {
@@ -789,6 +774,12 @@ impl<'a> Parser<'a> {
             }
             _ => return None,
         };
+        // Logical modules cannot duplicate a scalar type declaration.
+        // There are only three supported scalar types, so this scan
+        // runs at most four times before a malformed module is rejected.
+        if matches!(kind, Scalar(_)) && self.ids.iter().any(|slot| slot.kind == kind) {
+            return None;
+        }
         define(&mut self.ids, n, kind)
     }
 }

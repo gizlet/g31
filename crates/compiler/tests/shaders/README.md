@@ -423,6 +423,27 @@ spirv-val --target-env vulkan1.2 subgroup-barrier.spv
 spirv-val --target-env vulkan1.2 subgroup-vmm.spv
 ```
 
+## Signed scalar compute
+
+[signed-vk.comp](signed-vk.comp) reads signed push and uniform words,
+specializes a signed factor at ID 3 and stores into one runtime array at
+the exact global X. The unsuffixed module is SPIR-V 1.3. The other
+suffixes identify SPIR-V versions. Keep local variables in the 1.0 and
+1.6 inputs to exercise both storage classes and both entry interface rules.
+
+From this directory with glslang 16.7.0 and SPIRV-Tools 1.4.363.0
+
+```console
+glslang -V -g0 --target-env vulkan1.0 -o signed-vk-1.0.spv signed-vk.comp
+glslang -V -g0 -Os --target-env vulkan1.1 -o signed-vk.spv signed-vk.comp
+glslang -V -g0 -Os --target-env vulkan1.2 -o signed-vk-1.5.spv signed-vk.comp
+glslang -V -g0 --target-env vulkan1.3 -o signed-vk-1.6.spv signed-vk.comp
+spirv-val --target-env vulkan1.0 signed-vk-1.0.spv
+spirv-val --target-env vulkan1.1 signed-vk.spv
+spirv-val --target-env vulkan1.2 signed-vk-1.5.spv
+spirv-val --target-env vulkan1.3 signed-vk-1.6.spv
+```
+
 ## Subgroup ballot and broadcast
 
 The [ballot fixture matrix](ballot/README.md) documents the source operand,

@@ -8,6 +8,8 @@ mod compute;
 mod image_dispatch;
 #[path = "scalar/indirect.rs"]
 mod indirect;
+#[path = "scalar/spirv_i32.rs"]
+mod spirv_i32;
 #[path = "scalar/uniform.rs"]
 mod uniform;
 

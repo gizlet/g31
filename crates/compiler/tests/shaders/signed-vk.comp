@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 7) in;
+layout(constant_id = 3) const int factor = -7;
+layout(push_constant) uniform Push {
+    int bias;
+} pc;
+layout(std140, set = 0, binding = 3) uniform Params {
+    layout(offset = 16) int offset;
+} cfg;
+layout(std430, set = 0, binding = 0) writeonly buffer Output {
+    int value[];
+} dst;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    dst.value[x] = (int(x) - pc.bias) * factor + cfg.offset;
+}
