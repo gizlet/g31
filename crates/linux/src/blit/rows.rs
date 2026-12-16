@@ -1,7 +1,11 @@
-//! A rectangular RGBA8 transfer is one checked JS1 chain, even with
+//! A rectangular four-byte texel transfer is one checked JS1 chain, even with
 //! padding on both sides. Nothing reads or rewrites destination guards.
 use super::*;
-use crate::{ColorAttachment, ImageStoreSource, ResolveRegion, Stage, submit::ImageUse};
+#[cfg(test)]
+mod clamp;
+use crate::{
+    ColorAttachment, ImageStoreSource, ResolveRegion, Stage, WordConversion, submit::ImageUse,
+};
 
 struct Runs(Vec<Plan>);
 impl Runs {
@@ -49,6 +53,28 @@ impl Runs {
     }
     fn count(&self) -> usize {
         self.0.iter().map(|p| p.work.chunks().count()).sum()
+    }
+    fn clamped(mut self, conversion: WordConversion) -> io::Result<Self> {
+        for plan in &mut self.0 {
+            plan.work = plan.work.clamped(conversion).map_err(io::Error::other)?;
+        }
+        Ok(self)
+    }
+    fn graph(
+        &self,
+        job: Mapping,
+        code: Mapping,
+        image: &[[u8; COMPUTE_BYTES]],
+        binary: &[u8],
+    ) -> io::Result<(AddressSpace, Chain)> {
+        let first = self
+            .0
+            .first()
+            .ok_or(invalid("missing image transfer run"))?;
+        if binary != first.work.code() {
+            return Err(invalid("wrong image transfer program"));
+        }
+        Plan::chain(&self.0, job, code, image)
     }
     fn encode(&self, job: Mapping, code: Mapping) -> io::Result<Vec<[u8; COMPUTE_BYTES]>> {
         let n = self.count();
@@ -121,8 +147,10 @@ impl<'a> Rows<'a> {
         let job = device.allocate(bytes, MemoryKind::Data)?;
         let code = device.allocate(CODE_BYTES as u32, MemoryKind::Code)?;
         let image = runs.encode(job.mapping(), code.mapping())?;
-        let (space, chain) = Plan::chain(&runs.0, job.mapping(), code.mapping(), &image)?;
-        code.write(0, &runs.0[0].work.code())?;
+        let binary = runs.0[0].work.code();
+        let (space, chain) = runs.graph(job.mapping(), code.mapping(), &image, &binary)?;
+        space.check(&chain).map_err(io::Error::other)?;
+        code.write(0, &binary)?;
         job.write(0, image.as_flattened())?;
         Ok(Self {
             job,
@@ -161,9 +189,37 @@ impl Device {
         dst: ImageStoreSource<'_>,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        src.validate(self)?;
-        dst.validate(self)?;
-        if src.size != dst.size || src.buffer.shares_image(dst.buffer) {
+        self.transfer_image_words(src, dst, None, deps)
+    }
+
+    /// A fixed signed/unsigned conversion on JS1, with the same exact
+    /// row windows and leases as a raw integer image copy.
+    pub fn copy_image_words_clamped(
+        &self,
+        src: ImageStoreSource<'_>,
+        dst: ImageStoreSource<'_>,
+        conversion: WordConversion,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        self.transfer_image_words(src, dst, Some(conversion), deps)
+    }
+
+    fn transfer_image_words(
+        &self,
+        src: ImageStoreSource<'_>,
+        dst: ImageStoreSource<'_>,
+        conversion: Option<WordConversion>,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        // The compute image grid is limited to 4096 per axis. Raw copies
+        // instead use Runs::new's 16384 limit and validate each individual
+        // row against its live mapping, including the last active byte.
+        if [src.buffer, dst.buffer]
+            .iter()
+            .any(|b| b.file_id() != self.id() || !b.transfer_data())
+            || src.size != dst.size
+            || src.buffer.shares_image(dst.buffer)
+        {
             return Err(invalid("expected distinct equal-size image planes"));
         }
         let runs = Runs::new(
@@ -171,6 +227,10 @@ impl Device {
             (dst.buffer.mapping(), dst.offset, dst.stride),
             src.size,
         )?;
+        let runs = match conversion {
+            Some(op) => runs.clamped(op)?,
+            None => runs,
+        };
         let rows = Rows::build(self, src.buffer, dst.buffer, runs)?;
         let checked = rows.space.check(&rows.chain).map_err(io::Error::other)?;
         self.submit_transfer(
@@ -332,5 +392,70 @@ mod words {
                 check_dispatch(job, 4, if n == 1 { 72 } else { 24 }).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn raw_integer_rows_keep_every_bit_and_never_touch_padding() {
+        let d = fixture();
+        let bo = |i| Buffer::retirement_fixture_at(&d, i).mapping();
+        let (src, dst, job, code) = (bo(1), bo(2), bo(3), bo(4));
+        let (from, to) = (192, 396);
+        let runs = Runs::new((src, from, 64), (dst, to, 128), [5, 3]).unwrap();
+        let jobs = runs.encode(job, code).unwrap();
+        let (space, chain) = Plan::chain(&runs.0, job, code, &jobs).unwrap();
+        assert_eq!(space.check(&chain).unwrap().handles(), [1, 2, 3, 4]);
+        let values = [
+            0x8000_0000u32,
+            0x7fff_ffff,
+            0x7fc1_2345,
+            0xff00_0081,
+            0x0100_0001,
+        ];
+        let mut input = [0x79; 768];
+        let mut output = [0xa5; 768];
+        let mut want = output;
+        for row in 0..3 {
+            for (x, &v) in values.iter().enumerate() {
+                let a = from as usize + row * 64 + 4 * x;
+                let b = to as usize + row * 128 + 4 * x;
+                let raw = (v ^ row as u32).to_le_bytes();
+                input[a..a + 4].copy_from_slice(&raw);
+                want[b..b + 4].copy_from_slice(&raw);
+            }
+        }
+        for g in jobs {
+            let ptr = |at| u64::from_le_bytes(g[at..at + 8].try_into().unwrap());
+            let packed = u32::from_le_bytes(g[32..36].try_into().unwrap());
+            let shift = (u32::from_le_bytes(g[36..40].try_into().unwrap()) >> 10) & 63;
+            let n = ((packed & ((1 << shift) - 1)) + 1) * ((packed >> shift) + 1);
+            assert_eq!(ptr(336), 4);
+            for i in 0..n as usize {
+                let a = (ptr(328) - src.gpu_va) as usize + 4 * i;
+                let b = (ptr(320) - dst.gpu_va) as usize + 4 * i;
+                output[b..b + 4].copy_from_slice(&input[a..a + 4]);
+            }
+        }
+        assert_eq!(output, want);
+    }
+
+    #[test]
+    fn raw_copy_limit_is_independent_of_compute_image_extents() {
+        let d = fixture();
+        let m = |h| Buffer::retirement_fixture_at(&d, h).mapping();
+        let large = |h| Mapping {
+            size: 65536,
+            ..m(h)
+        };
+        let (src, dst) = (large(1), large(17));
+        for size in [[16384, 1], [1, 16384]] {
+            let stride = 4 * size[0];
+            let runs = Runs::new((src, 0, stride), (dst, 0, stride), size).unwrap();
+            let jobs = runs.encode(m(33), m(34)).unwrap();
+            let (space, chain) = Plan::chain(&runs.0, m(33), m(34), &jobs).unwrap();
+            space.check(&chain).unwrap();
+            let short = Mapping { size: 65535, ..src };
+            assert!(Runs::new((short, 0, stride), (dst, 0, stride), size).is_err());
+        }
+        assert!(Runs::new((src, 0, 65540), (dst, 0, 65540), [16385, 1]).is_err());
     }
 }

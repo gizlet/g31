@@ -143,6 +143,7 @@ impl Plan {
             if plan.dst.0 != first.dst.0
                 || plan.src.map(|s| s.0) != first.src.map(|s| s.0)
                 || plan.work.element_bytes() != first.work.element_bytes()
+                || plan.work.conversion() != first.work.conversion()
             {
                 return Err(invalid("mixed transfer chain resources"));
             }
