@@ -56,6 +56,7 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     })
 }
 struct Bytes {
+    texels: super::texture::TexelCache,
     mapping: Option<buffer::Mapping>,
     writes: VecDeque<Arc<storage::Write>>,
     gpu_budget: Arc<AtomicUsize>,
@@ -93,6 +94,26 @@ impl Drop for Bytes {
     }
 }
 type Store = Arc<Mutex<Bytes>>;
+
+/// A buffer texture retains an object, never a borrowed client pointer or a
+/// lookup by reusable name. Keep the byte store private to vertex code.
+#[derive(Clone)]
+pub(super) struct TextureStore(Store);
+impl TextureStore {
+    pub(super) fn info(&self) -> (u32, usize) {
+        let store = lock(&self.0);
+        (store.name, store.data.len())
+    }
+}
+impl Names {
+    pub(super) fn texture_store(&self, name: u32) -> Result<TextureStore> {
+        self.buffers
+            .get(&name)
+            .and_then(Clone::clone)
+            .map(TextureStore)
+            .ok_or(INVALID_OPERATION)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Names {
@@ -164,6 +185,7 @@ impl Names {
         Ok(Some(
             slot.get_or_insert_with(|| {
                 Arc::new(Mutex::new(Bytes {
+                    texels: Default::default(),
                     mapping: None,
                     writes: VecDeque::new(),
                     gpu_budget: self.gpu_budget.clone(),
@@ -192,6 +214,7 @@ pub(super) struct Inputs {
     copy_write: Option<Store>,
     pixel_pack: Option<Store>,
     pixel_unpack: Option<Store>,
+    texture_buffer: Option<Store>,
     clear: Option<u32>,
     load_dirty: bool,
     reset_zs: bool,
@@ -259,6 +282,7 @@ impl Inputs {
             0x8f37 => Ok(&mut self.copy_write),
             0x88eb => Ok(&mut self.pixel_pack),
             0x88ec => Ok(&mut self.pixel_unpack),
+            0x8c2a => Ok(&mut self.texture_buffer),
             storage::uniform::TARGET => Ok(&mut self.uniform.generic),
             storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
             storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
@@ -277,6 +301,7 @@ impl Inputs {
         forget(&mut self.copy_write);
         forget(&mut self.pixel_pack);
         forget(&mut self.pixel_unpack);
+        forget(&mut self.texture_buffer);
         self.storage.forget(store);
         self.uniform.forget(store);
         self.feedback.forget(store);
@@ -321,6 +346,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x8f37 => Ok(number(&c.inputs.copy_write)),
         0x88ed => Ok(number(&c.inputs.pixel_pack)),
         0x88ef => Ok(number(&c.inputs.pixel_unpack)),
+        0x8c2a => Ok(number(&c.inputs.texture_buffer)),
         0x8a28 | 0x8a2f | 0x8a30 | 0x8a34 => storage::uniform::integer(c, name),
         _ if c.client == Client::Es => storage::integer(c, name),
         _ if c.compatibility => vao::conventional::integer(c, name),

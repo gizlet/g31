@@ -61,7 +61,7 @@ enum Op {
     EnableTexture(bool),
     Discard(bool),
     Query(u32, Option<u32>),
-    BindTexture(u32),
+    BindTexture(u32, u32),
     ReadBuffer(u32),
     DrawBuffer(u32),
     DrawBuffers(Arc<[u32]>),
@@ -560,7 +560,7 @@ impl Execution {
             }
             Op::ActiveTexture(unit) => texture::select(c, *unit),
             Op::TextureParameter(target, p, v) => texture::parameter(c, *target, *p, *v),
-            Op::BindTexture(name) => texture::bind_name(c, *name),
+            Op::BindTexture(target, name) => texture::bind_name(c, *target, *name),
             Op::ReadBuffer(mode) => c.apply_read_buffer(*mode),
             Op::DrawBuffer(mode) => c.apply_draw_buffers(&[*mode], false),
             Op::DrawBuffers(modes) => c.apply_draw_buffers(modes, true),
@@ -742,8 +742,8 @@ pub(super) fn query(c: &mut Binding, target: u32, id: Option<u32>) -> Result<()>
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
     issue(c, Op::EnableTexture(enabled), super::legacy_draw::submit)
 }
-pub(super) fn bind_texture(c: &mut Binding, name: u32) -> Result<()> {
-    issue(c, Op::BindTexture(name), super::legacy_draw::submit)
+pub(super) fn bind_texture(c: &mut Binding, target: u32, name: u32) -> Result<()> {
+    issue(c, Op::BindTexture(target, name), super::legacy_draw::submit)
 }
 
 pub(super) fn active_texture(c: &mut Binding, unit: u32) -> Result<()> {

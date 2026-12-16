@@ -245,6 +245,24 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+
+        let store = |value: i32| {
+            // SAFETY: each supported pname writes exactly one scalar.
+            unsafe {
+                if FLOAT_OUT {
+                    out.cast::<f32>().write_unaligned(value as f32);
+                } else {
+                    out.cast::<i32>().write_unaligned(value);
+                }
+            }
+            Ok(())
+        };
+        if target == buffer::TARGET {
+            if out.is_null() {
+                return Err(INVALID_VALUE);
+            }
+            return store(buffer::level(c, level, p)?);
+        }
         let tex = lock(c.textures.active(target)?);
         if !(0..=14).contains(&level) || out.is_null() {
             return Err(INVALID_VALUE);
@@ -277,15 +295,7 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
             0x884a | 0x88f1 | 0x8c16 => 0,
             _ => return Err(INVALID_ENUM),
         };
-        // SAFETY: each supported pname writes exactly one scalar.
-        unsafe {
-            if FLOAT_OUT {
-                out.cast::<f32>().write_unaligned(value as f32);
-            } else {
-                out.cast::<i32>().write_unaligned(value);
-            }
-        }
-        Ok(())
+        store(value)
     })
 }
 

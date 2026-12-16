@@ -582,3 +582,6 @@ fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
         });
     }
 }
+
+#[path = "uniforms/texels.rs"]
+mod texels;

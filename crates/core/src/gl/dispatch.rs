@@ -797,9 +797,16 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
             c.raster.samples.integer(c.client, name)?
         }
         0x0d02..=0x0d05 | 0x8b9a | 0x8b9b => super::pack::get(c, name)?,
-        0x0cf2..=0x0cf5 | 0x0d33 | 0x8b4d | 0x84e0 | 0x8069 | 0x8919 | 0x84fd => {
-            super::texture::integer(c, name)?
-        }
+        0x0cf2..=0x0cf5
+        | 0x0d33
+        | 0x8b4d
+        | 0x84e0
+        | 0x8069
+        | 0x8919
+        | 0x84fd
+        | 0x8c2b
+        | 0x8c2c
+        | 0x919f => super::texture::integer(c, name)?,
         // Only vertex and fragment programs accept uniform blocks here.
         0x8a2b | 0x8a2d => super::objects::blocks::PER_STAGE as i32,
         0x8a2e => (2 * super::objects::blocks::PER_STAGE) as i32,

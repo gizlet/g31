@@ -527,7 +527,7 @@ impl Objects {
     pub(super) fn validate(&mut self, name: u32) -> Result<()> {
         self.program(name)?;
         let p = self.programs.get_mut(&name).unwrap();
-        // The current executable subset has at most one 2D sampler. No
+        // The current executable subset has at most one active sampler. No
         // distinct sampler types can alias, but the selected unit must exist.
         p.validated = false;
         p.log.clear();
@@ -1041,7 +1041,13 @@ impl Binding {
             .program
             .sampler()
             .filter(|_| !discard)
-            .map(|_| self.textures.capture(sampler))
+            .map(|_| {
+                if program.buffer_sampler() {
+                    super::texture::capture_texels(self, sampler)
+                } else {
+                    self.textures.capture(sampler)
+                }
+            })
             .transpose()?;
         Ok(Recorded {
             program,

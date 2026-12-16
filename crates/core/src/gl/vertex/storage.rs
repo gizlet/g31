@@ -5,6 +5,7 @@ use super::*;
 mod draw;
 mod geometry;
 mod indirect;
+mod texels;
 pub(super) mod uniform;
 #[cfg(test)]
 pub(super) use draw::inspect_draw;

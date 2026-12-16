@@ -2,6 +2,8 @@
 //! selected image and sampler together. A subsequent upload may mutate a
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
+mod buffer;
+pub(super) use buffer::{TexelCache, capture_texels};
 pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
     blocks::formats(client)
@@ -155,6 +157,7 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
 }
 #[derive(Clone)]
 pub(super) struct Sample {
+    texels: Option<g31_linux::TexelFormat>,
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
     sampler: Sampler,
@@ -213,6 +216,22 @@ impl Sample {
             self.sampler,
             self.params,
             || {
+                if let Some(texels) = self.texels {
+                    let Source::Owned(pixels) = &self.level.source else {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    };
+                    let src = &pixels.bytes;
+                    let charge = g31_linux::TextureCharge::reserve(
+                        &pixels.budget,
+                        MAX_STORAGE,
+                        src.len() as u32,
+                        page,
+                    )?;
+                    return Ok(blocks::gpu::View {
+                        image: device.upload_texels(src, texels, &charge)?,
+                        charge: Some(charge),
+                    });
+                }
                 if let Some(format) = format {
                     return blocks::gpu::upload(levels, format, page, |src, charge| {
                         device
@@ -365,6 +384,8 @@ impl<T: Clone> Cache<T> {
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
+    // The outer option fixes the target. Detaching only resets the view.
+    buffer: Option<buffer::State>,
     plane_budget: Option<Arc<AtomicUsize>>,
     params: Params,
     level: Option<Arc<Level>>,
@@ -517,6 +538,7 @@ impl Texture {
             params.border[3] = 1.;
         }
         Ok(Some(Sample {
+            texels: None,
             level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
             chain,
             sampler: sampling.sampler(mip),
@@ -532,11 +554,12 @@ pub(super) fn attachment_level(slot: &Slot, level: i32, client: Client) -> Resul
     if !(0..=14).contains(&level) {
         return Err(INVALID_VALUE);
     }
-    if client == Client::Es {
-        let texture = lock(slot);
-        if texture.immutable && level as usize >= texture.immutable_levels() {
-            return Err(INVALID_VALUE);
-        }
+    let texture = lock(slot);
+    if texture.buffer.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    if client == Client::Es && texture.immutable && level as usize >= texture.immutable_levels() {
+        return Err(INVALID_VALUE);
     }
     Ok(())
 }
@@ -667,7 +690,7 @@ impl Names {
         }
         Ok(first)
     }
-    fn acquire(&mut self, key: u32, implicit: bool) -> Result<Slot> {
+    fn acquire(&mut self, key: u32, implicit: bool, is_buffer: bool) -> Result<Slot> {
         if !self.names.contains_key(&key) && implicit {
             if self.names.len() >= 65536 {
                 return Err(OUT_OF_MEMORY);
@@ -676,14 +699,16 @@ impl Names {
             self.names.insert(key, None);
         }
         let slot = self.names.get_mut(&key).ok_or(INVALID_OPERATION)?;
-        Ok(slot
+        let tex = slot
             .get_or_insert_with(|| {
                 Arc::new(Mutex::new(Texture {
                     name: key,
+                    buffer: is_buffer.then(buffer::State::default),
                     ..Default::default()
                 }))
             })
-            .clone())
+            .clone();
+        Ok(tex)
     }
 }
 #[derive(Clone, Copy)]
@@ -811,6 +836,8 @@ pub(super) struct Units {
     black: std::sync::OnceLock<Arc<Level>>,
     default_texture: Slot,
     textures: [Option<Slot>; UNITS],
+    buffers: [Option<Slot>; UNITS],
+    default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
 }
 impl Units {
@@ -847,6 +874,7 @@ impl Units {
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
         Ok(Sample {
+            texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
             chain: None,
             sampler: Sampler::NEAREST,
@@ -887,6 +915,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
                 c.frames.forget_texture(&tex);
+                for slot in &mut c.textures.buffers {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                    }
+                }
                 for (unit, slot) in c.textures.textures.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -915,21 +948,34 @@ extern "C" fn is_texture(id: u32) -> u8 {
 }
 extern "C" fn bind(target: u32, id: u32) {
     current(|c| {
-        if target != TARGET {
+        if !matches!(target, TARGET | buffer::TARGET) {
             return Err(INVALID_ENUM);
         }
         if c.compatibility {
-            return super::legacy::bind_texture(c, id);
+            return super::legacy::bind_texture(c, target, id);
         }
-        bind_name(c, id)
+        bind_name(c, target, id)
     })
 }
-pub(super) fn bind_name(c: &mut Binding, id: u32) -> Result<()> {
+pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
     let tex = if id == 0 {
         None
     } else {
-        Some(lock(&c.objects).textures.acquire(id, c.compatibility)?)
+        let is_buffer = target == buffer::TARGET;
+        let tex = lock(&c.objects).textures.acquire(
+            id,
+            c.compatibility || c.client == Client::Es,
+            is_buffer,
+        )?;
+        if lock(&tex).buffer.is_some() != is_buffer {
+            return Err(INVALID_OPERATION);
+        }
+        Some(tex)
     };
+    if target == buffer::TARGET {
+        c.textures.buffers[c.textures.active] = tex;
+        return Ok(());
+    }
     c.textures.textures[c.textures.active] = tex;
     c.textures.ids[c.textures.active] = id;
     if c.compatibility {
@@ -997,6 +1043,11 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x8b4d => UNITS as i32,
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
+        0x8c2c => units.buffers[active]
+            .as_ref()
+            .map_or(0, |v| lock(v).name as i32),
+        0x8c2b => buffer::TEXELS as i32,
+        0x919f if c.client == Client::Es => buffer::ALIGNMENT as i32,
         0x8919 if !c.compatibility => units.samplers[active].as_ref().map_or(0, |s| s.name as i32),
         0x84fd => g31_linux::MAX_LOD_BIAS as i32,
         _ => return Err(INVALID_ENUM),
@@ -1193,6 +1244,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glIsTexture" => is_texture as _,
         b"glActiveTexture" | b"glActiveTextureARB" => active as _,
         b"glBindTexture" => bind as _,
+        b"glTexBuffer" => buffer::attach as _,
+        b"glTexBufferRange" => buffer::range as _,
         b"glPixelStorei" => pixel_store as _,
         b"glGetTexImage" => readback::get_image as _,
         b"glCompressedTexImage2D" | b"glCompressedTexImage2DARB" => blocks::image as _,
