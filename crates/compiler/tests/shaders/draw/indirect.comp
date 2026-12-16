@@ -1,0 +1,40 @@
+#version 450
+// One invocation generates the command records from a phase word. Both
+// the argument buffer and count word are consumed by the graphics queue.
+layout(local_size_x=1) in;
+layout(set=0,binding=0,std430) buffer Commands { uint words[]; } b;
+layout(push_constant) uniform Config { uint kind; uint counted; } config;
+const uint arrays[7]=uint[](0,11,25,37,49,61,73);
+const uint elements[7]=uint[](3,14,25,37,51,67,83);
+const int base[7]=int[](-15,11,5,-5,0,-32768,23);
+
+void emit_draw(uint word, uint tile, uint n, uint instances, uint firstInstance) {
+    b.words[word]=n;
+    b.words[word+1]=instances;
+    if (config.kind==0u) {
+        b.words[word+2]=arrays[tile];
+        b.words[word+3]=firstInstance;
+    } else {
+        b.words[word+2]=elements[tile];
+        int offset=(config.kind==2u && tile==5u) ? -98304 : base[tile];
+        b.words[word+3]=uint(offset);
+        b.words[word+4]=firstInstance;
+    }
+}
+
+void main() {
+    bool phase=b.words[0]!=0u;
+    b.words[2]=phase?2u:0u;
+    emit_draw(4,phase?1:0,6,1,phase?41:17);
+    emit_draw(11,phase?0:1,phase?6:0,1,153);
+    emit_draw(18,2,6,phase?3:0,13);
+    emit_draw(25,4,6,1,phase?198u:0xfffffed7u);
+    emit_draw(32,6,3072,1,phase?147u:0x01000003u);
+    emit_draw(44,5,phase?0:6,1,77);
+    // Fixed-count control and GPU count must produce the same picture.
+    uint n=phase || config.counted!=0u ? 6u : 0u;
+    emit_draw(52,3,n,1,65);
+    emit_draw(59,5,n,1,13);
+    // Always a valid visible draw, but the API drawCount is zero.
+    emit_draw(68,3,6,1,201);
+}

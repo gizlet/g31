@@ -3,6 +3,10 @@
 //! same geometry and expose the logical draw's system values.
 use super::*;
 
+mod indirect;
+mod replay;
+use replay::Replay;
+
 const TEST: &str = "device::tests::draw::direct::indexed::software_indexed_draw_reference";
 const LAST: usize = 83;
 const COUNT: usize = 3072;
@@ -292,80 +296,25 @@ fn exercise(d: &ash::Device, coherent: u32, readback: Option<u32>, case: Case) {
     );
     let src = copy.then(|| Storage::new(d, coherent, 28, len, vk::BufferUsageFlags::TRANSFER_SRC));
     vbo.initialize(&vertices);
-    // SAFETY: an isolated test device, coherent allocations and no
-    // mutation of any resource while its submission is pending.
+    let records = |mirror| if mirror { &b } else { &a };
+    let replay = Replay {
+        d,
+        coherent,
+        format,
+        dynamic,
+        bits,
+    };
+    // SAFETY: the common replay driver owns the command buffer and all
+    // render targets until the final submission and timeline wait.
     unsafe {
-        let image = Image::allocate(d, format, Mode::Attachment, false, coherent, true, None);
-        let pass = if dynamic {
-            vk::RenderPass::null()
-        } else {
-            render_pass(d, format)
-        };
-        let fb = if dynamic {
-            vk::Framebuffer::null()
-        } else {
-            d.create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(pass)
-                    .attachments(&[image.view])
-                    .width(16)
-                    .height(8)
-                    .layers(1),
-                None,
-            )
-            .unwrap()
-        };
-        let pool = d
-            .create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                None,
-            )
-            .unwrap();
-        let c = d
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1),
-            )
-            .unwrap()[0];
-        let queue = d.get_device_queue(0, 0);
-        let fence = d.create_fence(&Default::default(), None).unwrap();
-        let mut ty =
-            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let progress = d
-            .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
-            .unwrap();
-        let queries = (bits != 0).then(|| {
-            d.create_query_pool(
-                &vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(4),
-                None,
-            )
-            .unwrap()
-        });
-        let mut step = 0;
-        for (module, code) in MODULES.into_iter().enumerate() {
-            let (layout, pipeline) = build_modules(d, pass, format, None, code, FRAGMENT, |info| {
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[*info], None)
-                    .unwrap()[0]
-            });
-            // No index data is readable at record time. Populate it only
-            // after vkEndCommandBuffer. The same VBO survives all 24 submits.
+        let prepare = |c| {
             ibo.initialize(&[]);
             if let Some(source) = &src {
                 source.initialize(&[]);
             }
-            d.begin_command_buffer(c, &Default::default()).unwrap();
             record_indices(d, c, &ibo, src.as_ref(), wide);
-            if let Some(q) = queries {
-                d.cmd_reset_query_pool(c, q, 0, 4);
-                d.cmd_write_timestamp(c, vk::PipelineStageFlags::TOP_OF_PIPE, q, 0);
-            }
-            begin(d, c, &image, pass, fb);
-            d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            d.cmd_bind_vertex_buffers(c, 0, &[vbo.buffer], &[vbo.offset]);
+        };
+        let draws = |c, queries: Option<vk::QueryPool>| {
             for (id, draw) in calls(wide).into_iter().enumerate() {
                 d.cmd_draw_indexed(
                     c,
@@ -381,76 +330,28 @@ fn exercise(d: &ash::Device, coherent: u32, readback: Option<u32>, case: Case) {
                     d.cmd_write_timestamp2(c, Stage::ALL_GRAPHICS, q, if id == 2 { 1 } else { 2 });
                 }
             }
-            finish(d, c, &image, dynamic);
-            if let Some(q) = queries {
-                d.cmd_write_timestamp2(c, Stage::BOTTOM_OF_PIPE, q, 3);
+        };
+        let upload = |mirror| {
+            let records = records(mirror);
+            if let Some(source) = &src {
+                ibo.initialize(&[]);
+                source.initialize(records);
+            } else {
+                ibo.initialize(records);
             }
-            d.end_command_buffer(c).unwrap();
-            for (mirror, records) in [(false, &a), (true, &b), (false, &a)] {
-                if let Some(source) = &src {
-                    ibo.initialize(&[]);
-                    source.initialize(records);
-                } else {
-                    ibo.initialize(records);
-                }
-                step += 1;
-                let cmds = [vk::CommandBufferSubmitInfo::default().command_buffer(c)];
-                let signals = [vk::SemaphoreSubmitInfo::default()
-                    .semaphore(progress)
-                    .value(step)
-                    .stage_mask(Stage::ALL_COMMANDS)];
-                d.queue_submit2(
-                    queue,
-                    &[vk::SubmitInfo2::default()
-                        .command_buffer_infos(&cmds)
-                        .signal_semaphore_infos(&signals)],
-                    fence,
-                )
-                .unwrap();
-                d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
-                // Observe both synchronization primitives independently.
-                // Lavapipe can retire the fence before its host counter updates.
-                d.wait_semaphores(
-                    &vk::SemaphoreWaitInfo::default()
-                        .semaphores(&[progress])
-                        .values(&[step]),
-                    5_000_000_000,
-                )
-                .unwrap();
-                assert_eq!(d.get_semaphore_counter_value(progress).unwrap(), step);
-                d.reset_fences(&[fence]).unwrap();
-                if let Some(q) = queries {
-                    let mut values = [[0u64; 2]; 4];
-                    d.get_query_pool_results(
-                        q,
-                        0,
-                        &mut values,
-                        vk::QueryResultFlags::TYPE_64
-                            | vk::QueryResultFlags::WITH_AVAILABILITY
-                            | vk::QueryResultFlags::WAIT,
-                    )
-                    .unwrap();
-                    let mask = u64::MAX >> (64 - bits);
-                    for [tick, available] in values {
-                        assert_ne!(available, 0);
-                        assert_eq!(tick & !mask, 0);
-                    }
-                    for pair in values.windows(2) {
-                        assert!(pair[1][0].wrapping_sub(pair[0][0]) & mask <= mask / 2);
-                    }
-                }
-                vbo.verify(&vertices);
-                ibo.verify(records);
-                if let Some(source) = &src {
-                    source.verify(records);
-                }
-                if readback.is_none() {
-                    continue;
-                }
+        };
+        let inspect = |module, mirror, image: &Image| {
+            let records = records(mirror);
+            vbo.verify(&vertices);
+            ibo.verify(records);
+            if let Some(source) = &src {
+                source.verify(records);
+            }
+            if readback.is_some() {
                 let pixels = image.read(d);
                 if let Some(at) = mismatch(&pixels, mirror, bgra) {
                     panic!(
-                        "shader {module} dynamic={dynamic} u32={wide} copy={copy} bgra={bgra} mirror={mirror} pixel ({},{}) {:?} expected {:?}",
+                        "shader {module} dynamic={dynamic} u32={wide} copy={copy} bgra={bgra} mirror={mirror} pixel ({},{}) {:?}, expected {:?}",
                         at % 16,
                         at / 16,
                         pixels[at],
@@ -458,23 +359,8 @@ fn exercise(d: &ash::Device, coherent: u32, readback: Option<u32>, case: Case) {
                     );
                 }
             }
-            d.reset_command_buffer(c, vk::CommandBufferResetFlags::empty())
-                .unwrap();
-            d.destroy_pipeline(pipeline, None);
-            d.destroy_pipeline_layout(layout, None);
-        }
-        assert_eq!(step, 24);
-        d.destroy_fence(fence, None);
-        d.destroy_semaphore(progress, None);
-        d.destroy_command_pool(pool, None);
-        if let Some(q) = queries {
-            d.destroy_query_pool(q, None);
-        }
-        if !dynamic {
-            d.destroy_framebuffer(fb, None);
-            d.destroy_render_pass(pass, None);
-        }
-        image.destroy(d);
+        };
+        replay.run(&vbo, prepare, draws, upload, inspect);
     }
 }
 
