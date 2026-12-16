@@ -266,3 +266,54 @@ fn ballot_uses_only_initialized_payload_words() {
         }
     }
 }
+
+#[test]
+fn signed_i32_core_stages_unaligned_push_and_uniform_words_exactly() {
+    let code = words!("signed-vk");
+    // SAFETY: the static core API owns the compute table for the entire test.
+    let ops = unsafe { &*(root().compute)() };
+    for spec in [0x80000000u32, u32::MAX, 0x7f800001, 0x01000001] {
+        let mut pairs = [0x77; 10];
+        pairs[1..5].copy_from_slice(&3u32.to_ne_bytes());
+        pairs[5..9].copy_from_slice(&spec.to_ne_bytes());
+        // SAFETY: the packed specialization words have an intentionally
+        // unaligned but complete eight-byte window owned by this test.
+        unsafe {
+            let h = (ops.compile)(
+                code.as_ptr(),
+                code.len(),
+                c"main".as_ptr(),
+                pairs.as_ptr().add(1).cast(),
+                1,
+            );
+            assert!(!h.is_null());
+            pairs.fill(0);
+            let module = &*h.cast::<Module>();
+            assert_eq!(module.kernel.stats().output, g31_compiler::Type::I32);
+            assert_eq!(module.push_bytes, 4);
+            assert_eq!(module.uniforms.len(), 1);
+            let mut out = [0; 62];
+            for values in [[u32::MAX, 0x7f80_0001], [0x8000_0000, 0x0100_0001]] {
+                let Some((RobustProgram::Indexed(k, words), 7)) = staged(module, &values, &mut out)
+                else {
+                    panic!()
+                };
+                assert_eq!(words, values);
+                let job = k
+                    .job_1d(0x04000000, 0x05000000, 0x06000000, words, 1, 7)
+                    .unwrap();
+                assert_eq!(
+                    &job[328..340],
+                    [values[0], values[1], spec]
+                        .map(u32::to_le_bytes)
+                        .as_flattened()
+                );
+                let (base, n) =
+                    crate::compute::constants(module, values.map(u32::to_le_bytes).as_flattened())
+                        .unwrap();
+                assert_eq!(&base[..n], words);
+            }
+            (ops.destroy)(h);
+        }
+    }
+}

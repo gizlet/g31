@@ -474,3 +474,92 @@ fn a_shared_build_never_blocks_a_probe_or_an_independent_key() {
     );
     assert!(retry.lookup(key(SCALAR), false, || Ok(fake())).is_ok());
 }
+
+#[test]
+fn signed_i32_specializations_round_trip_without_losing_the_sign_or_low_bits() {
+    let code = words(include_bytes!(
+        "../../../../compiler/tests/shaders/signed-vk.spv"
+    ));
+    let bits = [
+        0u32,
+        1,
+        3,
+        (-7_i32) as u32,
+        0x0100_0000,
+        0x0100_0001,
+        0x8000_0000,
+        0xff00_0001,
+        0x7f80_0001,
+        u32::MAX,
+    ];
+    // SAFETY: the test owns the compiler inputs, cache handles and outputs.
+    unsafe {
+        let d = host(true);
+        let cache = open(&d, &[]);
+        let mut tokens = Vec::new();
+        for value in bits {
+            let mut table = [vk::SpecializationMapEntry::default()
+                .constant_id(3)
+                .offset(1)
+                .size(4)];
+            let mut bytes = [0xcc; 7];
+            bytes[1..5].copy_from_slice(&value.to_ne_bytes());
+            let input = vk::SpecializationInfo::default()
+                .map_entries(&table)
+                .data(&bytes);
+            let selected = pipeline::specializations::collect(&code, &input).unwrap();
+            assert_eq!(selected, [[3, value]]);
+            let k = Key::compute(&code, c"main", &selected).unwrap();
+            bytes.fill(0);
+            table.fill(vk::SpecializationMapEntry::default());
+            assert!(matches!(
+                hit(&d, cache, k.clone(), true),
+                Err(vk::Result::PIPELINE_COMPILE_REQUIRED)
+            ));
+            let (program, cached) = hit(&d, cache, k.clone(), false).unwrap();
+            assert!(!cached && matches!(program.profile, Profile::Standard));
+            assert!(tokens.iter().all(|old| !Arc::ptr_eq(old, &program)));
+            let (warm, cached) = hit(&d, cache, k, true).unwrap();
+            assert!(cached && Arc::ptr_eq(&warm, &program));
+            tokens.push(program);
+        }
+        drop(tokens);
+        let data = d.get_pipeline_cache_data(cache).unwrap();
+        d.destroy_pipeline_cache(cache, None);
+        d.destroy_device(None);
+        let restored = host(true);
+        let cache = open(&restored, &data);
+        for value in bits {
+            let k = Key::compute(&code, c"main", &[[3, value]]).unwrap();
+            let (program, cached) = hit(&restored, cache, k, true).unwrap();
+            assert!(cached && matches!(program.profile, Profile::Standard));
+            let ops = restored.handle().get().unwrap().uniform_ops.unwrap();
+            let mut inputs = g31_abi::Uniforms::default();
+            assert!((ops.uniforms)(program.raw, &mut inputs));
+            assert_eq!(inputs.count, 1);
+            assert_eq!(
+                inputs.words[0],
+                g31_abi::UniformWord {
+                    set: 0,
+                    binding: 3,
+                    offset: 16
+                }
+            );
+            let (mut set, mut binding, mut push) = (9, 9, 9);
+            assert!((ops.base.reflect)(
+                program.raw,
+                &mut set,
+                &mut binding,
+                &mut push
+            ));
+            assert_eq!((set, binding, push), (0, 0, 4));
+        }
+        let missing = Key::compute(&code, c"main", &[[3, 0x8000_0001]]).unwrap();
+        assert!(matches!(
+            hit(&restored, cache, missing, true),
+            Err(vk::Result::PIPELINE_COMPILE_REQUIRED)
+        ));
+        restored.destroy_pipeline_cache(cache, None);
+        restored.destroy_device(None);
+    }
+}

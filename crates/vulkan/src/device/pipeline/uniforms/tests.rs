@@ -434,3 +434,31 @@ fn limit_is_checked_against_shader_member_end_at_pipeline_creation() {
         c.api.destroy_pipeline(valid, None);
     }
 }
+
+#[test]
+fn signed_i32_inline_replay_uses_the_late_word_and_keeps_prior_snapshots() {
+    let mut c = Case::with_robust(true);
+    // SAFETY: create and destroy the temporary reference pipeline on its device.
+    unsafe {
+        let code = words(include_bytes!(
+            "../../../../../compiler/tests/shaders/signed-vk.spv"
+        ));
+        let old = c.pipeline;
+        c.pipeline = build(&c.api, c.layout, &code).unwrap();
+        c.api.destroy_pipeline(old, None);
+    }
+    c.bind(0, 0, Ty::STORAGE_BUFFER, 16, 35);
+    c.inline(16, 0x7f80_0001);
+    c.record().unwrap();
+    let old = c.inspect().unwrap();
+    c.inline(16, 0x8000_0000);
+    let new = c.inspect().unwrap();
+    for (v, expected) in [(&old[0], 0x7f80_0001u32), (&new[0], 0x8000_0000)] {
+        assert_eq!(v.groups_x, 3);
+        assert_eq!(v.kernel.local_x, 7);
+        assert_eq!(v.output.range, 35);
+        assert_eq!(v.output.offset, BASE + 16);
+        assert_eq!(v.push, [13, expected].map(u32::to_le_bytes).as_flattened());
+        assert!(v.reads.is_empty());
+    }
+}

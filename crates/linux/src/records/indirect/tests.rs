@@ -6,6 +6,7 @@ use g31_bifrost::indirect::Completion;
 use g31_compiler::{Expr::*, Type::U32, compile_indexed};
 
 mod atomics;
+mod signed;
 
 fn mapping(n: u32) -> Mapping {
     Mapping {

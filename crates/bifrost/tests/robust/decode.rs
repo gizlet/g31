@@ -127,6 +127,7 @@ pub fn run(
             9 if fma & !63 == 0x73c0c0 => binop(fma).map(|(a, b)| a.wrapping_mul(b)),
             9 if fma & !63 == 0x6ee480 => binop(fma).map(|(a, b)| a.wrapping_add(b)),
             13 if add & !63 == 0xbc600 => binop(add).map(|(a, b)| a.wrapping_add(b)),
+            13 if add & !63 == 0xbd600 => binop(add).map(|(a, b)| a.wrapping_sub(b)),
             _ => None,
         };
     }
