@@ -36,6 +36,24 @@ pub(super) fn dimensions(job: &[u8]) -> ([u32; 2], [u32; 2]) {
 }
 
 pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) {
+    with_source(
+        job,
+        code,
+        x,
+        y,
+        |_| panic!("unexpected image read"),
+        |_, _| {},
+    )
+}
+
+pub(super) fn with_source(
+    job: &[u8],
+    code: &[u8],
+    x: u32,
+    y: u32,
+    mut load: impl FnMut(u64) -> u32,
+    mut write: impl FnMut(usize, u32),
+) -> (u64, [u8; 4]) {
     let pairs = word(job, 240) >> 15 & 127;
     assert!((8..=32).contains(&pairs));
     let mut regs = [None; 64];
@@ -44,6 +62,7 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) 
     let (ops, tail) = code.split_at(code.len() - 112);
     assert_eq!(tail, [0; 112]);
     assert!(ops.len().is_multiple_of(16));
+    let mut expect_load = false;
     for (i, op) in ops.as_chunks::<16>().0.iter().enumerate() {
         let raw = u128::from_le_bytes(*op);
         let bits = |at: u32, n: u32| ((raw >> at) & ((1u128 << n) - 1)) as u32;
@@ -78,6 +97,14 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) 
             _ => panic!("invalid short-clause source"),
         };
         let float = |s| f32::from_bits(read(s));
+        if expect_load {
+            assert_eq!((fma, add), (0x701963, 0x60c68));
+            assert_eq!(raw >> 83, 0x11800 | 3 << 18 | 1 << 24 | 5u128 << 35);
+            let address = u64::from(read(add)) | (u64::from(read(add >> 3)) << 32);
+            regs[bits(101, 6) as usize] = Some(load(address));
+            expect_load = false;
+            continue;
+        }
         if i + 1 == ops.len() / 16 {
             assert_eq!((fma, add), (0x701963, 0x62c68));
             assert_eq!(raw >> 83, 6u128 << 35);
@@ -87,7 +114,10 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) 
                 value.to_le_bytes(),
             );
         }
-        let header = if i + 2 == ops.len() / 16 {
+        expect_load = bits(123, 5) == 5;
+        let header = if expect_load {
+            0x11800 | 1 << 24 | 5u128 << 40
+        } else if i + 2 == ops.len() / 16 {
             0x11800 | 1 << 24 | 6u128 << 40
         } else {
             0x11800
@@ -115,6 +145,8 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) 
             match fma {
                 v if v & !7 == 0x701968 => read(v),
                 v if v & !511 == 0x317000 => (read(v) << (read(v >> 6) & 255)) | read(v >> 3),
+                v if v & !511 == 0x307000 => (read(v) >> (read(v >> 6) & 255)) | read(v >> 3),
+                v if v & !511 == 0x309000 => (read(v) >> (read(v >> 6) & 255)) & read(v >> 3),
                 v if v & !4095 == 0x2e7000 => {
                     if read(v) >= read(v >> 3) {
                         read(v >> 6)
@@ -130,6 +162,7 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, y: u32) -> (u64, [u8; 4]) 
                 _ => panic!("unexpected FMA {fma:x}"),
             }
         };
+        write(dst, value);
         regs[dst] = Some(value);
     }
     panic!("missing terminal STORE")

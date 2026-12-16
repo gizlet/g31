@@ -1,9 +1,10 @@
-use super::{Error, Expr, Kernel, MAX_INPUT_WORDS, MAX_NODES};
+use super::{Error, Expr, Kernel, MAX_INPUT_WORDS, MAX_NODES, SOURCE_WORDS};
 use crate::isa::{ADD_NOP, Alu, FMA_NOP, PREFETCH_PADDING, clause, full_alu, full_ports};
 
 const NEXT: u128 = (3 << 11) | (1 << 16);
 const STORE: u128 = 6;
 const MAX_CLAUSES: usize = 4096;
+mod load;
 
 impl Expr {
     fn sources(self) -> impl Iterator<Item = usize> {
@@ -18,10 +19,14 @@ impl Expr {
 }
 struct Builder {
     code: Vec<u8>,
+    lanes: u8,
     inputs: usize,
     literals: Vec<u32>,
 }
 impl Builder {
+    fn extra_words(&self) -> usize {
+        usize::from(self.lanes != 0) * SOURCE_WORDS
+    }
     fn emit(&mut self, bytes: [u8; 16]) -> Result<(), Error> {
         if self.code.len() >= MAX_CLAUSES * 16 {
             return Err(Error::InvalidJob);
@@ -45,13 +50,13 @@ impl Builder {
         let slot = if let Some(i) = self.literals.iter().position(|x| *x == bits) {
             i
         } else {
-            if self.inputs + self.literals.len() >= MAX_INPUT_WORDS {
+            if self.extra_words() + self.inputs + self.literals.len() >= MAX_INPUT_WORDS {
                 return Err(Error::InvalidUniform);
             }
             self.literals.push(bits);
             self.literals.len() - 1
         };
-        Ok((14 + self.inputs + slot) as u8)
+        Ok((14 + self.extra_words() + self.inputs + slot) as u8)
     }
 
     fn channel(&mut self, nodes: &[Expr], root: usize) -> Result<(), Error> {
@@ -67,9 +72,13 @@ impl Builder {
         }
         // Hold r0 for packed RGBA and r1 for clamp constants. Only the
         // low sixteen work registers are used in the 32-register mode.
-        let mut used = 3u16;
+        let mut used = 3u16 | (u16::from(self.lanes) << 12);
         for (i, &expr) in nodes[..=root].iter().enumerate() {
             if refs[i] == 0 {
+                continue;
+            }
+            if let Expr::Load(lane) = expr {
+                regs[i] = 12 + lane;
                 continue;
             }
             let dst = used.trailing_ones() as u8;
@@ -83,7 +92,8 @@ impl Builder {
                     signed: false,
                 },
                 Expr::Literal(bits) => Alu::Uniform(self.literal(bits)?),
-                Expr::Uniform(slot) => Alu::Uniform(14 + slot),
+                Expr::Uniform(slot) => Alu::Uniform(14 + self.extra_words() as u8 + slot),
+                Expr::Load(_) => unreachable!(),
                 Expr::Add(x, y) => Alu::FAdd(regs[x], regs[y]),
                 Expr::Sub(x, y) => Alu::FSub(regs[x], regs[y]),
                 Expr::Mul(x, y) => Alu::FMul(regs[x], regs[y]),
@@ -92,13 +102,20 @@ impl Builder {
             self.alu(dst, op)?;
             for src in expr.sources() {
                 refs[src] -= 1;
-                if refs[src] == 0 {
+                if refs[src] == 0 && !matches!(nodes[src], Expr::Load(_)) {
                     used &= !(1 << regs[src]);
                 }
             }
             regs[i] = dst;
         }
-        let lane = regs[root];
+        // Never clamp or pack a shared source register in place.
+        let lane = if matches!(nodes[root], Expr::Load(_)) {
+            let (r, s) = full_ports(2, &[regs[root]], false)?;
+            self.emit(clause(r, 0x701968 | s, ADD_NOP, NEXT))?;
+            2
+        } else {
+            regs[root]
+        };
         for (slot, op) in [
             (11, Alu::FMax(lane, 1)),
             (12, Alu::FMin(lane, 1)),
@@ -174,7 +191,7 @@ pub(super) fn compile(nodes: &[Expr], outputs: [usize; 4]) -> Result<Kernel, Err
     }
     let mut inputs = 0;
     for (i, &expr) in nodes.iter().enumerate() {
-        if expr.sources().any(|s| s >= i) {
+        if expr.sources().any(|s| s >= i) || matches!(expr, Expr::Load(4..)) {
             return Err(Error::InvalidJob);
         }
         if let Expr::Uniform(slot) = expr {
@@ -184,14 +201,37 @@ pub(super) fn compile(nodes: &[Expr], outputs: [usize; 4]) -> Result<Kernel, Err
             }
         }
     }
+    let mut live = [false; MAX_NODES];
+    for i in outputs {
+        live[i] = true;
+    }
+    let mut lanes = 0;
+    for (i, expr) in nodes.iter().enumerate().rev() {
+        if live[i] {
+            if let Expr::Load(lane) = *expr {
+                lanes |= 1u8 << lane;
+            }
+            for s in expr.sources() {
+                live[s] = true;
+            }
+        }
+    }
     let mut b = Builder {
         code: Vec::new(),
+        lanes,
         inputs,
         literals: Vec::new(),
     };
+    if inputs + b.extra_words() > MAX_INPUT_WORDS {
+        return Err(Error::InvalidUniform);
+    }
     b.literals
         .try_reserve_exact(MAX_INPUT_WORDS)
         .map_err(|_| Error::InvalidScratch)?;
+    if lanes != 0 {
+        b.load()?;
+    }
+    let body = b.code.len();
     b.alu(0, Alu::Uniform(11))?;
     for root in outputs.into_iter().rev() {
         b.channel(nodes, root)?;
@@ -201,8 +241,25 @@ pub(super) fn compile(nodes: &[Expr], outputs: [usize; 4]) -> Result<Kernel, Err
         .try_reserve_exact(PREFETCH_PADDING)
         .map_err(|_| Error::InvalidScratch)?;
     b.code.resize(b.code.len() + PREFETCH_PADDING, 0);
+    let unbound = if lanes != 0 {
+        // Same register allocation and FAU slots as the bound program.
+        // Unbound reads return zero, without any memory transaction.
+        let mut code = Vec::new();
+        code.try_reserve_exact(b.code.len())
+            .map_err(|_| Error::InvalidScratch)?;
+        for lane in 0..4 {
+            if lanes & (1 << lane) != 0 {
+                code.extend_from_slice(&full_alu(12 + lane, Alu::Uniform(11))?);
+            }
+        }
+        code.extend_from_slice(&b.code[body..]);
+        Some(code.into())
+    } else {
+        None
+    };
     Ok(Kernel {
         code: b.code.into(),
+        unbound,
         inputs,
         literals: b.literals,
     })

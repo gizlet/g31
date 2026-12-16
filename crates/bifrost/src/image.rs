@@ -1,5 +1,6 @@
-//! One native v7 2D compute grid writing a linear GL_RGBA8 plane.
-//! Each invocation writes one 32-bit pixel or one private sink word.
+//! One native v7 2D compute grid over linear GL_RGBA8 planes. Each
+//! invocation optionally reads one pixel at global XY and writes one
+//! 32-bit pixel or one private sink word.
 use crate::{COMPUTE_BYTES, Error, compute::checked_record, end, word};
 use std::sync::Arc;
 
@@ -7,15 +8,20 @@ mod emit;
 
 /// Raw user uniform words and distinct floating literals share the final
 /// 24 FAU pairs. u0..u7 contain bounds, addresses and pack constants.
+/// A live image load also reserves u8..u11 for source parameters.
 pub const MAX_INPUT_WORDS: usize = 48;
+const SOURCE_WORDS: usize = 8;
 pub const MAX_NODES: usize = 4096;
 pub const OUTPUT_OFFSET: usize = 320;
 pub const SCRATCH_OFFSET: usize = 328;
+pub const SOURCE_OFFSET: usize = 384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expr {
     X,
     Y,
+    /// RGBA lane (0..=3) of the shared readonly image at global XY.
+    Load(u8),
     Literal(u32),
     Uniform(u8),
     Add(usize, usize),
@@ -110,6 +116,22 @@ pub struct Target {
     pub size: [u32; 2],
     pub stride: u32,
 }
+impl Target {
+    fn span(self, grid: Grid) -> Result<Span, Error> {
+        size_ok(self.size)?;
+        if !self.stride.is_multiple_of(4) || self.stride < self.size[0] * 4 {
+            return Err(Error::InvalidStride);
+        }
+        let bytes = |[w, h]: [u32; 2]| u64::from(h - 1) * u64::from(self.stride) + u64::from(4 * w);
+        if bytes(self.size) > self.bytes {
+            return Err(Error::InvalidAddress);
+        }
+        Ok(Span {
+            va: self.gpu,
+            bytes: bytes(grid.written(self.size)),
+        })
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Addresses {
     pub job: u64,
@@ -125,11 +147,13 @@ pub struct Span {
 pub struct References {
     pub output: Span,
     pub scratch: Option<Span>,
+    pub source: Option<Span>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Kernel {
     code: Arc<[u8]>,
+    unbound: Option<Arc<[u8]>>,
     inputs: usize,
     literals: Vec<u32>,
 }
@@ -147,6 +171,20 @@ impl Kernel {
     pub fn code(&self) -> &[u8] {
         &self.code
     }
+    pub fn reads_image(&self) -> bool {
+        self.unbound.is_some()
+    }
+    fn variant(&self, bound: bool) -> &Arc<[u8]> {
+        if bound {
+            &self.code
+        } else {
+            self.unbound.as_ref().unwrap_or(&self.code)
+        }
+    }
+    /// The unbound variant has no LOAD and is no larger than code().
+    pub fn code_for_source(&self, bound: bool) -> &[u8] {
+        self.variant(bound)
+    }
     pub fn input_words(&self) -> usize {
         self.inputs
     }
@@ -157,20 +195,22 @@ impl Kernel {
         a: Addresses,
         words: &[u32],
     ) -> Result<Prepared, Error> {
-        if words.len() != self.inputs {
+        self.prepare_with_source(grid, None, target, a, words)
+    }
+    pub fn prepare_with_source(
+        &self,
+        grid: Grid,
+        source: Option<Target>,
+        target: Target,
+        a: Addresses,
+        words: &[u32],
+    ) -> Result<Prepared, Error> {
+        if words.len() != self.inputs || (source.is_some() && !self.reads_image()) {
             return Err(Error::InvalidUniform);
         }
+        let code = self.variant(source.is_some());
         let sink = grid.scratch_bytes(target.size)?;
-        let [w, h] = target.size;
-        if !target.stride.is_multiple_of(4) || target.stride < w * 4 {
-            return Err(Error::InvalidStride);
-        }
-        let span = |width: u32, height: u32| {
-            u64::from(height - 1) * u64::from(target.stride) + u64::from(4 * width)
-        };
-        if span(w, h) > target.bytes {
-            return Err(Error::InvalidAddress);
-        }
+        let output = target.span(grid)?;
         let [x, y] = grid.written(target.size);
         let [covered, _] = grid.covered();
         let mut args = [0; 62];
@@ -190,45 +230,73 @@ impl Kernel {
             1f32.to_bits(),
             255f32.to_bits(),
         ]);
-        let tail = 14 + words.len();
+        let start = 14 + usize::from(self.reads_image()) * SOURCE_WORDS;
+        if let Some(src) = source {
+            let [sx, sy] = grid.written(src.size);
+            // Split 1/255 to round the final fused result only once.
+            let hi = 1.0f32 / 255.0;
+            let lo = (1.0f64 / 255.0 - f64::from(hi)) as f32;
+            args[14..start].copy_from_slice(&[
+                src.gpu as u32,
+                0,
+                sx,
+                sy,
+                src.stride,
+                255,
+                hi.to_bits(),
+                lo.to_bits(),
+            ]);
+        }
+        let tail = start + words.len();
         let count = tail + self.literals.len();
-        args[14..tail].copy_from_slice(words);
+        args[start..tail].copy_from_slice(words);
         args[tail..count].copy_from_slice(&self.literals);
         let mut job = checked_record(
             a.job,
             a.code,
-            self.code.len() as u64,
+            code.len() as u64,
             target.gpu,
             &args[..count],
             target.bytes,
         )?;
         grid.encode(&mut job);
+        let disjoint = |va, bytes| {
+            let limit = end(va, bytes, 4)?;
+            for (base, len) in [
+                (a.job, COMPUTE_BYTES as u64),
+                (a.code, code.len() as u64),
+                (target.gpu, target.bytes),
+            ] {
+                if base < limit && va < base + len {
+                    return Err(Error::Overlap);
+                }
+            }
+            Ok(limit)
+        };
         let scratch = match (sink, a.scratch) {
             (0, None) => None,
             (0, Some(_)) | (_, None) => return Err(Error::InvalidScratch),
             (bytes, Some(va)) => {
-                let limit = end(va, bytes, 4)?;
-                for (base, len) in [
-                    (a.job, COMPUTE_BYTES as u64),
-                    (a.code, self.code.len() as u64),
-                    (target.gpu, target.bytes),
-                ] {
-                    if base < limit && va < base + len {
-                        return Err(Error::Overlap);
-                    }
-                }
+                disjoint(va, bytes)?;
                 Some(Span { va, bytes })
             }
         };
+        let source = if let Some(src) = source {
+            let limit = disjoint(src.gpu, src.bytes)?;
+            if scratch.is_some_and(|s| s.va < limit && src.gpu < s.va + s.bytes) {
+                return Err(Error::Overlap);
+            }
+            Some(src.span(grid)?)
+        } else {
+            None
+        };
         Ok(Prepared {
-            code: self.code.clone(),
+            code: code.clone(),
             job,
             refs: References {
-                output: Span {
-                    va: target.gpu,
-                    bytes: span(x, y),
-                },
+                output,
                 scratch,
+                source,
             },
         })
     }

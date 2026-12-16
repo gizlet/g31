@@ -6,6 +6,8 @@ use g31_bifrost::{
 };
 #[path = "image/decode.rs"]
 mod decode;
+#[path = "image/load.rs"]
+mod load;
 use decode::{dimensions, invoke, ptr, word};
 use std::collections::BTreeSet;
 const JOB: u64 = 0x0200_0000;
