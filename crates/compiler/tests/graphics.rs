@@ -25,6 +25,8 @@ mod mrt;
 mod points;
 #[path = "graphics/polygon.rs"]
 mod polygon;
+#[path = "graphics/tint.rs"]
+mod tint;
 
 const VS: &str = include_str!("shaders/gradient.vert");
 const FS: &str = include_str!("shaders/gradient.frag");

@@ -148,6 +148,7 @@ pub struct Shader<'a> {
     /// An ordered scalar comparison evaluated before any fragment export.
     discards: Vec<Predicate>,
     staged_discard: bool,
+    staged_tint: bool,
     point_size: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
@@ -167,6 +168,10 @@ impl Shader<'_> {
     /// Compare against the full fragment staging path on the next link.
     pub fn require_staged_discard(&mut self) {
         self.staged_discard = true;
+    }
+    /// Route texture modulation through general expression staging at link time.
+    pub fn require_staged_tint(&mut self) {
+        self.staged_tint = true;
     }
     pub fn language(&self) -> Language {
         self.language
@@ -1269,6 +1274,7 @@ impl<'a> Reader<'a> {
             main,
             discards,
             staged_discard: false,
+            staged_tint: false,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying,

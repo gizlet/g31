@@ -136,6 +136,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
+    binding.staged_tint =
+        std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
         let Ok(encoder) = g31_linux::BatchEncoder::shared() else {
             return null_mut();
@@ -1024,6 +1026,32 @@ mod tests {
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn texture_tint_staging_is_independent_of_discard_staging() {
+        let staged =
+            std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
+        // SAFETY: all shader and context objects remain live through capture.
+        unsafe {
+            let ctx = create(0x30a0, null_mut());
+            assert!(bind(ctx));
+            let p = attached(
+                include_str!("../../../compiler/tests/shaders/sampled.vert"),
+                "#version 300 es\nprecision highp float;
+                 in vec2 uv;uniform highp sampler2D image;uniform vec4 tint;out vec4 color;
+                 void main(){color=texture(image,uv)*tint;}",
+            );
+            link(p);
+            use_program(p);
+            assert_eq!(get_error(), 0);
+            let code = current(|c| c.record_discard().map(Some)).unwrap().program;
+            let clauses = (code.code().len() - code.fragment_entry() - 112) / 16;
+            assert!(!code.may_discard());
+            assert_eq!(clauses, if staged { 16 } else { 8 });
+            eprintln!("tint_staged={staged} fragment_clauses={clauses}");
+            assert!(unbind(ctx));
+            destroy(ctx);
+        }
+    }
     #[test]
     fn discard_staging_is_selected_when_the_context_is_created() {
         let staged =

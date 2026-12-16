@@ -185,6 +185,7 @@ struct Executable {
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
     staged_discard: bool,
+    staged_tint: bool,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -225,6 +226,9 @@ impl Executable {
             .map_err(|_| INVALID_OPERATION)?;
         if self.staged_discard {
             fs.require_staged_discard();
+        }
+        if self.staged_tint {
+            fs.require_staged_tint();
         }
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
@@ -628,6 +632,7 @@ impl Objects {
         p: u32,
         compatibility: bool,
         staged_discard: bool,
+        staged_tint: bool,
     ) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
@@ -666,6 +671,9 @@ impl Objects {
                 .map(|mut s| {
                     if staged_discard && stage == Stage::Fragment {
                         s.require_staged_discard();
+                    }
+                    if staged_tint && stage == Stage::Fragment {
+                        s.require_staged_tint();
                     }
                     (s, source.clone())
                 })
@@ -754,6 +762,7 @@ pub struct Binding {
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) general_ubo_gather: bool,
     pub(super) staged_discard: bool,
+    pub(super) staged_tint: bool,
     pub(super) prune_atomic_copies: bool,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
@@ -782,6 +791,7 @@ impl Binding {
             batch_encoder: None,
             general_ubo_gather: false,
             staged_discard: false,
+            staged_tint: false,
             prune_atomic_copies: false,
             inputs: Default::default(),
             textures: Default::default(),
@@ -871,7 +881,12 @@ impl Binding {
             return Ok(());
         }
         let result = table
-            .link_stages(name, self.compatibility, self.staged_discard)
+            .link_stages(
+                name,
+                self.compatibility,
+                self.staged_discard,
+                self.staged_tint,
+            )
             .and_then(|stages| {
                 let program = &stages.program;
                 // GLES 3.2 §7.3 requires both stages in a non-separable
@@ -935,6 +950,7 @@ impl Binding {
                     builtin_mvp,
                     needs_compatibility,
                     staged_discard: self.staged_discard,
+                    staged_tint: self.staged_tint,
                     program: Arc::new(program),
                     locations,
                     sources,

@@ -899,6 +899,52 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    // TEX and BLEND share r0..3. Overwrite a component only if it is
+    // consumed in that very lane, with the original operand order.
+    fn direct_tint(&mut self, colors: Slots) -> Result<bool> {
+        if self.shader.staged_tint
+            || !self.shader.discards.is_empty()
+            || self.shader.sampler.is_none()
+            || self.shader.buffer_sampler.is_some()
+            || self.shader.language == Language::Spirv
+            || colors.secondary.is_some()
+            || colors.mask() != 1
+        {
+            return Ok(false);
+        }
+        let Some(value) = colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value)
+        else {
+            return Ok(false);
+        };
+        if value.len != 4 {
+            return Ok(false);
+        }
+        let nodes = &self.shader.nodes;
+        let mut words = [0; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            let Expr::FMul(left, right) = nodes[value.idx[i]] else {
+                return Ok(false);
+            };
+            if nodes[left] != Expr::Input(crate::Type::F32, i as u8) {
+                return Ok(false);
+            }
+            let Expr::Input(crate::Type::F32, slot @ 4..=59) = nodes[right] else {
+                return Ok(false);
+            };
+            *word = self.uniform_map[usize::from(slot - 4)];
+        }
+        self.fragment_inputs(15, true)?;
+        for (i, word) in words.into_iter().enumerate() {
+            self.emit(Op::Tint {
+                lane: i as u8,
+                word,
+            })?;
+        }
+        self.emit(Op::AlphaTest)?;
+        self.emit(Op::BlendTarget(0))?;
+        Ok(true)
+    }
+
     // A single unmodified texture result already occupies r0..3, the
     // BLEND input. Keep it there for leaf comparisons, leaving r3 live
     // for ATEST. Computed operands use the general staging path.
@@ -1090,7 +1136,7 @@ impl Emitter<'_> {
                     slot += 1;
                 }
                 self.cuts.fragment_body = self.instructions.len();
-                if self.direct_discard(colors)? {
+                if self.direct_discard(colors)? || self.direct_tint(colors)? {
                     return Ok(());
                 }
                 if let Some(i) = colors.secondary {

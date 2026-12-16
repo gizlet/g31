@@ -407,6 +407,11 @@ pub enum GraphicsOp {
     Discard(DiscardComparison, u8, u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
+    /// Multiply a sampled component in r0..3 by one FP32 push word.
+    Tint {
+        lane: u8,
+        word: u8,
+    },
     /// r8 is the original signed index. Use an unsigned comparison to
     /// redirect negative and oversized coordinates to texel zero in r9.
     TexelIndex(u8),
@@ -613,6 +618,24 @@ impl GraphicsOp {
                     mode | (u128::from(low) << 20),
                     FMA_NOP,
                     0xc8c00 | compare << 6 | selectors,
+                    header,
+                )
+            }
+            Tint { lane, word } => {
+                if lane >= 4 {
+                    return Err(Error::InvalidRegister);
+                }
+                if word >= 64 {
+                    return Err(Error::InvalidUniform);
+                }
+                // Use the same FMA(x, y, -0.0) as Alu::FMul, reading y
+                // directly from the selected low/high half of the FAU pair.
+                let (regs, s) = ports(lane, &[lane], false)?;
+                let y = 4 + u32::from(word & 1);
+                clause(
+                    regs | u128::from(0x80 + word / 2),
+                    0x040000 | (3 << 6) | (y << 3) | s,
+                    ADD_NOP,
                     header,
                 )
             }
