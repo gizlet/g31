@@ -4,6 +4,8 @@
 mod decode;
 #[path = "indirect/records.rs"]
 mod records;
+#[path = "indirect/special.rs"]
+mod special;
 use g31_bifrost::{
     Dispatch1D, Error, JobHeader,
     indirect::{Addresses, Completion, Job, Plan, Prepared, Record, kernel},
@@ -120,7 +122,7 @@ fn disjoint_suballocations_are_valid_but_no_private_span_may_overlap() {
     for local in [0, 65, u32::MAX] {
         assert!(Plan::new(local, 4, 32, false).is_err());
     }
-    for stride in [0, 1, 3, 8, 12, 256, u64::MAX] {
+    for stride in [0, 1, 3, 12, 256, u64::MAX] {
         assert!(Plan::new(4, stride, 32, true).is_err());
     }
     for range in [0, 1 << 32, u64::MAX] {

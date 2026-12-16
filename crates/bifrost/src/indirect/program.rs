@@ -5,6 +5,11 @@ use crate::{ballot, dot, subgroup, visibility};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Record<'a> {
+    Workgroup {
+        bias: u32,
+        wls: u64,
+        storage: crate::workgroup::Storage,
+    },
     Subgroup,
     Visibility(visibility::Step, [u32; 3]),
     Dot(dot::Shape, &'a [u32]),
@@ -22,6 +27,21 @@ impl Record<'_> {
         let (job, shader, base) = (a.consumer, a.consumer_code, a.output);
         let grid = plan.grid;
         let (stride, expected, record) = match (self, guard) {
+            (Self::Workgroup { bias, wls, storage }, g) => {
+                let p = crate::workgroup::Program::new(grid.dimensions().1)?;
+                match g {
+                    Some(g) => (
+                        crate::workgroup::STRIDE,
+                        p.robust_code(g)?,
+                        p.robust_job(job, shader, base, g, bias, wls, storage),
+                    ),
+                    None => (
+                        crate::workgroup::STRIDE,
+                        p.code(),
+                        p.job(job, shader, base, grid, bias, wls, storage),
+                    ),
+                }
+            }
             (Self::Subgroup, None) => (
                 subgroup::STRIDE,
                 subgroup::code(grid),
@@ -59,10 +79,10 @@ impl Record<'_> {
 // Match the compiler's straight-line scalar ALU clauses by decoding the
 // register selectors and requiring a canonical re-encoding. This excludes
 // hidden memory, control flow and address operations before the suffix.
-fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8) -> Result<(), Error> {
+fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8, plan: Plan) -> Result<(), Error> {
     use isa::Alu::*;
     let mut live = 0u16;
-    for clause in words {
+    for (i, clause) in words.iter().enumerate() {
         let value = u128::from_le_bytes(*clause);
         let field = |start: u32, bits: u32| ((value >> start) & ((1 << bits) - 1)) as u32;
         let dst = field(16, 6) as u8;
@@ -77,7 +97,7 @@ fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8) -> Result<(), Error> 
         let fma = field(43, 23);
         let add = field(66, 17) | (field(0, 3) << 17);
         let op = match fma {
-            0x701968 => GlobalInvocationX,
+            0x701968 if plan.kind != Kind::Scalar => GlobalInvocationX,
             0x70196c | 0x70196d => {
                 let fau = field(8, 8).checked_sub(0x81).ok_or(Error::InvalidUniform)?;
                 let slot = (fau * 2 + (fma & 1)) as usize;
@@ -106,7 +126,14 @@ fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8) -> Result<(), Error> 
                 }
             }
         };
-        if isa::alu(dst, op, false)? != *clause {
+        let final_scalar = plan.kind == Kind::Scalar && i + 1 == words.len();
+        let mut expected = isa::alu(dst, op, final_scalar)?;
+        if final_scalar && plan.guarded {
+            // ScalarKernel::guarded_suffix suppresses the announcement
+            // of the original immediate STORE before address arithmetic.
+            expected[15] &= 7;
+        }
+        if expected != *clause {
             return Err(Error::InvalidJob);
         }
         live |= 1 << dst;
@@ -119,7 +146,7 @@ fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8) -> Result<(), Error> 
     Ok(())
 }
 
-pub(super) fn indexed(
+pub(super) fn scalar_or_indexed(
     plan: Plan,
     a: Addresses,
     direct: &Job,
@@ -142,24 +169,46 @@ pub(super) fn indexed(
         .strip_suffix(&[0; isa::PREFETCH_PADDING])
         .ok_or(Error::Truncated)?;
     let (tuples, tail) = body.as_chunks::<16>();
-    let bytes = 80 + usize::from(guard.is_some()) * robust::GUARD_BYTES;
+    let bytes = if plan.kind == Kind::Scalar && guard.is_none() {
+        16
+    } else {
+        80 + usize::from(guard.is_some()) * robust::GUARD_BYTES
+    };
     if !tail.is_empty() || body.len() <= bytes {
         return Err(Error::InvalidJob);
     }
     let result = ((u128::from_le_bytes(*tuples.last().unwrap()) >> 101) & 63) as u8;
-    prefix(&tuples[..tuples.len() - bytes / 16], inputs.len(), result)?;
+    prefix(
+        &tuples[..tuples.len() - bytes / 16],
+        inputs.len(),
+        result,
+        plan,
+    )?;
     let suffix = &body[body.len() - bytes..];
     match guard {
         Some(g) if suffix == g.scalar_suffix(result)? => {
             g.scalar_job(a.consumer, a.consumer_code, a.output, code.len(), inputs)
         }
-        None if suffix == isa::indexed_store_and_end(result)?.as_flattened() => plan.grid.encode(
-            a.consumer,
-            a.consumer_code,
-            code.len() as u64,
-            a.output,
-            inputs,
-        ),
+        None if plan.kind == Kind::Scalar && suffix == isa::store_and_end(result)? => {
+            crate::encode_scalar_compute(
+                a.consumer,
+                a.consumer_code,
+                code.len() as u64,
+                a.output,
+                inputs,
+            )
+        }
+        None if plan.kind == Kind::Storage
+            && suffix == isa::indexed_store_and_end(result)?.as_flattened() =>
+        {
+            plan.grid.encode(
+                a.consumer,
+                a.consumer_code,
+                code.len() as u64,
+                a.output,
+                inputs,
+            )
+        }
         _ => Err(Error::InvalidJob),
     }
 }

@@ -12,6 +12,7 @@ use crate::{
     robust, word,
 };
 
+mod address;
 mod helper;
 mod program;
 pub use helper::kernel;
@@ -33,7 +34,15 @@ const COMPUTE: u32 = NOT_STARTED | 4 << 1;
 const FAULT: u32 = 1 << 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Storage,
+    Scalar,
+    Address,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
+    kind: Kind,
     grid: Dispatch1D,
     limit: u32,
     stride: u64,
@@ -64,6 +73,8 @@ pub struct References {
     pub consumer_code_bytes: u64,
     pub output_bytes: u64,
     pub sink_bytes: u64,
+    /// Workgroup-local allocation bound at consumer +272, VA and bytes.
+    pub wls: Option<(u64, u64)>,
     /// EC0 offsets and corresponding encoded VAs in the guarded shader.
     pub sink_refs: Vec<(u64, u64)>,
 }
@@ -84,11 +95,11 @@ pub enum Completion {
 }
 
 impl Plan {
-    /// Closed SSBO programs only. No buffer device addresses, WLS,
+    /// Indexed SSBO programs only. No buffer device addresses,
     /// NumWorkgroups reads or side effects outside the indexed output.
     pub fn new(local: u32, stride: u64, range: u64, robust: bool) -> Result<Self, Error> {
         Dispatch1D::new(1, local)?;
-        if !matches!(stride, 4 | 16 | 32 | 64 | 128) {
+        if !matches!(stride, 4 | 8 | 16 | 32 | 64 | 128) {
             return Err(Error::InvalidStride);
         }
         if !(1..=u64::from(u32::MAX)).contains(&range) {
@@ -111,12 +122,25 @@ impl Plan {
             limit.max(1)
         };
         Ok(Self {
+            kind: Kind::Storage,
             grid: Dispatch1D::new(groups, local)?,
             limit,
             stride,
             range,
             guarded,
         })
+    }
+
+    /// One non-indexed STORE can execute at most once. Short ordinary
+    /// bindings permit empty dispatches only. Guarded stores use the
+    /// existing single-invocation protected suffix and a private sink.
+    pub fn scalar(range: u64, robust: bool) -> Result<Self, Error> {
+        let mut plan = Self::new(1, 4, range, robust)?;
+        plan.kind = Kind::Scalar;
+        plan.grid = Dispatch1D::new(1, 1)?;
+        plan.limit = plan.limit.min(1);
+        plan.guarded = robust && range < 4;
+        Ok(plan)
     }
 
     /// Build the direct consumer template for this upper bound, then
@@ -137,11 +161,15 @@ impl Plan {
                 Err(Error::InvalidScratch)
             };
         }
-        let max = Dispatch1D::new(GROUP_MAX, self.grid.dimensions().1)?;
+        let max = if self.kind == Kind::Scalar {
+            self.grid
+        } else {
+            Dispatch1D::new(GROUP_MAX, self.grid.dimensions().1)?
+        };
         robust::Plan::new(max, self.stride, self.range, sink).map(Some)
     }
 
-    /// Validate the indexed scalar compiler's direct descriptor and
+    /// Validate the scalar or indexed compiler's direct descriptor and
     /// its exact terminal address calculation and single STORE.
     pub fn prepare(self, a: Addresses, direct: &Job, code: &[u8]) -> Result<Prepared, Error> {
         self.prepare_inner(a, direct, code, None)
@@ -166,19 +194,60 @@ impl Plan {
         code: &[u8],
         record: Option<Record<'_>>,
     ) -> Result<Prepared, Error> {
-        let patch = kernel()?;
+        if self.kind == Kind::Address || self.kind == Kind::Scalar && record.is_some() {
+            return Err(Error::InvalidJob);
+        }
+        let wls = match record {
+            Some(Record::Workgroup { wls, storage, .. }) => {
+                Some((wls, u64::from(storage.sizes()[1])))
+            }
+            _ => None,
+        };
         let guard = self.guard(a.sink)?;
-        let code_bytes = code.len() as u64;
-        let helper_bytes = patch.code().len() as u64;
-        let sink_bytes = self.sink_bytes();
+        let expected = match record {
+            Some(kind) => kind.template(self, a, code, guard)?,
+            None => program::scalar_or_indexed(self, a, direct, code, guard)?,
+        };
+        if expected != *direct {
+            return Err(Error::InvalidJob);
+        }
+        let sink_refs = match guard {
+            Some(p) => p.scratch_refs(code)?,
+            None => Vec::new(),
+        };
+        self.arm(
+            expected,
+            References {
+                addresses: a,
+                helper_code_bytes: kernel()?.code().len() as u64,
+                consumer_code_bytes: code.len() as u64,
+                output_bytes: self.range.min(self.grid.output_bytes() / 4 * self.stride),
+                sink_bytes: self.sink_bytes(),
+                sink_refs,
+                wls,
+            },
+        )
+    }
+
+    fn arm(self, expected: Job, refs: References) -> Result<Prepared, Error> {
+        let a = refs.addresses;
+        let patch = kernel()?;
+        let (wls, wls_bytes) = refs.wls.unwrap_or_default();
         let spans = [
             (a.helper, COMPUTE_BYTES as u64, 64),
-            (a.helper_code, helper_bytes, 16),
+            (a.helper_code, refs.helper_code_bytes, 16),
             (a.arguments, ARGUMENT_BYTES, 4),
             (a.consumer, COMPUTE_BYTES as u64, 64),
-            (a.consumer_code, code_bytes, 16),
-            (a.output, self.range, 4),
-            (a.sink, sink_bytes, 4),
+            (a.consumer_code, refs.consumer_code_bytes, 16),
+            // Address roots were already checked against every private
+            // span. Their input bytes may alias the argument data.
+            if self.kind == Kind::Address {
+                (0, 0, 4)
+            } else {
+                (a.output, self.range, 4)
+            },
+            (a.sink, refs.sink_bytes, 4),
+            (wls, wls_bytes, 4096),
         ];
         for (index, &(base, len, align)) in spans.iter().enumerate() {
             if len == 0 && base == 0 {
@@ -195,17 +264,6 @@ impl Plan {
                 return Err(Error::Overlap);
             }
         }
-        let expected = match record {
-            Some(kind) => kind.template(self, a, code, guard)?,
-            None => program::indexed(self, a, direct, code, guard)?,
-        };
-        if expected != *direct {
-            return Err(Error::InvalidJob);
-        }
-        let sink_refs = match guard {
-            Some(p) => p.scratch_refs(code)?,
-            None => Vec::new(),
-        };
         // One lane and no TLS or WLS. Physical core properties therefore
         // cannot change the helper's storage descriptor.
         let mut helper = patch.encode(Launch {
@@ -225,14 +283,6 @@ impl Plan {
         word(&mut consumer, 16, NOT_STARTED);
         word(&mut consumer, 20, 1);
         consumer[32..40].fill(0);
-        let refs = References {
-            addresses: a,
-            helper_code_bytes: helper_bytes,
-            consumer_code_bytes: code_bytes,
-            output_bytes: self.range.min(self.grid.output_bytes() / 4 * self.stride),
-            sink_bytes,
-            sink_refs,
-        };
         Ok(Prepared {
             plan: self,
             helper,
@@ -247,6 +297,12 @@ fn field(job: &Job, at: usize) -> u32 {
 }
 
 impl Prepared {
+    /// The exact contract used to encode the GPU patcher. The consumer
+    /// template alone cannot distinguish a zero limit from a one-group cap.
+    pub fn plan(&self) -> Plan {
+        self.plan
+    }
+
     pub fn helper(&self) -> &Job {
         &self.helper
     }
@@ -308,7 +364,9 @@ impl Prepared {
                 let mut expected = self.consumer;
                 word(&mut expected, 16, COMPUTE);
                 grid.apply(&mut expected);
-                if actual != expected {
+                // Scalar consumers do not preload global X. Only compare the
+                // patched range here. All other bytes were checked above.
+                if actual[16..40] != expected[16..40] {
                     return Err(Error::InvalidJob);
                 }
                 Ok(Completion::Executed(grid))
