@@ -1,0 +1,342 @@
+//! Non-IDVS v7 indexed triangles. The vertex shader runs once per
+//! vertex in the declared range and per instance. Only the tiler reads
+//! the compact index list. The caller checks shader IDs, BO ownership
+//! and inter-record aliases, and rebases all indices and inputs to zero.
+use super::{
+    EXTENDED_INPUT, FOUR_VERTICES, FS, GEOMETRY_BYTES, INPUT_BUFFER, POSITIONS, VARYING_BUFFERS,
+    VARYING_DATA, double, end, list, vec4, word,
+};
+use crate::{
+    Error,
+    raster::{Primitive, RasterState},
+};
+
+pub const MAX_TRIANGLES: usize = 32768;
+// Bound sparse index spans and both writable arrays even when the
+// number of rasterized triangles is small.
+const MAX_PADDED: usize = 6 * MAX_TRIANGLES;
+const ROW: usize = 32;
+/// The old inline input payload is inactive after relocation. Slot 2
+/// must be even for the NPOT continuation at 3. Slot 4 terminates it.
+pub const TABLE: usize = FOUR_VERTICES;
+const _: () = assert!(TABLE.is_multiple_of(32) && TABLE + 5 * 16 <= EXTENDED_INPUT);
+type Record = [u8; GEOMETRY_BYTES];
+type Row = [[f32; 4]; 2];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    vertices: usize,
+    indices: usize,
+    instances: usize,
+    padded: usize,
+}
+
+// Mesa pan_encoder.h pan_padded_vertex_count. Above 19, choose a
+// representable stride from the leading four bits. Non-IDVS uses the
+// actual range, without the additional four-vertex IDVS alignment.
+fn padded(n: usize) -> usize {
+    match n {
+        0..10 => n,
+        10..20 => n.next_multiple_of(2),
+        _ => {
+            let shift = n.ilog2() - 3;
+            let size = match n >> shift {
+                8 => 9,
+                9 => 10,
+                10 | 11 => 12,
+                12 | 13 => 14,
+                _ => 16,
+            };
+            size << shift
+        }
+    }
+}
+
+// A v7 padded field encodes (2*P+1)<<R in 3+5 bits.
+fn encode_padded(value: usize) -> u8 {
+    let r = value.trailing_zeros();
+    let p = value >> (r + 1);
+    debug_assert!(r < 32 && p < 8);
+    (r as u8) | ((p as u8) << 5)
+}
+
+// Mesa pan_compute_npot_divisor. Hardware restores the implicit high
+// bit of the 32-bit numerator and applies the one-bit correction E.
+fn npot(divisor: usize) -> (u8, u32) {
+    let r = divisor.ilog2();
+    let d = divisor as u64;
+    let rounded = (1u64 << (32 + r)) + d / 2;
+    let e = u8::from(rounded % d > d / 2);
+    ((r as u8) | (e << 5), ((rounded / d) - (1 << 31)) as u32)
+}
+
+impl Layout {
+    /// Counts describe one index list shared by every instance.
+    pub fn new(vertices: usize, indices: usize, instances: usize) -> Result<Self, Error> {
+        if !(3..=usize::from(u16::MAX)).contains(&vertices)
+            || !indices.is_multiple_of(3)
+            || indices == 0
+            || instances == 0
+            || indices / 3 > MAX_TRIANGLES / instances
+        {
+            return Err(Error::InvalidExtent);
+        }
+        let padded = if instances == 1 {
+            vertices
+        } else {
+            padded(vertices)
+        };
+        if padded > MAX_PADDED / instances {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self {
+            vertices,
+            indices,
+            instances,
+            padded,
+        })
+    }
+    pub fn vertices(self) -> usize {
+        self.vertices
+    }
+    pub fn indices(self) -> usize {
+        self.indices
+    }
+    pub fn instances(self) -> usize {
+        self.instances
+    }
+    pub fn padded_vertices(self) -> usize {
+        self.padded
+    }
+    pub fn vertex_offset(self) -> usize {
+        0
+    }
+    pub fn instance_offset(self) -> usize {
+        (ROW * self.vertices).next_multiple_of(64)
+    }
+    pub fn index_offset(self) -> usize {
+        self.instance_offset() + (ROW * self.instances).next_multiple_of(64)
+    }
+    pub fn position_offset(self) -> usize {
+        self.index_offset() + (self.indices * 2).next_multiple_of(64)
+    }
+    fn output(self) -> usize {
+        self.padded * self.instances * 16
+    }
+    pub fn varying_offset(self) -> usize {
+        self.position_offset() + self.output().next_multiple_of(64)
+    }
+    pub fn bytes(self) -> usize {
+        self.varying_offset() + self.output().next_multiple_of(64)
+    }
+
+    /// Write only real inputs. Positions and normals are XYZ1. Instance
+    /// attributes consume the two vec4s in the same order as slots 2 and 3.
+    pub fn write(
+        self,
+        out: &mut [u8],
+        vertices: &[Row],
+        instances: &[Row],
+        indices: &[u16],
+    ) -> Result<(), Error> {
+        if out.len() < self.bytes() {
+            return Err(Error::Truncated);
+        }
+        if vertices.len() != self.vertices
+            || instances.len() != self.instances
+            || indices.len() != self.indices
+        {
+            return Err(Error::InvalidExtent);
+        }
+        if indices.iter().any(|&i| usize::from(i) >= self.vertices)
+            || vertices.iter().flatten().any(|v| v[3] != 1.)
+            || vertices
+                .iter()
+                .chain(instances)
+                .flatten()
+                .flatten()
+                .any(|x| !x.is_finite())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        for (start, rows) in [(0, vertices), (self.instance_offset(), instances)] {
+            for (i, [a, b]) in rows.iter().enumerate() {
+                vec4(out, start + i * ROW, *a);
+                vec4(out, start + i * ROW + 16, *b);
+            }
+        }
+        for (i, n) in indices.iter().enumerate() {
+            let off = self.index_offset() + i * 2;
+            out[off..off + 2].copy_from_slice(&n.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn data(self, gpu: u64, arena: u64, data: &[u8]) -> Result<(), Error> {
+        if data.len() < self.bytes() {
+            return Err(Error::Truncated);
+        }
+        let limit = end(arena, data.len() as u64, 64)?;
+        let stop = end(gpu, GEOMETRY_BYTES as u64, 64)?;
+        if arena < stop && gpu < limit {
+            return Err(Error::Overlap);
+        }
+        for (at, n, xyz) in [
+            (0, self.vertices, true),
+            (self.instance_offset(), self.instances, false),
+        ] {
+            for (i, &bytes) in data[at..at + n * ROW].as_chunks::<4>().0.iter().enumerate() {
+                let x = f32::from_le_bytes(bytes);
+                if !x.is_finite() || xyz && i % 4 == 3 && x != 1. {
+                    return Err(Error::InvalidTarget);
+                }
+            }
+        }
+        let at = self.index_offset();
+        if data[at..at + self.indices * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&x| usize::from(u16::from_le_bytes(x)) >= self.vertices)
+        {
+            return Err(Error::InvalidTarget);
+        }
+        Ok(())
+    }
+
+    fn template(self, b: &Record, gpu: u64, arena: u64) -> Result<(), Error> {
+        list::Layout::four_attributes(3)?.check_template(b, gpu, arena, self.bytes())?;
+        crate::occlusion::validate(b, None)?;
+        if b[FS + 8..FS + 12] != [0; 4] || b[352..368] != [0; 16] {
+            return Err(Error::InvalidTarget);
+        }
+        Ok(())
+    }
+
+    fn patch(self, b: &mut Record, gpu: u64, arena: u64) {
+        // pan_jm.c jm_launch_draw: graphics workgroups are (1,N,I).
+        // Both jobs launch the same real vertex count. Padding is a
+        // memory stride and never contributes an invocation or index.
+        let multi = self.instances > 1;
+        let shift = if multi {
+            self.vertices.next_power_of_two().ilog2()
+        } else {
+            32
+        };
+        let invocation = (self.vertices - 1) as u64 | (((self.instances - 1) as u64) << shift);
+        let stride = if multi { encode_padded(self.padded) } else { 0 };
+        for base in [0, super::TILER_JOB] {
+            word(b, base + 32, invocation as u32);
+            word(b, base + 36, 2 << 28 | shift << 22);
+        }
+        b[66] = stride;
+        b[322] = stride;
+        b[233] |= 2; // PRIMITIVE.index_type = UINT16, no restart.
+        word(b, 244, self.indices as u32 - 1);
+        double(b, 248, arena + self.index_offset() as u64);
+        double(b, 128, gpu + TABLE as u64);
+        b[TABLE..TABLE + 3 * 64].fill(0);
+        let form = if multi { 3 } else { 1 };
+        double(b, TABLE, arena | form | (u64::from(stride) << 56));
+        word(b, TABLE + 8, ROW as u32);
+        word(b, TABLE + 12, (self.vertices * ROW) as u32);
+        let (mode, divisor) = if !multi {
+            (1, 0)
+        } else if self.padded.is_power_of_two() {
+            (2, self.padded.trailing_zeros() as u8)
+        } else {
+            let (re, numerator) = npot(self.padded);
+            word(b, TABLE + 48, 32); // continuation, unscaled API divisor 1
+            word(b, TABLE + 52, numerator);
+            word(b, TABLE + 60, 1);
+            (4, re)
+        };
+        double(
+            b,
+            TABLE + 32,
+            (arena + self.instance_offset() as u64) | mode | (u64::from(divisor) << 56),
+        );
+        word(b, TABLE + 40, if multi { ROW as u32 } else { 0 });
+        word(b, TABLE + 44, (self.instances * ROW) as u32);
+        for i in 0..4 {
+            word(
+                b,
+                EXTENDED_INPUT + 8 * i,
+                (191 << 22) | (1 << 9) | if i < 2 { 0 } else { 2 },
+            );
+            word(b, EXTENDED_INPUT + 8 * i + 4, ((i % 2) * 16) as u32);
+        }
+        for (i, offset) in [self.position_offset(), self.varying_offset()]
+            .into_iter()
+            .enumerate()
+        {
+            let desc = VARYING_BUFFERS + 16 * i;
+            double(b, desc, (arena + offset as u64) | 1);
+            word(b, desc + 12, self.output() as u32);
+        }
+        double(b, 336, arena + self.position_offset() as u64);
+    }
+
+    /// Bind a four-input single-triangle template. Chained records keep
+    /// the original job links, dependencies, and shared tiler context.
+    pub fn bind(self, b: &mut Record, gpu: u64, arena: u64, data: &[u8]) -> Result<(), Error> {
+        self.data(gpu, arena, data)?;
+        self.template(b, gpu, arena)?;
+        self.patch(b, gpu, arena);
+        Ok(())
+    }
+
+    pub fn validate(
+        self,
+        state: &RasterState,
+        b: &Record,
+        size: [u32; 2],
+        gpu: u64,
+        arena: u64,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.data(gpu, arena, data)?;
+        state.validate_vertex_inputs()?;
+        if state.primitive != Primitive::Triangles
+            || state.position_z.is_none()
+            || state.position_w.is_some()
+            || state.primitive_id != 0
+            || state.instance_id != 0
+            || state.flat_integer.is_some()
+            || state.texel_extent.is_some()
+            || state.uv.is_some()
+            || state.colors.is_some()
+        {
+            return Err(Error::InvalidTarget);
+        }
+        let mut old = *b;
+        for at in [32, 224, 244] {
+            word(&mut old, at, 2);
+        }
+        for at in [36, 228] {
+            word(&mut old, at, 0x2800_0000);
+        }
+        old[66] = 0;
+        old[322] = 0;
+        old[233] &= !7;
+        double(&mut old, 248, 0);
+        double(&mut old, 128, gpu + INPUT_BUFFER as u64);
+        for i in 0..4 {
+            word(&mut old, EXTENDED_INPUT + 8 * i, (191 << 22) | (1 << 9));
+            word(&mut old, EXTENDED_INPUT + 8 * i + 4, (i * 16) as u32);
+        }
+        for (i, offset) in [POSITIONS, VARYING_DATA].into_iter().enumerate() {
+            let desc = VARYING_BUFFERS + i * 16;
+            double(&mut old, desc, (gpu + offset as u64) | 1);
+            word(&mut old, desc + 12, 48);
+        }
+        double(&mut old, 336, gpu + POSITIONS as u64);
+        self.template(&old, gpu, arena)?;
+        state.validate_primitive(&old, size, false)?;
+        self.patch(&mut old, gpu, arena);
+        if old != *b {
+            return Err(Error::InvalidJob);
+        }
+        Ok(())
+    }
+}

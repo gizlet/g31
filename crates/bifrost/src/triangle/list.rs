@@ -224,7 +224,13 @@ impl Layout {
     // invocations = N-1, only workgroups_z_shift=32, split=min efficient.
     // v7.xml: Primitive.index_count has a separate minus(1) modifier.
     // No instance padding, stride-based divisor, or indexed-vertex job.
-    fn check_template(self, b: &Record, gpu: u64, arena: u64) -> Result<(), Error> {
+    pub(super) fn check_template(
+        self,
+        b: &Record,
+        gpu: u64,
+        arena: u64,
+        extent: usize,
+    ) -> Result<(), Error> {
         let vs = JobHeader::decode(b)?;
         let tiler = JobHeader::decode(&b[TILER_JOB..])?;
         if vs.kind != JobType::Vertex
@@ -279,7 +285,7 @@ impl Layout {
         // Full BO sizes and all other records belong to the submission
         // graph. Here we can additionally exclude the ranges implied by
         // this header, the two entry points and the first report slot.
-        let limit = arena + self.bytes() as u64;
+        let limit = end(arena, extent as u64, 64)?;
         let overlaps = |lo: u64, hi: u64| arena < hi && lo < limit;
         let code = ptr(b, VS);
         let frag = ptr(b, FS);
@@ -380,7 +386,7 @@ impl Layout {
     /// Bind after linking and applying raster state, before chaining.
     pub fn bind(self, b: &mut Record, geometry: u64, arena: u64, len: usize) -> Result<(), Error> {
         self.bounds(geometry, arena, len)?;
-        self.check_template(b, geometry, arena)?;
+        self.check_template(b, geometry, arena, self.bytes())?;
         self.relocate(b, geometry, Some(arena));
         Ok(())
     }
@@ -419,7 +425,7 @@ impl Layout {
         }
         let mut expected = *b;
         self.relocate(&mut expected, geometry, None);
-        self.check_template(&expected, geometry, arena)?;
+        self.check_template(&expected, geometry, arena, self.bytes())?;
         state.validate_primitive(&expected, size, false)?;
         self.relocate(&mut expected, geometry, Some(arena));
         if expected != *b {

@@ -593,3 +593,6 @@ fn four_input_mismatches_cannot_modify_a_record_or_an_arena() {
     );
     assert!(data.iter().all(|&b| b == 0x5a));
 }
+
+#[path = "triangle_list/indexed.rs"]
+mod indexed;
