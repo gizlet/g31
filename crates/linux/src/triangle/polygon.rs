@@ -19,12 +19,26 @@ use std::{
 
 #[derive(Debug)]
 pub struct Expanded<'a> {
-    program: &'a Program,
+    program: Shader<'a>,
     source: Source,
     groups: u32,
     buffer: Buffer,
     ready: Fence,
 }
+#[derive(Debug)]
+enum Shader<'a> {
+    Borrowed(&'a Program),
+    Retained(Arc<Program>),
+}
+impl Shader<'_> {
+    fn get(&self) -> &Program {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Retained(p) => p,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Source {
     Polygon(Layout),
@@ -32,6 +46,24 @@ enum Source {
 }
 
 impl Expanded<'_> {
+    /// A deferred stream owns its linked shader. Require object identity,
+    /// not a compatible replacement from a later link of the same name.
+    pub fn retain(self, owner: &Arc<Program>) -> io::Result<Expanded<'static>> {
+        if !std::ptr::eq(self.program.get(), owner.as_ref()) {
+            return Err(invalid("polygon shader generation changed"));
+        }
+        Ok(Expanded {
+            program: Shader::Retained(owner.clone()),
+            source: self.source,
+            buffer: self.buffer,
+            groups: self.groups,
+            ready: self.ready,
+        })
+    }
+    pub fn completion(&self) -> &Fence {
+        &self.ready
+    }
+
     #[cfg(test)]
     pub(in crate::triangle) fn fixture<'a>(
         device: &Device,
@@ -40,7 +72,7 @@ impl Expanded<'_> {
         status: crate::Status,
     ) -> Expanded<'a> {
         Expanded {
-            program,
+            program: Shader::Borrowed(program),
             source: Source::Polygon(layout(program, primitive).unwrap()),
             groups: 1,
             buffer: Buffer::retirement_fixture(device),
@@ -99,7 +131,7 @@ impl Expanded<'_> {
         }
         super::interface::validate(raster)?;
         Ok(Expanded {
-            program,
+            program: Shader::Borrowed(program),
             source: Source::Geometry {
                 width,
                 indirect: indirect.clone(),
@@ -217,7 +249,7 @@ impl Device {
             crate::submit::ImageUse::Transfer(&buffer, None),
         )?;
         Ok(Expanded {
-            program,
+            program: Shader::Borrowed(program),
             source: Source::Polygon(layout),
             groups,
             buffer,

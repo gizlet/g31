@@ -224,6 +224,7 @@ pub(super) struct Source<'a> {
 }
 
 struct Slice<'a> {
+    occlusion: Option<&'a crate::Occlusion>,
     draw: IndirectBatch<'a>,
     owner: Option<&'a Arc<RenderWrite>>,
 }
@@ -288,6 +289,7 @@ impl Device {
                 ..Default::default()
             },
             None,
+            None,
         )
     }
 
@@ -317,7 +319,7 @@ impl Device {
             SampleMode::Single
         };
         draw.validate_gles(dst.size, mode, state)?;
-        self.render_indirect(dst, offset, clear, draw, mode, inputs, state, None)
+        self.render_indirect(dst, offset, clear, draw, mode, inputs, state, None, None)
     }
 
     #[allow(
@@ -334,6 +336,7 @@ impl Device {
         inputs: &[&Fence],
         state: RasterState,
         owner: Option<&Arc<RenderWrite>>,
+        occlusion: Option<&crate::Occlusion>,
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         validate_shader(draw.program)?;
@@ -363,7 +366,11 @@ impl Device {
             clear,
             Some(vertices),
             None,
-            Some(Slice { draw, owner }),
+            Some(Slice {
+                draw,
+                owner,
+                occlusion,
+            }),
             inputs,
             mode,
             state,
@@ -521,6 +528,7 @@ impl Device {
             draws.resize(
                 stream.triangles,
                 RenderOp::Draw(RasterDraw {
+                    occlusion: indirect.as_ref().and_then(|s| s.occlusion),
                     draw: BatchDraw {
                         program: v.program,
                         uniforms: &[],

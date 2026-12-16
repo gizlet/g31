@@ -183,6 +183,7 @@ impl Device {
                 draw.uniforms = &BLACK_ALPHA;
             }
             RasterDraw {
+                occlusion: None,
                 draw,
                 state,
                 texture,

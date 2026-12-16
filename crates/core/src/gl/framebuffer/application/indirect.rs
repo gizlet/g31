@@ -417,3 +417,44 @@ fn coverage_only_direct_and_indirect_packets_never_claim_a_color_write() {
         Ok(())
     });
 }
+
+#[test]
+fn indirect_query_generation_survives_retry_and_is_poisoned_by_device_loss() {
+    let (_scene, _, _) = setup();
+    let [name] = names(gl!(c"glGenQueries", Generate));
+    let target = 0x8c2f;
+    gl!(c"glBeginQuery", Bind)(target, name);
+    gl!(c"glDrawArraysIndirect", Arrays)(TRIANGLES, ptr(256));
+    gl!(c"glEndQuery", Cap)(target);
+    expect(0);
+    assert!(query::occlusion_pending(name, false, false));
+    current(|c| {
+        let original = c
+            .inputs
+            .gpu_draw
+            .as_ref()
+            .unwrap()
+            .occlusion()
+            .unwrap()
+            .clone();
+        let failure = |_: &gpu_draw::Packet, _| Err::<(), _>(std::io::ErrorKind::WouldBlock.into());
+        assert!(matches!(
+            gpu_draw::reserve(c, failure, || false),
+            Err(g31_abi::BUSY)
+        ));
+        assert!(original.ptr_eq(c.inputs.gpu_draw.as_ref().unwrap().occlusion().unwrap()));
+        assert!(matches!(gpu_draw::reserve(c, failure, || true), Err(-1)));
+        assert!(c.inputs.gpu_draw.is_none() && lost(c));
+        Ok(())
+    });
+    assert!(!query::occlusion_pending(name, false, false));
+    let mut result = 19;
+    let get = gl!(
+        c"glGetQueryObjectuiv",
+        unsafe extern "C" fn(u32, u32, *mut u32)
+    );
+    // SAFETY: a writable sentinel scalar.
+    unsafe { get(name, 0x8866, &mut result) };
+    expect(0x507);
+    assert_eq!(result, 19);
+}

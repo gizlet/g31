@@ -21,6 +21,7 @@ pub(super) extern "C" fn elements(mode: u32, ty: u32, indirect: *const c_void) {
 }
 
 struct Fixed {
+    occlusion: Option<query::Occlusion>,
     program: Arc<Program>,
     raster: raster::State,
     samples: u32,
@@ -48,6 +49,14 @@ pub(super) struct Packet {
 }
 
 impl Packet {
+    pub(super) fn occlusion(&self) -> Option<&query::Occlusion> {
+        self.fixed.occlusion.as_ref()
+    }
+    pub(super) fn mark_failed(&self) {
+        if let Some(q) = self.occlusion() {
+            q.mark_failed();
+        }
+    }
     pub(super) fn written_slots(&self) -> u8 {
         self.fixed.program.output_mask()
     }
@@ -115,6 +124,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     }
     let outputs = draw.program.output_mask();
     let fixed = Fixed {
+        occlusion: c.inputs.queries.occlusion(),
         program: draw.program,
         raster: c
             .raster
@@ -147,7 +157,70 @@ pub(super) struct Submission {
 
 impl Submission {
     pub(super) fn execute(self) -> io::Result<()> {
-        self.group.launch(Duration::from_secs(5))
+        let result = self.group.launch(Duration::from_secs(5));
+        if result.is_err() {
+            self._packet.mark_failed();
+        }
+        result
+    }
+
+    pub(super) fn start(self) -> io::Result<Running> {
+        let (run, finish) = Running::pair();
+        let packet = self._packet;
+        self.group.start(Duration::from_secs(5), move |ok| {
+            if !ok {
+                packet.mark_failed();
+            }
+            drop(packet);
+            finish(ok);
+        })?;
+        Ok(run)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Running(Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>);
+impl Running {
+    pub(super) fn pair() -> (Self, impl FnOnce(bool) + Send + 'static) {
+        let shared = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        (Self(shared.clone()), move |ok| {
+            *shared.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+            shared.1.notify_all();
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn mock() -> (Self, impl FnOnce(bool) + Send + 'static) {
+        Self::pair()
+    }
+
+    fn result(value: Option<bool>) -> io::Result<bool> {
+        match value {
+            Some(false) => Err(io::Error::other("graphics pass failed")),
+            other => Ok(other.is_some()),
+        }
+    }
+
+    pub(super) fn poll(&self) -> io::Result<bool> {
+        match self.0.0.try_lock() {
+            Ok(value) => Self::result(*value),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+            Err(_) => Err(io::Error::other("interrupted graphics completion")),
+        }
+    }
+
+    pub(super) fn wait(&self, timeout: Duration) -> io::Result<()> {
+        let (lock, ready) = self.0.as_ref();
+        let guard = lock
+            .lock()
+            .map_err(|_| io::Error::other("interrupted graphics completion"))?;
+        let (value, _) = ready
+            .wait_timeout_while(guard, timeout, |v| v.is_none())
+            .map_err(|_| io::Error::other("interrupted graphics wait"))?;
+        if Self::result(*value)? {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        }
     }
 }
 
@@ -200,6 +273,7 @@ pub(super) fn reserve<T>(
     let group = match prepare(packet, clear) {
         Ok(group) => group,
         Err(_) if lost() => {
+            packet.mark_failed();
             c.inputs.gpu_draw.take();
             c.inputs.submitted(false);
             return Err(-1);
@@ -263,15 +337,53 @@ impl Packet {
             stride: dst.stride,
             bgra: dst.bgra(),
         };
-        device.prepare_indirect_group_at(
-            target,
-            dst.offset,
-            clear,
-            draw,
-            self.fixed.program.clone(),
-            dst.samples == 4,
-            &[],
-            state,
-        )
+        let query = self
+            .fixed
+            .occlusion
+            .as_ref()
+            .map(|q| q.report(device))
+            .transpose()
+            .map_err(|e| {
+                if e == OUT_OF_MEMORY {
+                    io::ErrorKind::OutOfMemory
+                } else {
+                    io::ErrorKind::Other
+                }
+            })?;
+        device
+            .prepare_indirect_group_at_with_occlusion(
+                target,
+                dst.offset,
+                clear,
+                draw,
+                self.fixed.program.clone(),
+                dst.samples == 4,
+                &[],
+                state,
+                query.as_ref(),
+            )?
+            .reserve_progress()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn poll_never_waits_and_terminal_errors_survive_repeated_observation() {
+    for ok in [false, true] {
+        let (job, done) = Running::mock();
+        assert!(!job.poll().unwrap());
+        assert_eq!(
+            job.wait(Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| job.wait(Duration::from_secs(5)));
+            done(ok);
+            assert_eq!(waiter.join().unwrap().is_ok(), ok);
+        });
+        for _ in 0..2 {
+            assert_eq!(job.poll().ok(), ok.then_some(true));
+            assert_eq!(job.wait(Duration::ZERO).is_ok(), ok);
+        }
     }
 }

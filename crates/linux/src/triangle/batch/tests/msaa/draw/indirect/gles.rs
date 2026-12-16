@@ -133,7 +133,10 @@ fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
 }
 
 fn armed(discard: bool, color: bool) {
-    let d = crate::submit::faults::fixture();
+    let mut d = crate::submit::faults::fixture();
+    // Match the inert file identity used by map() and the restore views.
+    std::sync::Arc::get_mut(&mut d.0).unwrap().id = map()[0].file;
+    let query = crate::Occlusion::inert(&d, 33);
     let bo = Buffer::retirement_fixture(&d);
     let p = shader(discard, color);
     assert_eq!(p.output_mask(), u8::from(color));
@@ -194,6 +197,19 @@ fn armed(discard: bool, color: bool) {
             plan.stream =
                 Some(Stream::with_mode(scratch, maps[4], STREAM_OFFSET, 8, 6, true, mode).unwrap());
             plan.states[first..].fill(state);
+            let application: Vec<_> = draws
+                .iter()
+                .enumerate()
+                .map(|(i, &draw)| RasterDraw {
+                    draw,
+                    state: plan.states[i],
+                    texture: None,
+                    occlusion: (i >= first && discard).then_some(&query),
+                })
+                .collect();
+            plan.queries = crate::triangle::occlusion::Batch::capture(&d, &application).unwrap();
+            let counter = plan.queries.at(first).map(|q| q.counter);
+            assert_eq!(counter.is_some(), discard);
             let mut image = plan.encode(BASE, 0x809).unwrap();
             // Neither a restore nor a future indirectly enabled draw may
             // acquire a stale shader-coverage flag before helper arming.
@@ -205,6 +221,9 @@ fn armed(discard: bool, color: bool) {
             let (space, vt, fs) = plan.graph(&image, maps).unwrap();
             assert!(space.check(&vt).unwrap().handles().contains(&6));
             assert!(!space.check(&fs).unwrap().handles().contains(&6));
+            for jobs in [&vt, &fs] {
+                assert_eq!(space.check(jobs).unwrap().handles().contains(&33), discard);
+            }
             let helper = Helper {
                 counted: false,
                 width: 1,
@@ -242,7 +261,11 @@ fn armed(discard: bool, color: bool) {
             helper.arm(&mut image.draws).unwrap();
             assert!(image.draws[..first] == prior);
             assert!(prior.iter().all(|r| word(r, 528) == 0x2200));
+            for rec in &prior {
+                g31_bifrost::occlusion::validate(rec, None).unwrap();
+            }
             for rec in &image.draws[first..] {
+                g31_bifrost::occlusion::validate(rec, counter).unwrap();
                 let expected = if discard {
                     0x01e1_2200
                 } else if four {

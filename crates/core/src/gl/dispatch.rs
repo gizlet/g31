@@ -62,25 +62,29 @@ impl Drop for Bound {
     }
 }
 thread_local! {static CURRENT:RefCell<Option<Bound>>=const{RefCell::new(None)};}
-static TABLE: GlApi = GlApi {
-    create,
-    destroy,
-    bind,
-    get_proc,
-    record_error,
-    unbind,
-    begin: super::vertex::begin,
-    pending: super::vertex::pending,
-    flush: super::vertex::flush,
-    is_current,
-    configure: super::vertex::configure,
-    clear_mask: super::vertex::clear_mask,
-    framebuffer: super::framebuffer::table,
-    finish_compute: super::vertex::finish,
-    read_pixels: super::pack::read_pixels,
+static TABLE: g31_abi::GlOcclusion = g31_abi::GlOcclusion {
+    base: GlApi {
+        create,
+        destroy,
+        bind,
+        get_proc,
+        record_error,
+        unbind,
+        begin: super::vertex::begin,
+        pending: super::vertex::pending,
+        flush: super::vertex::flush,
+        is_current,
+        configure: super::vertex::configure,
+        clear_mask: super::vertex::clear_mask,
+        framebuffer: super::framebuffer::table,
+        finish_compute: super::vertex::finish,
+        read_pixels: super::pack::read_pixels,
+    },
+    pending: super::vertex::query::occlusion_pending,
+    poll: super::vertex::poll_occlusion,
 };
 pub extern "C" fn table() -> *const GlApi {
-    &TABLE
+    &TABLE.base
 }
 
 pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {

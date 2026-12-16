@@ -83,7 +83,8 @@ impl Inputs {
         let ops = next.triangles - self.clears.len() - usize::from(clear);
         let deferred = expansion.host_bytes()
             + ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
-            + (self.pending.len() + usize::from(draw)) * size_of::<Option<Prepared>>();
+            + (self.pending.len() + usize::from(draw))
+                * (size_of::<Option<Prepared>>() + size_of::<query::Occlusion>());
         let arrays = queue_space(&self.pending, draw)
             + queue_space(&self.clears, clear)
             + queue_space(&self.barriers, entry == Entry::Barrier);

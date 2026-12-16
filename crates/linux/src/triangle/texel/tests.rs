@@ -106,6 +106,7 @@ fn record<'a>(
 ) -> Record<'a> {
     Record {
         geometry: data,
+        counter: None,
         program: Some(p),
         code_bytes: p.code().len() as u64,
         code_offset: 0,

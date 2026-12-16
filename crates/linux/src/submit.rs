@@ -18,8 +18,11 @@ use std::{
 
 const MAX_PENDING: usize = 128;
 const SYNC_FILE: u32 = 1;
+mod credits;
 mod staged;
+mod streams;
 pub(super) use staged::{Continuation, resume_graphics};
+pub use streams::StreamPermit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -285,10 +288,10 @@ impl Reservation {
     }
 
     fn pair(
-        count: &Arc<AtomicUsize>,
+        service: &Progress,
         mut prepare: impl FnMut(Permit) -> io::Result<Self>,
     ) -> io::Result<[Self; 2]> {
-        let [head, tail] = Permit::take_many(count)?;
+        let [head, tail] = service.take_many()?;
         Ok([prepare(head)?, prepare(tail)?])
     }
 
@@ -730,12 +733,16 @@ impl std::fmt::Debug for Quarantine {
 }
 
 struct Accepted {
+    stream: Option<Box<streams::Stream>>,
     job: Option<Pending>,
     quarantine: Arc<Quarantine>,
 }
 
 impl Accepted {
     fn advance(&mut self) -> bool {
+        if let Some(stream) = self.stream.as_mut() {
+            return stream.advance();
+        }
         if self.job.as_mut().is_some_and(|job| job.advance()) {
             self.job.take();
             return true;
@@ -767,6 +774,8 @@ impl Drop for Accepted {
 pub(super) struct Progress {
     wake: UnixStream,
     sender: mpsc::Sender<Accepted>,
+    logical: Arc<AtomicUsize>,
+    credits: credits::Credits,
     count: Arc<AtomicUsize>,
     quarantine: Arc<Quarantine>,
 }
@@ -777,22 +786,30 @@ impl Progress {
         wake.set_nonblocking(true)?;
         reader.set_nonblocking(true)?;
         let (sender, receiver) = mpsc::channel();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("g31-retire".into())
-            .spawn(move || retire(reader, receiver))?;
+            .spawn(move || retire(reader, receiver))?
+            .thread()
+            .id();
         Ok(Self {
             wake,
             sender,
+            logical: Arc::new(AtomicUsize::new(0)),
+            credits: credits::Credits::new(worker),
             count: Arc::new(AtomicUsize::new(0)),
             quarantine: Arc::new(Quarantine(Mutex::new(Vec::with_capacity(MAX_PENDING)))),
         })
     }
 
     fn enqueue(&self, pending: Pending) -> io::Result<()> {
-        let accepted = Accepted {
+        self.send(Accepted {
             job: Some(pending),
+            stream: None,
             quarantine: self.quarantine.clone(),
-        };
+        })
+    }
+
+    fn send(&self, accepted: Accepted) -> io::Result<()> {
         self.sender
             .send(accepted)
             .map_err(|_| io::Error::other("GPU completion service stopped"))?;
@@ -804,7 +821,7 @@ impl Progress {
 }
 
 fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>) {
-    let mut jobs: Vec<Accepted> = Vec::with_capacity(MAX_PENDING);
+    let mut jobs: Vec<Accepted> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     loop {
         if jobs.is_empty() {
@@ -913,7 +930,7 @@ impl Device {
             return Fence::create(self, true);
         };
         let progress = self.progress()?;
-        let permit = Permit::take(&progress.count)?;
+        let permit = progress.take()?;
         let fence = Fence::create(self, false)?;
         let mut arg = drm::SyncHandle {
             handle: fence.0.handle,
@@ -981,13 +998,13 @@ impl Device {
     }
 
     pub(super) fn reserve_visibility(&self) -> io::Result<[Reservation; 2]> {
-        Reservation::pair(&self.progress()?.count, |permit| {
+        Reservation::pair(self.progress()?.as_ref(), |permit| {
             Reservation::one(self, permit)
         })
     }
 
     pub(super) fn reserve_indirect_consumer(&self) -> io::Result<Reservation> {
-        Reservation::one(self, Permit::take(&self.progress()?.count)?)
+        Reservation::one(self, self.progress()?.take()?)
     }
 
     pub(super) fn submit_reserved(
@@ -1051,7 +1068,7 @@ impl Device {
             None if matches!(usage, ImageUse::Visibility(..)) => {
                 return Err(invalid("missing visibility reservation"));
             }
-            None => Reservation::one(self, Permit::take(&progress.count)?)?,
+            None => Reservation::one(self, progress.take()?)?,
         };
         let (mut pending, spare) = reservation.pending(deps, buffers);
         let fence = pending.fence.clone();
@@ -1274,6 +1291,7 @@ pub(crate) mod faults {
     mod gather;
     mod image_store;
     mod indirect;
+    mod streams;
     mod timestamp;
     mod visibility_pair;
     mod workgroup;
@@ -1373,6 +1391,8 @@ pub(crate) mod faults {
         let service = Arc::new(Progress {
             wake: UnixStream::pair().unwrap().0,
             sender,
+            logical: Arc::new(AtomicUsize::new(0)),
+            credits: credits::Credits::new(std::thread::current().id()),
             count: Arc::new(AtomicUsize::new(0)),
             quarantine: Arc::new(Quarantine(Mutex::new(Vec::with_capacity(MAX_PENDING)))),
         });

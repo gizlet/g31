@@ -2,6 +2,7 @@
 pub mod blit;
 pub mod copy;
 pub mod interop;
+pub mod occlusion;
 pub mod open_file;
 pub mod pixel;
 pub mod surface;
@@ -64,6 +65,12 @@ pub const GL_COPY_TEX: u64 = 1 << 40;
 /// A copy callback loaned for one legacy display list execution.
 pub const GL_COPY_LIST: u64 = 1 << 41;
 pub const COMPUTE_ATOMIC: u64 = 1 << 42;
+/// The GL table appends a submission predicate and poll for occlusion queries.
+pub const GL_OCCLUSION: u64 = 1 << 43;
+/// Submitted, with completion and attachment publication still outstanding.
+pub const OCCLUSION_PENDING: i32 = 1;
+/// No new batch accepted. Keep the recorded commands for another poll.
+pub const OCCLUSION_RETRY: i32 = 2;
 pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
@@ -1060,6 +1067,45 @@ pub struct GlApi {
 }
 
 #[repr(C)]
+pub struct GlOcclusion {
+    pub base: GlApi,
+    /// A valid result getter for this context and ID must submit pending
+    /// raster work. The final flags denote desktop-only and 64-bit getters.
+    /// This callback never waits, changes GL state or records an error.
+    pub pending: extern "C" fn(u32, bool, bool) -> bool,
+    /// Default surface arguments follow FrameApi::flush_depth. For a
+    /// bound FBO pass null handles, zero dimensions and false. Return
+    /// zero on completion, OCCLUSION_PENDING or OCCLUSION_RETRY without
+    /// waiting on the GPU, or a negative ordinary submission error.
+    pub poll: unsafe extern "C" fn(Handle, Handle, u32, u32, u32, u32, Handle, bool) -> i32,
+}
+
+impl Api {
+    /// # Safety
+    /// The provider must keep the advertised table resident for this borrow.
+    pub unsafe fn gl_occlusion(&self) -> Option<&GlOcclusion> {
+        let required = SHADER_OBJECTS
+            | CONDITIONAL_BIND
+            | LINEAR_DRAWS
+            | RASTER
+            | FRAMEBUFFER
+            | GL_COMPUTE
+            | GL_PIXEL_TRANSFER
+            | GL_OCCLUSION;
+        if !self.header.supports(MAJOR, MINOR, API_BYTES, required) {
+            return None;
+        }
+        // SAFETY: check every prefix feature before fetching or widening
+        // the resident GL pointer. Old tables end at read_pixels or earlier.
+        let table = (self.gl)().cast::<GlOcclusion>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+}
+
+#[repr(C)]
 pub struct FrameReplay {
     pub base: FrameCopy,
     pub copy: extern "C" fn(copy::Request, copy::Apply),
@@ -1435,6 +1481,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(pixel::Source, top_down), 20);
         assert_eq!(std::mem::offset_of!(FrameApi, blit), 48);
         assert_eq!(size_of::<FrameApi>(), 56);
+        assert_eq!(GL_OCCLUSION, 1 << 43);
+        assert_eq!(std::mem::offset_of!(GlOcclusion, base), 0);
+        assert_eq!(std::mem::offset_of!(GlOcclusion, pending), 120);
+        assert_eq!(std::mem::offset_of!(GlOcclusion, poll), 128);
+        assert_eq!(size_of::<GlOcclusion>(), 136);
         assert_eq!(GL_COPY_TEX, 1 << 40);
         assert_eq!(std::mem::offset_of!(FrameCopy, base), 0);
         assert_eq!(std::mem::offset_of!(FrameCopy, copy_tex), 56);

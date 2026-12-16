@@ -1,6 +1,7 @@
 //! Validate the full stream before taking a snapshot. Each split is an
 //! operation boundary and preserves every live color and depth sample.
 use super::super::batch::blends;
+use super::super::pass::stream::{Identity, Kind, Position, StreamCursor};
 use super::*;
 use frame::Plane;
 
@@ -14,6 +15,57 @@ struct Budget {
     mode: SampleMode,
 }
 const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 * 9 + 8));
+
+// Each JS1 patch handles 64 consecutive compacted GS primitives. Bound
+// the number of commands without merging across changes to any of the
+// ten VS push words used by batch::indirect::Schedule. The final four
+// words are constant. A scissor can change the depth of points and lines.
+const PATCH_LANES: usize = 64;
+const _: () = assert!(MAX_GS_PATCHES < 32);
+
+#[derive(Default)]
+struct Patches<'a> {
+    last: Option<(&'a crate::Expanded<'a>, u32, &'a RasterState)>,
+    lanes: usize,
+    count: usize,
+}
+impl<'a> Patches<'a> {
+    fn admit(&mut self, op: &'a MrtOp<'a>) -> bool {
+        let prior = self.last.take();
+        let MrtOp::Expanded {
+            draw,
+            source,
+            triangle,
+            ..
+        } = op
+        else {
+            return true;
+        };
+        if source.indirect().is_none() {
+            return true;
+        }
+        let state = &draw.state;
+        let consecutive = self.lanes < PATCH_LANES
+            && prior.is_some_and(|(old, index, prev)| {
+                std::ptr::eq(old,*source) && index.checked_add(1)==Some(*triangle)
+                // The hardware scheduler compares its vertex offsets as f32.
+                && *triangle <= (1 << 24) / state.primitive.vertices() as u32
+                && state.viewport==prev.viewport && state.flip_y==prev.flip_y
+                && state.scissor==prev.scissor
+                && state.depth_range.map(f32::to_bits)==prev.depth_range.map(f32::to_bits)
+            });
+        if !consecutive {
+            if self.count == MAX_GS_PATCHES {
+                return false;
+            }
+            self.count += 1;
+            self.lanes = 0;
+        }
+        self.last = Some((*source, *triangle, state));
+        self.lanes += 1;
+        true
+    }
+}
 
 fn written(masks: [u8; 8]) -> u8 {
     masks
@@ -52,14 +104,7 @@ impl Budget {
             }
         }
     }
-    fn run<F>(
-        self,
-        mut ops: &[MrtOp<'_>],
-        inputs: &[&F],
-        mut barriers: &[usize],
-        mut wait: impl FnMut(&F) -> io::Result<()>,
-        mut send: impl FnMut(&[MrtOp<'_>], bool, usize, &[&F]) -> io::Result<F>,
-    ) -> io::Result<F> {
+    fn validate(self, ops: &[MrtOp<'_>], barriers: &[usize]) -> io::Result<()> {
         // The first send can already publish snapshot copies and write
         // all attachments. Reject an invalid tail before any such work.
         let total = ops.len();
@@ -71,65 +116,91 @@ impl Budget {
         for op in ops {
             self.draws(op)?;
         }
+        Ok(())
+    }
+
+    fn cut(
+        self,
+        ops: &[MrtOp<'_>],
+        barriers: &[usize],
+        continued: bool,
+        pos: &mut Position,
+        stepping: bool,
+    ) -> io::Result<(std::ops::Range<usize>, usize)> {
+        let mut draws = if continued { self.next } else { self.first };
+        let mut end = 0;
+        let mut code = blends::CodeBudget::default();
+        let mut patches = Patches::default();
+        // A leading barrier at zero submits the initial load alone.
+        // Track its consumption separately from the operation index.
+        let start = pos.at;
+        let stop = barriers.get(pos.barrier).copied().unwrap_or(ops.len());
+        if stop < start || stop > ops.len() || continued && stop == start {
+            return Err(invalid("invalid MRT continuation boundary"));
+        }
+        let limit = stop - start;
+        for op in &ops[start..stop] {
+            let cost = self.draws(op)?;
+            if draws + cost > MAX_BATCH_DRAWS || stepping && !patches.admit(op) {
+                break;
+            }
+            if let MrtOp::Draw { blend, masks, .. } | MrtOp::Expanded { blend, masks, .. } = op {
+                let draw = op.raster()?;
+                if !code.admit(
+                    &draw,
+                    blends::indexed(
+                        draw.draw.program,
+                        self.active,
+                        writable(*masks, self.opaque),
+                        blend,
+                    ),
+                    self.mode,
+                )? {
+                    break;
+                }
+            }
+            draws += cost;
+            end += 1;
+            // Keep temporary uniforms bounded even on colorless clears.
+            if end == MAX_BATCH_DRAWS {
+                break;
+            }
+        }
+        if end == 0 && limit != 0 {
+            return Err(invalid("insufficient MRT batch space"));
+        }
+
+        if end == limit && pos.barrier < barriers.len() {
+            pos.barrier += 1;
+        }
+        pos.at += end;
+        Ok((start..pos.at, draws))
+    }
+
+    fn run<F>(
+        self,
+        ops: &[MrtOp<'_>],
+        inputs: &[&F],
+        barriers: &[usize],
+        mut wait: impl FnMut(&F) -> io::Result<()>,
+        mut send: impl FnMut(&[MrtOp<'_>], bool, usize, &[&F]) -> io::Result<F>,
+    ) -> io::Result<F> {
+        self.validate(ops, barriers)?;
         let mut prior = None;
+        let mut position = Position::default();
         loop {
-            let mut draws = if prior.is_some() {
-                self.next
-            } else {
-                self.first
-            };
-            let mut end = 0;
-            let mut code = blends::CodeBudget::default();
-            // Barrier positions count API operations, never the internal
-            // load geometry or triangles synthesized for partial clears.
-            let position = total - ops.len();
-            let limit = barriers.first().copied().unwrap_or(total) - position;
-            for op in &ops[..limit] {
-                let cost = self.draws(op)?;
-                if draws + cost > MAX_BATCH_DRAWS {
-                    break;
-                }
-                if let MrtOp::Draw { blend, masks, .. } | MrtOp::Expanded { blend, masks, .. } = op
-                {
-                    let draw = op.raster()?;
-                    if !code.admit(
-                        &draw,
-                        blends::indexed(
-                            draw.draw.program,
-                            self.active,
-                            writable(*masks, self.opaque),
-                            blend,
-                        ),
-                        self.mode,
-                    )? {
-                        break;
-                    }
-                }
-                draws += cost;
-                end += 1;
-                // Keep temporary uniforms bounded even on colorless clears.
-                if end == MAX_BATCH_DRAWS {
-                    break;
-                }
-            }
-            if end == 0 && limit != 0 {
-                return Err(invalid("insufficient MRT batch space"));
-            }
-            if end == limit && !barriers.is_empty() {
-                barriers = &barriers[1..];
-            }
-            let (batch, tail) = ops.split_at(end);
+            let (range, draws) = self.cut(ops, barriers, prior.is_some(), &mut position, false)?;
+            let batch = &ops[range];
             let ready = if let Some(previous) = &prior {
                 wait(previous)?;
                 send(batch, true, draws, &[previous])?
             } else {
                 send(batch, false, draws, inputs)?
             };
-            if tail.is_empty() {
+            if position.at == ops.len() {
                 return Ok(ready);
             }
             prior = Some(ready);
-            ops = tail;
         }
     }
 }
@@ -142,6 +213,18 @@ pub(super) struct Pass<'a> {
     pub frame: Frame,
     budget: Budget,
 }
+fn aliases_attachment(
+    colors: &[Option<MrtColor<'_>>],
+    depth: Option<DepthStencil<'_>>,
+    bo: &Buffer,
+) -> bool {
+    colors
+        .iter()
+        .flatten()
+        .any(|c| c.target.buffer.handle() == bo.handle())
+        || depth.is_some_and(|z| z.buffer.handle() == bo.handle())
+}
+
 fn check(
     device: &Device,
     target: ColorAttachment<'_>,
@@ -189,13 +272,7 @@ impl<'a> Pass<'a> {
             count: colors.len(),
             slots: [None; 8],
         };
-        let feedback = |bo: &Buffer| {
-            colors
-                .iter()
-                .flatten()
-                .any(|c| c.target.buffer.handle() == bo.handle())
-                || depth.is_some_and(|z| z.buffer.handle() == bo.handle())
-        };
+        let feedback = |bo: &Buffer| aliases_attachment(colors, depth, bo);
         let mut seeds = n * usize::from(restore);
         for (i, slot) in colors.iter().copied().enumerate() {
             let Some(MrtColor {
@@ -272,12 +349,31 @@ impl<'a> Pass<'a> {
             first: 2 * seeds,
             next: 2 * n * (active.count_ones() as usize + usize::from(depth.is_some())),
         };
+        let mut pass = Self {
+            colors,
+            primary,
+            depth,
+            mode,
+            frame,
+            budget,
+        };
+        pass.validate_ops(device, ops)?;
+        Ok(pass)
+    }
+    fn validate_ops(&mut self, device: &Device, ops: &[MrtOp<'_>]) -> io::Result<()> {
+        let frame = &mut self.frame;
+        let size = frame.extent;
+        let primary = self.primary;
+        let colors = self.colors;
+        let depth = self.depth;
+        let feedback = |bo: &Buffer| aliases_attachment(colors, depth, bo);
         for op in ops {
             if let MrtOp::Expanded { source, .. } = op {
                 source.check_device(device)?;
             }
             if !matches!(op, MrtOp::Clear { .. }) {
                 let draw = op.raster()?;
+                draw.check_query(device)?;
                 let d = draw.draw;
                 let t = d.triangle;
                 if t.size != size
@@ -306,14 +402,7 @@ impl<'a> Pass<'a> {
                     .max(8 - d.program.output_mask().leading_zeros() as usize);
             }
         }
-        Ok(Self {
-            colors,
-            primary,
-            depth,
-            mode,
-            frame,
-            budget,
-        })
+        Ok(())
     }
 }
 
@@ -372,8 +461,68 @@ impl Device {
             },
         )
     }
+    /// Submit one ordered MRT segment. Supply the original operations
+    /// and barriers on each call. Keep all attachments exclusive until
+    /// the final fence succeeds and this returns None.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Same MRT contract with explicit continuation state"
+    )]
+    pub fn render_pass_step_mrt_ordered(
+        &self,
+        colors: &[Option<MrtColor<'_>>],
+        ops: &[MrtOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        samples: u32,
+        barriers: &[usize],
+        cursor: &mut StreamCursor,
+        previous: Option<&Fence>,
+    ) -> io::Result<Option<Fence>> {
+        let kind = Kind::Mrt {
+            samples,
+            barriers: barriers.len(),
+        };
+        let key = Identity::new(self, kind, colors, depth, restore, ops.len());
+        cursor.advance(key, previous, |pos, deps| {
+            let continued = !deps.is_empty();
+            let mut pass = Pass::new(
+                self,
+                colors,
+                depth,
+                restore,
+                samples,
+                if continued { &[] } else { ops },
+            )?;
+            if !continued {
+                pass.budget.validate(ops, barriers)?;
+                pos.slots = pass.frame.count;
+            }
+            let (range, count) = pass.budget.cut(ops, barriers, continued, pos, true)?;
+            let batch = &ops[range];
+            if continued {
+                // Validate every rebuilt active draw. Preserve disabled
+                // trailing exports first observed elsewhere in the pass.
+                pass.validate_ops(self, batch)?;
+                if pass.frame.count > pos.slots {
+                    return Err(invalid("changed MRT export slots"));
+                }
+                pass.frame.count = pos.slots;
+            }
+            pass.submit(
+                self,
+                batch,
+                continued,
+                restore || continued && depth.is_some(),
+                count,
+                deps,
+            )
+        })
+    }
 }
 
+#[cfg(test)]
+mod steps;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +530,7 @@ mod tests {
     fn operation(p: &Program) -> MrtOp<'_> {
         MrtOp::Draw {
             draw: RasterDraw {
+                occlusion: None,
                 draw: BatchDraw {
                     program: p,
                     uniforms: &[0.; 4],
@@ -423,6 +573,7 @@ mod tests {
         assert!(failed.check_device(&device).is_err());
         let other = graphics::link_with_clip_distances(&vs, &fs, 255).unwrap();
         let draw = RasterDraw {
+            occlusion: None,
             draw: BatchDraw {
                 program: &program,
                 uniforms: &[0., 1.],
@@ -567,6 +718,7 @@ mod tests {
             .iter()
             .map(|blend| MrtOp::Draw {
                 draw: RasterDraw {
+                    occlusion: None,
                     draw: BatchDraw {
                         program: &p,
                         uniforms: &[],

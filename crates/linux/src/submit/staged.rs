@@ -5,7 +5,7 @@ use super::*;
 
 impl Device {
     pub(crate) fn reserve_draw(&self) -> io::Result<[Reservation; 3]> {
-        let [a, b, c] = Permit::take_many(&self.progress()?.count)?;
+        let [a, b, c] = self.progress()?.take_many()?;
         Ok([
             Reservation::one(self, a)?,
             Reservation::one(self, b)?,

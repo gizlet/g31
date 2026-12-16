@@ -1,6 +1,7 @@
 //! GLES indirect draws use an exclusive lease across the entire logical
 //! command. No intervening context may consume a partial color result.
 use super::*;
+mod progress;
 use crate::submit::{SampleReads, dependencies};
 use g31_bifrost::draw_indirect::{MAX_INSTANCES, MAX_VERTICES};
 use std::time::{Duration, Instant};
@@ -65,6 +66,7 @@ fn slices(draw: IndirectBatch<'_>, mode: SampleMode) -> impl Iterator<Item = Ind
 // Admission pins the destination and every live input domain. No ioctl
 // can have been accepted when this step returns an error.
 struct Admission {
+    occlusion: Option<crate::Occlusion>,
     device: Device,
     target: Buffer,
     size: [u32; 2],
@@ -83,6 +85,7 @@ struct Admission {
 /// leases and preserves all prior contents. No client borrow is retained.
 #[must_use]
 pub struct PreparedIndirectGroup {
+    progress: Option<crate::submit::StreamPermit>,
     admission: Admission,
     program: Arc<Program>,
     command: (Buffer, u64),
@@ -98,7 +101,10 @@ pub struct PreparedIndirectGroup {
 impl PreparedIndirectGroup {
     /// Consume the draw outside the caller's locks. Never replay a failed
     /// launch, even if the reported error would normally be transient.
-    pub fn launch(self, timeout: Duration) -> io::Result<()> {
+    pub fn launch(mut self, timeout: Duration) -> io::Result<()> {
+        // A caller choosing the synchronous path no longer needs a
+        // continuation slot, even if the initial plan reserved one.
+        self.progress.take();
         self.admission.launch(self.draw(), timeout)
     }
 
@@ -152,10 +158,36 @@ impl Device {
         inputs: &[&Fence],
         state: RasterState,
     ) -> io::Result<PreparedIndirectGroup> {
+        self.prepare_indirect_group_at_with_occlusion(
+            dst, offset, clear, draw, program, samples4, inputs, state, None,
+        )
+    }
+
+    /// Validate and reserve one full GLES draw before dequeuing the GL
+    /// packet. The retained program must be the exact linked generation.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Retain all immutable draw and target bindings"
+    )]
+    pub fn prepare_indirect_group_at_with_occlusion(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        draw: IndirectBatch<'_>,
+        program: Arc<Program>,
+        samples4: bool,
+        inputs: &[&Fence],
+        state: RasterState,
+        occlusion: Option<&crate::Occlusion>,
+    ) -> io::Result<PreparedIndirectGroup> {
+        if let Some(q) = occlusion {
+            q.check(self)?;
+        }
         if !std::ptr::eq(program.as_ref(), draw.program) {
             return Err(invalid("different indirect shader generation"));
         }
-        let admission = self.admit_group(
+        let mut admission = self.admit_group(
             dst,
             offset,
             clear,
@@ -164,7 +196,9 @@ impl Device {
             inputs,
             state,
         )?;
+        admission.occlusion = occlusion.cloned();
         Ok(PreparedIndirectGroup {
+            progress: None,
             admission,
             program,
             command: (draw.command.clone(), draw.command_offset),
@@ -255,6 +289,7 @@ impl Device {
         let reads = draw.reads(dst.buffer, None)?;
         let writer = RenderWrite::group(dst.buffer)?;
         Ok(Admission {
+            occlusion: None,
             device: self.clone(),
             target: dst.buffer.clone(),
             size: dst.size,
@@ -273,24 +308,34 @@ impl Device {
 
 impl Admission {
     fn launch(&self, draw: IndirectBatch<'_>, timeout: Duration) -> io::Result<()> {
+        self.run(draw, timeout, |slice, load, waits, owner| {
+            self.issue(slice, load, waits, owner)
+        })
+    }
+    fn issue(
+        &self,
+        slice: IndirectBatch<'_>,
+        load: Option<[u8; 4]>,
+        waits: &[&Fence],
+        owner: &Arc<RenderWrite>,
+    ) -> io::Result<Fence> {
         let dst = ColorAttachment {
             buffer: &self.target,
             size: self.size,
             stride: self.stride,
             bgra: self.bgra,
         };
-        self.run(draw, timeout, |slice, load, waits, owner| {
-            self.device.render_indirect(
-                dst,
-                self.offset,
-                load,
-                slice,
-                self.mode,
-                waits,
-                self.state,
-                Some(owner),
-            )
-        })
+        self.device.render_indirect(
+            dst,
+            self.offset,
+            load,
+            slice,
+            self.mode,
+            waits,
+            self.state,
+            Some(owner),
+            self.occlusion.as_ref(),
+        )
     }
     fn run(
         &self,

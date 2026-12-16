@@ -46,6 +46,8 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GL_COPY_TEX (UINT64_C(1) << 40)
 #define G31_GL_COPY_LIST (UINT64_C(1) << 41)
 #define G31_COMPUTE_ATOMIC (UINT64_C(1) << 42)
+#define G31_GL_OCCLUSION (UINT64_C(1) << 43)
+enum { G31_OCCLUSION_PENDING = 1, G31_OCCLUSION_RETRY = 2 };
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
 #define G31_INDIRECT_DRAWS 64u
@@ -334,6 +336,20 @@ struct g31_gl_api {
      * return a GL error or zero. Pack buffer offsets may be zero. */
     uint32_t (*read_pixels)(struct g31_pixel_request, struct g31_pixel_source,
                             void *reader, g31_fetch_row fetch);
+};
+/* G31_GL_OCCLUSION. The vendor checks this before a query result
+ * request. True means that the current context still has raster work
+ * to submit. Does not submit, wait or alter the current GL error. */
+struct g31_gl_occlusion {
+    struct g31_gl_api base;
+    bool (*pending)(uint32_t query, bool desktop_only, bool wide);
+    /* Borrow the default attachments as for flush_depth, or supply
+     * zero for every argument when an application FBO is bound.
+     * Zero means complete. PENDING means accepted but still running.
+     * RETRY means no new work was accepted. Errors are negative. */
+    int32_t (*poll)(void *render, void *storage, uint32_t width,
+                    uint32_t height, uint32_t stride, uint32_t format,
+                    void *depth, bool preserve);
 };
 /* Linear single-sample color. Byte offsets start at the bound BO's base.
  * vertices is a GPU buffer containing location 0 float pairs. Zero stride

@@ -83,6 +83,7 @@ impl SampledImage {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RasterDraw<'a> {
+    pub occlusion: Option<&'a crate::Occlusion>,
     pub draw: BatchDraw<'a>,
     pub state: RasterState,
     pub texture: Option<&'a SampledImage>,

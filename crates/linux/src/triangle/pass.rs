@@ -7,7 +7,7 @@ pub use msaa::ResolveRegion;
 mod probe;
 #[cfg(test)]
 mod snapshot_tests;
-mod stream;
+pub(in crate::triangle) mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
 use crate::{
     BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
@@ -15,6 +15,7 @@ use crate::{
 };
 use g31_bifrost::triangle::SampleMode;
 use std::{io, sync::OnceLock};
+pub use stream::StreamCursor;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ColorAttachment<'a> {
@@ -195,6 +196,7 @@ pub(super) fn quad<'a>(
     state: RasterState,
 ) -> [RasterDraw<'a>; 2] {
     super::sampled::quad(program).map(|base| RasterDraw {
+        occlusion: None,
         draw: BatchDraw {
             program,
             uniforms,
@@ -398,6 +400,7 @@ impl Device {
         for op in ops {
             colors.push(match op {
                 RenderOp::Draw(r) => {
+                    r.check_query(self)?;
                     if r.draw.triangle.size != dst.size || r.draw.triangle.stride != dst.stride {
                         return Err(invalid("draw extent differs from its pass"));
                     }

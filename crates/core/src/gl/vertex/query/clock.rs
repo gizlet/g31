@@ -11,7 +11,7 @@ mod tests;
 pub(in crate::gl) const TIMESTAMP: u32 = 0x8e28;
 pub(super) const TIME_ELAPSED: u32 = 0x88bf;
 pub(super) const ELAPSED: usize = 2;
-const STAMP: usize = 3;
+const STAMP: usize = 4;
 const LOST: u32 = 0x0507;
 const TICK_MASK: u64 = (1 << SYSTEM_TIMESTAMP_BITS) - 1;
 const HALF: u64 = 1 << (SYSTEM_TIMESTAMP_BITS - 1);
@@ -109,6 +109,9 @@ impl Queries {
         }
         self.timers.pending = None;
         Ok(true)
+    }
+    pub(in crate::gl::vertex) fn poll_timers(&mut self) -> Result<bool> {
+        self.retire(false)
     }
     pub(in crate::gl::vertex) fn finish_timers(&mut self) -> Result<()> {
         if self.retire(true)? {

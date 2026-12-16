@@ -275,6 +275,30 @@ pub(super) fn readable(store: &Store) -> Result<MutexGuard<'_, Bytes>> {
     Ok(bytes)
 }
 
+// Ordinary recording may throttle when a queue is full. Availability
+// queries can only reap completed work, even at the high-water mark.
+pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
+    let storage = &c.inputs.storage;
+    if storage.failed.load(Ordering::Acquire)
+        || c.frames.device.as_ref().is_some_and(Device::is_lost)
+    {
+        return Err(CONTEXT_LOST);
+    }
+    if storage
+        .generated
+        .iter()
+        .any(|f| f.status() == Status::Active)
+        || storage
+            .pending
+            .iter()
+            .any(|s| s.write.fence.status() == Status::Active)
+    {
+        return Ok(false);
+    }
+    progress(c, false)?;
+    Ok(c.inputs.storage.images.is_empty() && c.inputs.queries.poll_timers()?)
+}
+
 pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
     if c.inputs.submission_failed
         || c.inputs.storage.failed.load(Ordering::Acquire)

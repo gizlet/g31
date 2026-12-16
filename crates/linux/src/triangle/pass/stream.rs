@@ -11,6 +11,121 @@ use std::{io, time::Duration};
 // two-triangle clear. It must always be able to make forward progress.
 const _: () = assert!(MAX_BATCH_DRAWS >= 2 * (4 + 4 + 1));
 
+/// One ordered color/depth pass. Rebuild the same operations and barriers
+/// for every call, retaining the resources for the entire stream. The
+/// cursor borrows no command data and cannot be cloned to replay a prefix.
+#[derive(Default, Debug)]
+pub struct StreamCursor {
+    waiting: Option<(Identity, u64)>,
+    closed: bool,
+    next: Position,
+}
+
+#[derive(Default, Debug)]
+pub(in crate::triangle) struct Position {
+    pub at: usize,
+    pub barrier: usize,
+    pub slots: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::triangle) enum Kind {
+    Single,
+    Layered,
+    Mrt { samples: u32, barriers: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Plane {
+    generation: u64,
+    size: [u32; 2],
+    stride: u32,
+    offset: u64,
+    bgra: bool,
+    opaque: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::triangle) struct Identity {
+    file: u64,
+    kind: Kind,
+    slots: usize,
+    colors: [Option<Plane>; 8],
+    depth: Option<(u64, u32)>,
+    restore: bool,
+    len: usize,
+}
+
+impl Identity {
+    pub(in crate::triangle) fn new(
+        device: &Device,
+        kind: Kind,
+        colors: &[Option<crate::MrtColor<'_>>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        len: usize,
+    ) -> Self {
+        Self {
+            file: device.id(),
+            kind,
+            slots: colors.len(),
+            colors: std::array::from_fn(|i| {
+                let c = colors.get(i).copied().flatten()?;
+                Some(Plane {
+                    generation: c.target.buffer.generation(),
+                    size: c.target.size,
+                    stride: c.target.stride,
+                    offset: c.offset,
+                    bgra: c.target.bgra,
+                    opaque: c.opaque,
+                })
+            }),
+            depth: depth.map(|z| (z.buffer.generation(), z.stride)),
+            restore,
+            len,
+        }
+    }
+}
+
+impl StreamCursor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // The final fence needs a turn too. A failed predecessor or a failed
+    // submit poisons this cursor, even when only a snapshot was accepted.
+    pub(in crate::triangle) fn advance(
+        &mut self,
+        identity: Identity,
+        previous: Option<&Fence>,
+        submit: impl FnOnce(&mut Position, &[&Fence]) -> io::Result<Fence>,
+    ) -> io::Result<Option<Fence>> {
+        if self.closed {
+            return Err(invalid("render stream already stopped"));
+        }
+        match (&self.waiting, previous) {
+            (None, None) => (),
+            (Some((key, id)), Some(f)) if *key == identity && f.id() == *id => {
+                let status = f.status();
+                if status == crate::Status::Active {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.closed = true;
+                status.result()?;
+                if self.next.at == identity.len {
+                    return Ok(None);
+                }
+            }
+            _ => return Err(invalid("render stream or predecessor mismatch")),
+        }
+        self.closed = true;
+        let fence = submit(&mut self.next, previous.as_slice())?;
+        self.waiting = Some((identity, fence.id()));
+        self.closed = false;
+        Ok(Some(fence))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Pass {
     size: [u32; 2],
@@ -45,6 +160,43 @@ impl Pass {
         Ok(())
     }
 
+    fn cut<'a>(
+        self,
+        load: ColorLoad<'a>,
+        ops: &[RenderOp<'_>],
+        continued: bool,
+    ) -> io::Result<(ColorLoad<'a>, usize, bool)> {
+        let load = if continued { ColorLoad::Keep } else { load };
+        let restore = if continued { self.depth } else { self.restore };
+        // Keep loads each sample with a distinct mask. An initial
+        // single-sample import can cover the entire pixel in one quad.
+        let seeds = match load {
+            ColorLoad::Clear(_) => 0,
+            ColorLoad::Keep => self.mode.color_planes() as usize,
+            ColorLoad::From(_) | ColorLoad::FromAt(..) => 1,
+        };
+        let mut draws = 2 * (seeds + usize::from(restore) * self.mode.samples() as usize);
+        let mut end = 0;
+        let mut code = blends::CodeBudget::default();
+        for op in ops {
+            draws += op.triangles(self.depth)?;
+            if draws > MAX_BATCH_DRAWS {
+                break;
+            }
+            if let RenderOp::Draw(draw) = op
+                && !code.admit(draw, blends::single(&draw.state), self.mode)?
+            {
+                break;
+            }
+            end += 1;
+        }
+        if end == 0 && !ops.is_empty() {
+            return Err(invalid("draw exceeds batch capacity"));
+        }
+
+        Ok((load, end, restore))
+    }
+
     fn run<'a, F>(
         self,
         load: ColorLoad<'a>,
@@ -56,41 +208,7 @@ impl Pass {
         self.validate(ops)?;
         let mut previous = None;
         loop {
-            let load = if previous.is_some() {
-                ColorLoad::Keep
-            } else {
-                load
-            };
-            let restore = if previous.is_some() {
-                self.depth
-            } else {
-                self.restore
-            };
-            // Keep loads each sample with a distinct mask. An initial
-            // single-sample import can cover the entire pixel in one quad.
-            let seeds = match load {
-                ColorLoad::Clear(_) => 0,
-                ColorLoad::Keep => self.mode.color_planes() as usize,
-                ColorLoad::From(_) | ColorLoad::FromAt(..) => 1,
-            };
-            let mut draws = 2 * (seeds + usize::from(restore) * self.mode.samples() as usize);
-            let mut end = 0;
-            let mut code = blends::CodeBudget::default();
-            for op in ops {
-                draws += op.triangles(self.depth)?;
-                if draws > MAX_BATCH_DRAWS {
-                    break;
-                }
-                if let RenderOp::Draw(draw) = op
-                    && !code.admit(draw, blends::single(&draw.state), self.mode)?
-                {
-                    break;
-                }
-                end += 1;
-            }
-            if end == 0 && !ops.is_empty() {
-                return Err(invalid("draw exceeds batch capacity"));
-            }
+            let (load, end, restore) = self.cut(load, ops, previous.is_some())?;
             // One clear consumes two triangles, which must stay together.
             let (batch, tail) = ops.split_at(end);
             let done = match previous.as_ref() {
@@ -119,6 +237,156 @@ pub(super) fn attachment_offset(offset: u64) -> io::Result<u32> {
         .ok_or(invalid("invalid streamed color plane offset"))
 }
 
+fn query_preflight(device: &Device, ops: &[RenderOp<'_>]) -> io::Result<()> {
+    for op in ops {
+        if let RenderOp::Draw(draw) = op {
+            draw.check_query(device)?;
+        }
+    }
+    Ok(())
+}
+
+struct Target<'a> {
+    device: &'a Device,
+    dst: ColorAttachment<'a>,
+    offset: u64,
+    depth: Option<DepthStencil<'a>>,
+    restore: bool,
+    mode: SampleMode,
+}
+
+impl Target<'_> {
+    fn pass(&self) -> Pass {
+        Pass {
+            size: self.dst.size,
+            stride: self.dst.stride,
+            depth: self.depth.is_some(),
+            restore: self.restore,
+            mode: self.mode,
+        }
+    }
+
+    fn check(&self, load: ColorLoad<'_>, ops: &[RenderOp<'_>]) -> io::Result<u32> {
+        query_preflight(self.device, ops)?;
+        let offset = attachment_offset(self.offset)?;
+        if self.mode == SampleMode::Single {
+            self.dst.validate(self.device, offset)?;
+        } else {
+            super::msaa::validate(self.device, self.dst, offset, load, ops, self.depth)?;
+        }
+        Ok(offset)
+    }
+
+    fn submit(
+        &self,
+        offset: u32,
+        load: ColorLoad<'_>,
+        batch: &[RenderOp<'_>],
+        restore: bool,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        if self.mode == SampleMode::Layered4 {
+            super::msaa::submit(
+                self.device,
+                self.dst,
+                offset,
+                load,
+                batch,
+                self.depth,
+                restore,
+                deps,
+                None,
+            )
+        } else if restore {
+            let zs = self
+                .depth
+                .ok_or(invalid("cannot restore a missing depth attachment"))?;
+            self.device
+                .render_pass_keep_depth(self.dst, offset, load, batch, zs, deps)
+        } else {
+            self.device
+                .render_pass_at(self.dst, offset, load, batch, self.depth, deps)
+        }
+    }
+
+    fn run(
+        &self,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        let offset = self.check(load, ops)?;
+        self.pass().run(
+            load,
+            ops,
+            inputs,
+            |f| f.wait(Duration::from_secs(5)),
+            |load, batch, restore, deps| self.submit(offset, load, batch, restore, deps),
+        )
+    }
+
+    fn step(
+        &self,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        cursor: &mut StreamCursor,
+        previous: Option<&Fence>,
+    ) -> io::Result<Option<Fence>> {
+        self.step_with(
+            load,
+            ops,
+            cursor,
+            previous,
+            |offset, load, batch, restore, deps| self.submit(offset, load, batch, restore, deps),
+        )
+    }
+    fn step_with(
+        &self,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        cursor: &mut StreamCursor,
+        previous: Option<&Fence>,
+        submit: impl FnOnce(u32, ColorLoad<'_>, &[RenderOp<'_>], bool, &[&Fence]) -> io::Result<Fence>,
+    ) -> io::Result<Option<Fence>> {
+        let kind = if self.mode == SampleMode::Single {
+            Kind::Single
+        } else {
+            Kind::Layered
+        };
+        let color = crate::MrtColor {
+            target: self.dst,
+            opaque: false,
+            offset: self.offset,
+            load,
+        };
+        let key = Identity::new(
+            self.device,
+            kind,
+            &[Some(color)],
+            self.depth,
+            self.restore,
+            ops.len(),
+        );
+        cursor.advance(key, previous, |position, deps| {
+            let pass = self.pass();
+            let validate = |load, ops| {
+                let offset = self.check(load, ops)?;
+                pass.validate(ops)?;
+                Ok::<_, io::Error>(offset)
+            };
+            let first = deps.is_empty().then(|| validate(load, ops)).transpose()?;
+            let remaining = &ops[position.at..];
+            let (load, len, restore) = pass.cut(load, remaining, !deps.is_empty())?;
+            let batch = &remaining[..len];
+            let offset = match first {
+                Some(offset) => offset,
+                None => validate(load, batch)?,
+            };
+            position.at += len;
+            submit(offset, load, batch, restore, deps)
+        })
+    }
+}
 impl Device {
     /// Submit in original order, keeping the previous color and D24S8
     /// results across batch boundaries. Only the last batch remains
@@ -130,7 +398,7 @@ impl Device {
     /// including snapshots and a JS1 job whose JS0 submission failed.
     #[allow(
         clippy::too_many_arguments,
-        reason = "Same attachment and dependency contract as render_pass_at, plus the initial D24S8 load mode"
+        reason = "Matches the streamed color and depth attachment contract"
     )]
     pub fn render_pass_streamed(
         &self,
@@ -142,31 +410,16 @@ impl Device {
         restore: bool,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        let offset = attachment_offset(offset)?;
-        dst.validate(self, offset)?;
-        let pass = Pass {
-            size: dst.size,
-            stride: dst.stride,
-            depth: depth.is_some(),
+        Target {
+            device: self,
+            dst,
+            offset,
+            depth,
             restore,
             mode: SampleMode::Single,
-        };
-        pass.run(
-            load,
-            ops,
-            inputs,
-            |prev| prev.wait(Duration::from_secs(5)),
-            |load, batch, keep_zs, deps| {
-                if keep_zs {
-                    let zs = depth.ok_or(invalid("cannot restore a missing depth attachment"))?;
-                    self.render_pass_keep_depth(dst, offset, load, batch, zs, deps)
-                } else {
-                    self.render_pass_at(dst, offset, load, batch, depth, deps)
-                }
-            },
-        )
+        }
+        .run(load, ops, inputs)
     }
-
     /// Render into four consecutive linear color and optional D24S8 planes.
     /// One plane occupies stride × height bytes. Keep and restore preserve
     /// the four individual samples. From/FromAt seed all samples from one
@@ -174,7 +427,10 @@ impl Device {
     ///
     /// As with render_pass_streamed, retain exclusive access to the outputs
     /// through the final fence. A partial submission cannot be replayed.
-    #[allow(clippy::too_many_arguments, reason = "Matches render_pass_streamed")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the streamed color and depth attachment contract"
+    )]
     pub fn render_pass_streamed_msaa4(
         &self,
         dst: ColorAttachment<'_>,
@@ -185,27 +441,76 @@ impl Device {
         restore: bool,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        let offset = attachment_offset(offset)?;
-        super::msaa::validate(self, dst, offset, load, ops, depth)?;
-        Pass {
-            size: dst.size,
-            stride: dst.stride,
-            depth: depth.is_some(),
+        Target {
+            device: self,
+            dst,
+            offset,
+            depth,
             restore,
             mode: SampleMode::Layered4,
         }
-        .run(
-            load,
-            ops,
-            inputs,
-            |prev| prev.wait(Duration::from_secs(5)),
-            |load, batch, keep_zs, deps| {
-                super::msaa::submit(self, dst, offset, load, batch, depth, keep_zs, deps, None)
-            },
-        )
+        .run(load, ops, inputs)
+    }
+
+    /// Submit at most one segment without waiting. Start with a fresh cursor
+    /// and no fence, then supply the preceding successful fence. The call
+    /// after the final fence returns None. Do not replay a failed stream.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the streamed color and depth attachment contract"
+    )]
+    pub fn render_pass_step(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        cursor: &mut StreamCursor,
+        previous: Option<&Fence>,
+    ) -> io::Result<Option<Fence>> {
+        Target {
+            device: self,
+            dst,
+            offset,
+            depth,
+            restore,
+            mode: SampleMode::Single,
+        }
+        .step(load, ops, cursor, previous)
+    }
+
+    /// As render_pass_step, preserving all four samples of each attachment.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the streamed color and depth attachment contract"
+    )]
+    pub fn render_pass_step_msaa4(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        cursor: &mut StreamCursor,
+        previous: Option<&Fence>,
+    ) -> io::Result<Option<Fence>> {
+        Target {
+            device: self,
+            dst,
+            offset,
+            depth,
+            restore,
+            mode: SampleMode::Layered4,
+        }
+        .step(load, ops, cursor, previous)
     }
 }
 
+#[cfg(test)]
+mod steps;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +536,7 @@ mod tests {
 
     fn draw(program: &super::super::Program) -> RenderOp<'_> {
         RenderOp::Draw(RasterDraw {
+            occlusion: None,
             draw: BatchDraw {
                 triangle: INPUT,
                 program,

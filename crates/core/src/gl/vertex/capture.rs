@@ -10,7 +10,7 @@ const USHORT: u32 = 0x1403;
 const VERTEX: &str = include_str!("../../../../compiler/tests/shaders/colored.vert");
 const FRAGMENT: &str = include_str!("../../../../compiler/tests/shaders/colored.frag");
 
-struct Session(Handle);
+pub(super) struct Session(Handle);
 impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: each test owns one current context and no hardware handle.
@@ -22,7 +22,7 @@ impl Drop for Session {
     }
 }
 
-fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
+pub(super) fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
     open_program(0x30a0, locations, VERTEX, FRAGMENT, true)
 }
 

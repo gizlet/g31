@@ -150,13 +150,14 @@ impl<'a> Expanded<'a> {
             }
             Source::Geometry { width, .. } => *width,
         };
-        if !std::ptr::eq(self.program, draw.draw.program)
+        if !std::ptr::eq(self.program.get(), draw.draw.program)
             || triangle >= self.groups
             || draw.state.primitive.vertices() != width as usize
         {
             return Err(invalid("mismatched expanded polygon draw"));
         }
-        let stages = self
+        let stages = draw
+            .draw
             .program
             .polygon()
             .ok_or(invalid("missing polygon raster shader"))?;

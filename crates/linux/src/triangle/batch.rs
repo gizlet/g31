@@ -27,6 +27,7 @@ pub struct BatchDraw<'a> {
 }
 
 struct Plan<'a> {
+    queries: super::occlusion::Batch<'a>,
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
     blends: blends::Library,
@@ -176,6 +177,7 @@ impl<'a> Plan<'a> {
         textures.resize(draws.len(), None);
         states.resize(draws.len(), RasterState::default());
         Ok(Self {
+            queries: Default::default(),
             draws,
             output_bytes,
             output_offset: 0,
@@ -473,6 +475,12 @@ impl<'a> Plan<'a> {
                     part.copy_from_slice(&instance.fragment);
                 }
             }
+            if let Some(report) = self.queries.at(i) {
+                report
+                    .counter
+                    .apply(&mut instance.geometry)
+                    .map_err(io::Error::other)?;
+            }
             draws.push(instance.geometry);
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
@@ -574,6 +582,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             records.push(Record {
+                counter: self.queries.at(i),
                 geometry,
                 program: Some(program),
                 code_bytes: program.code().len() as u64,
@@ -714,6 +723,7 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.queries = super::occlusion::Batch::capture(self, draws)?;
         plan.texture_features = self.info().texture_features;
         plan.suballocated = external.as_ref().is_some_and(|s| s.writer.is_some());
         plan.mode = mode;
@@ -809,6 +819,7 @@ impl Device {
         let mut all = Vec::new();
         all.try_reserve_exact(
             textures.len()
+                + plan.queries.buffers().len()
                 + 6
                 + usize::from(patches.is_some())
                 + plan
@@ -818,7 +829,18 @@ impl Device {
         .map_err(io::Error::other)?;
         all.extend([&geometry, &code, &heap]);
         all.extend_from_slice(textures);
+        all.extend(plan.queries.buffers());
         let samples = SampleReads::acquire(&plan.sampled_planes)?;
+        // Serialize all counters through the previous JS0, including a
+        // helper-led continuation. Keep the no-query path allocation free.
+        let claims = plan.queries.begin()?;
+        let mut waits = Vec::new();
+        let inputs = if plan.queries.buffers().len() != 0 {
+            claims.dependencies(inputs, &mut waits)?;
+            &waits
+        } else {
+            inputs
+        };
         let source = external.as_ref().and_then(|p| p.input);
         if let Some(src) = source
             && let Some(request) = src.indirect
@@ -843,6 +865,7 @@ impl Device {
                 graphics,
                 inputs,
             )?;
+            claims.publish(&finish);
             return Ok(super::Submitted {
                 geometry,
                 fragment,
@@ -914,6 +937,7 @@ impl Device {
             writer: external.as_mut().map(|p| &mut p.writer),
         };
         let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
+        claims.publish(&finish);
         Ok(super::Submitted {
             geometry,
             fragment,
@@ -1027,6 +1051,7 @@ mod tests {
     mod blend;
     mod blocks;
     mod msaa;
+    mod occlusion;
     mod outputs;
     mod polygon;
     mod primitives;

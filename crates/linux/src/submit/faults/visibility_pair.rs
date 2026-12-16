@@ -302,7 +302,7 @@ fn reservation_failure_releases_every_permit_syncobj_and_spare_fd() {
         let mut attempt = 0;
         let mut signals = Vec::new();
         let mut peers = Vec::new();
-        let result = Reservation::pair(&service.count, |permit| {
+        let result = Reservation::pair(&service, |permit| {
             assert_eq!(service.count.load(Ordering::Acquire), 128);
             assert!(Permit::take(&service.count).is_err());
             if attempt == fail {
@@ -352,7 +352,7 @@ fn exactly_two_slots_transfer_independently_to_pending_and_rollback() {
         let dst = Buffer::retirement_fixture_at(&d, 3);
         let mut jobs = Vec::new();
         let result = {
-            let mut slots = Reservation::pair(&service.count, |permit| {
+            let mut slots = Reservation::pair(&service, |permit| {
                 Ok(Reservation {
                     permit,
                     fence: test_fence(&d, Status::Active),

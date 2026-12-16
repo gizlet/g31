@@ -17,6 +17,7 @@ mod multi;
 mod polygon;
 pub(super) mod query;
 mod storage;
+mod stream;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
 use g31_abi::Handle;
@@ -211,6 +212,7 @@ pub(super) struct Inputs {
     feedback: feedback::Bindings,
     queries: query::Queries,
     submission_failed: bool,
+    flight: Option<stream::Flight>,
     client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
@@ -234,6 +236,9 @@ pub(super) struct Inputs {
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
 struct Packet {
+    // Bind once to this Begin/End generation. A reusable query name
+    // must never redirect packets recorded before a restart or deletion.
+    occlusion: Option<query::Occlusion>,
     generated: Option<Box<geometry::Generated>>,
     // Primitive restart does not reset the ID. Each new instance does.
     per_instance: usize,
@@ -627,6 +632,7 @@ fn append(
         .with_secondary(state.program.dual_source())
         .routed(active);
     let packet = Packet {
+        occlusion: c.inputs.queries.occlusion(),
         generated: None,
         per_instance: vertices.len(),
         edges,
@@ -1139,6 +1145,9 @@ pub(super) extern "C" fn begin(color: u32) {
         if c.inputs.submission_failed || pending_indirect(c) {
             return Err(INVALID_OPERATION);
         }
+        if c.inputs.observed() {
+            return Err(INVALID_OPERATION);
+        }
         c.inputs.discard_packets();
         c.inputs.clear = Some(color);
         c.inputs.load_dirty = false;
@@ -1192,6 +1201,7 @@ pub(super) fn clear_bound(
     }
     if mask & 0x4000 != 0
         && state.full_clear(c.frames.all_slots())
+        && !c.inputs.observed()
         && (!zs || mask == aspects && state.valid_zs_clear(mask))
     {
         c.inputs.clear = Some(color);
@@ -1215,13 +1225,23 @@ impl Inputs {
         // EGL, GLX and FBO flushes use !pending() as a success shortcut.
         // A failed prefix must keep blocking that shortcut until teardown.
         self.submission_failed
+            || self.flight.is_some()
             || self.load_dirty
             || self.gpu_draw.is_some()
             || !self.pending.is_empty()
             || !self.clears.is_empty()
     }
 
+    fn observed(&self) -> bool {
+        self.pending.iter().any(|p| p.occlusion.is_some())
+    }
+
     fn submitted(&mut self, success: bool) {
+        if !success {
+            for q in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
+                q.mark_failed();
+            }
+        }
         self.discard_packets();
         self.clear = None;
         self.load_dirty = false;
@@ -1300,8 +1320,52 @@ pub(super) unsafe extern "C" fn flush_depth(
     aux: Handle,
     preserve: bool,
 ) -> i32 {
-    if !pending() {
-        return 0;
+    // SAFETY: the current surface lends these handles through this call.
+    unsafe {
+        surface(
+            render, storage, width, height, stride, format, aux, preserve, true,
+        )
+    }
+}
+
+pub(super) unsafe extern "C" fn poll_occlusion(
+    render: Handle,
+    storage: Handle,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    aux: Handle,
+    preserve: bool,
+) -> i32 {
+    if super::framebuffer::bound(false) {
+        return super::framebuffer::flush_with(false);
+    }
+    // SAFETY: snapshot handle contents before starting a deferred pass.
+    unsafe {
+        surface(
+            render, storage, width, height, stride, format, aux, preserve, false,
+        )
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared implementation of the surface ABI callbacks"
+)]
+unsafe fn surface(
+    render: Handle,
+    storage: Handle,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    aux: Handle,
+    preserve: bool,
+    wait: bool,
+) -> i32 {
+    if let Some(code) = stream::before_flush(wait) {
+        return code;
     }
     // SAFETY: the caller pins the destination and its render file through return.
     let (Some(device), Some(dst)) = (
@@ -1338,10 +1402,11 @@ pub(super) unsafe extern "C" fn flush_depth(
         });
     let mut colors: super::framebuffer::Colors = Default::default();
     colors[0] = Some(target);
-    flush_target(device, &colors, depth.as_ref(), true)
+    flush_target_mode(device, &colors, depth.as_ref(), true, wait)
 }
 enum Flush {
     Rejected(i32),
+    Streaming(gpu_draw::Running),
     Indirect(Box<gpu_draw::Submission>),
     Active {
         fence: g31_linux::Fence,
@@ -1356,6 +1421,14 @@ impl Flush {
     fn wait(self, depth: Option<&super::framebuffer::Plane>, lost: impl FnOnce()) -> i32 {
         match self {
             Self::Rejected(code) => code,
+            Self::Streaming(stream) => {
+                if stream.wait(std::time::Duration::from_secs(5)).is_err() {
+                    lost();
+                    -1
+                } else {
+                    0
+                }
+            }
             Self::Indirect(draw) => {
                 if draw.execute().is_err() {
                     lost();
@@ -1400,11 +1473,13 @@ fn valid_target(device: &g31_linux::Device, dst: &super::framebuffer::Plane) -> 
         && !dst.buffer.is_heap()
 }
 
-pub(super) fn flush_target(
+pub(super) use stream::before_flush;
+pub(super) fn flush_target_mode(
     device: &g31_linux::Device,
     colors: &super::framebuffer::Colors,
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
+    wait: bool,
 ) -> i32 {
     if colors
         .iter()
@@ -1413,7 +1488,10 @@ pub(super) fn flush_target(
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y)))) {
+    if !wait {
+        return stream::launch(device, colors, depth, flip_y);
+    }
+    let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
         Some(Ok(job)) => job,
         Some(Err(error)) => {
             super::dispatch::record_error(error);
@@ -1443,8 +1521,8 @@ pub(super) fn flush_bound(
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
 ) -> i32 {
-    if !has_work(c) {
-        return 0;
+    if let Some(code) = stream::before_bound(c, true) {
+        return code;
     }
     if colors
         .iter()
@@ -1453,23 +1531,22 @@ pub(super) fn flush_bound(
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    match submit_bound(c, device, colors, depth, flip_y) {
+    match submit_bound(c, device, colors, depth, flip_y, false) {
         Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
 }
 
-fn submit_bound<'a>(
+fn submit_bound(
     c: &mut Binding,
     device: &g31_linux::Device,
-    colors: &'a super::framebuffer::Colors,
+    colors: &super::framebuffer::Colors,
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
+    deferred: bool,
 ) -> Result<Flush> {
-    use g31_linux::{
-        BatchDraw, ColorAttachment, ColorLoad, MrtColor, MrtOp, RasterDraw, RenderOp, Triangle,
-    };
+    use g31_linux::{ColorLoad, MrtColor};
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
         .iter()
@@ -1489,14 +1566,7 @@ fn submit_bound<'a>(
         || c.inputs.pending.iter().any(|p| {
             p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() & !1 != 0
         });
-    let target_for = |plane: &'a super::framebuffer::Plane| ColorAttachment {
-        buffer: &plane.buffer,
-        size: plane.size,
-        stride: plane.stride,
-        bgra: plane.bgra(),
-    };
-    let height = dst.size[1];
-    let target = target_for(dst);
+    let target = stream::color(dst);
     let (has_depth, has_stencil) = c.frames.aspects();
     let i = &mut c.inputs;
     if i.submission_failed {
@@ -1508,18 +1578,11 @@ fn submit_bound<'a>(
         depth.is_some()
     };
     let mut images = Vec::new();
-    let mut ops = Vec::new();
-    let mut mrt = Vec::new();
-    let reserve = if multi {
-        mrt.try_reserve_exact(i.operation_count())
-    } else {
-        ops.try_reserve_exact(i.operation_count())
-    };
-    if images.try_reserve_exact(i.pending.len()).is_err() || reserve.is_err() {
+    if images.try_reserve_exact(i.pending.len()).is_err() {
         return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
     }
     let local;
-    let ds = if attached {
+    let plane = if attached {
         let p = if let Some(p) = depth {
             p
         } else {
@@ -1529,16 +1592,26 @@ fn submit_bound<'a>(
             local = p;
             &local
         };
-        Some(g31_linux::DepthStencil {
-            buffer: &p.buffer,
-            stride: p.stride,
-            clear_depth: i.depth,
-            clear_stencil: i.stencil,
-        })
+        Some(p)
     } else {
         None
     };
+    let ds = plane.map(|p| g31_linux::DepthStencil {
+        buffer: &p.buffer,
+        stride: p.stride,
+        clear_depth: i.depth,
+        clear_stencil: i.stencil,
+    });
     for packet in &i.pending {
+        if let Some(generation) = packet.occlusion.as_ref()
+            && let Err(code) = generation.report(device)
+        {
+            if code == 0x507 {
+                i.submission_failed = true;
+                return Ok(Flush::Rejected(-1));
+            }
+            return Err(code);
+        }
         match packet
             .state
             .texture
@@ -1547,6 +1620,11 @@ fn submit_bound<'a>(
             .transpose()
         {
             Ok(t) => images.push(t),
+            Err(e) if deferred && e.kind() == std::io::ErrorKind::WouldBlock => {
+                // A sampled shared image may still have a writer. No
+                // command has escaped and the exact packet can retry.
+                return Ok(Flush::Rejected(g31_abi::BUSY));
+            }
             Err(e) => {
                 return Ok(Flush::Rejected(
                     if e.kind() == std::io::ErrorKind::OutOfMemory {
@@ -1558,7 +1636,27 @@ fn submit_bound<'a>(
             }
         }
     }
-    let expanded = match polygon::Prepared::new(device, i, dst.size, has_depth) {
+    let permit = if deferred {
+        match device.reserve_stream() {
+            Ok(value) => Some(if multi { value } else { value.single_target() }),
+            Err(_) if device.is_lost() => {
+                i.submission_failed = true;
+                return Ok(Flush::Rejected(-1));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(Flush::Rejected(g31_abi::BUSY));
+            }
+            Err(_) => return Err(OUT_OF_MEMORY),
+        }
+    } else {
+        None
+    };
+    let prepared = if deferred {
+        polygon::Prepared::plan(i, dst.size, has_depth)
+    } else {
+        polygon::Prepared::new(device, i, dst.size, has_depth)
+    };
+    let expanded = match prepared {
         Ok(sources) => sources,
         Err(0x507) => {
             i.submission_failed = true;
@@ -1566,84 +1664,19 @@ fn submit_bound<'a>(
         }
         Err(e) => return Err(e),
     };
-    let mut clears = i.clears.iter().peekable();
-    for (index, image) in images
-        .iter()
-        .map(|prepared| prepared.as_ref().map(|p| &p.image))
-        .chain(std::iter::once(None))
-        .enumerate()
-    {
-        while clears.peek().is_some_and(|v| v.0 == index) {
-            let Some((_, state, mask, color)) = clears.next() else {
-                break;
-            };
-            let patch = state.rect_clear(height, flip_y, attached, *mask, *color)?;
-            if multi {
-                mrt.push(MrtOp::Clear {
-                    clear: patch,
-                    masks: state.masks(),
-                })
-            } else {
-                ops.push(RenderOp::Clear(patch))
-            }
-        }
-        let Some(packet) = i.pending.get(index) else {
-            break;
-        };
-        let mut state = packet.raster.resolve(height, flip_y, attached)?;
-        packet.raster.samples.apply(&mut state, dst.samples);
-        if !has_depth {
-            state.depth_bias = None;
-            state.depth = None
-        }
-        if !has_stencil {
-            state.stencil = None
-        }
-        for v in 0..packet.primitives() {
-            let points = if packet.generated.is_some() {
-                [[0.; 2]; 3]
-            } else {
-                packet.vertices[v]
-            };
-            for side in 0..packet.raster.passes() {
-                let (native, external) =
-                    polygon::state_for(packet, state, v, side, dst.size, has_depth)?;
-                let draw = RasterDraw {
-                    state: native,
-                    texture: image,
-                    draw: BatchDraw {
-                        program: &packet.state.program,
-                        uniforms: &packet.state.values,
-                        triangle: Triangle {
-                            size: dst.size,
-                            stride: dst.stride,
-                            points,
-                            clear: [0; 4],
-                            color: [0; 4],
-                        },
-                    },
-                };
-                if external {
-                    let (source, triangle) = expanded.get(side, index, v)?;
-                    mrt.push(MrtOp::Expanded {
-                        draw,
-                        source,
-                        triangle,
-                        blend: &packet.blends,
-                        masks: packet.raster.masks(),
-                    });
-                } else if multi {
-                    mrt.push(MrtOp::Draw {
-                        draw,
-                        blend: &packet.blends,
-                        masks: packet.raster.masks(),
-                    })
-                } else {
-                    ops.push(RenderOp::Draw(draw))
-                }
-            }
-        }
-    }
+    let layout = stream::Layout {
+        multi,
+        flip_y,
+        attached,
+        has_depth,
+        has_stencil,
+        operations: i.operation_count(),
+    };
+    let commands = if deferred {
+        None
+    } else {
+        Some(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
+    };
     let load = i
         .clear
         .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
@@ -1671,13 +1704,28 @@ fn submit_bound<'a>(
     let threaded = c
         .batch_encoder
         .as_ref()
+        .filter(|_| !deferred)
         .map(|e| device.with_batch_encoder(e));
     let device = threaded.as_ref().unwrap_or(device);
+    let Some(stream::Commands { ops, mrt }) = commands else {
+        let submission = stream::Submission {
+            permit: permit.ok_or(INVALID_OPERATION)?,
+            images,
+            expanded,
+            write,
+            colors: colors.clone(),
+            depth: plane.cloned(),
+            count,
+            layout,
+            restore,
+        };
+        return Ok(submission.start(device, i));
+    };
     let submitted = if multi {
         let targets = colors.each_ref().map(|p| {
             p.as_ref().map(|plane| MrtColor {
                 opaque: plane.opaque(),
-                target: target_for(plane),
+                target: stream::color(plane),
                 offset: u64::from(plane.offset),
                 load,
             })

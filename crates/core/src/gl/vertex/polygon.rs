@@ -122,14 +122,21 @@ impl Budget {
         Ok(self)
     }
 }
-struct Block<'a> {
+struct Block {
     packet: usize,
     range: Range<usize>,
-    source: Expanded<'a>,
+    source: Work,
+}
+
+enum Work {
+    Expand(Primitive, Params),
+    Ready(Expanded<'static>),
 }
 #[derive(Default)]
-pub(super) struct Prepared<'a> {
-    sides: [Vec<Block<'a>>; 2],
+pub(super) struct Prepared {
+    sides: [Vec<Block>; 2],
+    // Each unfinished slice is issued once, independent of pass splits.
+    next: [usize; 2],
 }
 
 fn error(e: std::io::Error) -> u32 {
@@ -140,13 +147,12 @@ fn error(e: std::io::Error) -> u32 {
         _ => 0x507,
     }
 }
-impl<'a> Prepared<'a> {
-    pub fn new(device: &Device, inputs: &'a Inputs, size: [u32; 2], depth: bool) -> Result<Self> {
+impl Prepared {
+    pub(super) fn plan(inputs: &Inputs, size: [u32; 2], depth: bool) -> Result<Self> {
         let mut out = Self::default();
         for (blocks, count) in out.sides.iter_mut().zip(inputs.budget.expansion.blocks) {
             blocks.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
         }
-        let mut outstanding = 0;
         for (index, packet) in inputs.pending.iter().enumerate() {
             if let Some(g) = &packet.generated {
                 if g.outputs.len() != g.batches {
@@ -155,11 +161,14 @@ impl<'a> Prepared<'a> {
                 let mut start = 0;
                 for generation in &g.outputs {
                     let stop = start + generation.primitive_capacity() as usize;
-                    let source = generation.expanded(&packet.state.program).map_err(error)?;
+                    let source = generation
+                        .expanded(&packet.state.program)
+                        .and_then(|s| s.retain(&packet.state.program))
+                        .map_err(error)?;
                     out.sides[0].push(Block {
                         packet: index,
                         range: start..stop,
-                        source,
+                        source: Work::Ready(source),
                     });
                     start = stop;
                 }
@@ -178,38 +187,15 @@ impl<'a> Prepared<'a> {
                     continue;
                 };
                 slices(packet, state.primitive, params, |slice| {
-                    // Each expansion consumes two JS1 submissions. Throttle
-                    // only this private stream before reaching the file limit.
-                    if outstanding >= MAX_IN_FLIGHT {
-                        for blocks in &out.sides {
-                            for block in blocks.iter().rev().take(MAX_IN_FLIGHT) {
-                                block.source.wait(Duration::from_secs(5)).map_err(error)?;
-                            }
-                        }
-                        outstanding = 0;
-                    }
-                    let vertices =
-                        packet.vertex_range(3 * slice.range.start..3 * slice.range.end)?;
                     let blocks = &mut out.sides[side];
                     if blocks.len() >= inputs.budget.expansion.blocks[side] {
                         return Err(INVALID_OPERATION);
                     }
-                    let source = device
-                        .expand_polygons(
-                            &packet.state.program,
-                            &packet.state.values,
-                            &vertices,
-                            slice.params,
-                            state.primitive,
-                            &[],
-                        )
-                        .map_err(error)?;
                     blocks.push(Block {
                         packet: index,
                         range: slice.range,
-                        source,
+                        source: Work::Expand(state.primitive, slice.params),
                     });
-                    outstanding += 1;
                     Ok(())
                 })?;
             }
@@ -217,7 +203,47 @@ impl<'a> Prepared<'a> {
         Ok(out)
     }
 
-    pub fn get(&self, side: usize, packet: usize, v: usize) -> Result<(&Expanded<'a>, u32)> {
+    pub(super) fn issue(
+        &mut self,
+        device: &Device,
+        packets: &[Packet],
+    ) -> Result<Option<g31_linux::Fence>> {
+        for (next, blocks) in self.next.iter_mut().zip(&mut self.sides) {
+            while let Some(block) = blocks.get_mut(*next) {
+                *next += 1;
+                let Work::Expand(kind, params) = block.source else {
+                    continue;
+                };
+                let packet = packets.get(block.packet).ok_or(INVALID_OPERATION)?;
+                let vertices = packet.vertex_range(3 * block.range.start..3 * block.range.end)?;
+                let program = &packet.state.program;
+                let source = device
+                    .expand_polygons(program, &packet.state.values, &vertices, params, kind, &[])
+                    .and_then(|s| s.retain(program))
+                    .map_err(error)?;
+                let done = source.completion().clone();
+                block.source = Work::Ready(source);
+                return Ok(Some(done));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn new(device: &Device, inputs: &Inputs, size: [u32; 2], depth: bool) -> Result<Self> {
+        let mut out = Self::plan(inputs, size, depth)?;
+        let mut outstanding = VecDeque::new();
+        while let Some(done) = out.issue(device, &inputs.pending)? {
+            outstanding.push_back(done);
+            if outstanding.len() >= MAX_IN_FLIGHT {
+                for fence in outstanding.drain(..) {
+                    fence.wait(Duration::from_secs(5)).map_err(error)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get(&self, side: usize, packet: usize, v: usize) -> Result<(&Expanded<'_>, u32)> {
         let blocks = &self.sides[side];
         let i =
             blocks.partition_point(|b| b.packet < packet || b.packet == packet && b.range.end <= v);
@@ -225,7 +251,10 @@ impl<'a> Prepared<'a> {
             .get(i)
             .filter(|b| b.packet == packet && b.range.contains(&v))
             .ok_or(INVALID_OPERATION)?;
-        Ok((&block.source, (v - block.range.start) as u32))
+        let Work::Ready(source) = &block.source else {
+            return Err(INVALID_OPERATION);
+        };
+        Ok((source, (v - block.range.start) as u32))
     }
 }
 

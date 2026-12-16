@@ -543,12 +543,18 @@ impl Bindings {
         Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes)?))
     }
 }
-extern "C" fn bound(read: bool) -> bool {
+pub(super) extern "C" fn bound(read: bool) -> bool {
     current(|c| Ok(if read { c.frames.read } else { c.frames.draw } != 0))
 }
 extern "C" fn flush() -> i32 {
-    if !bound(false) || !vertex::pending() {
+    flush_with(true)
+}
+pub(super) fn flush_with(wait: bool) -> i32 {
+    if !bound(false) {
         return 0;
+    }
+    if let Some(code) = vertex::before_flush(wait) {
+        return code;
     }
     let resolved = current(|c| {
         let output = if vertex::lost(c) {
@@ -560,7 +566,7 @@ extern "C" fn flush() -> i32 {
     });
     match resolved {
         Some(Ok((device, out))) => {
-            vertex::flush_target(&device, &out.colors, out.depth.as_ref(), false)
+            vertex::flush_target_mode(&device, &out.colors, out.depth.as_ref(), false, wait)
         }
         Some(Err(error)) => {
             super::dispatch::record_error(error);

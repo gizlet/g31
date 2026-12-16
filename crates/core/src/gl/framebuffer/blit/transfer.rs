@@ -309,6 +309,7 @@ impl Copy {
                 let state = draw_state(self.region, self.channels, self.textures.len(), i, index);
                 ops.push(MrtOp::Draw {
                     draw: RasterDraw {
+                        occlusion: None,
                         state,
                         texture: Some(texture),
                         draw: BatchDraw {

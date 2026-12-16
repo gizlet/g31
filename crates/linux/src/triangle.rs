@@ -10,6 +10,7 @@ pub(super) mod input;
 mod interface;
 mod mixed;
 pub(super) mod mrt;
+pub(super) mod occlusion;
 pub(super) mod pass;
 pub(super) mod polygon;
 pub(super) mod raster;
@@ -56,6 +57,7 @@ fn graph(
         .map_err(io::Error::other)?;
     let data = Record {
         geometry: &image.geometry,
+        counter: None,
         program,
         code_offset: 0,
         code_bytes: image.code.as_ref().len() as u64,
@@ -83,6 +85,7 @@ fn graph(
 }
 
 struct Record<'a> {
+    counter: Option<&'a occlusion::Binding>,
     geometry: &'a [u8; GEOMETRY_BYTES],
     program: Option<&'a Program>,
     code_offset: u64,
@@ -158,6 +161,7 @@ fn batch_graph(
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
     }
+    occlusion::validate_roles(records, [geom, frag, code, heap, dst], mrt, depth)?;
     texel::validate_roles(records, [geom, frag, code, heap, dst], mrt, depth)?;
     let p = JobHeader::decode(f).map_err(io::Error::other)?;
     if p.kind != JobType::Fragment || p.index != 1 || p.next != 0 || !probe::fresh(p) {
@@ -341,7 +345,6 @@ fn batch_graph(
             || ptr(g, 236) != 0
             || ptr(g, 248) != 0
             || word(64) != 3
-            || word(320) & !0x1e0 != 3
             || ptr(g, 68) != 0
             || ptr(g, 324) != 0
         {
@@ -621,6 +624,7 @@ fn batch_graph(
                 first.reference(tiler, sizes, ptr(g, 256));
             }
         }
+        occlusion::attach(record, &mut space, &mut first, &mut second, tiler, arena)?;
         if has_fs_data {
             first.reference(tiler, fs_push, ptr(g, 368));
         }

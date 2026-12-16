@@ -42,7 +42,7 @@ pub use gather::VertexGather;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
-pub use submit::{Fence, Stage, Status};
+pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{BatchDraw, IndirectBatch};
 pub use triangle::geometry::GeometryOutput;
@@ -50,7 +50,10 @@ pub use triangle::input::{
     MAX_BATCH_DRAWS, indexed_pairs, indexed_positions, vertex_pairs, vertex_positions,
 };
 pub use triangle::mrt::{MrtColor, MrtOp};
-pub use triangle::pass::{ColorAttachment, ColorLoad, RectClear, RenderOp, ResolveRegion};
+pub use triangle::occlusion::Occlusion;
+pub use triangle::pass::{
+    ColorAttachment, ColorLoad, RectClear, RenderOp, ResolveRegion, StreamCursor,
+};
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
     BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes, validate_mips,

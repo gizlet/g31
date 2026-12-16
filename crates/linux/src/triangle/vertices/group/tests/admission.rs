@@ -131,3 +131,38 @@ fn the_token_keeps_the_linked_generation_and_all_buffer_windows_through_consumpt
     assert!(pins.iter().all(|p| p.upgrade().is_none()));
     assert!(program.upgrade().is_none());
 }
+
+#[test]
+fn occlusion_preparation_is_device_bound_and_an_unissued_token_remains_empty() {
+    let d = fixture();
+    let p = Arc::new(shader());
+    let target = Buffer::retirement_fixture_at(&d, 1);
+    let source = Buffer::retirement_fixture_at(&d, 2);
+    let draw = request(&p, &source);
+    let prepare = |query: &crate::Occlusion| {
+        d.prepare_indirect_group_at_with_occlusion(
+            color(&target, true),
+            0,
+            None,
+            draw,
+            p.clone(),
+            false,
+            &[],
+            RasterState::default(),
+            Some(query),
+        )
+    };
+    let q = crate::Occlusion::inert(&d, 3);
+    let wrong = crate::Occlusion::inert(&fixture(), 3);
+    assert!(prepare(&wrong).is_err());
+    let busy = target.image_read().unwrap();
+    assert_eq!(prepare(&q).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    drop(busy);
+    let unissued = prepare(&q).unwrap();
+    assert!(target.image_read().is_err());
+    assert!(source.begin_image_write(None).is_err());
+    drop(unissued);
+    drop(target.image_read().unwrap());
+    source.begin_image_write(None).unwrap().complete();
+    assert_eq!(q.read().unwrap_err().kind(), io::ErrorKind::NotFound);
+}

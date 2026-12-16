@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod admission;
+mod progress;
 
 impl Device {
     #[allow(

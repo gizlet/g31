@@ -2,6 +2,8 @@
 pub(super) mod frame;
 mod load;
 mod stream;
+// A progress-thread step cannot wait on a patch queued by that same step.
+pub(crate) const MAX_GS_PATCHES: usize = 16;
 use super::{
     Program, SampleMode,
     batch::vertex_bindings,

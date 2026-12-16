@@ -3,7 +3,9 @@
 //! restores, blits and other internal draws never go through this API.
 use super::*;
 mod clock;
+mod occlusion;
 pub(in crate::gl) use clock::{TIMESTAMP, server_time};
+pub(in crate::gl) use occlusion::{Occlusion, occlusion_pending};
 
 const GENERATED: u32 = 0x8c87;
 const WRITTEN: u32 = 0x8c88;
@@ -23,11 +25,13 @@ fn target(value: u32) -> Result<usize> {
 pub(super) struct Queries {
     objects: HashMap<u32, Option<Query>>,
     last: u32,
-    active: [u32; 3],
+    active: [u32; 4],
+    visibility: occlusion::Visibility,
     timers: clock::Timers,
 }
 #[derive(Clone, Copy)]
 struct Query {
+    mode: u32,
     index: usize,
     count: u64,
     until: u64,
@@ -62,6 +66,7 @@ impl Queries {
         self.validate(index, id)?;
         let object = self.objects.get_mut(&id).ok_or(INVALID_OPERATION)?;
         *object = Some(Query {
+            mode: 0,
             index,
             count: 0,
             until: 0,
@@ -110,6 +115,7 @@ unsafe extern "C" fn delete(n: i32, ids: *const u32) {
         for i in 0..n as usize {
             // SAFETY: each input is one of the n requested query names.
             let id = unsafe { ids.add(i).read_unaligned() };
+            c.inputs.queries.forget_occlusion(id);
             c.inputs.queries.objects.remove(&id);
             c.inputs.queries.timers.forget(id);
         }
@@ -128,6 +134,9 @@ extern "C" fn exists(id: u32) -> u8 {
 }
 impl Inputs {
     pub(in crate::gl) fn query(&mut self, mode: u32, id: Option<u32>) -> Result<()> {
+        if occlusion::target(mode) {
+            return self.queries.visibility(mode, id);
+        }
         let index = target(mode)?;
         match id {
             Some(id) => self.queries.start(index, id),
@@ -137,6 +146,9 @@ impl Inputs {
 }
 fn issue(mode: u32, id: Option<u32>) {
     command(|c| {
+        if occlusion::target(mode) {
+            occlusion::check(c, mode)?;
+        }
         if mode == clock::TIME_ELAPSED {
             clock::elapsed(c, id)
         } else if c.compatibility {
@@ -156,6 +168,8 @@ unsafe extern "C" fn query(mode: u32, key: u32, out: *mut i32) {
     command(|c| {
         let value = if matches!(mode, TIMESTAMP | clock::TIME_ELAPSED) {
             clock::state(c, mode, key)?
+        } else if occlusion::target(mode) {
+            occlusion::state(c, mode, key)?
         } else {
             let index = target(mode)?;
             match key {
@@ -217,7 +231,14 @@ unsafe extern "C" fn result<T: Scalar>(id: u32, key: u32, out: *mut T) {
             return Err(INVALID_ENUM);
         }
         let query = c.inputs.queries.completed(id)?;
-        let ready = if query.index >= clock::ELAPSED {
+        let ready = if query.index == occlusion::SLOT {
+            if lost(c) {
+                return Err(0x0507);
+            }
+            c.inputs
+                .queries
+                .occlusion_ready(id, query.mode, key == RESULT)?
+        } else if query.index >= clock::ELAPSED {
             clock::ready(c, id, key == RESULT)?
         } else {
             c.inputs.storage.query_ready(query.until, key == RESULT)?
