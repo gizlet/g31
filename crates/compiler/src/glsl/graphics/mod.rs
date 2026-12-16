@@ -43,6 +43,9 @@ impl Language {
 struct Value {
     idx: [usize; 16],
     len: usize,
+    // One column for scalars and vectors. A mat2 and a vec4 both have
+    // four scalar nodes, so length alone cannot describe an operand.
+    columns: usize,
 }
 
 impl Value {
@@ -50,6 +53,7 @@ impl Value {
         Self {
             idx: [i; 16],
             len: 1,
+            columns: 1,
         }
     }
     fn component(self, lane: usize) -> usize {
@@ -97,6 +101,8 @@ pub struct Shader<'a> {
     stage: Stage,
     language: Language,
     uniforms: Vec<Decl<'a>>,
+    blocks: blocks::Declarations,
+    block_nodes: Vec<usize>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -164,6 +170,9 @@ const COLOR_INPUT: u8 = 60;
 const POINT_INPUT: u8 = 64;
 const PRIMITIVE_INPUT: u8 = 66;
 const DRAW_INPUT: u8 = 67;
+// One dependency bit for all block loads. The node identity, not a
+// truncated shader input number, identifies each logical block word.
+const BLOCK_INPUT: u8 = 70;
 
 struct Reader<'a> {
     p: Parser<'a>,
@@ -172,6 +181,8 @@ struct Reader<'a> {
     default_precision: bool,
     names: Vec<(&'a str, Value)>,
     uniforms: Vec<Decl<'a>>,
+    blocks: blocks::Declarations,
+    block_nodes: Vec<usize>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -293,6 +304,11 @@ impl<'a> Reader<'a> {
         let mut decl = self.typed_name()?;
         decl.interpolation = interpolation;
         self.p.expect(";")?;
+        if input || output {
+            self.blocks.global(decl.name, line)?;
+        } else {
+            self.blocks.default_uniform(decl.name, line)?;
+        }
         if (input || output) && decl.width == 16 {
             return Err(error(line, "matrix stage interfaces are unsupported"));
         }
@@ -399,6 +415,7 @@ impl<'a> Reader<'a> {
         let mut v = Value {
             idx: [0; 16],
             len: d.width,
+            columns: if d.width == 16 { 4 } else { 1 },
         };
         for lane in 0..v.len {
             v.idx[lane] = self
@@ -480,6 +497,7 @@ impl<'a> Reader<'a> {
         let mut value = Value {
             idx: [0; 16],
             len: 4,
+            columns: 1,
         };
         for (i, node) in value.idx[..4].iter_mut().enumerate() {
             *node = self.p.push(Expr::Input(Type::F32, i as u8), line)?;
@@ -505,8 +523,101 @@ impl<'a> Reader<'a> {
         if depth >= MAX_DEPTH {
             return Err(error(self.p.current().line, "expression nesting limit"));
         }
+        let t = self.p.current();
+        let mut lhs = if self.blocks.has_blocks()
+            && self.lookup(t.text).is_none()
+            && let Some(selection) = self.blocks.operand(&mut self.p)?
+        {
+            self.block_value(selection, t.line)?
+        } else {
+            self.primary(depth)?
+        };
+        while self.p.eat(".") {
+            let sw = self.p.take()?;
+            let alphabet = ["xyzw", "rgba", "stpq"]
+                .into_iter()
+                .find(|set| sw.text.chars().all(|c| set.contains(c)));
+            let alphabet = alphabet.ok_or(error(sw.line, "invalid swizzle"))?;
+            if sw.text.len() > 4 || lhs.len == 1 || lhs.columns != 1 {
+                return Err(error(sw.line, "invalid swizzle size"));
+            }
+            let before = lhs;
+            lhs.len = sw.text.len();
+            for (i, c) in sw.text.chars().enumerate() {
+                let lane = alphabet.find(c).unwrap();
+                if lane >= before.len {
+                    return Err(error(sw.line, "swizzle out of range"));
+                }
+                lhs.idx[i] = before.idx[lane];
+            }
+        }
+        loop {
+            let op = self.p.current();
+            let precedence = match op.text {
+                "+" | "-" => 1,
+                "*" => 2,
+                _ => break,
+            };
+            if precedence < minimum {
+                break;
+            }
+            self.p.take()?;
+            let rhs = self.expr(precedence + 1, depth + 1)?;
+            if op.text == "*"
+                && (lhs.columns > 1 || rhs.columns > 1)
+                && lhs.len != 1
+                && rhs.len != 1
+            {
+                lhs = self.multiply(lhs, rhs, op.line)?;
+                continue;
+            }
+            if lhs.len != 1 && rhs.len != 1 && (lhs.len, lhs.columns) != (rhs.len, rhs.columns) {
+                return Err(error(op.line, "incompatible vector widths"));
+            }
+            let left = lhs;
+            lhs.len = left.len.max(rhs.len);
+            lhs.columns = left.columns.max(rhs.columns);
+            for i in 0..lhs.len {
+                let (a, b) = (left.component(i), rhs.component(i));
+                let n = match op.text {
+                    "+" => Expr::FAdd(a, b),
+                    "-" => Expr::FSub(a, b),
+                    _ => Expr::FMul(a, b),
+                };
+                lhs.idx[i] = self.p.push(n, op.line)?;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn block_value(&mut self, selection: blocks::Selection, line: usize) -> Result<Value> {
+        if selection.shape.scalar != blocks::Scalar::Float {
+            return Err(error(
+                line,
+                "uniform block reads require floating-point values",
+            ));
+        }
+        let mut value = Value {
+            idx: [0; 16],
+            len: selection.slots.len(),
+            columns: usize::from(selection.shape.columns),
+        };
+        for (dest, slot) in value.idx.iter_mut().zip(selection.slots) {
+            if slot == self.block_nodes.len() {
+                let id = self.p.push(Expr::Input(Type::F32, BLOCK_INPUT), line)?;
+                self.block_nodes.push(id);
+            }
+            *dest = *self
+                .block_nodes
+                .get(slot)
+                .ok_or(error(line, "invalid block input"))?;
+        }
+        Ok(value)
+    }
+
+    fn primary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.take()?;
-        let mut lhs = match t.text {
+        Ok(match t.text {
             "gl_PointCoord"
                 if self.stage == Stage::Fragment && self.language != Language::Desktop(110) =>
             {
@@ -566,7 +677,12 @@ impl<'a> Reader<'a> {
                 self.p.expect(",")?;
                 let z = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
-                if x.len > 4 || x.len != y.len || y.len != z.len {
+                if x.columns != 1
+                    || y.columns != 1
+                    || z.columns != 1
+                    || x.len != y.len
+                    || y.len != z.len
+                {
                     return Err(error(t.line, "fma argument widths differ"));
                 }
                 let mut result = x;
@@ -593,75 +709,33 @@ impl<'a> Reader<'a> {
                 t.line,
                 "undeclared variable or unsupported expression",
             ))?,
-        };
-        while self.p.eat(".") {
-            let sw = self.p.take()?;
-            let alphabet = ["xyzw", "rgba", "stpq"]
-                .into_iter()
-                .find(|set| sw.text.chars().all(|c| set.contains(c)));
-            let alphabet = alphabet.ok_or(error(sw.line, "invalid swizzle"))?;
-            if sw.text.len() > 4 || lhs.len == 1 || lhs.len > 4 {
-                return Err(error(sw.line, "invalid swizzle size"));
-            }
-            let before = lhs;
-            lhs.len = sw.text.len();
-            for (i, c) in sw.text.chars().enumerate() {
-                let lane = alphabet.find(c).unwrap();
-                if lane >= before.len {
-                    return Err(error(sw.line, "swizzle out of range"));
-                }
-                lhs.idx[i] = before.idx[lane];
-            }
-        }
-        loop {
-            let op = self.p.current();
-            let precedence = match op.text {
-                "+" | "-" => 1,
-                "*" => 2,
-                _ => break,
-            };
-            if precedence < minimum {
-                break;
-            }
-            self.p.take()?;
-            let rhs = self.expr(precedence + 1, depth + 1)?;
-            if op.text == "*" && matches!((lhs.len, rhs.len), (16, 4) | (4, 16) | (16, 16)) {
-                lhs = self.multiply(lhs, rhs, op.line)?;
-                continue;
-            }
-            if lhs.len != rhs.len && lhs.len != 1 && rhs.len != 1 {
-                return Err(error(op.line, "incompatible vector widths"));
-            }
-            let left = lhs;
-            lhs.len = left.len.max(rhs.len);
-            for i in 0..lhs.len {
-                let (a, b) = (left.component(i), rhs.component(i));
-                let n = match op.text {
-                    "+" => Expr::FAdd(a, b),
-                    "-" => Expr::FSub(a, b),
-                    _ => Expr::FMul(a, b),
-                };
-                lhs.idx[i] = self.p.push(n, op.line)?;
-            }
-        }
-        Ok(lhs)
+        })
     }
 
-    /// A vec4 on the left is a row vector, on the right a column.
+    /// A vector on the left is a row vector, on the right a column.
     /// Emit individual products and sums with no implicit contraction.
     fn multiply(&mut self, lhs: Value, rhs: Value, line: usize) -> Result<Value> {
-        let rows = if lhs.len == 16 { 4 } else { 1 };
-        let columns = if rhs.len == 16 { 4 } else { 1 };
+        let rows = if lhs.columns > 1 {
+            lhs.len / lhs.columns
+        } else {
+            1
+        };
+        let columns = rhs.columns;
+        let inner = lhs.len / rows;
+        if inner != rhs.len / columns {
+            return Err(error(line, "incompatible matrix dimensions"));
+        }
         let mut result = Value {
             idx: [0; 16],
             len: rows * columns,
+            columns: if rows == 1 { 1 } else { columns },
         };
         for col in 0..columns {
             for row in 0..rows {
                 let mut sum = None;
-                for k in 0..4 {
+                for k in 0..inner {
                     let a = lhs.idx[rows * k + row];
-                    let b = rhs.idx[col * 4 + k];
+                    let b = rhs.idx[col * inner + k];
                     let term = self.p.push(Expr::FMul(a, b), line)?;
                     sum = Some(if let Some(acc) = sum {
                         self.p.push(Expr::FAdd(acc, term), line)?
@@ -697,13 +771,14 @@ impl<'a> Reader<'a> {
         let mut v = Value {
             idx: [0; 16],
             len: 0,
+            columns: 1,
         };
         loop {
             if v.len == n {
                 return Err(error(line, "extra constructor argument"));
             }
             let arg = self.expr(0, depth + 1)?;
-            if arg.len > 4 {
+            if arg.columns != 1 {
                 return Err(error(line, "matrix conversion unsupported"));
             }
             let count = arg.len.min(n - v.len);
@@ -756,18 +831,13 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.p.eat("precision") {
+            if self.p.current().text == "precision" {
                 if matches!(self.language, Language::Desktop(110 | 120)) {
                     return Err(error(self.p.current().line, "precision not supported"));
                 }
-                if (self.profile == Profile::Plain && self.stage == Stage::Vertex)
-                    || !(self.p.eat("mediump") || self.p.eat("lowp"))
-                {
-                    self.p.expect("highp")?;
-                }
-                self.p.expect("float")?;
-                self.p.expect(";")?;
-                self.default_precision = true;
+                self.default_precision |= ahead.get(2).is_some_and(|t| t.text == "float");
+            }
+            if self.blocks.declaration(&mut self.p)? {
                 continue;
             }
             let (location, index) = self.layout()?;
@@ -856,7 +926,7 @@ impl<'a> Reader<'a> {
                 let d = self.typed_name()?;
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
-                if d.width == 0 || value.len != d.width {
+                if d.width == 0 || value.len != d.width || value.columns > 1 && d.width != 16 {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
                 self.define(d, value)?;
@@ -899,7 +969,7 @@ impl<'a> Reader<'a> {
                 } else {
                     return Err(error(t.line, "assignment to undeclared shader output"));
                 };
-                if value.len != expected || slot.replace(value).is_some() {
+                if value.columns != 1 || value.len != expected || slot.replace(value).is_some() {
                     return Err(error(t.line, "invalid or repeated output assignment"));
                 }
                 if target.text == "gl_PointSize" {
@@ -933,6 +1003,7 @@ impl<'a> Reader<'a> {
                 .then_some(Value {
                     idx: [0; 16],
                     len: 0,
+                    columns: 1,
                 })
             })
             .ok_or(error(tail.line, "missing shader output"))?;
@@ -950,6 +1021,8 @@ impl<'a> Reader<'a> {
             stage: self.stage,
             language: self.language,
             uniforms: self.uniforms,
+            blocks: self.blocks,
+            block_nodes: self.block_nodes,
             input: self.input,
             output: self.output,
             extra: self.extra,
@@ -1100,6 +1173,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         default_precision,
         names: reserve(256).map_err(|_| error(1, "out of memory"))?,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
+        blocks: blocks::Declarations::new(stage, language, 72),
+        block_nodes: Vec::new(),
         input: None,
         output: None,
         extra: Vec::new(),

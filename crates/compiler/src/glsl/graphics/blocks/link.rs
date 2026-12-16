@@ -139,7 +139,42 @@ impl Interface {
         Ok(result)
     }
 
-    /// For a Selection in this stage, map each local slot to its linked word.
+    /// Leave reflection entries intact, including the unused elements of
+    /// arrays. Return a sparse old-local to new-linked map for the emitter.
+    pub(in super::super) fn compact(
+        &mut self,
+        keep: impl Fn(Stage, usize) -> bool,
+    ) -> [Vec<Option<usize>>; 2] {
+        for block in &mut self.blocks {
+            block.vertex = false;
+            block.fragment = false;
+        }
+        let words = std::mem::take(&mut self.words);
+        let mut indices = vec![None; words.len()];
+        let mut remap = [Vec::new(), Vec::new()];
+        for (i, stage) in [Stage::Vertex, Stage::Fragment].into_iter().enumerate() {
+            let old = std::mem::take(&mut self.slots[i]);
+            for (slot, word) in old.into_iter().enumerate() {
+                let active = keep(stage, slot).then(|| {
+                    let value = words[word];
+                    let block = &mut self.blocks[value.block];
+                    block.vertex |= stage == Stage::Vertex;
+                    block.fragment |= stage == Stage::Fragment;
+                    let index = *indices[word].get_or_insert_with(|| {
+                        self.words.push(value);
+                        self.words.len() - 1
+                    });
+                    self.slots[i].push(index);
+                    index
+                });
+                remap[i].push(active);
+            }
+        }
+        remap
+    }
+
+    /// Local scalar inputs in source order mapped to linked words. For a
+    /// compiled Program only live inputs remain in each stage's list.
     pub fn slots(&self, stage: Stage) -> &[usize] {
         &self.slots[usize::from(stage == Stage::Fragment)]
     }

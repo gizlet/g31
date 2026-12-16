@@ -1,6 +1,5 @@
 //! Uniform-block front end. Resource records describe the whole block. Static
 //! operands independently allocate scalar inputs, indexed locally until link.
-//! This module deliberately makes no changes to the executable shader ABI.
 use super::{Language, Parser, Result, Stage, error, lex, preamble, select_precision};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -48,13 +47,14 @@ enum Packing {
     Std140,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Qualifiers {
     packing: Option<Packing>,
     row_major: Option<bool>,
     binding: Option<u32>,
 }
 
+#[derive(Debug)]
 struct Definition {
     name: String,
     instance: Option<String>,
@@ -67,6 +67,7 @@ struct Definition {
     line: usize,
 }
 
+#[derive(Debug)]
 pub struct Declarations {
     stage: Stage,
     language: Language,
@@ -120,7 +121,7 @@ pub struct Block {
     pub fragment: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Interface {
     pub blocks: Vec<Block>,
     pub uniforms: Vec<Uniform>,
@@ -188,5 +189,9 @@ impl Declarations {
             return Err(error(line, "duplicate global name"));
         }
         Ok(())
+    }
+
+    pub(super) fn has_blocks(&self) -> bool {
+        !self.definitions.is_empty()
     }
 }

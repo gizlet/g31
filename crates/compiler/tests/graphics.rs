@@ -3,6 +3,8 @@ use g31_compiler::graphics::{
     link_with_clip_distances,
 };
 
+#[path = "graphics/blocks.rs"]
+mod blocks;
 #[path = "graphics/draw.rs"]
 mod draw;
 #[path = "graphics/feedback.rs"]

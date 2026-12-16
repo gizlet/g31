@@ -72,7 +72,7 @@ impl<'a> Outputs<'a> {
             .iter_mut()
             .find(|d| d.name == Some(name))
             .ok_or(error(line, "assignment to undeclared fragment output"))?;
-        if value.len != 4 || dest.value.replace(value).is_some() {
+        if value.len != 4 || value.columns != 1 || dest.value.replace(value).is_some() {
             return Err(error(
                 line,
                 "invalid or repeated fragment output assignment",
@@ -88,7 +88,7 @@ impl<'a> Outputs<'a> {
         value: Value,
         line: usize,
     ) -> Result<()> {
-        if value.len != 4 || index >= 8 {
+        if value.len != 4 || value.columns != 1 || index >= 8 {
             return Err(error(line, "expected vec4 fragment output at index 0..7"));
         }
         if self.builtin.is_some_and(|v| v != kind) || self.entries.iter().any(|d| d.name.is_some())

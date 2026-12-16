@@ -42,6 +42,7 @@ impl Module<'_> {
         let mut value = Value {
             idx: [0; 16],
             len: 0,
+            columns: 1,
         };
         for &part in parts {
             let Def::Data {
@@ -124,6 +125,7 @@ impl Module<'_> {
         let mut result = Value {
             len: 4,
             idx: [0; 16],
+            columns: 1,
         };
         for (i, slot) in result.idx[..4].iter_mut().enumerate() {
             *slot = self.push(Expr::Input(Type::F32, i as u8))?;
@@ -189,6 +191,7 @@ impl Module<'_> {
                 let mut result = Value {
                     idx: [0; 16],
                     len: lanes.len(),
+                    columns: 1,
                 };
                 for (i, &lane) in lanes.iter().enumerate() {
                     let lane = lane as usize;

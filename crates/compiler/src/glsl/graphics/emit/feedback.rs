@@ -23,7 +23,7 @@ pub struct FeedbackVarying {
 pub struct FeedbackProgram {
     code: Vec<u8>,
     pub(super) push: Vec<Push>,
-    words: usize,
+    pub(super) words: usize,
     outputs: Vec<FeedbackOutput>,
     varyings: Vec<FeedbackVarying>,
     strides: Vec<u32>,
@@ -91,6 +91,7 @@ impl FeedbackProgram {
                 Push::Draw(_) => return Err(error(1, "draw system input in vertex feedback")),
                 Push::PrimitiveId => return Err(error(1, "fragment input in vertex feedback")),
                 Push::Uniform(i) => values[i as usize].to_bits(),
+                Push::Block(_) => return Err(error(1, "unresolved feedback block word")),
                 // The first three register pairs remain reserved but no
                 // transform-feedback code reads the viewport or depth range.
                 Push::Viewport(_) | Push::Depth => 0,
@@ -115,6 +116,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
+        blocks: Default::default(),
         words: 0,
         vertex_push: Vec::new(),
         fragment_push: Vec::new(),
@@ -187,7 +189,11 @@ fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
     if len == 0 || start + len > max {
         return Err(error(1, "invalid clip-distance capture"));
     }
-    let mut value = Value { idx: [0; 16], len };
+    let mut value = Value {
+        idx: [0; 16],
+        len,
+        columns: 1,
+    };
     for i in 0..len {
         value.idx[i] = v.clip[start + i].ok_or(error(1, "unassigned clip distance"))?;
     }
@@ -209,14 +215,14 @@ pub fn link_with_feedback(
         return Err(error(1, "transform feedback requires a GLSL vertex shader"));
     }
     let mut program = if let Some(fs) = fragment {
-        link_with_indexed_targets(vertex, fs, clip, bindings, enabled)?
+        link_indexed(vertex, fs, clip, bindings, enabled)?
     } else if !names.is_empty() {
         blank_program(vertex)?
     } else {
         return Err(error(1, "missing fragment shader or feedback outputs"));
     };
     if names.is_empty() {
-        return Ok(program);
+        return program.bind_blocks(vertex, fragment);
     }
     if names.len() > if interleaved { 16 } else { 4 } {
         return Err(error(1, "too many transform feedback outputs"));
@@ -263,6 +269,7 @@ pub fn link_with_feedback(
                     let mut part = Value {
                         idx: [0; 16],
                         len: width as usize,
+                        columns: 1,
                     };
                     for lane in 0..part.len {
                         part.idx[lane] = v.idx[start as usize + lane];
@@ -276,7 +283,13 @@ pub fn link_with_feedback(
         }
     }
     let inputs = dependencies(vertex, &mut live);
-    let mut emitter = prepare(vertex, &mut program.uniforms, &mut program.words, inputs)?;
+    let mut emitter = prepare(
+        vertex,
+        &mut program.uniforms,
+        &mut program.words,
+        inputs,
+        &live,
+    )?;
     for (i, source) in sources.into_iter().enumerate() {
         match source {
             Source::Vector(value) => {
@@ -321,5 +334,5 @@ pub fn link_with_feedback(
         strides,
         interleaved,
     });
-    Ok(program)
+    program.bind_blocks(vertex, fragment)
 }

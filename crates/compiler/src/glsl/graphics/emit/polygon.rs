@@ -287,6 +287,7 @@ fn metadata(p: &Program) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         uniforms,
+        blocks: p.blocks.clone(),
         words: p.words,
         vertex_push: Vec::new(),
         fragment_push: Vec::new(),

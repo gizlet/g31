@@ -78,6 +78,12 @@ fn link(
     if vertex.language() != language || fragment.language() != language {
         return Err(error(1, "geometry stage language mismatch"));
     }
+    if vertex.blocks.has_blocks() || fragment.blocks.has_blocks() {
+        return Err(error(
+            1,
+            "uniform blocks with generated geometry are unsupported",
+        ));
+    }
     let raw = link_with_feedback(vertex, None, 0, &[], 1, &["gl_Position"], true)?;
     if raw.uv.is_some() || raw.color.is_some() || raw.position_width != 4 || !raw.attribute_active {
         return Err(error(1, "geometry requires a vec4 position stream"));

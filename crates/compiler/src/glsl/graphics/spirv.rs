@@ -317,6 +317,7 @@ impl<'a> Module<'a> {
                 let mut value = Value {
                     idx: [0; 16],
                     len: n,
+                    columns: 1,
                 };
                 for (i, node) in value.idx[..n].iter_mut().enumerate() {
                     *node = self.push(Expr::Input(Type::F32, i as u8))?;
@@ -569,6 +570,8 @@ impl<'a> Module<'a> {
             outputs,
             language: Language::Spirv,
             uniforms: Vec::new(),
+            blocks: super::blocks::Declarations::new(self.stage, Language::Spirv, 0),
+            block_nodes: Vec::new(),
             input: self.input.map(|v| decl(v.len)),
             output: self.output.map(|v| decl(v.len)),
             extra: Vec::new(),

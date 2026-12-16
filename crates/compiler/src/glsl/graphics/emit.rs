@@ -1,12 +1,14 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
-use super::{Builtin, Interpolation, Language, targets::Slots};
 use super::{
-    COLOR_INPUT, DRAW_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage, Value, error,
-    reserve,
+    BLOCK_INPUT, COLOR_INPUT, DRAW_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage,
+    Value, error, reserve,
 };
+use super::{Builtin, Interpolation, Language, blocks, targets::Slots};
 use crate::Expr;
+use std::sync::Arc;
 mod feedback;
 mod geometry;
+mod inputs;
 pub use geometry::{link_evaluation, link_geometry};
 mod polygon;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
@@ -26,6 +28,9 @@ pub struct Uniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Push {
     Uniform(u8),
+    // Stage-local word until both raster and capture have allocated
+    // ordinary uniforms. The final link replaces every such entry.
+    Block(usize),
     PrimitiveId,
     Draw(u8),
     Literal(u32),
@@ -47,6 +52,7 @@ pub struct Program {
     code: Vec<u8>,
     fragment_entry: usize,
     uniforms: Vec<Uniform>,
+    blocks: Arc<blocks::Interface>,
     words: usize,
     vertex_push: Vec<Push>,
     fragment_push: Vec<Push>,
@@ -96,6 +102,11 @@ impl Program {
     }
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
+    }
+    /// Full uniform-block reflection. The live block words occupy the
+    /// trailing part of the linked input slice in `blocks().words` order.
+    pub fn blocks(&self) -> &blocks::Interface {
+        &self.blocks
     }
     /// Report stage membership from the live FAU words produced by the
     /// linker, including uniforms shared by both stages.
@@ -289,6 +300,7 @@ impl Program {
         for s in slots {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::Block(_) => return Err(error(1, "unresolved block word")),
                 Push::PrimitiveId => (id as f32).to_bits(),
                 Push::Draw(index) => {
                     let p = draw.ok_or(error(1, "missing vertex draw parameters"))?;
@@ -422,6 +434,10 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
+                Expr::Input(_, BLOCK_INPUT) => Op::Push {
+                    dst,
+                    word: self.block_word(i, line)?,
+                },
                 Expr::Input(_, slot @ DRAW_INPUT..=69) => Op::SignedPush {
                     dst,
                     word: self.draw_slots[usize::from(slot - DRAW_INPUT)]
@@ -640,6 +656,7 @@ impl Emitter<'_> {
                 let mut group = Value {
                     idx: [0; 16],
                     len: 0,
+                    columns: 1,
                 };
                 for plane in 0..8 {
                     if clip & (1 << plane) == 0 {
@@ -728,7 +745,10 @@ struct Interpolant {
     value: Option<Value>,
 }
 pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u128 {
-    let mut live = [false; super::MAX_NODES];
+    mark_inputs(shader, varying, &mut [false; super::MAX_NODES])
+}
+
+fn mark_inputs(shader: &Shader<'_>, varying: Option<Value>, live: &mut [bool]) -> u128 {
     // Plane enables may change between draws. Keep one uniform layout
     // across enabled masks even when a uniform is used by clips only.
     for &root in shader.clip.iter().flatten().chain(shader.point_size.iter()) {
@@ -743,7 +763,7 @@ pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u128 {
             live[id] = true;
         }
     }
-    dependencies(shader, &mut live)
+    dependencies(shader, live)
 }
 
 fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u128 {
@@ -767,6 +787,7 @@ fn prepare<'a>(
     uniforms: &mut Vec<Uniform>,
     words: &mut usize,
     live: u128,
+    nodes: &[bool],
 ) -> Result<Emitter<'a>> {
     let oom = |_| error(1, "out of memory");
     let mut slots = reserve(64).map_err(oom)?;
@@ -821,6 +842,14 @@ fn prepare<'a>(
             word
         };
         slots.extend((0..u.width as u8).map(|i| Push::Uniform(start + i)));
+    }
+    for (slot, &id) in shader.block_nodes.iter().enumerate() {
+        if nodes[id] {
+            if slots.len() >= 64 {
+                return Err(error(shader.lines[id], "uniform block push limit"));
+            }
+            slots.push(Push::Block(slot));
+        }
     }
     let primitive_slot = if primitive {
         if shader.stage != Stage::Fragment || slots.len() >= 64 {
@@ -951,7 +980,9 @@ fn build(
     colors: Slots,
     code: &mut Vec<u8>,
 ) -> Result<StageCode> {
-    let mut emitter = prepare(shader, uniforms, words, live_inputs(shader, varying.value))?;
+    let mut nodes = [false; super::MAX_NODES];
+    let live = mark_inputs(shader, varying.value, &mut nodes);
+    let mut emitter = prepare(shader, uniforms, words, live, &nodes)?;
     emitter.stage(varying, clip, colors)?;
     Ok(StageCode {
         returns: encode_ops(&emitter.instructions, code)?,
@@ -1000,12 +1031,23 @@ pub fn link_with_broadcast(
             .iter()
             .rev()
             .find_map(|&(n, loc)| (n == name).then_some((loc, 0)))
-    })
+    })?
+    .bind_blocks(vertex, Some(fragment))
 }
 
 /// Bind each user output to a (color number, source index) pair. A named
 /// GLSL layout always wins over a matching host-side request.
 pub fn link_with_indexed_targets(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    bindings: &[(&str, u32, u32)],
+    enabled: u8,
+) -> Result<Program> {
+    link_indexed(vertex, fragment, mask, bindings, enabled)?.bind_blocks(vertex, Some(fragment))
+}
+
+fn link_indexed(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
     mask: u8,
@@ -1175,6 +1217,7 @@ fn link_bound(
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
         uniforms,
+        blocks: Default::default(),
         words,
         vertex_push: vs.push,
         fragment_push: fs.push,
