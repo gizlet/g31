@@ -3,6 +3,7 @@
 //! Recordings own their payloads. The queue pins BOs at submission.
 
 mod layouts;
+pub(crate) use layouts::Projections;
 mod render;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod sealed;
@@ -42,6 +43,7 @@ impl Budget {
         let ops = 1 + match op {
             Op::Graphics(packet) => packet.preparation_ops(),
             Op::Query(q) => q.extra_ops(),
+            Op::Event(e) => e.extra_ops(),
             _ => 0,
         };
         if ops > MAX_OPS - self.ops || extra > INLINE_LIMIT - self.inline {
@@ -231,16 +233,24 @@ impl Queue {
         {
             return Err(Error::ForeignFile);
         }
-        let ticket = if batch.work.is_empty() {
+        // Image waits can be held behind a timeline or discarded after a
+        // failed job. Keep their projected layouts separate until retirement.
+        let cancel = self.service.cancellation();
+        let commit = batch.layouts.reserve(&cancel)?;
+        let projection = commit.as_ref().map(layouts::Commit::admission);
+        let ticket = if batch.work.is_empty() && commit.is_none() {
             self.service.sync(submit)?
         } else {
-            let cancel = self.service.cancellation();
             self.service
-                .submit(submit, move || render::execute(batch.work, cancel))?
+                .submit(submit, move || render::execute(batch.work, cancel, commit))?
         };
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
-        batch.layouts.publish();
+        if let Some(p) = projection {
+            p.admit();
+        } else {
+            batch.layouts.publish();
+        }
         for buffer in batch.buffers {
             buffer.data.lock().unwrap().pending.push(ticket.clone());
         }
@@ -315,7 +325,14 @@ impl Batch {
                     }
                 }
                 Op::Layout(layout) => self.layouts.apply(layout)?,
-                Op::Event(event) => self.work.push(Work::Event(event.resolve()?)),
+                Op::Event(event) => {
+                    let job = event.resolve()?;
+                    event.wait_images(|image, mip, before, after| {
+                        self.layouts
+                            .wait(&layouts::Transition::new(image, mip, before, after))
+                    })?;
+                    self.work.push(Work::Event(job));
+                }
                 Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
@@ -694,7 +711,20 @@ pub(crate) fn query_poll_fixture(
     let jobs = inspect_work(buffer, |work| {
         matches!(work, Work::Query(_)).then_some(work)
     })?;
-    render::execute(jobs, cancel)
+    render::execute(jobs, cancel, None)
+}
+
+#[cfg(test)]
+pub(crate) fn layout_poll_fixture(
+    buffer: &Arc<Buffer>,
+    cancel: g31_execution::Cancellation,
+) -> Result<g31_execution::Poll> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    let commit = batch.layouts.reserve(&cancel)?.ok_or(Error::InvalidRange)?;
+    commit.admission().admit();
+    render::execute(batch.work, cancel, Some(commit))
 }
 
 #[cfg(test)]

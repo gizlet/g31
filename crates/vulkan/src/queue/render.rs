@@ -262,10 +262,18 @@ impl Drop for Active {
     }
 }
 
-pub(super) fn execute(work: Vec<Work>, cancel: g31_execution::Cancellation) -> Result<Poll> {
+pub(super) fn execute(
+    work: Vec<Work>,
+    cancel: g31_execution::Cancellation,
+    mut layouts: Option<super::layouts::Commit>,
+) -> Result<Poll> {
     let mut rest = work.into_iter();
     cancel.check()?;
-    let mut active = Active::begin(rest.next().ok_or(Error::InvalidRange)?)?;
+    let mut active = match rest.next() {
+        Some(first) => Active::begin(first)?,
+        None if layouts.is_some() => None,
+        None => return Err(Error::InvalidRange),
+    };
     Ok(Box::new(move || {
         // A running fence gets one poll. Synchronous resets and already
         // retired work can progress without a 1 ms sleep per command.
@@ -279,7 +287,12 @@ pub(super) fn execute(work: Vec<Work>, cancel: g31_execution::Cancellation) -> R
             }
             drop(active.take());
             let Some(next) = rest.next() else {
-                return Ok(true);
+                // Contended layout publication retries only this final
+                // step. A completed event or GPU operation never repeats.
+                return match &mut layouts {
+                    Some(commit) => commit.try_finish(),
+                    None => Ok(true),
+                };
             };
             cancel.check()?;
             active = Active::begin(next)?;

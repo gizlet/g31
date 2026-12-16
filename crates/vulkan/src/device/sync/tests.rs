@@ -24,6 +24,9 @@ struct Session {
 
 impl Session {
     fn new(enabled: bool) -> Self {
+        Self::configured(enabled, false)
+    }
+    fn configured(enabled: bool, images: bool) -> Self {
         // SAFETY: use the private CPU-only queue, resolving the same PFN
         // table as the ICD. No device nodes or GPU operation are involved.
         unsafe {
@@ -33,6 +36,8 @@ impl Session {
             )
             .unwrap();
             let mut device = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
+            device.sampled = images;
+            device.dynamic_rendering = images;
             device.synchronization2 = enabled;
             device.queue.synchronization2 = enabled;
             let d = vk::Device::new_handle(

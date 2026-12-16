@@ -171,7 +171,13 @@ impl Request {
         let mut state = self.shared.state.lock().unwrap();
         let slot = state.slots.get(self.index).ok_or(INVALID)?;
         if !matches!(slot.owner, Ownership::Application)
-            || *slot.binding.layout.lock().unwrap() != vk::ImageLayout::PRESENT_SRC_KHR
+            || slot
+                .binding
+                .projected
+                .read(&slot.binding, 0)
+                .map_err(error)?
+                .0
+                != vk::ImageLayout::PRESENT_SRC_KHR
         {
             return Err(INVALID);
         }

@@ -27,7 +27,7 @@ fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<u32> {
     }
     Ok((1u32 << end) - (1u32 << r.base_mip_level))
 }
-fn selected(mask: u32) -> impl Iterator<Item = u32> {
+pub(in crate::device) fn selected(mask: u32) -> impl Iterator<Item = u32> {
     (0..u32::BITS - mask.leading_zeros()).filter(move |i| mask & (1 << i) != 0)
 }
 
@@ -50,6 +50,30 @@ pub(super) unsafe fn transition(
     new: L,
     sync2: bool,
 ) -> Result {
+    let barrier = unsafe { validate_transition(device, handle, r, old, new, sync2)? };
+    for mip in selected(barrier.mips) {
+        stream
+            .image_layout_at(&barrier.image, mip, barrier.before, barrier.after)
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+pub(super) struct Transition {
+    pub(super) image: Arc<Binding>,
+    pub(super) mips: u32,
+    pub(super) before: Option<L>,
+    pub(super) after: Option<L>,
+}
+
+pub(super) unsafe fn validate_transition(
+    device: vk::Device,
+    handle: vk::Image,
+    r: vk::ImageSubresourceRange,
+    old: L,
+    new: L,
+    sync2: bool,
+) -> Result<Transition> {
     let image = unsafe { handle.get()? };
     if !sync2
         && [old, new]
@@ -70,12 +94,12 @@ pub(super) unsafe fn transition(
         (flags, (old != L::UNDEFINED).then_some(old), Some(new))
     };
     let image = image.binding(device, flags)?;
-    for mip in selected(range(image, r)?) {
-        stream
-            .image_layout_at(image, mip, before, after)
-            .map_err(error)?;
-    }
-    Ok(())
+    Ok(Transition {
+        mips: range(image, r)?,
+        image: image.clone(),
+        before,
+        after,
+    })
 }
 
 fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Arc<Binding>> {

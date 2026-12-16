@@ -545,6 +545,58 @@ unsafe extern "system" fn execute(
     }
 }
 
+// Pipeline barriers and event waits have the same legacy public fields,
+// but only a pipeline barrier can record an immediate layout operation.
+pub(super) unsafe fn validate_legacy(
+    device: vk::Device,
+    sync2: bool,
+    src: vk::PipelineStageFlags,
+    dst: vk::PipelineStageFlags,
+    memory: &[vk::MemoryBarrier<'_>],
+    buffers: &[vk::BufferMemoryBarrier<'_>],
+    images: &[vk::ImageMemoryBarrier<'_>],
+) -> Result {
+    if !sync2 && (src.is_empty() || dst.is_empty()) {
+        return Err(INVALID);
+    }
+    let source = vk::PipelineStageFlags2::from_raw(u64::from(src.as_raw()));
+    let target = vk::PipelineStageFlags2::from_raw(u64::from(dst.as_raw()));
+    let scopes = |read: vk::AccessFlags, write: vk::AccessFlags| {
+        sync::barrier_scope(source, vk::AccessFlags2::from_raw(u64::from(read.as_raw())))?;
+        sync::barrier_scope(
+            target,
+            vk::AccessFlags2::from_raw(u64::from(write.as_raw())),
+        )
+    };
+    scopes(vk::AccessFlags::empty(), vk::AccessFlags::empty())?;
+    for m in memory {
+        if m.s_type != vk::StructureType::MEMORY_BARRIER || !m.p_next.is_null() {
+            return Err(INVALID);
+        }
+        scopes(m.src_access_mask, m.dst_access_mask)?;
+    }
+    for m in buffers {
+        if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER || !m.p_next.is_null() {
+            return Err(INVALID);
+        }
+        scopes(m.src_access_mask, m.dst_access_mask)?;
+        sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
+        let buffer = unsafe { m.buffer.get()? };
+        if buffer.device != device {
+            return Err(INVALID);
+        }
+        buffer.validate_barrier(m.offset, m.size)?;
+    }
+    for m in images {
+        if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER || !m.p_next.is_null() {
+            return Err(INVALID);
+        }
+        scopes(m.src_access_mask, m.dst_access_mask)?;
+        sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
+    }
+    Ok(())
+}
+
 pub(super) unsafe extern "system" fn barrier(
     cmd: vk::CommandBuffer,
     src: vk::PipelineStageFlags,
@@ -561,51 +613,27 @@ pub(super) unsafe extern "system" fn barrier(
     // barrier APIs share validation for the scopes actually implemented.
     unsafe {
         record_op(cmd, |stream, sync2| {
-            if stream.state() != queue::State::Recording
-                || !sync2 && (src.is_empty() || dst.is_empty())
-            {
+            if stream.state() != queue::State::Recording {
                 return Err(INVALID);
             }
             if !vk::DependencyFlags::BY_REGION.contains(flags) {
                 return Err(UNSUPPORTED);
             }
-            let source = vk::PipelineStageFlags2::from_raw(u64::from(src.as_raw()));
-            let target = vk::PipelineStageFlags2::from_raw(u64::from(dst.as_raw()));
-            let scopes = |read: vk::AccessFlags, write: vk::AccessFlags| {
-                sync::barrier_scope(source, vk::AccessFlags2::from_raw(u64::from(read.as_raw())))?;
-                sync::barrier_scope(
-                    target,
-                    vk::AccessFlags2::from_raw(u64::from(write.as_raw())),
-                )
-            };
-            scopes(vk::AccessFlags::empty(), vk::AccessFlags::empty())?;
-            for m in items(mem, n)? {
-                if m.s_type != vk::StructureType::MEMORY_BARRIER || !m.p_next.is_null() {
-                    return Err(INVALID);
-                }
-                scopes(m.src_access_mask, m.dst_access_mask)?;
-            }
-            for m in items(buffers, b)? {
-                if m.s_type != vk::StructureType::BUFFER_MEMORY_BARRIER || !m.p_next.is_null() {
-                    return Err(INVALID);
-                }
-                scopes(m.src_access_mask, m.dst_access_mask)?;
-                sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
-                let buffer = m.buffer.get()?;
-                if buffer.device != cmd.get()?.device {
-                    return Err(INVALID);
-                }
-                buffer.validate_barrier(m.offset, m.size)?;
-            }
-            for m in items(images, img)? {
-                if m.s_type != vk::StructureType::IMAGE_MEMORY_BARRIER || !m.p_next.is_null() {
-                    return Err(INVALID);
-                }
-                scopes(m.src_access_mask, m.dst_access_mask)?;
-                sync::family(m.src_queue_family_index, m.dst_queue_family_index)?;
+            let device = cmd.get()?.device;
+            let barriers = items(images, img)?;
+            validate_legacy(
+                device,
+                sync2,
+                src,
+                dst,
+                items(mem, n)?,
+                items(buffers, b)?,
+                barriers,
+            )?;
+            for m in barriers {
                 image_ops::transition(
                     stream,
-                    cmd.get()?.device,
+                    device,
                     m.image,
                     m.subresource_range,
                     m.old_layout,

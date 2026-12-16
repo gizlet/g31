@@ -39,6 +39,14 @@ impl App {
         extra: Option<&mut vk::DirectDriverLoadingListLUNARG<'_>>,
         synchronous: bool,
     ) -> Self {
+        unsafe { Self::open_with_sync(entry, extra, synchronous, false) }
+    }
+    unsafe fn open_with_sync(
+        entry: &ash::Entry,
+        extra: Option<&mut vk::DirectDriverLoadingListLUNARG<'_>>,
+        synchronous: bool,
+        sync2: bool,
+    ) -> Self {
         let engine = Arc::<Engine>::default();
         engine.0.lock().unwrap().synchronous = synchronous;
         fixture::install(Some(engine.clone()));
@@ -96,10 +104,14 @@ impl App {
             let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
             let mut timeline =
                 vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let info = vk::DeviceCreateInfo::default()
+            let mut events = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&enable)
                 .push_next(&mut timeline);
+            if sync2 {
+                info = info.push_next(&mut events);
+            }
             let device = instance.create_device(d, &info, None).unwrap();
             let queue = device.get_device_queue(0, 0);
             let swap = swapchain::Device::new(&instance, &device);
@@ -587,6 +599,105 @@ fn queued_present_keeps_its_image_and_input_arrays_after_return() {
     unsafe { app.device.wait_for_fences(&[fence], true, 2_000_000_000) }.unwrap();
     assert_eq!(app.engine.0.lock().unwrap().submitted.len(), 1);
     assert_eq!(app.acquire(0, acquired), Ok(1));
+}
+
+#[test]
+fn queued_present_uses_the_event_projection_but_never_presents_a_cancelled_image() {
+    use vk::PipelineStageFlags2 as Stage;
+    // SAFETY: private headless dispatch. The owner retains all borrowed
+    // objects through queue completion or terminal cancellation.
+    unsafe {
+        let entry = ash::Entry::from_static_fn(ash::StaticFn {
+            get_instance_proc_addr: crate::instance_proc_addr,
+        });
+        for cancel in [true, false] {
+            let mut app = App::open_with_sync(&entry, None, false, true);
+            let acquired = app.semaphore();
+            let rendered = app.semaphore();
+            let index = app.acquire(0, acquired).unwrap();
+            let image = app.swap.get_swapchain_images(app.chain).unwrap()[index as usize];
+            let d = &app.device;
+            let binding = image
+                .get()
+                .unwrap()
+                .binding(d.handle(), vk::ImageUsageFlags::empty())
+                .unwrap();
+            let mut ty =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let gate = d
+                .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
+                .unwrap();
+            app.semaphores.push(gate);
+            let event = d
+                .create_event(
+                    &vk::EventCreateInfo::default().flags(vk::EventCreateFlags::DEVICE_ONLY),
+                    None,
+                )
+                .unwrap();
+            let cmd = d
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(app.pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+            let scope = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(Stage::ALL_COMMANDS)
+                .dst_stage_mask(Stage::ALL_COMMANDS)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .old_layout(L::UNDEFINED)
+                .new_layout(L::PRESENT_SRC_KHR)
+                .image(image)
+                .subresource_range(
+                    vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(1)
+                        .level_count(1),
+                )];
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&scope);
+            d.begin_command_buffer(cmd, &Default::default()).unwrap();
+            d.cmd_set_event2(cmd, event, &dep);
+            d.cmd_wait_events2(cmd, &[event], &[dep]);
+            d.end_command_buffer(cmd).unwrap();
+            let semaphore = |s| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(s)
+                    .stage_mask(Stage::ALL_COMMANDS)
+            };
+            let waits = [semaphore(gate).value(1), semaphore(acquired)];
+            let signals = [semaphore(rendered)];
+            let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            let info = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals)
+                .command_buffer_infos(&commands);
+            d.queue_submit2(app.queue, &[info], vk::Fence::null())
+                .unwrap();
+            assert_eq!(app.present(app.chain, index, rendered), R::SUCCESS);
+            assert!(app.engine.0.lock().unwrap().submitted.is_empty());
+            assert!(*binding.layout.lock().unwrap() == L::UNDEFINED);
+            assert!(binding.projected.read(binding, 0).unwrap() == (L::PRESENT_SRC_KHR, true));
+            if cancel {
+                d.handle().get().unwrap().queue.backend.sync().lose();
+                assert!(binding.projected.read(binding, 0).unwrap() == (L::UNDEFINED, false));
+                assert!(app.engine.0.lock().unwrap().submitted.is_empty());
+            } else {
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        d.signal_semaphore(
+                            &vk::SemaphoreSignalInfo::default().semaphore(gate).value(1),
+                        )
+                        .unwrap()
+                    });
+                });
+                app.idle();
+                assert!(binding.projected.read(binding, 0).unwrap() == (L::PRESENT_SRC_KHR, false));
+                assert_eq!(app.engine.0.lock().unwrap().submitted.len(), 1);
+            }
+            d.destroy_event(event, None);
+        }
+    }
 }
 
 #[test]

@@ -70,17 +70,26 @@ unsafe extern "system" fn get(d: vk::Device, event: vk::Event) -> vk::Result {
     unsafe { host(d, event, None) }
 }
 
-// The supported scope excludes image transitions and extended pNext state.
 // Preserve every valid field, including resource offsets, for exact matching.
 // Keep a stable binding identity even if an application destroys a buffer
 // and the allocator recycles the numeric handle before submitting a wait.
-struct Resource(Weak<memory::Backing>);
-impl PartialEq for Resource {
+struct Resource<T>(Weak<T>);
+impl<T> PartialEq for Resource<T> {
     fn eq(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
     }
 }
-impl Eq for Resource {}
+impl<T> Eq for Resource<T> {}
+
+#[derive(PartialEq, Eq)]
+enum Barrier {
+    Memory,
+    Buffer(Resource<memory::Backing>, u64, u64, u32, u32),
+    Image(images::ImageScope),
+}
+
+mod images;
+mod legacy;
 
 #[derive(PartialEq, Eq)]
 struct Scope {
@@ -88,7 +97,7 @@ struct Scope {
     read: vk::AccessFlags2,
     dst: Stage,
     write: vk::AccessFlags2,
-    buffer: Option<(Resource, u64, u64, u32, u32)>,
+    resource: Barrier,
 }
 
 #[derive(PartialEq, Eq)]
@@ -106,10 +115,12 @@ impl Dependency {
         setter: bool,
         remaining: usize,
     ) -> Result<Self> {
-        if !info.dependency_flags.is_empty() || info.image_memory_barrier_count != 0 {
+        if !info.dependency_flags.is_empty() {
             return Err(UNSUPPORTED);
         }
-        let count = info.memory_barrier_count as usize + info.buffer_memory_barrier_count as usize;
+        let count = info.memory_barrier_count as usize
+            + info.buffer_memory_barrier_count as usize
+            + info.image_memory_barrier_count as usize;
         if count > remaining / size_of::<Scope>() {
             return Err(OOM);
         }
@@ -123,16 +134,14 @@ impl Dependency {
                 info.p_buffer_memory_barriers,
                 info.buffer_memory_barrier_count,
             )?;
-            scopes
-                .try_reserve_exact(mem.len() + bufs.len())
-                .map_err(|_| OOM)?;
+            scopes.try_reserve_exact(count).map_err(|_| OOM)?;
             for m in mem {
                 scopes.push(Scope {
                     src: m.src_stage_mask,
                     read: m.src_access_mask,
                     dst: m.dst_stage_mask,
                     write: m.dst_access_mask,
-                    buffer: None,
+                    resource: Barrier::Memory,
                 });
             }
             for b in bufs {
@@ -145,13 +154,30 @@ impl Dependency {
                     read: b.src_access_mask,
                     dst: b.dst_stage_mask,
                     write: b.dst_access_mask,
-                    buffer: Some((
+                    resource: Barrier::Buffer(
                         Resource(Arc::downgrade(binding)),
                         b.offset,
                         b.size,
                         b.src_queue_family_index,
                         b.dst_queue_family_index,
-                    )),
+                    ),
+                });
+            }
+            let mut seen = images::Overlaps::default();
+            let mut remaining_mips = queue::MAX_OPS - 1;
+            for b in items(
+                info.p_image_memory_barriers,
+                info.image_memory_barrier_count,
+            )? {
+                let image = images::ImageScope::copy(device, b, true)?;
+                remaining_mips = remaining_mips.checked_sub(image.levels()).ok_or(OOM)?;
+                seen.unique(&image).map_err(error)?;
+                scopes.push(Scope {
+                    src: b.src_stage_mask,
+                    read: b.src_access_mask,
+                    dst: b.dst_stage_mask,
+                    write: b.dst_access_mask,
+                    resource: Barrier::Image(image),
                 });
             }
         }
@@ -264,27 +290,24 @@ unsafe extern "system" fn cmd_wait(
     images: u32,
     image: *const vk::ImageMemoryBarrier<'_>,
 ) {
-    // Legacy waits share pipeline barrier validation. A validation error is
-    // sticky and prevents the second call from publishing the wait command.
+    // A legacy wait carries one dependency shared by every event. Do
+    // not emit a pipeline barrier before validating the ordered signals.
     unsafe {
-        if images != 0 {
-            command::record_op(cmd, |_, _| Err(UNSUPPORTED));
-            return;
-        }
-        command::barrier(
-            cmd,
-            src,
-            dst,
-            vk::DependencyFlags::empty(),
-            n,
-            mem,
-            b,
-            buffers,
-            images,
-            image,
-        );
-        record(cmd, count, events, false, |_, _| {
-            Ok(Action::LegacyWait(wide(src)))
+        record(cmd, count, events, false, |d, sync2| {
+            let scopes = n as usize + b as usize + images as usize;
+            if scopes > queue::INLINE_LIMIT / size_of::<Scope>() {
+                return Err(OOM);
+            }
+            let deps = legacy::copy(
+                d,
+                sync2,
+                src,
+                dst,
+                items(mem, n)?,
+                items(buffers, b)?,
+                items(image, images)?,
+            )?;
+            Ok(Action::LegacyWait(wide(src), deps))
         })
     }
 }

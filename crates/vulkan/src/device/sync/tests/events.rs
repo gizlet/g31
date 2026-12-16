@@ -1,4 +1,6 @@
 use super::*;
+mod images;
+mod legacy;
 use vk::PipelineStageFlags as Old;
 
 struct Event(vk::Device, vk::Event);
@@ -261,9 +263,8 @@ fn invalid_stages_zero_wait_and_disabled_sync2_invalidate_the_recording() {
         let enabled = Session::new(true);
         let d = enabled.d;
         let event = Event::new(d, false);
-        // Pipeline image transitions are distinct from split event
-        // dependencies. The latter must fail before touching an image.
-        enabled.record_with(UNSUPPORTED, |cmd| {
+        // No live image is supplied for this dependency.
+        enabled.record_with(INVALID, |cmd| {
             let images = [vk::ImageMemoryBarrier2::default()];
             let dep = vk::DependencyInfo::default().image_memory_barriers(&images);
             resolve!(d, c"vkCmdSetEvent2", PFN_vkCmdSetEvent2)(cmd, event.1, &dep);

@@ -16,7 +16,7 @@ pub(super) enum Signal {
 pub(super) enum Action {
     Set(Signal),
     Reset,
-    LegacyWait(Stage),
+    LegacyWait(Stage, Dependency),
     ModernWait(Vec<Dependency>),
 }
 
@@ -60,7 +60,7 @@ impl State {
             Action::Reset => None,
             // Setting an already signaled event generates no new dependency.
             Action::Set(next) => signal.or_else(|| Some(next.clone())),
-            Action::LegacyWait(_) => {
+            Action::LegacyWait(..) => {
                 *sources |= match &signal {
                     Some(Signal::Host) => Stage::HOST,
                     Some(Signal::Legacy(stage)) => *stage,
@@ -146,7 +146,7 @@ impl Recorded {
         for dep in deps {
             h.update(dep.0.len().to_le_bytes());
             for s in &dep.0 {
-                if s.buffer.is_some() {
+                if !matches!(s.resource, Barrier::Memory) {
                     return None;
                 }
                 h.update(s.src.as_raw().to_le_bytes());
@@ -158,15 +158,29 @@ impl Recorded {
         Some(())
     }
 
-    fn resources(&self) -> impl Iterator<Item = &Weak<memory::Backing>> {
-        let deps: &[Dependency] = match &self.action {
-            Action::Set(Signal::Modern(dep)) => std::slice::from_ref(dep.as_ref()),
+    pub(super) fn wait_dependencies(&self) -> &[Dependency] {
+        match &self.action {
+            Action::LegacyWait(_, dep) => std::slice::from_ref(dep),
             Action::ModernWait(deps) => deps,
             _ => &[],
+        }
+    }
+
+    fn resources(&self) -> impl Iterator<Item = &Barrier> {
+        let deps: &[Dependency] = match &self.action {
+            Action::Set(Signal::Modern(dep)) => std::slice::from_ref(dep.as_ref()),
+            _ => self.wait_dependencies(),
         };
-        deps.iter()
-            .flat_map(|d| d.0.iter())
-            .filter_map(|s| s.buffer.as_ref().map(|(resource, ..)| &resource.0))
+        deps.iter().flat_map(|d| d.0.iter()).map(|s| &s.resource)
+    }
+
+    pub(crate) fn extra_ops(&self) -> usize {
+        self.resources()
+            .map(|resource| match resource {
+                Barrier::Image(b) => b.levels(),
+                _ => 0,
+            })
+            .sum()
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -177,6 +191,7 @@ impl Recorded {
                 // the vector header; the elements occupy a separate block.
                 2 * size_of::<usize>() + size_of::<Dependency>() + dep.bytes()
             }
+            Action::LegacyWait(_, dep) => dep.bytes(),
             Action::ModernWait(deps) => {
                 deps.capacity() * size_of::<Dependency>()
                     + deps.iter().map(Dependency::bytes).sum::<usize>()
@@ -188,9 +203,11 @@ impl Recorded {
 
     pub(crate) fn live(&self) -> bool {
         self.events.iter().all(|w| w.strong_count() != 0)
-            && self
-                .resources()
-                .all(|w| w.upgrade().is_some_and(|b| b.memory.live()))
+            && self.resources().all(|resource| match resource {
+                Barrier::Memory => true,
+                Barrier::Buffer(w, ..) => w.0.upgrade().is_some_and(|b| b.memory.live()),
+                Barrier::Image(image) => image.live(),
+            })
     }
 
     pub(crate) fn resolve(&self) -> Execution<Invocation> {
@@ -198,10 +215,15 @@ impl Recorded {
         // including secondary streams. Replays get distinct reservations.
         let mut pins = Vec::new();
         for resource in self.resources() {
-            let backing = resource
-                .upgrade()
-                .filter(|b| b.memory.live())
-                .ok_or(Error::StaleObject)?;
+            let backing = match resource {
+                Barrier::Memory => continue,
+                Barrier::Buffer(w, ..) => {
+                    w.0.upgrade()
+                        .filter(|b| b.memory.live())
+                        .ok_or(Error::StaleObject)?
+                }
+                Barrier::Image(image) => image.resolve()?.backing.clone(),
+            };
             pins.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             // Retain storage, not the VkBuffer lifetime token. Pending
             // events cannot make a stale reference in another stream live.
@@ -225,7 +247,7 @@ impl Recorded {
                 retired: false,
             });
         }
-        if let Action::LegacyWait(mask) = self.action
+        if let Action::LegacyWait(mask, _) = self.action
             && mask != sources
         {
             return Err(Error::InvalidSync);
@@ -279,7 +301,7 @@ fn event_pins_memory_without_extending_the_buffer_generation() {
         read: vk::AccessFlags2::TRANSFER_WRITE,
         dst: Stage::DRAW_INDIRECT,
         write: vk::AccessFlags2::INDIRECT_COMMAND_READ,
-        buffer: Some((Resource(Arc::downgrade(&binding)), 4, 12, ignored, ignored)),
+        resource: Barrier::Buffer(Resource(Arc::downgrade(&binding)), 4, 12, ignored, ignored),
     }]);
     let packet = Recorded {
         events: vec![Arc::downgrade(&event)],

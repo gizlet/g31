@@ -71,6 +71,7 @@ pub(crate) struct Binding {
     pub(crate) usage: Usage,
     pub(crate) backing: Arc<Backing>,
     pub(crate) layout: Mutex<Layout>,
+    pub(crate) projected: queue::Projections,
     base_bytes: u64,
     tail: Vec<(Level, Mutex<Layout>)>,
     pub(crate) size: [u32; 2],
@@ -176,6 +177,7 @@ impl Image {
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
             layout: Mutex::new(Layout::UNDEFINED),
+            projected: queue::Projections::default(),
             base_bytes: image.bytes,
             tail: Vec::new(),
         });
@@ -224,6 +226,7 @@ impl Image {
             usage: self.usage,
             backing: Backing::bind(device, memory, offset, self.requirements())?,
             layout: Mutex::new(self.initial),
+            projected: queue::Projections::default(),
             base_bytes: base.bytes,
             tail,
             size: self.size,
