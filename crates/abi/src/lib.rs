@@ -55,6 +55,12 @@ pub const COMPUTE_TIMESTAMP: u64 = 1 << 34;
 pub const GRAPHICS_PARAMETERS: u64 = 1 << 35;
 pub const COMPUTE_INDIRECT: u64 = 1 << 36;
 pub const GRAPHICS_INDEXED: u64 = 1 << 37;
+pub const GRAPHICS_INDIRECT: u64 = 1 << 38;
+pub const GRAPHICS_INDIRECT_FEATURES: u64 = GRAPHICS_INDEXED_FEATURES | GRAPHICS_INDIRECT;
+/// Static limits of the diagnostic per-command expansion.
+pub const INDIRECT_VERTICES: u32 = 3072;
+pub const INDIRECT_INSTANCES: u32 = 4;
+pub const INDIRECT_DRAWS: u32 = 64;
 pub const INDIRECT_FEATURES: u64 = TIMESTAMP_FEATURES | COMPUTE_INDIRECT;
 pub const GRAPHICS_PARAMETERS_FEATURES: u64 = GRAPHICS_TABLE_FEATURES | GRAPHICS_PARAMETERS;
 pub const GRAPHICS_INDEXED_FEATURES: u64 = GRAPHICS_PARAMETERS_FEATURES | GRAPHICS_INDEXED;
@@ -256,7 +262,63 @@ pub struct GraphicsIndexed {
     pub gather: unsafe extern "C" fn(Handle, Handle, Handle, Handle, *const VertexGather) -> Handle,
 }
 
+/// One physical batch of a GPU-consumed draw. GraphicsDraw contains
+/// the original vertex binding with vertex_count zero. Its clear is present
+/// only on the first batch that owns the load operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct IndirectDraw {
+    pub arguments: Handle,
+    pub argument_offset: u64,
+    pub indices: Handle,
+    pub index_offset: u64,
+    pub index_bytes: u64,
+    pub vertex_bytes: u64,
+    pub attribute: u32,
+    pub index_width: u32,
+    pub draw_index: u32,
+    pub robust: u32,
+    /// Whether a nonzero indirect firstInstance is permitted.
+    pub first_instance: u32,
+    pub samples: u32,
+    pub sample_mask: u32,
+    pub alpha_to_coverage: u32,
+    pub first_lane: u32,
+    pub count: u32,
+    pub instance: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+pub struct GraphicsIndirect {
+    pub base: GraphicsIndexed,
+    pub submit_indirect: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const GraphicsDraw,
+        *const IndirectDraw,
+        *const GraphicsSampling,
+    ) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider must retain a valid immutable table for every bit
+    /// negotiated in the root header throughout the borrow.
+    pub unsafe fn graphics_indirect(&self) -> Option<&GraphicsIndirect> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_INDIRECT_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.graphics)().cast::<GraphicsIndirect>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The negotiated provider owns an immutable table for the whole
     /// borrow. Never inspect the new tail through a prefix-only provider.
@@ -1016,6 +1078,28 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
         assert_eq!(std::mem::offset_of!(Graphics, gpu_revision), 72);
         assert_eq!(size_of::<Graphics>(), 80);
+        assert_eq!(size_of::<GraphicsIndirect>(), 112);
+        assert_eq!(std::mem::offset_of!(GraphicsIndirect, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsIndirect, submit_indirect), 104);
+        assert_eq!(size_of::<IndirectDraw>(), 96);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, arguments), 0);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, argument_offset), 8);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, indices), 16);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, index_offset), 24);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, index_bytes), 32);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, vertex_bytes), 40);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, attribute), 48);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, index_width), 52);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, draw_index), 56);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, robust), 60);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, first_instance), 64);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, samples), 68);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, sample_mask), 72);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, alpha_to_coverage), 76);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, first_lane), 80);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, count), 84);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, instance), 88);
+        assert_eq!(std::mem::offset_of!(IndirectDraw, reserved), 92);
         assert_eq!(size_of::<GraphicsIndexed>(), 104);
         assert_eq!(std::mem::offset_of!(GraphicsIndexed, base), 0);
         assert_eq!(std::mem::offset_of!(GraphicsIndexed, gather), 96);

@@ -10,6 +10,7 @@ use std::{
     ptr::null_mut,
 };
 mod indexed;
+mod indirect;
 mod sampling;
 
 const TABLE: Graphics = Graphics {
@@ -24,7 +25,7 @@ const TABLE: Graphics = Graphics {
     blit_sampled: sampling::blit_sampled,
     gpu_revision,
 };
-static INDEXED: g31_abi::GraphicsIndexed = g31_abi::GraphicsIndexed {
+const INDEXED: g31_abi::GraphicsIndexed = g31_abi::GraphicsIndexed {
     base: g31_abi::GraphicsParameters {
         base: TABLE,
         compile_draw: compile_program::<true>,
@@ -32,8 +33,12 @@ static INDEXED: g31_abi::GraphicsIndexed = g31_abi::GraphicsIndexed {
     },
     gather: indexed::gather,
 };
+static INDIRECT: g31_abi::GraphicsIndirect = g31_abi::GraphicsIndirect {
+    base: INDEXED,
+    submit_indirect: indirect::submit,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&INDEXED).cast()
+    std::ptr::from_ref(&INDIRECT).cast()
 }
 
 unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {

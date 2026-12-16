@@ -41,6 +41,10 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GRAPHICS_PARAMETERS (UINT64_C(1) << 35)
 #define G31_COMPUTE_INDIRECT (UINT64_C(1) << 36)
 #define G31_GRAPHICS_INDEXED (UINT64_C(1) << 37)
+#define G31_GRAPHICS_INDIRECT (UINT64_C(1) << 38)
+#define G31_INDIRECT_VERTICES 3072u
+#define G31_INDIRECT_INSTANCES 4u
+#define G31_INDIRECT_DRAWS 64u
 #define G31_GATHER_BYTES UINT64_C(40960)
 #define G31_GATHER_OFFSET UINT64_C(64)
 #define G31_WORKGROUP_STRIDE UINT64_C(8)
@@ -394,6 +398,28 @@ struct g31_graphics_indexed {
     struct g31_graphics_parameters base;
     void *(*gather)(void *device, void *indices, void *vertices, void *scratch,
                     const struct g31_vertex_gather *request);
+};
+/* One private triangle-list batch per callback. The argument span
+ * holds a single 16- or 20-byte command. Offsets are absolute bytes.
+ * Draw.vertex_count is zero. first_lane and count describe reserved
+ * vertex slots. first_instance enables nonzero firstInstance values.
+ * index_width is 0/2/4. The sampling pointer must currently be NULL.
+ * Only the first physical batch may own an attachment clear. */
+struct g31_indirect_draw {
+    void *arguments;
+    uint64_t argument_offset;
+    void *indices;
+    uint64_t index_offset, index_bytes, vertex_bytes;
+    uint32_t attribute, index_width, draw_index, robust;
+    uint32_t first_instance, samples, sample_mask, alpha_to_coverage;
+    uint32_t first_lane, count, instance, reserved;
+};
+struct g31_graphics_indirect {
+    struct g31_graphics_indexed base;
+    void *(*submit_indirect)(void *device, void *pipeline,
+                             const struct g31_graphics_draw *draw,
+                             const struct g31_indirect_draw *command,
+                             const struct g31_graphics_sampling *source);
 };
 struct g31_api_v1 {
     struct g31_header header;

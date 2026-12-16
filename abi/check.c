@@ -9,6 +9,29 @@ _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
 _Static_assert(sizeof(struct g31_graphics)==80,"graphics callbacks");
 _Static_assert(sizeof(struct g31_graphics_parameters)==96,"draw callback table");
+_Static_assert(G31_GRAPHICS_INDIRECT==(UINT64_C(1)<<38),"graphics indirect feature");
+_Static_assert(sizeof(struct g31_graphics_indirect)==112,"indirect graphics table");
+_Static_assert(offsetof(struct g31_graphics_indirect,base)==0,"graphics indexed prefix");
+_Static_assert(offsetof(struct g31_graphics_indirect,submit_indirect)==104,"indirect graphics tail");
+_Static_assert(sizeof(struct g31_indirect_draw)==96,"indirect batch");
+_Static_assert(offsetof(struct g31_indirect_draw,arguments)==0,"indirect arguments");
+_Static_assert(offsetof(struct g31_indirect_draw,argument_offset)==8,"indirect argument_offset");
+_Static_assert(offsetof(struct g31_indirect_draw,indices)==16,"indirect indices");
+_Static_assert(offsetof(struct g31_indirect_draw,index_offset)==24,"indirect index_offset");
+_Static_assert(offsetof(struct g31_indirect_draw,index_bytes)==32,"indirect index_bytes");
+_Static_assert(offsetof(struct g31_indirect_draw,vertex_bytes)==40,"indirect vertex_bytes");
+_Static_assert(offsetof(struct g31_indirect_draw,attribute)==48,"indirect attribute");
+_Static_assert(offsetof(struct g31_indirect_draw,index_width)==52,"indirect index_width");
+_Static_assert(offsetof(struct g31_indirect_draw,draw_index)==56,"indirect draw_index");
+_Static_assert(offsetof(struct g31_indirect_draw,robust)==60,"indirect robust");
+_Static_assert(offsetof(struct g31_indirect_draw,first_instance)==64,"indirect first_instance");
+_Static_assert(offsetof(struct g31_indirect_draw,samples)==68,"indirect samples");
+_Static_assert(offsetof(struct g31_indirect_draw,sample_mask)==72,"indirect sample_mask");
+_Static_assert(offsetof(struct g31_indirect_draw,alpha_to_coverage)==76,"indirect alpha_to_coverage");
+_Static_assert(offsetof(struct g31_indirect_draw,first_lane)==80,"indirect first_lane");
+_Static_assert(offsetof(struct g31_indirect_draw,count)==84,"indirect count");
+_Static_assert(offsetof(struct g31_indirect_draw,instance)==88,"indirect instance");
+_Static_assert(offsetof(struct g31_indirect_draw,reserved)==92,"indirect reserved");
 _Static_assert(G31_GRAPHICS_INDEXED==(UINT64_C(1)<<37),"indexed graphics feature");
 _Static_assert(G31_GATHER_BYTES==40960 && G31_GATHER_OFFSET==64,"vertex scratch layout");
 _Static_assert(sizeof(struct g31_graphics_indexed)==104,"gather callback table");
@@ -938,7 +961,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -962,6 +985,10 @@ int main(void) {
         .vertex_bytes=24,.width=2,.count=3,.base=-7,.stride=8,.robust=1};
     if (!indexed->gather || indexed->gather(NULL,NULL,NULL,NULL,NULL) ||
         indexed->gather(NULL,NULL,NULL,NULL,&gather)) return 25;
+    const struct g31_graphics_indirect *draw_ops=(const void *)graphics;
+    const struct g31_indirect_draw command={.count=6,.samples=1,.sample_mask=1};
+    if (!draw_ops->submit_indirect || draw_ops->submit_indirect(NULL,NULL,NULL,NULL,NULL) ||
+        draw_ops->submit_indirect(NULL,NULL,NULL,&command,NULL)) return 26;
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();
