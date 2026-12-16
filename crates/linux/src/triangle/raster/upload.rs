@@ -210,7 +210,7 @@ pub(super) fn layout([w, h]: [u32; 2], mip: usize, format: Format) -> io::Result
     let bytes = pitch
         .checked_mul(rows)
         .filter(|&n| n <= i32::MAX as u32)
-        .ok_or(invalid("v7 texture layer exceeds signed stride range"))?;
+        .ok_or_else(|| invalid("v7 texture layer exceeds signed stride range"))?;
     Ok(Level {
         row,
         rows,
@@ -232,7 +232,7 @@ pub fn texture_bytes(size: [u32; 2], levels: usize, format: Format) -> io::Resul
     (0..levels).try_fold(sampled::PIXELS as u32, |bytes, i| {
         bytes
             .checked_add(layout(size, i, format)?.bytes)
-            .ok_or(invalid("mip storage overflow"))
+            .ok_or_else(|| invalid("mip storage overflow"))
     })
 }
 
@@ -288,7 +288,7 @@ impl<'a> Upload<'a> {
             let end = source_pitch
                 .checked_mul(level.rows as usize - 1)
                 .and_then(|offset| offset.checked_add(width))
-                .ok_or(invalid("source mip pitch overflow"))?;
+                .ok_or_else(|| invalid("source mip pitch overflow"))?;
             if source_pitch < width || data.len() < end {
                 return Err(invalid("source mip overrun"));
             }

@@ -507,7 +507,7 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             } else if let Some(&second) = secondary {
                 let views = super::raster::pair::descriptors(
-                    self.textures[i].ok_or(invalid("missing primary sampled image"))?,
+                    self.textures[i].ok_or_else(|| invalid("missing primary sampled image"))?,
                     second,
                     self.texture_features,
                 )?;
@@ -543,7 +543,7 @@ impl<'a> Plan<'a> {
                 let sampler = texture
                     .gpu_va
                     .checked_add(if depth_pair { 64 } else { 32 })
-                    .ok_or(invalid("sampler pointer overflow"))?;
+                    .ok_or_else(|| invalid("sampler pointer overflow"))?;
                 instance.geometry[360..368].copy_from_slice(&sampler.to_le_bytes());
                 let count = if depth_pair { 0x20001u32 } else { 0x10001u32 };
                 instance.geometry[520..524].copy_from_slice(&count.to_le_bytes());

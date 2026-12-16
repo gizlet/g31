@@ -390,12 +390,12 @@ impl TextureInfo {
                     .mapping
                     .gpu_va
                     .checked_add(offset)
-                    .ok_or(invalid("texture address overflow"))?,
+                    .ok_or_else(|| invalid("texture address overflow"))?,
                 bytes: plane
                     .mapping
                     .size
                     .checked_sub(offset)
-                    .ok_or(invalid("offset past sampled plane"))?,
+                    .ok_or_else(|| invalid("offset past sampled plane"))?,
                 layout: Layout::Linear {
                     pitch: plane.stride,
                 },
@@ -409,7 +409,7 @@ impl TextureInfo {
                     gpu: source
                         .gpu_va
                         .checked_add(span.start)
-                        .ok_or(invalid("external mip address overflow"))?,
+                        .ok_or_else(|| invalid("external mip address overflow"))?,
                     bytes: span.end - span.start,
                     layout: Layout::Linear {
                         pitch: level.row_pitch,
@@ -432,7 +432,7 @@ impl TextureInfo {
                     gpu: upload
                         .gpu_va
                         .checked_add(offset)
-                        .ok_or(invalid("mip address overflow"))?,
+                        .ok_or_else(|| invalid("mip address overflow"))?,
                     bytes: u64::from(length),
                     layout: Layout::Linear { pitch },
                 };

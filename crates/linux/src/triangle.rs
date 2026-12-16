@@ -562,7 +562,9 @@ fn batch_graph(
             binding.reference(record, &mut space, tiler, arena, &mut first, &mut second)?;
         } else if program.is_some_and(Program::needs_sampled_image) {
             use g31_bifrost::texture::pair;
-            let primary = record.texture.ok_or(invalid("missing sampled texture"))?;
+            let primary = record
+                .texture
+                .ok_or_else(|| invalid("missing sampled texture"))?;
             let views = if let Some(&other) = record.secondary {
                 // Both heads live in geometry; neither old descriptor
                 // nor pixel storage may alias a writer or private arena.

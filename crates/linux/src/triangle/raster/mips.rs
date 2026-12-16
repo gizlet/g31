@@ -58,11 +58,11 @@ impl LinearMip {
             .row_pitch
             .checked_mul(rows.rows)
             .filter(|&n| n <= i32::MAX as u32)
-            .ok_or(invalid("external mip stride exceeds the v7 descriptor"))?;
+            .ok_or_else(|| invalid("external mip stride exceeds the v7 descriptor"))?;
         let end = self
             .offset
             .checked_add(length)
-            .ok_or(invalid("external image range overflow"))?;
+            .ok_or_else(|| invalid("external image range overflow"))?;
         Ok(u64::from(self.offset)..u64::from(end))
     }
 }
@@ -109,7 +109,7 @@ impl TextureInfo {
         }
         let levels = levels
             .get(..self.levels as usize)
-            .ok_or(invalid("too many external levels"))?;
+            .ok_or_else(|| invalid("too many external levels"))?;
         validate_mips(self.size, levels, format, source.size)?;
         for (i, &level) in levels.iter().enumerate() {
             let span = level.range(self.size, i, format)?;
