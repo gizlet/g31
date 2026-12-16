@@ -87,6 +87,9 @@ impl Sync {
             _ => Err(CONTEXT_LOST),
         }
     }
+    pub(super) fn ready(&self) -> Result<bool> {
+        self.wait(0)
+    }
     pub fn before_gpu(&self) -> Result<()> {
         if self.wait(FOREVER)? {
             Ok(())
@@ -322,6 +325,72 @@ pub fn proc(name: &[u8]) -> Proc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn polling_never_waits_on_server_dependencies_or_publishes_an_egl_marker() {
+        use std::cell::Cell;
+        thread_local! {
+            static READY:Cell<i32>=const{Cell::new(0)};
+            static TIMEOUT:Cell<u64>=const{Cell::new(u64::MAX)};
+        }
+        extern "C" fn wait(_: P, timeout: u64) -> i32 {
+            TIMEOUT.set(timeout);
+            READY.get()
+        }
+        extern "C" fn destroy(_: P) -> bool {
+            true
+        }
+        static TABLE: std::sync::OnceLock<Interop> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            // SAFETY: the linked core retains the immutable interop table.
+            let api =
+                unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::INTEROP) }.unwrap();
+            Interop {
+                wait_fence: wait,
+                destroy_fence: destroy,
+                ..*unsafe { &*(api.interop)() }
+            }
+        });
+        let producer = Arc::new(Published::default());
+        let marker = Arc::new(Published::default());
+        let mut context = state::Context::default();
+        context.markers.0.push(Arc::downgrade(&marker));
+        context.dependencies.push(Arc::new(Sync {
+            table,
+            key: 0,
+            kind: FENCE,
+            original: None,
+            submitted: producer.clone(),
+        }));
+        context
+            .poll_raster(|_| panic!("unpublished producer"))
+            .unwrap();
+        assert_eq!(TIMEOUT.get(), u64::MAX);
+        producer.settle(Ok(()));
+        context
+            .poll_raster(|_| panic!("unsignaled dependency"))
+            .unwrap();
+        assert_eq!(TIMEOUT.get(), 0);
+        assert_eq!(context.dependencies.len(), 1);
+        READY.set(1);
+        for status in [g31_abi::OCCLUSION_RETRY, g31_abi::OCCLUSION_PENDING, 0] {
+            context.poll_raster(|_| Ok(status)).unwrap();
+            assert!(context.dependencies.is_empty());
+            assert_eq!(marker.wait(0), Ok(None));
+        }
+        // Only the regular full-context submission may publish success.
+        context.markers.settle(Ok(()));
+        assert_eq!(marker.wait(0), Ok(Some(0)));
+        let failed = Arc::new(Published::default());
+        context.markers.0.push(Arc::downgrade(&failed));
+        context.dependencies.push(failed_dependency(table));
+        assert_eq!(
+            context.poll_raster(|_| panic!("lost dependency")),
+            Err(CONTEXT_LOST)
+        );
+        assert_eq!(failed.wait(0), Err(CONTEXT_LOST));
+        assert!(context.lost);
+    }
+
     #[test]
     fn validate_native_fence_ownership_arguments() {
         let arg = [NATIVE_FD, 0, NONE as i32];

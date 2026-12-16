@@ -108,6 +108,7 @@ struct DepthBuffer {
     api: &'static Api,
     token: P,
     initialized: bool,
+    submitted: bool,
     size: [u32; 2],
 }
 impl Drop for DepthBuffer {
@@ -124,6 +125,8 @@ pub(crate) struct Surface {
     pub(crate) size: [u32; 2],
     layout: Layout,
     pub(crate) swaps: u64,
+    // Keep the accepted default attachments stable until retirement.
+    pub(super) polling: bool,
     failed: bool,
 }
 // SAFETY: exclusive context ownership and the surface mutex serialize operations.
@@ -162,6 +165,7 @@ impl Surface {
                 opaque,
             },
             swaps: 0,
+            polling: false,
             failed: false,
         })
     }
@@ -202,6 +206,7 @@ impl Surface {
             size: [info.width, info.height],
             layout: Layout::from_fourcc(info.format).ok_or(BAD_MATCH)?,
             swaps: 0,
+            polling: false,
             failed: false,
         })
     }
@@ -222,34 +227,42 @@ impl Surface {
             layout: Layout::from_fourcc(format).ok_or(BAD_MATCH)?,
             target: Target::Wayland(chain),
             swaps: 0,
+            polling: false,
             failed: false,
         })
     }
     pub(crate) fn dimensions(&mut self) -> Result<[u32; 2], i32> {
-        if let Target::Wayland(chain) = &self.target {
+        if !self.polling
+            && let Target::Wayland(chain) = &self.target
+        {
             self.size = chain.size()?
         }
         Ok(self.size)
     }
 
     fn image(&mut self) -> Result<Image, i32> {
+        self.acquire_image(true)?.ok_or(BAD_ACCESS)
+    }
+    fn acquire_image(&mut self, wait: bool) -> Result<Option<Image>, i32> {
         if self.failed {
             return Err(BAD_SURFACE);
         }
         match &mut self.target {
             Target::Wayland(w) => {
-                self.size = w.size()?;
-                w.image(self.size)
+                if !self.polling {
+                    self.size = w.size()?;
+                }
+                w.image(self.size, wait)
             }
-            Target::Offscreen(s, stride) => Ok(Image {
+            Target::Offscreen(s, stride) => Ok(Some(Image {
                 render: s.render.handle,
                 storage: s.bo,
                 stride: *stride,
                 ..Image::default()
-            }),
+            })),
             Target::Native(w, lease) => {
                 if let Some(current) = lease {
-                    return Ok(current.image);
+                    return Ok(Some(current.image));
                 }
                 let mut image = Image::default();
                 // SAFETY: acquire writes a unique ticket and pins both borrowed handles.
@@ -261,7 +274,7 @@ impl Surface {
                     return Err(BAD_MATCH);
                 }
                 *lease = Some(acquired);
-                Ok(image)
+                Ok(Some(image))
             }
         }
     }
@@ -269,7 +282,10 @@ impl Surface {
     // the same D24S8 allocation across color-buffer rotation.
     fn ensure_depth(&mut self, render: P) -> Result<&mut DepthBuffer, i32> {
         if self.depth.as_ref().is_none_or(|d| d.size != self.size) {
-            let api = state::api()?;
+            let api = match &self.target {
+                Target::Offscreen(s, _) => s.render.api,
+                _ => state::api()?,
+            };
             let (_, len) = linear_size(self.size[0], self.size[1]).ok_or(BAD_ALLOC)?;
             // SAFETY: the active image keeps its render token alive.
             let token = unsafe { (api.create)(render, len) };
@@ -280,6 +296,7 @@ impl Surface {
                 api,
                 token,
                 initialized: false,
+                submitted: false,
                 size: self.size,
             });
         }
@@ -314,7 +331,60 @@ impl Surface {
             && let Some(depth) = &mut self.depth
         {
             depth.initialized = true;
+            depth.submitted = false;
         }
+    }
+    pub(super) fn poll_query(
+        &mut self,
+        query: &g31_abi::GlOcclusion,
+        color_only: bool,
+    ) -> Result<i32, i32> {
+        let Some(img) = self.acquire_image(false)? else {
+            return Ok(g31_abi::OCCLUSION_RETRY);
+        };
+        let [w, h] = self.size;
+        let format = self.layout.fourcc();
+        let depth = if self.depth_stencil && !color_only {
+            Some(self.ensure_depth(img.render)?)
+        } else {
+            None
+        };
+        let (token, preserve) = depth.as_ref().map_or((null_mut(), false), |d| {
+            (d.token, d.initialized || d.submitted)
+        });
+        // SAFETY: the surface lock pins both handles until the core
+        // has retained the resources needed by any submitted job.
+        let rc = unsafe {
+            (query.poll)(
+                img.render,
+                img.storage,
+                w,
+                h,
+                img.stride,
+                format,
+                token,
+                preserve,
+            )
+        };
+        if let Some(d) = depth {
+            match rc {
+                0 => {
+                    d.initialized = true;
+                    d.submitted = false;
+                }
+                g31_abi::OCCLUSION_PENDING => d.submitted = true,
+                _ => (),
+            }
+        }
+        match rc {
+            0 => self.polling = false,
+            g31_abi::OCCLUSION_PENDING => self.polling = true,
+            _ => (),
+        }
+        if !matches!(rc, g31_abi::OCCLUSION_PENDING | g31_abi::OCCLUSION_RETRY) {
+            self.check(rc)?;
+        }
+        Ok(rc)
     }
     pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi, color_only: bool) -> Result<(), i32> {
         if !(gl.pending)() {
@@ -323,6 +393,7 @@ impl Surface {
             unsafe {
                 (gl.flush)(null_mut(), null_mut(), 0, 0, 0, 0);
             }
+            self.polling = false;
             return Ok(());
         }
         let img = self.image()?;
@@ -342,11 +413,13 @@ impl Surface {
                     img.stride,
                     format,
                     d.token,
-                    d.initialized,
+                    d.initialized || d.submitted,
                 )
             };
             if rc == 0 {
                 d.initialized = true;
+                d.submitted = false;
+                self.polling = false;
             }
             return self.check(rc);
         }
@@ -361,7 +434,9 @@ impl Surface {
                 format,
             )
         };
-        self.check(rc)
+        self.check(rc)?;
+        self.polling = false;
+        Ok(())
     }
     pub(super) fn lose(&mut self) {
         if !self.failed

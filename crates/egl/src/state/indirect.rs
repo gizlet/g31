@@ -8,12 +8,14 @@ use std::ffi::{CStr, c_char};
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Step {
     Clear,
+    Configure,
     Arrays(u32, usize),
     Elements(u32, u32, usize),
     Drain,
     Fbo,
     Color,
-    Depth,
+    Depth(bool),
+    Poll(bool, bool, bool),
 }
 use Step::*;
 
@@ -71,8 +73,17 @@ extern "C" fn flush_fbo() -> i32 {
 unsafe extern "C" fn flush_color(_: P, _: P, _: u32, _: u32, _: u32, _: u32) -> i32 {
     submit(Color)
 }
-unsafe extern "C" fn flush_depth(_: P, _: P, _: u32, _: u32, _: u32, _: u32, _: P, _: bool) -> i32 {
-    submit(Depth)
+unsafe extern "C" fn flush_depth(
+    _: P,
+    _: P,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: P,
+    preserve: bool,
+) -> i32 {
+    submit(Depth(preserve))
 }
 
 fn core() -> &'static Api {
@@ -84,8 +95,12 @@ fn real() -> &'static GlApi {
     unsafe { &*(core().gl)() }
 }
 extern "C" fn frame() -> *const FrameApi {
+    unsafe extern "C" fn associate(_: P, device: P) -> bool {
+        device.is_null()
+    }
     static TABLE: std::sync::OnceLock<FrameApi> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| FrameApi {
+        associate,
         bound,
         flush: flush_fbo,
         flush_depth,
@@ -102,21 +117,47 @@ unsafe extern "C" fn lookup(name: *const c_char) -> Proc {
     }
 }
 fn table() -> &'static GlApi {
-    static GL: std::sync::OnceLock<GlApi> = std::sync::OnceLock::new();
-    GL.get_or_init(|| GlApi {
-        get_proc: lookup,
-        pending,
-        flush: flush_color,
-        clear_mask: clear,
-        finish_compute: drain,
-        framebuffer: frame,
-        ..*real()
+    &queries().base
+}
+fn queries() -> &'static g31_abi::GlOcclusion {
+    extern "C" fn configure(_: u32, _: u32, _: bool) {
+        LOG.with_borrow_mut(|t| t.steps.push(Configure));
+    }
+    extern "C" fn need(_: u32, _: bool, _: bool) -> bool {
+        pending()
+    }
+    unsafe extern "C" fn poll(
+        _: P,
+        storage: P,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        depth: P,
+        preserve: bool,
+    ) -> i32 {
+        submit(Poll(storage.is_null(), !depth.is_null(), preserve))
+    }
+    static GL: std::sync::OnceLock<g31_abi::GlOcclusion> = std::sync::OnceLock::new();
+    GL.get_or_init(|| g31_abi::GlOcclusion {
+        pending: need,
+        poll,
+        base: GlApi {
+            configure,
+            get_proc: lookup,
+            pending,
+            flush: flush_color,
+            clear_mask: clear,
+            finish_compute: drain,
+            framebuffer: frame,
+            ..*real()
+        },
     })
 }
 
 fn pbuffer() -> Surface {
-    // Offscreen storage remains opaque to the recorder. The null device
-    // forbids real allocation, including accidental depth allocation.
+    // Offscreen and depth tokens remain opaque to the recorder.
+    // No physical render device or attachment is required.
     unsafe extern "C" fn create(_: P, _: u32) -> P {
         std::ptr::dangling_mut::<u8>().cast()
     }
@@ -344,4 +385,154 @@ fn failed_prior_flush_and_server_wait_never_reach_the_indirect_callback() {
     assert!(steps().is_empty());
     assert!(pending() && lock(&owner.0).lost);
     assert!(lock(&owner.0).dependencies.is_empty());
+}
+
+#[test]
+fn polling_selects_attachments_without_finishing_the_context() {
+    for (fbo, color_only) in [(true, false), (false, true), (false, false)] {
+        let owner = Owner::new(0x30a0, (!fbo).then(pbuffer), fbo);
+        lock(&owner.0).indirect_pending = color_only;
+        log(Clear);
+        assert_eq!(steps(), [Clear]);
+        for (code, preserved) in [
+            (g31_abi::OCCLUSION_RETRY, false),
+            (g31_abi::OCCLUSION_PENDING, false),
+            (g31_abi::OCCLUSION_RETRY, true),
+            (0, true),
+        ] {
+            LOG.with_borrow_mut(|t| t.failure = code);
+            poll_query_using(queries()).unwrap();
+            let has_depth = !fbo && !color_only;
+            assert_eq!(steps(), [Poll(fbo, has_depth, preserved && has_depth)]);
+            assert_eq!(pending(), code != 0);
+            assert_eq!(lock(&owner.0).indirect_pending, color_only && code != 0);
+        }
+    }
+}
+#[test]
+fn a_busy_surface_defers_polling_and_regular_flush_preserves_accepted_depth() {
+    let _owner = Owner::new(0x30a0, Some(pbuffer()), false);
+    log(Clear);
+    let draw = CURRENT.with_borrow(|c| c.as_ref().unwrap().draw.clone().unwrap());
+    {
+        let _busy = lock(&draw);
+        poll_query_using(queries()).unwrap();
+        assert_eq!(steps(), [Clear]);
+    }
+    LOG.with_borrow_mut(|t| t.failure = g31_abi::OCCLUSION_PENDING);
+    poll_query_using(queries()).unwrap();
+    assert_eq!(steps(), [Poll(false, true, false)]);
+    flush_current().unwrap();
+    assert_eq!(steps(), [Drain, Depth(true)]);
+    assert!(!pending());
+}
+#[test]
+fn recoverable_poll_failure_keeps_a_retryable_pass_and_loss_stays_terminal() {
+    let owner = Owner::new(0x30a0, None, true);
+    log(Clear);
+    LOG.with_borrow_mut(|t| t.failure = g31_abi::NO_MEMORY);
+    assert_eq!(poll_query_using(queries()), Err(BAD_ALLOC));
+    assert!(pending() && !lock(&owner.0).lost);
+    LOG.with_borrow_mut(|t| t.failure = -1);
+    assert_eq!(poll_query_using(queries()), Err(CONTEXT_LOST));
+    assert!(lock(&owner.0).lost);
+    assert_eq!(poll_query_using(queries()), Err(CONTEXT_LOST));
+    assert_eq!(
+        steps(),
+        [Clear, Poll(true, false, false), Poll(true, false, false)]
+    );
+}
+
+#[test]
+fn a_thread_exit_cannot_reassign_a_submitted_default_surface() {
+    for destroy in [None, Some(true), Some(false)] {
+        let key = id().unwrap();
+        let [a, b, s, t] = std::array::from_fn(|_| id().unwrap());
+        let mut display = Display {
+            platform: GBM,
+            native: key,
+            generation: 1,
+            render: Some(Arc::new(Render {
+                api: core(),
+                handle: null_mut(),
+            })),
+            configs: Config::all().unwrap(),
+            diagnostic: false,
+            wayland: None,
+            images: HashMap::new(),
+            syncs: HashMap::new(),
+            contexts: HashMap::new(),
+            surfaces: HashMap::new(),
+            windows: HashMap::new(),
+        };
+        for name in [a, b] {
+            let table = table();
+            // SAFETY: one owned host-only Core handle per logical context.
+            let handle = unsafe { (table.create)(0x30a0, null_mut()) };
+            assert!(!handle.is_null());
+            display.contexts.insert(
+                name,
+                Arc::new(Mutex::new(Context {
+                    client: 0x30a0,
+                    shader: Some(Shader { table, handle }),
+                    ..Default::default()
+                })),
+            );
+        }
+        for name in [s, t] {
+            display
+                .surfaces
+                .insert(name, Arc::new(Mutex::new(pbuffer())));
+        }
+        let ctx = Arc::downgrade(&display.contexts[&a]);
+        let target = Arc::downgrade(&display.surfaces[&s]);
+        lock(&DISPLAYS).insert(key, display);
+        let bind = move |id: usize, draw: usize, read: usize| {
+            make_current(key as P, draw as P, read as P, id as P)
+        };
+        std::thread::spawn(move || {
+            bind(a, s, s).unwrap();
+            log(Clear);
+            LOG.with_borrow_mut(|t| t.failure = g31_abi::OCCLUSION_PENDING);
+            poll_query_using(queries()).unwrap();
+            // Deliberately leave without eglReleaseThread.
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bind(b, s, s), Err(BAD_ACCESS));
+        assert_eq!(bind(b, t, s), Err(BAD_ACCESS));
+        assert_eq!(bind(a, t, t), Err(BAD_ACCESS));
+        assert_eq!(bind(a, 0, 0), Err(BAD_ACCESS));
+        if let Some(context) = destroy {
+            let mut displays = lock(&DISPLAYS);
+            let display = displays.get_mut(&key).unwrap();
+            if context {
+                display.contexts.remove(&a);
+            } else {
+                display.surfaces.remove(&s);
+            }
+            drop(displays);
+            if context {
+                assert!(ctx.upgrade().is_none());
+                assert_eq!(bind(b, s, s), Err(BAD_ACCESS));
+            } else {
+                assert!(target.upgrade().is_none());
+                assert_eq!(bind(a, t, t), Err(BAD_ACCESS));
+            }
+        } else {
+            LOG.with_borrow_mut(|t| {
+                *t = Trace {
+                    pending: true,
+                    ..Default::default()
+                }
+            });
+            bind(a, s, s).unwrap();
+            assert!(steps().is_empty()); // Never reconfigure a busy Core session.
+            bind(b, s, s).unwrap();
+            assert_eq!(steps(), [Drain, Depth(true), Configure]);
+            bind(0, 0, 0).unwrap();
+        }
+        lock(&DISPLAYS).remove(&key);
+        assert!(ctx.upgrade().is_none() && target.upgrade().is_none());
+    }
 }

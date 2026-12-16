@@ -347,6 +347,20 @@ pub(super) fn wrapped(api: &g31_abi::GlApi, name: &CStr) -> Proc {
     }
 }
 
+fn query_result(pending: bool, wait: bool) -> bool {
+    if !current(false, false, |c, _| c.gl().is_some()) {
+        return false;
+    }
+    if !pending {
+        return true;
+    }
+    if wait {
+        submitted(state::flush_current())
+    } else {
+        submitted(state::poll_query())
+    }
+}
+
 pub(super) fn proc(name: &CStr) -> Proc {
     if let Some(copy) = state::copy::lookup(name.to_bytes()) {
         return copy;
@@ -361,7 +375,10 @@ pub(super) fn proc(name: &CStr) -> Proc {
     if let Ok(api) = state::dispatch() {
         let f = wrapped(api, name);
         if !f.is_null() {
-            return f;
+            // SAFETY: the negotiated resident API supplied this symbol.
+            return unsafe {
+                g31_abi::occlusion::wrap(name.to_bytes(), f, || state::api().ok(), query_result)
+            };
         }
     }
     match name.to_bytes() {
@@ -453,6 +470,10 @@ mod tests {
             c"glBeginQuery",
             c"glEndQuery",
             c"glQueryCounter",
+            c"glGetQueryObjectuiv",
+            c"glGetQueryObjectiv",
+            c"glGetQueryObjectui64v",
+            c"glGetQueryObjecti64v",
             c"glDrawElements",
             c"glDrawElementsBaseVertex",
             c"glDrawRangeElements",

@@ -173,7 +173,7 @@ impl Chain {
         Ok(())
     }
 
-    pub(super) fn image(&mut self, size: [u32; 2]) -> Result<Image> {
+    pub(super) fn image(&mut self, size: [u32; 2], wait: bool) -> Result<Option<Image>> {
         if self.back.as_ref().is_some_and(|b| b.size != size) {
             self.back = None
         }
@@ -187,6 +187,9 @@ impl Chain {
                 self.back = Some(Back::new(&self.render, size)?);
                 break;
             }
+            if !wait {
+                return Ok(None);
+            }
             if start.elapsed() >= LIMIT {
                 return Err(BAD_ACCESS);
             }
@@ -195,13 +198,13 @@ impl Chain {
                 .map_err(egl)?;
         }
         let back = self.back.as_ref().ok_or(BAD_ALLOC)?;
-        Ok(Image {
+        Ok(Some(Image {
             ticket: 0,
             render: self.render.handle,
             storage: back.storage.bo,
             stride: back.stride,
             offset: 0,
-        })
+        }))
     }
 
     fn acquire_sync(&self) -> Result<Option<OwnedFd>> {

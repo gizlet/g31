@@ -253,6 +253,9 @@ pub struct Context {
     pub lost: bool,
     // Retain the color-only pass kind across recoverable admission errors.
     pub(super) indirect_pending: bool,
+    // A TLS owner can exit without unbinding. Only this exact draw
+    // surface can then be reattached to retire its outstanding batch.
+    poll_draw: Option<Weak<Mutex<Surface>>>,
     shader: Option<Shader>,
 }
 struct Shader {
@@ -286,6 +289,40 @@ impl Context {
         self.markers.settle(Err(CONTEXT_LOST));
         self.dependencies.clear();
     }
+    // Unlike submit(), this path never drains compute or waits on an
+    // imported dependency. Polling a raster generation is not a release
+    // of later EGL fence commands, even when this one batch is complete.
+    pub(super) fn poll_raster(&mut self, issue: impl FnOnce(bool) -> Result<i32>) -> Result<()> {
+        if self.lost {
+            return Err(CONTEXT_LOST);
+        }
+        for dependency in &self.dependencies {
+            match dependency.ready() {
+                Ok(true) => (),
+                Ok(false) => return Ok(()),
+                Err(e) => {
+                    self.lose();
+                    return Err(e);
+                }
+            }
+        }
+        self.dependencies.clear();
+        match issue(self.indirect_pending) {
+            Ok(g31_abi::OCCLUSION_PENDING | g31_abi::OCCLUSION_RETRY) => Ok(()),
+            Ok(0) => {
+                self.indirect_pending = false;
+                Ok(())
+            }
+            Ok(error) => self.framebuffer_result(error),
+            Err(e) => {
+                if e == CONTEXT_LOST {
+                    self.lose();
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn framebuffer_result(&mut self, code: i32) -> Result<()> {
         match code {
             0 => Ok(()),
@@ -449,6 +486,47 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
     })
 }
 
+pub(super) fn poll_query() -> Result<()> {
+    let api = api()?;
+    // SAFETY: the vendor retains the negotiated core for this call.
+    let query = unsafe { api.gl_occlusion() }.ok_or(NOT_INITIALIZED)?;
+    poll_query_using(query)
+}
+
+fn poll_query_using(query: &'static g31_abi::GlOcclusion) -> Result<()> {
+    current(false, Err(BAD_CONTEXT), |context, draw| {
+        if !context.gl().is_some_and(|gl| std::ptr::eq(gl, &query.base)) {
+            return Err(BAD_CONTEXT);
+        }
+        let mut submitted = None;
+        context.poll_raster(|color_only| {
+            if (frames(&query.base).bound)(false) {
+                // SAFETY: the bound FBO supplies all its own attachments.
+                Ok(unsafe { (query.poll)(null_mut(), null_mut(), 0, 0, 0, 0, null_mut(), false) })
+            } else {
+                match draw.ok_or(BAD_SURFACE)?.try_lock() {
+                    Ok(mut target) => {
+                        let rc = target.poll_query(query, color_only)?;
+                        submitted = Some(rc);
+                        Ok(rc)
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => Ok(g31_abi::OCCLUSION_RETRY),
+                    Err(std::sync::TryLockError::Poisoned(_)) => Err(CONTEXT_LOST),
+                }
+            }
+        })?;
+        match submitted {
+            Some(g31_abi::OCCLUSION_PENDING) => {
+                context.poll_draw =
+                    CURRENT.with_borrow(|slot| slot.as_ref()?.draw.as_ref().map(Arc::downgrade))
+            }
+            Some(0) => context.poll_draw = None,
+            _ => (),
+        }
+        Ok(())
+    })
+}
+
 pub fn flush_current() -> Result<()> {
     submit(false, false)
 }
@@ -489,6 +567,7 @@ fn submit(wait: bool, indirect: bool) -> Result<()> {
                 }
                 return Err(e);
             }
+            context.poll_draw = None;
         } else if pending {
             return Err(BAD_SURFACE);
         }
@@ -541,18 +620,27 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
             if busy(c, old.map(|b| &b.context)) {
                 return Err(BAD_ACCESS);
             }
-            let config_id = {
+            let (config_id, pin) = {
                 let next = lock(c);
                 if next.lost {
                     return Err(CONTEXT_LOST);
                 }
-                next.config_id
+                (next.config_id, next.poll_draw.clone())
+            };
+            let owns = |surface: &Arc<Mutex<Surface>>| {
+                pin.as_ref()
+                    .is_some_and(|p| std::ptr::eq(p.as_ptr(), Arc::as_ptr(surface)))
             };
             let bind = |p: P| -> Result<Option<Arc<Mutex<Surface>>>> {
                 if p.is_null() {
                     return Ok(None);
                 }
                 let s = d.surfaces.get(&(p as usize)).ok_or(BAD_SURFACE)?;
+                // An expired owner is not proof of completion. Never
+                // recycle a pending surface for an unrelated binding.
+                if lock(s).polling && !owns(s) {
+                    return Err(BAD_ACCESS);
+                }
                 if config_id != 0 && lock(s).config_id != config_id {
                     return Err(BAD_MATCH);
                 }
@@ -564,6 +652,9 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                 Ok(Some(s.clone()))
             };
             let back = bind(draw)?;
+            if pin.is_some() && !back.as_ref().is_some_and(owns) {
+                return Err(BAD_ACCESS);
+            }
             // One surface bound twice is still owned by a single thread.
             let front = if read == draw {
                 back.clone()
@@ -585,7 +676,9 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                     let surface = lock(s);
                     (surface.size, surface.depth_stencil)
                 });
-                (shader.table.configure)(w, h, zs);
+                if pin.is_none() {
+                    (shader.table.configure)(w, h, zs);
+                }
             }
             *prev = Some(Current {
                 display: handle as usize,

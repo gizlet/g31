@@ -3,6 +3,7 @@
 //! The application retains its X event queue, including ConfigureNotify.
 use super::{
     P,
+    context::Context,
     drawable::{Drawable, Kind},
     events::{Feedback, Listener},
     x11::{Client, Library, Screen},
@@ -72,10 +73,17 @@ pub(super) fn flush_result(status: i32) -> Result<(), u32> {
     }
 }
 
+pub(super) fn poll_result(code: i32) -> Result<(), u32> {
+    match code {
+        abi::OCCLUSION_PENDING | abi::OCCLUSION_RETRY => Ok(()),
+        _ => flush_result(code),
+    }
+}
 struct Depth<T> {
     extent: [u16; 2],
     storage: T,
     initialized: bool,
+    submitted: bool,
 }
 impl<T> Depth<T> {
     fn ensure(
@@ -93,9 +101,20 @@ impl<T> Depth<T> {
                 extent,
                 storage: allocate(len)?,
                 initialized: false,
+                submitted: false,
             });
         }
         slot.as_mut()
+    }
+    fn observed(&mut self, rc: i32) {
+        match rc {
+            0 => {
+                self.initialized = true;
+                self.submitted = false;
+            }
+            abi::OCCLUSION_PENDING => self.submitted = true,
+            _ => (),
+        }
     }
     fn write(
         slot: &mut Option<Self>,
@@ -104,7 +123,8 @@ impl<T> Depth<T> {
         submit: impl FnOnce(&T, bool) -> i32,
     ) -> Result<(), u32> {
         let depth = Self::ensure(slot, extent, allocate).ok_or(0x505u32)?;
-        flush_result(submit(&depth.storage, depth.initialized))?;
+        flush_result(submit(&depth.storage, depth.initialized || depth.submitted))?;
+        depth.submitted = false;
         depth.initialized = true;
         Ok(())
     }
@@ -388,9 +408,34 @@ pub struct Targets {
     depth: Option<Depth<DepthBuffer>>,
     back: Option<Image>,
     submitted: Vec<Image>,
+    // Weak identity prevents a different context sharing this drawable
+    // from releasing or publishing an unfinished back image.
+    polling: Option<Weak<Context>>,
 }
 
+// An expired weak reference is still a reservation. Only a successful
+// retirement or disposal of the target itself can remove it.
+pub(super) fn available_to<T>(pin: &Option<Weak<T>>, owner: &Arc<T>) -> bool {
+    pin.as_ref()
+        .is_none_or(|p| std::ptr::eq(p.as_ptr(), Arc::as_ptr(owner)))
+}
 impl Targets {
+    pub(super) fn polling(&self) -> bool {
+        self.polling.is_some()
+    }
+    pub(super) fn available(&self, owner: &Arc<Context>) -> bool {
+        available_to(&self.polling, owner)
+    }
+    pub(super) fn retired(&mut self, owner: &Arc<Context>) {
+        if self.polling() && self.available(owner) {
+            self.polling = None;
+            if let Some(depth) = &mut self.depth
+                && depth.submitted
+            {
+                depth.observed(0);
+            }
+        }
+    }
     pub fn listen(&mut self, c: &Arc<Client>, window: u32) -> Option<&Listener> {
         if self.listener.is_none() {
             self.listener = Some(Listener::create(c, window)?);
@@ -400,6 +445,7 @@ impl Targets {
     pub fn resized(&mut self) {
         self.depth = None;
         self.back = None;
+        self.polling = None;
         // Old submitted images remain pinned until the server retires them.
     }
     pub fn detach(&mut self) {
@@ -412,6 +458,16 @@ impl Targets {
 
 impl Drawable {
     fn image(&mut self, c: &Arc<Client>) -> Option<&mut Image> {
+        if self.targets.polling() {
+            return None;
+        }
+        self.acquire_image(c, true)?;
+        self.targets.back.as_mut()
+    }
+    fn acquire_image(&mut self, c: &Arc<Client>, wait: bool) -> Option<bool> {
+        if !wait && self.targets.back.is_some() {
+            return Some(true);
+        }
         self.resize(c)?;
         let started = Instant::now();
         while self.targets.back.is_none() {
@@ -441,6 +497,9 @@ impl Drawable {
                 self.targets.back = Some(Image::create(c, self)?);
                 break;
             }
+            if !wait {
+                return Some(false);
+            }
             // Back pressure on a full three-image window is normal. Only
             // the caller's frame is waiting, never Xlib's event dispatcher.
             // Keep all pins if the display fails to retire any image.
@@ -450,14 +509,74 @@ impl Drawable {
             std::thread::sleep(Duration::from_millis(1));
             self.resize(c)?;
         }
-        self.targets.back.as_mut()
+        Some(true)
     }
-    pub fn flush(&mut self, c: &Arc<Client>, gl: &g31_abi::GlApi) -> Result<(), u32> {
-        self.image(c).ok_or(0x502u32)?;
+
+    pub(super) fn poll_query(
+        &mut self,
+        c: &Arc<Client>,
+        query: &abi::GlOcclusion,
+        owner: &Arc<Context>,
+    ) -> Result<(), u32> {
+        if !self.targets.available(owner) || !self.acquire_image(c, false).ok_or(0x502u32)? {
+            return Ok(());
+        }
+        let Targets { back, depth, .. } = &mut self.targets;
+        let image = back.as_ref().ok_or(0x502u32)?;
+        let device = image.screen.render.as_ref().ok_or(0x502u32)?;
+        let depth = if self.depth_stencil {
+            Some(
+                Depth::ensure(depth, image.extent, |len| image.allocate_depth(len))
+                    .ok_or(0x505u32)?,
+            )
+        } else {
+            None
+        };
+        let (token, preserve) = depth.as_ref().map_or((std::ptr::null_mut(), false), |d| {
+            (d.storage.token, d.initialized || d.submitted)
+        });
+        let [width, height] = image.extent.map(u32::from);
+        // SAFETY: the drawable lock pins the attachments until the
+        // core has retained any resources needed by an accepted job.
+        let rc = unsafe {
+            (query.poll)(
+                device.handle,
+                image.bo,
+                width,
+                height,
+                image.stride,
+                image.format(),
+                token,
+                preserve,
+            )
+        };
+        if let Some(d) = depth {
+            d.observed(rc);
+        }
+        match rc {
+            0 => self.targets.polling = None,
+            abi::OCCLUSION_PENDING => self.targets.polling = Some(Arc::downgrade(owner)),
+            _ => (),
+        }
+        poll_result(rc)
+    }
+
+    pub fn flush(
+        &mut self,
+        c: &Arc<Client>,
+        gl: &g31_abi::GlApi,
+        owner: &Arc<Context>,
+    ) -> Result<(), u32> {
+        if !self.targets.available(owner) {
+            return Err(0x502);
+        }
+        self.acquire_image(c, true).ok_or(0x502u32)?;
         let Targets { back, depth, .. } = &mut self.targets;
         back.as_ref()
             .ok_or(0x502u32)?
-            .flush(gl, self.depth_stencil.then_some(depth))
+            .flush(gl, self.depth_stencil.then_some(depth))?;
+        self.targets.polling = None;
+        Ok(())
     }
 
     pub(super) fn blit_target(
@@ -490,6 +609,7 @@ impl Drawable {
             && let Some(depth) = &mut self.targets.depth
         {
             depth.initialized = true;
+            depth.submitted = false;
         }
     }
     /// # Safety
@@ -522,6 +642,47 @@ impl Drawable {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    #[test]
+    fn a_foreign_drawable_owner_must_not_consume_an_accepted_batch() {
+        let owner = Arc::new(1);
+        let other = Arc::new(1);
+        let held = Some(Arc::downgrade(&owner));
+        assert!(available_to(&held, &owner));
+        assert!(!available_to(&held, &other));
+        drop(owner);
+        assert!(!available_to(&held, &other));
+        assert!(available_to(&None, &other));
+    }
+
+    #[test]
+    fn accepted_depth_is_preserved_on_resume_without_marking_a_retry_as_complete() {
+        let mut slot = None;
+        let extent = [4, 3];
+        let d = Depth::ensure(&mut slot, extent, |_| Some(1u32)).unwrap();
+        d.observed(abi::OCCLUSION_RETRY);
+        assert!(!d.initialized && !d.submitted);
+        d.observed(abi::OCCLUSION_PENDING);
+        assert!(!d.initialized && d.submitted);
+        d.observed(abi::OCCLUSION_RETRY);
+        assert!(!d.initialized && d.submitted);
+        Depth::write(
+            &mut slot,
+            extent,
+            |_| panic!("same size"),
+            |_, preserve| {
+                assert!(preserve);
+                0
+            },
+        )
+        .unwrap();
+        let d = slot.unwrap();
+        assert!(d.initialized && !d.submitted);
+        assert_eq!(poll_result(abi::OCCLUSION_PENDING), Ok(()));
+        assert_eq!(poll_result(abi::OCCLUSION_RETRY), Ok(()));
+        assert_eq!(poll_result(-1), Err(0x507));
+        assert_eq!(poll_result(abi::NO_MEMORY), Err(0x505));
+    }
 
     #[test]
     fn depth_survives_flush_boundaries_and_is_replaced_on_resize() {

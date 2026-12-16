@@ -187,6 +187,12 @@ _Static_assert(sizeof(struct g31_plane) == 24, "plane size");
 _Static_assert(offsetof(struct g31_gl_api,finish_compute) == 104, "GL prefix");
 _Static_assert(offsetof(struct g31_gl_api,read_pixels) == 112, "GL readback offset");
 _Static_assert(sizeof(struct g31_gl_api) == 120, "GL callbacks");
+_Static_assert(G31_GL_OCCLUSION == (UINT64_C(1)<<43), "GL occlusion feature");
+_Static_assert(offsetof(struct g31_gl_occlusion,base) == 0, "GL prefix");
+_Static_assert(offsetof(struct g31_gl_occlusion,pending) == 120, "GL occlusion predicate");
+_Static_assert(offsetof(struct g31_gl_occlusion,poll) == 128, "GL occlusion poll");
+_Static_assert(sizeof(struct g31_gl_occlusion) == 136, "GL occlusion callbacks");
+_Static_assert(G31_OCCLUSION_PENDING == 1 && G31_OCCLUSION_RETRY == 2, "GL poll status");
 _Static_assert(sizeof(struct g31_pixel_request)==32 && offsetof(struct g31_pixel_request,data)==24,"pack request");
 _Static_assert(sizeof(struct g31_pixel_source)==24 && offsetof(struct g31_pixel_source,top_down)==20,"pixel source");
 _Static_assert(offsetof(struct g31_frame_api,blit)==48, "framebuffer prefix");
@@ -471,7 +477,7 @@ static int legacy(const struct g31_gl_api *gl) {
  * missing-render-device boundary, without advancing either count. */
 static int feedback(const struct g31_gl_api *gl, uint32_t program) {
     typedef uint32_t U;
-    enum { BUFFER=0x8c8e, DISCARD=0x8c89, GENERATED=0x8c87, WRITTEN=0x8c88 };
+    enum { BUFFER=0x8c8e, DISCARD=0x8c89, ANY=0x8c2f, GENERATED=0x8c87, WRITTEN=0x8c88 };
     LOAD(U, glGetError, void);
     LOAD(void, glTransformFeedbackVaryings, U, int, const char *const *, U);
     LOAD(void, glLinkProgram, U);
@@ -497,16 +503,17 @@ static int feedback(const struct g31_gl_api *gl, uint32_t program) {
     int n=0;
     glGetProgramiv(program,0x8c83,&n);
     if (glGetError() || n!=1) return 96;
-    U b=0, q[2]={0};
+    U b=0, q[3]={0};
     uint8_t guard[80];
     memset(guard,0xa5,sizeof guard);
     glGenBuffers(1,&b);
     glBindBuffer(BUFFER,b);
     glBufferData(BUFFER,sizeof guard,guard,0x88e8);
-    glGenQueries(2,q);
+    glGenQueries(3,q);
     glEnable(DISCARD);
     glBeginQuery(GENERATED,q[0]);
     glBeginQuery(WRITTEN,q[1]);
+    glBeginQuery(ANY,q[2]);
     for (int full=0;full<2;full++) {
         glBindBufferRange(BUFFER,0,b,12,44+4*full);
         glBeginTransformFeedback(4);
@@ -515,12 +522,14 @@ static int feedback(const struct g31_gl_api *gl, uint32_t program) {
         if (glGetError()!=(full ? 0x502u : 0u)) return 98;
         glEndTransformFeedback();
     }
+    glEndQuery(ANY);
     glEndQuery(WRITTEN);
     glEndQuery(GENERATED);
-    U counts[2]={~0u,~0u};
+    U counts[3]={~0u,~0u,~0u};
     glGetQueryObjectuiv(q[0],0x8866,counts);
     glGetQueryObjectuiv(q[1],0x8866,counts+1);
-    if (glGetError() || counts[0]!=1 || counts[1] || gl->pending()) return 99;
+    glGetQueryObjectuiv(q[2],0x8866,counts+2);
+    if (glGetError() || counts[0]!=1 || counts[1] || counts[2] || gl->pending()) return 99;
     void *data=glMapBufferRange(BUFFER,0,sizeof guard,1);
     if (!data || memcmp(data,guard,sizeof guard) || !glUnmapBuffer(BUFFER)) return 100;
     glDisable(DISCARD);
@@ -1098,7 +1107,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX|G31_GL_COPY_LIST|G31_COMPUTE_ATOMIC);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX|G31_GL_COPY_LIST|G31_COMPUTE_ATOMIC|G31_GL_OCCLUSION);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -1217,6 +1226,8 @@ int main(void) {
     api->fence_destroy(NULL);
     api->close(NULL);
     api->destroy(NULL);
+    const struct g31_gl_occlusion *queries=(const void *)api->gl();
+    if (!queries || !queries->pending || !queries->poll || queries->pending(1,false,false)) return 62;
     int result=shaders(api->gl());
     if (result) return result;
     result = legacy(api->gl());

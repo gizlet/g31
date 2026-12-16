@@ -32,6 +32,7 @@ struct State {
     color: [u8; 4],
     lost: bool,
     record_error: extern "C" fn(u32),
+    poll_draw: Option<Weak<Mutex<Drawable>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,6 +282,7 @@ fn create(
             color: [0; 4],
             lost: false,
             record_error: api.record_error,
+            poll_draw: None,
         }),
     });
     if !glx::is_direct(&c.conn, xid).ok()?.reply().ok()?.is_direct {
@@ -452,8 +454,15 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
         )
     };
     let back = target(draw)?;
+    let pin = lock(&context.state).poll_draw.clone();
+    if !super::present::available_to(&pin, &back) {
+        return None;
+    }
     let [width, height] = {
         let mut draw = lock(&back);
+        if !draw.targets.available(&context) {
+            return None;
+        }
         draw.resize(&c)?;
         draw.extent
     };
@@ -461,7 +470,11 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
     let front = if read == draw {
         back.clone()
     } else {
-        target(read)?
+        let target = target(read)?;
+        if !lock(&target).targets.available(&context) {
+            return None;
+        }
+        target
     };
     CURRENT.with_borrow_mut(|slot| {
         if let Some(current) = slot
@@ -472,7 +485,9 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
             if !unsafe { (context.gl.api.bind)(context.gl.handle) } {
                 return None;
             }
-            (context.gl.api.configure)(width.into(), height.into(), zs);
+            if pin.is_none() {
+                (context.gl.api.configure)(width.into(), height.into(), zs);
+            }
             current.draw = back;
             current.read = front;
             return Some(());
@@ -486,7 +501,9 @@ fn bind(d: P, draw: Xid, read: Xid, p: P) -> Option<()> {
             context.bound.store(false, Ordering::Release);
             return None;
         }
-        (context.gl.api.configure)(width.into(), height.into(), zs);
+        if pin.is_none() {
+            (context.gl.api.configure)(width.into(), height.into(), zs);
+        }
         *slot = Some(Current {
             context,
             draw: back,
@@ -523,19 +540,27 @@ fn with_current<T: Default>(f: impl FnOnce(&Arc<Client>, &Current, &mut State) -
 
 fn realize(c: &Arc<Client>, current: &Current, state: &mut State, point: SyncPoint) -> bool {
     let gl = &current.context.gl;
-    state.submit(
+    let pending = (gl.api.pending)();
+    let ok = state.submit(
         point,
-        (gl.api.pending)(),
+        pending,
         || (gl.api.finish_compute)(),
         || {
             let fb = gl.frame();
             if (fb.bound)(false) {
                 super::present::flush_result((fb.flush)())
             } else {
-                lock(&current.draw).flush(c, gl.api)
+                lock(&current.draw).flush(c, gl.api, &current.context)
             }
         },
-    )
+    );
+    if ok && !state.lost {
+        if !pending {
+            lock(&current.draw).targets.retired(&current.context);
+        }
+        state.poll_draw = None;
+    }
+    ok
 }
 
 extern "C" fn blit_framebuffer(
@@ -600,6 +625,48 @@ extern "C" fn flush() {
 extern "C" fn finish() {
     with_current(|c, current, state| {
         realize(c, current, state, SyncPoint::Finish);
+    })
+}
+
+pub(super) fn query_result(pending: bool, wait: bool) -> bool {
+    with_current(|c, cur, state| {
+        if !pending {
+            return true;
+        }
+        if wait {
+            return realize(c, cur, state, SyncPoint::Flush);
+        }
+        // SAFETY: resolve the optional tail on the live vendor rather
+        // than widening an old or foreign GL dispatch table.
+        let Some(query) = g31_abi::core(super::REQUIRED)
+            .and_then(|api| unsafe { api.gl_occlusion() })
+            .filter(|q| std::ptr::eq(&q.base, cur.context.gl.api))
+        else {
+            state.fail(INVALID_OPERATION);
+            return false;
+        };
+        let status = if (cur.context.gl.frame().bound)(false) {
+            // SAFETY: the bound FBO owns all attachments.
+            let rc = unsafe { (query.poll)(null_mut(), null_mut(), 0, 0, 0, 0, null_mut(), false) };
+            super::present::poll_result(rc)
+        } else {
+            match cur.draw.try_lock() {
+                Ok(mut draw) => {
+                    let status = draw.poll_query(c, query, &cur.context);
+                    if status.is_ok() && draw.targets.available(&cur.context) {
+                        state.poll_draw = draw.targets.polling().then(|| Arc::downgrade(&cur.draw));
+                    }
+                    status
+                }
+                Err(std::sync::TryLockError::WouldBlock) => Ok(()),
+                Err(std::sync::TryLockError::Poisoned(_)) => Err(CONTEXT_LOST),
+            }
+        };
+        if let Err(e) = status {
+            state.fail(e);
+            return false;
+        }
+        true
     })
 }
 
@@ -777,6 +844,7 @@ mod tests {
             color: [0; 4],
             lost: false,
             record_error: record,
+            poll_draw: None,
         };
         let jobs = Cell::new(0);
         let retire = || {
@@ -810,6 +878,7 @@ mod tests {
             color: [0; 4],
             lost: false,
             record_error: record,
+            poll_draw: None,
         };
         let x_wait = state.submit(SyncPoint::Finish, false, || CONTEXT_LOST, || unreachable!());
         assert!(!x_wait && state.lost);
@@ -830,6 +899,7 @@ mod tests {
             color: [0; 4],
             lost: false,
             record_error: record,
+            poll_draw: None,
         };
         // A recoverable allocation error keeps the previous context bound.
         assert!(!old.submit(
@@ -858,6 +928,7 @@ mod tests {
             color: [0; 4],
             lost: false,
             record_error: record,
+            poll_draw: None,
         };
         state.fail(INVALID_OPERATION);
         assert!(!state.lost);

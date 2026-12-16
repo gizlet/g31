@@ -117,6 +117,7 @@ fn default_copy_pins_the_read_image_but_a_user_fbo_never_acquires_it() {
     let mut flushed = 0;
     extern "C" fn ignore(_: u32) {}
     let mut state = State {
+        poll_draw: None,
         color: [0; 4],
         lost: false,
         record_error: ignore,

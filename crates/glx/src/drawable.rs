@@ -122,6 +122,10 @@ pub fn lookup(
 
 impl Drawable {
     pub fn resize(&mut self, c: &Client) -> Option<()> {
+        // Keep both back attachments until the submitted work retires.
+        if self.targets.polling() {
+            return Some(());
+        }
         if matches!(self.kind, Kind::Native | Kind::Window) {
             let (depth, extent) = geometry(c, &self.screen, self.native)?;
             if depth != self.depth {

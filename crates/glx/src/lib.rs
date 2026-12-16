@@ -88,7 +88,11 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
         // SAFETY: versioned core returns a resident GL table. Original name
         // remains NUL terminated for the duration of the lookup.
         if let Some(gl) = unsafe { (api.gl)().as_ref() } {
-            return context::wrap_query(bytes, unsafe { (gl.get_proc)(name.cast()) });
+            let p = context::wrap_query(bytes, unsafe { (gl.get_proc)(name.cast()) });
+            // SAFETY: the negotiated resident API supplied this GL symbol.
+            return unsafe {
+                g31_abi::occlusion::wrap(bytes, p, || Some(api), context::query_result)
+            };
         }
     }
     null()
@@ -188,7 +192,7 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[test]
-    fn vendor_wraps_only_marker_issuance_and_leaves_polling_nonblocking() {
+    fn vendor_wraps_marker_issuance_and_query_results() {
         let core = g31_abi::core(REQUIRED).unwrap();
         // SAFETY: the required ABI advertises its resident GL table.
         let gl = unsafe { (core.gl)().as_ref() }.unwrap();
@@ -197,7 +201,10 @@ mod tests {
             (c"glEndQuery", true),
             (c"glQueryCounter", true),
             (c"glGetInteger64v", false),
-            (c"glGetQueryObjectui64v", false),
+            (c"glGetQueryObjectuiv", true),
+            (c"glGetQueryObjectiv", true),
+            (c"glGetQueryObjectui64v", true),
+            (c"glGetQueryObjecti64v", true),
         ] {
             // SAFETY: each NUL-terminated name is static.
             let raw = unsafe { (gl.get_proc)(name.as_ptr()) };
