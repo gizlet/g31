@@ -592,3 +592,33 @@ fn data_mapping_must_fit_the_render_address_space() {
         })
         .unwrap();
 }
+
+#[test]
+fn coincident_ranges_and_shared_inputs_retain_each_source_and_every_edge() {
+    let mut space = AddressSpace::new(4);
+    let root = Address::new(space.insert(mapping(1)).unwrap(), 0, 64);
+    let bo = space.insert(mapping(3)).unwrap();
+    let short = Address::new(bo, 64, 32);
+    let long = Address::new(bo, 64, 128);
+    let overlapping = Address::new(bo, 80, 32);
+    let last = Address::new(space.insert(mapping(7)).unwrap(), 4092, 4);
+    let direct = |c: &mut Chain, src, dst| c.reference(src, dst, space.resolve(dst).unwrap());
+    let mut c = Chain::new(root);
+    // Insertion order differs from address order. A shared start or
+    // overlapping byte span must not imply reachability of another source.
+    c.indirect(overlapping, last);
+    direct(&mut c, long, last);
+    c.indirect(short, root);
+    direct(&mut c, root, short);
+    assert_eq!(space.check(&c).unwrap_err(), Error::UnreachableAddress);
+    direct(&mut c, root, long);
+    assert_eq!(space.check(&c).unwrap_err(), Error::UnreachableAddress);
+    c.indirect(long, overlapping);
+    c.indirect(overlapping, short);
+    direct(&mut c, short, last);
+    assert_eq!(space.check(&c).unwrap().handles(), [1, 3, 7]);
+    // Rechecking a graph must include edges appended after a successful
+    // proof, even if another input already reached this same leaf.
+    c.reference(short, last, space.resolve(last).unwrap() - 4);
+    assert_eq!(space.check(&c).unwrap_err(), Error::UncoveredAddress);
+}

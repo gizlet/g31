@@ -178,7 +178,14 @@ impl AddressSpace {
             return Err(Error::MissingCycleCounter);
         }
         let mut objects = BTreeSet::new();
-        let mut reached = BTreeSet::new();
+        // Each exact source range has one immutable slot. Leaf addresses
+        // need no visited state: their ranges and VAs are still checked
+        // on every incoming edge and their objects must still be pinned.
+        let mut reached = Vec::new();
+        reached
+            .try_reserve_exact(chain.edges.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        reached.resize(chain.edges.len(), false);
         let mut todo = vec![chain.root];
         if chain.uses_bda {
             // Also follow the references of descriptors that may themselves
@@ -190,13 +197,18 @@ impl AddressSpace {
             }
         }
         while let Some(addr) = todo.pop() {
-            if !reached.insert(addr) {
-                continue;
+            let source = chain.edges.get(&addr);
+            if let Some(node) = source {
+                let visited = reached.get_mut(node.index).ok_or(Error::InvalidRange)?;
+                if *visited {
+                    continue;
+                }
+                *visited = true;
             }
             self.resolve(addr)?;
             objects.insert(addr.bo.handle);
-            if let Some(edges) = chain.edges.get(&addr) {
-                for &(target, encoded) in edges {
+            if let Some(node) = source {
+                for &(target, encoded) in &node.edges {
                     let mapping = self.lookup(target.bo)?;
                     let va = mapping.resolve(target.offset, target.bytes)?;
                     if encoded.is_some_and(|observed| observed != va) {
@@ -211,7 +223,7 @@ impl AddressSpace {
                 }
             }
         }
-        if chain.edges.keys().any(|src| !reached.contains(src)) {
+        if reached.contains(&false) {
             return Err(Error::UnreachableAddress);
         }
         let capacity = if chain.uses_bda {
@@ -252,9 +264,15 @@ impl AddressSpace {
 }
 
 #[derive(Debug)]
+struct Source {
+    index: usize,
+    edges: Vec<(Address, Option<u64>)>,
+}
+
+#[derive(Debug)]
 pub struct Chain {
     root: Address,
-    edges: BTreeMap<Address, Vec<(Address, Option<u64>)>>,
+    edges: BTreeMap<Address, Source>,
     pub uses_bda: bool,
     pub writes_timestamp: bool,
     pub cycle_count: bool,
@@ -271,12 +289,23 @@ impl Chain {
         }
     }
 
-    /// Pass the untagged address read back from the final encoded bytes.
-    pub fn reference(&mut self, source: Address, target: Address, encoded_va: u64) {
+    fn add(&mut self, source: Address, target: Address, encoded: Option<u64>) {
+        // Source addresses are never removed or coalesced. Assign once,
+        // including when a range first appears as an indirect source.
+        let index = self.edges.len();
         self.edges
             .entry(source)
-            .or_default()
-            .push((target, Some(encoded_va)));
+            .or_insert_with(|| Source {
+                index,
+                edges: Vec::new(),
+            })
+            .edges
+            .push((target, encoded));
+    }
+
+    /// Pass the untagged address read back from the final encoded bytes.
+    pub fn reference(&mut self, source: Address, target: Address, encoded_va: u64) {
+        self.add(source, target, Some(encoded_va));
     }
 
     /// Verify a v7 1D attribute or varying buffer descriptor for an ordered
@@ -514,7 +543,7 @@ impl Chain {
 
     /// Register one of the legal targets of a GPU-generated address.
     pub fn indirect(&mut self, source: Address, target: Address) {
-        self.edges.entry(source).or_default().push((target, None));
+        self.add(source, target, None);
     }
 }
 
@@ -588,5 +617,41 @@ impl CheckedChain<'_> {
         self.handles
             .iter()
             .map(|handle| self.space.get().objects[handle].reservation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_source_slots_cannot_widen_or_bypass_the_graph() {
+        let m = Mapping {
+            file: 4,
+            handle: u32::MAX,
+            generation: u64::MAX,
+            gpu_va: 0xffff_f000,
+            size: 4096,
+            reservation: 1,
+            bda: false,
+        };
+        let mut space = AddressSpace::new(4);
+        let bo = space.insert(m).unwrap();
+        let root = Address::new(bo, 0, 64);
+        let last = Address::new(bo, 4092, 4);
+        let mut chain = Chain::new(root);
+        chain.reference(root, last, 0xffff_fffc);
+        chain.indirect(last, root);
+        assert_eq!(space.check(&chain).unwrap().handles(), [u32::MAX]);
+        // Private slots, unlike hardware handles and byte offsets, must
+        // be dense. Neither a duplicate nor a hole may cause a false hit.
+        for (slot, error) in [
+            (0, Error::UnreachableAddress),
+            (2, Error::InvalidRange),
+            (usize::MAX, Error::InvalidRange),
+        ] {
+            chain.edges.get_mut(&last).unwrap().index = slot;
+            assert_eq!(space.check(&chain).unwrap_err(), error);
+        }
     }
 }
