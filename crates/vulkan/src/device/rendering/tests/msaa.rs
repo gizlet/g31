@@ -220,6 +220,111 @@ fn both_pass_apis_resolve_after_clear_for_either_attachment_order() {
 }
 
 #[test]
+fn imageless_resolve_uses_description_indices_and_the_selected_pair_at_each_begin() {
+    for format in [RGBA, BGRA] {
+        let app = App::configured(format, false, true);
+        let api = &app.api;
+        let source = Extra::new(&app, format, FOUR, AFTER);
+        let other = Extra::new(&app, format, FOUR, 1984);
+        let wrong = Extra::new(&app, format, ONE, 3584);
+        let formats = [format];
+        for reversed in [false, true] {
+            let mut descriptions = descriptions(format);
+            let mut indices = [0u32, 1];
+            let mut specs = [
+                imageless::spec(&formats).usage(U::COLOR_ATTACHMENT),
+                imageless::spec(&formats),
+            ];
+            let mut clears = [COLOR, vk::ClearValue::default()];
+            if reversed {
+                descriptions.reverse();
+                indices.reverse();
+                specs.reverse();
+                clears.reverse();
+            }
+            let order = |src| {
+                if reversed {
+                    [app.view, src]
+                } else {
+                    [src, app.view]
+                }
+            };
+            let creator = pass_handle(api, false, descriptions, indices).unwrap();
+            let pass = pass_handle(api, true, descriptions, indices).unwrap();
+            let fb = imageless::create(api, creator, &specs).unwrap();
+            unsafe {
+                api.destroy_render_pass(creator, None);
+                let base = app
+                    .begin()
+                    .render_pass(pass)
+                    .framebuffer(fb)
+                    .clear_values(&clears);
+                let mut swapped = order(source.view);
+                swapped.reverse();
+                for views in [order(wrong.view), swapped] {
+                    let mut selection =
+                        vk::RenderPassAttachmentBeginInfo::default().attachments(&views);
+                    assert!(
+                        pass::scope(
+                            api.handle(),
+                            &base.push_next(&mut selection),
+                            vk::SubpassContents::INLINE
+                        )
+                        .is_err()
+                    );
+                }
+                let mut views = order(source.view);
+                let mut selection =
+                    vk::RenderPassAttachmentBeginInfo::default().attachments(&views);
+                if reversed {
+                    assert!(
+                        pass::scope(
+                            api.handle(),
+                            &base.clear_values(&clears[..1]).push_next(&mut selection),
+                            vk::SubpassContents::INLINE
+                        )
+                        .is_err()
+                    );
+                }
+                let scope = pass::scope(
+                    api.handle(),
+                    &base.push_next(&mut selection),
+                    vk::SubpassContents::INLINE,
+                )
+                .unwrap();
+                assert_eq!(scope.clear, Some(0xff00_80ff));
+                assert!(scope.target.samples == FOUR);
+                assert!(scope.resolve.as_ref().unwrap().image.samples == ONE);
+                app.record(|| {
+                    for src in [source.view, other.view] {
+                        views = order(src);
+                        let mut selection =
+                            vk::RenderPassAttachmentBeginInfo::default().attachments(&views);
+                        api.cmd_begin_render_pass2(
+                            app.cmd,
+                            &base.push_next(&mut selection),
+                            &vk::SubpassBeginInfo::default(),
+                        );
+                        api.cmd_end_render_pass2(app.cmd, &vk::SubpassEndInfo::default());
+                    }
+                })
+                .unwrap();
+                let work = queue::inspect_graphics(&stream(&app)).unwrap();
+                assert_eq!(work.len(), 4);
+                check_order(&work[..2], true);
+                assert_eq!(work[2].accesses().1.bytes, 1984..3520);
+                let (read, write) = work[3].accesses();
+                assert_eq!(read.unwrap().bytes, 1984..3520);
+                assert_eq!(write.bytes, 64..AFTER);
+                api.destroy_render_pass(pass, None);
+                assert!(queue::inspect_graphics(&stream(&app)).is_err());
+                api.destroy_framebuffer(fb, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn traditional_resolve_checks_both_slot_indices_formats_samples_and_usages() {
     let app = App::new(RGBA, true);
     let api = &app.api;

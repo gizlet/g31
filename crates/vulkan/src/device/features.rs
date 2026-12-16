@@ -50,6 +50,7 @@ pub(super) struct Enabled {
     pub(super) astc: bool,
     pub(super) synchronization2: bool,
     pub(super) dynamic_rendering: bool,
+    pub(super) imageless: bool,
 }
 
 impl Enabled {
@@ -76,6 +77,7 @@ impl Enabled {
             "descriptorBindingSampledImageUpdateAfterBind" => Some(&mut self.sampled_update),
             "descriptorBindingStorageBufferUpdateAfterBind" => Some(&mut self.update),
             "synchronization2" => Some(&mut self.synchronization2),
+            "imagelessFramebuffer" => Some(&mut self.imageless),
             "dynamicRendering" => Some(&mut self.dynamic_rendering),
             _ => None,
         }
@@ -106,7 +108,9 @@ pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool, graphics: bool)
                     && available.bit(name).is_some()
                     && (!matches!(
                         *name,
-                        "dynamicRendering" | "descriptorBindingSampledImageUpdateAfterBind"
+                        "dynamicRendering"
+                            | "imagelessFramebuffer"
+                            | "descriptorBindingSampledImageUpdateAfterBind"
                     ) || graphics);
                 unsafe { start.add(i).write(present.into()) };
             }
@@ -280,6 +284,7 @@ mod tests {
                         "maintenance4" => expected.maintenance4 = true,
                         "pipelineCreationCacheControl" => expected.cache_control = true,
                         "synchronization2" => expected.synchronization2 = true,
+                        "imagelessFramebuffer" => expected.imageless = true,
                         "dynamicRendering" => expected.dynamic_rendering = true,
                         "timelineSemaphore" => expected.timeline = true,
                         "descriptorBindingStorageBufferUpdateAfterBind" => expected.update = true,
@@ -301,6 +306,49 @@ mod tests {
             }
         }
         assert_eq!((BLOCKS.len(), total), (35, 141));
+    }
+
+    #[test]
+    fn imageless_needs_graphics_and_exactly_one_feature_form() {
+        for (supported, graphics) in [(true, true), (true, false), (false, true)] {
+            let mut standalone = vk::PhysicalDeviceImagelessFramebufferFeatures::default();
+            let mut promoted = vk::PhysicalDeviceVulkan12Features::default();
+            let list = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut standalone)
+                .push_next(&mut promoted);
+            unsafe { report(list.p_next, supported, graphics) };
+            let expected = u32::from(supported && graphics);
+            assert_eq!(standalone.imageless_framebuffer, expected);
+            assert_eq!(promoted.imageless_framebuffer, expected);
+        }
+        unsafe {
+            let mut a = vk::PhysicalDeviceImagelessFramebufferFeatures::default()
+                .imageless_framebuffer(true);
+            let mut b = vk::PhysicalDeviceVulkan12Features::default();
+            assert!(
+                requested(&vk::DeviceCreateInfo::default().push_next(&mut a))
+                    .unwrap()
+                    .imageless
+            );
+            assert!(
+                !requested(&vk::DeviceCreateInfo::default().push_next(&mut b))
+                    .unwrap()
+                    .imageless
+            );
+            assert_eq!(
+                requested(
+                    &vk::DeviceCreateInfo::default()
+                        .push_next(&mut a)
+                        .push_next(&mut b)
+                ),
+                Err(INVALID)
+            );
+            a.imageless_framebuffer = 2;
+            assert_eq!(
+                requested(&vk::DeviceCreateInfo::default().push_next(&mut a)),
+                Err(INVALID)
+            );
+        }
     }
 
     #[test]

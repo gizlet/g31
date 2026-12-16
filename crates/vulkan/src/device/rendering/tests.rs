@@ -1,6 +1,7 @@
 //! No render device. Exercise the public handle and command APIs, and
 //! inspect captured state without ever sending a graphics job to hardware.
 use super::*;
+mod imageless;
 mod msaa;
 
 const SIZE: vk::Extent2D = vk::Extent2D {
@@ -19,7 +20,7 @@ const COLOR: vk::ClearValue = vk::ClearValue {
 const RGBA: F = F::R8G8B8A8_UNORM;
 const BGRA: F = F::B8G8R8A8_UNORM;
 
-fn device(dynamic: bool, sync2: bool) -> ash::Device {
+fn device(dynamic: bool, sync2: bool, imageless: bool) -> ash::Device {
     // SAFETY: same CPU-only backend and core table as the device tests.
     unsafe {
         let api = g31_abi::resolve(
@@ -30,6 +31,7 @@ fn device(dynamic: bool, sync2: bool) -> ash::Device {
         let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), false, false);
         logical.max_buffer_size = 4096;
         logical.dynamic_rendering = dynamic;
+        logical.imageless = imageless;
         logical.synchronization2 = sync2;
         logical.queue.synchronization2 = sync2;
         let d = vk::Device::new_handle(
@@ -113,7 +115,10 @@ struct App {
 }
 impl App {
     fn new(format: F, enabled: bool) -> Self {
-        let api = device(enabled, enabled);
+        Self::configured(format, enabled, false)
+    }
+    fn configured(format: F, enabled: bool, imageless: bool) -> Self {
+        let api = device(enabled, enabled, imageless);
         // SAFETY: all input arrays are valid for the corresponding API call.
         unsafe {
             let image = api.create_image(&image(format), None).unwrap();
@@ -200,7 +205,7 @@ fn views_must_be_bound_single_layer_identity_color_targets_on_their_device() {
         let unbound = api.create_image(&image(RGBA), None).unwrap();
         assert!(api.create_image_view(&view(unbound, RGBA), None).is_err());
         api.destroy_image(unbound, None);
-        let other = device(false, false);
+        let other = device(false, false, false);
         let base = view(app.image, RGBA);
         assert!(other.create_image_view(&base, None).is_err());
         other.destroy_device(None);

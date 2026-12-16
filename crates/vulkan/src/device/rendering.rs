@@ -8,9 +8,11 @@ use vk::{
     ImageUsageFlags as U, SampleCountFlags as Samples,
 };
 
+mod framebuffer;
 mod pass;
 #[cfg(test)]
 mod tests;
+use framebuffer::{Attachments, create_framebuffer};
 use pass::Pass;
 
 fn color_format(format: F) -> Result {
@@ -196,49 +198,12 @@ unsafe extern "system" fn create_view(
 
 pub(super) struct Framebuffer {
     pub(super) device: vk::Device,
-    // Indexed by VkAttachmentReference::attachment, independent of role.
-    views: Vec<Weak<View>>,
+    size: [u32; 2],
+    compatible: Arc<pass::Compatibility>,
+    attachments: Attachments,
 }
 impl Object for vk::Framebuffer {
     type Data = Arc<Framebuffer>;
-}
-
-unsafe extern "system" fn create_framebuffer(
-    d: vk::Device,
-    info: *const vk::FramebufferCreateInfo<'_>,
-    alloc: Alloc<'_>,
-    out: *mut vk::Framebuffer,
-) -> vk::Result {
-    status(|| unsafe {
-        prepare(d, out)?;
-        let info = &items(info, 1)?[0];
-        if info.s_type != vk::StructureType::FRAMEBUFFER_CREATE_INFO {
-            return Err(INVALID);
-        }
-        if !info.flags.is_empty()
-            || !info.p_next.is_null()
-            || !(1..=2).contains(&info.attachment_count)
-            || info.layers != 1
-        {
-            return Err(UNSUPPORTED);
-        }
-        let pass = info.render_pass.get()?;
-        let mut views = Vec::new();
-        views
-            .try_reserve_exact(info.attachment_count as usize)
-            .map_err(|_| OOM)?;
-        for view in items(info.p_attachments, info.attachment_count)? {
-            views.push(Arc::downgrade(view.get()?));
-        }
-        let fb = Framebuffer { device: d, views };
-        let (target, _) = pass.attachments(d, &fb)?;
-        if [info.width, info.height] != target.size {
-            return Err(UNSUPPORTED);
-        }
-        // The compatible render pass supplied at begin need not be the
-        // original object used to create this framebuffer.
-        create(out, alloc, Arc::new(fb))
-    })
 }
 
 pub(super) unsafe fn pass_format(d: vk::Device, pass: vk::RenderPass) -> Result<F> {

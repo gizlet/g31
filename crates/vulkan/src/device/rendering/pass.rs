@@ -7,6 +7,20 @@ pub(in crate::device) struct Pass {
     pub(in crate::device) device: vk::Device,
     pub(super) color: Attachment,
     resolve: Option<Attachment>,
+    pub(super) compatible: Arc<Compatibility>,
+}
+
+// Canonical for both create APIs. The current single subpass has one
+// color slot and at most one same-format, single-sample resolve. The
+// color index and count therefore fix all attachment descriptions'
+// format/sample pairs. Layouts and load/store ops can vary at begin.
+#[derive(PartialEq, Eq)]
+pub(super) struct Compatibility {
+    format: F,
+    samples: Samples,
+    color_index: usize,
+    pub(super) count: u32,
+    dependencies: Vec<[u32; 7]>,
 }
 pub(super) struct Attachment {
     index: usize,
@@ -59,13 +73,8 @@ impl Attachment {
         })
     }
 
-    fn binding(&self, fb: &Framebuffer) -> Result<Arc<image::Binding>> {
-        let view = fb
-            .views
-            .get(self.index)
-            .and_then(Weak::upgrade)
-            .ok_or(INVALID)?;
-        let target = view.binding(fb.device)?;
+    fn binding(&self, fb: &Framebuffer, views: &framebuffer::Views) -> Result<Arc<image::Binding>> {
+        let target = fb.binding(views, self.index)?;
         let a = self.description;
         if target.acquired.is_none()
             && (a.initial_layout == L::PRESENT_SRC_KHR || a.final_layout == L::PRESENT_SRC_KHR)
@@ -94,6 +103,7 @@ impl Pass {
         descriptions: &[vk::AttachmentDescription],
         color: vk::AttachmentReference,
         resolve: Option<vk::AttachmentReference>,
+        dependencies: Vec<[u32; 7]>,
     ) -> Result<Arc<Self>> {
         let color = Attachment::new(sync2, descriptions, color)?;
         let resolve = resolve
@@ -113,6 +123,13 @@ impl Pass {
         }
         Ok(Arc::new(Self {
             device: d,
+            compatible: Arc::new(Compatibility {
+                format: color.description.format,
+                samples: color.description.samples,
+                color_index: color.index,
+                count: descriptions.len() as u32,
+                dependencies,
+            }),
             color,
             resolve,
         }))
@@ -122,15 +139,17 @@ impl Pass {
         &self,
         d: vk::Device,
         fb: &Framebuffer,
+        views: &framebuffer::Views,
     ) -> Result<(Arc<image::Binding>, Option<Arc<image::Binding>>)> {
-        if self.device != d
-            || fb.device != d
-            || fb.views.len() != 1 + usize::from(self.resolve.is_some())
-        {
+        if self.device != d || fb.device != d || self.compatible != fb.compatible {
             return Err(INVALID);
         }
-        let color = self.color.binding(fb)?;
-        let resolve = self.resolve.as_ref().map(|r| r.binding(fb)).transpose()?;
+        let color = self.color.binding(fb, views)?;
+        let resolve = self
+            .resolve
+            .as_ref()
+            .map(|r| r.binding(fb, views))
+            .transpose()?;
         if let Some(dst) = &resolve {
             resolve_pair(&color, dst)?;
         }
@@ -138,7 +157,7 @@ impl Pass {
     }
 }
 
-fn dependency(dep: &vk::SubpassDependency, sync2: bool) -> Result {
+fn dependency(dep: &vk::SubpassDependency, sync2: bool) -> Result<[u32; 7]> {
     if !matches!(
         (dep.src_subpass, dep.dst_subpass),
         (vk::SUBPASS_EXTERNAL, 0) | (0, vk::SUBPASS_EXTERNAL)
@@ -158,7 +177,15 @@ fn dependency(dep: &vk::SubpassDependency, sync2: bool) -> Result {
             vk::AccessFlags2::from_raw(access.as_raw().into()),
         )?;
     }
-    Ok(())
+    Ok([
+        dep.src_subpass,
+        dep.dst_subpass,
+        dep.src_stage_mask.as_raw(),
+        dep.dst_stage_mask.as_raw(),
+        dep.src_access_mask.as_raw(),
+        dep.dst_access_mask.as_raw(),
+        dep.dependency_flags.as_raw(),
+    ])
 }
 
 fn subpass(
@@ -201,8 +228,12 @@ pub(super) unsafe extern "system" fn create1(
             return Err(UNSUPPORTED);
         }
         let sync2 = d.get()?.synchronization2;
+        let mut dependencies = Vec::new();
+        dependencies
+            .try_reserve_exact(info.dependency_count as usize)
+            .map_err(|_| OOM)?;
         for dep in items(info.p_dependencies, info.dependency_count)? {
-            dependency(dep, sync2)?;
+            dependencies.push(dependency(dep, sync2)?);
         }
         let s = &items(info.p_subpasses, 1)?[0];
         subpass(
@@ -229,6 +260,7 @@ pub(super) unsafe extern "system" fn create1(
             items(info.p_attachments, info.attachment_count)?,
             color,
             resolve,
+            dependencies,
         )?;
         create(out, alloc, pass)
     })
@@ -268,6 +300,10 @@ pub(super) unsafe extern "system" fn create2(
             return Err(UNSUPPORTED);
         }
         let sync2 = d.get()?.synchronization2;
+        let mut dependencies = Vec::new();
+        dependencies
+            .try_reserve_exact(info.dependency_count as usize)
+            .map_err(|_| OOM)?;
         for dep in items(info.p_dependencies, info.dependency_count)? {
             if dep.s_type != vk::StructureType::SUBPASS_DEPENDENCY_2 {
                 return Err(INVALID);
@@ -275,7 +311,7 @@ pub(super) unsafe extern "system" fn create2(
             if !dep.p_next.is_null() || dep.view_offset != 0 {
                 return Err(UNSUPPORTED);
             }
-            dependency(
+            dependencies.push(dependency(
                 &vk::SubpassDependency {
                     src_subpass: dep.src_subpass,
                     dst_subpass: dep.dst_subpass,
@@ -286,7 +322,7 @@ pub(super) unsafe extern "system" fn create2(
                     dependency_flags: dep.dependency_flags,
                 },
                 sync2,
-            )?;
+            )?);
         }
         let s = &items(info.p_subpasses, 1)?[0];
         if s.s_type != vk::StructureType::SUBPASS_DESCRIPTION_2 {
@@ -346,6 +382,7 @@ pub(super) unsafe extern "system" fn create2(
                 &descriptions[..info.attachment_count as usize],
                 color,
                 resolve,
+                dependencies,
             )?,
         )
     })
@@ -377,16 +414,17 @@ pub(super) unsafe fn scope(
     if info.s_type != vk::StructureType::RENDER_PASS_BEGIN_INFO {
         return Err(INVALID);
     }
-    if !info.p_next.is_null() || contents != vk::SubpassContents::INLINE {
+    if contents != vk::SubpassContents::INLINE {
         return Err(UNSUPPORTED);
     }
     let pass = unsafe { info.render_pass.get()? };
     let fb = unsafe { info.framebuffer.get()? };
-    let (target, destination) = pass.attachments(d, fb)?;
+    let views = unsafe { fb.select(info.p_next)? };
+    let (target, destination) = pass.attachments(d, fb, &views)?;
     full_area(info.render_area, &target)?;
     let values = unsafe { items(info.p_clear_values, info.clear_value_count)? };
     let references = |a: &Attachment| Target {
-        view: fb.views[a.index].clone(),
+        view: views[a.index].clone(),
         traditional: Some((Arc::downgrade(pass), Arc::downgrade(fb))),
     };
     let color = &pass.color;

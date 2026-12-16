@@ -76,6 +76,7 @@ pub(crate) struct Binding {
     pub(crate) size: [u32; 2],
     pub(crate) stride: u64,
     pub(crate) format: F,
+    pub(super) view_format: Option<F>,
 }
 impl Binding {
     pub(crate) fn live(&self) -> bool {
@@ -121,6 +122,7 @@ pub(super) struct Image {
     tiling: vk::ImageTiling,
     pub(super) device: vk::Device,
     format: F,
+    view_format: Option<F>,
     usage: Usage,
     initial: Layout,
     size: [u32; 2],
@@ -154,6 +156,7 @@ impl Image {
             tiling: vk::ImageTiling::LINEAR,
             device,
             format: frame.format,
+            view_format: None,
             usage,
             initial: Layout::UNDEFINED,
             size: frame.size,
@@ -168,6 +171,7 @@ impl Image {
             acquired: Some(std::sync::atomic::AtomicBool::new(false)),
             usage,
             format: frame.format,
+            view_format: image.view_format,
             size: frame.size,
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
@@ -225,8 +229,42 @@ impl Image {
             size: self.size,
             stride: self.stride,
             format: self.format,
+            view_format: self.view_format,
         }))
     }
+}
+
+/// For non-mutable images Vulkan permits zero or one view format.
+/// Save the explicit format by value for imageless attachment matching.
+/// SAFETY: each input record and its format array must be readable for this call.
+pub(crate) unsafe fn view_format(format: F, next: *const c_void) -> Result<Option<F>> {
+    let mut seen = false;
+    let mut view = None;
+    unsafe {
+        chain(next, |kind, p| {
+            if kind != vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
+                return Err(UNSUPPORTED);
+            }
+            if seen {
+                return Err(INVALID);
+            }
+            seen = true;
+            let list = &*p.cast::<vk::ImageFormatListCreateInfo>();
+            match list.view_format_count {
+                0 => (),
+                1 => {
+                    let f = items(list.p_view_formats, 1)?[0];
+                    if f != format {
+                        return Err(BAD_FORMAT);
+                    }
+                    view = Some(f);
+                }
+                _ => return Err(BAD_FORMAT),
+            }
+            Ok(())
+        })?;
+    }
+    Ok(view)
 }
 
 impl Image {
@@ -239,8 +277,8 @@ impl Image {
         if info.s_type != vk::StructureType::IMAGE_CREATE_INFO {
             return Err(INVALID);
         }
-        if !info.p_next.is_null()
-            || info.sharing_mode != vk::SharingMode::EXCLUSIVE
+        let view_format = unsafe { view_format(info.format, info.p_next)? };
+        if info.sharing_mode != vk::SharingMode::EXCLUSIVE
             || !matches!(
                 info.initial_layout,
                 Layout::PREINITIALIZED | Layout::UNDEFINED
@@ -321,6 +359,7 @@ impl Image {
             tiling: info.tiling,
             device,
             format: info.format,
+            view_format,
             usage: info.usage,
             initial: info.initial_layout,
             size: [width, height],

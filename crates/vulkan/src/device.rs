@@ -233,6 +233,7 @@ struct Logical {
     timeline: bool,
     synchronization2: bool,
     dynamic_rendering: bool,
+    imageless: bool,
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -341,6 +342,7 @@ impl Logical {
             timeline,
             synchronization2: false,
             dynamic_rendering: false,
+            imageless: false,
         }
     }
 }
@@ -404,7 +406,11 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
-        if (enabled.dynamic_rendering || enabled.etc2 || enabled.astc || enabled.sampled_update)
+        if (enabled.dynamic_rendering
+            || enabled.imageless
+            || enabled.etc2
+            || enabled.astc
+            || enabled.sampled_update)
             && graphics::table(&physical.render).is_none()
         {
             return Err(UNSUPPORTED);
@@ -458,6 +464,7 @@ pub(super) unsafe extern "system" fn open(
         logical.astc = enabled.astc;
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
+        logical.imageless = enabled.imageless;
         logical.max_buffer_size = physical.buffer_limit();
         logical.queue.synchronization2 = enabled.synchronization2;
         logical.queue.swapchain = info.enabled_extension_count != 0;

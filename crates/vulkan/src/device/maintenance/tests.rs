@@ -128,6 +128,67 @@ fn buffer_queries_match_creation_at_the_byte_limit_and_nonzero_binding_offset() 
 }
 
 #[test]
+fn image_format_list_is_copied_at_creation_and_checked_before_query_or_bind() {
+    let api = fixture(65536, true, true);
+    let color = F::R8G8B8A8_UNORM;
+    let base = image_info(color, 17, 3).usage(U::COLOR_ATTACHMENT);
+    unsafe {
+        for count in [0, 1] {
+            let mut formats = [color];
+            let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats[..count]);
+            let create = base.push_next(&mut list);
+            let info = vk::DeviceImageMemoryRequirements::default().create_info(&create);
+            assert_eq!(
+                query(|r| api.get_device_image_memory_requirements(&info, r)),
+                (384, 64, 1)
+            );
+            let img = api.create_image(&create, None).unwrap();
+            // No pointer to the VkImageCreateInfo chain may survive creation.
+            formats.fill(F::UNDEFINED);
+            let mem = memory::fixture(448);
+            api.bind_image_memory(img, mem, 64).unwrap();
+            let binding = img
+                .get()
+                .unwrap()
+                .binding(api.handle(), U::COLOR_ATTACHMENT)
+                .unwrap();
+            assert!(binding.view_format == (count == 1).then_some(color));
+            api.destroy_image(img, None);
+            api.free_memory(mem, None);
+        }
+        let mut wrong = vk::ImageFormatListCreateInfo::default().view_formats(&[F::B8G8R8A8_UNORM]);
+        let mut many = vk::ImageFormatListCreateInfo::default()
+            .view_formats(&[F::R8G8B8A8_UNORM, F::R8G8B8A8_UNORM]);
+        let mut null = vk::ImageFormatListCreateInfo {
+            view_format_count: 1,
+            ..Default::default()
+        };
+        let mut empty = vk::ImageFormatListCreateInfo::default();
+        let mut duplicate = vk::ImageFormatListCreateInfo::default();
+        let mut cycle = vk::ImageFormatListCreateInfo::default();
+        cycle.p_next = ptr::from_ref(&cycle).cast();
+        for bad in [
+            base.push_next(&mut wrong),
+            base.push_next(&mut many),
+            base.push_next(&mut null),
+            base.push_next(&mut empty).push_next(&mut duplicate),
+            vk::ImageCreateInfo {
+                p_next: ptr::from_ref(&cycle).cast(),
+                ..base
+            },
+        ] {
+            let info = vk::DeviceImageMemoryRequirements::default().create_info(&bad);
+            assert_eq!(
+                query(|r| api.get_device_image_memory_requirements(&info, r)),
+                (0, 0, 0)
+            );
+            assert!(api.create_image(&bad, None).is_err());
+        }
+        api.destroy_device(None);
+    }
+}
+
+#[test]
 fn image_sizes_follow_each_padded_row_and_sample_including_the_smallest_block_mips() {
     let api = fixture(65536, true, true);
     let rgba = F::R8G8B8A8_UNORM;

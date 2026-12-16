@@ -225,6 +225,9 @@ unsafe extern "system" fn image2(
         let i = &*info;
         let value = ptr::addr_of_mut!((*out).image_format_properties);
         value.write(vk::ImageFormatProperties::default());
+        if crate::device::image::view_format(i.format, i.p_next).is_err() {
+            return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+        }
         image_properties(d, i.format, i.ty, i.tiling, i.usage, i.flags, value)
     }
 }
