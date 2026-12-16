@@ -35,7 +35,14 @@ Implementation and test modules serve different parts of the pipeline.
    capabilities. Accepted work retains the BOs until retirement. Error,
    unobservable completion and pending work are separate states. The
    existing KMS owner supplies the flip events. The library opens no
-   competing display-event reader.
+   competing display-event reader. Each submission verifies the render file,
+   handle, allocation generation, address, length and reservation identity
+   for each live buffer. Recognized PRIME aliases share the reservation of
+   their first observed mapping, even when another file uses a different
+   handle. Logical device-address eligibility stays local to each use.
+   [Draw admission](../crates/linux/src/triangle/batch/draw.rs) performs
+   the same check before retaining an indirect graph. The [alias registry](../crates/linux/src/memory/image.rs)
+   tracks recognized imports and exports within the process.
 4. [EGL](../crates/egl/src/lib.rs) and [GLX](../crates/glx/src/lib.rs) own
    their window-system bindings. A GBM lease has a generation and a ticket.
    Publishing makes a buffer available for an application to lock. It does

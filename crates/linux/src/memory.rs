@@ -414,7 +414,9 @@ impl Buffer {
             image: Arc::default(),
             device: device.0.clone(),
             handle,
-            generation: handle.into(),
+            // Real BO generations are unique even when two DRM files
+            // happen to return the same numeric handle.
+            generation: next_id().unwrap(),
             size: 4096,
             va: (32 << 20) + u64::from(handle - 1) * 4096,
             flags: NOEXEC,

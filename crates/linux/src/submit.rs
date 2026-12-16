@@ -860,7 +860,7 @@ impl Buffer {
             generation: self.generation(),
             gpu_va: self.gpu_va(),
             size: self.size(),
-            reservation: self.generation(),
+            reservation: self.reservation_id(),
             bda: false,
         }
     }
@@ -870,8 +870,11 @@ fn validate(chain: &CheckedChain<'_>, file: u64, buffers: &[Mapping]) -> io::Res
     if chain.file() != file || buffers.is_empty() || buffers.len() != chain.handles().len() {
         return Err(invalid("incomplete or foreign G31 chain"));
     }
-    for (i, m) in buffers.iter().enumerate() {
+    // BDA participation is a logical choice. The backing allocation
+    // and its synchronization domain must match every live pin.
+    for (i, (m, reservation)) in buffers.iter().zip(chain.reservations()).enumerate() {
         if m.file != file
+            || reservation != m.reservation
             || chain.handles()[i] != m.handle
             || chain.generations()[i] != m.generation
             || chain.gpu_vas()[i] != m.gpu_va
@@ -1199,6 +1202,50 @@ mod tests {
         ] {
             assert!(validate(&checked, 1, &[first, wrong]).is_err());
         }
+    }
+
+    #[test]
+    fn reservation_contract_is_checked_before_dependencies_for_both_slots() {
+        use super::faults::{fixture, test_fence};
+        let d = fixture();
+        let job = Buffer::retirement_fixture_at(&d, 1);
+        let a = Buffer::retirement_fixture_at(&d, 2);
+        let b = a.retirement_alias(&d, 3);
+        // A failed predecessor stops the real submit path before any
+        // kernel request, even if the identity check were to regress.
+        let stop = test_fence(&d, Status::Failed(libc::ECANCELED));
+        let mut results = Vec::new();
+        for stage in [Stage::VertexTiler, Stage::Fragment] {
+            for stale in [false, true] {
+                let mut table = AddressSpace::new(d.id());
+                let root = Address::new(table.insert(job.mapping()).unwrap(), 0, 64);
+                let mut chain = Chain::new(root);
+                for bo in [&a, &b] {
+                    let mut m = bo.mapping();
+                    m.bda = true; // Logical participation may differ from the physical mapping.
+                    if stale && bo.handle() == b.handle() {
+                        m.reservation ^= 0x100;
+                    }
+                    let target = Address::new(table.insert(m).unwrap(), 0, 4);
+                    chain.reference(root, target, bo.gpu_va());
+                }
+                let table = Arc::new(table);
+                let borrowed = table.check(&chain).unwrap();
+                let owned = table.check_shared(&chain).unwrap();
+                for proof in [&borrowed, &owned] {
+                    let err = d
+                        .submit(proof, &[&b, &job, &a], &[&stop], stage)
+                        .unwrap_err();
+                    if stale {
+                        results.push((err.kind(), err.raw_os_error()));
+                    } else {
+                        assert_eq!(err.raw_os_error(), Some(libc::ECANCELED));
+                    }
+                }
+            }
+        }
+        assert!(d.0.progress.lock().unwrap().is_none());
+        assert_eq!(results, [(io::ErrorKind::InvalidInput, None); 4]);
     }
 
     #[test]

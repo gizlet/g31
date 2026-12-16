@@ -255,13 +255,15 @@ fn references(chain: &CheckedChain<'_>, pool: &[&Buffer]) -> io::Result<Vec<Buff
     objects
         .try_reserve_exact(chain.handles().len())
         .map_err(io::Error::other)?;
-    for (i, &handle) in chain.handles().iter().enumerate() {
+    for (i, (&handle, reservation)) in chain.handles().iter().zip(chain.reservations()).enumerate()
+    {
         let b = pool
             .iter()
             .copied()
             .find(|b| {
                 b.handle() == handle
                     && b.file_id() == chain.file()
+                    && b.reservation_id() == reservation
                     && b.generation() == chain.generations()[i]
                     && b.size() == chain.sizes()[i]
                     && b.gpu_va() == chain.gpu_vas()[i]
@@ -312,7 +314,7 @@ impl Graphics {
         vertex: Reservation,
         fragment: Reservation,
     ) -> io::Result<Fence> {
-        // submit_reserved rechecks handles, generations, VAs and sizes
+        // submit_reserved rechecks handles, generations, reservations, VAs and sizes
         // against the allocations still pinned by these two stages.
         crate::submit::resume_graphics(
             ready,

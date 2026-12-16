@@ -34,6 +34,10 @@ struct Pin {
 
 #[derive(Debug, Default)]
 pub(super) struct Access {
+    // Identified PRIME aliases share this domain across render files.
+    // Keep the first observed, process-unique BO generation as its key
+    // even if the original handle is dropped or the BO is exported later.
+    reservation: OnceLock<u64>,
     pin: OnceLock<Pin>,
     state: AtomicUsize,
 }
@@ -193,6 +197,10 @@ impl Drop for ImageWrite {
 }
 
 impl Buffer {
+    pub(crate) fn reservation_id(&self) -> u64 {
+        *self.0.image.reservation.get_or_init(|| self.generation())
+    }
+
     /// Terminal status only. A live producer can still complete normally,
     /// so metadata and acquire-fence setup may proceed while it is active.
     pub fn image_failed(&self) -> bool {
@@ -340,6 +348,44 @@ mod tests {
 
     // Only test the private identity table here. These ordinary files
     // never enter Device::import or stand in for valid DRM devices.
+    #[test]
+    fn reservation_contract_survives_export_and_reimport_across_files() {
+        use crate::submit::faults::fixture;
+        let first = fixture();
+        let second = fixture();
+        let native = Buffer::retirement_fixture_at(&first, 21);
+        let before = native.mapping();
+        // Exercise only the identity handoff after successful PRIME
+        // export/import. No test descriptor is passed to Device::import.
+        let fd: OwnedFd = std::os::unix::net::UnixStream::pair().unwrap().0.into();
+        let file = Arc::new(File::from(fd));
+        native.0.image.attach(file.clone()).unwrap();
+        let import = |handle| {
+            let mut b = Buffer::retirement_fixture_at(&second, handle);
+            Arc::get_mut(&mut b.0).unwrap().image =
+                Access::import(Arc::new(file.try_clone().unwrap())).unwrap();
+            b
+        };
+        let alias = import(22);
+        assert_eq!(before, native.mapping());
+        assert_ne!(before.file, alias.mapping().file);
+        assert_ne!(before.generation, alias.generation());
+        assert!(native.shares_image(&alias));
+        let read = alias.image_read().unwrap();
+        assert!(
+            matches!(native.begin_image_write(None), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(read);
+        drop(native);
+        assert_eq!(alias.mapping().reservation, before.reservation);
+        assert_eq!(import(23).mapping().reservation, before.reservation);
+        // An unrelated allocation on the second file may reuse the
+        // native handle number, including while its alias is pinned.
+        let other = Buffer::retirement_fixture_at(&second, before.handle);
+        assert!(!other.shares_image(&alias));
+        assert_ne!(other.mapping().reservation, alias.mapping().reservation);
+    }
+
     #[test]
     fn duplicate_fds_share_failure_but_recycled_fd_numbers_do_not() {
         let first = Arc::new(File::open(std::env::current_exe().unwrap()).unwrap());

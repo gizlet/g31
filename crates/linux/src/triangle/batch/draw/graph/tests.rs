@@ -319,3 +319,19 @@ fn indirect_audit_skips_positions_and_rejects_incomplete_corrupt_or_torn_state()
         .is_err()
     );
 }
+
+#[test]
+fn reservation_contract_is_checked_before_pinning_indirect_draws() {
+    let d = crate::submit::faults::fixture();
+    let b = Buffer::retirement_fixture(&d);
+    for stale in [false, true] {
+        let mut m = b.mapping();
+        if stale {
+            m.reservation += 1;
+        }
+        let mut space = AddressSpace::new(d.id());
+        let chain = Chain::new(Address::new(space.insert(m).unwrap(), 0, 64));
+        let checked = Arc::new(space).check_shared(&chain).unwrap();
+        assert_eq!(references(&checked, &[&b]).is_err(), stale);
+    }
+}
