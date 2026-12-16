@@ -36,7 +36,7 @@ struct Interface<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn workgroup(&mut self) -> Result<[u32; 3]> {
+    pub(super) fn workgroup(&mut self, axes: usize) -> Result<[u32; 3]> {
         let line = self.current().line;
         let mut dimensions = [None; 3];
         loop {
@@ -52,11 +52,8 @@ impl<'a> Parser<'a> {
             if dimensions[axis].replace(size).is_some() {
                 return Err(error(key.line, "duplicate local size axis"));
             }
-            if !(1..=64).contains(&size) || (axis != 0 && size != 1) {
-                return Err(error(
-                    key.line,
-                    "expected a one-dimensional local size of 1 to 64",
-                ));
+            if !(1..=64).contains(&size) || (axis >= axes && size != 1) {
+                return Err(error(key.line, "unsupported local workgroup dimension"));
             }
             if !self.eat(",") {
                 break;
@@ -65,11 +62,15 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         self.expect("in")?;
         self.expect(";")?;
-        Ok([
-            dimensions[0].ok_or(error(line, "missing local_size_x"))?,
-            1,
-            1,
-        ])
+        let shape = [
+            dimensions[0].unwrap_or(1),
+            dimensions[1].unwrap_or(1),
+            dimensions[2].unwrap_or(1),
+        ];
+        if shape.iter().product::<u32>() > 64 {
+            return Err(error(line, "more than 64 local invocations"));
+        }
+        Ok(shape)
     }
 
     fn storage(&mut self) -> Result<Storage<'a>> {
@@ -155,7 +156,7 @@ impl<'a> Parser<'a> {
                         if local.is_some() {
                             return Err(error(line, "duplicate workgroup declaration"));
                         }
-                        local = Some(self.workgroup()?);
+                        local = Some(self.workgroup(1)?);
                         continue;
                     }
                     "std430" | "binding" => {
@@ -337,7 +338,7 @@ impl<'a> Parser<'a> {
         Ok((root, target.line))
     }
 
-    fn parse(mut self) -> Result<Module<'a>> {
+    fn version(&mut self) -> Result<()> {
         let line = self.current().line;
         self.expect("#")?;
         self.expect("version")?;
@@ -350,6 +351,10 @@ impl<'a> Parser<'a> {
         if self.tokens[self.at - 1].line != line || self.current().line == line {
             return Err(error(line, "malformed version directive"));
         }
+        Ok(())
+    }
+
+    fn parse(mut self) -> Result<Module<'a>> {
         let interface = self.interface()?;
         let (root, line) = self.body(&interface.storage)?;
         let uniforms = self.assign(&interface, root)?;
@@ -391,16 +396,38 @@ impl<'a> Parser<'a> {
 /// Dispatch scalar kernels exactly once. For indexed kernels, pass the
 /// reflected X size to job_1d and bind at least 4 bytes per invocation.
 pub fn compile_compute(source: &str) -> Result<Module<'_>> {
+    parser(source)?.parse()
+}
+
+#[derive(Debug)]
+pub enum ComputeStage<'a> {
+    Storage(Box<Module<'a>>),
+    Image(ImageStore<'a>),
+}
+
+/// Parse the version and tokenize only once. Each supported output
+/// interface owns its own layout and address validation.
+pub fn compile_compute_stage(source: &str) -> Result<ComputeStage<'_>> {
+    let p = parser(source)?;
+    if p.tokens.iter().any(|t| t.text == "image2D") {
+        super::image::compile(p).map(ComputeStage::Image)
+    } else {
+        p.parse().map(Box::new).map(ComputeStage::Storage)
+    }
+}
+
+fn parser(source: &str) -> Result<Parser<'_>> {
     let tokens = lex(source)?;
     let budget = tokens.len().min(MAX_NODES);
     let alloc = |_| error(1, "out of memory");
-    Parser {
+    let mut p = Parser {
         tokens,
         at: 0,
         version: 0,
         nodes: reserve(budget).map_err(alloc)?,
         names: reserve(budget).map_err(alloc)?,
         lines: reserve(budget).map_err(alloc)?,
-    }
-    .parse()
+    };
+    p.version()?;
+    Ok(p)
 }

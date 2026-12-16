@@ -190,11 +190,22 @@ fn unsupported_subscripts_and_racy_scalar_stores_fail_on_the_source_line() {
         LOCAL.replace("cells[index]", "cells"),
         LOCAL.replace("uint index", "float index"),
         LOCAL.replace("uint offset", "uint cells"),
-        LOCAL.replace("local_size_x = 7", "local_size_y = 1"),
+        LOCAL.replace("local_size_x = 7", "local_size_y = 2"),
         FMA.replace("fma(x, y, bias)", "fma(x, lane, bias)"),
         FMA.replace("float pixels", "uint pixels"),
     ] {
         assert!(compile_compute(&source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn omitted_axes_can_still_describe_a_single_lane_storage_kernel() {
+    // ESSL 3.10 §4.4.1. Only a non-unit Y or Z needs a different store path.
+    for axis in ["local_size_y = 1", "local_size_z = 1"] {
+        let source = LOCAL.replace("local_size_x = 7", axis);
+        let m = compile_compute(&source).unwrap();
+        assert_eq!(m.local_size, [1, 1, 1]);
+        assert!(m.indexed);
     }
 }
 

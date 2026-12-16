@@ -3,7 +3,7 @@
 use super::{Language, Parser, Result, error};
 
 impl Language {
-    pub(super) fn identifier<'a>(self, p: &mut Parser<'a>) -> Result<&'a str> {
+    pub(in crate::glsl) fn identifier<'a>(self, p: &mut Parser<'a>) -> Result<&'a str> {
         let line = p.current().line;
         // Parser::name is also used by compute shaders and reserves uint.
         // Earlier graphics languages still permit it as an identifier.

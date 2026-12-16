@@ -3,7 +3,9 @@ use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, reserve};
 use std::fmt;
 
 mod compute;
-pub use compute::compile_compute;
+mod image;
+pub use compute::{ComputeStage, compile_compute, compile_compute_stage};
+pub use image::ImageStore;
 pub mod geometry;
 pub mod graphics;
 pub mod tessellation;
