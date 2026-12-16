@@ -57,6 +57,8 @@ pub const COMPUTE_INDIRECT: u64 = 1 << 36;
 pub const GRAPHICS_INDEXED: u64 = 1 << 37;
 pub const GRAPHICS_INDIRECT: u64 = 1 << 38;
 pub const GRAPHICS_INDIRECT_FEATURES: u64 = GRAPHICS_INDEXED_FEATURES | GRAPHICS_INDIRECT;
+pub const GRAPHICS_COUNT: u64 = 1 << 39;
+pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
 pub const INDIRECT_INSTANCES: u32 = 4;
@@ -301,7 +303,46 @@ pub struct GraphicsIndirect {
     ) -> Handle,
 }
 
+/// A single reserved draw. Only the device evaluates base.draw_index
+/// against the live u32 count, including when attachments need clearing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CountDraw {
+    pub base: IndirectDraw,
+    pub count_buffer: Handle,
+    pub count_offset: u64,
+}
+
+#[repr(C)]
+pub struct GraphicsCount {
+    pub base: GraphicsIndirect,
+    pub submit_count: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const GraphicsDraw,
+        *const CountDraw,
+        *const GraphicsSampling,
+    ) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider retains the complete immutable table for each bit
+    /// negotiated in the root header. Never borrow a tail from a prefix.
+    pub unsafe fn graphics_count(&self) -> Option<&GraphicsCount> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_COUNT_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.graphics)().cast::<GraphicsCount>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The provider must retain a valid immutable table for every bit
     /// negotiated in the root header throughout the borrow.
@@ -1078,6 +1119,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
         assert_eq!(std::mem::offset_of!(Graphics, gpu_revision), 72);
         assert_eq!(size_of::<Graphics>(), 80);
+        assert_eq!(GRAPHICS_COUNT, 1 << 39);
+        assert_eq!(size_of::<GraphicsCount>(), 120);
+        assert_eq!(std::mem::offset_of!(GraphicsCount, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsCount, submit_count), 112);
+        assert_eq!(size_of::<CountDraw>(), 112);
+        assert_eq!(std::mem::offset_of!(CountDraw, base), 0);
+        assert_eq!(std::mem::offset_of!(CountDraw, count_buffer), 96);
+        assert_eq!(std::mem::offset_of!(CountDraw, count_offset), 104);
         assert_eq!(size_of::<GraphicsIndirect>(), 112);
         assert_eq!(std::mem::offset_of!(GraphicsIndirect, base), 0);
         assert_eq!(std::mem::offset_of!(GraphicsIndirect, submit_indirect), 104);

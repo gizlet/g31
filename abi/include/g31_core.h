@@ -42,6 +42,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_INDIRECT (UINT64_C(1) << 36)
 #define G31_GRAPHICS_INDEXED (UINT64_C(1) << 37)
 #define G31_GRAPHICS_INDIRECT (UINT64_C(1) << 38)
+#define G31_GRAPHICS_COUNT (UINT64_C(1) << 39)
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
 #define G31_INDIRECT_DRAWS 64u
@@ -420,6 +421,20 @@ struct g31_graphics_indirect {
                              const struct g31_graphics_draw *draw,
                              const struct g31_indirect_draw *command,
                              const struct g31_graphics_sampling *source);
+};
+/* The device compares base.draw_index with the u32 at count_offset
+ * (absolute bytes). The first slot still owns any attachment clear. */
+struct g31_count_draw {
+    struct g31_indirect_draw base;
+    void *count_buffer;
+    uint64_t count_offset;
+};
+struct g31_graphics_count {
+    struct g31_graphics_indirect base;
+    void *(*submit_count)(void *device, void *pipeline,
+                          const struct g31_graphics_draw *draw,
+                          const struct g31_count_draw *command,
+                          const struct g31_graphics_sampling *source);
 };
 struct g31_api_v1 {
     struct g31_header header;

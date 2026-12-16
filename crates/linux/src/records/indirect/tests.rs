@@ -73,6 +73,51 @@ fn checked(prepared: &v7::Prepared, jobs: &[Job; 2]) -> io::Result<()> {
 }
 
 #[test]
+fn shared_secondary_producers_reach_the_real_seven_lane_binary() {
+    let src = include_bytes!("../../../../compiler/tests/shaders/indexed-vk.spv");
+    let module = g31_compiler::spirv::compile_spirv(src, "main", &[]).unwrap();
+    assert_eq!(module.local_size, [7, 1, 1]);
+    assert_eq!(module.kernel.stats().input_words, 2);
+    for (arg_offset, words) in [(272, [0, 1]), (512, [u32::MAX, 4])] {
+        let program = RobustProgram::Indexed(&module.kernel, &words);
+        let (kernel, other) = program.kernels(Dispatch1D::new(1, 7).unwrap()).unwrap();
+        assert!(other.is_none());
+        assert_eq!(kernel.stride().unwrap(), 4);
+        let plan = Plan::new(7, 4, 32, false).unwrap();
+        let b = Bindings {
+            args: mapping(1),
+            arg_offset,
+            dest: mapping(2),
+            offset: 512,
+            range: 32,
+        };
+        let private = private(plan);
+        let prepared = build(b, private, plan, kernel).unwrap();
+        let (space, chain) = private
+            .graph(b, plan, Consumer::Standard(kernel), &prepared)
+            .unwrap();
+        assert_eq!(space.check(&chain).unwrap().handles(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            &prepared.consumer()[328..336],
+            words.map(u32::to_le_bytes).as_flattened()
+        );
+        for dims in [[0, 0, 0], [0, 1, 1], [1, 1, 1]] {
+            let jobs = run(&prepared, dims);
+            checked(&prepared, &jobs).unwrap();
+            let state = prepared.completed(&jobs[0], &jobs[1]).unwrap();
+            assert_eq!(
+                state,
+                if dims[0] == 0 {
+                    Completion::Zero
+                } else {
+                    Completion::Executed(Dispatch1D::new(1, 7).unwrap())
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn all_closed_profiles_validate_their_exact_graph_and_replay_changed_inputs() {
     let indexed = compile_indexed(
         &[

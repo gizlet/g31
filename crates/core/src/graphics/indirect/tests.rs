@@ -58,7 +58,9 @@ fn table_requires_all_preceding_features_and_the_full_root() {
     // to any callback and malformed pointers are rejected before use.
     unsafe {
         let root = abi::resolve(crate::g31_get_api_v1, abi::GRAPHICS_INDIRECT_FEATURES).unwrap();
+        let counted = root.graphics_count().unwrap();
         let full = root.graphics_indirect().unwrap();
+        assert!(ptr::eq(&counted.base, full));
         assert!(ptr::eq(&full.base, root.graphics_indexed().unwrap()));
         assert!(ptr::eq(
             &full.base.base,
@@ -69,7 +71,16 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         old.header.features = abi::GRAPHICS_INDEXED_FEATURES;
         assert!(old.graphics_indexed().is_some());
         assert!(old.graphics_indirect().is_none());
+        old.header.features = abi::GRAPHICS_INDIRECT_FEATURES;
+        assert!(old.graphics_indirect().is_some());
+        assert!(old.graphics_count().is_none());
         old.graphics = absent;
+        let mut bits = abi::GRAPHICS_COUNT_FEATURES;
+        while bits != 0 {
+            old.header.features = root.header.features & !(1u64 << bits.trailing_zeros());
+            assert!(old.graphics_count().is_none());
+            bits &= bits - 1;
+        }
         let mut required = abi::GRAPHICS_INDIRECT_FEATURES;
         while required != 0 {
             old.header.features = root.header.features & !(1u64 << required.trailing_zeros());
@@ -79,16 +90,55 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         old.header = root.header;
         old.header.bytes -= 1;
         assert!(old.graphics_indirect().is_none());
+        assert!(old.graphics_count().is_none());
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
         old.header = root.header;
         assert!(old.graphics_indirect().is_none());
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert!(old.graphics_count().is_none());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
         old.graphics = shifted;
+        assert!(old.graphics_count().is_none());
+        assert!(
+            (counted.submit_count)(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null()
+            )
+            .is_null()
+        );
         assert!(old.graphics_indirect().is_none());
         let p = ptr::null_mut();
         let (d, r) = input();
         assert!((full.submit_indirect)(p, p, &d, &r, ptr::null()).is_null());
     }
+}
+
+#[test]
+fn count_word_is_checked_without_reading_either_command_or_count() {
+    let (d, r) = input();
+    let end = checked(&d, &r).unwrap().target_end;
+    for token in [r.arguments, r.indices, d.vertices] {
+        assert_eq!(count_end(&d, end, token, 32), Some(36));
+        assert_eq!(
+            count_end(&d, end, token, u32::MAX as u64 - 7),
+            Some(u32::MAX as u64 - 3)
+        );
+        for bad in [1, 2, u32::MAX as u64 - 3, u64::MAX - 3] {
+            assert_eq!(count_end(&d, end, token, bad), None);
+        }
+    }
+    assert_eq!(count_end(&d, end, ptr::null_mut(), 0), None);
+    assert_eq!(count_end(&d, end, d.target.wrapping_byte_add(1), 0), None);
+    assert_eq!(
+        count_end(&d, end, d.target, d.target_offset - 4),
+        Some(d.target_offset)
+    );
+    assert_eq!(count_end(&d, end, d.target, d.target_offset), None);
+    assert_eq!(count_end(&d, end, d.target, end - 4), None);
+    assert_eq!(count_end(&d, end, d.target, end), Some(end + 4));
 }
 
 #[test]

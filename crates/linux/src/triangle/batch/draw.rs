@@ -43,6 +43,9 @@ pub struct IndirectBatch<'a> {
     pub instance: u32,
     pub max_instances: u32,
     pub max_vertices: u32,
+    /// GPU draw count word and byte offset. For counted commands draw_index
+    /// is the absolute ordinal in the caller's range 0..maxDrawCount.
+    pub count_buffer: Option<(&'a Buffer, u64)>,
 }
 
 impl IndirectBatch<'_> {
@@ -66,6 +69,7 @@ impl IndirectBatch<'_> {
             attribute: self.attribute,
             robust: self.robust,
             first_instance: self.first_instance,
+            counted: self.count_buffer.is_some(),
             draw_index: self.draw_index,
             draw_slots: self.program.draw_slots(),
         })
@@ -100,6 +104,7 @@ impl IndirectBatch<'_> {
             Some(self.command),
             Some(self.vertices),
             self.indices.map(|i| i.0),
+            self.count_buffer.map(|c| c.0),
         ]
         .into_iter()
         .flatten()

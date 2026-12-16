@@ -3,6 +3,8 @@
 use super::*;
 use g31_bifrost::draw_indirect::STATUS_OFFSET;
 
+mod counted;
+
 fn map(h: u32) -> Mapping {
     Mapping {
         file: 1,
@@ -27,6 +29,7 @@ fn private() -> Private {
 }
 fn bindings(width: u32) -> (Inputs, Plan) {
     let m = Inputs {
+        count: None,
         command: View {
             bo: map(1),
             offset: 12,
@@ -44,6 +47,7 @@ fn bindings(width: u32) -> (Inputs, Plan) {
         }),
     };
     let plan = Plan {
+        counted: false,
         width,
         triangles: 3,
         first_lane: 0,

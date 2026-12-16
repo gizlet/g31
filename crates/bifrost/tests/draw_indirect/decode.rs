@@ -11,12 +11,18 @@ struct Op {
     stage: usize,
     fau: [u32; 2],
 }
-pub(super) struct Program(Vec<Op>);
+pub(super) struct Program {
+    ops: Vec<Op>,
+    counted: bool,
+    empty: [u32; 5],
+}
 #[derive(Default)]
 pub(super) struct Trace {
     pub writes: Vec<(u64, u32)>,
     pub indices: Vec<u64>,
     pub vertices: Vec<u64>,
+    pub commands: Vec<u64>,
+    pub count_load: Option<u64>,
     pub redirected: usize,
 }
 impl Trace {
@@ -37,7 +43,9 @@ impl Program {
         assert!(tail.is_empty());
         let job = p.job();
         assert_eq!(word(job, 208), 0);
-        assert_eq!(word(job, 240), 20 << 15 | 1 << 12);
+        let pairs = word(job, 240) >> 15;
+        assert!(matches!(pairs, 20 | 22));
+        assert_eq!(word(job, 240), pairs << 15 | 1 << 12);
         for (idx, quad) in body.iter().enumerate() {
             let [a, b, c, d] = std::array::from_fn(|i| word(quad, 4 * i));
             let fma = (b >> 11) | (c & 3) << 21;
@@ -61,7 +69,7 @@ impl Program {
             let fau = if slot == 0 {
                 [0; 2]
             } else {
-                assert!((128..148).contains(&slot));
+                assert!((128..128 + pairs).contains(&slot));
                 std::array::from_fn(|n| word(job, 320 + (slot as usize - 128) * 8 + n * 4))
             };
             let last = idx + 1 == body.len();
@@ -94,7 +102,11 @@ impl Program {
             });
         }
         assert_eq!(next, 0);
-        Self(ops)
+        Self {
+            ops,
+            counted: pairs == 22,
+            empty: std::array::from_fn(|i| word(job, 512 + 4 * i)),
+        }
     }
 
     pub fn run(
@@ -105,12 +117,28 @@ impl Program {
         cmd: [u32; 5],
         index: impl Fn(u32) -> u32,
     ) -> Trace {
+        assert!(!plan.counted);
+        self.run_counted(plan, a, lane, 0, cmd, index)
+    }
+
+    pub fn run_counted(
+        &self,
+        plan: Plan,
+        a: Addresses,
+        lane: u32,
+        count: u32,
+        cmd: [u32; 5],
+        index: impl Fn(u32) -> u32,
+    ) -> Trace {
+        assert_eq!(self.counted, plan.counted);
+        assert_eq!(self.counted, a.count.is_some());
         let mut r = [None; 64];
         r[60] = Some(lane);
         let mut trace = Trace::default();
-        let mut loads = Vec::new();
         let size = if plan.width == 0 { 16 } else { 20 };
-        for t in &self.0 {
+        let enabled = !self.counted || plan.draw_index < count;
+        let source = if enabled { a.command } else { a.job + 512 };
+        for t in &self.ops {
             let src = |s: u32| match s & 7 {
                 i @ 0..=2 => r[t.ports[i as usize]].expect("uninitialized register"),
                 3 => 0,
@@ -127,10 +155,17 @@ impl Program {
                         let n = if tag == 0x63240 { 2 } else { 4 };
                         assert_eq!(va % n, 0);
                         let in_span = |s: Span| va >= s.va && va + n <= s.va + s.bytes;
-                        r[t.stage] = Some(if va >= a.command && va + n <= a.command + size {
+                        r[t.stage] = Some(if self.counted && trace.count_load.is_none() {
                             assert_eq!(n, 4);
-                            loads.push(va);
-                            cmd[((va - a.command) / 4) as usize]
+                            assert_eq!(Some(va), a.count);
+                            trace.count_load = Some(va);
+                            count
+                        } else if trace.commands.len() < size / 4 {
+                            let i = trace.commands.len();
+                            assert_eq!(n, 4);
+                            assert_eq!(va, source + 4 * i as u64);
+                            trace.commands.push(va);
+                            if enabled { cmd[i] } else { self.empty[i] }
                         } else if let Some(s) = a.indices.filter(|&s| in_span(s)) {
                             assert_eq!(n, u64::from(plan.width));
                             trace.indices.push(va);
@@ -181,10 +216,8 @@ impl Program {
             };
             r[t.dst] = Some(value);
         }
-        assert_eq!(
-            loads,
-            (0..size / 4).map(|i| a.command + 4 * i).collect::<Vec<_>>()
-        );
+        assert_eq!(trace.count_load, a.count);
+        assert_eq!(trace.commands.len(), size / 4);
         trace
     }
 }

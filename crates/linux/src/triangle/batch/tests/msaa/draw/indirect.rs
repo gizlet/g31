@@ -15,6 +15,7 @@ fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity
     // All three bindings are disjoint from the last half of the target.
     // A zero-sized binding can be placed exactly at the end of the BO.
     let request = IndirectBatch {
+        count_buffer: None,
         program: &plain,
         command: &bo,
         command_offset: 4,
@@ -35,6 +36,22 @@ fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity
     };
     let check = |r: IndirectBatch<'_>, keep, mode| r.validate(&d, &bo, 2048..4096, keep, mode);
     check(request, true, SampleMode::Single).unwrap();
+    let with_count = |buffer, offset| IndirectBatch {
+        count_buffer: Some((buffer, offset)),
+        ..request
+    };
+    for offset in [4, 2044] {
+        check(with_count(&bo, offset), true, SampleMode::Single).unwrap();
+    }
+    for bad in [
+        with_count(&bo, 2),
+        with_count(&bo, 2048),
+        with_count(&bo, 4096),
+        with_count(&bo, u64::MAX - 3),
+        with_count(&foreign, 0),
+    ] {
+        assert!(check(bad, true, SampleMode::Single).is_err());
+    }
     check(request, false, SampleMode::Layered4).unwrap();
     assert!(check(request, true, SampleMode::Layered4).is_err());
     check(
@@ -182,6 +199,7 @@ fn indirect_arming_touches_only_live_type_fields_after_the_last_restore() {
                     assert!(vt.handles().contains(&6));
                     assert!(!fs.handles().contains(&6));
                     let helper = Helper {
+                        counted: false,
                         width: 4,
                         triangles: 3,
                         first_lane: 3063,
@@ -197,6 +215,7 @@ fn indirect_arming_touches_only_live_type_fields_after_the_last_restore() {
                         draw_slots: shader.draw_slots(),
                     }
                     .prepare(Addresses {
+                        count: None,
                         job: 0x2000_0000,
                         code: 0x2100_0000,
                         command: 0x2200_0004,

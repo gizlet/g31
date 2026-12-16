@@ -6,6 +6,8 @@ use g31_bifrost::{
 };
 #[path = "draw_indirect/bounds.rs"]
 mod bounds;
+#[path = "draw_indirect/count.rs"]
+mod count;
 #[path = "draw_indirect/decode.rs"]
 mod decode;
 #[path = "draw_indirect/geometry.rs"]
@@ -50,6 +52,7 @@ fn setup(width: u32, mask: u32) -> (Plan, Addresses) {
             attribute: 0,
             robust: true,
             first_instance: true,
+            counted: false,
             draw_index: 0xbeda_0005,
             draw_slots,
         },
@@ -57,6 +60,7 @@ fn setup(width: u32, mask: u32) -> (Plan, Addresses) {
             job: 0x0200_0000,
             code: 0x0300_0000,
             command: 0x0400_0004,
+            count: None,
             indices: (width != 0).then_some(Span {
                 va: 0x0500_0000,
                 bytes: 65535,
@@ -241,6 +245,69 @@ fn sweep(rounds: u32) {
                 for lane in (0..p.triangles).rev() {
                     let trace = program.run(p, a, lane, cmd, idx);
                     check(p, a, lane, cmd, idx, &trace);
+                }
+            }
+        }
+    }
+}
+
+// Replay the exact seven-lane producer values used by the shared
+// secondary in the Vulkan JM-15 workload, including both physical slices.
+// Each enabled draw consumes the same three positions via a different
+// address calculation and presents a different VS system-value pair.
+#[test]
+fn shared_secondary_reuses_positions_but_preserves_distinct_draw_values() {
+    for width in [0, 2] {
+        let (mut p, mut a) = setup(width, 7);
+        p.max_vertices = 3072;
+        p.stride = 12;
+        p.attribute = 4;
+        p.robust = false;
+        p.draw_index = 0;
+        a.command = 0x0400_0000 + 512;
+        a.indices = (width == 2).then_some(Span {
+            va: 0x0500_0000 + 268,
+            bytes: 80,
+        });
+        a.vertices = Span {
+            va: 0x0800_0000 + 264,
+            bytes: 160,
+        };
+        for instance in 0..4 {
+            p.instance = instance;
+            for (skip, n) in [(0, 1022), (3066, 2)] {
+                p.restore = if instance == 0 && skip == 0 { 0 } else { 2 };
+                p.first_lane = skip;
+                p.triangles = n;
+                let prepared = p.prepare(a).unwrap();
+                let program = Program::decode(&prepared);
+                let mut arena = vec![0; SCRATCH_BYTES as usize];
+                for cmd in [[4, 3, 2, 1, 0], [0; 5], [4, 3, 2, 1, 0]] {
+                    prepared.initialize(&mut arena).unwrap();
+                    for gid in 0..n {
+                        let index = |i: u32| if (2..=5).contains(&i) { i - 1 } else { 65535 };
+                        let trace = program.run(p, a, gid, cmd, index);
+                        let value = check(p, a, gid, cmd, index, &trace);
+                        let active = cmd[0] != 0 && instance < 3 && skip == 0 && gid == 0;
+                        assert_eq!(value, u32::from(!active));
+                        if active {
+                            assert_eq!(
+                                trace.vertices,
+                                [28, 32, 40, 44, 52, 56].map(|x| a.vertices.va + x)
+                            );
+                            let base = a.geometry
+                                + u64::from(p.restore) * GEOMETRY_BYTES as u64
+                                + VS_PUSH as u64;
+                            assert_eq!(
+                                [trace.get(base + 24), trace.get(base + 28)],
+                                if width == 0 { [2, 1] } else { [1, 0] }
+                            );
+                        }
+                        write(&mut arena, STATUS_OFFSET as usize + 4 * gid as usize, value);
+                    }
+                    let mut job = *prepared.job();
+                    job[0] = 1;
+                    prepared.completed(&job, &arena).unwrap();
                 }
             }
         }

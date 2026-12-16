@@ -34,6 +34,7 @@ impl View {
 #[derive(Clone, Copy)]
 pub(super) struct Inputs {
     command: View,
+    count: Option<View>,
     vertices: View,
     indices: Option<View>,
 }
@@ -58,6 +59,11 @@ impl Inputs {
                 offset: r.command_offset,
                 bytes: if r.indices.is_some() { 20 } else { 16 },
             },
+            count: r.count_buffer.map(|(b, offset)| View {
+                bo: b.mapping(),
+                offset,
+                bytes: 4,
+            }),
             vertices: View {
                 bo: r.vertices.mapping(),
                 offset: r.vertex_offset,
@@ -71,9 +77,14 @@ impl Inputs {
         }
     }
     fn views(self) -> impl Iterator<Item = View> {
-        [Some(self.command), Some(self.vertices), self.indices]
-            .into_iter()
-            .flatten()
+        [
+            Some(self.command),
+            self.count,
+            Some(self.vertices),
+            self.indices,
+        ]
+        .into_iter()
+        .flatten()
     }
     pub(super) fn validate(
         self,
@@ -84,6 +95,9 @@ impl Inputs {
         if output.start >= output.end
             || output.end > dst.size
             || !self.command.offset.is_multiple_of(4)
+            || self
+                .count
+                .is_some_and(|c| c.bytes != 4 || !c.offset.is_multiple_of(4))
             || self.vertices.bytes != 0
                 && self
                     .vertices
@@ -133,6 +147,9 @@ impl Inputs {
             || p.geometry.size < u64::from(plan.restore + plan.triangles) * GEOMETRY_BYTES as u64
             || self.command.bytes != if plan.width == 0 { 16 } else { 20 }
             || self
+                .count
+                .is_some_and(|c| c.bytes != 4 || !c.offset.is_multiple_of(4))
+            || self
                 .indices
                 .is_some_and(|i| !i.offset.is_multiple_of(u64::from(plan.width.max(1))))
         {
@@ -146,6 +163,7 @@ impl Inputs {
             geometry: p.geometry.gpu_va,
             scratch: p.scratch.gpu_va,
             command: self.command.span()?.va,
+            count: self.count.map(View::span).transpose()?.map(|s| s.va),
             vertices: self.vertices.span()?,
             indices: self.indices.map(View::span).transpose()?,
         })
@@ -191,6 +209,16 @@ impl Inputs {
         };
         link(320, p.scratch, image.stream())?;
         link(328, self.command.bo, self.command.span()?)?;
+        if let Some(count) = self.count {
+            link(480, count.bo, count.span()?)?;
+            link(
+                488,
+                p.job,
+                image
+                    .empty_command()
+                    .ok_or(invalid("missing private draw command"))?,
+            )?;
+        }
         if let (Some(idx), Some(span)) = (self.indices, image.indices()) {
             link(336, idx.bo, span)?;
         } else {

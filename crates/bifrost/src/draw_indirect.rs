@@ -18,6 +18,9 @@ pub const MAX_VERTICES: u32 = 3072;
 pub const MAX_INSTANCES: u32 = 4;
 const GUARD: u8 = 0xa5;
 const FIRST_DRAW_SLOT: usize = 6;
+// The last 64 bytes of the private job are beyond all 22 FAU pairs.
+// A masked command reads zeros there. Completion checks the entire job.
+const EMPTY_COMMAND: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
@@ -37,6 +40,9 @@ pub struct Plan {
     pub robust: bool,
     /// Whether drawIndirectFirstInstance was enabled.
     pub first_instance: bool,
+    /// For counted draws the caller emits only ordinals 0..maxDrawCount.
+    /// The GPU applies the additional unsigned draw_index < count predicate.
+    pub counted: bool,
     pub draw_index: u32,
     /// Compiler-provided VS push slots for BaseVertex, BaseInstance and DrawIndex.
     pub draw_slots: [Option<u8>; 3],
@@ -47,6 +53,8 @@ pub struct Addresses {
     pub job: u64,
     pub code: u64,
     pub command: u64,
+    /// Aligned address of the GPU-visible u32 count, for counted draws only.
+    pub count: Option<u64>,
     pub indices: Option<Span>,
     pub vertices: Span,
     pub scratch: u64,
@@ -100,6 +108,9 @@ impl Plan {
     pub fn prepare(self, a: Addresses) -> Result<Prepared, Error> {
         self.validate()?;
         let code = program::get(self);
+        if self.counted != a.count.is_some() {
+            return Err(Error::InvalidAddress);
+        }
         let command_bytes = if self.width == 0 { 16 } else { 20 };
         let input = match (self.width, a.indices) {
             (0, None) => Span { va: 0, bytes: 0 },
@@ -140,6 +151,13 @@ impl Plan {
             ),
             (input, u64::from(self.width.max(1))),
             (a.vertices, 1),
+            (
+                Span {
+                    va: a.count.unwrap_or(0),
+                    bytes: if self.counted { 4 } else { 0 },
+                },
+                4,
+            ),
         ] {
             if span.bytes == 0 {
                 continue;
@@ -212,6 +230,10 @@ impl Plan {
             self.stride,
             u32::from(!self.robust),
             (VS_PUSH + 4 * FIRST_DRAW_SLOT - 16) as u32,
+            if self.counted { self.draw_index } else { 0 },
+            a.count.unwrap_or(0) as u32,
+            0,
+            (a.job + EMPTY_COMMAND) as u32,
             0,
         ];
         let mut job = Dispatch1D::new(self.triangles, 1)?.encode(
@@ -219,7 +241,7 @@ impl Plan {
             a.code,
             code.len() as u64,
             stream,
-            &params,
+            if self.counted { &params } else { &params[..38] },
         )?;
         word(&mut job, 208, 0); // Full v7 register file, r0..r29 plus r60.
         Ok(Prepared {
@@ -239,6 +261,12 @@ impl Prepared {
     }
     pub fn code(&self) -> &[u8] {
         self.code
+    }
+    pub fn empty_command(&self) -> Option<Span> {
+        self.plan.counted.then_some(Span {
+            va: self.addresses.job + EMPTY_COMMAND,
+            bytes: if self.plan.width == 0 { 16 } else { 20 },
+        })
     }
     pub fn indices(&self) -> Option<Span> {
         self.indices

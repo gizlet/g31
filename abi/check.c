@@ -9,6 +9,14 @@ _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
 _Static_assert(sizeof(struct g31_graphics)==80,"graphics callbacks");
 _Static_assert(sizeof(struct g31_graphics_parameters)==96,"draw callback table");
+_Static_assert(G31_GRAPHICS_COUNT==(UINT64_C(1)<<39),"count graphics feature");
+_Static_assert(sizeof(struct g31_graphics_count)==120,"count graphics table");
+_Static_assert(offsetof(struct g31_graphics_count,base)==0,"indirect graphics prefix");
+_Static_assert(offsetof(struct g31_graphics_count,submit_count)==112,"count graphics tail");
+_Static_assert(sizeof(struct g31_count_draw)==112,"count draw");
+_Static_assert(offsetof(struct g31_count_draw,base)==0,"indirect draw prefix");
+_Static_assert(offsetof(struct g31_count_draw,count_buffer)==96,"count buffer");
+_Static_assert(offsetof(struct g31_count_draw,count_offset)==104,"count offset");
 _Static_assert(G31_GRAPHICS_INDIRECT==(UINT64_C(1)<<38),"graphics indirect feature");
 _Static_assert(sizeof(struct g31_graphics_indirect)==112,"indirect graphics table");
 _Static_assert(offsetof(struct g31_graphics_indirect,base)==0,"graphics indexed prefix");
@@ -961,7 +969,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -989,6 +997,10 @@ int main(void) {
     const struct g31_indirect_draw command={.count=6,.samples=1,.sample_mask=1};
     if (!draw_ops->submit_indirect || draw_ops->submit_indirect(NULL,NULL,NULL,NULL,NULL) ||
         draw_ops->submit_indirect(NULL,NULL,NULL,&command,NULL)) return 26;
+    const struct g31_graphics_count *count_ops=(const void *)graphics;
+    const struct g31_count_draw counted={.base=command,.count_offset=4};
+    if (!count_ops->submit_count || count_ops->submit_count(NULL,NULL,NULL,NULL,NULL) ||
+        count_ops->submit_count(NULL,NULL,NULL,&counted,NULL)) return 27;
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();

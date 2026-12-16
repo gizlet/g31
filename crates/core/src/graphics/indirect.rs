@@ -4,7 +4,8 @@ use super::{
     Buffer, ColorAttachment, Device, GraphicsDraw, GraphicsTarget, Handle, Program, end, null_mut,
 };
 use g31_abi::{
-    GraphicsSampling, INDIRECT_DRAWS, INDIRECT_INSTANCES, INDIRECT_VERTICES, IndirectDraw,
+    CountDraw, GraphicsSampling, INDIRECT_DRAWS, INDIRECT_INSTANCES, INDIRECT_VERTICES,
+    IndirectDraw,
 };
 use g31_linux::IndirectBatch;
 
@@ -102,6 +103,51 @@ pub(super) unsafe extern "C" fn submit(
     request: *const IndirectDraw,
     source: *const GraphicsSampling,
 ) -> Handle {
+    unsafe { dispatch(device, pipeline, draw, request, source, None) }
+}
+
+pub(super) unsafe extern "C" fn submit_count(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    request: *const CountDraw,
+    source: *const GraphicsSampling,
+) -> Handle {
+    if request.is_null() || !request.is_aligned() {
+        return null_mut();
+    }
+    // SAFETY: the caller lends a complete count descriptor for this call.
+    let r = unsafe { request.read() };
+    unsafe {
+        dispatch(
+            device,
+            pipeline,
+            draw,
+            &r.base,
+            source,
+            Some((r.count_buffer, r.count_offset)),
+        )
+    }
+}
+
+fn count_end(draw: &GraphicsDraw, target_end: u64, token: Handle, at: u64) -> Option<u64> {
+    let end = at.checked_add(4)?;
+    (!token.is_null()
+        && token.cast::<Buffer>().is_aligned()
+        && at.is_multiple_of(4)
+        && end <= u64::from(u32::MAX)
+        && (token != draw.target || end <= draw.target_offset || at >= target_end))
+        .then_some(end)
+}
+
+unsafe fn dispatch(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    request: *const IndirectDraw,
+    source: *const GraphicsSampling,
+    count: Option<(Handle, u64)>,
+) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
         || pipeline.is_null()
@@ -149,7 +195,22 @@ pub(super) unsafe extern "C" fn submit(
     } else {
         None
     };
+    let count_buffer = if let Some((token, at)) = count {
+        let Some(end) = count_end(&draw, c.target_end, token, at) else {
+            return null_mut();
+        };
+        // SAFETY: count_end validates the token's alignment. As with the
+        // argument BO, only device identity and allocation size are read.
+        let bo = unsafe { &*token.cast::<Buffer>() };
+        if !fits(bo, end) {
+            return null_mut();
+        }
+        Some((bo, at))
+    } else {
+        None
+    };
     let batch = IndirectBatch {
+        count_buffer,
         program,
         command,
         command_offset: r.argument_offset,

@@ -19,6 +19,7 @@ struct Draw {
     scratch: Buffer,
     target: Buffer,
     source: Buffer,
+    count: Buffer,
     audits: Arc<AtomicUsize>,
     resumed: Arc<Mutex<Vec<Pending>>>,
 }
@@ -28,6 +29,7 @@ fn prepare(fault: Fault) -> Draw {
     let source = Buffer::retirement_fixture_at(&d, 1);
     let scratch = Buffer::retirement_fixture_at(&d, 2);
     let target = Buffer::retirement_fixture_at(&d, 3);
+    let count = Buffer::retirement_fixture_at(&d, 4);
     let writer = RenderWrite::reserve(&target).unwrap();
     let intermediate = RenderWrite::intermediate(&scratch, writer.clone()).unwrap();
     let prior = test_fence(&d, Status::Active);
@@ -74,7 +76,7 @@ fn prepare(fault: Fault) -> Draw {
         )
     });
     helper.leases = ImageUse::PrepareDraw(
-        SampleReads::acquire(&[&source]).unwrap(),
+        SampleReads::acquire(&[&source, &count]).unwrap(),
         intermediate.clone(),
         resume,
     )
@@ -101,6 +103,7 @@ fn prepare(fault: Fault) -> Draw {
         scratch,
         target,
         source,
+        count,
         audits,
         resumed,
     }
@@ -130,6 +133,7 @@ fn indirect_prior_and_audit_must_complete_before_either_consumer_runs() {
         assert!(draw.target.image_read().is_err());
         assert!(draw.scratch.image_read().is_err());
         assert!(draw.source.begin_image_write(None).is_err());
+        assert!(draw.count.begin_image_write(None).is_err());
         assert_eq!(draw.audits.load(Ordering::Acquire), 0);
         draw.prior.finish(Status::Success);
         assert!(
@@ -138,6 +142,7 @@ fn indirect_prior_and_audit_must_complete_before_either_consumer_runs() {
         );
         assert_eq!(draw.audits.load(Ordering::Acquire), 1);
         draw.source.begin_image_write(None).unwrap().complete();
+        draw.count.begin_image_write(None).unwrap().complete();
         assert_eq!(draw.result.status(), Status::Active);
         let mut queue = draw.resumed.lock().unwrap();
         let [vt, fs] = queue.as_mut_slice() else {
@@ -218,12 +223,14 @@ fn indirect_negative_unknown_lost_or_missing_audit_never_launches_raster() {
             assert_eq!(draw.result.status(), Status::Unknown);
             assert!(draw.scratch.image_read().is_err());
             assert!(draw.target.image_read().is_err());
+            assert!(draw.count.begin_image_write(None).is_err());
         }
         assert!(draw.helper.advance_with(export, |_| Ok(helper), ready));
         assert!(draw.resumed.lock().unwrap().is_empty());
         assert_eq!(draw.result.status(), expected);
         assert_eq!(draw.audits.load(Ordering::Acquire), usize::from(audit));
         assert!(draw.scratch.image_failed());
+        draw.count.begin_image_write(None).unwrap().complete();
         assert!(draw.target.image_read().is_ok());
         assert_eq!(
             draw.d.is_lost(),

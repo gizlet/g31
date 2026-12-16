@@ -1,15 +1,16 @@
-//! Fixed integer v7 programs. Only the element width and live VS
-//! parameter mask affect instructions. No addresses enter this cache.
+//! Fixed integer v7 programs. Only count mode, element width and live
+//! VS parameter mask affect instructions. No addresses enter this cache.
 use super::Plan;
 use crate::isa::{self, ADD_NOP, Alu, FMA_NOP, PREFETCH_PADDING, clause, full_ports};
 use std::sync::OnceLock;
 
 pub(super) fn get(plan: Plan) -> &'static [u8] {
-    static PROGRAMS: [OnceLock<Vec<u8>>; 12] = [const { OnceLock::new() }; 12];
+    static PROGRAMS: [OnceLock<Vec<u8>>; 24] = [const { OnceLock::new() }; 24];
     let dynamic = usize::from(plan.draw_slots[0].is_some())
         | (usize::from(plan.draw_slots[1].is_some()) << 1);
     let format = plan.width as usize / 2;
-    PROGRAMS[format * 4 + dynamic].get_or_init(|| program(plan.width, dynamic))
+    let key = format * 4 + dynamic + 12 * usize::from(plan.counted);
+    PROGRAMS[key].get_or_init(|| program(plan.width, dynamic, plan.counted))
 }
 
 // All registers, selectors, message tags and FAU words are fixed below.
@@ -82,13 +83,21 @@ impl Asm {
     }
 }
 
-fn program(width: u32, dynamic: usize) -> Vec<u8> {
+fn program(width: u32, dynamic: usize, counted: bool) -> Vec<u8> {
     let indexed = width != 0;
     let mut a = Asm::default();
     a.alu(0, Alu::GlobalInvocationX);
     // The command address and stride are validated when constructing
     // a physical batch. Dynamic fields are loaded in the helper.
     a.mov(27, 2);
+    if counted {
+        // LOAD count first. Select the private zero command before any
+        // application command LOAD, even when no draw inputs are live.
+        a.mov(8, 40);
+        a.load(9, 8, 20);
+        a.mov(8, 39);
+        a.sel(27, 9, 8, 27, 42, false);
+    }
     let loads: &[u8] = if indexed {
         &[1, 2, 3, 4, 5]
     } else {

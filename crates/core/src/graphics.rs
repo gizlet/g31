@@ -33,12 +33,16 @@ const INDEXED: g31_abi::GraphicsIndexed = g31_abi::GraphicsIndexed {
     },
     gather: indexed::gather,
 };
-static INDIRECT: g31_abi::GraphicsIndirect = g31_abi::GraphicsIndirect {
+const INDIRECT: g31_abi::GraphicsIndirect = g31_abi::GraphicsIndirect {
     base: INDEXED,
     submit_indirect: indirect::submit,
 };
+static COUNT: g31_abi::GraphicsCount = g31_abi::GraphicsCount {
+    base: INDIRECT,
+    submit_count: indirect::submit_count,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&INDIRECT).cast()
+    std::ptr::from_ref(&COUNT).cast()
 }
 
 unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {
