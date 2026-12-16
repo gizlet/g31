@@ -16,6 +16,21 @@ pub(super) struct Projection {
     fields: Vec<Field>,
 }
 impl Projection {
+    /// Translate a packed GL byte to its physical geometry stream and
+    /// return the number of adjacent bytes that belong to the same field.
+    pub(super) fn segment(&self, byte: usize) -> Option<(usize, usize)> {
+        let at = byte % self.stride;
+        let field = self
+            .fields
+            .iter()
+            .find(|f| at >= f.offset && at - f.offset < f.src.len())?;
+        let skip = at - field.offset;
+        let start = (byte / self.stride)
+            .checked_mul(STRIDE)?
+            .checked_add(field.src.start + skip)?;
+        Some((start, field.src.len() - skip))
+    }
+
     fn new(layout: &FeedbackProgram, slot: usize, varying: &str) -> Result<Self> {
         let stride = layout.strides()[slot] as usize;
         let mut fields = Vec::new();
@@ -439,6 +454,22 @@ mod tests {
                 }
                 expected.extend([0xa5; 8]);
                 assert_eq!(bytes, expected);
+                // Mixed indirect parameters can straddle field and vertex
+                // boundaries. The GPU slices must match packed GL storage.
+                for start in 0..=expected.len() - 12 {
+                    let mut command = [0xa5; 12];
+                    super::indirect::pieces(
+                        &(start..start + 12),
+                        &(4..4 + 3 * p.stride),
+                        Some(&p),
+                        |src, dst, n| {
+                            command[dst..dst + n].copy_from_slice(&raw[src..src + n]);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(command, expected[start..start + 12]);
+                }
             }
         }
     }

@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-pub(super) use storage::{dispatch, finish, indirect};
+pub(super) use storage::{dispatch, dispatch_indirect, finish, indirect};
 
 const INVALID_ENUM: u32 = 0x500;
 const TRIANGLES: u32 = 4;

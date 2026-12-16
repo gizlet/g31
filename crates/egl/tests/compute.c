@@ -265,6 +265,65 @@ static bool dispatch(GLuint p, enum workload work, GLuint out, GLuint args, bool
     return true;
 }
 
+/* Dispatch the producer and consumer without a host read in between.
+ * At offset 12 all three dimensions come from the GPU. At offset 124
+ * the GPU supplies X and the application supplies the two trailing ones.
+ * Preserve every word left by an earlier, longer dispatch on this BO. */
+static bool generated_commands(GLuint out, GLuint args)
+{
+    enum { LANES = 32, WORDS = 5 * LANES, EXTRA = 17 };
+    const GLuint groups[] = {1, 5, 0, 2};
+    const GLuint guard = 0x65b92e17u;
+    GLuint initial[LANES + 3] = {0};
+    GLuint expected[WORDS + EXTRA];
+    initial[LANES] = initial[LANES + 1] = 1;
+    initial[LANES + 2] = guard;
+    for (size_t i = 0; i < WORDS + EXTRA; ++i)
+        expected[i] = guard;
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, args);
+    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, sizeof(initial), initial, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(expected), expected, GL_DYNAMIC_DRAW);
+    for (size_t step = 0; step < sizeof(groups) / sizeof(groups[0]); ++step) {
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, args, 0, LANES * 4);
+        glUniform1ui(1, 0);
+        glUniform1ui(4, groups[step]);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, out, 0, WORDS * 4);
+        const GLuint factor = 37u + (GLuint)step;
+        const GLuint bias = 0xfffffffeu - (GLuint)step;
+        glUniform1ui(1, factor);
+        glUniform1ui(4, bias);
+        glDispatchComputeIndirect(step == 0 ? 12 : 124);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+        glFinish();
+        CHECK_GL();
+        for (GLuint i = 0; i < groups[step] * LANES; ++i)
+            expected[i] = i * factor + bias;
+        const void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0,
+                                              sizeof(expected), GL_MAP_READ_BIT);
+        TEST(mapped);
+        const bool ok = !memcmp(mapped, expected, sizeof(expected));
+        TEST(glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE);
+        if (!ok)
+            fprintf(stderr, "generated command mismatch at step %zu (groups=%u)\n",
+                    step, groups[step]);
+        TEST(ok);
+    }
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, args);
+    const GLuint *data = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(initial), GL_MAP_READ_BIT);
+    TEST(data);
+    bool ok = true;
+    for (size_t i = 0; i < LANES + 3; ++i)
+        ok &= data[i] == (i < LANES ? 2u : initial[i]);
+    TEST(glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE);
+    TEST(ok);
+    CHECK_GL();
+    puts("  generated indirect groups=1/5/0/2, mixed arguments and preserved suffix verified");
+    return true;
+}
+
 static bool exercise(enum workload work, const char *path, bool reference)
 {
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
@@ -274,7 +333,8 @@ static bool exercise(enum workload work, const char *path, bool reference)
     bool passed = shader && program && buffers[0] && buffers[1] &&
         compile_source(program, shader, path) && reflect(program, &cases[work], reference) &&
         dispatch(program, work, buffers[0], buffers[1], false) &&
-        dispatch(program, work, buffers[0], buffers[1], true);
+        dispatch(program, work, buffers[0], buffers[1], true) &&
+        (work != GAIN || generated_commands(buffers[0], buffers[1]));
     glUseProgram(0);
     glDeleteBuffers(2, buffers);
     glDeleteProgram(program);

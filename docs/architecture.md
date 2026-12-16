@@ -524,9 +524,26 @@ or completing a client wait. The private `G31_GL_COMPUTE` feature guards
 the appended GL completion callback. Older GL table prefixes keep their
 offsets. No change to advertised API versions follows from this feature.
 
+On a render device [indirect submission](../crates/core/src/gl/vertex/storage/indirect.rs)
+passes the command BO to the same [v7 patch program](../crates/bifrost/src/indirect.rs)
+used by Vulkan. A single covering GPU write can supply all three dimensions
+directly. For mixed sources, GPU copies overlay the relevant writes on an
+initial snapshot of the CPU shadow in issue order. These transfers wait for
+their fences. The CPU does not read GPU-written group counts. The consumer
+operates within the bound output range. Its private output starts with
+the previous contents so a smaller or empty grid preserves the suffix.
+The memory cost of that snapshot and the cost of waiting for copies still
+need board measurements.
+
 The [application test](../crates/egl/tests/compute.c) uses public EGL and
 GLES calls to query the linked resources, dispatch three and five groups,
-then check all 824 output words and 198 neighboring guard words. The
+then check all 824 output words and 198 neighboring guard words. A second
+sequence uses a compute shader to produce the next indirect command.
+It changes the dispatch from one group to five, zero and two. The first
+command comes entirely from a GPU write. Subsequent commands straddle the
+GPU-written X count and two CPU-initialized dimensions. The test checks
+the complete output and guards after each dispatch, then checks the
+argument buffer. The
 software run logs Mesa's block size and stage-reference flags separately.
 It accepts 16-byte padded blocks and a missing compute flag for anonymous
 blocks only on the reference driver. The diagnostic G31 path expects a

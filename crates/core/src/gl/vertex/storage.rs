@@ -3,9 +3,11 @@
 //! contexts also retain the fence across deletion, orphaning and rebinding.
 use super::*;
 mod geometry;
+mod indirect;
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
+pub(in crate::gl) use indirect::dispatch_indirect;
 use std::{
     ops::Range,
     sync::{MutexGuard, atomic::AtomicBool},
@@ -476,7 +478,7 @@ extern "C" fn by_region(mask: u32) {
     order(mask, 0x342c)
 }
 
-pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
+fn arguments(c: &Binding, offset: isize) -> Result<(Store, Range<usize>)> {
     if c.client != Client::Es || c.legacy.in_begin() {
         return Err(INVALID_OPERATION);
     }
@@ -493,7 +495,7 @@ pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
         .indirect
         .as_ref()
         .ok_or(INVALID_OPERATION)?;
-    let mut b = lock(store);
+    let b = lock(store);
     if b.mapping.is_some() {
         return Err(INVALID_OPERATION);
     }
@@ -501,12 +503,26 @@ pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
         .checked_add(12)
         .filter(|&n| n <= b.data.len())
         .ok_or(INVALID_OPERATION)?;
-    b.sync_range(offset..end).inspect_err(|&code| {
-        if code == CONTEXT_LOST {
-            c.inputs.storage.failed.store(true, Ordering::Release);
-        }
-    })?;
-    let words = b.data[offset..end].as_chunks::<4>().0;
+    Ok((store.clone(), offset..end))
+}
+
+/// Only the CPU fixture can inspect command words. Even in a shared
+/// context it must not map a GPU-produced argument to emulate a dispatch.
+pub(in crate::gl) fn indirect(c: &Binding, offset: isize) -> Result<[u32; 3]> {
+    if c.frames.device.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let (store, range) = arguments(c, offset)?;
+    let b = lock(&store);
+    if b.mapping.is_some() || prefix(b.writes.iter().map(|w| &w.target), range.clone()) != 0 {
+        return Err(INVALID_OPERATION);
+    }
+    let words = b
+        .data
+        .get(range)
+        .ok_or(INVALID_OPERATION)?
+        .as_chunks::<4>()
+        .0;
     Ok(std::array::from_fn(|i| u32::from_le_bytes(words[i])))
 }
 

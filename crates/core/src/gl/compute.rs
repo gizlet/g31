@@ -151,8 +151,21 @@ extern "C" fn indirect(offset: isize) {
     current(|c| {
         check(c)?;
         let program = c.compute_program()?;
-        let groups = vertex::indirect(c, offset)?;
-        program.dispatch(c, groups)
+        if c.frames.device.is_none() {
+            // A headless context can validate CPU-only calls but never
+            // executes a nonempty dispatch. Do not route a GPU BO here.
+            let groups = vertex::indirect(c, offset)?;
+            return program.dispatch(c, groups);
+        }
+        let words = *lock(&program.words);
+        vertex::dispatch_indirect(
+            c,
+            program.slot,
+            &program.kernel,
+            &words[..usize::from(program.kernel.stats().input_words)],
+            program.local,
+            offset,
+        )
     })
 }
 extern "C" fn set_uint(location: i32, value: u32) {
