@@ -282,8 +282,8 @@ pub(super) fn state_for(
     let (mut state, expansion) = packet.raster.polygon_pass(base, side, size, depth);
     state.primitive_id = (v % packet.per_instance) as u32;
     state.instance_id = (v / packet.per_instance) as u32;
-    // One job covers exactly one triangle. Capture the provoking input
-    // after strip/fan rotation and leave index arithmetic to the shader.
+    // Capture the provoking input after strip/fan rotation. Flat integer
+    // inputs retain a separate job per triangle and use shader indexing.
     state.flat_integer = match (
         &packet.flat_integer,
         packet.state.program.flat_integer_attribute(),

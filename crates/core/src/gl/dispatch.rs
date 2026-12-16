@@ -136,6 +136,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
+    binding.packed_triangles =
+        std::env::var_os("G31_GL_PACKED").as_deref() != Some(std::ffi::OsStr::new("0"));
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {

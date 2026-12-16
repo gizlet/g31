@@ -1232,6 +1232,41 @@ impl Inputs {
             || !self.clears.is_empty()
     }
 
+    // Preserve API draw boundaries. Two commands that look identical
+    // can still name different generations of uniforms or texture data.
+    // Only one ordinary triangle pass can use the list encoder.
+    fn triangle_runs<'a>(&self, ops: usize, sizes: &'a mut [usize]) -> Option<&'a [usize]> {
+        use g31_linux::{MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+        if self.clear.is_none()
+            || self.pending.is_empty()
+            || !self.clears.is_empty()
+            || !self.barriers.is_empty()
+            || self.gpu_draw.is_some()
+            || ops > MAX_PACKED_PASS_TRIANGLES
+        {
+            return None;
+        }
+        let sizes = sizes.get_mut(..self.pending.len())?;
+        let mut total = 0usize;
+        for (slot, packet) in sizes.iter_mut().zip(&self.pending) {
+            let n = packet.vertices.len();
+            if !(2..=MAX_PACKED_TRIANGLES).contains(&n)
+                || packet.per_instance != n
+                || packet.occlusion.is_some()
+                || packet.generated.is_some()
+                || packet.flat_integer.is_some()
+                || packet.position_w.is_some()
+                || packet.raster.expands()
+                || packet.raster.passes() != 1
+            {
+                return None;
+            }
+            total = total.checked_add(n)?;
+            *slot = n;
+        }
+        (total == ops).then_some(sizes)
+    }
+
     fn observed(&self) -> bool {
         self.pending.iter().any(|p| p.occlusion.is_some())
     }
@@ -1750,7 +1785,24 @@ fn submit_bound(
             &[],
         )
     } else {
-        device.render_pass_streamed(target, u64::from(dst.offset), load, &ops, ds, restore, &[])
+        let offset = u64::from(dst.offset);
+        let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
+        let candidate = if c.packed_triangles
+            && !restore
+            && !dst.bgra()
+            && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes)
+        {
+            device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+        } else {
+            Ok(None)
+        };
+        // Only a preflight decline may replay through the per-triangle
+        // path. A submit error could already have written the attachment.
+        match candidate {
+            Ok(Some(fence)) => Ok(fence),
+            Ok(None) => device.render_pass_streamed(target, offset, load, &ops, ds, restore, &[]),
+            Err(e) => Err(e),
+        }
     };
     drop(ops);
     drop(mrt);

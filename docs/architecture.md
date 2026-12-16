@@ -57,6 +57,27 @@ Implementation and test modules serve different parts of the pipeline.
    hardware descriptors with GL. Normal enumeration exposes no physical devices. The opt-in diagnostic
    device reports API version zero.
 
+## Triangle lists
+
+For a cleared single-sample RGBA8 target, the [GL recorder](../crates/core/src/gl/vertex.rs)
+preserves application draw boundaries. The [pass planner](../crates/linux/src/triangle/batch/packed.rs)
+can submit one vertex and tiler job pair per draw. The supported inputs
+are XY with UV, and XYZ with UV and color. Each list draws in order with
+one program, uniform snapshot, sampler and raster state. The
+[list encoder](../crates/bifrost/src/triangle/list.rs) places the vertex
+input and each writable output in separate aligned ranges. Both hardware
+chains retain the backing buffer through retirement.
+
+The planner accepts 2 to 64 triangles per draw, at most 64 draws and
+2,048 triangles per pass. Above 1,024 triangles it also limits the sum
+of tile coverage bounds from each scissor to the equivalent of 1,024
+full-target triangles. This bounds the estimate, with actual tiler memory
+usage dependent on the geometry. Queries, mixed clears, primitive IDs,
+instancing, generated geometry, unsupported formats and incompatible state
+keep the original path. A failed submission is never replayed.
+Set `G31_GL_PACKED=0` before creating the context to compare with individual
+triangle jobs. The CPU still assembles the original triangle data.
+
 ## GL batch checks
 
 Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`

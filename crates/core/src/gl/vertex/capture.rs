@@ -537,3 +537,53 @@ fn client_data_is_copied_before_return_and_missing_lanes_have_gl_defaults() {
         Ok(())
     });
 }
+
+#[test]
+fn triangle_runs_preserve_draw_boundaries_and_refuse_partial_conversions() {
+    let (_ctx, error) = open([0, 1, 3]);
+    let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
+    let runs = |expected: usize, slots: &mut [usize]| {
+        current(|c| Ok(c.inputs.triangle_runs(expected, slots).map(|r| r.to_vec())))
+    };
+    begin(0xff008800);
+    assert_eq!(runs(0, &mut sizes), None);
+    // SAFETY: the disabled arrays resolve to context-local constants.
+    unsafe {
+        arrays(TRIANGLES, 0, 6);
+        arrays(TRIANGLES, 0, 18);
+        arrays(TRIANGLES, 0, 9);
+    }
+    assert_eq!(error(), 0);
+    assert_eq!(runs(11, &mut sizes), Some(vec![2, 6, 3]));
+    assert_eq!(runs(11, &mut sizes[..2]), None);
+    assert_eq!(runs(10, &mut sizes), None);
+    current(|c| {
+        c.inputs.pending[1].occlusion = Some(query::Occlusion::default());
+        Ok(())
+    });
+    assert_eq!(runs(11, &mut sizes), None);
+    current(|c| {
+        c.inputs.pending[1].occlusion = None;
+        c.inputs.push_barrier()?;
+        Ok(())
+    });
+    assert_eq!(runs(11, &mut sizes), None);
+    begin(0);
+    assert_eq!(error(), 0);
+    // SAFETY: both instances use unmodified default inputs.
+    unsafe {
+        instanced_arrays(TRIANGLES, 0, 6, 2);
+    }
+    assert_eq!(runs(4, &mut sizes), None);
+    begin(0);
+    // SAFETY: no client memory is read for disabled arrays.
+    unsafe {
+        arrays(
+            TRIANGLES,
+            0,
+            (g31_linux::MAX_PACKED_TRIANGLES as i32 + 1) * 3,
+        );
+    }
+    assert_eq!(error(), 0);
+    assert_eq!(runs(g31_linux::MAX_PACKED_TRIANGLES + 1, &mut sizes), None);
+}
