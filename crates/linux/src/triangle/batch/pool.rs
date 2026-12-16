@@ -16,7 +16,7 @@ impl Device {
     /// Select this cache only for the returned view. Clones of the original
     /// device and clients of other render files do not inherit the policy.
     pub fn with_batch_pool(&self, pool: &BatchPool) -> Self {
-        Self(self.0.clone(), self.1.clone(), Some(pool.clone()))
+        Self(self.0.clone(), self.1.clone(), Some(pool.clone()), self.3)
     }
 }
 

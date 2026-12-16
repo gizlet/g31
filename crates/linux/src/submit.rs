@@ -1337,7 +1337,7 @@ pub(crate) mod faults {
                 timestamp_frequency: None,
             },
         });
-        Device(render, None, None)
+        Device(render, None, None, false)
     }
     fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
         let id = next_id().unwrap();

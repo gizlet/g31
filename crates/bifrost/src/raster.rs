@@ -2,6 +2,7 @@
 //! and scissor use window coordinates. Render target format conversion is
 //! deliberately separate from the tile-buffer blend.
 use crate::blend::{Advanced, Arithmetic, BlendLink, Links, LogicOp};
+mod forward;
 mod primitive;
 use crate::{
     Error, MAX_COLORS, double, end,
@@ -11,6 +12,7 @@ use crate::{
     },
     word,
 };
+pub use forward::ForwardPixels;
 // In addition to primitive-level trivial reject, partially crossing
 // triangles require per-fragment near/far discard. Fix both depth ranges.
 pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);

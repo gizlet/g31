@@ -7,7 +7,7 @@ use crate::{
 use g31_bifrost::texture::Format;
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
 
-fn paired_program() -> Program {
+pub(super) fn paired_program() -> Program {
     let vs=compile_uv_vertex("#version 300 es\nprecision highp float;in vec2 position;in vec2 tex;out vec2 uv;void main(){uv=tex;gl_Position=vec4(position,0.0,1.0);}").unwrap();
     let fs=compile_sampled_fragment("#version 300 es\nprecision highp float;in vec2 uv;uniform sampler2D a;uniform sampler2D b;out vec4 color;void main(){color=texture(a,uv)+texture(b,uv);}").unwrap();
     let p = link(&vs, &fs).unwrap();
@@ -25,7 +25,7 @@ fn mapping(id: u32, size: u64) -> Mapping {
         ..map()[0]
     }
 }
-fn trilinear(id: u32) -> TextureInfo {
+pub(super) fn trilinear(id: u32) -> TextureInfo {
     let size = [1024; 2];
     let bytes = crate::texture_bytes(size, 11, Format::Rgba8).unwrap();
     TextureInfo {

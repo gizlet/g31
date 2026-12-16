@@ -317,3 +317,53 @@ fn tile_budget_rounds_outward_and_counts_only_clipped_tiles() {
     assert!(collect(&small, &[2; 65]).unwrap().is_none());
 }
 mod mesh;
+
+#[test]
+fn packed_forward_replacements_pin_both_textures_and_protect_the_blended_tail() {
+    let vs=compile_uv_vertex("#version 300 es\nin vec2 pos;in vec2 uv;out vec2 v;void main(){v=uv;gl_Position=vec4(pos,0.0,1.0);}").unwrap();
+    let fs=compile_sampled_fragment("#version 300 es\nprecision highp float;in vec2 v;uniform sampler2D a;uniform sampler2D b;out vec4 color;void main(){color=texture(a,v)+texture(b,v);}").unwrap();
+    let program = link(&vs, &fs).unwrap();
+    let mut src = image(6);
+    src.second = Some(std::sync::Arc::new(image(7)));
+    let mut ops = group(&program, &src, &[], 2);
+    for op in &mut ops {
+        let RenderOp::Draw(r) = op else {
+            unreachable!()
+        };
+        r.state.blend = BlendMode::Replace;
+    }
+    ops.extend(group(&program, &src, &[], 2));
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[2, 2], false)
+        .unwrap()
+        .unwrap();
+    let commands: Vec<_> = draws.iter().map(|s| s.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.packed = Some(&lists);
+    for (i, item) in draws.iter().enumerate() {
+        plan.states[i] = item.state;
+        plan.bind_texture(i, item.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    let maps = [
+        mapping(1, 2 * GEOMETRY_BYTES as u64 + lists.data.len() as u64),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 16384),
+    ];
+    let cold = plan.encode(VA, 0x209).unwrap();
+    let pins = check(&plan, &cold, maps).unwrap();
+    assert_eq!(pins, [vec![1, 3, 4, 6, 7], vec![1, 2, 3, 4, 5, 6, 7]]);
+    plan.forward = forward::Policy::new(true);
+    let mut active = plan.encode(VA, 0x209).unwrap();
+    assert_eq!(pins, check(&plan, &active, maps).unwrap());
+    assert_eq!(cold.fragment, active.fragment);
+    assert_eq!(cold.draws[1], active.draws[1]);
+    assert_eq!(ptr(&active.draws[0], 528) as u32, 0x182200);
+    assert_eq!(ptr(&active.draws[1], 528) as u32, 0x2200);
+    for (i, byte) in [(0, 530), (1, 530), (0, 352), (1, 360), (0, 244)] {
+        active.draws[i][byte] ^= 8;
+        assert!(check(&plan, &active, maps).is_err());
+        active.draws[i][byte] ^= 8;
+    }
+}

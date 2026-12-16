@@ -484,6 +484,9 @@ impl Device {
                 &wait[..]
             }
         };
+        let mut forward = super::batch::forward::Policy::new(
+            self.3 && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
+        );
         for (op, color) in ops.iter().zip(&colors) {
             match op {
                 RenderOp::Draw(d) => {
@@ -491,14 +494,17 @@ impl Device {
                     record.draw.triangle.clear = initial;
                     draws.push(record);
                 }
-                RenderOp::Clear(c) => draws.extend(quad(
-                    dst,
-                    initial,
-                    clear_shader()?,
-                    color,
-                    None,
-                    c.state(depth.is_some())?,
-                )),
+                RenderOp::Clear(c) => {
+                    forward.clear_pair(draws.len())?;
+                    draws.extend(quad(
+                        dst,
+                        initial,
+                        clear_shader()?,
+                        color,
+                        None,
+                        c.state(depth.is_some())?,
+                    ));
+                }
             }
         }
         if draws.is_empty() {
@@ -526,6 +532,7 @@ impl Device {
             external,
             mode,
             None,
+            forward,
         )
         .map(|batch| batch.finish)
     }

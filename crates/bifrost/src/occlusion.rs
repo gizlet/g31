@@ -88,7 +88,7 @@ fn check_target(b: &Record, gpu: u64, len: u64) -> Result<(), Error> {
     // restores are separated from application draws by the caller.
     let properties = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
     let late_coverage = properties & (1 << 16) != 0 || b[550] & 2 != 0;
-    if properties & ((3 << 8) | (1 << 28)) != 2 << 8
+    if properties & ((3 << 8) | (3 << 19) | (1 << 28)) != 2 << 8
         || late_coverage && (properties & (0x3f << 19)) != (0xf << 21)
     {
         return Err(Error::InvalidJob);

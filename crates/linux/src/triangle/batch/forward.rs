@@ -1,0 +1,70 @@
+//! Allow the hardware to resolve opaque overdraw within a single tile.
+//! Draw order, BO residency and the number of draw records are unchanged.
+use super::*;
+use g31_bifrost::raster::ForwardPixels;
+
+impl Device {
+    /// Enable forward pixel kill on this device view's eligible GL passes.
+    /// No state is changed on the render file or any sibling device view.
+    pub fn with_forward_pixel_kill(&self) -> Self {
+        Self(self.0.clone(), self.1.clone(), self.2.clone(), true)
+    }
+}
+
+/// Explicit clear provenance survives expansion to two consecutive triangles.
+/// A regular draw with an Always depth test is not a clear.
+#[derive(Default)]
+pub(in crate::triangle) struct Policy {
+    enabled: bool,
+    clears: [u64; input::MAX_BATCH_DRAWS.div_ceil(64)],
+}
+impl Policy {
+    pub(in crate::triangle) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Default::default()
+        }
+    }
+    pub(in crate::triangle) fn clear_pair(&mut self, first: usize) -> io::Result<()> {
+        if first > input::MAX_BATCH_DRAWS - 2 {
+            return Err(invalid("invalid clear pair index"));
+        }
+        for i in [first, first + 1] {
+            self.clears[i / 64] |= 1 << (i % 64);
+        }
+        Ok(())
+    }
+}
+impl Plan<'_> {
+    pub(super) fn forward_pixels(&self, i: usize) -> ForwardPixels {
+        if !self.forward.enabled
+            || self.mode != SampleMode::Single
+            || self.order != StoreOrder::Rgba
+            || self.mrt.is_some()
+            || self.stream.is_some()
+            || self.suballocated
+            || self.queries.buffers().len() != 0
+        {
+            return ForwardPixels::Disabled;
+        }
+        // Raster programs have a closed FS instruction set. The only
+        // special writes in that set are discard, depth/stencil restore
+        // and programmable blends, each excluded here or in for_state.
+        let p = self.draws[i].program;
+        if p.may_discard()
+            || p.restores_depth()
+            || p.output_mask() != 1
+            || p.dual_source()
+            || p.broadcast_color()
+            || p.writes_point_size()
+            || p.reads_point_coord()
+            || p.polygon_input()
+            || p.buffer_sampler()
+            || p.feedback().is_some()
+        {
+            return ForwardPixels::Disabled;
+        }
+        let clear = self.forward.clears[i / 64] & (1 << (i % 64)) != 0;
+        ForwardPixels::for_state(&self.states[i], clear)
+    }
+}

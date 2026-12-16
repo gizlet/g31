@@ -1,0 +1,127 @@
+//! v7 RENDERER_PROPERTIES bits 19 and 20 describe two independent
+//! permissions. Neither changes the depth source or Z/S update timing.
+use super::*;
+use crate::occlusion::{DRAW, MASK, POINTER};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardPixels {
+    Disabled,
+    /// Pure replace. Both incoming and outgoing pixels can be elided
+    /// by the hardware when occlusion has actually been established.
+    Replace,
+    /// A full color clear can overwrite earlier pure pixels. Its own
+    /// fixed-function depth/stencil writes must always take place.
+    Clear,
+}
+impl ForwardPixels {
+    /// The caller must separately establish the shader's purity, exact
+    /// target routing, absence of queries and provenance of clear records.
+    pub fn for_state(s: &RasterState, clear: bool) -> Self {
+        if s.primitive != Primitive::Triangles
+            || s.color_mask != 15
+            || s.blend != BlendMode::Replace
+            || s.sample_mask != u16::MAX
+            || s.alpha_to_one
+            || s.alpha_to_coverage
+            || s.programmable_point_size
+            || s.depth_bias.is_some()
+        {
+            return Self::Disabled;
+        }
+        if !clear {
+            return if s.depth.is_none() && s.stencil.is_none() {
+                Self::Replace
+            } else {
+                Self::Disabled
+            };
+        }
+        if s.scissor.is_some()
+            || s.viewport.is_some()
+            || s.cull_front
+            || s.cull_back
+            || s.depth.is_some_and(|z| {
+                z.compare != Compare::Always || !z.write || s.depth_range[0] != s.depth_range[1]
+            })
+            || s.stencil.is_some_and(|t| {
+                t.compare != Compare::Always
+                    || t.compare_mask != 255
+                    || t.write_mask != 255
+                    || t.pass != StencilOp::Replace
+                    || t.fail != StencilOp::Keep
+                    || t.depth_fail != StencilOp::Keep
+            })
+        {
+            return Self::Disabled;
+        }
+        Self::Clear
+    }
+    fn bits(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Replace => 3 << 19,
+            Self::Clear => 1 << 19,
+        }
+    }
+    // Verify every field used to authorize this optimization, including
+    // fixed Z/S state, disabled counters, coverage and destination reads.
+    fn check(self, s: &RasterState, b: &[u8; GEOMETRY_BYTES]) -> Result<(), Error> {
+        let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let replace = ColorState::default().descriptor(0, false)?;
+        let depth = CLIP_DEPTH
+            | 0xffff
+            | ((Compare::Always as u32) << 24)
+            | (u32::from(s.depth.is_some()) << 27);
+        let mask = if s.stencil.is_some() { 0x1ffff } else { 0 };
+        let stencil = s.stencil.map_or(0, StencilTest::descriptor);
+        if self != Self::for_state(s, self == Self::Clear)
+            || sample_pattern(b) != 0
+            || get(DRAW) & MASK != 0
+            || b[POINTER..POINTER + 8] != [0; 8]
+            || get(FS + 32) != depth
+            || get(FS + 36) != mask
+            || get(FS + 40) != stencil
+            || get(FS + 44) != stencil
+            || get(FS + 48) & (1 << 13) != 0
+            || replace
+                .iter()
+                .enumerate()
+                .any(|(i, &expected)| get(BLENDS + 4 * i) != expected)
+        {
+            return Err(Error::InvalidJob);
+        }
+        Ok(())
+    }
+    pub fn apply(self, s: &RasterState, b: &mut [u8; GEOMETRY_BYTES]) -> Result<(), Error> {
+        if self == Self::Disabled {
+            return Ok(());
+        }
+        self.check(s, b)?;
+        if b[FS + 16..FS + 20] != FIXED_FRAGMENT.to_le_bytes() {
+            return Err(Error::InvalidJob);
+        }
+        word(b, FS + 16, FIXED_FRAGMENT | self.bits());
+        Ok(())
+    }
+    /// Recompute the complete word from the frozen policy. Generic
+    /// validation continues to require both permissions to be clear.
+    pub fn validate(
+        self,
+        s: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        restore: bool,
+    ) -> Result<(), Error> {
+        if self == Self::Disabled {
+            return s.validate_fragment_properties(b, mode, discard, restore);
+        }
+        if mode != SampleMode::Single
+            || discard
+            || restore
+            || b[FS + 16..FS + 20] != (FIXED_FRAGMENT | self.bits()).to_le_bytes()
+        {
+            return Err(Error::InvalidJob);
+        }
+        self.check(s, b)
+    }
+}

@@ -283,6 +283,7 @@ impl Pass<'_> {
             None,
             self.mode,
             Some(&batch),
+            Default::default(),
         )
         .map(|s| s.finish)
     }

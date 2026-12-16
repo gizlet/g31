@@ -1,0 +1,193 @@
+//! Independent descriptor offsets and bit masks from JM v7.xml.
+use g31_bifrost::{
+    isa,
+    occlusion::Counter,
+    raster::{BlendMode, Compare, DepthTest, ForwardPixels, Primitive, RasterState, StencilOp},
+    triangle::{Addresses, GEOMETRY_BYTES, SampleMode, Stages, StoreOrder, Triangle},
+};
+
+fn record(state: &RasterState, mode: SampleMode, discard: bool) -> [u8; GEOMETRY_BYTES] {
+    let a = Addresses {
+        geometry: 0x0800_0000,
+        fragment: 0x0300_0000,
+        code: 0x0400_0000,
+        heap: 0x0500_0000,
+        target: 0x0600_0000,
+    };
+    let tri = Triangle {
+        points: [[-1., -1.], [1., -1.], [-1., 1.]],
+        size: [32, 32],
+        stride: 128,
+        color: [0; 4],
+        clear: [0; 4],
+    };
+    let code = isa::flat_shaders();
+    let mut jobs = tri
+        .encode_linked_with_samples(
+            a,
+            0x809,
+            Stages {
+                code: &code,
+                fragment_entry: isa::FRAGMENT_ENTRY,
+                vertex_push: &[0; 6],
+                fragment_push: &[0; 4],
+                varying: false,
+            },
+            StoreOrder::Rgba,
+            mode,
+        )
+        .unwrap();
+    if discard {
+        jobs.apply_discard();
+    }
+    state.apply(&mut jobs.geometry, tri.size, true).unwrap();
+    jobs.geometry
+}
+
+#[test]
+fn forward_flags_are_opt_in_and_mutually_exclusive_with_counting() {
+    let s = RasterState::default();
+    let base = record(&s, SampleMode::Single, false);
+    assert_eq!(
+        u32::from_le_bytes(base[528..532].try_into().unwrap()),
+        0x2200
+    );
+    let counter = Counter::new(0x0a00_0000, 1).unwrap();
+    for (kind, bits) in [
+        (ForwardPixels::Replace, 0x180000u32),
+        (ForwardPixels::Clear, 0x080000),
+    ] {
+        let mut data = base;
+        kind.apply(&s, &mut data).unwrap();
+        let mut expected = base;
+        expected[528..532].copy_from_slice(&(0x2200 | bits).to_le_bytes());
+        assert_eq!(data, expected);
+        assert!(counter.apply(&mut data).is_err());
+        assert!(kind.apply(&s, &mut data).is_err());
+        assert!(
+            kind.validate(&s, &data, SampleMode::Single, false, false)
+                .is_ok()
+        );
+        assert!(
+            kind.validate(&s, &data, SampleMode::Single, true, false)
+                .is_err()
+        );
+        assert!(
+            kind.validate(&s, &data, SampleMode::Single, false, true)
+                .is_err()
+        );
+        assert!(
+            s.validate_fragment_properties(&data, SampleMode::Single, false, false)
+                .is_err()
+        );
+        let mut counted = base;
+        counter.apply(&mut counted).unwrap();
+        assert!(kind.apply(&s, &mut counted).is_err());
+        for mode in [SampleMode::Layered4, SampleMode::Resolve4] {
+            assert!(kind.apply(&s, &mut record(&s, mode, false)).is_err());
+            assert!(kind.validate(&s, &data, mode, false, false).is_err());
+        }
+        assert!(
+            kind.apply(&s, &mut record(&s, SampleMode::Single, true))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn only_unconditional_full_channel_replacements_receive_permissions() {
+    use ForwardPixels::{Clear, Disabled, Replace};
+    let base = RasterState::default();
+    let classify = |s: RasterState| {
+        assert_eq!(ForwardPixels::for_state(&s, false), Disabled);
+        assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
+    };
+    for mask in 0..15 {
+        classify(RasterState {
+            color_mask: mask,
+            ..base
+        })
+    }
+    for blend in [
+        BlendMode::SrcAlpha,
+        BlendMode::SrcOver,
+        BlendMode::Premultiplied,
+        BlendMode::Additive,
+        BlendMode::AdditiveAlpha,
+    ] {
+        classify(RasterState { blend, ..base });
+    }
+    for state in [
+        RasterState {
+            alpha_to_coverage: true,
+            ..base
+        },
+        RasterState {
+            alpha_to_one: true,
+            ..base
+        },
+        RasterState {
+            sample_mask: 1,
+            ..base
+        },
+        RasterState {
+            primitive: Primitive::Points,
+            ..base
+        },
+        RasterState {
+            primitive: Primitive::Lines,
+            ..base
+        },
+        RasterState {
+            depth_bias: Some(Default::default()),
+            ..base
+        },
+        RasterState {
+            depth: Some(DepthTest {
+                compare: Compare::Always,
+                write: false,
+            }),
+            ..base
+        },
+        RasterState {
+            depth: Some(DepthTest {
+                compare: Compare::Less,
+                write: true,
+            }),
+            ..base
+        },
+    ] {
+        classify(state);
+    }
+    assert_eq!(ForwardPixels::for_state(&base, false), Replace);
+    let mut state = RasterState {
+        depth_range: [0.25; 2],
+        color_mask: 15,
+        ..RasterState::depth_restore()
+    };
+    assert_eq!(ForwardPixels::for_state(&state, false), Disabled);
+    // Only the explicit clear is permitted to kill, never to be killed.
+    let mut st = state.stencil.unwrap();
+    st.pass = StencilOp::Replace;
+    st.fail = StencilOp::Keep;
+    st.depth_fail = StencilOp::Keep;
+    state.stencil = Some(st);
+    assert_eq!(ForwardPixels::for_state(&state, true), Clear);
+    let mut data = record(&state, SampleMode::Single, false);
+    let before = data;
+    Clear.apply(&state, &mut data).unwrap();
+    assert_eq!(&data[532..], &before[532..]);
+    assert_eq!(
+        u32::from_le_bytes(data[528..532].try_into().unwrap()),
+        0x82200
+    );
+    classify(RasterState {
+        scissor: Some([1, 0, 31, 32]),
+        ..state
+    });
+    st.write_mask = 0xfe;
+    classify(RasterState {
+        stencil: Some(st),
+        ..state
+    });
+}

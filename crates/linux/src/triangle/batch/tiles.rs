@@ -4,6 +4,35 @@ use super::*;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
 impl Device {
+    /// A merged pass cannot be split into tile rows. Charge every primitive
+    /// for the whole target, including the two triangles per intervening
+    /// clear. This is an admission test, never permission to elide draws.
+    pub fn fits_clear_batch<'a>(
+        size: [u32; 2],
+        draws: impl Iterator<Item = (&'a Program, usize)>,
+        clears: usize,
+    ) -> bool {
+        let cost = |p: &Program| p.code().len().saturating_sub(p.fragment_entry()) as u64 / 16;
+        let mut total = 0u64;
+        if clears != 0 {
+            let Ok(shader) = super::super::pass::clear_shader() else {
+                return false;
+            };
+            total = cost(shader).saturating_mul(2).saturating_mul(clears as u64);
+        }
+        for (p, count) in draws {
+            let words = cost(p);
+            if words >= 1024 || count == 0 {
+                return false;
+            }
+            total = total.saturating_add(words.saturating_mul(count as u64));
+        }
+        total != 0
+            && size.into_iter().fold(total, |n, extent| {
+                n.saturating_mul(u64::from(extent.div_ceil(16)))
+            }) <= ROW_BUDGET
+    }
+
     /// Conservatively count full-coverage primitives before choosing a submit
     /// path. A long shader that exceeds one job must never fall back to a
     /// monolithic JS0, even when a pass needs unsupported state.

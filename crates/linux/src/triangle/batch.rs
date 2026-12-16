@@ -4,6 +4,7 @@
 pub(super) mod blends;
 mod draw;
 pub use draw::IndirectBatch;
+pub(super) mod forward;
 mod host;
 pub use host::HostBatch;
 mod indirect;
@@ -37,6 +38,7 @@ pub struct BatchDraw<'a> {
 }
 
 struct Plan<'a> {
+    forward: forward::Policy,
     packed: Option<&'a packed::Lists>,
     queries: super::occlusion::Batch<'a>,
     draws: &'a [BatchDraw<'a>],
@@ -215,6 +217,7 @@ impl<'a> Plan<'a> {
         textures.resize(draws.len(), None);
         states.resize(draws.len(), RasterState::default());
         Ok(Self {
+            forward: Default::default(),
             packed: None,
             queries: Default::default(),
             draws,
@@ -576,6 +579,9 @@ impl<'a> Plan<'a> {
                     lists,
                 )?;
             }
+            self.forward_pixels(i)
+                .apply(&state, &mut instance.geometry)
+                .map_err(io::Error::other)?;
             draws.push(instance.geometry);
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
@@ -681,8 +687,9 @@ impl<'a> Plan<'a> {
             self.states[i]
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
-            self.states[i]
-                .validate_fragment_properties(
+            self.forward_pixels(i)
+                .validate(
+                    &self.states[i],
                     geometry,
                     self.mode,
                     program.may_discard(),
@@ -821,6 +828,7 @@ impl Device {
             None,
             SampleMode::Single,
             None,
+            Default::default(),
         )
     }
 
@@ -839,6 +847,7 @@ impl Device {
         external: Option<External<'_>>,
         mode: SampleMode,
         mrt: Option<&mrt::Batch<'_>>,
+        forward: forward::Policy,
     ) -> io::Result<super::Submitted> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid render pass size"));
@@ -852,6 +861,7 @@ impl Device {
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
         let mut plan = Plan::new(&commands)?;
+        plan.forward = forward;
         plan.queries = super::occlusion::Batch::capture(self, draws)?;
         plan.suballocated = external.as_ref().is_some_and(|s| s.writer.is_some());
         plan.mode = mode;
@@ -1264,6 +1274,7 @@ mod tests {
     use super::*;
     mod blend;
     mod blocks;
+    mod fpk;
     mod msaa;
     mod occlusion;
     mod outputs;
