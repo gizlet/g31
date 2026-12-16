@@ -23,7 +23,17 @@ pub(super) fn model_exports<const N: usize>(
     code: &[u8],
     push: &[u32],
     inputs: [[f32; 4]; N],
+    blend: impl FnMut(usize, [f32; 4]),
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    model_sample(code, push, inputs, blend, |s, t| [s, t, 0.75, 0.5])
+}
+
+pub(super) fn model_sample<const N: usize>(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; N],
     mut blend: impl FnMut(usize, [f32; 4]),
+    mut sample: impl FnMut(f32, f32) -> [f32; 4],
 ) -> ([Option<[f32; 4]>; 8], Option<f32>) {
     let mut coverage = None;
     let mut r = [f32::NAN; 16];
@@ -71,11 +81,28 @@ pub(super) fn model_exports<const N: usize>(
                 assert_eq!(a >> 8 & 255, 0);
                 discarded |= r[r0] < 0.0;
             }
+            op if op & !255 == 0xc8c00 => {
+                assert_eq!((msg, fma, a >> 8 & 0xfffff), (0, 0x701963, 0));
+                assert!(coverage.is_none(), "discard after ATEST");
+                let p = (a >> 28) | (b & 1) << 4;
+                let q = (b >> 1) & 63;
+                match b >> 7 & 15 {
+                    0 => assert_eq!((q, op & 63), (32, 0)),
+                    8 => assert!(p < q && q < 16 && matches!(op & 63, 8 | 1)),
+                    mode => panic!("discard writes a register in mode {mode}"),
+                }
+                let source = |s: u32| r[[p, q][(s & 7) as usize] as usize];
+                let (x, y) = (source(op), source(op >> 3));
+                discarded |= match (op >> 6) & 3 {
+                    0 => x == y,
+                    1 => x != y,
+                    2 => x < y,
+                    _ => x <= y,
+                };
+            }
             0x58008 => {
                 assert_eq!((msg, sr), (3, 0));
-                // Synthetic sample keyed by the observed coordinates to
-                // check post-sample arithmetic and register preservation.
-                let sampled = [r[8], r[9], 0.75, 0.5];
+                let sampled = sample(r[8], r[9]);
                 r[..4].copy_from_slice(&sampled);
             }
             opcode if opcode & !(15 << 6) == 0xc0808 => {
@@ -99,8 +126,8 @@ pub(super) fn model_exports<const N: usize>(
                 let fau = (a >> 8) & 255;
                 assert!((8..=15).contains(&fau));
                 let target = (fau - 8) as usize;
-                blend(target, r[4..8].try_into().unwrap());
                 if !discarded {
+                    blend(target, r[4..8].try_into().unwrap());
                     assert!(output[target].replace(r[..4].try_into().unwrap()).is_none());
                 }
                 // A BLEND call may destroy all low registers. Poison them
@@ -180,7 +207,7 @@ pub(super) fn model_exports<const N: usize>(
         }
         if ((c >> 30) | ((d & 1) << 2)) == 0 {
             assert_eq!(&code[(i + 1) * 16..], &[0; 112]);
-            return (output, coverage);
+            return (output, if discarded { None } else { coverage });
         }
     }
     panic!("missing termination")

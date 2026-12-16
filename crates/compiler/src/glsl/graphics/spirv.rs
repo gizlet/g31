@@ -579,6 +579,8 @@ impl<'a> Module<'a> {
             nodes: self.nodes,
             lines: self.lines,
             main,
+            discards: Vec::new(),
+            staged_discard: false,
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),
             buffer_sampler: None,

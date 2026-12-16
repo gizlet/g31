@@ -3,6 +3,7 @@
 //! produce source-line diagnostics before a job is assembled.
 pub mod blocks;
 mod buffer;
+mod discard;
 mod emit;
 mod integer;
 mod keywords;
@@ -120,6 +121,13 @@ struct Decl<'a> {
     line: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Predicate {
+    cmp: g31_bifrost::isa::DiscardComparison,
+    left: usize,
+    right: usize,
+}
+
 #[derive(Debug)]
 pub struct Shader<'a> {
     stage: Stage,
@@ -136,6 +144,9 @@ pub struct Shader<'a> {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
     main: Value,
+    /// An ordered scalar comparison evaluated before any fragment export.
+    discards: Vec<Predicate>,
+    staged_discard: bool,
     point_size: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
@@ -152,6 +163,10 @@ pub struct Shader<'a> {
 }
 
 impl Shader<'_> {
+    /// Compare against the full fragment staging path on the next link.
+    pub fn require_staged_discard(&mut self) {
+        self.staged_discard = true;
+    }
     pub fn language(&self) -> Language {
         self.language
     }
@@ -1084,10 +1099,15 @@ impl<'a> Reader<'a> {
         let mut main = None;
         let mut point_size = None;
         let mut varying = None;
+        let mut discards = Vec::new();
         let mut forwarded = [false; 2];
         while !self.p.eat("}") {
             let t = self.p.current();
-            if self.texel_local()? || self.size_local()? {
+            if matches!(t.text, "if" | "discard") {
+                self.discard_statement(&mut discards)?;
+                continue;
+            }
+            if self.texel_local()? || self.size_local()? || self.fragment_local()? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1207,6 +1227,9 @@ impl<'a> Reader<'a> {
         }
         let main = main
             .or_else(|| self.outputs.values().next())
+            // Coverage is observable through depth and stencil even if
+            // there is no color export. Keep the value empty.
+            .or_else(|| (!discards.is_empty()).then_some(Value::floats(0, 1)))
             // A transform-feedback-only shader need not write gl_Position.
             // Leave the result empty so ordinary linking and explicit
             // gl_Position capture can both reject an undefined position.
@@ -1243,6 +1266,8 @@ impl<'a> Reader<'a> {
             nodes: self.p.nodes,
             lines: self.p.lines,
             main,
+            discards,
+            staged_discard: false,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying,

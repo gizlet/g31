@@ -193,6 +193,7 @@ impl Recipe {
     fn raster(&self, p: &Program, varyings: u8) -> Result<Program> {
         let mut out = metadata(p)?;
         out.polygon_input = true;
+        out.user_discard = p.user_discard;
         out.position_width = 4;
         out.attribute_active = true;
         out.attribute = owned("clip")?;
@@ -328,6 +329,7 @@ fn metadata(p: &Program) -> Result<Program> {
         uv: None,
         depth_restore: false,
         clip_mask: 0,
+        user_discard: false,
         point_size: false,
         point_coord: false,
         flat_mask: 0,

@@ -14,6 +14,44 @@ impl Language {
         if self.type_keyword(name) {
             return Err(error(line, "reserved type name"));
         }
+        if self.modern()
+            && (matches!(
+                name,
+                "centroid"
+                    | "noperspective"
+                    | "common"
+                    | "partition"
+                    | "active"
+                    | "asm"
+                    | "class"
+                    | "union"
+                    | "enum"
+                    | "typedef"
+                    | "template"
+                    | "this"
+                    | "goto"
+                    | "inline"
+                    | "noinline"
+                    | "public"
+                    | "static"
+                    | "extern"
+                    | "external"
+                    | "interface"
+                    | "superp"
+                    | "input"
+                    | "output"
+                    | "filter"
+                    | "sizeof"
+                    | "cast"
+                    | "namespace"
+                    | "using"
+            ) || matches!(self, Self::Es(300..))
+                && matches!(name, "subroutine" | "resource" | "patch" | "sample")
+                || matches!(self, Self::Es(310..)) && name == "precise"
+                || matches!(self, Self::Desktop(130..)) && matches!(name, "packed" | "row_major"))
+        {
+            return Err(error(line, "reserved declaration name"));
+        }
         Ok(name)
     }
 

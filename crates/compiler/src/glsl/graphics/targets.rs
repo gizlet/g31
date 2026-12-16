@@ -178,9 +178,6 @@ impl<'a> Outputs<'a> {
                 "dual-source blending is limited to color target zero",
             ));
         }
-        if slots.mask() == 0 {
-            return Err(error(1, "missing fragment output"));
-        }
         Ok(slots)
     }
 }

@@ -145,6 +145,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         uv: None,
         depth_restore: false,
         clip_mask: 0,
+        user_discard: false,
         point_size: false,
         point_coord: false,
         flat_mask: 0,

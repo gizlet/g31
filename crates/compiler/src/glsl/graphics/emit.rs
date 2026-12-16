@@ -89,6 +89,7 @@ pub struct Program {
     uv: Option<String>,
     depth_restore: bool,
     clip_mask: u8,
+    user_discard: bool,
     point_size: bool,
     flat_mask: u8,
     point_coord: bool,
@@ -251,6 +252,11 @@ impl Program {
     }
     pub fn clip_distance_mask(&self) -> u8 {
         self.clip_mask
+    }
+    /// User discard survives polygon expansion. Clip-distance tests are
+    /// removed from the expanded raster program after geometric clipping.
+    pub fn may_discard(&self) -> bool {
+        self.clip_mask != 0 || self.user_discard
     }
     pub fn interpolator_count(&self) -> usize {
         usize::from(self.varying.is_some())
@@ -747,14 +753,18 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn fragment_value(&mut self, value: Value) -> Result<()> {
-        // Each BLEND may overwrite every low general-purpose register.
-        // Reload only the interpolants and texel needed by this export.
+    fn value_inputs(&self, value: Value) -> u128 {
         let mut live = [false; super::MAX_NODES];
         for &i in &value.idx[..value.len] {
             live[i] = true;
         }
-        let inputs = dependencies(self.shader, &mut live);
+        dependencies(self.shader, &mut live)
+    }
+
+    fn fragment_value(&mut self, value: Value) -> Result<()> {
+        // Each BLEND may overwrite every low general-purpose register.
+        // Reload only the interpolants and texel needed by this export.
+        let inputs = self.value_inputs(value);
         let direct = self.shader.sampler.is_some()
             && value.idx[..4]
                 .iter()
@@ -889,6 +899,78 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    // A single unmodified texture result already occupies r0..3, the
+    // BLEND input. Keep it there for leaf comparisons, leaving r3 live
+    // for ATEST. Computed operands use the general staging path.
+    fn direct_discard(&mut self, colors: Slots) -> Result<bool> {
+        let &[super::Predicate { cmp, left, right }] = self.shader.discards.as_slice() else {
+            return Ok(false);
+        };
+        if self.shader.staged_discard
+            || self.shader.sampler.is_none()
+            || self.shader.buffer_sampler.is_some()
+            || colors.mask() != 1
+            || colors.secondary.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(value) = colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value)
+        else {
+            return Ok(false);
+        };
+        use crate::Type::F32;
+        let nodes = &self.shader.nodes;
+        if value.len != 4
+            || value.idx[..4]
+                .iter()
+                .enumerate()
+                .any(|(lane, &id)| nodes[id] != Expr::Input(F32, lane as u8))
+            || [left, right].iter().any(|&id| {
+                !matches!(
+                    nodes[id],
+                    Expr::Input(F32, 0..=65 | BLOCK_INPUT) | Expr::Literal(F32, _)
+                )
+            })
+        {
+            return Ok(false);
+        }
+        let mut live = [false; super::MAX_NODES];
+        live[left] = true;
+        live[right] = true;
+        self.fragment_inputs(15 | dependencies(self.shader, &mut live), true)?;
+        let mut registers = [4, 5];
+        for (reg, root) in registers.iter_mut().zip([left, right]) {
+            if let Expr::Input(F32, lane @ 0..4) = nodes[root] {
+                *reg = lane;
+            } else {
+                self.scalar_with(root, *reg, 0)?;
+            }
+        }
+        self.emit(Op::Discard(cmp, registers[0], registers[1]))?;
+        self.emit(Op::AlphaTest)?;
+        self.emit(Op::BlendTarget(0))?;
+        Ok(true)
+    }
+
+    fn before_export(&mut self, inputs: u128) -> Result<()> {
+        if self.shader.discards.is_empty() {
+            return self.fragment_inputs(inputs, false);
+        }
+        // Preserve the first export and all comparisons when TEX overwrites r0..3.
+        let mut live = [false; super::MAX_NODES];
+        for p in &self.shader.discards {
+            live[p.left] = true;
+            live[p.right] = true;
+        }
+        self.fragment_inputs(inputs | dependencies(self.shader, &mut live), false)?;
+        for p in &self.shader.discards {
+            self.scalar(p.left, 0)?;
+            self.scalar(p.right, 1)?;
+            self.emit(Op::Discard(p.cmp, 0, 1))?;
+        }
+        Ok(())
+    }
+
     fn dual(&mut self, primary: Option<Value>, secondary: Value) -> Result<()> {
         // BI_OPCODE_BLEND's second input is implicit. The v7 blend shader
         // ABI reads src0 at r0..3, src1 at r4..7 and coverage at r60.
@@ -915,7 +997,7 @@ impl Emitter<'_> {
             let secondary = ((inputs >> COLOR_INPUT) & 15) | ((inputs >> POINT_INPUT) & 3);
             preserve[i] = ((inputs & 15) as u16) << 8 | (secondary as u16) << 12;
         }
-        self.fragment_inputs(inputs, false)?;
+        self.before_export(inputs)?;
         for (i, node) in nodes.into_iter().enumerate() {
             let staged = (1u16 << i) - 1;
             if let Some(root) = node {
@@ -1008,6 +1090,9 @@ impl Emitter<'_> {
                     slot += 1;
                 }
                 self.cuts.fragment_body = self.instructions.len();
+                if self.direct_discard(colors)? {
+                    return Ok(());
+                }
                 if let Some(i) = colors.secondary {
                     let secondary = self.shader.outputs.entries[i]
                         .value
@@ -1016,13 +1101,23 @@ impl Emitter<'_> {
                         colors.primary[0].and_then(|i| self.shader.outputs.entries[i].value);
                     return self.dual(primary, secondary);
                 }
+                if !self.shader.discards.is_empty() {
+                    // Even a nonzero-only output emits an opaque ATEST.
+                    // Kill coverage once, before this or any BLEND message.
+                    let first = colors
+                        .iter()
+                        .next()
+                        .and_then(|(_, i)| self.shader.outputs.entries[i].value)
+                        .map_or(0, |v| self.value_inputs(v));
+                    self.before_export(first)?;
+                }
                 // A broadcast gl_FragColor still supplies alpha even when
                 // the draw-buffer routing disables the RT0 write.
                 let exported_alpha = colors.primary[0].is_some()
                     || self.shader.outputs.builtin == Some(Builtin::Color);
                 if !exported_alpha {
-                    // Coverage depends on color zero only. Nonzero-only
-                    // passes receive opaque alpha before their first export.
+                    // Without color zero ATEST uses opaque alpha. A
+                    // coverage-only shader terminates here with no BLEND.
                     let alpha = self.literal(3, 1f32.to_bits(), 1)?;
                     self.emit(alpha)?;
                     self.emit(Op::AlphaTest)?;
@@ -1031,7 +1126,11 @@ impl Emitter<'_> {
                     let value = self.shader.outputs.entries[i]
                         .value
                         .ok_or(error(1, "missing fragment output"))?;
-                    self.fragment_value(value)?;
+                    if index == 0 && !self.shader.discards.is_empty() {
+                        self.pack_vector(value)?;
+                    } else {
+                        self.fragment_value(value)?;
+                    }
                     if index == 0 && exported_alpha {
                         self.emit(Op::AlphaTest)?;
                     }
@@ -1056,6 +1155,10 @@ pub(super) fn live_inputs(shader: &Shader<'_>, varying: Option<Value>) -> u128 {
 }
 
 fn mark_inputs(shader: &Shader<'_>, varying: Option<Value>, live: &mut [bool]) -> u128 {
+    for &super::Predicate { left, right, .. } in &shader.discards {
+        live[left] = true;
+        live[right] = true;
+    }
     // Plane enables may change between draws. Keep one uniform layout
     // across enabled masks even when a uniform is used by clips only.
     for &root in shader.clip.iter().flatten().chain(shader.point_size.iter()) {
@@ -1515,6 +1618,9 @@ fn link_bound(
     let broadcast = matches!(fragment.language, Language::Desktop(_))
         && fragment.outputs.builtin == Some(Builtin::Color);
     let mut colors = fragment.outputs.resolve(binding)?;
+    if colors.mask() == 0 && fragment.discards.is_empty() {
+        return Err(error(1, "missing fragment output"));
+    }
     if colors.secondary.is_some() && !matches!(fragment.language, Language::Desktop(_)) {
         return Err(error(1, "secondary outputs require desktop GL"));
     }
@@ -1562,6 +1668,7 @@ fn link_bound(
     Ok(Program {
         code,
         depth_restore: false,
+        user_discard: !fragment.discards.is_empty(),
         capture: None,
         polygon: (vertex.language != Language::Spirv)
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),

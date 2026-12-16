@@ -80,51 +80,8 @@ fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
     let language = graphics::Language::Es(p.version);
     let line = p.current().line;
     let s = language.identifier(p)?;
-    // ESSL 3.10/3.20 §3.6. The shared declaration parser already
-    // handles type names and the common arithmetic/control keywords.
-    if matches!(
-        s,
-        "imageStore"
-            | "imageLoad"
-            | "barrier"
-            | "fma"
-            | "continue"
-            | "centroid"
-            | "patch"
-            | "sample"
-            | "precise"
-            | "inout"
-            | "noperspective"
-            | "subroutine"
-            | "common"
-            | "partition"
-            | "active"
-            | "asm"
-            | "class"
-            | "union"
-            | "enum"
-            | "typedef"
-            | "template"
-            | "this"
-            | "resource"
-            | "goto"
-            | "inline"
-            | "noinline"
-            | "public"
-            | "static"
-            | "extern"
-            | "external"
-            | "interface"
-            | "superp"
-            | "input"
-            | "output"
-            | "filter"
-            | "sizeof"
-            | "cast"
-            | "namespace"
-            | "using"
-            | "row_major"
-    ) {
+    // Language::identifier already checked shared and ESSL keywords.
+    if matches!(s, "imageStore" | "imageLoad" | "barrier" | "row_major") {
         return Err(error(line, "reserved compute shader name"));
     }
     Ok(s)
@@ -193,9 +150,17 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             } else if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
-        } else if b.starts_with(b"<<") || b.starts_with(b">>") {
+        } else if matches!(
+            b,
+            [b'<', b'<' | b'=', ..]
+                | [b'>', b'>' | b'=', ..]
+                | [b'=' | b'!', b'=', ..]
+                | [b'|', b'|', ..]
+        ) {
             end = 2;
-        } else if !b"#(){}[]=,;+*-.&|^".contains(&c) || b.starts_with(b"--") || b.starts_with(b"++")
+        } else if !b"#(){}[]=,;+*-.&|^<>".contains(&c)
+            || b.starts_with(b"--")
+            || b.starts_with(b"++")
         {
             return Err(error(line, "unsupported token"));
         }
@@ -288,6 +253,8 @@ impl<'a> Parser<'a> {
                     | "while"
                     | "return"
                     | "break"
+                    | "continue"
+                    | "inout"
                     | "struct"
                     | "switch"
                     | "case"

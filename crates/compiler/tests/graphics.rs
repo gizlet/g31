@@ -5,6 +5,8 @@ use g31_compiler::graphics::{
 
 #[path = "graphics/blocks.rs"]
 mod blocks;
+#[path = "graphics/discard.rs"]
+mod discard;
 #[path = "graphics/draw.rs"]
 mod draw;
 #[path = "graphics/dynamic.rs"]
@@ -1133,3 +1135,6 @@ fn named_vulkan_entry_uses_typed_loads_swizzles_and_local_values() {
     );
     assert_eq!(pixel, [Some([0.25, 0.375, 0.75, 1.]), None]);
 }
+
+#[path = "graphics/conditions.rs"]
+mod conditions;
