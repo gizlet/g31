@@ -449,3 +449,25 @@ fn legacy_points_lines_and_bias_replay_only_in_the_callers_context() {
     assert_eq!((integer(0x8038), integer(0x2a00) as i32), (2, -3));
     assert_eq!(integer(0x8037), 1);
 }
+
+#[test]
+fn dither_lists_apply_in_the_callers_context_and_reject_begin_end_updates() {
+    const DITHER: u32 = 0x0bd0;
+    let owner = Context::open(None);
+    let disable = gl!(c"glDisable", Set);
+    gl!(c"glNewList", Pair)(41, COMPILE);
+    disable(DITHER);
+    gl!(c"glEndList", extern "C" fn())();
+    error(0);
+    assert_eq!(integer(DITHER), 1);
+    let _caller = Context::open(Some(&owner));
+    gl!(c"glCallList", Set)(41);
+    assert_eq!(integer(DITHER), 0);
+    gl!(c"glBegin", Set)(4);
+    gl!(c"glEnable", Set)(DITHER);
+    gl!(c"glEnd", extern "C" fn())();
+    error(INVALID_OPERATION);
+    assert_eq!(integer(DITHER), 0);
+    owner.resume();
+    assert_eq!(integer(DITHER), 1);
+}

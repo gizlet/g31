@@ -71,6 +71,9 @@ commands! {
     formats: unsafe extern "C" fn(u32, u32, u32, i32, *mut i32) = c"glGetInternalformativ";
     position: unsafe extern "C" fn(u32, u32, *mut f32) = c"glGetMultisamplefv";
     query: unsafe extern "C" fn(u32, *mut i32) = c"glGetIntegerv";
+    boolean: unsafe extern "C" fn(u32, *mut u8) = c"glGetBooleanv";
+    wide: unsafe extern "C" fn(u32, *mut i64) = c"glGetInteger64v";
+    enable_i: extern "C" fn(u32,u32) = c"glEnablei";
     indexed: unsafe extern "C" fn(u32, u32, *mut i32) = c"glGetIntegeri_v";
     float: unsafe extern "C" fn(u32, *mut f32) = c"glGetFloatv";
     mask: extern "C" fn(u32, u32) = c"glSampleMaski";
@@ -516,5 +519,49 @@ fn es_reports_only_four_for_supported_renderbuffer_formats_and_honors_capacity()
         // SAFETY: all successful or failed requests have at most one slot.
         let answer = gl.scalar(|dst| unsafe { (gl.formats)(target, format, key, n, dst) });
         assert_eq!(answer, Err(error));
+    }
+}
+
+#[test]
+fn dither_defaults_on_and_disabling_it_leaves_the_sample_query_clean() {
+    const DITHER: u32 = 0x0bd0;
+    for client in [ES, CORE, g31_abi::DESKTOP_COMPAT] {
+        let gl = Gl::open(client, None);
+        gl.target(4);
+        let check = |expected: u8| {
+            assert_eq!((gl.enabled)(DITHER), expected);
+            assert_eq!(gl.integer(DITHER), u32::from(expected));
+            let mut bit = [9; 3];
+            let mut wide = [-1; 3];
+            let mut number = [-1.; 3];
+            // SAFETY: DITHER returns one scalar of the named query type.
+            unsafe {
+                (gl.boolean)(DITHER, &mut bit[1]);
+                (gl.wide)(DITHER, &mut wide[1]);
+                (gl.float)(DITHER, &mut number[1]);
+            }
+            gl.expect(0);
+            assert_eq!(bit, [9, expected, 9]);
+            assert_eq!(wide, [-1, i64::from(expected), -1]);
+            assert_eq!(number, [-1., f32::from(expected), -1.]);
+        };
+        check(1);
+        (gl.disable)(DITHER);
+        // Match the first two relevant entry points of occlusion.c.
+        let mut samples = -1;
+        // SAFETY: GL_SAMPLES writes one GLint.
+        unsafe { (gl.query)(SAMPLES, &mut samples) };
+        gl.expect(0);
+        assert_eq!(samples, 4);
+        check(0);
+        (gl.enable_i)(DITHER, 0);
+        gl.expect(INVALID_ENUM);
+        check(0);
+        let peer = Gl::open(client, Some(&gl));
+        assert_eq!((peer.enabled)(DITHER), 1);
+        gl.resume();
+        check(0);
+        (gl.enable)(DITHER);
+        check(1);
     }
 }

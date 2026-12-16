@@ -12,6 +12,7 @@ const BLEND: u32 = 0x0be2;
 const SCISSOR: u32 = 0x0c11;
 const DEPTH: u32 = 0x0b71;
 const STENCIL: u32 = 0x0b90;
+pub(super) const DITHER: u32 = 0x0bd0;
 const CULL: u32 = 0x0b44;
 const FRONT: u32 = 0x0404;
 const BACK: u32 = 0x0405;
@@ -75,6 +76,9 @@ pub(super) struct State {
     pub samples: super::framebuffer::samples::Coverage,
     viewport: Option<[i32; 4]>,
     clip: Option<[i32; 4]>,
+    // Current normalized color attachments preserve all eight tile bits
+    // per channel. Retain the GL enable without changing quantization.
+    dither: bool,
     cull: bool,
     face: u32,
     winding: u32,
@@ -98,6 +102,7 @@ impl Default for State {
             samples: Default::default(),
             viewport: None,
             clip: None,
+            dither: true,
             cull: false,
             face: BACK,
             winding: CCW,
@@ -245,6 +250,7 @@ impl State {
     }
     pub(super) fn integer(&self, name: u32) -> Result<i32> {
         Ok(match name {
+            DITHER => self.dither.into(),
             CULL => self.cull.into(),
             LOGIC => self.logic_enabled.into(),
             0xbf0 => 0x1500 + self.logic as i32,
@@ -385,6 +391,12 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
             None => {}
         }
         return Ok(c.clip_mask & mask != 0);
+    }
+    if cap == DITHER {
+        if let Some(v) = update {
+            ColorUpdate::Enable(DITHER, v).issue(c, None)?;
+        }
+        return Ok(c.raster.dither);
     }
     if cap == LOGIC && c.client == Client::Desktop {
         if let Some(v) = update {

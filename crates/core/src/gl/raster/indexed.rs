@@ -130,6 +130,7 @@ impl ColorUpdate {
         match self {
             Self::Enable(BLEND, value) => selected.iter_mut().for_each(|slot| slot.blend = value),
             Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
+            Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
                 c.raster.logic_enabled = on
             }
