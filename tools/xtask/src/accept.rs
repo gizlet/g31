@@ -656,6 +656,27 @@ fn arithmetic_workload(log: &str, reference: bool) -> Result<()> {
         ensure!(done, "missing Vulkan arithmetic check for {mode}");
         Ok(())
     };
+    let signed = log
+        .lines()
+        .filter(|line| line.contains(" i32 input="))
+        .collect::<Vec<_>>();
+    ensure!(
+        signed.len() == 2,
+        "missing or duplicate signed compute trace"
+    );
+    for input in ["Buffer", "Dynamic"] {
+        let mode = format!("i32 input={input} specs=-7/3/-1 replay=A/B/A dispatches=9");
+        let suffix = format!(", {mode} values and guards verified");
+        let recorded = format!("loader {mode} uniform values and ranges verified");
+        ensure!(
+            signed.iter().any(|line| if reference {
+                line.starts_with("software llvmpipe (") && line.ends_with(&suffix)
+            } else {
+                **line == recorded
+            }),
+            "missing signed compute proof for {input}"
+        );
+    }
     // The scalar-only controls are for reference drivers exposing that
     // optional feature. Neither the ICD nor its acceptance gate requires it.
     for (profile, count) in [("Extended", 138), ("Standard", 216)] {
@@ -1206,6 +1227,14 @@ mod tests {
     fn arithmetic_evidence_needs_every_input_grid_and_its_own_backend() {
         for reference in [false, true] {
             let mut lines = Vec::new();
+            for input in ["Buffer", "Dynamic"] {
+                let mode = format!("i32 input={input} specs=-7/3/-1 replay=A/B/A dispatches=9");
+                lines.push(if reference {
+                    format!("software llvmpipe (LLVM, 128 bits), {mode} values and guards verified")
+                } else {
+                    format!("loader {mode} uniform values and ranges verified")
+                });
+            }
             for (profile, n) in [("Extended", 138), ("Standard", 216)] {
                 for input in ["Buffer", "Inline", "Dynamic"] {
                     let mode = format!("layout={profile} input={input} dispatches={n}");
@@ -1238,6 +1267,21 @@ mod tests {
             let log = lines.join("\n");
             arithmetic_workload(&log, reference).unwrap();
             assert!(arithmetic_workload(&log, !reference).is_err());
+            if reference {
+                assert!(
+                    arithmetic_workload(
+                        &log.replace("software llvmpipe (", "software unknown ("),
+                        true
+                    )
+                    .is_err()
+                );
+            }
+            assert!(arithmetic_workload(&log.replace("-7/3/-1", "7/3/1"), reference).is_err());
+            assert!(
+                arithmetic_workload(&log.replace("replay=A/B/A", "replay=A/A/A"), reference)
+                    .is_err()
+            );
+            assert!(arithmetic_workload(&format!("{log}\n{}", lines[0]), reference).is_err());
             for line in lines {
                 assert!(arithmetic_workload(&log.replace(&line, ""), reference).is_err());
             }

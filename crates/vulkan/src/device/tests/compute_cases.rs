@@ -8,6 +8,7 @@ pub(super) mod layouts;
 mod reference;
 pub(super) mod robust;
 mod runner;
+pub(super) mod signed;
 pub(super) mod workgroup;
 use runner::Runner;
 

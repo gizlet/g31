@@ -141,8 +141,8 @@ The [device address tests](docs/vulkan.md#buffer-device-addresses) follow
 a GPU-written pointer table, check address lifetimes across queue waits
 and verify the complete result and guard bytes on the software ICD.
 The [compute uniform tests](docs/vulkan.md#compute-uniform-inputs) cover
-inline and buffer-backed data, partial writes, templates, dynamic offsets
-and replay of simultaneous-use commands.
+inline and buffer-backed data, partial writes, templates, dynamic offsets,
+signed 32-bit specialization and replay of simultaneous-use commands.
 It also exercises [pipeline caches, private data and maintenance4](docs/vulkan.md#pipeline-caches-and-vulkan-13-object-features),
 including isolated processes for warmup and recovery.
 The [sampled-image workload](docs/vulkan.md#sampled-images-and-blits) checks

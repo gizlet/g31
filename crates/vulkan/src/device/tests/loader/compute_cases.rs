@@ -1,8 +1,9 @@
 //! Observe shader reflection and immutable dispatch arguments at the
 //! core boundary. This recorder never writes a shader output.
-use super::super::compute_cases::{Input, Target, dots, layouts};
+use super::super::compute_cases::{Input, Target, dots, layouts, signed};
 use super::*;
 use g31_abi::DotInfo;
+pub(super) mod specs;
 pub(super) static PROGRAMS: Mutex<Vec<(usize, DotInfo)>> = Mutex::new(Vec::new());
 #[derive(Debug, PartialEq, Eq)]
 struct Call {
@@ -85,7 +86,32 @@ pub(super) unsafe extern "C" fn submit(
     Box::into_raw(Box::new(false)).cast()
 }
 
+fn signed_trace(target: Target<'_>, input: Input) {
+    let n = specs::capture(|| signed::exercise(target, input));
+    let records = std::mem::take(&mut *INDEXED.lock().unwrap());
+    assert_eq!(records.len(), n);
+    let offset = if input == Input::Dynamic { 580 } else { 324 };
+    let mut calls = records.into_iter();
+    for (_, bias, [a, b]) in signed::CASES {
+        for uniform in [a, b, a] {
+            let words = [bias, uniform].map(i32::to_le_bytes);
+            let push: [u8; 8] = words.as_flattened().try_into().unwrap();
+            assert_eq!(
+                calls.next(),
+                Some((offset, signed::GROUPS, signed::RANGE, push, 7))
+            );
+        }
+    }
+    assert!(calls.next().is_none());
+    eprintln!(
+        "loader i32 input={input:?} specs=-7/3/-1 replay=A/B/A dispatches={n} uniform values and ranges verified"
+    );
+}
+
 fn layout_trace(target: Target<'_>, profile: layouts::Profile, input: Input) {
+    if profile == layouts::Profile::Extended && input != Input::Inline {
+        signed_trace(target, input);
+    }
     let n = layouts::exercise(target, profile, input);
     let records = std::mem::take(&mut *INDEXED.lock().unwrap());
     assert_eq!(records.len(), n);

@@ -866,6 +866,25 @@ up to 62 input words in total. Repeated reads share a slot and gaps in a
 uniform block cost no extra input words. This path supports constant member
 indices and scalar fields in the existing straight-line compute profile.
 
+The [integer lowering path](../crates/compiler/src/spirv/scalar.rs) handles
+32-bit signed and unsigned literals, specialization constants, push constants,
+uniform reads and storage output. Integer addition, subtraction, multiplication
+and negation preserve the low 32 bits. A width-preserving integer bitcast
+changes how later instructions interpret the word. The indexed destination
+still requires the X component of the global invocation ID. Runtime changes
+to descriptor offsets cannot change the compiled element stride.
+
+The [signed compute shader](../crates/compiler/tests/shaders/signed-vk.comp)
+uses seven local invocations and a single storage array. The [Vulkan case](../crates/vulkan/src/device/tests/compute_cases/signed.rs)
+runs five groups with three choices of SpecId 3, reading the signed uniform
+at member offset 16. Each command uses A, B and A again on both ordinary
+and dynamic buffer bindings. Lavapipe checks all 35 results and five
+untouched suffix words per dispatch. The device-free G31 recorder checks
+its command inputs and the untouched destination. [Compiler tests](../crates/compiler/tests/scalar/spirv_i32.rs)
+exercise equivalent raw and optimized SPIR-V and invalid type declarations.
+The offline [indirect tests](../crates/linux/src/records/indirect/tests/signed.rs)
+also decode storage addresses for short and misaligned byte lengths.
+
 | Descriptor | When this driver captures it |
 | --- | --- |
 | Static or dynamic uniform buffer | The command copies dynamic offsets in binding and array order. Submission pins the buffer range. Queue execution reads the referenced words after earlier jobs finish, including an earlier `vkCmdUpdateBuffer`. |

@@ -79,6 +79,7 @@ unsafe extern "C" fn submit_1d(
         return ptr::null_mut();
     }
     let push = unsafe { input.cast::<[u8; 8]>().read_unaligned() };
+    compute_cases::specs::submit(kernel);
     INDEXED
         .lock()
         .unwrap()
@@ -177,9 +178,7 @@ extern "C" fn table() -> *const Compute {
                             destroy_dot: compute_cases::destroy,
                             submit_dot: compute_cases::submit,
                             base: g31_abi::ComputeLayout {
-                                compile_layout: unsafe {
-                                    core().compute_layout().unwrap().compile_layout
-                                },
+                                compile_layout: compute_cases::specs::compile,
                                 base: g31_abi::ComputeBallot {
                                     compile_ballot: ballots::compile,
                                     destroy_ballot: ballots::destroy,

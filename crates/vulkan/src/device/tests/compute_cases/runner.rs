@@ -21,6 +21,17 @@ impl<'a> Runner<'a> {
         Self::bindings(target, input, bytes, shift, false)
     }
     pub fn bindings(target: Target<'a>, input: Input, bytes: u64, shift: u32, late: bool) -> Self {
+        let push = if let Input::Push(n) = input { n } else { 0 };
+        Self::configured(target, input, bytes, shift, late, push)
+    }
+    pub fn configured(
+        target: Target<'a>,
+        input: Input,
+        bytes: u64,
+        shift: u32,
+        late: bool,
+        push: u32,
+    ) -> Self {
         assert!(!late || input == Input::Buffer && shift == 0);
         let d = target.device;
         let offset = 68u64.next_multiple_of(target.storage_align) + u64::from(shift);
@@ -89,9 +100,9 @@ impl<'a> Runner<'a> {
                 .unwrap()[0];
             let range;
             let layout = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-            let layout = if let Input::Push(n @ 1..) = input {
+            let layout = if push != 0 {
                 range = [vk::PushConstantRange::default()
-                    .size(n)
+                    .size(push)
                     .stage_flags(Stages::COMPUTE)];
                 layout.push_constant_ranges(&range)
             } else {
@@ -186,6 +197,14 @@ impl<'a> Runner<'a> {
         local: Option<u32>,
         flags: vk::PipelineShaderStageCreateFlags,
     ) {
+        self.specialize(code, local.map(|v| (5, v)), flags);
+    }
+    pub fn specialize(
+        &mut self,
+        code: &[u8],
+        specialization: Option<(u32, u32)>,
+        flags: vk::PipelineShaderStageCreateFlags,
+    ) {
         let words: Vec<_> = code
             .as_chunks::<4>()
             .0
@@ -193,8 +212,11 @@ impl<'a> Runner<'a> {
             .copied()
             .map(u32::from_le_bytes)
             .collect();
-        let data = local.unwrap_or_default().to_ne_bytes();
-        let entries = [vk::SpecializationMapEntry::default().constant_id(5).size(4)];
+        let (id, value) = specialization.unwrap_or_default();
+        let data = value.to_ne_bytes();
+        let entries = [vk::SpecializationMapEntry::default()
+            .constant_id(id)
+            .size(4)];
         let spec = vk::SpecializationInfo::default()
             .map_entries(&entries)
             .data(&data);
@@ -208,7 +230,7 @@ impl<'a> Runner<'a> {
                 .flags(flags)
                 .module(module)
                 .name(c"main");
-            let stage = if local.is_some() {
+            let stage = if specialization.is_some() {
                 stage.specialization_info(&spec)
             } else {
                 stage
@@ -222,7 +244,7 @@ impl<'a> Runner<'a> {
             self.d.destroy_shader_module(module, None);
             let next = result.unwrap_or_else(|(_, e)| {
                 panic!(
-                    "shader {} bytes, local={local:?} failed with {e:?}",
+                    "shader {} bytes, specialization={specialization:?} failed with {e:?}",
                     code.len()
                 )
             })[0];

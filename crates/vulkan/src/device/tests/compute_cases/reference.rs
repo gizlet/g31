@@ -2,6 +2,12 @@ use super::*;
 const TEST: &str = "device::tests::compute_cases::reference::software_arithmetic_reference";
 
 fn run(target: Target<'_>, profile: layouts::Profile, input: Input, name: &str) {
+    if profile == layouts::Profile::Extended && input != Input::Inline {
+        let n = signed::exercise(target, input);
+        eprintln!(
+            "{name} i32 input={input:?} specs=-7/3/-1 replay=A/B/A dispatches={n} values and guards verified"
+        );
+    }
     let count = layouts::exercise(target, profile, input);
     eprintln!(
         "{name} layout={profile:?} input={input:?} dispatches={count} values and guards verified"
