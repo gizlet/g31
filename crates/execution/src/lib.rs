@@ -9,7 +9,9 @@ pub use command::{Commands, Descriptor, Instance, Recorder, Resolved, ViewId};
 mod chain;
 mod queue;
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
-pub use queue::{Binary, Device, Point, Poll, QueueStats, Submit, Ticket, Timeline, WaitMode};
+pub use queue::{
+    Binary, Cancellation, Device, Point, Poll, QueueStats, Submit, Ticket, Timeline, WaitMode,
+};
 
 pub use chain::{Address, AddressSpace, Bo, Chain, CheckedChain, Mapping};
 

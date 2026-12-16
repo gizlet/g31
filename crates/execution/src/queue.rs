@@ -6,12 +6,26 @@ use crate::Error;
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// A nonblocking snapshot of the first terminal device error. Holding
+/// this handle never keeps the scheduler, tickets or progress thread alive.
+/// A backend processing multiple operations within one callback must
+/// check before each new operation. In-flight work retains its usual
+/// retirement obligations even when cancellation races the last check.
+#[derive(Clone)]
+pub struct Cancellation(Arc<OnceLock<Error>>);
+
+impl Cancellation {
+    pub fn check(&self) -> Result<(), Error> {
+        self.0.get().copied().map_or(Ok(()), Err)
+    }
+}
 
 /// A logical timeline counter. Kernel sync objects remain binary.
 #[derive(Clone)]
@@ -193,7 +207,6 @@ pub struct QueueStats {
 struct State {
     jobs: VecDeque<Job>,
     stats: QueueStats,
-    stop: Option<Error>,
 }
 
 impl State {
@@ -226,6 +239,7 @@ impl State {
 
 struct Shared {
     state: Mutex<State>,
+    cancel: Cancellation,
     changed: Condvar,
     max_pending: usize,
     max_active: usize,
@@ -234,10 +248,11 @@ struct Shared {
 impl Shared {
     fn stop(&self, error: Error) {
         let mut state = self.state.lock().unwrap();
-        if state.stop.is_some() {
+        // Serialize publication with admission and waiter registration.
+        // Callbacks can observe it without holding the scheduler mutex.
+        if self.cancel.0.set(error).is_err() {
             return;
         }
-        state.stop = Some(error);
         let jobs = std::mem::take(&mut state.jobs);
         state.stats.active = 0;
         state.stats.pending = 0;
@@ -254,7 +269,7 @@ impl Shared {
 
     fn complete(&self, ticket: &Ticket) {
         let mut state = self.state.lock().unwrap();
-        if state.stop.is_some() {
+        if self.cancel.check().is_err() {
             return;
         }
         let index = state
@@ -276,7 +291,7 @@ impl Shared {
         loop {
             let work = {
                 let mut state = self.state.lock().unwrap();
-                if state.stop.is_some() {
+                if self.cancel.check().is_err() {
                     return;
                 }
                 if let Some(index) = state.next(self.max_active) {
@@ -297,6 +312,9 @@ impl Shared {
                 }
             };
             if let Some((ticket, start)) = work {
+                if self.cancel.check().is_err() {
+                    return;
+                }
                 match start() {
                     Ok(poll) => running.push(Running { ticket, poll }),
                     Err(e) => {
@@ -307,6 +325,10 @@ impl Shared {
             }
             let mut i = 0;
             while i < running.len() {
+                // A start or an earlier poll may have lost the device.
+                if self.cancel.check().is_err() {
+                    return;
+                }
                 match (running[i].poll)() {
                     Ok(false) => i += 1,
                     Ok(true) => {
@@ -322,7 +344,7 @@ impl Shared {
             }
             if !running.is_empty() {
                 let state = self.state.lock().unwrap();
-                if state.stop.is_none() && state.next(self.max_active).is_none() {
+                if self.cancel.check().is_ok() && state.next(self.max_active).is_none() {
                     // A bounded timeout covers backends with no eventfd.
                     drop(
                         self.changed
@@ -352,8 +374,8 @@ impl Device {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
                 stats: QueueStats::default(),
-                stop: None,
             }),
+            cancel: Cancellation(Arc::new(OnceLock::new())),
             changed: Condvar::new(),
             max_pending,
             max_active,
@@ -367,6 +389,10 @@ impl Device {
             shared,
             worker: Some(worker),
         })
+    }
+
+    pub fn cancellation(&self) -> Cancellation {
+        self.shared.cancel.clone()
     }
 
     pub fn timeline(&self, initial: u64) -> Timeline {
@@ -387,10 +413,8 @@ impl Device {
     /// queue. A stalled timeline wait on that queue must not delay this
     /// signal. The previous binary wait has to have completed first.
     pub fn acquired(&self, semaphore: &Binary) -> Result<(), Error> {
-        let state = self.shared.state.lock().unwrap();
-        if let Some(error) = state.stop {
-            return Err(error);
-        }
+        let _state = self.shared.state.lock().unwrap();
+        self.shared.cancel.check()?;
         let owner = Arc::downgrade(&self.shared);
         if !semaphore.owner.ptr_eq(&owner) {
             return Err(Error::InvalidSync);
@@ -426,14 +450,15 @@ impl Device {
             }
         };
         let state = self.shared.state.lock().unwrap();
-        let (state, _) = self
+        let (_state, _) = self
             .shared
             .changed
-            .wait_timeout_while(state, timeout, |s| s.stop.is_none() && !satisfied())
+            .wait_timeout_while(state, timeout, |_| {
+                self.shared.cancel.check().is_ok() && !satisfied()
+            })
             .unwrap();
-        if let Some(error) = state.stop {
-            Err(error)
-        } else if satisfied() {
+        self.shared.cancel.check()?;
+        if satisfied() {
             Ok(())
         } else {
             Err(Error::Timeout)
@@ -442,9 +467,7 @@ impl Device {
 
     pub fn host_signal(&self, signal: Point) -> Result<(), Error> {
         let state = self.shared.state.lock().unwrap();
-        if let Some(error) = state.stop {
-            return Err(error);
-        }
+        self.shared.cancel.check()?;
         let sem = &signal.timeline;
         if !sem.owner.ptr_eq(&Arc::downgrade(&self.shared))
             || signal.value <= sem.value()
@@ -473,9 +496,7 @@ impl Device {
         start: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
     ) -> Result<Ticket, Error> {
         let mut state = self.shared.state.lock().unwrap();
-        if let Some(error) = state.stop {
-            return Err(error);
-        }
+        self.shared.cancel.check()?;
         let owner = Arc::downgrade(&self.shared);
         if submit
             .waits

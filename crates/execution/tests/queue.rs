@@ -19,6 +19,112 @@ fn waiting(queue: u32, sem: &Timeline, value: u64) -> Submit {
 }
 
 #[test]
+fn a_cancelled_start_must_not_enter_its_first_poll() {
+    let dev = Device::new(4, 1).unwrap();
+    let (started, entered) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (events, observed) = mpsc::channel();
+    let cancel = dev.cancellation();
+    let active = dev
+        .submit(Submit::default(), move || {
+            started.send(()).unwrap();
+            // Hold the callback while another thread must be able to cancel.
+            release.recv_timeout(LIMIT).unwrap();
+            Ok(Box::new(move || {
+                events.send(()).unwrap();
+                Ok(true)
+            }))
+        })
+        .unwrap();
+    entered.recv_timeout(LIMIT).unwrap();
+    assert_eq!(cancel.check(), Ok(()));
+    dev.lose();
+    assert_eq!(active.wait(Duration::ZERO), Err(Error::DeviceLost));
+    resume.send(()).unwrap();
+    drop(dev);
+    assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert_eq!(cancel.check(), Err(Error::DeviceLost));
+}
+
+#[test]
+fn loss_during_one_poll_stops_its_stream_and_the_next_running_queue() {
+    let dev = Device::new(4, 2).unwrap();
+    let queued = Arc::new(AtomicBool::new(false));
+    let second = queued.clone();
+    let (entered, wait) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (observed, status) = mpsc::channel();
+    let (ran, extra) = mpsc::channel();
+    let more = ran.clone();
+    let cancel = dev.cancellation();
+    let a = dev
+        .submit(Submit::default(), move || {
+            Ok(Box::new(move || {
+                if !queued.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                entered.send(()).unwrap();
+                release.recv_timeout(LIMIT).unwrap();
+                // Simulate the point between a completed fence and the
+                // next operation in the same logical command stream.
+                let ready = cancel.check();
+                observed.send(ready).unwrap();
+                if ready.is_ok() {
+                    ran.send(()).unwrap();
+                }
+                Ok(true)
+            }))
+        })
+        .unwrap();
+    let b = dev
+        .submit(
+            Submit {
+                queue: 1,
+                ..Submit::default()
+            },
+            move || {
+                second.store(true, Ordering::Release);
+                Ok(Box::new(move || {
+                    more.send(()).unwrap();
+                    Ok(true)
+                }))
+            },
+        )
+        .unwrap();
+    wait.recv_timeout(LIMIT).unwrap();
+    assert_eq!(dev.stats().active, 2);
+    dev.lose();
+    resume.send(()).unwrap();
+    assert_eq!(status.recv_timeout(LIMIT).unwrap(), Err(Error::DeviceLost));
+    drop(dev);
+    assert_eq!(extra.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    for ticket in [a, b] {
+        assert_eq!(ticket.status(), Some(Err(Error::DeviceLost)));
+    }
+}
+
+#[test]
+fn cancellation_preserves_the_original_cause_after_teardown() {
+    let dev = Device::new(4, 1).unwrap();
+    let cancel = dev.cancellation();
+    drop(dev);
+    assert_eq!(cancel.check(), Err(Error::Cancelled));
+    for error in [Error::FenceUnknown, Error::FenceFailed(-5)] {
+        let dev = Device::new(4, 1).unwrap();
+        let cancel = dev.cancellation();
+        let ticket = dev
+            .submit(Submit::default(), move || Ok(Box::new(move || Err(error))))
+            .unwrap();
+        assert_eq!(ticket.wait(LIMIT), Err(error));
+        assert_eq!(cancel.check(), Err(error));
+        dev.lose();
+        assert_eq!(dev.cancellation().check(), Err(error));
+        drop(dev);
+        assert_eq!(cancel.check(), Err(error));
+    }
+}
+
+#[test]
 fn wait_12_no_worker_slot_held_by_future_host_or_queue_wait() {
     for signaler in 0..3 {
         let dev = Device::new(1, 1).unwrap();
