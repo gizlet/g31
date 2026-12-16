@@ -432,22 +432,33 @@ fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
         "unexpected UBO recorder linkage {:?}",
         elf.libraries
     );
-    let output = Command::new("timeout")
-        .arg("30")
-        .arg(app)
-        .arg("--record")
-        .env_clear()
-        .env("LD_LIBRARY_PATH", runtime)
-        .output()?;
-    let log = std::str::from_utf8(&output.stdout)?;
-    print!("{log}");
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    ensure!(
-        output.status.success(),
-        "G31 UBO recorder returned {}",
-        output.status
-    );
-    verify_recorded_uniforms(log)
+    let check = |general: bool| -> Result<String> {
+        let mut command = Command::new("timeout");
+        command
+            .arg("30")
+            .arg(app)
+            .arg("--record")
+            .env_clear()
+            .env("LD_LIBRARY_PATH", &runtime);
+        if general {
+            command.env("G31_GL_UBO_GATHER", "general");
+        }
+        let output = command.output()?;
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        ensure!(
+            output.status.success(),
+            "G31 UBO recorder returned {} (general={general})",
+            output.status
+        );
+        let log = String::from_utf8(output.stdout)?;
+        verify_recorded_uniforms(&log)?;
+        Ok(log)
+    };
+    let direct = check(false)?;
+    ensure!(direct == check(true)?, "inconsistent UBO recordings");
+    print!("{direct}");
+    println!("G31 UBO recording matched general gather");
+    Ok(())
 }
 
 fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) -> Result<()> {

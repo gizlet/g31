@@ -90,6 +90,75 @@ verification only. Drawing, descriptor encoding, GPU waits and presentation
 remain outside the worker. Target throughput and latency require board
 measurements.
 
+## Uniform buffer objects
+
+The [GLSL front end](../crates/compiler/src/glsl/graphics/blocks.rs) keeps
+the declared block layout separate from the words read by a shader. A
+`std140` block can contain 32-bit scalars, vectors, matrices, arrays, and
+named structures. Matrix storage can be row-major or column-major. Shared
+layout uses the same offsets and retains its own linking rules. Reflection
+includes unused members. An instance name is local to its shader. API
+names use the block prefix for instanced blocks, and unqualified member
+names for blocks without an instance.
+
+[GL 3.3 section 2.11.4](https://registry.khronos.org/OpenGL/specs/gl/glspec33.core.pdf#page=74)
+and [ES 3.2 section 7.6](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=123)
+define the uniform interface. The [query code](../crates/core/src/gl/resources/uniform.rs)
+enumerates ordinary uniforms, a sampler when present, and then block
+members. Active indices are independent of locations. Only default-block
+uniforms have writable locations. For a single array resource, `tint`
+and `tint[0]` select the same entry. A nonzero element must have its own
+enumerated resource to match. See [ES 3.2 section 7.3.1](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=102).
+Some llvmpipe versions also return the array index for a nonzero element
+of a single resource. The software arm records this difference. G31's
+recording and board probes require the strict result.
+
+A [successful link](../crates/core/src/gl/objects/blocks.rs) installs new
+block assignments, initially zero or the language's explicit binding.
+Contexts that still have an older executable installed retain that
+generation. Indexed bindings are per context. The implementation has
+36 desktop and 72 ES points, 16-byte offset alignment and a 16 KiB
+maximum block. Vertex and fragment stages each allow 12 blocks. Other
+stages currently have no block inputs of their own.
+
+Recording takes a [single snapshot](../crates/core/src/gl/vertex/storage/uniform/fetch.rs)
+of all used ranges in store identity order. All required ranges must
+cover the complete declared blocks, including final padding. Static
+member reads select only the required words. Aliased words are fetched
+once. The shared program, store and name locks are released before waiting
+on GPU producers. Each requested byte comes from its last writer, using
+the captured physical stream projection for transform feedback. The
+deadline covers the whole draw. A failed read publishes no partial input.
+
+One CPU-backed block of up to 16 live words with ordered destination
+slots can use a stack snapshot. The source offsets may still be sparse.
+A pending GPU producer, another block or a reordered destination selects
+the general gather. Set `G31_GL_UBO_GATHER=general` before creating a
+context to force this path for comparison. CI repeats the complete
+packaged recording in both modes and compares the results.
+
+The [linker](../crates/compiler/src/glsl/graphics/emit/inputs.rs) compacts
+the live values after raster and capture programs have selected their
+ordinary uniforms. The shader pair has up to 112 input words. Each stage
+uses at most 64 hardware push words including built-ins and literals.
+The vertex viewport and depth range alone occupy six. A single static
+read near the end of a 16 KiB block uses one live word. When geometry
+or tessellation expansion intervenes, the original vertex and fragment
+programs use a common input layout. Unsupported dynamic indices, non-float
+reads, packed blocks, and blocks declared in geometry, tessellation or
+compute shaders still require further compiler work. A GPU-written UBO
+can incur a synchronous read of the selected values at draw time.
+
+[The application fixture](../crates/egl/tests/uniforms.c) has an 80-byte
+block with a matrix, shift, scale and color array, plus a default uniform.
+Four draws change the program binding, replace a range with a base binding
+and orphan the store. The three profiles run against the packaged core
+without a device, then separately against two llvmpipe widths. Only the
+latter arm reads software-rendered images. A [host-only clause test](../crates/core/src/gl/framebuffer/application/uniforms.rs)
+also decodes the instructions and push words of the recorded draws and
+checks all 256 fixture pixel centers. Physical GPU execution and timings
+require independent board evidence.
+
 ## Sampling and pixel transfers
 
 The [texture implementation](../crates/core/src/gl/texture.rs) keeps

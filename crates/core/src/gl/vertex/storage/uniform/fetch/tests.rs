@@ -299,3 +299,63 @@ fn a_sweep_of_arbitrary_overlays_only_reads_the_last_writer_of_each_live_byte() 
         }
     }
 }
+
+#[test]
+fn small_host_snapshot_keeps_order_boundaries_and_atomic_publication() {
+    let mut c = Binding::new(Client::Es, Group::default());
+    bind(&mut c, 1, 11, Some((16, BLOCK_SIZE as isize))).unwrap();
+    let store = c.inputs.uniform.generic.clone().unwrap();
+    {
+        let mut bytes = lock(&store);
+        bytes.resize(16 + BLOCK_SIZE).unwrap();
+        bytes.data[16..20].copy_from_slice(&(-0f32).to_ne_bytes());
+        bytes.data[16396..16400].copy_from_slice(&0x7fc12345u32.to_ne_bytes());
+    }
+    let req = UniformRead {
+        binding: 1,
+        size: BLOCK_SIZE,
+        offsets: &[16380, 0],
+        lanes: &[0, 1],
+    };
+    let mut dst = [0.; 2];
+    gather_with(&c, &[req], &mut dst, |_, _| panic!("expected inline path")).unwrap();
+    assert_eq!(dst.map(f32::to_bits), [0x7fc12345, 0x80000000]);
+    c.general_ubo_gather = true;
+    let mut general = [0.; 2];
+    let mut called = false;
+    gather_with(&c, &[req], &mut general, |s, t| {
+        called = true;
+        s.resolve(t)
+    })
+    .unwrap();
+    assert!(called);
+    assert_eq!(general.map(f32::to_bits), dst.map(f32::to_bits));
+    c.general_ubo_gather = false;
+    let swapped = UniformRead {
+        lanes: &[1, 0],
+        ..req
+    };
+    let mut fallback = false;
+    gather_with(&c, &[swapped], &mut dst, |s, t| {
+        fallback = true;
+        s.resolve(t)
+    })
+    .unwrap();
+    assert!(fallback);
+    let expected = dst.map(f32::to_bits);
+    assert_eq!(expected, [0x80000000, 0x7fc12345]);
+    for offsets in [[16380, 1], [16380, 16384]] {
+        let bad = UniformRead {
+            offsets: &offsets,
+            ..req
+        };
+        assert_eq!(
+            gather_uniforms(&c, &[bad], &mut dst),
+            Err(INVALID_OPERATION)
+        );
+        assert_eq!(dst.map(f32::to_bits), expected);
+    }
+    c.inputs.storage.failed.store(true, Ordering::Release);
+    assert_eq!(gather_uniforms(&c, &[req], &mut dst), Err(CONTEXT_LOST));
+    assert_eq!(dst.map(f32::to_bits), expected);
+}

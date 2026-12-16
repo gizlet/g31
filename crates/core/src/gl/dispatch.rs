@@ -112,6 +112,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     let mut binding = Binding::new(client, group);
     binding.compatibility = compatibility;
+    binding.general_ubo_gather =
+        std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     if threaded {
         let Ok(encoder) = g31_linux::BatchEncoder::shared() else {
             return null_mut();

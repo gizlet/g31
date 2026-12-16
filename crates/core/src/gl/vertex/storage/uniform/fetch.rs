@@ -41,7 +41,23 @@ fn gather_with(
     if inputs.iter().any(|r| r.binding >= points(c.client)) {
         return Err(INVALID_VALUE);
     }
-    let mut snapshots = c.inputs.uniform.snapshots(inputs, dst.len())?;
+    // A small CPU-only block needs no route or producer tables. Keep its
+    // values private until the same post-capture loss check as every draw.
+    let mut local = [0.; 16];
+    let inline = if !c.general_ubo_gather
+        && let [read] = inputs
+        && !dst.is_empty()
+        && let Some(words) = local.get_mut(..dst.len())
+    {
+        c.inputs.uniform.host_words(read, words)?
+    } else {
+        false
+    };
+    let mut snapshots = if inline {
+        Vec::new()
+    } else {
+        c.inputs.uniform.snapshots(inputs, dst.len())?
+    };
     let result = snapshots.iter_mut().try_for_each(|s| resolve(s, start));
     if failed() || matches!(result, Err(CONTEXT_LOST)) || snapshots.iter().any(Snapshot::failed) {
         c.inputs.storage.failed.store(true, Ordering::Release);
@@ -49,6 +65,9 @@ fn gather_with(
     }
     result?;
     // Publish no lane until every block has completed successfully.
+    if inline {
+        dst.copy_from_slice(&local[..dst.len()]);
+    }
     for snapshot in snapshots {
         snapshot.publish(dst);
     }
@@ -104,6 +123,41 @@ fn reserved<T>(count: usize) -> Result<Vec<T>> {
 }
 
 impl Bindings {
+    fn source(&self, read: &UniformRead<'_>) -> Result<&Indexed> {
+        if !(4..=BLOCK_SIZE).contains(&read.size) {
+            return Err(INVALID_OPERATION);
+        }
+        self.slots
+            .get(read.binding as usize)
+            .and_then(Option::as_ref)
+            .ok_or(INVALID_OPERATION)
+    }
+
+    fn host_words(&self, read: &UniformRead<'_>, words: &mut [f32]) -> Result<bool> {
+        if read.offsets.len() != words.len() || !read.lanes.iter().copied().eq(0..words.len()) {
+            return Ok(false);
+        }
+        let source = self.source(read)?;
+        let store = lock(&source.store);
+        // Leave every pending writer to the general snapshot, which will
+        // revalidate after reacquiring the store. No bytes have been read.
+        if !store.writes.is_empty() {
+            return Ok(false);
+        }
+        if store.mapping.is_some() {
+            return Err(INVALID_OPERATION);
+        }
+        let block = source.output(store.data.len(), read.size)?;
+        for (&offset, word) in read.offsets.iter().zip(words) {
+            if !offset.is_multiple_of(4) || offset as usize > read.size - 4 {
+                return Err(INVALID_OPERATION);
+            }
+            let at = block.start + offset as usize;
+            *word = f32::from_ne_bytes(store.data[at..at + 4].try_into().unwrap());
+        }
+        Ok(true)
+    }
+
     fn snapshots(&self, inputs: &[UniformRead<'_>], lanes: usize) -> Result<Vec<Snapshot>> {
         let mut needs = reserved(lanes)?;
         for read in inputs {
@@ -113,14 +167,7 @@ impl Bindings {
             if read.offsets.is_empty() {
                 continue;
             }
-            if !(4..=BLOCK_SIZE).contains(&read.size) {
-                return Err(INVALID_OPERATION);
-            }
-            let binding = self
-                .slots
-                .get(read.binding as usize)
-                .and_then(Option::as_ref)
-                .ok_or(INVALID_OPERATION)?;
+            let binding = self.source(read)?;
             // Explicit ranges retain the bound size. Check the current
             // allocation separately once every participating store is held.
             let block = binding.output(usize::MAX, read.size)?;
