@@ -93,6 +93,11 @@ checks transfers, draw calls and blits through the system Vulkan loader.
 The [robust buffer tests](docs/vulkan.md#robust-buffer-access) exercise
 incomplete storage and uniform words, descriptor updates after recording,
 indirect replay and missing vertex attributes.
+The [imageless framebuffer test](docs/vulkan.md#imageless-framebuffers)
+alternates draw and resolve attachments on the same framebuffer.
+The [workgroup test](docs/vulkan.md#zero-initialized-workgroup-memory)
+checks shared memory before and after inter-invocation communication,
+including cases where only one output row fits in the final group.
 The [uniform layout workload](docs/vulkan.md#standard-uniform-buffer-layout)
 checks arrays and nested records with static, dynamic and inline input.
 The [integer dot tests](docs/vulkan.md#integer-dot-products) compare signed,

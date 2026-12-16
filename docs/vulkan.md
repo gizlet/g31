@@ -336,6 +336,42 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Zero-initialized workgroup memory
+
+The diagnostic compute path accepts a [shared array exchange](../crates/compiler/tests/shaders/workgroup/README.md)
+with a single explicitly zero-initialized uint per local invocation.
+Local X can be 1 through 64. The first word of each output row records
+the reversed peer's initial value. The next records that peer's global X
+plus a 32-bit bias. The two observations are separated by a barrier,
+a write by each invocation and a second barrier. The [SPIR-V checks](../crates/compiler/src/workgroup.rs)
+require the declared initializer, matching specialized extents, full
+workgroup scope and the required memory semantics.
+
+The optional `G31_COMPUTE_WORKGROUP` table extends the robust compute
+prefix. An older core can still serve the earlier commands. The ICD
+reports `shaderZeroInitializeWorkgroupMemory` and a 256-byte shared
+memory limit only with the complete table and a device limit of at
+least 64 invocations for this program. The feature must be enabled at
+device creation. A specialization using `LocalSizeId` also needs
+`maintenance4`. These checks apply when importing cache entries too.
+
+The [Linux submission path](../crates/linux/src/records/workgroup.rs)
+uses the shader core mask and thread properties to size the private
+workgroup allocation. Physical slots can be reused within one dispatch.
+The [v7 program](../crates/bifrost/src/workgroup.rs) therefore starts
+every group with cooperative zero stores and a barrier before the first
+peer read. Short SSBO ranges keep all lanes of each participating group.
+Guarded output stores can use a separate private allocation after all
+three barriers. The job retains both allocations through retirement.
+
+The [workload](../crates/vulkan/src/device/tests/compute_cases/workgroup.rs)
+checks 12 modules, both feature forms and command replay through the
+loader and independently on Lavapipe. Each software width runs 1,170
+ordinary and 1,752 robust dispatches. The 582 short spans have a second
+CPU check when the reference device exposes `VK_EXT_robustness2`.
+G31 does not expose that extension. Physical scheduling, shared-memory
+visibility and pixel or compute results on a handheld remain unverified.
+
 ## Compute subgroups
 
 The diagnostic G31 device reports a fixed subgroup size of four for
@@ -702,7 +738,8 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_robust_reference`, `hardware_vertex_reference`,
+The explicitly ignored `hardware_workgroup_readback`,
+`hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
 `hardware_linear_image_transfer_readback`, `hardware_graphics_readback`,

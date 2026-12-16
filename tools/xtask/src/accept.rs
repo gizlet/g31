@@ -52,6 +52,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         robust_buffers(&robust, Some(width))?;
+        let shared = fixture_with_env(
+            "device::tests::compute_cases::workgroup::software_workgroup_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        workgroup(&shared, Some(bits))?;
         let ballots = fixture_with_env(
             "device::tests::ballots::reference::software_ballot_reference",
             false,
@@ -400,6 +407,36 @@ fn robust_buffers(log: &str, software: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+fn workgroup(log: &str, bits: Option<&str>) -> Result<()> {
+    for (robust, count) in [(false, 1170), (true, 1752)] {
+        let prefix = format!("workgroup robust={robust}, zero and peer");
+        let ok = if let Some(bits) = bits {
+            let marker =
+                format!(", {bits} bits), {prefix} checks passed, dispatches={count} alternatives=");
+            log.lines().any(|line| {
+                let Some((driver, n)) = line.split_once(&marker) else {
+                    return false;
+                };
+                // Only 582 of the robust dispatches have partial descriptors.
+                driver.starts_with("software llvmpipe (")
+                    && n.parse::<u32>().is_ok_and(|n| n == 0 || robust && n <= 582)
+            })
+        } else {
+            let marker = format!("loader {prefix} dispatches captured, dispatches={count}");
+            log.lines().any(|line| line == marker)
+        };
+        ensure!(ok, "missing {prefix} evidence");
+    }
+    if bits.is_some() {
+        ensure!(log.lines().any(|line| matches!(line,
+            "workgroup robustness2 alignment=1, 582 short writes and payload guards verified"
+            | "workgroup robustness2 alignment=4, 582 short writes and payload guards verified"
+            | "workgroup robustness2 skipped, CPU lacks VK_EXT_robustness2 buffer access"
+        )), "missing workgroup robustness2 result or unsupported-device report");
+    }
+    Ok(())
+}
+
 fn imageless(log: &str, software: bool) -> Result<()> {
     for samples in [1, 4] {
         let label = format!("imageless samples={samples}, A/B/A");
@@ -568,6 +605,7 @@ pub fn vk_commands() -> Result<()> {
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     robust_buffers(&proof, None)?;
+    workgroup(&proof, None)?;
     robust_vertices(&proof, false)?;
     imageless(&proof, false)?;
     arithmetic_workload(&proof, false)?;
@@ -729,6 +767,60 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workgroup_requires_replay_partial_descriptors_and_the_expected_backend() {
+        let mut loader = String::new();
+        let mut software = String::new();
+        for (robust, count) in [(false, 1170), (true, 1752)] {
+            let tag = format!("workgroup robust={robust}, zero and peer");
+            loader.push_str(&format!(
+                "loader {tag} dispatches captured, dispatches={count}\n"
+            ));
+            software.push_str(&format!("software llvmpipe (LLVM 20, 128 bits), {tag} checks passed, dispatches={count} alternatives=0\n"));
+        }
+        let width = Some("128");
+        assert!(workgroup(&software, width).is_err());
+        let optional =
+            "workgroup robustness2 alignment=4, 582 short writes and payload guards verified";
+        software.push_str(optional);
+        workgroup(&software, width).unwrap();
+        workgroup(&loader, None).unwrap();
+        workgroup(
+            &software.replace(
+                optional,
+                "workgroup robustness2 skipped, CPU lacks VK_EXT_robustness2 buffer access",
+            ),
+            width,
+        )
+        .unwrap();
+        workgroup(
+            &software.replace("1752 alternatives=0", "1752 alternatives=582"),
+            width,
+        )
+        .unwrap();
+        assert!(workgroup(&software, Some("256")).is_err());
+        assert!(workgroup(&software, None).is_err());
+        assert!(workgroup(&loader, width).is_err());
+        assert!(
+            workgroup(
+                &software.replace("1170 alternatives=0", "1170 alternatives=1"),
+                width
+            )
+            .is_err()
+        );
+        assert!(
+            workgroup(
+                &software.replace("1752 alternatives=0", "1752 alternatives=583"),
+                width
+            )
+            .is_err()
+        );
+        for (log, width) in [(&software, width), (&loader, None)] {
+            assert!(workgroup(&log.replace("1752", "1751"), width).is_err());
+            assert!(workgroup(&log.replace("false", "true"), width).is_err());
+        }
+    }
+
     #[test]
     fn imageless_requires_both_sample_counts_and_independent_pixels() {
         let loader = "loader imageless samples=1, A/B/A targets captured\nloader imageless samples=4, A/B/A targets captured";
