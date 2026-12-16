@@ -4,6 +4,8 @@
 use g31_compiler::{Error, Expr::*, Type::*, *};
 #[path = "scalar/compute.rs"]
 mod compute;
+#[path = "scalar/indirect.rs"]
+mod indirect;
 #[path = "scalar/uniform.rs"]
 mod uniform;
 
@@ -21,6 +23,13 @@ fn run(k: &ScalarKernel, input: &[u32]) -> u32 {
 }
 
 fn execute(k: &ScalarKernel, b: &[u8], global_x: Option<u32>) -> u32 {
+    let (address, value) = execute_store(k, b, global_x);
+    assert_eq!(address, OUT + 4 * u64::from(global_x.unwrap_or(0)));
+    value
+}
+
+// Keep the actual decoded STORE address observable for suballocated SSBOs.
+fn execute_store(k: &ScalarKernel, b: &[u8], global_x: Option<u32>) -> (u64, u32) {
     assert_eq!(k.indexed(), global_x.is_some());
     let preload = load(b, 240);
     assert_eq!(preload & 0x7fff, u32::from(global_x.is_some()) << 12);
@@ -72,9 +81,8 @@ fn execute(k: &ScalarKernel, b: &[u8], global_x: Option<u32>) -> u32 {
         if i + 1 == k.stats().clauses {
             assert_eq!((fma, add & !63, mode), (0x701963, 0x62c40, 8));
             let addr = u64::from(read(add)) | (u64::from(read(add >> 3)) << 32);
-            assert_eq!(addr, OUT + 4 * u64::from(global_x.unwrap_or(0)));
             assert_eq!(header & !(63 << 18), 6 << 35);
-            return reg[(header >> 18 & 63) as usize].unwrap();
+            return (addr, reg[(header >> 18 & 63) as usize].unwrap());
         }
         let next_store = i + 2 == k.stats().clauses;
         assert_eq!(
