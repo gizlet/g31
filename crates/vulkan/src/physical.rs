@@ -20,6 +20,16 @@ pub(super) struct Physical {
     pub(crate) displays: crate::wsi::display::Displays,
 }
 impl Physical {
+    pub(super) fn clock(&self) -> Option<g31_abi::TimestampInfo> {
+        let mut info = g31_abi::TimestampInfo::default();
+        // SAFETY: Render pins this device and its full negotiated table.
+        let ok = unsafe {
+            let ops = self.render.api.compute_timestamp()?;
+            (ops.timestamp_info)(self.render.device, &mut info)
+        };
+        (ok && info.reserved == 0 && info.frequency_hz != 0 && (36..=64).contains(&info.valid_bits))
+            .then_some(info)
+    }
     pub(super) fn workgroup(&self) -> bool {
         // SAFETY: the optional table and open device share the lifetime of Render.
         unsafe {
@@ -257,6 +267,10 @@ unsafe extern "system" fn properties(
     }
     let l = &mut out.limits;
     l.max_memory_allocation_count = super::device::address::LIMIT;
+    if let Some(clock) = device.clock() {
+        l.timestamp_compute_and_graphics = vk::TRUE;
+        l.timestamp_period = (1_000_000_000_f64 / clock.frequency_hz as f64) as f32;
+    }
     // Only one shared u32 per invocation is currently lowered.
     if device.workgroup() {
         l.max_compute_shared_memory_size = crate::device::subgroup::MAX_LOCAL * 4;
@@ -411,12 +425,12 @@ unsafe extern "system" fn queue_properties(
             out.write(vk::QueueFamilyProperties {
                 queue_flags: flags,
                 queue_count: 1,
+                timestamp_valid_bits: physical.clock().map_or(0, |c| c.valid_bits),
                 min_image_transfer_granularity: vk::Extent3D {
                     width: 1,
                     height: 1,
                     depth: 1,
                 },
-                ..Default::default()
             })
         };
     }

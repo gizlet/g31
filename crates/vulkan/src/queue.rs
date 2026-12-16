@@ -6,7 +6,7 @@ mod layouts;
 mod render;
 #[cfg(test)]
 mod tests;
-use crate::device::{address, event, transfer};
+use crate::device::{address, event, query, transfer};
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -39,6 +39,7 @@ impl Budget {
         };
         let ops = 1 + match op {
             Op::Graphics(packet) => packet.preparation_ops(),
+            Op::Query(q) => q.extra_ops(),
             _ => 0,
         };
         if ops > MAX_OPS - self.ops || extra > INLINE_LIMIT - self.inline {
@@ -69,6 +70,7 @@ enum Op {
     Address(address::Recorded),
     Transfer(transfer::Recorded),
     Event(event::Recorded),
+    Query(query::Recorded),
     Secondary(Arc<Buffer>, Arc<AtomicBool>),
 }
 
@@ -230,8 +232,9 @@ impl Queue {
         let ticket = if batch.work.is_empty() {
             self.service.sync(submit)?
         } else {
+            let cancel = self.service.cancellation();
             self.service
-                .submit(submit, move || render::execute(batch.work))?
+                .submit(submit, move || render::execute(batch.work, cancel))?
         };
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
@@ -307,6 +310,7 @@ impl Batch {
                 }
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => self.work.push(Work::Event(event.resolve()?)),
+                Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
                 Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
@@ -416,6 +420,7 @@ impl Buffer {
                 Op::Compute(packet) => !packet.live(),
                 Op::Address(packet) => !packet.live(),
                 Op::Event(event) => !event.live(),
+                Op::Query(q) => !q.live(),
                 Op::Transfer(transfer) => transfer.resolve().is_err(),
                 Op::Layout(layout) => layout.resolve().is_err(),
                 Op::Secondary(child, generation) => {
@@ -468,6 +473,13 @@ impl Buffer {
         }
     }
 
+    pub(crate) fn query(
+        &self,
+        op: query::Recorded,
+        accesses: &[g31_execution::Access],
+    ) -> Result<()> {
+        self.data.lock().unwrap().push(Op::Query(op), accesses)
+    }
     pub(crate) fn event(&self, operation: event::Recorded) -> Result<()> {
         self.data.lock().unwrap().push(Op::Event(operation), &[])
     }
@@ -634,6 +646,19 @@ fn inspect_work<T>(buffer: &Arc<Buffer>, select: impl Fn(Work) -> Option<T>) -> 
         .into_iter()
         .map(|work| select(work).ok_or(Error::InvalidSync))
         .collect()
+}
+
+/// Drive real collection and retirement manually to count poll boundaries
+/// without conflating them with wall-clock scheduling of a test thread.
+#[cfg(test)]
+pub(crate) fn query_poll_fixture(
+    buffer: &Arc<Buffer>,
+    cancel: g31_execution::Cancellation,
+) -> Result<g31_execution::Poll> {
+    let jobs = inspect_work(buffer, |work| {
+        matches!(work, Work::Query(_)).then_some(work)
+    })?;
+    render::execute(jobs, cancel)
 }
 
 #[cfg(test)]

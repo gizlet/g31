@@ -52,6 +52,7 @@ pub(super) struct Enabled {
     pub(super) dynamic_rendering: bool,
     pub(super) imageless: bool,
     pub(super) zero_workgroup: bool,
+    pub(super) host_query_reset: bool,
 }
 
 impl Enabled {
@@ -78,6 +79,7 @@ impl Enabled {
             "descriptorBindingSampledImageUpdateAfterBind" => Some(&mut self.sampled_update),
             "descriptorBindingStorageBufferUpdateAfterBind" => Some(&mut self.update),
             "synchronization2" => Some(&mut self.synchronization2),
+            "hostQueryReset" => Some(&mut self.host_query_reset),
             "shaderZeroInitializeWorkgroupMemory" => Some(&mut self.zero_workgroup),
             "imagelessFramebuffer" => Some(&mut self.imageless),
             "dynamicRendering" => Some(&mut self.dynamic_rendering),
@@ -287,6 +289,7 @@ mod tests {
                         "maintenance4" => expected.maintenance4 = true,
                         "pipelineCreationCacheControl" => expected.cache_control = true,
                         "synchronization2" => expected.synchronization2 = true,
+                        "hostQueryReset" => expected.host_query_reset = true,
                         "shaderZeroInitializeWorkgroupMemory" => expected.zero_workgroup = true,
                         "imagelessFramebuffer" => expected.imageless = true,
                         "dynamicRendering" => expected.dynamic_rendering = true,

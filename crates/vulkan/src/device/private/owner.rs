@@ -142,4 +142,5 @@ macro_rules! sync_child {
 
 sync_child!(Semaphore);
 sync_child!(Event);
+sync_child!(QueryPool);
 sync_child!(Fence);

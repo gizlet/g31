@@ -159,6 +159,7 @@ pub(super) enum Work {
     Address(crate::device::address::Invocation),
     Transfer(crate::device::transfer::Invocation),
     Event(crate::device::event::Invocation),
+    Query(crate::device::query::Invocation),
 }
 
 impl Work {
@@ -169,6 +170,7 @@ impl Work {
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Address(invocation) => invocation.belongs_to(render),
             Self::Transfer(transfer) => transfer.belongs_to(render),
+            Self::Query(q) => q.belongs_to(render),
             Self::Event(_) => true, // single logical queue, validated at record time
         }
     }
@@ -176,7 +178,7 @@ impl Work {
 
 struct Active {
     api: &'static Api,
-    _work: Work,
+    work: Work,
     fence: Handle,
 }
 
@@ -189,6 +191,10 @@ impl Active {
         let (api, fence) = match &mut work {
             Work::Graphics(target) => target.start()?,
             Work::Address(dispatch) => match dispatch.start().map_err(|_| Error::DeviceLost)? {
+                Some(job) => job,
+                None => return Ok(None),
+            },
+            Work::Query(q) => match q.start()? {
                 Some(job) => job,
                 None => return Ok(None),
             },
@@ -226,18 +232,20 @@ impl Active {
         if fence.is_null() {
             return Err(Error::DeviceLost);
         }
-        Ok(Some(Self {
-            api,
-            fence,
-            _work: work,
-        }))
+        Ok(Some(Self { api, fence, work }))
     }
 
-    fn complete(&self) -> Result<bool> {
+    fn complete(&mut self, cancel: &g31_execution::Cancellation) -> Result<bool> {
         // SAFETY: the active job owns this live core fence.
         match unsafe { (self.api.fence_status)(self.fence) } {
             0 => Ok(false),
-            1 => Ok(true),
+            1 => {
+                if let Work::Query(q) = &mut self.work {
+                    cancel.check()?;
+                    q.complete(cancel)?;
+                }
+                Ok(true)
+            }
             code @ -4095..=-1 => Err(Error::FenceFailed(code)),
             _ => Err(Error::FenceUnknown),
         }
@@ -251,19 +259,28 @@ impl Drop for Active {
     }
 }
 
-pub(super) fn execute(work: Vec<Work>) -> Result<Poll> {
+pub(super) fn execute(work: Vec<Work>, cancel: g31_execution::Cancellation) -> Result<Poll> {
     let mut rest = work.into_iter();
+    cancel.check()?;
     let mut active = Active::begin(rest.next().ok_or(Error::InvalidRange)?)?;
     Ok(Box::new(move || {
-        if let Some(job) = &active
-            && !job.complete()?
-        {
-            return Ok(false);
+        // A running fence gets one poll. Synchronous resets and already
+        // retired work can progress without a 1 ms sleep per command.
+        // Bound a ready prefix so synchronous work still yields regularly.
+        for _ in 0..64 {
+            cancel.check()?;
+            if let Some(job) = &mut active
+                && !job.complete(&cancel)?
+            {
+                return Ok(false);
+            }
+            drop(active.take());
+            let Some(next) = rest.next() else {
+                return Ok(true);
+            };
+            cancel.check()?;
+            active = Active::begin(next)?;
         }
-        let Some(next) = rest.next() else {
-            return Ok(true);
-        };
-        active = Active::begin(next)?;
         Ok(false)
     }))
 }

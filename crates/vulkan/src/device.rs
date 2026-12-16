@@ -31,7 +31,7 @@ pub(super) mod subgroup;
 pub(crate) mod swapchain;
 mod sync;
 mod template;
-pub(crate) use sync::event;
+pub(crate) use sync::{event, query};
 #[cfg(test)]
 mod tests;
 pub(crate) mod transfer;
@@ -235,6 +235,8 @@ struct Logical {
     dynamic_rendering: bool,
     imageless: bool,
     zero_workgroup: bool,
+    host_query_reset: bool,
+    timestamp_bits: u32,
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -345,6 +347,8 @@ impl Logical {
             dynamic_rendering: false,
             imageless: false,
             zero_workgroup: false,
+            host_query_reset: false,
+            timestamp_bits: 0,
         }
     }
 }
@@ -471,6 +475,8 @@ pub(super) unsafe extern "system" fn open(
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;
         logical.zero_workgroup = enabled.zero_workgroup;
+        logical.host_query_reset = enabled.host_query_reset;
+        logical.timestamp_bits = physical.clock().map_or(0, |info| info.valid_bits);
         logical.max_buffer_size = physical.buffer_limit();
         logical.queue.synchronization2 = enabled.synchronization2;
         logical.queue.swapchain = info.enabled_extension_count != 0;

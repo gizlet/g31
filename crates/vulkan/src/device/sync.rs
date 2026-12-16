@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 mod barrier;
 pub(crate) mod event;
+pub(crate) mod query;
 mod submit;
 #[cfg(test)]
 mod tests;
@@ -284,6 +285,6 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkWaitSemaphores" => entry!(wait_points, vk::PFN_vkWaitSemaphores),
         b"vkSignalSemaphore" => entry!(signal, vk::PFN_vkSignalSemaphore),
         b"vkGetSemaphoreCounterValue" => entry!(value, vk::PFN_vkGetSemaphoreCounterValue),
-        _ => event::lookup(cmd),
+        _ => event::lookup(cmd).or_else(|| query::lookup(cmd)),
     }
 }
