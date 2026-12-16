@@ -7,6 +7,8 @@ use g31_compiler::graphics::{
 mod blocks;
 #[path = "graphics/draw.rs"]
 mod draw;
+#[path = "graphics/dynamic.rs"]
+mod dynamic;
 #[path = "graphics/feedback.rs"]
 mod feedback;
 #[path = "graphics/generated.rs"]

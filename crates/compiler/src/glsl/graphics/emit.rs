@@ -440,6 +440,9 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
+                Expr::Input(_, super::TABLE_INPUT) => {
+                    self.table(i, dst, free & !(1 << dst), line)?
+                }
                 Expr::Input(_, BLOCK_INPUT) => Op::Push {
                     dst,
                     word: self.block_word(i, line)?,
@@ -780,6 +783,15 @@ fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u128 {
         }
         if let Expr::Input(_, index) = node {
             mask |= 1 << index;
+            if index == super::TABLE_INPUT
+                && let Ok(n) = shader.tables.binary_search_by_key(&i, |t| t.output)
+            {
+                let table = &shader.tables[n];
+                live[table.index] = true;
+                for &id in &table.candidates {
+                    live[id] = true;
+                }
+            }
         }
         for dep in node.sources() {
             live[dep] = true;

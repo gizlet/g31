@@ -63,6 +63,23 @@ fn positions(
     Ok((shape, words))
 }
 
+// One FAU word carries the integer selector and a second word carries
+// integer one. The stage linker checks the remaining live lanes, other
+// uniforms and literals against the same 64-word limit.
+const MAX_CASES: u32 = 64 - 2;
+
+struct Dynamic {
+    index: Word,
+    count: u32,
+    stride: u32,
+}
+struct Resolved {
+    shape: Shape,
+    block: usize,
+    offsets: Vec<u32>,
+    dynamic: Option<Dynamic>,
+}
+
 impl Declarations {
     /// Single static expression for tools and tests. Unknown roots, dynamic
     /// indices and aggregate loads are diagnosed, never treated as offset zero.
@@ -89,6 +106,59 @@ impl Declarations {
     /// Invoke before Reader consumes an identifier. On a miss, consume
     /// nothing and allow the original expression parser to handle the name.
     pub(in super::super) fn operand(&mut self, p: &mut Parser<'_>) -> Result<Option<Selection>> {
+        Ok(self.read(p, &|_| false)?.map(|(selection, _)| selection))
+    }
+
+    fn intern(&mut self, word: Word) -> usize {
+        *self
+            .inputs
+            .entry((word.block, word.offset))
+            .or_insert_with(|| {
+                let slot = self.words.len();
+                self.words.push(word);
+                slot
+            })
+    }
+
+    /// Resolve a single dynamic member array index. Block instance indices
+    /// and any subscripts in the selector itself must remain static. Pack
+    /// slots by element, then by the selected logical component order.
+    pub(in super::super) fn read(
+        &mut self,
+        p: &mut Parser<'_>,
+        allow_dynamic: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(Selection, Option<usize>)>> {
+        let Some(Resolved {
+            shape,
+            block,
+            offsets,
+            dynamic,
+        }) = self.resolve(p, allow_dynamic)?
+        else {
+            return Ok(None);
+        };
+        let (selector, count, stride) = dynamic.map_or((None, 1, 0), |d| {
+            (Some(self.intern(d.index)), d.count, d.stride)
+        });
+        let mut slots = super::super::reserve(offsets.len() * count as usize)
+            .map_err(|_| error(p.current().line, "uniform table allocation failed"))?;
+        for element in 0..count {
+            for &base in &offsets {
+                slots.push(self.intern(Word {
+                    block,
+                    offset: base + stride * element,
+                    scalar: shape.scalar,
+                }));
+            }
+        }
+        Ok(Some((Selection { shape, slots }, selector)))
+    }
+
+    fn resolve(
+        &self,
+        p: &mut Parser<'_>,
+        allow_dynamic: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<Resolved>> {
         let root = p.current();
         let Some(def) = self.definitions.iter().find(|d| match &d.instance {
             Some(instance) => instance == root.text,
@@ -107,6 +177,7 @@ impl Declarations {
         let block = def.first + element as usize;
         let mut node = &*def.record;
         let mut offset = 0;
+        let mut dynamic = None;
         loop {
             match &node.kind {
                 Kind::Record(_, fields) => {
@@ -119,26 +190,52 @@ impl Declarations {
                     node = &field.node;
                 }
                 Kind::Array(next, count, stride) => {
-                    offset += index(p, *count)? * stride;
+                    if p.current().text == "["
+                        && p.tokens[p.at + 1]
+                            .text
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_')
+                        && allow_dynamic(p.tokens[p.at + 1].text)
+                    {
+                        let line = p.take()?.line;
+                        if dynamic.is_some() || *count > MAX_CASES {
+                            return Err(error(
+                                line,
+                                "unsupported dynamic uniform array dimensions",
+                            ));
+                        }
+                        let bad =
+                            error(line, "expected a scalar int or uint uniform block selector");
+                        let s = self.resolve(p, &|_| false)?.ok_or(bad)?;
+                        if !matches!(s.shape.scalar, super::Scalar::Int | super::Scalar::Uint)
+                            || s.offsets.len() != 1
+                        {
+                            return Err(bad);
+                        }
+                        p.expect("]")?;
+                        dynamic = Some(Dynamic {
+                            index: Word {
+                                block: s.block,
+                                offset: s.offsets[0],
+                                scalar: s.shape.scalar,
+                            },
+                            count: *count,
+                            stride: *stride,
+                        });
+                    } else {
+                        offset += index(p, *count)? * stride;
+                    }
                     node = next;
                 }
                 Kind::Value(shape, row_major, _) => {
                     let (shape, offsets) = positions(p, *shape, offset, *row_major)?;
-                    let mut slots = Vec::new();
-                    for offset in offsets {
-                        let word = Word {
-                            block,
-                            offset,
-                            scalar: shape.scalar,
-                        };
-                        let slot = self.inputs.entry((block, offset)).or_insert_with(|| {
-                            let slot = self.words.len();
-                            self.words.push(word);
-                            slot
-                        });
-                        slots.push(*slot);
-                    }
-                    return Ok(Some(Selection { shape, slots }));
+                    return Ok(Some(Resolved {
+                        shape,
+                        block,
+                        offsets,
+                        dynamic,
+                    }));
                 }
             }
             if matches!(node.kind, Kind::Record(..)) {

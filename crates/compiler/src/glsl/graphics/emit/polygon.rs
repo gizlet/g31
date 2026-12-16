@@ -126,8 +126,13 @@ impl Recipe {
                     | Op::AttributeAt(_)
                     | Op::Move { .. }
                     | Op::Push { .. }
+                    | Op::SelectWord { .. }
                     | Op::Arithmetic {
-                        op: Alu::Fma(..) | Alu::FMul(..) | Alu::FAdd(..) | Alu::FSub(..),
+                        op: Alu::Fma(..)
+                            | Alu::FMul(..)
+                            | Alu::FAdd(..)
+                            | Alu::FSub(..)
+                            | Alu::Sub(..),
                         ..
                     }
                     | Op::VaryingAddress(_)

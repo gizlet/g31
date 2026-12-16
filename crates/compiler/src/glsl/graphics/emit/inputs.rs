@@ -1,10 +1,52 @@
 //! Resolve block reads after raster and transform feedback have both
 //! allocated their ordinary uniforms. Slot order stays independent of draw
 //! state. Each hardware program still has its own compact push table.
-use super::{Emitter, Program, Push, Result, Shader, Stage, blocks, error};
+use super::{Alu, Emitter, Op, Program, Push, Result, Shader, Stage, blocks, error};
 use std::sync::Arc;
 
 impl Emitter<'_> {
+    /// The index stays in integer registers. Starting at zero, select
+    /// the current candidate on equality then decrement the residual.
+    /// An unmatched index never accesses data outside the table.
+    pub(super) fn table(&mut self, node: usize, dst: u8, free: u16, line: usize) -> Result<Op> {
+        let n = self
+            .shader
+            .tables
+            .binary_search_by_key(&node, |t| t.output)
+            .map_err(|_| error(line, "missing uniform table"))?;
+        let table = &self.shader.tables[n];
+        if free.count_ones() < 1 + u32::from(table.candidates.len() > 1) {
+            return Err(error(line, "uniform table register pressure"));
+        }
+        let index = free.trailing_zeros() as u8;
+        let one = (free & (free - 1)).trailing_zeros() as u8;
+        self.emit(Op::Push {
+            dst: index,
+            word: self.block_word(table.index, line)?,
+        })?;
+        if table.candidates.len() > 1 {
+            // Raw i32 one. A floating-point 1.0 would step by 0x3f800000.
+            let literal = self.literal(one, 1, line)?;
+            self.emit(literal)?;
+        }
+        for (i, &candidate) in table.candidates.iter().enumerate() {
+            let select = Op::SelectWord {
+                dst,
+                index,
+                word: self.block_word(candidate, line)?,
+                first: i == 0,
+            };
+            if i + 1 == table.candidates.len() {
+                return Ok(select);
+            }
+            self.emit(select)?;
+            self.emit(Op::Arithmetic {
+                dst: index,
+                op: Alu::Sub(index, one),
+            })?;
+        }
+        Err(error(line, "empty uniform table"))
+    }
     pub(super) fn block_word(&self, node: usize, line: usize) -> Result<u8> {
         let missing = error(line, "unbound uniform block input");
         let index = self

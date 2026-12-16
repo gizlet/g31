@@ -412,6 +412,14 @@ pub enum GraphicsOp {
         dst: u8,
         word: u8,
     },
+    /// CSEL.i32.eq comparing the residual index with zero. Select an
+    /// unmodified FAU word or preserve the accumulated result.
+    SelectWord {
+        dst: u8,
+        index: u8,
+        word: u8,
+        first: bool,
+    },
     Arithmetic {
         dst: u8,
         op: Alu,
@@ -465,6 +473,7 @@ impl GraphicsOp {
             Some(
                 Push { .. }
                     | SignedPush { .. }
+                    | SelectWord { .. }
                     | Move { .. }
                     | Arithmetic { .. }
                     | Interpolate
@@ -566,6 +575,27 @@ impl GraphicsOp {
             Move { dst, src } => {
                 let (regs, sel) = ports(dst, &[src], false)?;
                 clause(regs, 0x701968 | sel, ADD_NOP, header)
+            }
+            SelectWord {
+                dst,
+                index,
+                word,
+                first,
+            } => {
+                if word >= 64 {
+                    return Err(Error::InvalidUniform);
+                }
+                if dst == index {
+                    return Err(Error::InvalidRegister);
+                }
+                let src = [index, dst];
+                let (regs, s) = ports(dst, &src[..if first { 1 } else { 2 }], false)?;
+                // The integer comparison sources cannot use port 2.
+                // Selector 3 is hardwired zero, 4/5 address a FAU pair.
+                let fallback = if first { 3 } else { s >> 3 };
+                let candidate = 4 + u32::from(word & 1);
+                let fma = 0x2e3000 | (s & 7) | 3 << 3 | candidate << 6 | fallback << 9;
+                clause(regs | u128::from(0x80 + word / 2), fma, ADD_NOP, header)
             }
             SignedPush { dst, word } => {
                 if word >= 64 {

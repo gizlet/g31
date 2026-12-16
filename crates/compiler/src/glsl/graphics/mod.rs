@@ -103,6 +103,7 @@ pub struct Shader<'a> {
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
+    tables: Vec<Table>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -173,6 +174,16 @@ const DRAW_INPUT: u8 = 67;
 // One dependency bit for all block loads. The node identity, not a
 // truncated shader input number, identifies each logical block word.
 const BLOCK_INPUT: u8 = 70;
+// These are not extra physical uniform slots. All candidates precede
+// their selector node, allowing the ordinary backward liveness pass to
+// mark just the lanes which survive swizzles and unused outputs.
+const TABLE_INPUT: u8 = 71;
+#[derive(Debug)]
+struct Table {
+    output: usize,
+    index: usize,
+    candidates: Vec<usize>,
+}
 
 struct Reader<'a> {
     p: Parser<'a>,
@@ -183,6 +194,7 @@ struct Reader<'a> {
     uniforms: Vec<Decl<'a>>,
     blocks: blocks::Declarations,
     block_nodes: Vec<usize>,
+    tables: Vec<Table>,
     input: Option<Decl<'a>>,
     output: Option<Decl<'a>>,
     extra: Vec<(Decl<'a>, Option<Value>)>,
@@ -526,9 +538,10 @@ impl<'a> Reader<'a> {
         let t = self.p.current();
         let mut lhs = if self.blocks.has_blocks()
             && self.lookup(t.text).is_none()
-            && let Some(selection) = self.blocks.operand(&mut self.p)?
-        {
-            self.block_value(selection, t.line)?
+            && let Some((selection, index)) = self.blocks.read(&mut self.p, &|root| {
+                !self.names.iter().any(|(s, _)| *s == root)
+            })? {
+            self.block_value(selection, index, t.line)?
         } else {
             self.primary(depth)?
         };
@@ -590,7 +603,23 @@ impl<'a> Reader<'a> {
         Ok(lhs)
     }
 
-    fn block_value(&mut self, selection: blocks::Selection, line: usize) -> Result<Value> {
+    fn block_node(&mut self, slot: usize, line: usize) -> Result<usize> {
+        if slot == self.block_nodes.len() {
+            let id = self.p.push(Expr::Input(Type::F32, BLOCK_INPUT), line)?;
+            self.block_nodes.push(id);
+        }
+        self.block_nodes
+            .get(slot)
+            .copied()
+            .ok_or(error(line, "invalid block input"))
+    }
+
+    fn block_value(
+        &mut self,
+        selection: blocks::Selection,
+        index: Option<usize>,
+        line: usize,
+    ) -> Result<Value> {
         if selection.shape.scalar != blocks::Scalar::Float {
             return Err(error(
                 line,
@@ -599,18 +628,31 @@ impl<'a> Reader<'a> {
         }
         let mut value = Value {
             idx: [0; 16],
-            len: selection.slots.len(),
+            len: usize::from(selection.shape.rows) * usize::from(selection.shape.columns),
             columns: usize::from(selection.shape.columns),
         };
-        for (dest, slot) in value.idx.iter_mut().zip(selection.slots) {
-            if slot == self.block_nodes.len() {
-                let id = self.p.push(Expr::Input(Type::F32, BLOCK_INPUT), line)?;
-                self.block_nodes.push(id);
+        if let Some(slot) = index {
+            let index = self.block_node(slot, line)?;
+            let mut ids = selection.slots;
+            for id in &mut ids {
+                *id = self.block_node(*id, line)?;
             }
-            *dest = *self
-                .block_nodes
-                .get(slot)
-                .ok_or(error(line, "invalid block input"))?;
+            for lane in 0..value.len {
+                let output = self.p.push(Expr::Input(Type::F32, TABLE_INPUT), line)?;
+                let mut candidates = reserve(ids.len() / value.len)
+                    .map_err(|_| error(line, "uniform table allocation failed"))?;
+                candidates.extend(ids[lane..].iter().step_by(value.len).copied());
+                self.tables.push(Table {
+                    output,
+                    index,
+                    candidates,
+                });
+                value.idx[lane] = output;
+            }
+        } else {
+            for (dest, slot) in value.idx.iter_mut().zip(selection.slots) {
+                *dest = self.block_node(slot, line)?;
+            }
         }
         Ok(value)
     }
@@ -1023,6 +1065,7 @@ impl<'a> Reader<'a> {
             uniforms: self.uniforms,
             blocks: self.blocks,
             block_nodes: self.block_nodes,
+            tables: self.tables,
             input: self.input,
             output: self.output,
             extra: self.extra,
@@ -1175,6 +1218,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         blocks: blocks::Declarations::new(stage, language, 72),
         block_nodes: Vec::new(),
+        tables: Vec::new(),
         input: None,
         output: None,
         extra: Vec::new(),

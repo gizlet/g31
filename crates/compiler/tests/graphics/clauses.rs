@@ -132,6 +132,13 @@ pub(super) fn model_exports<const N: usize>(
                 let word = (2 * pair + (add & 1)) as usize;
                 r[((a >> 16) & 63) as usize] = push[word] as i32 as f32;
             }
+            op if op & !63 == 0xbd600 => {
+                assert_eq!((msg, fma), (0, 0x701963));
+                let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63];
+                let lhs = r[ports[(op & 7) as usize] as usize].to_bits();
+                let rhs = r[ports[((op >> 3) & 7) as usize] as usize].to_bits();
+                r[((a >> 16) & 63) as usize] = f32::from_bits(lhs.wrapping_sub(rhs));
+            }
             0x3d964 => {
                 assert_eq!(msg, 0);
                 let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
@@ -144,7 +151,16 @@ pub(super) fn model_exports<const N: usize>(
                     _ => panic!("unexpected selector"),
                 };
                 let x = get(fma);
-                let v = if fma & !7 == 0x701968 {
+                let v = if fma & !0xfff == 0x2e3000 {
+                    assert_eq!((fma >> 3) & 7, 3);
+                    assert!((4..=5).contains(&((fma >> 6) & 7)));
+                    assert_ne!((a >> 8) & 0x80, 0);
+                    if x.to_bits() == get(fma >> 3).to_bits() {
+                        get(fma >> 6)
+                    } else {
+                        get(fma >> 9)
+                    }
+                } else if fma & !7 == 0x701968 {
                     x
                 } else {
                     let y = get(fma >> 3);
