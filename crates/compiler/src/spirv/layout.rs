@@ -9,6 +9,9 @@ pub(super) struct Layout {
     // Includes required tail padding for records and arrays. A direct
     // three-component vector can share its fourth word with a scalar.
     size: u32,
+    // A parent must respect the padded size above for layout validation.
+    // The descriptor only needs to account for the declared data extent.
+    pub(super) occupied: u32,
     // Valid starts modulo 16 in four-byte steps. A relaxed direct vector
     // member must not straddle 16 bytes, including inside arrays of structs.
     starts: u8,
@@ -25,12 +28,14 @@ impl Layout {
             Kind::Scalar(_) => Some(Self {
                 align: 4,
                 size: 4,
+                occupied: 4,
                 starts: 15,
                 standard: false,
             }),
             Kind::Vector(_, width @ 2..=4) => Some(Self {
                 align: if width == 2 { 8 } else { 16 },
                 size: width * 4,
+                occupied: width * 4,
                 starts: (1 << (5 - width)) - 1,
                 standard: false,
             }),
@@ -52,9 +57,8 @@ impl Layout {
         if !stride.is_multiple_of(align) || stride < item.size {
             return None;
         }
-        let size = n
-            .checked_sub(1)?
-            .checked_mul(stride)?
+        let last = n.checked_sub(1)?.checked_mul(stride)?;
+        let size = last
             .checked_add(item.size)?
             .checked_next_multiple_of(align)?;
         let mut starts = 15;
@@ -65,6 +69,7 @@ impl Layout {
         Some(Self {
             align,
             size,
+            occupied: last.checked_add(item.occupied)?,
             starts,
             standard: item.standard || !stride.is_multiple_of(16),
         })
@@ -79,10 +84,12 @@ impl Layout {
         let mut align = 4;
         let mut starts = 15;
         let mut standard = false;
+        let mut occupied = 0;
         let mut positions = reserve(fields.len()).ok()?;
         for (index, &field) in fields.iter().enumerate() {
             let start = offsets.get(ty, index)?;
             let child = Self::element(ids, field)?;
+            occupied = occupied.max(start.checked_add(child.occupied)?);
             align = align.max(child.align);
             starts &= child.starts_at(start);
             standard |= child.standard;
@@ -113,6 +120,7 @@ impl Layout {
         Some(Self {
             align,
             size,
+            occupied,
             starts,
             standard,
         })

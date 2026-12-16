@@ -87,6 +87,15 @@ pub struct UniformWord {
     pub offset: u32,
 }
 
+/// Declared span of one fixed Uniform Block, including unused members
+/// and internal gaps up to the last data byte. Final padding is excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniformBlock {
+    pub set: u32,
+    pub binding: u32,
+    pub bytes: u32,
+}
+
 #[derive(Debug)]
 pub struct Module {
     pub kernel: ScalarKernel,
@@ -98,6 +107,9 @@ pub struct Module {
     pub push_bytes: u32,
     /// Additional packed words following the full declared push range.
     pub uniforms: Vec<UniformWord>,
+    /// One entry per declared Uniform variable, in SPIR-V ID order.
+    /// The caller applies device and descriptor-type limits separately.
+    pub uniform_blocks: Vec<UniformBlock>,
     /// True if any declared uniform block requires uniformBufferStandardLayout.
     pub standard_layout: bool,
 }
@@ -866,8 +878,9 @@ pub fn compile_spirv(
     let ssbo = vars[0].ok_or(Layout)? as usize;
     let d = parser.ids[ssbo].decorations;
     let mut blocks = 0;
+    let mut uniform_blocks = Vec::new();
     for (i, slot) in parser.ids.iter().enumerate() {
-        if matches!(slot.kind, Kind::UniformBlock(_)) {
+        if let Kind::UniformBlock(ty) = slot.kind {
             let u = slot.decorations;
             if (u.set, u.binding) == (d.set, d.binding) {
                 return Err(Layout);
@@ -878,6 +891,15 @@ pub fn compile_spirv(
                 }
                 blocks += 1;
             }
+            let Some(Kind::Struct(_, Some(layout))) = id(&parser.ids, ty) else {
+                return Err(Layout);
+            };
+            uniform_blocks.try_reserve(1).map_err(|_| ResourceLimit)?;
+            uniform_blocks.push(UniformBlock {
+                set: u.set.ok_or(Layout)?,
+                binding: u.binding.ok_or(Layout)?,
+                bytes: layout.occupied,
+            });
         }
     }
     let expected = if version < 0x10400 {
@@ -927,6 +949,7 @@ pub fn compile_spirv(
     };
     Ok(Module {
         uniforms: parser.uniforms,
+        uniform_blocks,
         standard_layout: parser.standard_layout,
         kernel: lower(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
         set: d.set.ok_or(Layout)?,

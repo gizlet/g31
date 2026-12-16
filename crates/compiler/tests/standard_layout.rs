@@ -1,6 +1,6 @@
 //! Real glslang modules checked with spirv-val's default, standard and
 //! scalar switches. See shaders/standard-layout/README.md for reproduction.
-use g31_compiler::spirv::{Module, UniformWord, compile_spirv};
+use g31_compiler::spirv::{Module, UniformBlock, UniformWord, compile_spirv};
 
 fn fixture(case: &str, env: &str, mode: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -15,6 +15,14 @@ fn slot(offset: u32) -> UniformWord {
         set: 0,
         binding: 3,
         offset,
+    }
+}
+
+fn block(set: u32, binding: u32, bytes: u32) -> UniformBlock {
+    UniformBlock {
+        set,
+        binding,
+        bytes,
     }
 }
 
@@ -49,6 +57,22 @@ fn raw_and_optimized_declarations_match_vulkan_layout_requirements() {
                         };
                     assert_eq!(m.standard_layout, required, "{case} {env} {mode}");
                     assert_eq!(m.uniforms, expected.map(slot));
+                    // End of the last declared component, measured from
+                    // the block start. glslang removes unused fields in
+                    // two fixtures without moving the surviving fields.
+                    let sizes = match (name, mode) {
+                        ("uint4", _) => [16, 52],
+                        ("uvec2" | "rows", _) => [24, 40],
+                        ("nested", "raw") | ("latent", "raw") => [24, 68],
+                        ("nested", "opt") => [16, 40],
+                        ("tail", _) => [12, 20],
+                        ("aligned", _) => [32, 32],
+                        ("scalar" | "latent", _) => [8, 8],
+                        ("straddle", _) => [32, 72],
+                        _ => unreachable!(),
+                    };
+                    let size = sizes[usize::from(layout == "std140")];
+                    assert_eq!(m.uniform_blocks, [block(0, 3, size)], "{case} {env} {mode}");
                     assert_eq!(
                         (m.set, m.binding, m.push_bytes, m.local_size),
                         (0, 0, 0, [7, 1, 1])
@@ -140,6 +164,7 @@ fn strides_element_sizes_and_bounds_are_checked_before_use() {
     padded[s] = 32;
     let m = compile(&padded).unwrap();
     assert_eq!(m.uniforms, [slot(36), slot(64)]);
+    assert_eq!(m.uniform_blocks, [block(0, 3, 72)]);
     assert!(!m.standard_layout);
     // The storage output remains a single, exactly contiguous u32 stream.
     let ssbo = ops(&w, 71)
@@ -281,6 +306,9 @@ fn relaxed_vectors_cannot_straddle_inside_nested_records_or_later_array_elements
     let m = compile(&w).unwrap();
     assert!(!m.standard_layout);
     assert_eq!(m.uniforms, [slot(24), slot(36)]);
+    // Each record has a uvec2 at offset 4. End at 32 + 4 + 8,
+    // independently of the required alignment of the enclosing record.
+    assert_eq!(m.uniform_blocks, [block(0, 3, 44)]);
     // At stride 24 the second vector crosses byte 32. Moving the root
     // to offset 8 instead causes the first one to cross byte 16.
     bad(&w, size, 24);
@@ -315,6 +343,74 @@ fn truncated_and_extreme_layout_declarations_never_allocate_by_element_count() {
     let count = ops(&w, 43).find(|&i| w[i + 2] == w[array + 3]).unwrap();
     // A very large legal declaration still reflects only two accesses.
     w[count + 3] = u32::MAX / 4;
-    assert_eq!(compile(&w).unwrap().uniforms, [slot(4), slot(12)]);
+    let module = compile(&w).unwrap();
+    assert_eq!(module.uniforms, [slot(4), slot(12)]);
+    assert_eq!(module.uniform_blocks, [block(0, 3, u32::MAX - 3)]);
     bad(&w, count + 3, u32::MAX / 4 + 1);
+}
+
+#[test]
+fn unused_tail_can_cross_either_device_limit_without_adding_any_active_word() {
+    let bytes = fixture("latent-std430", "1.2", "raw");
+    let mut w: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let array = nth(&w, 28, 0);
+    let count = ops(&w, 43).find(|&i| w[i + 2] == w[array + 3]).unwrap() + 3;
+    // Two uint reads followed by a statically unused array at offset 8.
+    for size in [252, 256, 260, 16380, 16384, 16388, u32::MAX - 3] {
+        w[count] = (size - 8) / 4;
+        let module = compile(&w).unwrap();
+        assert_eq!(module.uniforms, [slot(0), slot(4)]);
+        assert_eq!(module.uniform_blocks, [block(0, 3, size)]);
+        assert_eq!(module.kernel.stats().input_words, 2);
+    }
+    bad(&w, count, w[count] + 1);
+}
+
+#[test]
+fn block_spans_preserve_sets_bindings_and_exclude_push_and_storage() {
+    let mixed = compile_spirv(include_bytes!("shaders/uniform-vk-mixed.spv"), "main", &[]).unwrap();
+    let mut declarations = mixed.uniform_blocks;
+    declarations.sort_by_key(|b| (b.set, b.binding));
+    assert_eq!(
+        declarations,
+        [block(0, 3, 256), block(0, 4, 16384), block(1, 3, 20)]
+    );
+    let wide = compile_spirv(include_bytes!("shaders/uniform-vk-float.spv"), "main", &[]).unwrap();
+    assert_eq!(wide.uniform_blocks, [block(1, 2, 16388)]);
+    let none = compile_spirv(include_bytes!("shaders/indexed-vk-1.0.spv"), "main", &[]).unwrap();
+    assert!(none.uniform_blocks.is_empty());
+}
+
+#[test]
+fn an_unread_uniform_variable_still_has_its_own_declaration() {
+    let bytes = fixture("uint4-std430", "1.1", "opt");
+    let mut w: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let fresh = w[3];
+    w[3] += 1;
+    // Reuse the first uniform's type for a completely unused second
+    // variable. In SPIR-V 1.3 Uniform is absent from OpEntryPoint.
+    let var = ops(&w, 59).find(|&i| w[i + 3] == 2).unwrap();
+    let ty = w[var + 1];
+    let fun = nth(&w, 54, 0);
+    w.splice(fun..fun, [4 << 16 | 59, ty, fresh, 2]);
+    let ann = nth(&w, 71, 0);
+    w.splice(
+        ann..ann,
+        [4 << 16 | 71, fresh, 34, 1, 4 << 16 | 71, fresh, 33, 7],
+    );
+    let m = compile(&w).unwrap();
+    assert_eq!(m.uniforms, [slot(4), slot(12)]);
+    assert_eq!(m.uniform_blocks, [block(0, 3, 16), block(1, 7, 16)]);
 }
