@@ -104,8 +104,6 @@ unsafe fn compile(
         let a = items(v.p_vertex_attribute_descriptions, 1)?[0];
         if b.binding != 0
             || b.input_rate != vk::VertexInputRate::VERTEX
-            || !b.stride.is_multiple_of(4)
-            || b.stride > 2048
             || a.binding != 0
             || a.location != 0
             || a.format != vk::Format::R32G32_SFLOAT
@@ -172,16 +170,22 @@ unsafe fn compile(
         if write.blend_enable != 0 || write.color_write_mask != vk::ColorComponentFlags::RGBA {
             return Err(UNSUPPORTED);
         }
-        let (mut dyn_view, mut dyn_scissor) = (false, false);
+        let (mut dyn_view, mut dyn_scissor, mut dynamic_stride) = (false, false, false);
         if !info.p_dynamic_state.is_null() {
             let states = state!(info.p_dynamic_state, PIPELINE_DYNAMIC_STATE_CREATE_INFO);
             for value in items(states.p_dynamic_states, states.dynamic_state_count)? {
                 match *value {
                     vk::DynamicState::VIEWPORT if !dyn_view => dyn_view = true,
                     vk::DynamicState::SCISSOR if !dyn_scissor => dyn_scissor = true,
+                    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE if !dynamic_stride => {
+                        dynamic_stride = true
+                    }
                     _ => return Err(UNSUPPORTED),
                 }
             }
+        }
+        if !dynamic_stride && (b.stride > 2048 || !b.stride.is_multiple_of(4)) {
+            return Err(UNSUPPORTED);
         }
         let view = state!(info.p_viewport_state, PIPELINE_VIEWPORT_STATE_CREATE_INFO);
         if view.viewport_count != 1 || view.scissor_count != 1 {
@@ -247,6 +251,7 @@ unsafe fn compile(
             alpha_to_coverage: samples.alpha_to_coverage_enable != 0,
             dynamic,
             stride: b.stride,
+            dynamic_stride,
             offset: a.offset,
             viewport,
             scissor,

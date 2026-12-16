@@ -50,15 +50,16 @@ pub(super) fn split(
 }
 
 impl<M, P> Vertices<M, P> {
-    pub(super) fn range(&self, stride: u32) -> Option<Range<u64>> {
+    pub(super) fn range(&self) -> Option<Range<u64>> {
         if let Some(s) = &self.indices {
             // Indices are device data, so account for the whole binding.
-            return Some(self.offset..self.offset + s.request.vertex_bytes);
+            return (s.request.vertex_bytes != 0)
+                .then_some(self.offset..self.offset + s.request.vertex_bytes);
         }
         let (n, stride) = match self.fetch {
-            Fetch::Direct => (self.count, stride),
+            Fetch::Direct => (self.count, self.stride),
             Fetch::Boundary(0) => return None,
-            Fetch::Boundary(n) => (u32::from(n), stride),
+            Fetch::Boundary(n) => (u32::from(n), self.stride),
             Fetch::Prepared => (self.count, 8),
         };
         Some(self.offset..self.offset + u64::from(n - 1) * u64::from(stride) + 8)
@@ -129,8 +130,7 @@ impl Invocation {
             return Err(Error::DeviceLost);
         }
         let dst = scratch.stream(v.pipeline.device, render, 24)?;
-        let ops =
-            transfer::Invocation::pad_vertices(&v.buffer, v.offset, v.pipeline.stride, n, dst)?;
+        let ops = transfer::Invocation::pad_vertices(&v.buffer, v.offset, v.stride, n, dst)?;
         v.buffer = dst.clone();
         v.offset = 0;
         v.fetch = Fetch::Prepared;

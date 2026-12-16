@@ -45,6 +45,7 @@ unsafe fn record(
             {
                 return Err(UNSUPPORTED);
             }
+            let active_stride = state.stride(&p)?;
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.
             let index = base
@@ -74,16 +75,18 @@ unsafe fn record(
                 .transpose()?;
             let input = state.input.as_ref().ok_or(INVALID)?;
             let count = count / 3 * 3;
-            let stride = u64::from(p.stride);
+            let stride = u64::from(active_stride);
             let (start, count, tail) = if index.is_some() {
-                if !(input.offset + u64::from(p.offset)).is_multiple_of(4) {
+                if !(input.offset + u64::from(p.offset)).is_multiple_of(4)
+                    || input.offset == input.end && !p.layout.robust
+                {
                     return Err(INVALID);
                 }
                 (input.offset, count, None)
             } else {
                 let start = input.offset + u64::from(p.offset) + u64::from(first) * stride;
                 let (count, tail) =
-                    robust::split(start, input.end, p.stride, count, p.layout.robust)?;
+                    robust::split(start, input.end, active_stride, count, p.layout.robust)?;
                 (start, count, tail)
             };
             // The simple vertex shader has no side effects. If no sample is
@@ -122,7 +125,7 @@ unsafe fn record(
                         count: n,
                         base,
                         attribute: p.offset,
-                        stride: p.stride,
+                        stride: active_stride,
                         robust: p.layout.robust.into(),
                     },
                 });
@@ -130,6 +133,7 @@ unsafe fn record(
                     indices,
                     fetch,
                     parameters,
+                    stride: active_stride,
                     buffer: input.binding.clone(),
                     pipeline: state.pipeline.clone(),
                     offset: if index.is_some() { input.offset } else { at },

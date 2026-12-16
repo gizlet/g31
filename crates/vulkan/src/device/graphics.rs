@@ -81,6 +81,7 @@ pub(super) struct Pipeline {
     alpha_to_coverage: bool,
     dynamic: bool,
     stride: u32,
+    dynamic_stride: bool,
     offset: u32,
     viewport: Option<[u32; 2]>,
     scissor: Option<[u32; 2]>,
@@ -91,6 +92,7 @@ pub(super) struct State {
     pipeline: Weak<Pipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],
     input: Option<Input>,
+    dynamic_stride: Option<u32>,
     index: Option<(Input, u32)>,
     viewport: Option<[u32; 2]>,
     scissor: Option<[u32; 2]>,
@@ -98,11 +100,34 @@ pub(super) struct State {
 impl State {
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {
         self.pipeline = Arc::downgrade(pipeline);
+        if !pipeline.dynamic_stride {
+            self.dynamic_stride = None;
+        }
         if pipeline.viewport.is_some() {
             self.viewport = None
         }
         if pipeline.scissor.is_some() {
             self.scissor = None
+        }
+    }
+
+    fn stride(&self, pipeline: &Pipeline) -> Result<u32> {
+        match (pipeline.dynamic_stride, self.dynamic_stride) {
+            (false, None) => Ok(pipeline.stride),
+            (true, Some(value)) => {
+                // The profile fetches a single R32G32_SFLOAT attribute.
+                // VUID-vkCmdBindVertexBuffers2-pStrides-06209 permits zero.
+                if value != 0 && value < pipeline.offset + 8 {
+                    return Err(INVALID);
+                }
+                if !value.is_multiple_of(4) {
+                    return Err(UNSUPPORTED);
+                }
+                Ok(value)
+            }
+            // A dynamic pipeline needs a setter. A static pipeline must
+            // be rebound after the corresponding setter (draw 08608).
+            _ => Err(INVALID),
         }
     }
 }
@@ -115,6 +140,7 @@ struct Vertices<M, P> {
     indices: Option<indexed::Source<M>>,
     fetch: Fetch,
     parameters: Option<g31_abi::DrawValues>,
+    stride: u32,
     buffer: M,
     pipeline: P,
     offset: u64,
@@ -293,7 +319,7 @@ impl Recorded {
                     .ok_or(Error::StaleObject)?;
                 let pipeline = v.pipeline.upgrade().ok_or(Error::StaleObject)?;
                 if Arc::ptr_eq(&binding.memory, &target.backing.memory)
-                    && let Some(range) = v.range(pipeline.stride)
+                    && let Some(range) = v.range()
                 {
                     // Only the bytes read by the draw (or boundary copy)
                     // must be disjoint from all planes of this target mip.
@@ -310,6 +336,7 @@ impl Recorded {
                         .transpose()?,
                     fetch: v.fetch,
                     parameters: v.parameters,
+                    stride: v.stride,
                     buffer: binding.memory.clone(),
                     pipeline,
                     offset: v.offset,
@@ -448,7 +475,7 @@ impl Invocation {
             .vertices
             .as_ref()
             .and_then(|v| {
-                let range = v.range(v.pipeline.stride)?;
+                let range = v.range()?;
                 Some(access(&v.buffer, range, Stage::Vertex, Mode::Read))
             })
             .or_else(|| {
@@ -549,7 +576,7 @@ impl Invocation {
             info.vertex_count = v.count;
             info.vertex_offset = v.offset;
             info.vertex_stride = match v.fetch {
-                Fetch::Direct => v.pipeline.stride,
+                Fetch::Direct => v.stride,
                 Fetch::Prepared => 8,
                 Fetch::Boundary(_) => return Err(Error::InvalidRange),
             };
@@ -664,21 +691,64 @@ unsafe extern "system" fn bind(
     buffers: *const vk::Buffer,
     offsets: *const u64,
 ) {
+    unsafe { bind2(cmd, first, n, buffers, offsets, ptr::null(), ptr::null()) }
+}
+
+// The binding and optional dynamic stride have independent lifetimes.
+// All input arrays are borrowed only through this recording call.
+unsafe extern "system" fn bind2(
+    cmd: vk::CommandBuffer,
+    first: u32,
+    n: u32,
+    buffers: *const vk::Buffer,
+    offsets: *const u64,
+    sizes: *const u64,
+    strides: *const u64,
+) {
     unsafe {
         command::record_graphics(cmd, |_, state, _| {
-            if first != 0 || n != 1 {
+            if first != 0 || n > 1 {
                 return Err(UNSUPPORTED);
+            }
+            if n == 0 {
+                return if sizes.is_null() && strides.is_null() {
+                    Ok(())
+                } else {
+                    Err(INVALID)
+                };
             }
             let buf = items(buffers, 1)?[0].get()?;
             let start = items(offsets, 1)?[0];
-            let b = buf.backing(cmd.get()?.device, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let backing = buf.backing(cmd.get()?.device, vk::BufferUsageFlags::VERTEX_BUFFER)?;
             if start >= buf.size {
                 return Err(INVALID);
             }
+            let size = if sizes.is_null() {
+                vk::WHOLE_SIZE
+            } else {
+                items(sizes, 1)?[0]
+            };
+            let available = buf.size - start;
+            let bytes = if size == vk::WHOLE_SIZE {
+                available
+            } else if size <= available {
+                size
+            } else {
+                return Err(INVALID);
+            };
+            let offset = backing.offset.checked_add(start).ok_or(INVALID)?;
+            let end = offset.checked_add(bytes).ok_or(INVALID)?;
+            if !strides.is_null() {
+                let stride = items(strides, 1)?[0];
+                if stride > 2048 {
+                    return Err(INVALID);
+                }
+                state.dynamic_stride = Some(stride as u32);
+            }
             state.input = Some(Input {
-                binding: Arc::downgrade(b),
-                offset: b.offset + start,
-                end: b.offset + buf.size,
+                binding: Arc::downgrade(backing),
+                offset,
+                end,
             });
             Ok(())
         })
@@ -693,6 +763,7 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
             entry!(compile::create_graphics, vk::PFN_vkCreateGraphicsPipelines)
         }
         b"vkCmdBindVertexBuffers" => entry!(bind, vk::PFN_vkCmdBindVertexBuffers),
+        b"vkCmdBindVertexBuffers2" => entry!(bind2, vk::PFN_vkCmdBindVertexBuffers2),
         b"vkCmdSetViewport" => entry!(set_viewport, vk::PFN_vkCmdSetViewport),
         b"vkCmdSetScissor" => entry!(set_scissor, vk::PFN_vkCmdSetScissor),
         b"vkCmdDraw" => entry!(draw::draw, vk::PFN_vkCmdDraw),

@@ -86,6 +86,11 @@ pub(crate) struct Gather {
 impl Invocation {
     pub(crate) fn index_access(&self) -> Option<Access> {
         let indices = self.vertices.as_ref()?.indices.as_ref()?;
+        if indices.request.vertex_bytes == 0 {
+            // Admission still resolves both handles. The zero triangle
+            // has neither an index load nor a vertex load.
+            return None;
+        }
         let id = Arc::as_ptr(&indices.buffer) as u64;
         Some(Access {
             allocation: id,
@@ -107,6 +112,18 @@ impl Invocation {
         let Some(input) = v.indices.take() else {
             return Ok(None);
         };
+        if input.request.vertex_bytes == 0 {
+            // No index can yield a complete attribute. Both bindings were
+            // already revalidated. Use the same private degenerate triangle
+            // as an empty direct draw, never widen a zero-sized binding.
+            if input.request.robust != 1 {
+                return Err(Error::InvalidRange);
+            }
+            v.fetch = Fetch::Boundary(0);
+            v.offset = 0;
+            v.count = 3;
+            return Ok(None);
+        }
         let render = v.buffer.render.as_ref().ok_or(Error::DeviceLost)?;
         // SAFETY: the source allocation pins this render file and table.
         if unsafe { render.api.graphics_indexed() }.is_none() {

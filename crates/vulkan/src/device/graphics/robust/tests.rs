@@ -237,6 +237,15 @@ fn pipeline(
     stride: u32,
     samples: Samples,
 ) -> vk::Pipeline {
+    pipeline_states(d, layout, stride, samples, &[]).unwrap()
+}
+fn pipeline_states(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    stride: u32,
+    samples: Samples,
+    extra: &[vk::DynamicState],
+) -> Result<vk::Pipeline> {
     // SAFETY: all stage, dynamic and attachment records remain alive until return.
     unsafe {
         let modules = [
@@ -263,8 +272,9 @@ fn pipeline(
             .vertex_attribute_descriptions(&attrs);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
-            .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
+        let mut states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        states.extend_from_slice(extra);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
         let view = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -289,13 +299,16 @@ fn pipeline(
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
             .push_next(&mut color);
-        let pipeline = d
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-            .unwrap()[0];
+        let pipeline = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
         for h in modules {
             d.destroy_shader_module(h, None);
         }
         pipeline
+            .map(|handles| handles[0])
+            .map_err(|(handles, err)| {
+                assert_eq!(handles, [vk::Pipeline::null()]);
+                err
+            })
     }
 }
 
