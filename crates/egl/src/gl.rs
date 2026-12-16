@@ -348,6 +348,9 @@ pub(super) fn wrapped(api: &g31_abi::GlApi, name: &CStr) -> Proc {
 }
 
 pub(super) fn proc(name: &CStr) -> Proc {
+    if let Some(copy) = state::copy::lookup(name.to_bytes()) {
+        return copy;
+    }
     match name.to_bytes() {
         b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => return blit_framebuffer as Proc,
         b"glBindFramebuffer" | b"glBindFramebufferEXT" => return bind_framebuffer as Proc,
@@ -387,6 +390,7 @@ mod tests {
             include_str!("../tests/advanced.c"),
             include_str!("../tests/feedback.c"),
             include_str!("../tests/indirect.c"),
+            include_str!("../tests/copy.c"),
             include_str!("../tests/primitives.c"),
             include_str!("../tests/polygon.c"),
             include_str!("../tests/geometry.c"),
@@ -409,6 +413,7 @@ mod tests {
         assert!(calls.len() >= 60 && calls.contains("glGetBooleani_v"));
         assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
         assert!(calls.contains("glBlendBarrier"));
+        assert!(calls.contains("glCopyTexImage2D") && calls.contains("glCopyTexSubImage2D"));
         assert!(calls.contains("glDrawArraysIndirect") && calls.contains("glDrawElementsIndirect"));
         assert!(
             calls.contains("glDrawRangeElements")

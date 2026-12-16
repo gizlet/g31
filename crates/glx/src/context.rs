@@ -20,6 +20,7 @@ use x11rb::{
     connection::Connection,
     protocol::{glx, xproto},
 };
+pub(super) mod texture_copy;
 
 const RGBA_TYPE: u32 = 0x8014;
 const INVALID_OPERATION: u32 = 0x502;

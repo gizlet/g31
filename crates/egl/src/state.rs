@@ -2,6 +2,7 @@
 //! reference until unbind, including after destroy or display termination.
 use super::*;
 use crate::surface::{Render, Surface, registry};
+pub(super) mod copy;
 use std::{
     cell::RefCell,
     collections::HashMap,

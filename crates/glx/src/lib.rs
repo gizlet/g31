@@ -72,6 +72,9 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
     if bytes == b"glXGetClientString" {
         return client_string as Proc;
     }
+    if let Some(copy) = context::texture_copy::lookup(bytes, || g31_abi::core(REQUIRED)) {
+        return copy;
+    }
     for lookup in [config::proc, drawable::proc, context::proc] {
         let p = lookup(bytes);
         if !p.is_null() {
