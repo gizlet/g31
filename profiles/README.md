@@ -130,7 +130,7 @@ regardless of index order. A matching failed observation still counts as
 a failure when an interruption prevented the remaining checks. A failure
 in another build, plan, workload or mode cannot be substituted.
 
-## Gizlet OS and independent host recovery
+## Gizlet OS recovery
 
 Five captures require an additional `recovery` object. Its `case` must match
 the indexed case. Record `staged`, `previous`, `previous_verdict_sha256`
