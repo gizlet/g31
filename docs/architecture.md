@@ -492,6 +492,55 @@ compare individual texels with stored CPU reference values. Device
 capabilities, real G31 filtering, memory pressure and sampling rates still
 need physical-board validation.
 
+## Fragment discard and late depth tests
+
+The GLSL and GLSL ES [fragment reader](../crates/compiler/src/glsl/graphics/discard.rs)
+accepts unconditional discard, and a top-level `if` whose body contains
+one discard, with or without braces. It accepts scalar float comparisons
+(`<`, `<=`, `>`, `>=`, `==`, `!=`), boolean literals, grouped comparisons
+joined by `||`, and multiple discard statements. A local float or vector
+initialized from a texture lookup can supply both a comparison and a
+color export. This subset does not implement arbitrary branches, conjunctions,
+assignment to a local after initialization or user-written fragment depth.
+See [GLSL 3.30 §6.4](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.3.30.pdf#page=73)
+and [ESSL 3.20 §6.4](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=130).
+
+The [emitter](../crates/compiler/src/glsl/graphics/emit.rs) marks both sides
+of every comparison live. It emits each FP32 discard before alpha testing
+and before any blend call. Swapping the operands handles greater-than and
+greater-or-equal. One coverage decision applies to all fragment outputs.
+A program that uses discard with no assigned colors terminates with an
+opaque alpha test and no blend message. It still participates in depth
+and stencil testing. Polygon expansion removes its own clip comparisons
+while retaining user discard.
+
+The [raster state](../crates/bifrost/src/raster.rs) marks coverage changes
+and forces late depth and stencil processing for fragment discard. The
+submission checks compare the recorded properties with the linked variant,
+including after indirect argument patching. Clear and attachment restoration
+jobs retain their own coverage and depth rules.
+
+### Comparing direct and staged texels
+
+For a single unmodified texture output at location zero and a comparison
+of scalar leaves, the compiler can keep the sample in the four color
+registers until blend. The [threshold sample](../crates/egl/tests/discard.c)
+uses six instruction clauses on this path and fifteen when staging the
+sample. To force the latter, set `G31_GL_DISCARD=staged` before creating
+the context used for linking. That choice stays with the linked executable,
+including its lazily compiled clip and broadcast variants. Computed
+operands, multiple color targets, dual-source colors and buffer textures
+retain the staging path. Clause counts alone do not establish a speedup.
+
+The [instruction tests](../crates/compiler/tests/graphics/discard.rs)
+check neighboring floats, signed zero, NaN, live uniforms and block inputs,
+point coordinates, clipping and preserved alpha. The software probe runs
+GL 3.3 core and GLES 3.2 at two llvmpipe vector widths. Each profile and
+width runs 39 scenes with 351 visibility queries and 49,920 RGBA8 pixel
+checks. Separate draws distinguish preserved and modified D24S8 values.
+Only the software reference performs these queries. A board still needs
+independent coverage, early/late test and render-target checks.
+
 ## Multisample framebuffers
 
 RGBA8, depth24 and packed depth24/stencil8 renderbuffers support a

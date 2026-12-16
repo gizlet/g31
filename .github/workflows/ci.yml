@@ -141,7 +141,11 @@ jobs:
       - name: Check grids, packed vertex streams, draw slots, RGBA8 jobs and SSBO atomics in the v7 instruction model
         run: |
           cargo test --offline --locked --release -p g31-bifrost --test indirect --test gather --test draw_indirect --test image --test atomic --test blit
-          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar --test atomic
+          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar --test atomic --test graphics
+      - name: Verify staged fragment coverage through the GL context
+        env:
+          G31_GL_DISCARD: staged
+        run: cargo test --offline --locked -p g31-core --lib -- discard
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
       - name: Check staged acceptance tasks and interruption recovery without devices
@@ -150,7 +154,7 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
-      - name: Check GPU-generated GLES draws, GL timers, feedback, blending, programmable stages and compute on llvmpipe
+      - name: Check GPU-generated GLES draws, GL timers, feedback, fragment discard, blending, programmable stages and compute on llvmpipe
         run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx

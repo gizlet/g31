@@ -99,6 +99,10 @@ and check in-place reads, partial writes and missing inputs. The
 uses shader-generated group counts and commands with a mix of host
 and GPU words. The ES 3.2 atomic tests compare native R32I and R32UI
 storage with same-size integer views of RGBA8 storage.
+The [fragment discard reference](crates/egl/tests/discard.c) checks alpha
+thresholds, depth, stencil and occlusion queries on llvmpipe. See
+[fragment coverage and the staging switch](docs/architecture.md#fragment-discard-and-late-depth-tests)
+for the compiler subset and CPU instruction checks.
 The image-store and vertex fixtures also check recordings against the packaged core
 without opening a render node. Only the independent software arm reads
 rendered pixels on the host.
