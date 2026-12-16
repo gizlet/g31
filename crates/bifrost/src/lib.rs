@@ -22,6 +22,7 @@ pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target};
 pub mod isa;
+pub mod occlusion;
 pub mod polygon;
 pub mod raster;
 pub mod robust;

@@ -115,6 +115,38 @@ fn replay(p: Plan, a: Addresses, initial: &[Record], cmd: [u32; 5]) {
 }
 
 #[test]
+fn helper_arms_only_application_draws_without_replacing_their_occlusion_reports() {
+    use g31_bifrost::occlusion::{Counter, validate};
+    let counter = Counter::new(0x1100_0000, 0b1001).unwrap();
+    for width in [0, 1, 2, 4] {
+        for restore in [0, 2, 8] {
+            let (mut p, a) = setup(width, 7);
+            p.restore = restore;
+            let mut linked = chain(p, a);
+            for record in &mut linked[restore as usize..] {
+                counter.apply(record).unwrap();
+            }
+            for cmd in [
+                [0, 1, 0, 0, 0],
+                [15, 0, 0, 0, 0],
+                [4, 1, 0, 0, 0],
+                [15, 1, 0, 0, 0],
+            ] {
+                // The interpreter compares all bytes after each invocation.
+                // An inactive job becomes NULL and cannot count any samples.
+                replay(p, a, &linked, cmd);
+            }
+            p.prepare(a).unwrap().arm(&mut linked).unwrap();
+            for (i, record) in linked.iter().enumerate() {
+                let application = i >= restore as usize;
+                validate(record, application.then_some(counter)).unwrap();
+                assert_eq!(record[TILER_JOB + 16], if application { 1 } else { 15 });
+            }
+        }
+    }
+}
+
+#[test]
 fn only_live_base_fields_are_overwritten_and_restore_slots_keep_their_original_chain() {
     for width in [0, 1, 2, 4] {
         for mask in 0..8 {

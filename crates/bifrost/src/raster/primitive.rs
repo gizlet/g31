@@ -280,7 +280,7 @@ impl RasterState {
             || get(b, 40) != 5 << 26
             || get(b, 64) != 3
             || ptr(b, 68) != 0
-            || get(b, 320) & !0x1e0 != 3
+            || crate::occlusion::check_fields(b).is_err()
             || ptr(b, 324) != 0
             || get(b, 236) != 0
             || get(b, 240) != 0
