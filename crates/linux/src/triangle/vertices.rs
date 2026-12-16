@@ -531,6 +531,7 @@ impl Device {
             draws.resize(
                 stream.triangles,
                 RenderOp::Draw(RasterDraw {
+                    extra: None,
                     occlusion: indirect.as_ref().and_then(|s| s.occlusion),
                     draw: BatchDraw {
                         program: v.program,

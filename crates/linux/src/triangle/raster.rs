@@ -106,10 +106,27 @@ impl SampledImage {
 
 #[derive(Debug, Clone, Copy)]
 pub struct RasterDraw<'a> {
+    /// Already assembled arrays for slots 1..=3 of a four-input VS.
+    pub extra: Option<g31_bifrost::triangle::ExtraAttributes<'a>>,
     pub occlusion: Option<&'a crate::Occlusion>,
     pub draw: BatchDraw<'a>,
     pub state: RasterState,
     pub texture: Option<&'a SampledImage>,
+}
+
+impl RasterDraw<'_> {
+    // Inspect the entire stream before splitting it. An invalid tail must
+    // not leave a prefix of a multi-batch draw visible on the target.
+    pub(super) fn validate_extra(&self) -> io::Result<()> {
+        if self.draw.program.four_attributes().is_some() != self.extra.is_some()
+            || self
+                .extra
+                .is_some_and(|rows| rows.iter().flatten().flatten().any(|x| !x.is_finite()))
+        {
+            return Err(invalid("missing, unexpected or invalid attribute arrays"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -131,7 +131,9 @@ fn vertex_layout(
     {
         return Err(invalid("unsupported vertex color interface"));
     }
-    let (table, data, count) = if xyz {
+    let (table, data, count) = if program.is_some_and(|p| p.four_attributes().is_some()) {
+        (triangle::EXTENDED_INPUT, triangle::FOUR_VERTICES, 4)
+    } else if xyz {
         (
             triangle::EXTENDED_INPUT,
             triangle::EXTENDED_VERTICES,

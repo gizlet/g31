@@ -592,6 +592,7 @@ impl<'a> Module<'a> {
             uv: None,
             color: None,
             color_varying: None,
+            attributes: Vec::new(),
             locations: [vertex.then_some(0), None, None],
             clip: [None; 8],
         })

@@ -130,6 +130,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         fragment_push: Vec::new(),
         attribute: owned(pos.name)?,
         attribute_active: false,
+        attributes: Vec::new(),
         position_width: pos.width as u8,
         locations: v.locations,
         color: None,
@@ -243,6 +244,9 @@ pub(super) fn unbound(
 ) -> Result<Program> {
     if vertex.stage != Stage::Vertex || vertex.language == Language::Spirv {
         return Err(error(1, "transform feedback requires a GLSL vertex shader"));
+    }
+    if !names.is_empty() && !vertex.attributes.is_empty() {
+        return Err(error(1, "capture with four input arrays is unsupported"));
     }
     if !names.is_empty() && vertex.integer.active() {
         return Err(error(

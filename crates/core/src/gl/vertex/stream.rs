@@ -216,6 +216,7 @@ impl Layout {
                     let (native, external) =
                         polygon::state_for(packet, state, v, side, dst.size, has_depth)?;
                     let draw = RasterDraw {
+                        extra: packet.extra.as_ref().map(|rows| &rows[v]),
                         occlusion: packet
                             .occlusion
                             .as_ref()

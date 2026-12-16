@@ -54,6 +54,10 @@ pub enum Alu {
     Reciprocal(u8),
     ReciprocalSqrt(u8),
     Floor(u8),
+    RoundEven(u8),
+    /// Low six bits of an encoded phase, in units of pi/32.
+    SinTable(u8),
+    CosTable(u8),
     FMin(u8, u8),
     FMax(u8, u8),
 }
@@ -73,6 +77,9 @@ pub(crate) fn decode_float_add(
         0x66000 => Reciprocal(read(add)?),
         0x66100 => ReciprocalSqrt(read(add)?),
         0x3ec28 => Floor(read(add)?),
+        0x3e828 => RoundEven(read(add)?),
+        0x67a80 => SinTable(read(add)?),
+        0x67a88 => CosTable(read(add)?),
         _ if add & !63 == 0 => FMax(read(add)?, read(add >> 3)?),
         _ if add & !63 == 0x10000 => FMin(read(add)?, read(add >> 3)?),
         _ => return Err(Error::InvalidJob),
@@ -209,7 +216,7 @@ fn encode_alu(
             let op = if signed { 0x3cbc0 } else { 0x3cbc8 };
             (regs, FMA_NOP, op | port)
         }
-        Reciprocal(x) | ReciprocalSqrt(x) | Floor(x) => {
+        Reciprocal(x) | ReciprocalSqrt(x) | Floor(x) | RoundEven(x) | SinTable(x) | CosTable(x) => {
             let (regs, src) = ports(dst, &[x], true)?;
             // V7 supports the FP32 forms directly. FROUND.rtn keeps
             // the original width and rounds toward negative infinity.
@@ -217,6 +224,9 @@ fn encode_alu(
                 Reciprocal(_) => 0x66000,
                 ReciprocalSqrt(_) => 0x66100,
                 Floor(_) => 0x3ec28,
+                RoundEven(_) => 0x3e828,
+                SinTable(_) => 0x67a80,
+                CosTable(_) => 0x67a88,
                 _ => unreachable!(),
             };
             (regs, FMA_NOP, base | src)

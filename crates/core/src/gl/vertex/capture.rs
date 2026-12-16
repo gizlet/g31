@@ -587,3 +587,132 @@ fn triangle_runs_preserve_draw_boundaries_and_refuse_partial_conversions() {
     assert_eq!(error(), 0);
     assert_eq!(runs(g31_linux::MAX_PACKED_TRIANGLES + 1, &mut sizes), None);
 }
+
+#[test]
+fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
+    // SAFETY: all functions and the context come from this process's resident table.
+    let (_session, error, divisor) = unsafe {
+        let gl = &*table();
+        let ctx = (gl.create)(0x30a0, null_mut());
+        assert!(!ctx.is_null() && (gl.bind)(ctx));
+        (gl.configure)(640, 480, true);
+        let error: extern "C" fn() -> u32 =
+            std::mem::transmute((gl.get_proc)(c"glGetError".as_ptr()));
+        let divisor: extern "C" fn(u32, u32) =
+            std::mem::transmute((gl.get_proc)(c"glVertexAttribDivisor".as_ptr()));
+        (Session(ctx), error, divisor)
+    };
+    let ready = current(|c| {
+        let p;
+        {
+            let mut table = lock(&c.objects);
+            p = table.new_program()?;
+            for (stage, text) in [
+                (
+                    Stage::Vertex,
+                    include_str!("../../../../compiler/tests/shaders/four.vert"),
+                ),
+                (
+                    Stage::Fragment,
+                    include_str!("../../../../compiler/tests/shaders/four.frag"),
+                ),
+            ] {
+                let id = table.new_shader(stage)?;
+                let shader = table.shader_mut(id)?;
+                shader.source = Arc::from(text);
+                shader.compile_profile(c.client, false);
+                assert!(shader.compiled(), "{}", shader.log);
+                table.attach(p, id, c.client)?;
+            }
+            // Leave the other two locations to automatic assignment.
+            table.bind_attribute(p, 0, b"point")?;
+            table.bind_attribute(p, 2, b"axis")?;
+        }
+        c.link(p)?;
+        c.use_program(p)?;
+        let captured = c.record()?;
+        assert_eq!(captured.locations, [0, 2, 1, 3]);
+        Ok(true)
+    });
+    assert!(ready, "GL error {:#x}", error());
+    let pos = [[1f32, 2., 3.], [4., 5., 6.], [7., 8., 9.]];
+    let axes = [[1f32, 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let delta = std::array::from_fn::<_, 68, _>(|i| [i as f32, 0., 0., 1.]);
+    let tints = std::array::from_fn::<_, 68, _>(|i| [1., 0., 0., i as f32 + 0.5]);
+    let mut idx = [0u16; 3 * 352];
+    for t in idx.as_chunks_mut::<3>().0 {
+        t.copy_from_slice(&[2, 1, 0]);
+    }
+    // SAFETY: each source is readable through upload. Index offset zero
+    // selects 1,056 resident u16 elements, not a client pointer.
+    unsafe {
+        let mut names = [0; 5];
+        generate(5, names.as_mut_ptr());
+        for (slot, width, src, count, name, rate) in [
+            (
+                0,
+                3,
+                pos.as_ptr().cast::<c_void>(),
+                size_of_val(&pos),
+                names[0],
+                0,
+            ),
+            (2, 3, axes.as_ptr().cast(), size_of_val(&axes), names[1], 0),
+            (
+                1,
+                4,
+                delta.as_ptr().cast(),
+                size_of_val(&delta),
+                names[2],
+                1,
+            ),
+            (
+                3,
+                4,
+                tints.as_ptr().cast(),
+                size_of_val(&tints),
+                names[3],
+                1,
+            ),
+        ] {
+            bind_buffer(ARRAY, name);
+            data(ARRAY, count as isize, src, 0x88e4);
+            attribute(slot, width, FLOAT, 0, 0, null());
+            enabled(slot);
+            divisor(slot, rate);
+        }
+        bind_buffer(ELEMENT, names[4]);
+        data(
+            ELEMENT,
+            size_of_val(&idx) as isize,
+            idx.as_ptr().cast(),
+            0x88e4,
+        );
+        assert_eq!(error(), 0);
+        instanced_elements(TRIANGLES, 1056, USHORT, null(), 69);
+        assert_eq!(error(), INVALID_OPERATION);
+        instanced_elements(TRIANGLES, 1056, USHORT, null(), 68);
+        assert_eq!(error(), 0);
+        bind_buffer(ARRAY, names[2]);
+        subdata(ARRAY, 0, 16, [99f32; 4].as_ptr().cast());
+        assert_eq!(error(), 0);
+    }
+    current(|c| {
+        assert_eq!(c.inputs.pending.len(), 1);
+        let packet = &c.inputs.pending[0];
+        assert_eq!(packet.vertices.len(), 23_936);
+        assert_eq!(packet.per_instance, 352);
+        let extra = packet.extra.as_ref().unwrap();
+        for (i, item) in packet.vertices.iter().enumerate() {
+            let [normals, offsets, colors] = extra[i];
+            assert_eq!(*item, [[7., 8.], [4., 5.], [1., 2.]]);
+            assert_eq!(
+                normals,
+                [[0., 0., 1., 1.], [0., 1., 0., 1.], [1., 0., 0., 1.]]
+            );
+            assert_eq!(offsets, [delta[i / 352]; 3]);
+            assert_eq!(colors, [tints[i / 352]; 3]);
+        }
+        Ok(())
+    });
+}

@@ -29,7 +29,9 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
         .code()
         .split_at_checked(p.fragment_entry())
         .ok_or(invalid("invalid fragment entry"))?;
-    let inputs = if p.polygon_input() {
+    let inputs = if p.four_attributes().is_some() {
+        4
+    } else if p.polygon_input() {
         1 + p.interpolator_count() + usize::from(p.writes_point_size())
     } else if p.position_components() == 2 {
         1

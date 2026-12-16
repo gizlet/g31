@@ -155,14 +155,12 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             [b'<', b'<' | b'=', ..]
                 | [b'>', b'>' | b'=', ..]
                 | [b'+' | b'-' | b'*' | b'/', b'=', ..]
+                | [b'+', b'+', ..]
                 | [b'=' | b'!', b'=', ..]
                 | [b'|', b'|', ..]
         ) {
             end = 2;
-        } else if !b"#(){}[]=,;+*-/.&|^<>".contains(&c)
-            || b.starts_with(b"--")
-            || b.starts_with(b"++")
-        {
+        } else if !b"#(){}[]=,;+*-/.&|^<>".contains(&c) || b.starts_with(b"--") {
             return Err(error(line, "unsupported token"));
         }
         if end > 128 {

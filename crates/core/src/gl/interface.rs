@@ -35,7 +35,11 @@ impl Bindings {
             .map(u8::try_from)
             .transpose()
             .map_err(|_| "integer attribute location out of range")?;
-        let mut assigned = [position, uv, color, flat];
+        let mut assigned = if let Some(attrs) = program.four_attributes() {
+            std::array::from_fn(|i| attrs[i].1)
+        } else {
+            [position, uv, color, flat]
+        };
         let mut used = [false; MAX_ATTRIBS];
         // Ignore inactive names. Reserve all active explicit locations and
         // API bindings before choosing a slot for any automatic assignment.
@@ -87,25 +91,34 @@ fn float_type(components: u8) -> u32 {
 }
 
 pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
-    [
-        (p.active_attribute(), p.position_components()),
-        (p.uv_attribute(), 2),
-        (p.color_attribute(), 4),
-    ]
-    .into_iter()
-    .enumerate()
-    .filter_map(|(index, (name, width))| {
-        name.map(|name| Variable {
-            name,
-            ty: float_type(width),
-            index,
+    let attrs: [Option<Variable<'_>>; 4] = if let Some(extra) = p.four_attributes() {
+        std::array::from_fn(|i| {
+            Some(Variable {
+                name: &extra[i].0,
+                ty: float_type([3, 3, 4, 4][i]),
+                index: i,
+            })
         })
-    })
-    .chain(p.flat_integer_attribute().map(|name| Variable {
-        name,
-        ty: 0x1404,
-        index: 3,
-    }))
+    } else {
+        fn floats(name: Option<&str>, width: u8, index: usize) -> Option<Variable<'_>> {
+            name.map(|name| Variable {
+                name,
+                ty: float_type(width),
+                index,
+            })
+        }
+        [
+            floats(p.active_attribute(), p.position_components(), 0),
+            floats(p.uv_attribute(), 2, 1),
+            floats(p.color_attribute(), 4, 2),
+            p.flat_integer_attribute().map(|name| Variable {
+                name,
+                ty: 0x1404,
+                index: 3,
+            }),
+        ]
+    };
+    attrs.into_iter().flatten()
 }
 
 pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {

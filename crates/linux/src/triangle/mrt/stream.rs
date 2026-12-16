@@ -392,6 +392,7 @@ impl<'a> Pass<'a> {
                 {
                     return Err(invalid("incompatible MRT geometry or shader"));
                 }
+                draw.validate_extra()?;
                 vertex_bindings(d.program, &draw.state)?;
                 if let Some(image) = draw.texture {
                     image.validate(device)?;
@@ -536,6 +537,7 @@ mod tests {
     fn operation(p: &Program) -> MrtOp<'_> {
         MrtOp::Draw {
             draw: RasterDraw {
+                extra: None,
                 occlusion: None,
                 draw: BatchDraw {
                     program: p,
@@ -579,6 +581,7 @@ mod tests {
         assert!(failed.check_device(&device).is_err());
         let other = graphics::link_with_clip_distances(&vs, &fs, 255).unwrap();
         let draw = RasterDraw {
+            extra: None,
             occlusion: None,
             draw: BatchDraw {
                 program: &program,
@@ -724,6 +727,7 @@ mod tests {
             .iter()
             .map(|blend| MrtOp::Draw {
                 draw: RasterDraw {
+                    extra: None,
                     occlusion: None,
                     draw: BatchDraw {
                         program: &p,

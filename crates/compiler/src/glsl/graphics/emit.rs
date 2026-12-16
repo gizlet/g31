@@ -9,6 +9,7 @@ use std::sync::Arc;
 mod feedback;
 mod geometry;
 mod inputs;
+mod joint;
 pub use geometry::{link_evaluation, link_geometry};
 mod polygon;
 mod samples;
@@ -75,6 +76,7 @@ pub struct Program {
     flat_integer: Option<(String, Option<u32>)>,
     attribute: String,
     attribute_active: bool,
+    attributes: Vec<(String, Option<u8>)>,
     position_width: u8,
     locations: [Option<u8>; 3],
     color: Option<String>,
@@ -168,6 +170,11 @@ impl Program {
     /// API bindings and automatic allocation are resolved by the GL linker.
     pub fn attribute_locations(&self) -> [Option<u8>; 3] {
         self.locations
+    }
+    /// For the four independent, dense array inputs, each location is
+    /// resolved at GL link time. Attribute widths are 3, 3, 4, 4.
+    pub fn four_attributes(&self) -> Option<&[(String, Option<u8>)]> {
+        (!self.attributes.is_empty()).then_some(&self.attributes)
     }
     pub fn position_components(&self) -> u8 {
         self.position_width
@@ -562,9 +569,12 @@ struct Emitter<'a> {
 }
 
 impl Emitter<'_> {
+    const SCALAR_LIMIT: &'static str = "register pressure exceeds scalar graphics limit";
+    const CLAUSE_LIMIT: &'static str = "shader clause limit";
+
     fn emit(&mut self, op: Op) -> Result<()> {
         if self.instructions.len() >= 4096 {
-            return Err(error(1, "shader clause limit"));
+            return Err(error(1, Self::CLAUSE_LIMIT));
         }
         self.instructions.push(op);
         Ok(())
@@ -635,6 +645,7 @@ impl Emitter<'_> {
             }
         }
         let mut free = scratch;
+        let mut loaded = None;
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
@@ -663,10 +674,7 @@ impl Emitter<'_> {
                 target
             } else {
                 if free == 0 {
-                    return Err(error(
-                        line,
-                        "register pressure exceeds scalar graphics limit",
-                    ));
+                    return Err(error(line, Self::SCALAR_LIMIT));
                 }
                 let temp = free.trailing_zeros() as u8;
                 free &= !(1 << temp);
@@ -674,6 +682,19 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
+                Expr::Input(crate::Type::F32, slot @ 80..=95)
+                    if !self.shader.attributes.is_empty() =>
+                {
+                    let index = (slot - super::ATTRIBUTE_BASE) / 4;
+                    if loaded != Some(index) {
+                        self.emit(Op::AttributeAt(index))?;
+                        loaded = Some(index);
+                    }
+                    Op::Move {
+                        dst,
+                        src: 8 + (slot % 4),
+                    }
+                }
                 Expr::Input(_, super::SIZE_INPUT) => Op::SignedPush {
                     dst,
                     word: self
@@ -714,70 +735,10 @@ impl Emitter<'_> {
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
                 Expr::Literal(_, bits) => self.literal(dst, bits, line)?,
-                Expr::IAdd(x, y) => Op::Arithmetic {
+                _ => Op::Arithmetic {
                     dst,
-                    op: Alu::Add(r(x), r(y)),
+                    op: joint::arithmetic(e, r, line)?,
                 },
-                Expr::ISub(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Sub(r(x), r(y)),
-                },
-                Expr::IMul(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Mul(r(x), r(y)),
-                },
-                Expr::Bitwise(op, x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Bitwise {
-                        op,
-                        left: r(x),
-                        right: r(y),
-                    },
-                },
-                Expr::IntegerToFloat { input, signed } => Op::Arithmetic {
-                    dst,
-                    op: Alu::IntegerToFloat {
-                        src: r(input),
-                        signed,
-                    },
-                },
-                Expr::FAdd(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::FAdd(r(x), r(y)),
-                },
-                Expr::FSub(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::FSub(r(x), r(y)),
-                },
-                Expr::FMul(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::FMul(r(x), r(y)),
-                },
-                Expr::Reciprocal(x) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Reciprocal(r(x)),
-                },
-                Expr::ReciprocalSqrt(x) => Op::Arithmetic {
-                    dst,
-                    op: Alu::ReciprocalSqrt(r(x)),
-                },
-                Expr::Floor(x) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Floor(r(x)),
-                },
-                Expr::FMin(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::FMin(r(x), r(y)),
-                },
-                Expr::FMax(x, y) => Op::Arithmetic {
-                    dst,
-                    op: Alu::FMax(r(x), r(y)),
-                },
-                Expr::Fma(x, y, z) => Op::Arithmetic {
-                    dst,
-                    op: Alu::Fma(r(x), r(y), r(z)),
-                },
-                _ => return Err(error(line, "invalid graphics instruction type")),
             };
             self.emit(op)?;
             self.assigned[i] = dst;
@@ -793,6 +754,25 @@ impl Emitter<'_> {
     }
 
     fn pack_vector(&mut self, value: Value) -> Result<()> {
+        if self.shader.sampler.is_some()
+            || !self.shader.discards.is_empty()
+            || self.shader.language == Language::Spirv
+        {
+            return self.pack_separate(value);
+        }
+        let start = self.instructions.len();
+        let words = self.slots.len();
+        match self.pack_separate(value) {
+            Err(err) if matches!(err.reason, Self::SCALAR_LIMIT | Self::CLAUSE_LIMIT) => {
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                self.pack_joint(value)
+            }
+            result => result,
+        }
+    }
+
+    fn pack_separate(&mut self, value: Value) -> Result<()> {
         for i in 0..4 {
             if i < value.len {
                 self.scalar(value.idx[i], i as u8)?;
@@ -1709,6 +1689,64 @@ fn link_bound(
     } else {
         None
     };
+    if !fragment.extra.is_empty() {
+        // Smooth components can share one interpolant. Resolve names
+        // across stages, independently of their declaration order.
+        let mut packed = Value::floats(0, 1);
+        for input in fragment
+            .input
+            .into_iter()
+            .chain(fragment.extra.iter().map(|&(d, _)| d))
+        {
+            let (d, value) = vertex
+                .output
+                .map(|d| (d, vertex.varying))
+                .into_iter()
+                .chain(vertex.extra.iter().copied())
+                .find(|(d, _)| d.name == input.name)
+                .ok_or(error(input.line, "missing packed varying"))?;
+            if d.width != input.width
+                || !input
+                    .interpolation
+                    .matches(d.interpolation, vertex.language)
+                || d.interpolation == Interpolation::Flat
+                || packed.len + input.width > 4
+            {
+                return Err(error(input.line, "packed varying mismatch"));
+            }
+            let value = value.ok_or(error(input.line, "unassigned packed varying"))?;
+            packed.idx[packed.len..packed.len + input.width]
+                .copy_from_slice(&value.idx[..input.width]);
+            packed.len += input.width;
+        }
+        if packed.len != 4 || varying.is_none() {
+            return Err(error(1, "incomplete packed varying"));
+        }
+        interpolant.value = Some(packed);
+    }
+    let mut attributes = Vec::new();
+    if !vertex.attributes.is_empty() {
+        if vertex.attributes.len() != 4
+            || mask != 0
+            || vertex.clip_outputs() != 0
+            || vertex.point_size.is_some()
+            || vertex.integer.attribute.is_some()
+            || fragment.sampler.is_some()
+            || fragment.extra.len() != 1
+        {
+            return Err(error(1, "unsupported four-attribute interface"));
+        }
+        let live = live_inputs(vertex, interpolant.value);
+        attributes
+            .try_reserve_exact(4)
+            .map_err(|_| error(1, "out of memory"))?;
+        for (slot, &(d, location)) in vertex.attributes.iter().enumerate() {
+            if (live >> (usize::from(super::ATTRIBUTE_BASE) + 4 * slot)) & 0xf == 0 {
+                return Err(error(d.line, "inactive attribute in dense input layout"));
+            }
+            attributes.push((owned(d.name)?, location));
+        }
+    }
     let color = match (vertex.color_varying, fragment.color_varying) {
         (Some(output), Some(input))
             if input.name == output.name && input.width == output.width && varying.is_some() =>
@@ -1778,7 +1816,7 @@ fn link_bound(
         depth_restore: false,
         user_discard: !fragment.discards.is_empty(),
         capture: None,
-        polygon: (vertex.language != Language::Spirv)
+        polygon: (vertex.language != Language::Spirv && attributes.is_empty())
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
         polygon_input: false,
         clip_mask: mask,
@@ -1807,7 +1845,9 @@ fn link_bound(
             .map(|(name, location)| owned(name).map(|s| (s, location)))
             .transpose()?,
         attribute: owned(position.name)?,
-        attribute_active: live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
+        attribute_active: !attributes.is_empty()
+            || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
+        attributes,
         position_width: position.width as u8,
         locations: vertex.locations,
         color,

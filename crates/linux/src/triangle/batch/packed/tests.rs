@@ -66,6 +66,7 @@ fn group<'a>(
     (0..n)
         .map(|i| {
             RenderOp::Draw(RasterDraw {
+                extra: None,
                 texture: Some(tex),
                 occlusion: None,
                 draw: BatchDraw {

@@ -342,6 +342,7 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
             ..Default::default()
         };
         let draw = RasterDraw {
+            extra: None,
             occlusion: None,
             draw: BatchDraw {
                 program: &p,
@@ -482,6 +483,7 @@ fn fs_push_uses_original_primitive_id_across_expanded_slots_and_batch_restart() 
     assert!(p.reads_primitive_id() && p.polygon().unwrap().primitive_id());
     let copy = graphics::clear_target(0).unwrap();
     let draw = |primitive, primitive_id| RasterDraw {
+        extra: None,
         occlusion: None,
         draw: BatchDraw {
             program: &p,
@@ -496,6 +498,7 @@ fn fs_push_uses_original_primitive_id_across_expanded_slots_and_batch_restart() 
         },
     };
     let seed = RasterDraw {
+        extra: None,
         occlusion: None,
         draw: BatchDraw {
             program: &copy,

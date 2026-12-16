@@ -196,6 +196,7 @@ pub(super) fn quad<'a>(
     state: RasterState,
 ) -> [RasterDraw<'a>; 2] {
     super::sampled::quad(program).map(|base| RasterDraw {
+        extra: None,
         occlusion: None,
         draw: BatchDraw {
             program,

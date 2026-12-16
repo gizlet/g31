@@ -7,6 +7,7 @@ pub use draw::IndirectBatch;
 mod indirect;
 pub(super) mod packed;
 pub use packed::{MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+mod tiles;
 mod verify;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
@@ -46,6 +47,7 @@ struct Plan<'a> {
     suballocated: bool,
     sampled_planes: Vec<&'a Buffer>,
     states: Vec<RasterState>,
+    extra: Vec<Option<g31_bifrost::triangle::ExtraAttributes<'a>>>,
     depth: Option<DepthInfo>,
     stream: Option<Stream>,
     mrt: Option<&'a mrt::Batch<'a>>,
@@ -70,6 +72,17 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
         return Err(invalid(
             "flat integer input does not match the direct triangle",
         ));
+    }
+    if program.four_attributes().is_some()
+        && (state.primitive != crate::Primitive::Triangles
+            || state.position_w.is_some()
+            || program.polygon_input()
+            || program.writes_point_size()
+            || program.clip_distance_mask() != 0
+            || program.interpolator_count() != 1
+            || program.sampler().is_some())
+    {
+        return Err(invalid("unsupported four-attribute raster path"));
     }
     if program.vertex_only() {
         return Err(invalid("capture-only vertices cannot enter a tiler pass"));
@@ -210,6 +223,7 @@ impl<'a> Plan<'a> {
             suballocated: false,
             sampled_planes: Vec::new(),
             states,
+            extra: Vec::new(),
             depth: None,
             stream: None,
             mrt: None,
@@ -439,6 +453,19 @@ impl<'a> Plan<'a> {
                         self.depth.is_some(),
                         &links,
                     )
+                    .map_err(io::Error::other)?;
+            }
+            if program.four_attributes().is_some() {
+                let attrs = self
+                    .extra
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .ok_or(invalid("unbound additional attributes"))?;
+                if self.stream.is_some() || polygon.is_some() || self.packed.is_some() {
+                    return Err(invalid("conflicting four-attribute fetches"));
+                }
+                triangle::bind_four_inputs(&mut instance.geometry, geometry, attrs)
                     .map_err(io::Error::other)?;
             }
             if let Some(fetch) = self.stream.and_then(|s| s.fetch(i)) {
@@ -810,6 +837,16 @@ impl Device {
             .map_err(io::Error::other)?;
         for (i, record) in draws.iter().enumerate() {
             plan.states[i] = record.state;
+            record.validate_extra()?;
+            if let Some(extra) = record.extra {
+                if plan.extra.is_empty() {
+                    plan.extra
+                        .try_reserve_exact(draws.len())
+                        .map_err(io::Error::other)?;
+                    plan.extra.resize(draws.len(), None);
+                }
+                plan.extra[i] = Some(extra);
+            }
             if let Some(src) = record.texture {
                 src.validate(self)?;
                 plan.bind_texture(i, src)?;
@@ -1151,6 +1188,80 @@ mod tests {
         heap: 0x05000000,
         target: 0x06000000,
     };
+
+    #[test]
+    fn four_input_records_preserve_private_data_and_exact_fetch_bounds() {
+        use g31_compiler::graphics::{Stage, compile_shader, link};
+        let vs = compile_shader(
+            Stage::Vertex,
+            include_str!("../../../compiler/tests/shaders/four.vert"),
+        )
+        .unwrap();
+        let fs = compile_shader(
+            Stage::Fragment,
+            include_str!("../../../compiler/tests/shaders/four.frag"),
+        )
+        .unwrap();
+        let p = link(&vs, &fs).unwrap();
+        let args = vec![0.; p.uniform_words()];
+        let batch = [BatchDraw {
+            program: &p,
+            uniforms: &args,
+            triangle: INPUT,
+        }; 2];
+        let mut plan = Plan::new(&batch).unwrap();
+        plan.states
+            .iter_mut()
+            .for_each(|s| s.position_z = Some([0., 0.5, 1.]));
+        assert!(plan.encode(BASE, 0x809).is_err());
+        let n = [[1., 2., 3., 1.], [4., 5., 6., 1.], [7., 8., 9., 1.]];
+        let a = [[11., 12., 13., 14.]; 3];
+        let b = [[21., 22., 23., 24.]; 3];
+        let records = [[n, a, b], [n, b, a]];
+        plan.extra = records.iter().map(Some).collect();
+        let packet = plan.encode(BASE, 0x809).unwrap();
+        let mut mappings = map();
+        mappings[2].size = plan.code.len().max(4096).next_power_of_two() as u64;
+        let (space, vt, fs) = plan.graph(&packet, mappings).unwrap();
+        space.check(&vt).unwrap();
+        space.check(&fs).unwrap();
+        for (i, g) in packet.draws.iter().enumerate() {
+            let base = BASE.geometry + (i * GEOMETRY_BYTES) as u64;
+            assert_eq!(ptr(g, 768), (base + 2176) | 1);
+            assert_eq!(ptr(g, 776), (192 << 32) | 64);
+            assert_eq!((ptr(g, 456) >> 32) & 0xffff, 4);
+            for j in 0..3 {
+                let mut at = 2176 + 64 * j;
+                let [x, y] = INPUT.points[j];
+                for v in [
+                    [x, y, 0.5 * j as f32, 1.],
+                    n[j],
+                    if i == 0 { a[j] } else { b[j] },
+                    if i == 0 { b[j] } else { a[j] },
+                ] {
+                    for lane in v {
+                        assert_eq!(&g[at..at + 4], &lane.to_le_bytes());
+                        at += 4;
+                    }
+                }
+            }
+        }
+        for at in [136, 144, 460, 768, 776, 780, 784, 2384, 2396, 2404, 2412] {
+            let mut packet = plan.encode(BASE, 0x809).unwrap();
+            packet.draws[1][at] ^= 1;
+            assert!(
+                plan.graph(&packet, mappings)
+                    .and_then(|(space, a, b)| space
+                        .check(&a)
+                        .and_then(|_| space.check(&b))
+                        .map(|_| ())
+                        .map_err(io::Error::other))
+                    .is_err(),
+                "offset={at}"
+            );
+        }
+    }
+
     fn map() -> [Mapping; 5] {
         let va = [
             BASE.geometry,

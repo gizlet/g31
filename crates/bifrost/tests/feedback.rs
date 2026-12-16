@@ -69,6 +69,18 @@ fn feedback_fp32_add_port_requires_live_sources_and_canonical_encoding() {
             dst: 3,
             op: Alu::FMax(3, 11),
         },
+        Arithmetic {
+            dst: 0,
+            op: Alu::RoundEven(0),
+        },
+        Arithmetic {
+            dst: 1,
+            op: Alu::SinTable(0),
+        },
+        Arithmetic {
+            dst: 2,
+            op: Alu::CosTable(0),
+        },
         VaryingAddress(0),
         StoreVaryingN(4),
     ];
@@ -78,7 +90,7 @@ fn feedback_fp32_add_port_requires_live_sources_and_canonical_encoding() {
         ..JOB
     };
     job.validate_shader(&code).unwrap();
-    for i in 1..=5 {
+    for i in 1..=8 {
         let mut bad = code.clone();
         bad[16 * i + 8] |= 7 << 2; // reserved ADD source selector
         assert!(job.validate_shader(&bad).is_err());
@@ -90,6 +102,9 @@ fn feedback_fp32_add_port_requires_live_sources_and_canonical_encoding() {
         Alu::Floor(0),
         Alu::Reciprocal(1),
         Alu::ReciprocalSqrt(7),
+        Alu::RoundEven(2),
+        Alu::SinTable(7),
+        Alu::CosTable(0),
         Alu::FMax(8, 3),
         Alu::FMin(4, 11),
     ] {

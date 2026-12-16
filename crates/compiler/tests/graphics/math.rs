@@ -206,6 +206,9 @@ fn shared_scalar_ir_rejects_integer_sources_and_forward_references() {
         Reciprocal(0),
         ReciprocalSqrt(0),
         Floor(0),
+        RoundEven(0),
+        SinTable(0),
+        CosTable(0),
         FMin(0, 0),
         FMax(0, 0),
     ] {

@@ -9,6 +9,7 @@ mod emit;
 mod integer;
 mod keywords;
 mod lookups;
+mod loops;
 mod math;
 mod size;
 use g31_bifrost::texel::Class;
@@ -166,6 +167,7 @@ pub struct Shader<'a> {
     color: Option<Decl<'a>>,
     color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
+    attributes: Vec<(Decl<'a>, Option<u8>)>,
     clip: [Option<usize>; 8],
     clip_count: u8,
 }
@@ -210,6 +212,7 @@ enum Profile {
     WidePosition,
     Compatibility,
     SeparateAttributes,
+    FourAttributes,
     Sampled,
 }
 
@@ -236,6 +239,9 @@ const TABLE_INPUT: u8 = 71;
 // SPIR-V InstanceIndex and from the Vulkan draw parameter input slots.
 const INSTANCE_INPUT: u8 = 72;
 const SIZE_INPUT: u8 = 73;
+// Four vertex attributes use disjoint liveness bits, never FAU slots.
+const ATTRIBUTE_BASE: u8 = 80;
+const ATTRIBUTE_WIDTHS: [usize; 4] = [3, 3, 4, 4];
 #[derive(Debug)]
 struct Table {
     output: usize,
@@ -274,6 +280,7 @@ struct Reader<'a> {
     color: Option<Decl<'a>>,
     color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
+    attributes: Vec<(Decl<'a>, Option<u8>)>,
 }
 
 impl<'a> Reader<'a> {
@@ -377,6 +384,7 @@ impl<'a> Reader<'a> {
                     && slot != 0
                     && !uv
                     && !separate
+                    && self.profile != Profile::FourAttributes
                     && self.profile != Profile::WidePosition))
         {
             return Err(error(line, "unsupported shader location"));
@@ -418,7 +426,38 @@ impl<'a> Reader<'a> {
             }
             return Ok(());
         }
-        if separate && input {
+        if self.profile == Profile::FourAttributes && input {
+            let k = self.attributes.len();
+            if ATTRIBUTE_WIDTHS.get(k) != Some(&decl.width) {
+                return Err(error(line, "unsupported four-attribute layout"));
+            }
+            if k == 0 {
+                self.input = Some(decl);
+            }
+            let loc = location.map(|x| x as u8);
+            if loc.is_some() && self.attributes.iter().any(|(_, old)| *old == loc) {
+                return Err(error(line, "overlapping vertex locations"));
+            }
+            self.attributes
+                .try_reserve(1)
+                .map_err(|_| error(line, "out of memory"))?;
+            self.attributes.push((decl, loc));
+            self.leaf(decl, usize::from(ATTRIBUTE_BASE) + 4 * k)?;
+        } else if !vertex && input && self.profile == Profile::Plain && self.input.is_some() {
+            let first = self.input.unwrap();
+            if !self.extra.is_empty()
+                || !matches!((first.width, decl.width), (3, 1) | (1, 3))
+                || first.interpolation == Interpolation::Flat
+                || decl.interpolation == Interpolation::Flat
+            {
+                return Err(error(line, "unsupported packed interpolants"));
+            }
+            self.extra
+                .try_reserve(1)
+                .map_err(|_| error(line, "out of memory"))?;
+            self.extra.push((decl, None));
+            self.leaf(decl, first.width)?;
+        } else if separate && input {
             // Logical roles are determined by type and validated by the
             // output assignments. GL locations never select GPU indices.
             let (slot, dest) = match decl.width {
@@ -1116,8 +1155,13 @@ impl<'a> Reader<'a> {
         // Only explicitly declared, initialized locals can be reassigned.
         // Builtins and shader inputs share names[] but remain read-only.
         let mut locals = [false; MAX_NAMES];
+        let mut iterations = 64u32;
         while !self.p.eat("}") {
             let t = self.p.current();
+            if self.p.eat("for") {
+                self.unroll(&mut locals, &mut iterations, t.line)?;
+                continue;
+            }
             if matches!(t.text, "if" | "discard") {
                 self.discard_statement(&mut discards)?;
                 continue;
@@ -1126,7 +1170,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.fragment_local()? {
+            if self.fragment_local(false)? {
                 locals[self.names.len() - 1] = true;
                 self.p.expect(";")?;
                 continue;
@@ -1307,6 +1351,7 @@ impl<'a> Reader<'a> {
             color: self.color,
             color_varying: self.color_varying,
             locations: self.locations,
+            attributes: self.attributes,
             clip,
             clip_count: bound.map_or_else(
                 || {
@@ -1443,6 +1488,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         if wide {
             if inputs == 1 {
                 profile = Profile::WidePosition;
+            } else if inputs == 4 && language.modern() {
+                profile = Profile::FourAttributes;
             } else if profile == Profile::PackedUv {
                 profile = Profile::SeparateAttributes;
             }
@@ -1480,6 +1527,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         color: None,
         color_varying: None,
         locations: [None; 3],
+        attributes: Vec::new(),
     }
     .parse()
 }

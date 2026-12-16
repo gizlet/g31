@@ -201,6 +201,7 @@ fn armed(discard: bool, color: bool) {
                 .iter()
                 .enumerate()
                 .map(|(i, &draw)| RasterDraw {
+                    extra: None,
                     draw,
                     state: plan.states[i],
                     texture: None,

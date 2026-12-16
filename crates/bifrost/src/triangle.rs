@@ -621,3 +621,62 @@ pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<()
     }
     Ok(())
 }
+
+/// Four dense F32 streams occupy a private 64-byte stride per vertex.
+/// No expanded, clip-plane or point-size table may alias this range.
+pub const FOUR_VERTICES: usize = EXTENDED_VERTICES - 64;
+const _: () = assert!(
+    FOUR_VERTICES.is_multiple_of(64)
+        && FOUR_VERTICES >= VARYING_DATA + 64
+        && FOUR_VERTICES + 3 * 64 <= EXTENDED_INPUT
+        && EXTENDED_INPUT + 4 * 8 <= GEOMETRY_BYTES
+);
+pub type ExtraAttributes<'a> = &'a [[[f32; 4]; 3]; 3];
+
+/// Extend a validated XYZ1 triangle by three independent vertex arrays.
+pub fn bind_four_inputs(
+    b: &mut [u8; GEOMETRY_BYTES],
+    gpu: u64,
+    attrs: ExtraAttributes<'_>,
+) -> Result<(), Error> {
+    end(gpu, GEOMETRY_BYTES as u64, 64)?;
+    let at = |i| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    if at(128) != gpu + INPUT_BUFFER as u64
+        || at(136) != gpu + EXTENDED_INPUT as u64
+        || at(144) != gpu + VARYING_BUFFERS as u64
+        || at(400) != gpu + VARYING_BUFFERS as u64
+        || at(INPUT_BUFFER) != (gpu + EXTENDED_VERTICES as u64) | 1
+        || at(INPUT_BUFFER + 8) != (48 << 32) | 16
+        || at(EXTENDED_INPUT) != (191 << 22) | (1 << 9)
+        || (at(VS + 8) >> 32) != 0x0002_0001
+        || (at(FS + 8) >> 48) != 1
+        || b[TILER_JOB + 40] != 8
+        || b[32..36] != 2u32.to_le_bytes()
+        || attrs
+            .iter()
+            .any(|rows| rows.iter().flatten().any(|v| !v.is_finite()))
+    {
+        return Err(Error::InvalidTarget);
+    }
+    // Preserve all three positions before moving the first row over
+    // the old position data. Each attr is indexed by vertex, not draw.
+    let old: [u8; 48] = b[EXTENDED_VERTICES..EXTENDED_VERTICES + 48]
+        .try_into()
+        .unwrap();
+    for i in 0..3 {
+        let offset = FOUR_VERTICES + i * 64;
+        b[offset..offset + 16].copy_from_slice(&old[i * 16..i * 16 + 16]);
+        for (slot, rows) in attrs.iter().enumerate() {
+            vec4(b, offset + (slot + 1) * 16, rows[i]);
+        }
+    }
+    for slot in 1..4 {
+        word(b, EXTENDED_INPUT + 8 * slot, (191 << 22) | (1 << 9));
+        word(b, EXTENDED_INPUT + 8 * slot + 4, (16 * slot) as u32);
+    }
+    double(b, INPUT_BUFFER, (gpu + FOUR_VERTICES as u64) | 1);
+    word(b, INPUT_BUFFER + 8, 64);
+    word(b, INPUT_BUFFER + 12, 192);
+    b[VS + 12..VS + 14].copy_from_slice(&4u16.to_le_bytes());
+    Ok(())
+}

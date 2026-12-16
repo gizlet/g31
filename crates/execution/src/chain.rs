@@ -431,7 +431,7 @@ impl Chain {
             return Err(Error::StaleObject);
         }
         if !(1..=3).contains(&vertices)
-            || !matches!(stride, 2 | 16 | 32 | 48)
+            || !(matches!(stride, 2 | 16 | 32 | 48) || stride == 64 && vertices == 3)
             || table.bytes < 32
             || data.bytes != vertices as u64 * u64::from(stride)
         {

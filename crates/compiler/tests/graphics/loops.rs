@@ -1,0 +1,203 @@
+//! Execute encoded arithmetic using an independent instruction decoder.
+use super::*;
+const VS: &str = "#version 300 es
+layout(location=0) in vec2 p;
+out vec2 field;
+void main(){field=p;gl_Position=vec4(p,0.0,1.0);}";
+
+fn fragment(body: &str) -> String {
+    format!(
+        "#version 300 es\nprecision highp float;\nin vec2 field;\nuniform vec4 params;\nout vec4 result;\nvoid main(){{\n{body}\n}}"
+    )
+}
+
+fn run(p: &Program, xy: [f32; 2], params: [f32; 4]) -> [f32; 4] {
+    let push = p
+        .push(Stage::Fragment, [8, 8], &params[..p.uniform_words()])
+        .unwrap();
+    model(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        [xy[0], xy[1], 0., 1.],
+    )[0]
+    .unwrap()
+}
+
+#[test]
+fn periodic_tables_cover_all_indices_range_reduction_and_ties() {
+    let p = pair(VS, &fragment("result=vec4(sin(field),cos(field));"));
+    for phase in -256..=256 {
+        for d in [-0.50001, -0.5, 0., 0.49999, 0.5] {
+            let x = (phase as f64 + d) * std::f64::consts::PI / 32.;
+            let y = x + 1_000_000.;
+            let inputs = [x as f32, y as f32];
+            let [a, b] = inputs.map(f64::from);
+            let result = run(&p, inputs, [0.; 4]);
+            for (have, want) in result.into_iter().zip([a.sin(), b.sin(), a.cos(), b.cos()]) {
+                assert!(
+                    (f64::from(have) - want).abs() < 1.0e-6,
+                    "{inputs:?} {have} vs {want}"
+                );
+            }
+        }
+    }
+    for x in [f32::MAX, 1.0e25, 1.0e-20, 0.] {
+        let result = run(&p, [-x, x], [0.; 4]);
+        assert!(result.iter().all(|v| v.abs() <= 1.000001));
+    }
+}
+
+#[test]
+fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
+    let body = "
+        vec2 grad=vec2(0.0);
+        float value=0.0;
+        float a=0.8;
+        for(int i=3;i<27;i++){
+            float f=float(i);
+            vec2 axis=vec2(cos(f),sin(f));
+            float angle=dot(axis,field)*f+params.x;
+            grad+=axis*(a*f*cos(angle));
+            value+=a*sin(angle);
+            a*=params.y;
+        }
+        vec3 n=normalize(vec3(grad,1.0));
+        result=vec4(n.xy,pow(n.z,12.0),value);";
+    for text in [body.to_owned(), body.replace("i++", "++i")] {
+        let p = pair(VS, &fragment(&text));
+        let code = &p.code()[p.fragment_entry()..];
+        let words = code.as_chunks::<16>().0;
+        let count = |op| {
+            words
+                .iter()
+                .filter(|&&t| {
+                    let q = u128::from_le_bytes(t);
+                    let add = (((q >> 66) & 0x1ffff) | ((q & 7) << 17)) as u32;
+                    add & !7 == op
+                })
+                .count()
+        };
+        // Every iteration has one conversion and four independent
+        // trigonometric evaluations, each using both hardware tables.
+        assert_eq!(count(0x3cbc0), 24);
+        for op in [0x67a80, 0x67a88] {
+            assert_eq!(count(op), 96);
+        }
+        for i in -15..=15 {
+            let xy = [i as f32 / 16., (i * i) as f32 / 128.];
+            let params = [i as f32 * 0.25, 0.875, 0., 0.];
+            let mut grad = [0., 0.];
+            let mut value = 0.;
+            for k in 3..27 {
+                let f = f64::from(k);
+                let axis = [f.cos(), f.sin()];
+                let phase = (axis[0] * f64::from(xy[0]) + axis[1] * f64::from(xy[1])) * f
+                    + f64::from(params[0]);
+                let a = 0.8 * 0.875f64.powi(k - 3);
+                value += a * phase.sin();
+                for j in 0..2 {
+                    grad[j] += axis[j] * a * f * phase.cos();
+                }
+            }
+            let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
+            let result = run(&p, xy, params);
+            for (have, want) in
+                result
+                    .into_iter()
+                    .zip([grad[0] * z, grad[1] * z, z.powi(12), value])
+            {
+                assert!(
+                    (f64::from(have) - want).abs() < 0.0001,
+                    "{xy:?} {have} vs {want}"
+                );
+            }
+        }
+    }
+    let swapped = body.replace("vec4(n.xy,pow(n.z,12.0),value)", "vec4(n.yx,n.xy)");
+    let p = pair(VS, &fragment(&swapped));
+    let [a, b, c, d] = run(&p, [0.75, -0.25], [0.125, 0.875, 0., 0.]);
+    assert!(a.is_finite() && b.is_finite() && a != b);
+    assert_eq!([a, b], [d, c]);
+}
+
+#[test]
+fn integer_exponents_and_loop_scopes_retain_prior_values() {
+    let p = pair(
+        VS,
+        &fragment(
+            "
+        float f=field.x;
+        for(int j=2;j<5;++j){float temp=f; f=2.0*temp+float(j);}
+        for(int j=0;j<2;j++){float temp=field.y; f-=temp;}
+        result=vec4(f,pow(params.xyz,vec3(0.0,3.0,64.0)));",
+        ),
+    );
+    assert_eq!(
+        run(&p, [1., 2.], [0.5, 0.5, 0.5, 0.]),
+        [22., 1., 0.125, 2.0f32.powi(-64)]
+    );
+}
+
+#[test]
+fn expansion_cannot_bypass_push_or_node_budgets() {
+    let vs = compile_shader(Stage::Vertex, VS).unwrap();
+    let src = fragment(
+        "float f=params.z;
+        for(int i=0;i<64;i++){f+=params.x*float(i);}
+        result=vec4(f);",
+    );
+    let fs = compile_shader(Stage::Fragment, &src).unwrap();
+    let err = link(&vs, &fs).err().unwrap();
+    assert_eq!(err.reason, "push constant limit");
+    let src = fragment(
+        "float f=params.x;
+        for(int i=0;i<64;i++){f+=cos(f)+sin(f)+sin(params.y);}
+        result=vec4(f);",
+    );
+    let err = compile_shader(Stage::Fragment, &src).err().unwrap();
+    assert_eq!(err.reason, "expression size limit");
+}
+
+#[test]
+fn malformed_or_unbounded_loops_and_unsupported_exponents_are_not_lowered() {
+    let valid = "for(int i=0;i<3;i++){float d=float(i); f+=d;}";
+    for (from, to) in [
+        ("i<3", "i<0"),
+        ("i<3", "i<65"),
+        ("i<3", "i<2147483648"),
+        ("i<3", "i<=3"),
+        ("i<3", "j<3"),
+        ("i<3", "i<params.x"),
+        ("i=0", "i=-1"),
+        ("i=0", "i=03"),
+        ("int i", "float i"),
+        ("int i", "int f"),
+        ("i++", "i--"),
+        ("i++", "j++"),
+        ("i++", "i+ +"),
+        ("i++", "++i++"),
+        ("f+=d;", "i+=d;"),
+        ("f+=d;", "f+=i;"),
+        ("f+=d;", "params.x=d;"),
+        ("f+=d;", "result=vec4(d);"),
+        ("f+=d;", "break;"),
+        ("f+=d;", "continue;"),
+        ("f+=d;", "for(int j=0;j<2;j++){f+=d;}"),
+        ("f+=d;", "float i=2.0;"),
+        ("f+=d;", "float f=d;"),
+        ("f+=d;}", "f+=d;} f+=d;"),
+        ("f+=d;}", "f+=d;} f+=float(i);"),
+    ] {
+        let stmt = valid.replace(from, to);
+        let src = fragment(&format!("float f=0.0; {stmt} result=vec4(f);"));
+        assert!(compile_shader(Stage::Fragment, &src).is_err(), "{stmt}");
+    }
+    for exponent in ["params.x", "-1.0", "3.5", "65.0", "vec2(1.0)"] {
+        let src = fragment(&format!("result=vec4(pow(field.x,{exponent}));"));
+        assert!(compile_shader(Stage::Fragment, &src).is_err(), "{exponent}");
+    }
+    let a = "for(int j=0;j<33;++j){f+=field.x;}";
+    let src = fragment(&format!("float f=0.0; {a}{a} result=vec4(f);"));
+    let err = compile_shader(Stage::Fragment, &src).err().unwrap();
+    assert_eq!(err.reason, "loop iteration limit");
+}

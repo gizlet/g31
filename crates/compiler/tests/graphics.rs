@@ -19,6 +19,8 @@ mod generated;
 mod instance;
 #[path = "graphics/keywords.rs"]
 mod keywords;
+#[path = "graphics/loops.rs"]
+mod loops;
 #[path = "graphics/math.rs"]
 mod math;
 #[path = "graphics/mrt.rs"]

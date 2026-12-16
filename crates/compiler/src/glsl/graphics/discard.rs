@@ -3,7 +3,7 @@ use super::*;
 impl Reader<'_> {
     // Bind the initial local value to existing SSA nodes. In particular,
     // testing a sampled alpha and exporting that texel share one lookup.
-    pub(super) fn fragment_local(&mut self) -> Result<bool> {
+    pub(super) fn fragment_local(&mut self, in_loop: bool) -> Result<bool> {
         if self.stage != Stage::Fragment {
             return Ok(false);
         }
@@ -13,7 +13,9 @@ impl Reader<'_> {
             return Ok(false);
         }
         let decl = self.typed_name()?;
-        self.blocks.global(decl.name, decl.line)?;
+        if !in_loop {
+            self.blocks.global(decl.name, decl.line)?;
+        }
         self.p.expect("=")?;
         let value = self.expr(0, 0)?;
         if value.len != decl.width || value.columns != 1 {

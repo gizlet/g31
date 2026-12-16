@@ -197,6 +197,7 @@ pub(super) fn prepare<'a>(
         .try_reserve_exact(batches.len())
         .map_err(|_| OUT_OF_MEMORY)?;
     let packet = Packet {
+        extra: None,
         occlusion: c.inputs.queries.occlusion(),
         generated: Some(Box::new(Generated {
             capacity,

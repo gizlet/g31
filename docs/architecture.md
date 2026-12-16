@@ -78,6 +78,37 @@ keep the original path. A failed submission is never replayed.
 Set `G31_GL_PACKED=0` before creating the context to compare with individual
 triangle jobs. The CPU still assembles the original triangle data.
 
+## Four vertex attributes and long fragment shaders
+
+The [four-input path](../crates/compiler/tests/four_attributes.rs)
+reads a position and three more float attributes from a 64-byte vertex.
+It can combine vertex and instance data, including when the linker
+reorders locations. Direct triangles use the ordinary streaming path.
+The CPU expands indices and instances before submission. Large meshes
+can span multiple batches with color and depth snapshots.
+
+The [GLSL front end](../crates/compiler/src/glsl/graphics/loops.rs)
+accepts bounded ascending fragment loops with a total budget of 64
+iterations. It unrolls these loops and preserves the sequence of dependent
+assignments. [Arithmetic checks](../crates/compiler/tests/graphics/loops.rs)
+exercise range reduction, sine and cosine tables, and live accumulators.
+
+For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
+estimates work from fragment instruction words, primitive count and
+the target's 16 × 16 tiles. A qualifying clear pass shares a single
+polygon list across up to 32 serialized fragment jobs. Each job owns a
+disjoint range of whole tile rows. The last row can be partial. The
+final fence covers geometry and every row, including earlier errors.
+Dimensions, shader instructions, depth and sample count stay unchanged.
+GL rejects an oversized direct pass if it requires unsupported state
+such as a depth restore, texture sampling or a query. A failed submit
+cannot retry through the ordinary path.
+
+Set both `G31_DIAGNOSTIC=1` and `G31_GL_TILE_ROWS=force` before creating
+a test context to require partitioning for a lightweight coverage check.
+Use a compatible, sufficiently large cleared RGBA8 target. This mode
+rejects passes that cannot use multiple tile rows.
+
 ## GL batch checks
 
 Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`
@@ -357,6 +388,14 @@ can share one pixel allocation while earlier draws retain their immutable
 descriptors. The sampler object never overrides texture base and maximum
 levels. The legacy path resolves texture names during list replay and
 retains the unpacked image data from compilation.
+
+For direct triangles the [fragment compiler](../crates/compiler/src/glsl/graphics/lookups.rs)
+supports up to four independent 2D lookups across two active samplers.
+Coordinates can use different expressions of the same interpolated UV.
+The draw retains both bindings, including when they alias the same image.
+Dependent reads and two-sampler polygon expansion are unsupported.
+The [sampler tests](../crates/compiler/tests/graphics/samples.rs)
+cover inactive bindings, swizzles and values kept across successive reads.
 
 Before submitting geometry the [Linux batch](../crates/linux/src/triangle/batch.rs)
 reserves one shared read per distinct external sampled plane. Fragment

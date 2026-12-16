@@ -1,6 +1,7 @@
 //! Component-wise floating-point builtins lowered to explicit FP32 SSA.
 //! Values contain node IDs. Reassigning a local cannot change earlier uses.
 use super::*;
+mod trig;
 
 pub(super) fn builtin(name: &str) -> bool {
     matches!(
@@ -15,6 +16,9 @@ pub(super) fn builtin(name: &str) -> bool {
             | "min"
             | "max"
             | "mod"
+            | "pow"
+            | "sin"
+            | "cos"
             | "mix"
             | "clamp"
             | "smoothstep"
@@ -115,7 +119,9 @@ impl Reader<'_> {
             return Ok(result);
         }
         for v in &mut result.idx[..x.len] {
-            if matches!(name, "floor" | "fract") {
+            if matches!(name, "sin" | "cos") {
+                *v = self.trig(*v, name == "cos", line)?;
+            } else if matches!(name, "floor" | "fract") {
                 let floor = self.p.push(Expr::Floor(*v), line)?;
                 *v = if name == "floor" {
                     floor
@@ -172,7 +178,7 @@ impl Reader<'_> {
         }
         self.p.expect("(")?;
         let arity = match name {
-            "min" | "max" | "mod" | "dot" => 2,
+            "min" | "max" | "mod" | "dot" | "pow" => 2,
             "mix" | "clamp" | "smoothstep" => 3,
             _ => 1,
         };
@@ -192,7 +198,7 @@ impl Reader<'_> {
             return self.unary(name, a, line);
         }
         let ok = match name {
-            "dot" => a.len == b.len,
+            "dot" | "pow" => a.len == b.len,
             "mix" => a.len == b.len && (c.len == 1 || c.len == a.len),
             "clamp" => b.len == c.len && (b.len == 1 || b.len == a.len),
             "smoothstep" => a.len == b.len && (a.len == 1 || a.len == c.len),
@@ -211,6 +217,7 @@ impl Reader<'_> {
                 "min" => self.p.push(Expr::FMin(x, y), line)?,
                 "max" => self.p.push(Expr::FMax(x, y), line)?,
                 "mod" => self.modulo(x, y, line)?,
+                "pow" => self.integer_power(x, y, line)?,
                 "mix" => {
                     let f = c.component(i);
                     let one = self.literal(1., line)?;

@@ -150,6 +150,9 @@ impl Recipe {
                             | Alu::FMin(..)
                             | Alu::FMax(..)
                             | Alu::Floor(_)
+                            | Alu::RoundEven(_)
+                            | Alu::SinTable(_)
+                            | Alu::CosTable(_)
                             | Alu::Reciprocal(_)
                             | Alu::ReciprocalSqrt(_)
                             | Alu::FAdd(..)
@@ -324,6 +327,7 @@ fn metadata(p: &Program) -> Result<Program> {
         fragment_push: Vec::new(),
         attribute: String::new(),
         attribute_active: false,
+        attributes: Vec::new(),
         position_width: 4,
         locations: [None; 3],
         color: None,

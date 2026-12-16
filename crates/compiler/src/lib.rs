@@ -88,6 +88,10 @@ pub enum Expr {
     Reciprocal(usize),
     ReciprocalSqrt(usize),
     Floor(usize),
+    RoundEven(usize),
+    /// Bifrost u6 lookup using the low six bits of the FP32 phase word.
+    SinTable(usize),
+    CosTable(usize),
     FMin(usize, usize),
     FMax(usize, usize),
     Fma(usize, usize, usize),
@@ -104,7 +108,9 @@ impl Expr {
             }
             IntegerToFloat { .. } => Type::F32,
             FAdd(..) | FSub(..) | FMul(..) | Fma(..) | Reciprocal(_) | ReciprocalSqrt(_)
-            | Floor(_) | FMin(..) | FMax(..) => Type::F32,
+            | Floor(_) | RoundEven(_) | SinTable(_) | CosTable(_) | FMin(..) | FMax(..) => {
+                Type::F32
+            }
         }
     }
 
@@ -118,6 +124,9 @@ impl Expr {
             | IntegerToFloat { input, .. }
             | Reciprocal(input)
             | ReciprocalSqrt(input)
+            | SinTable(input)
+            | RoundEven(input)
+            | CosTable(input)
             | Floor(input) => {
                 src[0] = input;
                 1
@@ -168,6 +177,9 @@ impl Expr {
             Reciprocal(a) => Reciprocal(map[a]),
             ReciprocalSqrt(a) => ReciprocalSqrt(map[a]),
             Floor(a) => Floor(map[a]),
+            RoundEven(a) => RoundEven(map[a]),
+            SinTable(a) => SinTable(map[a]),
+            CosTable(a) => CosTable(map[a]),
             FMin(a, b) => FMin(map[a], map[b]),
             FMax(a, b) => FMax(map[a], map[b]),
             Fma(a, b, c) => Fma(map[a], map[b], map[c]),
@@ -517,6 +529,9 @@ fn emit(
             Expr::Reciprocal(a) => Alu::Reciprocal(r(a)),
             Expr::ReciprocalSqrt(a) => Alu::ReciprocalSqrt(r(a)),
             Expr::Floor(a) => Alu::Floor(r(a)),
+            Expr::RoundEven(a) => Alu::RoundEven(r(a)),
+            Expr::SinTable(a) => Alu::SinTable(r(a)),
+            Expr::CosTable(a) => Alu::CosTable(r(a)),
             Expr::FMin(a, b) => Alu::FMin(r(a), r(b)),
             Expr::FMax(a, b) => Alu::FMax(r(a), r(b)),
             Expr::Fma(a, b, c) => Alu::Fma(r(a), r(b), r(c)),

@@ -97,7 +97,12 @@ impl Job<'_> {
                 }
                 Arithmetic { dst, op } => {
                     match op {
-                        Alu::Floor(a) | Alu::Reciprocal(a) | Alu::ReciprocalSqrt(a) => read(a)?,
+                        Alu::Floor(a)
+                        | Alu::RoundEven(a)
+                        | Alu::SinTable(a)
+                        | Alu::CosTable(a)
+                        | Alu::Reciprocal(a)
+                        | Alu::ReciprocalSqrt(a) => read(a)?,
                         Alu::FAdd(a, b)
                         | Alu::FSub(a, b)
                         | Alu::FMul(a, b)

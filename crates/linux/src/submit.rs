@@ -1003,7 +1003,7 @@ impl Device {
         })
     }
 
-    pub(super) fn reserve_indirect_consumer(&self) -> io::Result<Reservation> {
+    pub(super) fn reserve_job(&self) -> io::Result<Reservation> {
         Reservation::one(self, self.progress()?.take()?)
     }
 
@@ -1292,6 +1292,7 @@ pub(crate) mod faults {
     mod image_store;
     mod indirect;
     mod streams;
+    mod tiles;
     mod timestamp;
     mod visibility_pair;
     mod workgroup;

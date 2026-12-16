@@ -12,6 +12,7 @@ fn mixed_queries_pin_each_report_in_both_jobs_and_preserve_independent_tails() {
     let b = Occlusion::inert(&d, 34);
     let ids = [None, Some(&a), Some(&b), Some(&same), None];
     let draws = ids.map(|occlusion| RasterDraw {
+        extra: None,
         occlusion,
         texture: None,
         state: RasterState::default(),

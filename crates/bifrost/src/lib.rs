@@ -15,6 +15,7 @@ mod decode;
 pub mod dot;
 pub mod draw_indirect;
 pub mod feedback;
+pub mod fragment;
 mod frame;
 pub mod gather;
 pub mod image;

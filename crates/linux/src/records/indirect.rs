@@ -558,7 +558,7 @@ impl Device {
             let [head, tail] = self.reserve_visibility()?;
             (Some((next, head)), tail)
         } else {
-            (None, self.reserve_indirect_consumer()?)
+            (None, self.reserve_job()?)
         };
         let writer = RenderWrite::resolve(args, dest, alias)?;
         let at = u32::try_from(bindings.arg_offset)

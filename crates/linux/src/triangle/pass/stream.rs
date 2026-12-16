@@ -145,6 +145,7 @@ impl Pass {
         for op in ops {
             op.triangles(self.depth)?;
             if let RenderOp::Draw(r) = op {
+                r.validate_extra()?;
                 let t = r.draw.triangle;
                 let p = r.draw.program;
                 if t.size != self.size
@@ -536,6 +537,7 @@ mod tests {
 
     fn draw(program: &super::super::Program) -> RenderOp<'_> {
         RenderOp::Draw(RasterDraw {
+            extra: None,
             occlusion: None,
             draw: BatchDraw {
                 triangle: INPUT,
@@ -695,6 +697,57 @@ mod tests {
         let mut ops = vec![triangle; 1018];
         ops.extend([clear(44), clear(55), triangle]);
         assert_eq!(trace(ZS, ColorLoad::Keep, &ops), [1019, 2]);
+    }
+
+    #[test]
+    fn invalid_attribute_arrays_in_a_later_batch_prevent_any_submission() {
+        use g31_compiler::graphics::{Stage, compile_shader, link};
+        let vs = compile_shader(
+            Stage::Vertex,
+            include_str!("../../../../compiler/tests/shaders/four.vert"),
+        )
+        .unwrap();
+        let fs = compile_shader(
+            Stage::Fragment,
+            include_str!("../../../../compiler/tests/shaders/four.frag"),
+        )
+        .unwrap();
+        let p = link(&vs, &fs).unwrap();
+        let uniforms = vec![0.; p.uniform_words()];
+        let good = [[[1f32; 4]; 3]; 3];
+        let mut bad = good;
+        bad[2][2][3] = f32::NAN;
+        let RenderOp::Draw(mut r) = draw(&p) else {
+            unreachable!()
+        };
+        r.state.position_z = Some([0.; 3]);
+        r.draw.uniforms = &uniforms;
+        r.extra = Some(&good);
+        let mut ops = vec![RenderOp::Draw(r); MAX_BATCH_DRAWS + 1];
+        assert_eq!(trace(PLAIN, CLEAR, &ops), [MAX_BATCH_DRAWS, 1]);
+        for extra in [None, Some(&bad)] {
+            r.extra = extra;
+            ops[MAX_BATCH_DRAWS] = RenderOp::Draw(r);
+            let mut submitted = 0;
+            let result = PLAIN.run(
+                CLEAR,
+                &ops,
+                &[],
+                |_| Ok(()),
+                |_, _, _, _| {
+                    submitted += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(submitted, 0);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        let gradient = gradient().unwrap();
+        let RenderOp::Draw(mut r) = draw(&gradient) else {
+            unreachable!()
+        };
+        r.extra = Some(&good);
+        assert!(PLAIN.validate(&[RenderOp::Draw(r)]).is_err());
     }
 
     #[test]

@@ -1,0 +1,233 @@
+use super::*;
+use crate::triangle::{INPUT, gradient};
+fn mapping(handle: u32, size: u64) -> Mapping {
+    Mapping {
+        file: 1,
+        handle,
+        generation: u64::from(handle),
+        gpu_va: (u64::from(handle) + 1) << 24,
+        size,
+        reservation: handle.into(),
+        bda: false,
+    }
+}
+
+#[test]
+fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
+    let p = gradient().unwrap();
+    for zs in [false, true] {
+        let size = [640, 480];
+        let commands = [BatchDraw {
+            program: &p,
+            uniforms: &[1.; 6],
+            triangle: Triangle {
+                size,
+                stride: 2560,
+                ..INPUT
+            },
+        }; 2];
+        let ops = commands.map(|draw| {
+            RenderOp::Draw(RasterDraw {
+                extra: None,
+                occlusion: None,
+                texture: None,
+                draw,
+                state: RasterState {
+                    blend: crate::BlendMode::SrcAlpha,
+                    ..Default::default()
+                },
+            })
+        });
+        assert!(schedule(size, &ops, false).unwrap().is_none());
+        let rows = schedule(size, &ops, true).unwrap().unwrap();
+        assert_eq!(rows.jobs(), 30);
+        assert_eq!(divide(size, 2 * 4007).unwrap().unwrap().jobs(), 30);
+        let mut plan = Plan::new(&commands).unwrap();
+        plan.states
+            .iter_mut()
+            .for_each(|s| s.blend = crate::BlendMode::SrcAlpha);
+        if zs {
+            plan.depth = Some(DepthInfo {
+                mapping: mapping(6, 2560 * 480),
+                stride: 2560,
+                depth: 1.,
+                stencil: 5,
+            });
+        }
+        plan.link_blends().unwrap();
+        let mut before = None;
+        for i in 0..rows.jobs() {
+            let id = 8 + i;
+            let [g, f, c, h, d] = [
+                mapping(1, 8192),
+                mapping(id, 4096),
+                mapping(3, 65536),
+                mapping(4, 2 << 20),
+                mapping(5, 2560 * 480),
+            ];
+            let mut packet = plan
+                .encode(
+                    Addresses {
+                        geometry: g.gpu_va,
+                        fragment: f.gpu_va,
+                        code: c.gpu_va,
+                        heap: h.gpu_va,
+                        target: d.gpu_va,
+                    },
+                    0x809,
+                )
+                .unwrap();
+            let fragment = &mut packet.fragment[..plan.fragment_bytes()];
+            rows.bind(i, f.gpu_va, fragment).unwrap();
+            rows.validate(i, f.gpu_va, fragment).unwrap();
+            let word = |p: usize| u32::from_le_bytes(fragment[p..p + 4].try_into().unwrap());
+            assert_eq!(word(32), i << 16);
+            assert_eq!(word(36), 39 | (i << 16));
+            assert_eq!(crate::triangle::ptr(fragment, 120), g.gpu_va + 1088);
+            let (space, first, last) = plan.graph(&packet, [g, f, c, h, d]).unwrap();
+            let js1 = space.check(&first).unwrap();
+            let js0 = space.check(&last).unwrap();
+            assert_eq!(js1.handles(), [1, 3, 4]);
+            assert_eq!(js0.jc(), f.gpu_va);
+            assert_eq!(
+                js0.handles(),
+                if zs {
+                    vec![1, 3, 4, 5, 6, id]
+                } else {
+                    vec![1, 3, 4, 5, id]
+                }
+            );
+            if let Some(base) = &before {
+                assert_eq!(base, &packet.draws);
+            }
+            before = Some(packet.draws);
+        }
+    }
+}
+
+#[test]
+fn cost_and_admission_are_bounded_before_a_submit() {
+    assert!(divide([128, 128], 8014).unwrap().is_none());
+    assert_eq!(divide([640, 480], 8014).unwrap().unwrap().jobs(), 30);
+    assert_eq!(divide([640, 512], 8014).unwrap().unwrap().jobs(), 32);
+    assert!(divide([640, 513], 8014).is_err());
+    assert!(divide([16384, 512], 8014).is_err());
+    assert!(divide([640, 480], 0).is_err());
+    let program = gradient().unwrap();
+    let mut draw = RasterDraw {
+        extra: None,
+        occlusion: None,
+        texture: None,
+        state: Default::default(),
+        draw: BatchDraw {
+            triangle: INPUT,
+            program: &program,
+            uniforms: &[1.; 6],
+        },
+    };
+    let d = crate::submit::faults::fixture();
+    let dst = Buffer::retirement_fixture(&d);
+    let target = ColorAttachment {
+        buffer: &dst,
+        size: [640, 480],
+        stride: 2560,
+        bgra: false,
+    };
+    let ops = [RenderOp::Draw(draw)];
+    let clear = ColorLoad::Clear([0; 4]);
+    let busy = crate::submit::faults::test_fence(&d, crate::Status::Active);
+    for (restore, load, prior) in [
+        (true, clear, false),
+        (false, ColorLoad::Keep, false),
+        (false, clear, true),
+    ] {
+        let deps = [&busy];
+        assert!(
+            d.try_render_tiled(
+                target,
+                0,
+                load,
+                &ops,
+                None,
+                restore,
+                &deps[..usize::from(prior)],
+                true
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    assert!(
+        d.try_render_tiled(target, 0, clear, &ops, None, false, &[], true)
+            .is_err()
+    );
+    draw.state.primitive = crate::Primitive::Lines;
+    assert!(
+        schedule([640, 480], &[RenderOp::Draw(draw)], true)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        schedule([640, 480], &[RenderOp::Clear(Default::default())], true)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
+    use g31_compiler::graphics::{Stage, compile_shader, link};
+
+    let vs = compile_shader(
+        Stage::Vertex,
+        "#version 300 es
+        layout(location=0) in vec2 p;
+        out vec2 uv;
+        void main() { uv=p; gl_Position=vec4(p,0.0,1.0); }",
+    )
+    .unwrap();
+    let fs = compile_shader(
+        Stage::Fragment,
+        "#version 300 es
+        precision highp float;
+        in vec2 uv;
+        out vec4 color;
+        void main() {
+            vec2 a = uv;
+            for (int i=0; i<24; i++) {
+                a += sin(a + float(i));
+            }
+            color = vec4(a,0.0,1.0);
+        }",
+    )
+    .unwrap();
+    let p = link(&vs, &fs).unwrap();
+    let size = [640, 480];
+    let light = gradient().unwrap();
+    assert!(!Device::needs_fragment_bands(
+        size,
+        [(&light, 2)].into_iter()
+    ));
+    assert!(!Device::needs_fragment_bands(
+        [64, 64],
+        [(&p, 2)].into_iter()
+    ));
+    assert!(Device::needs_fragment_bands(size, [(&p, 2)].into_iter()));
+    let ops = [RenderOp::Draw(RasterDraw {
+        extra: None,
+        occlusion: None,
+        texture: None,
+        state: Default::default(),
+        draw: BatchDraw {
+            triangle: Triangle {
+                size,
+                stride: 2560,
+                ..INPUT
+            },
+            program: &p,
+            uniforms: &[],
+        },
+    }); 2];
+    let rows = schedule(size, &ops, false).unwrap().unwrap();
+    assert!((2..=32).contains(&rows.jobs()));
+}

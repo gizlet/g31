@@ -118,6 +118,7 @@ fn gs_patch_cost_counts_contiguous_lanes_but_never_waits_inside_a_step() {
     let source = output.expanded(&program).unwrap();
     let item = |triangle| MrtOp::Expanded {
         draw: RasterDraw {
+            extra: None,
             occlusion: None,
             draw: BatchDraw {
                 program: &program,

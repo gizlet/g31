@@ -150,8 +150,10 @@ pub(super) fn model_samples<const N: usize>(
                 r.fill(f32::NAN);
             }
             opcode
-                if matches!(opcode & !7, 0x66000 | 0x66100 | 0x3ec28)
-                    || matches!(opcode & !63, 0 | 0x10000) =>
+                if matches!(
+                    opcode & !7,
+                    0x66000 | 0x66100 | 0x3ec28 | 0x3e828 | 0x67a80 | 0x67a88
+                ) || matches!(opcode & !63, 0 | 0x10000) =>
             {
                 assert_eq!(fma, 0x701963);
                 let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
@@ -162,6 +164,17 @@ pub(super) fn model_samples<const N: usize>(
                     x.sqrt().recip()
                 } else if opcode & !7 == 0x3ec28 {
                     x.floor()
+                } else if opcode & !7 == 0x3e828 {
+                    x.round_ties_even()
+                } else if opcode & !15 == 0x67a80 {
+                    // Independently reconstruct the periodic lookup from
+                    // the physical six-bit index, without the SSA source.
+                    let angle = f64::from(x.to_bits() & 63) * std::f64::consts::PI / 32.;
+                    if opcode & 8 == 0 {
+                        angle.sin() as f32
+                    } else {
+                        angle.cos() as f32
+                    }
                 } else {
                     let y = r[ports[((opcode >> 3) & 7) as usize] as usize];
                     if opcode & 0x10000 == 0 {
@@ -171,6 +184,16 @@ pub(super) fn model_samples<const N: usize>(
                     }
                 };
                 r[((a >> 16) & 63) as usize] = value;
+            }
+            0x3cbc0 | 0x3cbc8 => {
+                assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
+                let src = ((a >> 28) | (b & 1) << 4) as usize;
+                let word = r[src].to_bits();
+                r[((a >> 16) & 63) as usize] = if add == 0x3cbc0 {
+                    word as i32 as f32
+                } else {
+                    word as f32
+                };
             }
             0x3cbc4 | 0x3cbc5 => {
                 // S32_TO_F32 uses selector 4 or 5 directly, converts

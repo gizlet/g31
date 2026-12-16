@@ -263,6 +263,7 @@ impl Executable {
             || compiled.size_only() != self.program.size_only()
             || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
             || compiled.flat_integer_location() != self.program.flat_integer_location()
+            || compiled.four_attributes() != self.program.four_attributes()
             || compiled.uniform_words() != self.program.uniform_words()
             || !compiled
                 .indexed_targets()
@@ -768,6 +769,7 @@ pub struct Binding {
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
     pub(super) packed_triangles: bool,
+    pub(super) force_tile_rows: bool,
     pub(super) prune_atomic_copies: bool,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
@@ -799,6 +801,7 @@ impl Binding {
             staged_discard: false,
             staged_tint: false,
             packed_triangles: true,
+            force_tile_rows: false,
             prune_atomic_copies: false,
             inputs: Default::default(),
             textures: Default::default(),

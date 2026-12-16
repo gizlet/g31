@@ -235,6 +235,7 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
+type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
 struct Packet {
     // Bind once to this Begin/End generation. A reusable query name
     // must never redirect packets recorded before a restart or deletion.
@@ -254,6 +255,7 @@ struct Packet {
     position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
     flat_integer: Option<FlatWords>,
+    extra: Option<ExtraStreams>,
 }
 impl Packet {
     fn primitives(&self) -> usize {
@@ -587,7 +589,21 @@ fn append(
     position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
     flat_integer: Option<FlatWords>,
+    extra: Option<ExtraStreams>,
 ) -> Result<()> {
+    if extra.is_some() != state.program.four_attributes().is_some()
+        || extra.as_ref().is_some_and(|arrays| {
+            arrays.len() != vertices.len()
+                || arrays
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .flatten()
+                    .any(|x| !x.is_finite())
+        })
+    {
+        return Err(INVALID_OPERATION);
+    }
     if uv
         .as_ref()
         .is_some_and(|coords| coords.len() != vertices.len())
@@ -644,6 +660,7 @@ fn append(
         position_w,
         colors,
         flat_integer,
+        extra,
         raster,
     };
     let page = c
@@ -691,6 +708,7 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
                 z,
                 None,
                 colors.map(single).transpose()?,
+                None,
                 None,
             )
         });
@@ -855,6 +873,15 @@ impl Draw {
         if !discard && state.program.vertex_only() {
             return Err(INVALID_OPERATION);
         }
+        let dense = state.program.four_attributes().is_some();
+        if dense
+            && (mode != TRIANGLES
+                || geometry.is_some()
+                || c.raster.polygon_mode()
+                || c.inputs.feedback_running())
+        {
+            return Err(INVALID_OPERATION);
+        }
         let flat = state.program.flat_integer_attribute().is_some();
         if flat
             && (!matches!(mode, TRIANGLES | 5 | 6)
@@ -974,6 +1001,34 @@ impl Draw {
             .color_attribute()
             .map(|_| unsafe { arrays.gather(color, &order) })
             .transpose()?;
+        let extra = if dense {
+            // One allocation per packet. Each triangle can then borrow all
+            // three arrays with one pointer, even in the deferred MRT path.
+            // SAFETY: the VAO is pinned through the draw. Reusing the same
+            // element order gives each attribute exactly one row per triangle.
+            let mut data = unsafe {
+                arrays.gather_with(texture, false, &order, |rows| {
+                    [
+                        rows.map(|[x, y, z, _]| [x, y, z, 1.]),
+                        [[0.; 4]; 3],
+                        [[0.; 4]; 3],
+                    ]
+                })?
+            };
+            for (slot, location) in [(1, color), (2, integer)] {
+                let mut dst = data.iter_mut();
+                // SAFETY: same VAO and order. A unit result avoids a second
+                // allocation while accessing the buffers one at a time.
+                unsafe {
+                    arrays.gather_with(location, false, &order, |rows| {
+                        dst.next().expect("identical vertex order")[slot] = rows;
+                    })?
+                };
+            }
+            Some(data)
+        } else {
+            None
+        };
         let old = c.inputs.budget;
         let edges = if order.boundary.is_empty() {
             polygon::Edges::Uniform(7)
@@ -991,6 +1046,7 @@ impl Draw {
             position_w,
             colors,
             flat_integer,
+            extra,
         )?;
         let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
         if outcome.is_err() {
@@ -1607,6 +1663,15 @@ fn submit_bound(
     if i.submission_failed {
         return Ok(Flush::Rejected(-1));
     }
+    let needs_bands = g31_linux::Device::needs_fragment_bands(
+        dst.size,
+        i.pending
+            .iter()
+            .map(|p| (&*p.state.program, p.primitives() * p.raster.passes())),
+    );
+    if (needs_bands || c.force_tile_rows) && (deferred || multi || dst.samples == 4) {
+        return Err(INVALID_OPERATION);
+    }
     let attached = if flip_y {
         c.frames.default_zs
     } else {
@@ -1787,14 +1852,31 @@ fn submit_bound(
     } else {
         let offset = u64::from(dst.offset);
         let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
-        let candidate = if c.packed_triangles
-            && !restore
-            && !dst.bgra()
-            && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes)
-        {
-            device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+        let tiled = if needs_bands || c.force_tile_rows {
+            device.try_render_tiled(
+                target,
+                offset,
+                load,
+                &ops,
+                ds,
+                restore,
+                &[],
+                c.force_tile_rows,
+            )
         } else {
             Ok(None)
+        };
+        let candidate = match tiled {
+            Ok(None) if needs_bands || c.force_tile_rows => return Err(INVALID_OPERATION),
+            Ok(None)
+                if c.packed_triangles
+                    && !restore
+                    && !dst.bgra()
+                    && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes) =>
+            {
+                device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+            }
+            other => other,
         };
         // Only a preflight decline may replay through the per-triangle
         // path. A submit error could already have written the attachment.
