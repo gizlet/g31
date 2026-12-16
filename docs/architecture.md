@@ -173,6 +173,54 @@ four adjacent stripes as the selector changes. The reference comparison
 covers both scenes. Physical GPU execution and timings require independent
 board evidence.
 
+## Buffer textures
+
+A [buffer texture](../crates/core/src/gl/texture/buffer.rs) keeps the
+attached buffer object alive. Binding another buffer for editing leaves
+the texture alone. Recreating a deleted name gives the application a
+different object. A whole-buffer view follows storage replacements. An
+ES range keeps its requested offset and size, so a draw must recheck the
+current storage even after a successful size query. G31 uses 64-byte
+range alignment and exposes at most 65,536 complete texels per view.
+
+The fragment shader can use one `samplerBuffer` and a single
+`texelFetch` with a signed literal or a signed integer from a uniform
+block. The sampler unit selects the view. Filtering and mip settings do
+not apply. Floating-point samplers support the following inputs.
+
+| Profiles | Components | Storage |
+| --- | --- | --- |
+| GL 3.1 compatibility, GL 3.3 core and ES 3.2 | R, RG, RGBA | 8-bit normalized or 16-bit and 32-bit floating point |
+| Desktop GL | R, RG, RGBA | 16-bit normalized |
+| ES 3.2 | RGB | 32-bit floating point |
+
+The [recorder](../crates/core/src/gl/texture/buffer/capture.rs) freezes the
+complete visible slice. It can reuse a live CPU snapshot of the same
+format and bytes. Pending GPU writes may require readback. The recorder
+waits outside the storage lock and uses the last writer of each byte.
+Mapped, empty, detached and truncated sources currently fail the draw.
+A texture range that ends in a partial texel excludes the partial texel.
+
+[Upload](../crates/linux/src/triangle/raster/texels.rs) places the frozen
+bytes and a 40-byte fragment attribute table in separate allocations.
+Both are charged to the texture budget through retirement. The shader
+uses the pushed texel count to select a safe address for LEA_ATTR and
+uses LD_CVT to load the texel. An out-of-range coordinate reads from the
+start of the valid view and returns zero. [Both job chains](../crates/linux/src/triangle/texel.rs)
+retain the table and the exact data interval. The batch validator checks
+the descriptor bytes, ownership, renderer state and relocations.
+
+The [application test](../crates/egl/tests/texels.c) draws ten rows using
+two instances per call, replaces storage, reuses a deleted buffer name
+and changes the selector. CI runs the packaged recorder in both UBO
+modes and checks pixels separately at two llvmpipe vector widths.
+The [batch test](../crates/linux/src/triangle/batch/tests/texels.rs)
+decodes the chained fragment jobs. These tests use identical geometry
+in both instances. Per-instance shader inputs, integer samplers,
+`textureSize`, vertex fetches from buffer textures, arbitrary index
+expressions and combinations with other samplers or varyings still need
+separate implementation and testing.
+
 ## Sampling and pixel transfers
 
 The [texture implementation](../crates/core/src/gl/texture.rs) keeps

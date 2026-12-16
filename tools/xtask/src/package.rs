@@ -1,5 +1,6 @@
 mod notice;
 pub(crate) mod sdk;
+mod texels;
 use crate::{
     build::{self, LIBS, file_hash},
     run,
@@ -191,7 +192,9 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/indirect.c", "egl-indirect.c"),
         ("crates/egl/tests/copy.c", "egl-copy.c"),
+        ("crates/egl/tests/gl-probe.h", "gl-probe.h"),
         ("crates/egl/tests/uniforms.c", "egl-uniforms.c"),
+        ("crates/egl/tests/texels.c", "egl-texels.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -352,12 +355,24 @@ pub fn gles_reference() -> Result<()> {
     let inputs = Path::new("dist/fixtures/src").canonicalize()?;
     let dir = Path::new("target/gles-reference");
     fs::create_dir_all(dir)?;
-    record_uniforms(&inputs.join("egl-uniforms.c"), &dir.join("uniforms-record"))?;
+    record_fixture(
+        &inputs.join("egl-uniforms.c"),
+        &dir.join("uniforms-record"),
+        "UBO",
+        verify_recorded_uniforms,
+    )?;
+    record_fixture(
+        &inputs.join("egl-texels.c"),
+        &dir.join("texels-record"),
+        "texture selector",
+        texels::recorded,
+    )?;
     for fixture in [
         "compute",
         "indirect",
         "copy",
         "uniforms",
+        "texels",
         "sampler",
         "blocks",
         "msaa",
@@ -392,7 +407,7 @@ pub fn gles_reference() -> Result<()> {
         }
         run(cc.arg("-o").arg(&app))?;
         run_gles_reference(fixture, &app, &inputs, false)?;
-        if fixture == "uniforms" {
+        if matches!(fixture, "uniforms" | "texels") {
             // Mesa's 3.1 compatibility override is process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
         }
@@ -432,7 +447,12 @@ fn recorder_accepts_the_optional_arm64_loader_but_no_other_provider() {
 
 // Link the packaged core directly. This arm has no window system or
 // renderer and does not associate a render device with the GL contexts.
-fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
+fn record_fixture(
+    source: &Path,
+    app: &Path,
+    name: &str,
+    verify: fn(&str) -> Result<()>,
+) -> Result<()> {
     let runtime = Path::new("dist/runtime/lib").canonicalize()?;
     let core = LIBS[0].1;
     run(Command::new("cc")
@@ -453,7 +473,7 @@ fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
     let elf = goblin::elf::Elf::parse(&bytes)?;
     ensure!(
         elf.rpaths.is_empty() && elf.runpaths.is_empty() && recorder_libraries(&elf.libraries),
-        "unexpected UBO recorder linkage {:?}",
+        "unexpected {name} recorder linkage {:?}",
         elf.libraries
     );
     let check = |general: bool| -> Result<String> {
@@ -471,17 +491,17 @@ fn record_uniforms(source: &Path, app: &Path) -> Result<()> {
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
         ensure!(
             output.status.success(),
-            "G31 UBO recorder returned {} (general={general})",
+            "G31 {name} recorder returned {} (general={general})",
             output.status
         );
         let log = String::from_utf8(output.stdout)?;
-        verify_recorded_uniforms(&log)?;
+        verify(&log)?;
         Ok(log)
     };
     let direct = check(false)?;
-    ensure!(direct == check(true)?, "inconsistent UBO recordings");
+    ensure!(direct == check(true)?, "inconsistent {name} recordings");
     print!("{direct}");
-    println!("G31 UBO recording matched general gather");
+    println!("G31 {name} recording matched general gather");
     Ok(())
 }
 
@@ -506,7 +526,11 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
         .env("EGL_PLATFORM", "surfaceless")
         .env(
             "LP_NUM_THREADS",
-            if fixture == "uniforms" { "1" } else { "2" },
+            if matches!(fixture, "uniforms" | "texels") {
+                "1"
+            } else {
+                "2"
+            },
         )
         .env("MESA_SHADER_CACHE_DISABLE", "true")
         .arg(if compat {
@@ -517,7 +541,10 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
     if fixture == "compute" {
         command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
     }
-    if matches!(fixture, "feedback" | "indirect" | "copy" | "uniforms") {
+    if matches!(
+        fixture,
+        "feedback" | "indirect" | "copy" | "uniforms" | "texels"
+    ) {
         for bits in ["128", "256"] {
             command.env("LP_NATIVE_VECTOR_WIDTH", bits);
             let outcome = command.output()?;
@@ -534,6 +561,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
                 "indirect" => verify_indirect(&log, bits)?,
                 "copy" => verify_copy(&log, bits)?,
                 "uniforms" => verify_uniforms(&log, bits, compat)?,
+                "texels" => texels::reference(&log, bits, compat)?,
                 _ => unreachable!(),
             }
         }
