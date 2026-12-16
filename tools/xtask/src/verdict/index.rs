@@ -39,7 +39,7 @@ impl Evidence<'_> {
             refs.iter().any(|r| r.sha256 == digest),
             "probe digest mismatch"
         );
-        let data = serde_json::from_slice(&data)?;
+        let data = strict::decode(&data)?;
         check_probe(&data, profile, self.candidate, self.matrix)?;
         Ok(VerifiedProbe {
             data,
@@ -89,7 +89,7 @@ impl Evidence<'_> {
             records.iter().any(|r| r.sha256 == digest),
             "capture digest mismatch"
         );
-        let capture: Capture = serde_json::from_slice(&bytes)?;
+        let capture: Capture = strict::decode(&bytes)?;
         let record = records
             .iter()
             .find(|r| r.sha256 == digest && r.mode == mode && r.result == capture.result)
@@ -141,7 +141,7 @@ impl Report {
             "missing evidence directory"
         );
         let contents = fs::read(regular(root, "index.json")?)?;
-        let index: Index = serde_json::from_slice(&contents)?;
+        let index: Index = strict::decode(&contents)?;
         ensure!(
             index.schema == 1
                 && index.manifest_sha256 == candidate.digest

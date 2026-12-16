@@ -129,6 +129,47 @@ fn no_first_match_wins_for_ambiguous_or_stale_evidence() {
 }
 
 #[test]
+fn ambiguous_or_malformed_assertions_cannot_determine_an_outcome() {
+    let f = Fixture::new("assertions");
+    let score = |checks: Value| {
+        let mut capture = f.capture.clone();
+        capture["checks"] = checks;
+        f.assess(std::slice::from_ref(&f.probe), &[f.row(&capture)])
+    };
+    for checks in [
+        json!([{"name":" ","expected":0,"observed":1}]),
+        json!([{"name":"count","expected":0,"observed":1.5}]),
+        json!([{"name":"count","expected":1.5,"observed":0}]),
+        json!([{"name":"count","expected":1,"observed":1},{"name":"count","expected":1,"observed":0}]),
+    ] {
+        let out = score(checks.clone());
+        assert_eq!(out["exit"], 2);
+        assert_eq!(out["passed"], 0);
+        let mut more = checks;
+        more.as_array_mut()
+            .unwrap()
+            .push(json!({"name":"other","expected":1,"observed":0}));
+        assert_eq!(score(more)["exit"], 1);
+    }
+}
+
+#[test]
+fn noncanonical_and_out_of_range_render_nodes_are_ineligible() {
+    let f = Fixture::new("node");
+    let path = f.root.join("raw/r36s/probe.json");
+    let mut probe: Probe = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    for minor in [
+        "127", "+128", "0128", "128/", "192", "999", "128x", "128", "191",
+    ] {
+        probe.render_node = format!("/dev/dri/renderD{minor}");
+        assert_eq!(
+            check_probe(&probe, &f.matrix.boards["r36s"], &f.candidate, &f.matrix).is_ok(),
+            matches!(minor, "128" | "191")
+        );
+    }
+}
+
+#[test]
 fn an_interruption_cannot_hide_an_authenticated_failure() {
     let f = Fixture::new("interruption");
     let mut partial = f.capture.clone();

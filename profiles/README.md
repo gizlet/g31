@@ -115,6 +115,14 @@ host benchmarks, QEMU checks and instrumented builds separately. Checksums
 bind bytes to a reviewed run. They cannot independently certify the collector
 or prove that a hardware assertion is truthful.
 
+Keep the run directory, evidence tree and referenced files free of
+symlinks. The decoder rejects duplicate keys at every JSON nesting level,
+including escaped spellings of the same key. Use canonical Panfrost render
+node names from `/dev/dri/renderD128` through `/dev/dri/renderD191`.
+An assertion needs a unique, nonblank name and integer expected and
+observed values. Malformed or ambiguous checks cannot establish a pass
+or a measured failure. An independent valid mismatch still fails the case.
+
 ### Interrupted and duplicate observations
 
 The report splits the fixed matrix into `pending` and `verified`. Each

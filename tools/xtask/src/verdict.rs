@@ -13,6 +13,7 @@ use std::{
 
 mod index;
 mod recovery;
+mod strict;
 
 const PLAN: &str = include_str!("../../../profiles/p0.toml");
 #[cfg(has_requirements)]
@@ -256,7 +257,7 @@ impl Candidate {
         );
         let root = path.parent().context("missing dist directory")?;
         let data = fs::read(path).context("missing candidate graphics.json")?;
-        let doc: Manifest = serde_json::from_slice(&data)?;
+        let doc: Manifest = strict::decode(&data)?;
         ensure!(
             doc.schema == 1
                 && doc.target == build::TARGET
@@ -391,8 +392,11 @@ fn check_probe(probe: &Probe, board: &Board, candidate: &Candidate, plan: &Matri
             && probe
                 .render_node
                 .strip_prefix("/dev/dri/renderD")
-                .and_then(|n| n.parse::<u32>().ok())
-                .is_some_and(|n| n >= 128)
+                .is_some_and(|minor| {
+                    minor
+                        .parse::<u8>()
+                        .is_ok_and(|n| (128..=191).contains(&n) && minor == n.to_string())
+                })
             && [&probe.model, &probe.revision, &probe.panel]
                 .iter()
                 .all(|v| !v.trim().is_empty()),
@@ -510,6 +514,14 @@ struct Check {
     expected: serde_json::Number,
     observed: serde_json::Number,
 }
+impl Check {
+    fn valid(&self) -> bool {
+        !self.name.trim().is_empty()
+            && [&self.expected, &self.observed]
+                .iter()
+                .all(|v| v.is_i64() || v.is_u64())
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Frame {
@@ -572,11 +584,21 @@ impl Capture {
                 && self.result == record.result,
             "record does not match raw data"
         );
+        let mut names = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        for check in &self.checks {
+            if !names.insert(&check.name) {
+                duplicates.insert(&check.name);
+            }
+        }
         // Only a matching collector, device, mode and candidate can
         // establish failure. An interrupted run can already have failed
         // an assertion before its remaining observations were collected.
         if self.result == Outcome::Fail
-            || self.checks.iter().any(|c| c.expected != c.observed)
+            || self
+                .checks
+                .iter()
+                .any(|c| c.valid() && !duplicates.contains(&c.name) && c.expected != c.observed)
             || self.case.starts_with("CTS-")
                 && self.cts.as_ref().is_some_and(|cts| {
                     hash(&cts.suite_sha256)
@@ -589,13 +611,9 @@ impl Capture {
         if self.result == Outcome::Incomplete {
             return Ok(Outcome::Incomplete);
         }
-        let mut checks = BTreeSet::new();
         ensure!(
-            !self.checks.is_empty()
-                && self.checks.iter().all(|c| !c.name.trim().is_empty()
-                    && checks.insert(&c.name)
-                    && (c.expected.is_u64() || c.expected.is_i64())),
-            "missing or duplicate assertions"
+            !names.is_empty() && duplicates.is_empty() && self.checks.iter().all(Check::valid),
+            "missing, malformed or duplicate assertions"
         );
         let rows: Vec<Boundary> = self
             .boundaries
@@ -603,7 +621,7 @@ impl Capture {
             .map(Vec::deserialize)
             .transpose()?
             .unwrap_or_default();
-        check_boundaries(&self.case, &rows, &checks)?;
+        check_boundaries(&self.case, &rows, &names)?;
         let game = self.mode.starts_with("minecraft_");
         let api_path = self.case.starts_with("PATH-10-");
         let needs_frames = game
@@ -791,7 +809,11 @@ pub fn evaluate(manifest: &Path, runs: &Path) -> (u8, Value) {
             .incomplete
             .push("package has no release candidate designation".into());
     }
-    if let Err(e) = report.evidence(&runs.join("evidence"), &candidate, &matrix) {
+    if runs.components().as_path().is_symlink() {
+        report
+            .incomplete
+            .push("evidence: symlinked runs directory".into());
+    } else if let Err(e) = report.evidence(&runs.join("evidence"), &candidate, &matrix) {
         report.incomplete.push(format!("evidence: {e:#}"));
     }
     report.finish(&matrix, Some(&candidate))
