@@ -132,11 +132,11 @@ impl Layout {
         Self::with_bytes(pack, request, es, 1)
     }
     fn word(pack: Pack, request: Request) -> Result<Self> {
-        // R32UI has four source bytes per pixel. Preserve them together,
+        // R32I and R32UI have four source bytes per pixel. Preserve them together,
         // then expand only when the caller selects RGBA_INTEGER.
         let scalar = match (request.format, request.ty) {
-            (0x8d94, 0x1405) => 1, // RED_INTEGER
-            (0x8d99, 0x1405) => 4, // RGBA_INTEGER
+            (0x8d94, 0x1404 | 0x1405) => 1, // RED_INTEGER
+            (0x8d99, 0x1404 | 0x1405) => 4, // RGBA_INTEGER
             _ if matches!(channels(request.format, request.ty, true), Err(ENUM)) => {
                 return Err(ENUM);
             }
@@ -377,12 +377,12 @@ pub unsafe fn read_locked(
     unsafe { read_layout(layout, request, src, destination, fetch) }
 }
 
-/// Read a raw single-channel 32-bit unsigned plane. This is a Rust-only
+/// Read a raw single-channel 32-bit integer plane. This is a Rust-only
 /// entry point. The ordinary surface path remains normalized.
 ///
 /// # Safety
 /// Without a PBO, request.data must be writable through the last packed
-/// integer component. The caller must verify the attachment format.
+/// integer component. The caller must match the type to the attachment signedness.
 pub unsafe fn read_word_locked(
     pack: Pack,
     request: Request,
@@ -473,11 +473,13 @@ pub unsafe fn check_limit(api: &GlApi, request: Request, es: bool, capacity: i32
     let pack = unsafe { context(api)? };
     // glReadnPixels checks the entire requested destination before
     // resolving the FBO. The attachment still validates the format.
-    let layout = if es && matches!(request.format, 0x8d94 | 0x8d99) && request.ty == 0x1405 {
-        Layout::word(pack, request)?
-    } else {
-        Layout::new(pack, request, es)?
-    };
+    let layout =
+        if es && matches!(request.format, 0x8d94 | 0x8d99) && matches!(request.ty, 0x1404 | 0x1405)
+        {
+            Layout::word(pack, request)?
+        } else {
+            Layout::new(pack, request, es)?
+        };
     if layout.required > capacity {
         return Err(OP);
     }
