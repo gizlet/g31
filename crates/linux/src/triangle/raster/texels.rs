@@ -71,8 +71,8 @@ impl Device {
             ..TextureInfo::probe(table)
         };
         info.check_owner(self.id(), table, Some(source))?;
-        pixels.initialize_texture(size, |dst| dst.copy_from_slice(src))?;
-        buffer.initialize_texture(DESCRIPTOR_BYTES as u32, |dst| {
+        pixels.initialize_data(size, |dst| dst.copy_from_slice(src))?;
+        buffer.initialize_data(DESCRIPTOR_BYTES as u32, |dst| {
             dst.copy_from_slice(view.descriptor())
         })?;
         pixels.charge_texture(charge, None)?;

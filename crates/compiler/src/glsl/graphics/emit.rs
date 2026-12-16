@@ -407,6 +407,10 @@ impl Program {
             Some(BufferPush { count, flat: None }),
         )
     }
+    /// Exact 64-bit pairs in a raster vertex renderer state's FAU preload.
+    pub fn vertex_push_pairs(&self) -> u32 {
+        self.vertex_push.len().div_ceil(2) as u32
+    }
     /// Exact 64-bit pairs in the fragment renderer state's FAU preload.
     pub fn fragment_push_pairs(&self) -> u32 {
         self.fragment_push.len().div_ceil(2) as u32

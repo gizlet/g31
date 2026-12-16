@@ -104,7 +104,10 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
 mod heap;
+mod indexed;
+pub(super) mod trace;
 pub(in crate::triangle) use heap::heap_bytes;
+pub use indexed::{IndexedMesh, ListDraw};
 #[cfg(test)]
 mod tests;
 
@@ -177,12 +180,31 @@ impl Inputs {
 pub(in crate::triangle) struct Block {
     start: usize,
     inputs: Inputs,
+    // Always count the complete application work for tile and heap bounds.
+    // For an indexed draw this is index_count * instance_count.
     pub(in crate::triangle) vertices: usize,
+    native: Option<triangle::native::Layout>,
 }
 
 impl Block {
+    fn bytes(self) -> io::Result<usize> {
+        if let Some(layout) = self.native {
+            if self.inputs != Inputs::Four
+                || self.vertices != layout.indices() * layout.instances()
+                || self.vertices < 6
+            {
+                return Err(invalid("inconsistent indexed layout"));
+            }
+            Ok(layout.bytes())
+        } else {
+            Ok(self.layout()?.bytes())
+        }
+    }
     fn layout(self) -> io::Result<Layout> {
-        if !(6..=LIST_LIMIT * 3).contains(&self.vertices) || !self.vertices.is_multiple_of(3) {
+        if self.native.is_some()
+            || !(6..=LIST_LIMIT * 3).contains(&self.vertices)
+            || !self.vertices.is_multiple_of(3)
+        {
             return Err(invalid("invalid packed draw dimensions"));
         }
         self.inputs.layout(self.vertices)
@@ -196,7 +218,13 @@ impl Block {
         b: &mut [u8; GEOMETRY_BYTES],
         geometry: u64,
         base: u64,
+        lists: &Lists,
     ) -> io::Result<()> {
+        if let Some(layout) = self.native {
+            return layout
+                .bind(b, geometry, self.arena(base)?, lists.payload(self)?)
+                .map_err(io::Error::other);
+        }
         let layout = self.layout()?;
         layout
             .bind(b, geometry, self.arena(base)?, layout.bytes())
@@ -209,11 +237,24 @@ impl Block {
         b: &[u8; GEOMETRY_BYTES],
         size: [u32; 2],
         base: u64,
+        lists: &Lists,
     ) -> io::Result<()> {
-        let layout = self.layout()?;
         let geometry = base
             .checked_add((index * GEOMETRY_BYTES) as u64)
             .ok_or(invalid("packed job address overflow"))?;
+        if let Some(layout) = self.native {
+            return layout
+                .validate(
+                    state,
+                    b,
+                    size,
+                    geometry,
+                    self.arena(base)?,
+                    lists.payload(self)?,
+                )
+                .map_err(io::Error::other);
+        }
+        let layout = self.layout()?;
         layout
             .validate(state, b, size, geometry, self.arena(base)?, layout.bytes())
             .map_err(io::Error::other)
@@ -221,11 +262,58 @@ impl Block {
 }
 
 pub(super) struct Lists {
+    pub(super) trace: bool,
     pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
 }
 
+pub(super) struct UploadRanges {
+    count: usize,
+    spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
+}
+impl UploadRanges {
+    pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
+        dst[..headers.len()].copy_from_slice(headers);
+        for &(at, from, length) in &self.spans[..self.count] {
+            dst[at..at + length].copy_from_slice(&data[from..from + length]);
+        }
+    }
+}
+
 impl Lists {
+    /// Only the immutable prefixes are inputs. The vertex shader writes
+    /// positions and varyings, including the per-instance separation in
+    /// the private, freshly allocated BO. No output data is uploaded.
+    pub(super) fn upload_ranges(&self) -> io::Result<UploadRanges> {
+        let mut ranges = UploadRanges {
+            count: 0,
+            spans: [(0, 0, 0); MAX_PACKED_DRAWS],
+        };
+        let header = self.blocks.len() * GEOMETRY_BYTES;
+        self.validate(self.blocks.len())?;
+        for block in &self.blocks {
+            let length = if let Some(layout) = block.native {
+                layout.index_offset() + layout.indices() * size_of::<u16>()
+            } else {
+                block.vertices * block.layout()?.stride()
+            };
+            if length > block.bytes()? {
+                return Err(invalid("vertex upload exceeds its arena"));
+            }
+            ranges.spans[ranges.count] = (block.start, block.start - header, length);
+            ranges.count += 1;
+        }
+        Ok(ranges)
+    }
+    fn payload(&self, block: Block) -> io::Result<&[u8]> {
+        let bytes = block.bytes()?;
+        block
+            .start
+            .checked_sub(self.blocks.len() * GEOMETRY_BYTES)
+            .and_then(|at| self.data.get(at..))
+            .and_then(|tail| tail.get(..bytes))
+            .ok_or_else(|| invalid("truncated private mesh"))
+    }
     pub(super) fn validate(&self, draws: usize) -> io::Result<()> {
         if draws == 0 || draws > MAX_PACKED_DRAWS || self.blocks.len() != draws {
             return Err(invalid("packed draw count mismatch"));
@@ -237,7 +325,7 @@ impl Lists {
             if next != block.start {
                 return Err(invalid("overlapping or missing packed arrays"));
             }
-            next += block.layout()?.bytes();
+            next += block.bytes()?;
             total += block.vertices / 3;
         }
         let limit = if self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
@@ -382,7 +470,11 @@ fn pack<'a>(
         g.head(0, size, stride)
             .is_some_and(|d| d.draw.program.four_attributes().is_some())
     });
-    let jobs = sizes.iter().map(|n| n.div_ceil(LIST_LIMIT)).sum::<usize>();
+    let jobs = groups
+        .iter()
+        .zip(sizes)
+        .map(|(g, n)| g.jobs(*n))
+        .sum::<usize>();
     if jobs > MAX_PACKED_DRAWS
         || !mesh
             && (total > MAX_PACKED_PASS_TRIANGLES
@@ -451,7 +543,7 @@ fn pack<'a>(
         }
         // Balance a long draw so e.g. 1025 primitives do not leave a
         // single trailing primitive. No block ever crosses an API draw.
-        let parts = n.div_ceil(LIST_LIMIT);
+        let parts = group.jobs(n);
         let mut offset = 0;
         for k in 0..parts {
             let count = n / parts + usize::from(k < n % parts);
@@ -462,13 +554,16 @@ fn pack<'a>(
                 start: end,
                 inputs,
                 vertices: count * 3,
+                native: group.indexed().map(IndexedMesh::layout),
             };
             end = end
-                .checked_add(block.layout()?.bytes())
-                .filter(|v| *v <= LIMIT)
-                .ok_or(invalid("invalid packed geometry size"))?;
+                .checked_add(block.bytes()?)
+                .ok_or_else(|| invalid("packed geometry size overflow"))?;
+            if end > LIMIT {
+                return Ok(None);
+            }
             blocks.push(block);
-            // List headers launch one non-indexed draw. All source IDs were
+            // List headers start at offset zero. All source IDs were
             // checked above and cannot be observed by either shader.
             rep.state.primitive_id = 0;
             rep.state.instance_id = 0;
@@ -486,14 +581,25 @@ fn pack<'a>(
         let mut index = 0;
         while index < n {
             let block = remaining.next().ok_or(invalid("missing packed block"))?;
-            let layout = block.layout()?;
             let start = block.start - job_bytes;
-            let dst = &mut data[start..start + layout.bytes()];
+            let dst = &mut data[start..start + block.bytes()?];
+            if let Some(mesh) = group.indexed() {
+                mesh.write(dst)?;
+                break;
+            }
+            let layout = block.layout()?;
             for i in 0..block.vertices / 3 {
                 group.write(index, layout, dst, i)?;
                 index += 1;
             }
         }
     }
-    Ok(Some((reps, Lists { blocks, data })))
+    Ok(Some((
+        reps,
+        Lists {
+            blocks,
+            data,
+            trace: false,
+        },
+    )))
 }

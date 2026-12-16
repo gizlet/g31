@@ -622,7 +622,7 @@ impl Device {
             source: TextureSource::Inline(format),
         };
         let descriptor = info.descriptor_with_features(self.info().texture_features)?;
-        buffer.initialize_texture(plan.bytes, |out| plan.write(out, &descriptor))?;
+        buffer.initialize_data(plan.bytes, |out| plan.write(out, &descriptor))?;
         Ok(SampledImage {
             second: None,
             buffer,

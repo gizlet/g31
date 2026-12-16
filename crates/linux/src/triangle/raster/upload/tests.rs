@@ -330,7 +330,7 @@ fn disabled_formats_and_guarded_resamples_fail_before_allocation() {
     let mut shared = good.buffer.clone();
     assert!(
         shared
-            .initialize_texture(64, |_| panic!("aliased writable upload"))
+            .initialize_data(64, |_| panic!("aliased writable upload"))
             .is_err()
     );
 }

@@ -6,7 +6,18 @@ use super::{HEAP_BYTES, input, invalid, io, triangle};
 impl super::Block {
     pub(in crate::triangle) fn heap_load(&self, mesh: bool) -> (bool, usize) {
         // A malformed count must never round down into a smaller heap.
-        let n = if self.vertices.is_multiple_of(3) {
+        if let Some(layout) = self.native {
+            let count = layout.indices() * layout.instances();
+            return (
+                mesh,
+                if mesh && count == self.vertices {
+                    count / 3
+                } else {
+                    0
+                },
+            );
+        }
+        let n = if self.vertices.is_multiple_of(3) && self.vertices / 3 <= input::MAX_BATCH_DRAWS {
             self.vertices / 3
         } else {
             0
@@ -21,7 +32,12 @@ pub(in crate::triangle) fn heap_bytes(
     let mut any_mesh = false;
     let mut total = 0usize;
     for (mesh, triangles) in draws {
-        if !(1..=input::MAX_BATCH_DRAWS).contains(&triangles) {
+        let limit = if mesh {
+            super::MAX_MESH_PASS_TRIANGLES
+        } else {
+            input::MAX_BATCH_DRAWS
+        };
+        if !(1..=limit).contains(&triangles) {
             return Err(invalid("invalid list length for tiler heap"));
         }
         any_mesh |= mesh;
@@ -57,7 +73,9 @@ mod tests {
         assert_eq!(bytes(&[(true, 1024); 32]), 64 << 20);
         assert!(heap_bytes([(true, 1024); 33].into_iter()).is_err());
         assert!(heap_bytes(std::iter::empty()).is_err());
-        for n in [0, 1025, usize::MAX] {
+        assert_eq!(bytes(&[(true, 23936)]), 48 << 20);
+        assert!(heap_bytes([(false, 1025)].into_iter()).is_err());
+        for n in [0, 32769, usize::MAX] {
             assert!(heap_bytes([(true, n)].into_iter()).is_err());
         }
     }

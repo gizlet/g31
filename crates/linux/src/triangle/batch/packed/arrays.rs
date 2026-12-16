@@ -20,7 +20,7 @@ pub struct TriangleArrays<'a> {
 }
 
 impl<'a> TriangleArrays<'a> {
-    fn valid_shape(&self) -> bool {
+    pub(super) fn valid_shape(&self) -> bool {
         let n = self.points.len();
         (2..=MAX_MESH_PASS_TRIANGLES).contains(&n)
             && self.per_instance != 0
@@ -62,9 +62,23 @@ impl<'a> TriangleArrays<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Group<'s, 'a> {
     Rows(&'s [RenderOp<'a>]),
+    Indexed(indexed::Indexed<'s, 'a>),
     Arrays(&'s TriangleArrays<'a>),
 }
 impl<'a> Group<'_, 'a> {
+    pub(super) fn indexed(self) -> Option<&'a IndexedMesh> {
+        match self {
+            Self::Indexed(d) => Some(d.mesh),
+            _ => None,
+        }
+    }
+    pub(super) fn jobs(self, n: usize) -> usize {
+        if self.indexed().is_some() {
+            1
+        } else {
+            n.div_ceil(LIST_LIMIT)
+        }
+    }
     pub(super) fn head(self, index: usize, size: [u32; 2], stride: u32) -> Option<RasterDraw<'a>> {
         match self {
             Self::Rows(rows) => match rows.get(index)? {
@@ -72,6 +86,7 @@ impl<'a> Group<'_, 'a> {
                 _ => None,
             },
             Self::Arrays(a) => Some(a.head(index, size, stride)),
+            Self::Indexed(d) => (index == 0).then(|| d.head(size, stride)),
         }
     }
 
@@ -150,6 +165,7 @@ impl<'a> Group<'_, 'a> {
                     item.extra,
                 )
             }
+            Self::Indexed(_) => return Err(invalid("indexed draw in linear writer")),
             Self::Arrays(a) => (
                 a.points[index],
                 a.z.map(|v| v[index]),

@@ -9,8 +9,8 @@ pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
 pub use packed::{
-    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
-    PreparedLists, TriangleArrays,
+    IndexedMesh, ListDraw, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
+    MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
 };
 mod tiles;
 mod verify;
@@ -566,8 +566,13 @@ impl<'a> Plan<'a> {
                     .apply(&mut instance.geometry)
                     .map_err(io::Error::other)?;
             }
-            if let Some(block) = self.list(i)? {
-                block.bind(&mut instance.geometry, geometry, addresses.geometry)?;
+            if let Some(lists) = self.packed {
+                lists.block(i)?.bind(
+                    &mut instance.geometry,
+                    geometry,
+                    addresses.geometry,
+                    lists,
+                )?;
             }
             draws.push(instance.geometry);
         }
@@ -683,13 +688,14 @@ impl<'a> Plan<'a> {
                 )
                 .map_err(io::Error::other)?;
             let packed = self.list(i)?;
-            if let Some(block) = packed {
+            if let (Some(block), Some(lists)) = (packed, self.packed) {
                 block.validate(
                     i,
                     &self.states[i],
                     geometry,
                     self.draws[i].triangle.size,
                     mappings[0].gpu_va,
+                    lists,
                 )?;
             } else if indirect.is_none() {
                 self.states[i]
@@ -947,7 +953,7 @@ impl Device {
             .checked_add(plan.packed.map_or(0, |lists| lists.data.len()))
             .and_then(|size| u32::try_from(size).ok())
             .ok_or(invalid("geometry allocation overflow"))?;
-        let geometry = self.allocate(size, MemoryKind::Data)?;
+        let mut geometry = self.allocate(size, MemoryKind::Data)?;
         let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
         let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
         let heap = self.allocate(plan.heap_bytes()?, MemoryKind::TilerHeap)?;
@@ -983,9 +989,10 @@ impl Device {
                     .map_or(0, |m| m.extra.len() + m.polygons.sources.len()),
         )
         .map_err(io::Error::other)?;
-        all.extend([&geometry, &code, &heap]);
-        all.extend_from_slice(textures);
-        all.extend(plan.queries.buffers());
+        let bindings = [&code, &heap]
+            .into_iter()
+            .chain(textures.iter().copied())
+            .chain(plan.queries.buffers());
         let samples = SampleReads::acquire(&plan.sampled_planes)?;
         // Serialize all counters through the previous JS0, including a
         // helper-led continuation. Keep the no-query path allocation free.
@@ -1007,6 +1014,7 @@ impl Device {
             let writer = external
                 .and_then(|e| e.writer)
                 .ok_or(invalid("missing indirect target lease"))?;
+            all.extend(std::iter::once(&geometry).chain(bindings));
             all.extend([src.buffer, &fragment, dst]);
             let BatchDispatch::Direct(assembled) = assembled else {
                 return Err(invalid("indirect draw requires its original graph"));
@@ -1033,12 +1041,24 @@ impl Device {
             BatchDispatch::Queued(ticket) => verify::Proof::Queued(ticket),
         };
         let [vt, fs] = proof.upload(|| {
-            geometry.write(0, image.draws.as_flattened())?;
             if let Some(lists) = plan.packed {
-                geometry.write(headers as u64, &lists.data)?;
+                let ranges = lists.upload_ranges()?;
+                geometry.initialize_data(size, |dst| {
+                    ranges.copy(dst, image.draws.as_flattened(), &lists.data)
+                })?;
+            } else {
+                geometry.write(0, image.draws.as_flattened())?;
             }
             Ok(())
         })?;
+        all.extend(std::iter::once(&geometry).chain(bindings));
+        let markers = plan
+            .packed
+            .filter(|lists| lists.trace)
+            .map(|lists| packed::trace::Markers::begin(self, lists, inputs))
+            .transpose()?;
+        let dependency = markers.as_ref().map(|t| [t.start.fence()]);
+        let inputs = dependency.as_ref().map_or(inputs, |f| &f[..]);
         let ready = if let Some(src) = source.map(|s| s.buffer) {
             let fixed = all.len();
             if !all.iter().any(|bo| bo.handle() == src.handle()) {
@@ -1098,8 +1118,25 @@ impl Device {
             samples,
             writer: external.as_mut().map(|p| &mut p.writer),
         };
-        let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
+        let split = markers
+            .as_ref()
+            .map(|_| self.write_timestamp(&[&ready]))
+            .transpose()?;
+        let fragment_inputs = [
+            &ready,
+            split.as_ref().map_or(&ready, crate::Timestamp::fence),
+        ];
+        let finish = self.submit_inner(
+            &fs,
+            &all,
+            &fragment_inputs[..1 + usize::from(split.is_some())],
+            Stage::Fragment,
+            usage,
+        )?;
         claims.publish(&finish);
+        if let (Some(trace), Some(middle)) = (markers, split) {
+            trace.finish(self, &ready, middle, &finish)?;
+        }
         Ok(super::Submitted {
             geometry,
             fragment,

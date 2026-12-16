@@ -375,9 +375,10 @@ fn batch_graph(
         let bytes = 16 * n as u64;
         let descriptor = |offset| [ptr(g, offset), ptr(g, offset + 8)];
         let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
-        // The GL list may contain several assembled triangles. No instancing, restart,
-        // index buffer or base-vertex adjustment survives the GL snapshot.
-        if record.programmable && (n != 1 || !size_output)
+        let native = arrays.and_then(|a| a.native);
+        if let Some(fetch) = native {
+            fetch.launch(g, program.ok_or(invalid("missing indexed program"))?)?;
+        } else if record.programmable && (n != 1 || !size_output)
             || word(32) != n as u32 - 1
             || word(224) != word(32)
             || word(244) != word(32)
@@ -412,7 +413,9 @@ fn batch_graph(
         if program.is_some_and(Program::polygon_input) != record.polygon.is_some() {
             return Err(invalid("mismatched polygon fetch origin"));
         }
-        let (input_table, vertex_data, attribute_count) = if let Some(fetch) = record.polygon {
+        let (input_table, vertex_data, attribute_count) = if native.is_some() {
+            (triangle::EXTENDED_INPUT as u64, None, 4)
+        } else if let Some(fetch) = record.polygon {
             let m = fetch.mapping;
             if mrt.is_none()
                 || record.fetch.is_some()
@@ -699,10 +702,11 @@ fn batch_graph(
         } else if t.next != 0 {
             return Err(invalid("unterminated triangle chain"));
         }
+        let buffers = native.map_or_else(|| geo(768, 32), |fetch| fetch.table(vertex));
         for (field, target) in [
             (112, vs_push),
             (120, geo(448, 64)),
-            (128, geo(768, 32)),
+            (128, buffers),
             (136, geo(input_table, 8 * attribute_count)),
             (144, table_range),
             (152, geo(840, 8 * outputs as u64)),
@@ -715,7 +719,9 @@ fn batch_graph(
         if ptr(g, 840) != (94 << 22) || g[terminator..terminator + 16].iter().any(|&b| b != 0) {
             return Err(invalid("invalid position or varying buffer table"));
         }
-        if let Some(vertex_data) = vertex_data {
+        if let (Some(fetch), Some(arrays)) = (native, arrays) {
+            fetch.bind(&mut first, vertex, tiler, arrays.input, g)?;
+        } else if let Some(vertex_data) = vertex_data {
             if record.fetch.is_some() {
                 first.reference(geo(768, 32), vertex_data, ptr(g, 768) & !63);
             } else {
@@ -744,7 +750,10 @@ fn batch_graph(
                 first.reference(tiler, sizes, ptr(g, 256));
             }
         }
-        occlusion::attach(record, &mut space, &mut first, &mut second, tiler, arena)?;
+        // Indexed lists reject counters before checking the launch image.
+        if native.is_none() {
+            occlusion::attach(record, &mut space, &mut first, &mut second, tiler, arena)?;
+        }
         if has_fs_data {
             first.reference(tiler, fs_push, ptr(g, 368));
         }

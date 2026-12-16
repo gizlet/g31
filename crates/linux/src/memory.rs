@@ -622,9 +622,9 @@ impl Buffer {
         })
     }
 
-    /// Pack a fresh, private texture directly into the new GEM allocation.
-    /// One transfer covers the descriptors, row padding and every mip.
-    pub(super) fn initialize_texture(
+    /// Initialize a fresh private GEM allocation with one host transfer.
+    /// Only descriptor and input ranges need to be populated by the CPU.
+    pub(super) fn initialize_data(
         &mut self,
         len: u32,
         encode: impl FnOnce(&mut [u8]),
@@ -639,7 +639,7 @@ impl Buffer {
                 .map_err(|_| io::Error::other("client mapping poisoned"))?
                 .is_some()
         {
-            return Err(invalid("expected private texture allocation"));
+            return Err(invalid("expected private data allocation"));
         }
         self.access(0, len as usize, true, None, |ptr| {
             // SAFETY: access bounds and exclusively locks the mapped range.

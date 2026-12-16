@@ -2,11 +2,13 @@
 //! from the linked interface and draw order, not from the encoded pointers.
 use super::*;
 use g31_execution::Address;
+mod native;
 
 #[derive(Clone, Copy)]
 pub(in crate::triangle) struct Streams {
     pub(in crate::triangle) vertices: usize,
     pub(in crate::triangle) input: Address,
+    pub(in crate::triangle) native: Option<native::Fetch>,
     pub(in crate::triangle) positions: Address,
     varyings: usize,
 }
@@ -35,6 +37,9 @@ impl Block {
         {
             return Err(invalid("invalid packed draw or overlapping storage"));
         }
+        if let Some(layout) = self.native {
+            return self.indexed(layout, geom, next);
+        }
         let layout = self.layout()?;
         let length = 16 * self.vertices;
         let attributes = if p.four_attributes().is_some() {
@@ -59,6 +64,7 @@ impl Block {
         *next = end;
         Ok(Streams {
             vertices: self.vertices,
+            native: None,
             input: Address::new(geom.bo(), self.start as u64, input_bytes as u64),
             positions: Address::new(geom.bo(), position as u64, length as u64),
             varyings: p.interpolator_count(),
