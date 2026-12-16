@@ -269,6 +269,30 @@ the source block endpoints. These checks cover the decoded values and
 software rendering. Skipped direct formats contribute no compressed
 sampling evidence. Native G31 pixels still need board tests.
 
+## Imageless framebuffers
+
+The diagnostic graphics path exposes `imagelessFramebuffer` through both
+the Vulkan 1.2 and standalone feature structures. It is disabled at device
+creation unless requested. This uses the promoted commands and makes no
+extension or API version claim.
+
+An [imageless framebuffer](../crates/vulkan/src/device/rendering/framebuffer.rs)
+retains its pass compatibility and per-slot requirements. No image has to
+exist at framebuffer creation. Both render pass begin commands select views
+by attachment index for that recording. Reusing the framebuffer cannot
+redirect an already recorded draw. A compatible pass may supply different
+load, store or layout choices. The accepted scope is one full-size, single
+layer RGBA8 or BGRA8 UNORM target with one or four samples and an optional
+single-sample resolve. Images have immutable formats. An explicit nonempty
+image format list must contain exactly the image format. Empty attachment
+metadata, mutable images, partial areas and additional layers are unsupported.
+
+The [rotation test](../crates/vulkan/src/device/tests/draw/imageless.rs)
+creates the framebuffer first, records the last pass first and submits A,
+B and A in order. For four samples the resolve is attachment zero. The
+loader verifies buffer identities, offsets and clears. Lavapipe checks
+pixels and guards, including that B survives the final draw into A.
+
 ## Four-sample color
 
 The diagnostic device accepts optimal RGBA8 and BGRA8 UNORM color
@@ -681,8 +705,8 @@ that a G31 executed these instructions.
 The explicitly ignored `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,
-`hardware_linear_image_transfer_readback`, `hardware_graphics_readback` and
-`hardware_msaa_readback`
+`hardware_linear_image_transfer_readback`, `hardware_graphics_readback`,
+`hardware_msaa_readback` and `hardware_imageless_readback`
 tests submit real work only on a selected G31 render node. The host
 workflow never runs these tests. Physical readback, general pointer programs,
 full feature and limit coverage, native presentation qualification, display timing and CTS

@@ -1,6 +1,7 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
 use super::*;
+pub(super) mod imageless;
 pub(super) mod robust;
 mod sampled;
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget};

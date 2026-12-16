@@ -74,6 +74,13 @@ pub fn reference() -> Result<()> {
         &[("MESA_SHADER_CACHE_DISABLE", "true")],
     )?;
     robust_vertices(&vertices, true)?;
+    let targets = fixture_with_env(
+        "device::tests::draw::imageless::software_imageless_reference",
+        false,
+        Some(&manifest),
+        &[("MESA_SHADER_CACHE_DISABLE", "true")],
+    )?;
+    imageless(&targets, true)?;
     let arithmetic = fixture_with_env(
         "device::tests::compute_cases::reference::software_arithmetic_reference",
         false,
@@ -393,6 +400,22 @@ fn robust_buffers(log: &str, software: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+fn imageless(log: &str, software: bool) -> Result<()> {
+    for samples in [1, 4] {
+        let label = format!("imageless samples={samples}, A/B/A");
+        let ok = if software {
+            let suffix = format!(", {label} pixels verified");
+            log.lines()
+                .any(|l| l.starts_with("software reference ") && l.ends_with(&suffix))
+        } else {
+            let tag = format!("loader {label} targets captured");
+            log.lines().any(|l| l == tag)
+        };
+        ensure!(ok, "missing {label} attachment rotation");
+    }
+    Ok(())
+}
+
 fn robust_vertices(log: &str, software: bool) -> Result<()> {
     for dynamic in [false, true] {
         let ok = if software {
@@ -546,6 +569,7 @@ pub fn vk_commands() -> Result<()> {
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     robust_buffers(&proof, None)?;
     robust_vertices(&proof, false)?;
+    imageless(&proof, false)?;
     arithmetic_workload(&proof, false)?;
     ballot_workload(&proof, false, 4)?;
     subgroup_workload(&proof, false, 4)?;
@@ -705,6 +729,25 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imageless_requires_both_sample_counts_and_independent_pixels() {
+        let loader = "loader imageless samples=1, A/B/A targets captured\nloader imageless samples=4, A/B/A targets captured";
+        let cpu = "software reference llvmpipe, imageless samples=1, A/B/A pixels verified\nsoftware reference llvmpipe, imageless samples=4, A/B/A pixels verified";
+        for (log, software) in [(loader, false), (cpu, true)] {
+            imageless(log, software).unwrap();
+            assert!(imageless(log, !software).is_err());
+            for broken in [
+                log.replace("samples=4", "samples=1"),
+                log.replace("samples=1", "samples=4"),
+                log.replace("A/B/A", "A/B/B"),
+                log.replace("software reference", "hardware")
+                    .replace("loader", "hardware"),
+            ] {
+                assert!(imageless(&broken, software).is_err());
+            }
+        }
+    }
+
     #[test]
     fn robust_probes_need_replay_both_vertex_modes_and_the_expected_driver() {
         let mut loader = String::new();

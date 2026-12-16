@@ -18,9 +18,9 @@ impl Mode {
     }
 }
 
-struct Image {
+pub(in crate::device::tests::draw) struct Image {
     image: vk::Image,
-    view: vk::ImageView,
+    pub(in crate::device::tests::draw) view: vk::ImageView,
     memory: vk::DeviceMemory,
     base: u64,
     total: u64,
@@ -28,7 +28,7 @@ struct Image {
 
 const GUARD: u8 = 0xa5;
 const TAIL: u64 = 64;
-type Pixels = [[u8; 4]; 128];
+pub(in crate::device::tests::draw) type Pixels = [[u8; 4]; 128];
 
 impl Image {
     unsafe fn new(
@@ -38,6 +38,18 @@ impl Image {
         multi: bool,
         coherent: u32,
         readback: bool,
+    ) -> Self {
+        unsafe { Self::allocate(d, format, mode, multi, coherent, readback, None) }
+    }
+
+    pub(in crate::device::tests::draw) unsafe fn allocate(
+        d: &ash::Device,
+        format: vk::Format,
+        mode: Mode,
+        multi: bool,
+        coherent: u32,
+        readback: bool,
+        imageless_base: Option<u64>,
     ) -> Self {
         // SAFETY: one allocation per image. All bindings start at a nonzero
         // aligned prefix and leave space after the entire memory requirement.
@@ -51,47 +63,48 @@ impl Image {
             } else {
                 EXTENT
             };
-            let image = d
-                .create_image(
-                    &vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(format)
-                        .extent(vk::Extent3D {
-                            width: extent.width,
-                            height: extent.height,
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(if multi {
-                            vk::SampleCountFlags::TYPE_4
-                        } else {
-                            vk::SampleCountFlags::TYPE_1
-                        })
-                        .tiling(if multi {
-                            vk::ImageTiling::OPTIMAL
-                        } else {
-                            vk::ImageTiling::LINEAR
-                        })
-                        .initial_layout(if transfer {
-                            L::PREINITIALIZED
-                        } else {
-                            L::UNDEFINED
-                        })
-                        .usage(if multi {
-                            mode.source_usage()
-                        } else if transfer {
-                            vk::ImageUsageFlags::TRANSFER_DST
-                        } else {
-                            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                        }),
-                    None,
-                )
-                .unwrap();
+            let mut image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(if multi {
+                    vk::SampleCountFlags::TYPE_4
+                } else {
+                    vk::SampleCountFlags::TYPE_1
+                })
+                .tiling(if multi {
+                    vk::ImageTiling::OPTIMAL
+                } else {
+                    vk::ImageTiling::LINEAR
+                })
+                .initial_layout(if transfer {
+                    L::PREINITIALIZED
+                } else {
+                    L::UNDEFINED
+                })
+                .usage(if multi {
+                    mode.source_usage()
+                } else if transfer {
+                    vk::ImageUsageFlags::TRANSFER_DST
+                } else {
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT
+                });
+            let formats = [format];
+            let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+            if imageless_base.is_some() {
+                image_info = image_info.push_next(&mut list);
+            }
+            let image = d.create_image(&image_info, None).unwrap();
             let need = d.get_image_memory_requirements(image);
             let (base, total, info) = allocation(
                 need,
-                if multi { 128 } else { 64 },
+                imageless_base.unwrap_or(if multi { 128 } else { 64 }),
                 TAIL,
                 if multi { u32::MAX } else { coherent },
             );
@@ -126,7 +139,7 @@ impl Image {
             }
         }
     }
-    fn barrier(
+    pub(in crate::device::tests::draw) fn barrier(
         &self,
         old: L,
         new: L,
@@ -147,7 +160,7 @@ impl Image {
             .src_access_mask(read)
             .dst_access_mask(write)
     }
-    unsafe fn read(&self, d: &ash::Device) -> Pixels {
+    pub(in crate::device::tests::draw) unsafe fn read(&self, d: &ash::Device) -> Pixels {
         // SAFETY: only called on a host-coherent linear resolve destination
         // after COLOR_ATTACHMENT_WRITE -> HOST_READ and a signalled fence.
         unsafe {
@@ -182,7 +195,7 @@ impl Image {
             result
         }
     }
-    unsafe fn destroy(self, d: &ash::Device) {
+    pub(in crate::device::tests::draw) unsafe fn destroy(self, d: &ash::Device) {
         // SAFETY: no framebuffers or pending commands reference these.
         unsafe {
             if self.view != vk::ImageView::null() {

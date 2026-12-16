@@ -1,5 +1,7 @@
 //! One workload for the loader recorder, independent software reference
 //! and explicitly selected board. The recorder never produces pixels.
+#[cfg(target_os = "linux")]
+pub(super) mod imageless;
 pub(super) mod msaa;
 #[cfg(target_os = "linux")]
 pub(super) mod reference;

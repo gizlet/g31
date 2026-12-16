@@ -6,7 +6,7 @@ use super::*;
 pub(in crate::device::tests) const PASSES: [(u32, bool); 2] = [(0x5, false), (0xf, true)];
 const CLEAR: [u8; 4] = [0, 255, 0, 255];
 
-fn coverage(x: usize, y: usize, mask: u32) -> u32 {
+pub(super) fn coverage(x: usize, y: usize, mask: u32) -> u32 {
     // In sixteenths of a pixel the corners are (32,16), (224,16),
     // (128,104). None of these four sample locations lies on an edge.
     let mut count = 0;
@@ -114,3 +114,6 @@ fn resolve_rectangles_preserve_the_gap_and_exterior() {
 mod workload;
 #[cfg(target_os = "linux")]
 pub(in crate::device::tests) use workload::{Mode, exercise};
+
+#[cfg(target_os = "linux")]
+pub(super) use workload::{Image, Pixels};

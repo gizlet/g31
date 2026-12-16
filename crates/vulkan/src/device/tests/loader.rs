@@ -361,6 +361,15 @@ fn loader_vk04_submit() {
         assert_eq!(features.features.texture_compression_bc, 0);
         assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
+        let mut single = vk::PhysicalDeviceImagelessFramebufferFeatures::default();
+        get_features2(
+            physical,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut single),
+        );
+        assert_eq!(
+            (f12.imageless_framebuffer, single.imageless_framebuffer),
+            (1, 1)
+        );
         assert_eq!(f12.descriptor_binding_storage_buffer_update_after_bind, 1);
         assert_eq!(f12.vulkan_memory_model, 1);
         assert_eq!(f12.vulkan_memory_model_device_scope, 1);
@@ -616,6 +625,31 @@ fn loader_vk04_submit() {
                 }
             );
         }
+        // Creation and format discovery agree about explicit immutable lists.
+        for fmt in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
+            let formats = [fmt];
+            let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+            let request = vk::PhysicalDeviceImageFormatInfo2::default()
+                .ty(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .push_next(&mut list);
+            let mut image = vk::ImageFormatProperties2::default();
+            let status = inspect(physical, &request, &mut image);
+            if fmt == request.format {
+                assert_eq!(status, vk::Result::SUCCESS);
+                assert!(
+                    image
+                        .image_format_properties
+                        .sample_counts
+                        .contains(vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4)
+                );
+            } else {
+                assert_eq!(status, vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+                assert_eq!(image.image_format_properties.max_resource_size, 0);
+            }
+        }
         let bad_info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(vk::Format::R8G8B8A8_UNORM)
             .ty(vk::ImageType::TYPE_2D)
@@ -853,6 +887,27 @@ fn loader_vk04_submit() {
                 vk::Result::SUCCESS
             );
             graphics::robust::exercise(handle, gpa, dynamic);
+            let api = ash::Device::load_with(
+                |name| gpa(handle, name.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+                handle,
+            );
+            api.destroy_device(None);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        }
+        {
+            let mut f = vk::PhysicalDeviceVulkan12Features::default().imageless_framebuffer(true);
+            let mut sync =
+                vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+            let request = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .push_next(&mut f)
+                .push_next(&mut sync);
+            let mut handle = vk::Device::null();
+            assert_eq!(
+                open(physical, &request, ptr::null(), &mut handle),
+                vk::Result::SUCCESS
+            );
+            graphics::imageless::exercise(handle, gpa);
             let api = ash::Device::load_with(
                 |name| gpa(handle, name.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
                 handle,
