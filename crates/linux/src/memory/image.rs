@@ -94,9 +94,7 @@ impl Access {
     // Admit the handle in that case, but never reopen a failed image.
     fn check_history(&self) -> io::Result<()> {
         if self.state.load(Ordering::Acquire) == FAILED {
-            return Err(io::Error::other(
-                "previous GPU image write did not complete",
-            ));
+            return Err(io::Error::other("previous image write did not complete"));
         }
         Ok(())
     }
@@ -115,7 +113,7 @@ impl Access {
             .map(|_| ())
             .map_err(|n| {
                 if n == FAILED {
-                    io::Error::other("previous GPU image write did not complete")
+                    io::Error::other("previous image write did not complete")
                 } else {
                     io::ErrorKind::WouldBlock.into()
                 }
@@ -127,8 +125,8 @@ impl Access {
     }
     pub(super) fn host_write(self: &Arc<Self>) -> io::Result<ImageWrite> {
         self.acquire(true)?;
-        // A CPU transfer has no pending fragment job. In particular,
-        // WAIT_BO reporting busy must not permanently invalidate the BO.
+        // The old contents are still valid if range checks, WAIT_BO,
+        // mapping or the initial cache acquisition fail before copying.
         Ok(ImageWrite {
             color: self.clone(),
             depth: None,
@@ -160,8 +158,8 @@ impl Drop for ImageRead {
     }
 }
 
-/// Mark all writeback planes unusable on a partial submit, timeout, or
-/// error. Only a successful final fence can publish their new contents.
+/// Mark all writeback planes unusable after a partial GPU write or
+/// after a host store whose final cache synchronization failed.
 #[must_use]
 pub struct ImageWrite {
     color: Arc<Access>,
@@ -169,6 +167,11 @@ pub struct ImageWrite {
     completed: bool,
 }
 impl ImageWrite {
+    pub(super) fn begin_host_copy(&mut self) {
+        debug_assert!(self.completed && self.depth.is_none());
+        self.completed = false;
+    }
+
     pub fn complete(mut self) {
         self.completed = true;
     }
@@ -235,6 +238,67 @@ mod tests {
             assert!(plane.write(None).is_err());
             assert!(plane.host_write().is_err());
         }
+    }
+
+    #[test]
+    fn failed_host_publication_rejects_aliases_but_acquisition_is_retryable() {
+        use super::super::host_transfer;
+        use std::{cell::Cell, os::unix::net::UnixStream};
+        for failure in [Some(true), Some(false), None] {
+            // Distinct, live identities for testing the alias registry only.
+            let fd: OwnedFd = UnixStream::pair().unwrap().0.into();
+            let file = Arc::new(File::from(fd));
+            let access = Access::import(file.clone()).unwrap();
+            let alias = Access::import(Arc::new(file.try_clone().unwrap())).unwrap();
+            let mut bytes = [0x55; 8192];
+            let copied = Cell::new(false);
+            let result = host_transfer(
+                Some(access.host_write().unwrap()),
+                |start| {
+                    assert_eq!(copied.get(), !start);
+                    assert_eq!(
+                        alias.read().err().unwrap().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    if failure == Some(start) {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    Ok(())
+                },
+                || {
+                    bytes[4095..4097].copy_from_slice(&[1, 2]);
+                    copied.set(true);
+                },
+            );
+            assert_eq!(result.is_err(), failure.is_some());
+            assert_eq!(copied.get(), failure != Some(true));
+            assert_eq!(
+                &bytes[4094..4098],
+                if copied.get() {
+                    &[0x55, 1, 2, 0x55]
+                } else {
+                    &[0x55; 4]
+                }
+            );
+            let valid = failure != Some(false);
+            assert_eq!(alias.read().is_ok(), valid);
+            assert_eq!(alias.duplicate(&file).is_ok(), valid);
+            assert_eq!(Access::import(file.clone()).is_ok(), valid);
+            assert_eq!(access.host_write().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn private_host_copy_cannot_complete_the_outer_writer() {
+        let image = Arc::<Access>::default();
+        let owner = image.write(None).unwrap();
+        super::super::host_transfer(None, |_| Ok(()), || {}).unwrap();
+        assert_eq!(
+            image.read().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        owner.complete();
+        drop(image.read().unwrap());
     }
 
     #[test]

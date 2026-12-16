@@ -638,7 +638,7 @@ impl Buffer {
         writer: Option<&ImageWrite>,
         copy: impl FnOnce(*mut u8),
     ) -> io::Result<()> {
-        let (_read, _write) = if let Some(owner) = writer {
+        let (_read, host) = if let Some(owner) = writer {
             if !owner.owns(self) {
                 return Err(invalid("foreign writeback lease"));
             }
@@ -669,23 +669,31 @@ impl Buffer {
             None => guard.insert(Mapping::new(&self.0)?),
         };
         let direction = if write { DMA_BUF_WRITE } else { DMA_BUF_READ };
-        if let Some(file) = &self.0.dma_buf {
-            dma_sync(file, direction)?;
-        } else {
-            // A partial native WB store can refill a stale cache line containing
-            // GPU-written neighboring bytes. Invalidate before both directions.
-            self.sync_native(offset as u32, len as u32, true)?;
-        }
-        memory_barrier();
-        // SAFETY: verified nonempty access fits map, held until after copy.
-        copy(unsafe { map.ptr.as_ptr().add(offset as usize) });
-        memory_barrier();
-        if let Some(file) = &self.0.dma_buf {
-            dma_sync(file, direction | DMA_BUF_END)?;
-        } else if write {
-            self.sync_native(offset as u32, len as u32, false)?;
-        }
-        Ok(())
+        host_transfer(
+            host,
+            |start| {
+                if let Some(file) = &self.0.dma_buf {
+                    dma_sync(
+                        file,
+                        if start {
+                            direction
+                        } else {
+                            direction | DMA_BUF_END
+                        },
+                    )
+                } else if start || write {
+                    // A partial WB store can refill stale neighboring GPU bytes.
+                    // Invalidate before both directions, flush only after writes.
+                    self.sync_native(offset as u32, len as u32, start)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                // SAFETY: verified nonempty access fits map, held until after copy.
+                copy(unsafe { map.ptr.as_ptr().add(offset as usize) });
+            },
+        )
     }
 
     fn sync_native(&self, offset: u32, len: u32, invalidate: bool) -> io::Result<()> {
@@ -708,6 +716,27 @@ impl Buffer {
             },
         )
     }
+}
+
+// Only standalone host stores own a lease here. A private transfer made
+// under an outer GPU writer must leave that writer pending.
+fn host_transfer(
+    mut host: Option<ImageWrite>,
+    sync: impl Fn(bool) -> io::Result<()>,
+    copy: impl FnOnce(),
+) -> io::Result<()> {
+    sync(true)?;
+    if let Some(writer) = &mut host {
+        writer.begin_host_copy();
+    }
+    memory_barrier();
+    copy();
+    memory_barrier();
+    sync(false)?;
+    if let Some(writer) = host {
+        writer.complete();
+    }
+    Ok(())
 }
 
 fn cache_range(offset: u32, len: u32, page: u32) -> io::Result<(u32, u32)> {
