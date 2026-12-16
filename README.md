@@ -82,8 +82,9 @@ fixtures and SDK. They check [samplers and pixel transfers](docs/architecture.md
 [clipped polygon boundaries](docs/architecture.md#clipped-polygon-boundaries),
 [geometry emission, scans and atomic counts](docs/architecture.md#geometry-shaders),
 [ES tessellation and shared patch boundaries](docs/architecture.md#es-tessellation),
-[GPU-generated GLES draws](docs/architecture.md#gles-indirect-draws) and
-[compute shader writes](docs/architecture.md#gles-compute).
+[GPU-generated GLES draws](docs/architecture.md#gles-indirect-draws),
+[compute shader writes](docs/architecture.md#gles-compute) and
+[unsigned SSBO atomics](docs/architecture.md#gles-storage-buffer-atomics).
 They run on Mesa llvmpipe through system GLVND, Mesa EGL, the software
 DRI driver and the system GBM library. The ARM64 job also runs
 [uniform block](docs/architecture.md#uniform-buffer-objects),

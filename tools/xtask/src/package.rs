@@ -1,3 +1,4 @@
+mod compute;
 mod images;
 mod notice;
 pub(crate) mod sdk;
@@ -423,7 +424,7 @@ pub fn gles_reference() -> Result<()> {
         run_gles_reference(fixture, &app, &inputs, false)?;
         if matches!(
             fixture,
-            "uniforms" | "texels" | "flat" | "integers" | "images"
+            "compute" | "uniforms" | "texels" | "flat" | "integers" | "images"
         ) {
             // Mesa version overrides are process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
@@ -558,7 +559,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
             },
         )
         .env("MESA_SHADER_CACHE_DISABLE", "true")
-        .arg(if alternate && fixture == "images" {
+        .arg(if alternate && matches!(fixture, "compute" | "images") {
             "--es31-reference"
         } else if alternate {
             "--compat-reference"
@@ -570,7 +571,15 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
     }
     if matches!(
         fixture,
-        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat" | "integers" | "images"
+        "compute"
+            | "feedback"
+            | "indirect"
+            | "copy"
+            | "uniforms"
+            | "texels"
+            | "flat"
+            | "integers"
+            | "images"
     ) {
         for bits in ["128", "256"] {
             command.env("LP_NATIVE_VECTOR_WIDTH", bits);
@@ -584,6 +593,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
                 outcome.status
             );
             match fixture {
+                "compute" => compute::reference(&log, bits, alternate)?,
                 "feedback" => verify_feedback(&log, bits)?,
                 "indirect" => verify_indirect(&log, bits)?,
                 "copy" => verify_copy(&log, bits)?,

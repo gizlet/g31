@@ -138,10 +138,10 @@ jobs:
         run: cargo xtask fetch
       - run: cargo xtask verify
       - run: cargo clippy --workspace --offline --locked --all-targets -- -D warnings
-      - name: Check grids, packed vertex streams, draw slots and RGBA8 image jobs in the v7 instruction model
+      - name: Check grids, packed vertex streams, draw slots, RGBA8 jobs and SSBO atomics in the v7 instruction model
         run: |
-          cargo test --offline --locked --release -p g31-bifrost --test indirect --test gather --test draw_indirect --test image
-          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar
+          cargo test --offline --locked --release -p g31-bifrost --test indirect --test gather --test draw_indirect --test image --test atomic
+          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar --test atomic
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
       - name: Link and run the public SDK examples without a display or device

@@ -880,10 +880,10 @@ The [compute linker](../crates/core/src/gl/compute.rs) accepts a single
 GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
 explicit location gaps. One std430 output block can select one of eight
 binding points. Its member holds a single 32-bit float or uint, or a
-trailing array of those scalars indexed by `gl_GlobalInvocationID.x`.
+trailing array. Ordinary indexed stores use `gl_GlobalInvocationID.x`.
 The SSBO indexed path supports 1–64 invocations per group and up to 65,535
 groups along X. Y and Z must both be one for nonempty work. The scalar
-path writes one word. Arbitrary SSBO indexing, storage reads,
+path writes one word. Arbitrary SSBO indexing, general storage reads,
 shared memory and shader-side barriers remain unsupported.
 
 Direct and indirect SSBO dispatch share range and mapping checks. Each job
@@ -922,6 +922,60 @@ four-byte minimum block and active compute references. It requires an
 explicit render node, the packaged vendor manifest and diagnostic mode.
 No board runs as part of the CPU check. A separate ABI test rejects a
 nonempty submission on a G31 context without a render file.
+
+### GLES storage buffer atomics
+
+The [compute parser](../crates/compiler/src/glsl/compute/atomic.rs) accepts
+one highp unsigned atomic operation per invocation. The read/write
+std430 block contains a uint counter or an unsized uint array with
+the counter at element zero. The optional old value goes to element
+one plus global X. A discarded return still executes the operation.
+The [v7 compiler](../crates/bifrost/src/atomic.rs) supports atomicAdd,
+atomicMin, atomicMax, atomicAnd, atomicOr, atomicXor, atomicExchange
+and atomicCompSwap. Compare comes before replacement. See
+[ESSL 3.10 §8.11](https://registry.khronos.org/OpenGL/specs/es/3.1/GLSL_ES_Specification_3.10.pdf#page=139)
+and [ESSL 3.20 §8.11](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=167).
+The operand expressions can use constants, scalar uint uniforms and
+up to 64 live terms of wrapping addition, subtraction and multiplication.
+The linker keeps active locations, including sparse ones. The dispatch
+takes a snapshot of these invocation-invariant inputs. The read,
+modification and optional return of the shared word execute on JS1.
+
+[GL storage](../crates/core/src/gl/vertex/storage/atomic.rs) pins the
+prior overlapping GPU writes and releases the store lock before waiting
+or importing a shared buffer. It copies the relevant ranges on the GPU
+in producer order. After rechecking the history, it fills only the
+remaining gaps from the CPU shadow. A changed history can restart
+preparation before submission. An accepted update is never replayed.
+Ordinary direct grids need only the counter as input. A history merge
+also preserves neighbors. An indirect grid starts with the entire
+writable range initialized so a short or empty grid leaves the suffix
+unchanged. Consumers acquire the covering fences after a storage barrier.
+See [ES 3.2 memory barriers](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=143).
+
+[The GPU argument helper](../crates/bifrost/src/indirect/atomic.rs)
+uses a count limit derived from the space for complete workgroups after
+the counter. A discard-only operation needs one word regardless of the
+group count. It is unsafe to trim a live group because every invocation
+has a side effect. Insufficient space causes a fault. With no complete
+counter the helper can only retire a legal empty command, using a private
+four-byte placeholder. Nonempty storage dispatches require Y and Z to be
+one. When X or Z is zero, GLES permits the full advertised Y range.
+Vulkan retains its independent limits. [Submission](../crates/linux/src/records/indirect/atomic.rs)
+checks the opcode, operands, physical ranges, executable and private job
+writeback. A failed audit prevents readback and loses the GL context.
+
+The [EGL application](../crates/egl/tests/compute.c) checks all eight
+operations at a nonzero binding offset, including unsigned wraparound,
+a successful compare-and-swap and a failed comparison. It verifies the
+multiset of returned values without requiring a particular workgroup
+order. Each ESSL version checks 287 returns and 21 updates with
+discarded results. The latter feed an indirect dispatch without a CPU
+read in between. [Host instruction tests](../crates/compiler/tests/atomic.rs)
+decode the same shaders. Software reference results, disassembly and
+simulated serialization do not establish physical atomicity, cache
+visibility or contention cost. Signed, image and shared-memory atomics,
+invocation-dependent operands and general SSBO access remain unsupported.
 
 ### Compute image stores
 

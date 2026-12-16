@@ -1,7 +1,8 @@
-/* EGL + GLES 3.2 application test. Reference results describe only Mesa's
+/* EGL + GLES 3.1/3.2 application test. Reference results describe only Mesa's
  * software renderer. The G31 route requires a caller-selected render node.
  * Both routes take indexed-es, indexed-fma-es and indexed-local-es sources
  * in that order. Link with -lEGL -lGLESv2 -lgbm. Use --reference on CI.
+ * --es31-reference selects the ES 3.1 subset, which omits the ES 3.2 fma.
  * --board PATH requires G31_DIAGNOSTIC=1 and the runtime's single
  * 50_g31.json in __EGL_VENDOR_LIBRARY_FILENAMES. */
 #define _POSIX_C_SOURCE 200809L
@@ -35,30 +36,16 @@ struct test_case {
     GLuint binding, width;
     GLenum type;
     GLint uniforms;
+    bool mesa_zero_flag;
 };
 static const struct test_case cases[WORKLOADS] = {
-    {"Output", "Output.value[0]", 2, 32, GL_UNSIGNED_INT, 2},
-    {"Results", "pixels[0]", 1, 64, GL_FLOAT, 3},
-    {"Tiles", "cells[0]", 0, 7, GL_UNSIGNED_INT, 0},
+    {"Output", "Output.value[0]", 2, 32, GL_UNSIGNED_INT, 2, false},
+    {"Results", "pixels[0]", 1, 64, GL_FLOAT, 3, true},
+    {"Tiles", "cells[0]", 0, 7, GL_UNSIGNED_INT, 0, true},
 };
 
-static bool compile_source(GLuint program, GLuint shader, const char *path)
+static bool compile_stage(GLuint program, GLuint shader, const char *path)
 {
-    char source[128 * 1024];
-    struct stat st;
-    TEST(stat(path, &st) == 0 && S_ISREG(st.st_mode));
-    FILE *file = fopen(path, "rb");
-    if (!file) {
-        perror(path);
-        return false;
-    }
-    size_t n = fread(source, 1, sizeof(source), file);
-    bool complete = fgetc(file) == EOF && !ferror(file);
-    TEST(fclose(file) == 0);
-    TEST(complete && n && !memchr(source, 0, n));
-    const GLchar *text = source;
-    GLint length = (GLint)n;
-    glShaderSource(shader, 1, &text, &length);
     glCompileShader(shader);
     GLint ok = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -80,6 +67,26 @@ static bool compile_source(GLuint program, GLuint shader, const char *path)
     glUseProgram(program);
     CHECK_GL();
     return true;
+}
+
+static bool compile_source(GLuint program, GLuint shader, const char *path)
+{
+    char source[128 * 1024];
+    struct stat st;
+    TEST(stat(path, &st) == 0 && S_ISREG(st.st_mode));
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        perror(path);
+        return false;
+    }
+    size_t n = fread(source, 1, sizeof(source), file);
+    bool complete = fgetc(file) == EOF && !ferror(file);
+    TEST(fclose(file) == 0);
+    TEST(complete && n && !memchr(source, 0, n));
+    const GLchar *text = source;
+    GLint length = (GLint)n;
+    glShaderSource(shader, 1, &text, &length);
+    return compile_stage(program, shader, path);
 }
 
 static bool resource(GLuint program, GLenum iface, const char *name, GLuint *index)
@@ -128,10 +135,10 @@ static bool reflect(GLuint program, const struct test_case *test, bool reference
            f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
     TEST(b[0] == (GLint)test->binding && b[2] == 1 && b[3] == (GLint)field);
     /* Mesa llvmpipe pads the minimum block to 16 bytes and can report
-     * both stage flags as zero for an active member without an instance.
+     * both stage flags as zero for an anonymous block or a discarded atomic return.
      * The board path requires the 4-byte std430 element and both flags. */
     TEST(b[1] == 4 || (reference && b[1] == 16));
-    TEST(b[4] == 1 || (reference && test != &cases[GAIN] && b[4] == 0));
+    TEST(b[4] == 1 || (reference && test->mesa_zero_flag && b[4] == 0));
     TEST(f[0] == (GLint)test->type && f[1] == 0 && f[2] == 0 && f[3] == 4);
     TEST(f[4] == (GLint)block && f[5] == 1 && f[6] == 0 && f[7] == b[4]);
     return true;
@@ -324,7 +331,226 @@ static bool generated_commands(GLuint out, GLuint args)
     return true;
 }
 
-static bool exercise(enum workload work, const char *path, bool reference)
+/* Same-lane writes are disjoint except for the shared counter. No test
+ * assumes an ordering of invocations within or across workgroups. */
+static const char cs_atomic[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(std430,binding=2) buffer Output { uint value[]; } dst;\n"
+    "layout(location=4) uniform highp uint step;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x+1u]=atomicAdd(dst.value[0],step);}\n";
+static const char cs_atomic_cas[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(std430,binding=2) buffer Output { uint value[]; } dst;\n"
+    "layout(location=4) uniform highp uint step;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x+1u]=atomicCompSwap(dst.value[0],123u,step);}\n";
+static const char cs_atomic_discard[] =
+    "precision highp int;\n"
+    "layout(local_size_x=7) in;\n"
+    "layout(std430,binding=2) buffer Output { uint value[]; } dst;\n"
+    "void main(){atomicAdd(dst.value[0],13u);}\n";
+
+enum operation { ADD, UMAX, UMIN, AND, OR, XOR, EXCHANGE, CAS, DISCARD, PROGRAMS };
+static const char *const names[PROGRAMS] = {
+    "atomicAdd", "atomicMax", "atomicMin", "atomicAnd", "atomicOr", "atomicXor",
+    "atomicExchange", "atomicCompSwap", "discard"
+};
+
+static bool atomic_program(GLuint p, enum operation op, bool es31, bool reference)
+{
+    GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
+    TEST(p && shader);
+    char variant[sizeof(cs_atomic) + 32];
+    const char *body = op == DISCARD ? cs_atomic_discard : op == CAS ? cs_atomic_cas : cs_atomic;
+    if (op > ADD && op < CAS) {
+        const char *at = strstr(cs_atomic, "atomicAdd");
+        TEST(at);
+        int n = snprintf(variant, sizeof(variant), "%.*s%s%s", (int)(at - cs_atomic),
+                         cs_atomic, names[op], at + strlen("atomicAdd"));
+        TEST(n > 0 && (size_t)n < sizeof(variant));
+        body = variant;
+    }
+    const GLchar *parts[] = {es31 ? "#version 310 es\n" : "#version 320 es\n", body};
+    glShaderSource(shader, 2, parts, NULL);
+    bool ok = compile_stage(p, shader, names[op]);
+    glDeleteShader(shader);
+    TEST(ok);
+    const struct test_case test = {
+        "Output", "Output.value[0]", 2, 7, GL_UNSIGNED_INT, op != DISCARD, op == DISCARD
+    };
+    TEST(reflect(p, &test, reference));
+    if (op == DISCARD) {
+        TEST(glGetUniformLocation(p, "step") == -1);
+    } else {
+        GLint location;
+        TEST(uniform(p, "step", 4, GL_UNSIGNED_INT, &location));
+    }
+    CHECK_GL();
+    return true;
+}
+
+enum { PREFIX = 16, SUFFIX = 17, LANES = 7, TICKETS = 9 * LANES,
+       OUT_WORDS = PREFIX + 1 + TICKETS + SUFFIX, PRODUCED = 32,
+       CMD_WORDS = PREFIX + PRODUCED + 2 + SUFFIX };
+
+static GLuint advance(enum operation op, GLuint v, GLuint x)
+{
+    switch (op) {
+    case ADD: return v + x;
+    case UMAX: return v > x ? v : x;
+    case UMIN: return v < x ? v : x;
+    case AND: return v & x;
+    case OR: return v | x;
+    case XOR: return v ^ x;
+    case EXCHANGE: return x;
+    case CAS: return v == 123 ? x : v;
+    case DISCARD: return v + 13;
+    default: abort();
+    }
+}
+
+static int ascending(const void *aa, const void *bb)
+{
+    const GLuint a = *(const GLuint *)aa, b = *(const GLuint *)bb;
+    return (a > b) - (a < b);
+}
+
+/* Compare the old values as a multiset, including duplicate results of
+ * idempotent operations. Keep the observed order for future suffix checks. */
+static bool check_tickets(GLuint expected[OUT_WORDS], GLuint old[TICKETS],
+                          GLuint n, enum operation op)
+{
+    GLuint data[OUT_WORDS], observed[TICKETS];
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const void *mapped = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), GL_MAP_READ_BIT);
+    TEST(mapped);
+    memcpy(data, mapped, sizeof(data));
+    TEST(glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE);
+    CHECK_GL();
+    memcpy(observed, &data[PREFIX + 1], 4 * n);
+    qsort(observed, n, sizeof(GLuint), ascending);
+    qsort(old, n, sizeof(GLuint), ascending);
+    for (GLuint i = 0; i < n; ++i) {
+        if (observed[i] != old[i]) {
+            fprintf(stderr, "%s sorted old[%u] got %08x expected %08x\n",
+                    names[op], i, observed[i], old[i]);
+            return false;
+        }
+    }
+    memcpy(&expected[PREFIX + 1], &data[PREFIX + 1], 4 * n);
+    for (GLuint i = 0; i < OUT_WORDS; ++i) {
+        if (data[i] != expected[i]) {
+            fprintf(stderr, "%s output[%u] got %08x expected %08x\n", names[op], i, data[i], expected[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool atomics(GLuint producer, GLuint out, GLuint args, bool es31, bool reference)
+{
+    GLuint programs[PROGRAMS] = {0}, expected[OUT_WORDS], cmd[CMD_WORDS];
+    GLint align = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &align);
+    TEST(align > 0 && (4 * PREFIX) % align == 0);
+    for (int i = 0; i < PROGRAMS; ++i) {
+        programs[i] = glCreateProgram();
+        TEST(atomic_program(programs[i], (enum operation)i, es31, reference));
+    }
+    for (GLuint i = 0; i < OUT_WORDS; ++i)
+        expected[i] = 0xc05a0000u ^ i;
+    expected[PREFIX] = UINT32_MAX - 28u;
+    for (GLuint i = 0; i < CMD_WORDS; ++i)
+        cmd[i] = 0x59b30000u ^ i;
+    /* A stale CPU value would launch one group instead of zero. */
+    for (GLuint i = PREFIX; i < PREFIX + PRODUCED + 2; ++i)
+        cmd[i] = 1;
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, args);
+    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, sizeof(cmd), cmd, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(expected), expected, GL_DYNAMIC_DRAW);
+    CHECK_GL();
+
+    const struct {
+        enum operation op;
+        GLuint groups, value;
+        bool indirect;
+    } steps[] = {
+        {ADD, 9, 3, false}, {ADD, 0, 17, true},
+        {DISCARD, 3, 13, false}, {ADD, 5, 5, true}, {ADD, 2, 7, true}, {ADD, 1, 1, true},
+        {UMAX, 3, 0x80000011u, false}, {UMIN, 3, 123, false},
+        {AND, 3, 0x70, false}, {OR, 3, 0x80000003u, false},
+        {XOR, 3, 0xaaaa5555u, false}, {EXCHANGE, 3, 123, false},
+        {CAS, 3, 245, false}, {CAS, 3, 246, false}
+    };
+    GLuint returns = 0, dropped = 0, indirect = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        const enum operation op = steps[i].op;
+        const GLuint x = steps[i].value, groups = steps[i].groups;
+        if (steps[i].indirect) {
+            /* For X=1 consume an interior triple of GPU words. Otherwise
+             * the last GPU word supplies X, the next two CPU words Y/Z. */
+            glUseProgram(producer);
+            glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, args, PREFIX * 4, PRODUCED * 4);
+            glUniform1ui(1, 0);
+            glUniform1ui(4, groups);
+            glDispatchCompute(1, 1, 1);
+            glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+            CHECK_GL();
+            ++indirect;
+        }
+        glUseProgram(programs[op]);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, out, PREFIX * 4, (1 + TICKETS) * 4);
+        if (op != DISCARD) {
+            GLuint got = 0;
+            glUniform1ui(4, x);
+            glGetUniformuiv(programs[op], 4, &got);
+            TEST(got == x);
+        }
+        if (steps[i].indirect)
+            glDispatchComputeIndirect(4 * (PREFIX + (groups == 1 ? 3 : PRODUCED - 1)));
+        else
+            glDispatchCompute(groups, 1, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        CHECK_GL();
+        GLuint old[TICKETS];
+        const GLuint n = groups * LANES;
+        TEST(n <= TICKETS);
+        for (GLuint j = 0; j < n; ++j) {
+            old[j] = expected[PREFIX];
+            expected[PREFIX] = advance(op, old[j], x);
+        }
+        if (op == DISCARD) {
+            /* The next atomic must see this update without any host read. */
+            dropped += n;
+            continue;
+        }
+        TEST(check_tickets(expected, old, n, op));
+        returns += n;
+        if (steps[i].indirect) {
+            for (GLuint j = PREFIX; j < PREFIX + PRODUCED; ++j)
+                cmd[j] = groups;
+            const void *data = glMapBufferRange(GL_DISPATCH_INDIRECT_BUFFER, 0,
+                                                sizeof(cmd), GL_MAP_READ_BIT);
+            TEST(data);
+            bool ok = !memcmp(data, cmd, sizeof(cmd));
+            TEST(glUnmapBuffer(GL_DISPATCH_INDIRECT_BUFFER) == GL_TRUE && ok);
+        }
+        CHECK_GL();
+    }
+    TEST(returns == 287 && dropped == 21 && indirect == 4 && expected[PREFIX] == 245);
+    glUseProgram(0);
+    for (int i = 0; i < PROGRAMS; ++i)
+        glDeleteProgram(programs[i]);
+    CHECK_GL();
+    printf("atomics glsl=%u local=7 binding=2 offset=64 ops=8 returned=%u discarded=%u "
+           "indirect=0/5/2/1 wraps=1 cas=245 guards=16+17 args=matched\n",
+           es31 ? 310u : 320u, returns, dropped);
+    return true;
+}
+
+static bool exercise(enum workload work, const char *path, bool es31, bool reference)
 {
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
     GLuint program = glCreateProgram();
@@ -334,7 +560,8 @@ static bool exercise(enum workload work, const char *path, bool reference)
         compile_source(program, shader, path) && reflect(program, &cases[work], reference) &&
         dispatch(program, work, buffers[0], buffers[1], false) &&
         dispatch(program, work, buffers[0], buffers[1], true) &&
-        (work != GAIN || generated_commands(buffers[0], buffers[1]));
+        (work != GAIN || (generated_commands(buffers[0], buffers[1]) &&
+                          atomics(program, buffers[0], buffers[1], es31, reference)));
     glUseProgram(0);
     glDeleteBuffers(2, buffers);
     glDeleteProgram(program);
@@ -380,10 +607,11 @@ static int render_node(const char *path)
 
 int main(int argc, char **argv)
 {
-    bool reference = argc == 5 && !strcmp(argv[1], "--reference");
+    bool es31 = argc == 5 && !strcmp(argv[1], "--es31-reference");
+    bool reference = es31 || (argc == 5 && !strcmp(argv[1], "--reference"));
     bool board = argc == 6 && !strcmp(argv[1], "--board");
     if (!reference && !board) {
-        fprintf(stderr, "Usage: %s (--reference | --board /dev/dri/renderDNNN) "
+        fprintf(stderr, "Usage: %s (--reference | --es31-reference | --board /dev/dri/renderDNNN) "
                 "indexed-es.comp indexed-fma-es.comp indexed-local-es.comp\n", argv[0]);
         return 2;
     }
@@ -393,7 +621,7 @@ int main(int argc, char **argv)
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
     if (reference) {
-        if (!reference_env())
+        if (!reference_env() || setenv("MESA_GLES_VERSION_OVERRIDE", es31 ? "3.1" : "3.2", 1))
             return 2;
         display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
     } else {
@@ -431,12 +659,19 @@ int main(int argc, char **argv)
         !eglChooseConfig(display, config_attrs, &config, 1, &n) || n != 1)
         goto done;
     const EGLint size[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
-    const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    const EGLint version[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, es31 ? 1 : 2, EGL_NONE};
     surface = eglCreatePbufferSurface(display, config, size);
     ctx = eglCreateContext(display, config, EGL_NO_CONTEXT, version);
     if (ctx == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE ||
         !eglMakeCurrent(display, surface, surface, ctx))
         goto done;
+    if (reference) {
+        GLint major = 0, minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (glGetError() != GL_NO_ERROR || major != 3 || minor != (es31 ? 1 : 2))
+            goto done;
+    }
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *gl_vendor = (const char *)glGetString(GL_VENDOR);
     if (!renderer || !gl_vendor ||
@@ -451,7 +686,9 @@ int main(int argc, char **argv)
            vendor, gl_vendor, renderer);
     result = 0;
     for (int i = 0; i < WORKLOADS; ++i) {
-        if (!exercise((enum workload)i, argv[argc - WORKLOADS + i], reference)) {
+        if (es31 && i == FLOAT_FMA)
+            continue;
+        if (!exercise((enum workload)i, argv[argc - WORKLOADS + i], es31, reference)) {
             result = 1;
             break;
         }
