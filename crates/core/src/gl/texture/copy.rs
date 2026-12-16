@@ -5,6 +5,7 @@ use g31_abi::copy::Request;
 
 #[cfg(test)]
 mod tests;
+mod word;
 
 pub(in crate::gl) struct Read {
     image: Arc<Level>,
@@ -16,11 +17,8 @@ impl Read {
         if !image.color_attachment() || image.size != size {
             return Err(0x506);
         }
-        // This path implements normalized copies. A complete integer
-        // attachment cannot participate in one.
-        if word_type(image.internal).is_some() {
-            return Err(INVALID_OPERATION);
-        }
+        // The source category is checked together with the destination.
+        // A complete integer attachment can feed a matching integer view.
         Ok(Self {
             image,
             top_down: false,
@@ -98,7 +96,7 @@ impl Plan {
         let extent = [req.rect[2] as u32, req.rect[3] as u32];
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
-            if old.block().is_some() || word_type(old.internal).is_some() {
+            if old.block().is_some() {
                 return Err(INVALID_OPERATION);
             }
             if (0..2).any(|i| req.dst[i] as u32 + extent[i] > old.size[i]) {
@@ -111,6 +109,7 @@ impl Plan {
             }
             match req.internal {
                 RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 => (),
+                R32I | R32UI if c.client == Client::Es => (),
                 R32I
                 | R32UI
                 | 0x8c3d
@@ -131,7 +130,15 @@ impl Plan {
             }
             (extent, req.internal)
         };
-        if c.client == Client::Es && components(internal) > read.image.channels() {
+        // Redefinition needs matching integer formats. Subimages retain
+        // the destination format and clamp to its representable range.
+        let ty = word_type(internal);
+        let src_ty = word_type(read.image.internal);
+        if ty.is_some() != src_ty.is_some()
+            || (!req.sub && ty != src_ty)
+            || ty.is_some() && c.client != Client::Es
+            || c.client == Client::Es && components(internal) > read.image.channels()
+        {
             return Err(INVALID_OPERATION);
         }
         let budget = lock(&c.objects).textures.budget.clone();
@@ -167,6 +174,17 @@ impl Plan {
                 return Err(INVALID_OPERATION);
             };
             out.bytes.copy_from_slice(&store.bytes);
+        }
+        if word_type(self.internal).is_some() {
+            word::rows(
+                src,
+                self.read.image.size[0],
+                &mut out,
+                self.size[0],
+                area,
+                self.conversion(),
+            );
+            return Ok(out);
         }
         let count = components(self.internal) as usize;
         let row = area.size[0] as usize * 4;
@@ -235,6 +253,7 @@ impl Plan {
         let source = match self.area {
             None if self.req.sub => return Ok(()),
             None => Source::Owned(blank(&self.budget, self.size, self.internal)?),
+            Some(area) if word_type(self.internal).is_some() => self.words(device, area)?,
             Some(area) => {
                 if let Source::Owned(pixels) = &self.read.image.source
                     && (!self.req.sub

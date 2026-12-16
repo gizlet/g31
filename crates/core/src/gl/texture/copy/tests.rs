@@ -1,4 +1,5 @@
 use super::*;
+mod integer;
 
 fn image(size: [u32; 2], internal: u32, seed: u8) -> Arc<Level> {
     let mut p = blank(&Arc::default(), size, internal).unwrap();
@@ -64,8 +65,9 @@ fn normalized_copies_cannot_read_or_overwrite_integer_attachments() {
             assert!(Arc::ptr_eq(&old, lock(&slot).at(1).unwrap()));
             assert_eq!(bytes(&old)[..4], 0x8123_4567u32.to_ne_bytes());
         }
+        let integer = Read::texture(&slot, 1, [4, 3]).unwrap();
         assert!(matches!(
-            Read::texture(&slot, 1, [4, 3]),
+            Plan::new(&c, request(), integer),
             Err(INVALID_OPERATION)
         ));
         assert!(matches!(Read::texture(&slot, 1, [5, 3]), Err(0x506)));
