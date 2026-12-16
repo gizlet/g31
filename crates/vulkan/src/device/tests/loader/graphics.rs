@@ -28,6 +28,7 @@ impl Image {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
+    Clear(Image, [u8; 4]),
     Sample(sampled::Capture),
     Draw {
         vertex: u64,
@@ -53,6 +54,24 @@ unsafe fn draw(program: Token, info: *const GraphicsDraw, coverage: Option<(u32,
     let Some(info) = (unsafe { info.as_ref() }) else {
         return ptr::null_mut();
     };
+    if !info.target.is_null()
+        && program.is_null()
+        && info.vertices.is_null()
+        && info.vertex_count == 0
+        && coverage.is_none()
+        && let Some(color) = unsafe { info.clear.cast::<[u8; 4]>().as_ref() }
+    {
+        return log(Event::Clear(
+            Image {
+                token: info.target.addr(),
+                offset: info.target_offset,
+                pitch: info.row_pitch,
+                extent: [info.width, info.height],
+                bgra: info.bgra,
+            },
+            *color,
+        ));
+    }
     if info.target.is_null()
         || info.vertices == info.target
         || program.is_null()
@@ -197,6 +216,23 @@ fn triangle(image: Image, coverage: Option<(u32, bool)>) -> Event {
     }
 }
 
+pub(super) fn event_count() -> usize {
+    LOGGED.lock().unwrap().len()
+}
+pub(super) fn timed(dynamic: bool) {
+    let events = std::mem::take(&mut *LOGGED.lock().unwrap());
+    let [Event::Clear(c, clear), Event::Draw { image, .. }] = events.as_slice() else {
+        panic!("expected one clear followed by a draw: {events:?}")
+    };
+    assert_eq!(c, image);
+    assert_eq!(*clear, [0, 255, 0, 255]);
+    let mut expected = triangle(expected(dynamic, image.token, 64), None);
+    let Event::Draw { load, .. } = &mut expected else {
+        unreachable!()
+    };
+    *load = None;
+    assert_eq!(events[1], expected);
+}
 pub(super) fn promoted() {
     let events = std::mem::take(&mut *LOGGED.lock().unwrap());
     assert_eq!(events.len(), 2);

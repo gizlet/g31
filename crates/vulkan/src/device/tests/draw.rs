@@ -346,7 +346,52 @@ pub(super) fn draw_case(
     coherent: u32,
     promoted: bool,
 ) {
-    draw_with_vertices(d, dynamic, readback, coherent, promoted, None, false);
+    draw_with_vertices(d, dynamic, readback, coherent, promoted, None, None);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn timed(
+    d: &ash::Device,
+    dynamic: bool,
+    readback: bool,
+    coherent: u32,
+    bits: u32,
+) -> [u64; 4] {
+    // SAFETY: draw_with_vertices waits for its submission before returning.
+    unsafe {
+        let pool = d
+            .create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(4),
+                None,
+            )
+            .unwrap();
+        draw_with_vertices(d, dynamic, readback, coherent, false, None, Some(pool));
+        let mut results = [[0u64; 2]; 4];
+        d.get_query_pool_results(
+            pool,
+            0,
+            &mut results,
+            vk::QueryResultFlags::TYPE_64
+                | vk::QueryResultFlags::WAIT
+                | vk::QueryResultFlags::WITH_AVAILABILITY,
+        )
+        .unwrap();
+        d.destroy_query_pool(pool, None);
+        let mask = u64::MAX >> (64 - bits);
+        let ticks = results.map(|[tick, available]| {
+            assert!(available != 0 && tick & !mask == 0);
+            tick
+        });
+        for pair in ticks.windows(2) {
+            assert!(
+                pair[1].wrapping_sub(pair[0]) & mask <= mask / 2,
+                "unordered timestamp pair {pair:?}"
+            );
+        }
+        ticks
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -356,9 +401,10 @@ fn draw_with_vertices(
     readback: bool,
     coherent: u32,
     promoted: bool,
-    vertices_case: Option<robust::Case>,
-    strict: bool,
+    robust: Option<(robust::Case, bool)>,
+    timestamps: Option<vk::QueryPool>,
 ) {
+    let vertices_case = robust.map(|c| c.0);
     let format = if dynamic {
         vk::Format::B8G8R8A8_UNORM
     } else {
@@ -472,6 +518,10 @@ fn draw_with_vertices(
         };
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .unwrap();
+        if let Some(q) = timestamps {
+            d.cmd_reset_query_pool(cmd, q, 0, 4);
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, q, 0);
+        }
         let (vertices, mem) = match vertices_case {
             None => vertex_buffer(d, coherent),
             Some(case) => case.vertices(d, cmd, coherent),
@@ -525,6 +575,9 @@ fn draw_with_vertices(
                 vk::SubpassContents::INLINE,
             );
         }
+        if let Some(q) = timestamps {
+            d.cmd_write_timestamp2(cmd, Stage::COLOR_ATTACHMENT_OUTPUT, q, 1);
+        }
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
         if dynamic {
             d.cmd_set_viewport(
@@ -536,10 +589,16 @@ fn draw_with_vertices(
         }
         d.cmd_bind_vertex_buffers(cmd, 0, &[vertices], &[8]);
         d.cmd_draw(cmd, vertices_case.map_or(3, robust::Case::count), 1, 1, 0);
+        if let Some(q) = timestamps {
+            d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::ALL_GRAPHICS, q, 2);
+        }
         if dynamic {
             d.cmd_end_rendering(cmd)
         } else {
             d.cmd_end_render_pass(cmd)
+        }
+        if let Some(q) = timestamps {
+            d.cmd_write_timestamp2(cmd, Stage::BOTTOM_OF_PIPE, q, 3);
         }
         d.cmd_pipeline_barrier2(
             cmd,
@@ -577,7 +636,7 @@ fn draw_with_vertices(
                 for x in 0..16 {
                     let at = origin + y * pitch + 4 * x;
                     if let Some(case) = vertices_case {
-                        case.verify(x, y, dynamic, &img[at..at + 4], strict);
+                        case.verify(x, y, dynamic, &img[at..at + 4], robust.is_some_and(|c| c.1));
                         continue;
                     }
                     let want = expected(x, y, dynamic);

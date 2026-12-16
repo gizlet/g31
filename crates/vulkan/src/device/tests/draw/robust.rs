@@ -137,7 +137,15 @@ pub(in crate::device::tests) fn exercise(
     coherent: u32,
     case: Case,
 ) {
-    super::draw_with_vertices(d, dynamic, readback, coherent, false, Some(case), false);
+    super::draw_with_vertices(
+        d,
+        dynamic,
+        readback,
+        coherent,
+        false,
+        Some((case, false)),
+        None,
+    );
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -146,7 +154,7 @@ pub(in crate::device::tests) fn exercise(
 fn hardware_vertex_reference() {
     super::hardware_features(false, true, |d, dynamic| {
         for case in CASES {
-            super::draw_with_vertices(d, dynamic, true, 1, false, Some(case), true);
+            super::draw_with_vertices(d, dynamic, true, 1, false, Some((case, true)), None);
         }
     });
 }
