@@ -48,17 +48,20 @@ const INCOMPLETE_READ_BUFFER: u32 = 0x8cdc;
 const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
-static API: FrameApi = FrameApi {
-    associate,
-    bound,
-    flush,
-    read,
-    bind,
-    flush_depth: vertex::flush_depth,
-    blit: blit::invoke,
+static API: g31_abi::FrameCopy = g31_abi::FrameCopy {
+    base: FrameApi {
+        associate,
+        bound,
+        flush,
+        read,
+        bind,
+        flush_depth: vertex::flush_depth,
+        blit: blit::invoke,
+    },
+    copy_tex: blit::copy::invoke,
 };
 pub(super) extern "C" fn table() -> *const FrameApi {
-    &API
+    &API.base
 }
 
 #[derive(Clone)]
@@ -75,6 +78,18 @@ impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
         Self::storage(device, size, 0)
     }
+    /// The CPU generation can still be sampled when the plane is created.
+    /// Reserve its replacement separately until the old references retire.
+    pub fn texture(
+        device: &Device,
+        size: [u32; 2],
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<Self> {
+        let (buffer, stride) = device
+            .allocate_texture_color(size, budget, texture::MAX_STORAGE)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self::owned(size, 0, buffer, stride))
+    }
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
         let (buffer, stride) = match samples {
             0 => device.allocate_color(size),
@@ -82,7 +97,10 @@ impl Plane {
             _ => return Err(INVALID_OPERATION),
         }
         .map_err(|_| OUT_OF_MEMORY)?;
-        Ok(Self {
+        Ok(Self::owned(size, samples, buffer, stride))
+    }
+    fn owned(size: [u32; 2], samples: u32, buffer: Buffer, stride: u32) -> Self {
+        Self {
             samples,
             buffer,
             stride,
@@ -90,7 +108,7 @@ impl Plane {
             size,
             format: u32::from_le_bytes(*b"AB24"),
             initialized: Arc::default(),
-        })
+        }
     }
     pub fn imported(img: &interop::Image) -> Result<Self> {
         if img.planes.len() != 1
@@ -171,19 +189,19 @@ struct Renderbuffer {
 type Shared = Arc<Mutex<Renderbuffer>>;
 #[derive(Clone)]
 enum Attachment {
-    Texture(Slot),
+    Texture(Slot, i32),
     Buffer(Shared),
 }
 impl Attachment {
     fn backing(&self) -> Option<Buffer> {
         match self {
             Self::Buffer(b) => lock(b).plane.as_ref().map(|p| p.buffer.clone()),
-            Self::Texture(t) => texture::backing(t),
+            Self::Texture(t, level) => texture::backing(t, *level),
         }
     }
-    fn same_name_object(&self, other: &Self) -> bool {
+    fn same_image(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Texture(a), Self::Texture(b)) => Arc::ptr_eq(a, b),
+            (Self::Texture(a, i), Self::Texture(b, j)) => i == j && Arc::ptr_eq(a, b),
             (Self::Buffer(a), Self::Buffer(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -192,7 +210,7 @@ impl Attachment {
         let (size, samples) = match self {
             // Only return a size when the actual level is renderable.
             // Sampling support alone does not qualify a color attachment.
-            Self::Texture(tex) => (texture::dimensions(tex)?, 0),
+            Self::Texture(tex, level) => (texture::dimensions(tex, *level)?, 0),
             Self::Buffer(buf) => {
                 let b = lock(buf);
                 (b.format == RGBA8).then_some((b.size, b.samples))?
@@ -202,7 +220,7 @@ impl Attachment {
     }
     fn resolve(&self, device: &Device) -> Result<Plane> {
         match self {
-            Self::Texture(tex) => texture::render_target(tex, device),
+            Self::Texture(tex, level) => texture::render_target(tex, *level, device),
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
@@ -248,7 +266,7 @@ impl Frame {
             };
             let buffer = a.backing();
             if seen[..i].iter().flatten().any(|(b, other)| {
-                a.same_name_object(b)
+                a.same_image(b)
                     || buffer
                         .as_ref()
                         .zip(other.as_ref())
@@ -264,6 +282,14 @@ impl Frame {
         let physical = self.storage_status();
         if physical != COMPLETE {
             return physical;
+        }
+        // ES 3.2 §9.4.1 applies mip completeness to mutable non-base
+        // attachments. This is a recording-time constraint. Later changes
+        // to other levels must not invalidate a previously recorded pass.
+        if !self.desktop && self.colors.iter().flatten().any(|a| {
+            matches!(a, Attachment::Texture(t, level) if !texture::es_attachment_complete(t, *level))
+        }) {
+            return INCOMPLETE;
         }
         if self.aliases(self.routes.active) {
             return UNSUPPORTED;
@@ -470,7 +496,7 @@ impl Bindings {
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id) {
                 for slot in &mut f.colors {
-                    if matches!(slot,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,tex)) {
+                    if matches!(slot, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)) {
                         *slot = None;
                     }
                 }
@@ -555,7 +581,13 @@ pub(super) fn synchronize() -> bool {
 /// earlier draws were recorded. Flush only that case, without recursively
 /// borrowing the current GL context or keeping any texture locks held.
 pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
-    if level != 0 || !vertex::has_work(c) || c.frames.draw == 0 {
+    before_change(c, slot, Some(level))
+}
+pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
+    before_change(c, slot, None)
+}
+fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+    if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
     }
     if !c
@@ -563,7 +595,7 @@ pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<
         .frame(DRAW)?
         .colors
         .iter()
-        .any(|a| matches!(a,Some(Attachment::Texture(t)) if Arc::ptr_eq(t,slot)))
+        .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
     {
         return Ok(());
     }
@@ -630,9 +662,9 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             return Err(INVALID_OPERATION);
         }
         let attachment = frame.read_attachment().ok_or(INVALID_OPERATION)?;
-        if let Attachment::Texture(tex) = attachment {
+        if let Attachment::Texture(tex, level) = attachment {
             // SAFETY: forward the same GL client/PBO destination contract.
-            return unsafe { texture::readback::attachment(c, request, tex) };
+            return unsafe { texture::readback::attachment(c, request, tex, *level) };
         }
         let plane = attachment.resolve(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?)?;
         if plane.samples != 0 {
@@ -856,16 +888,22 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         return;
     }
     current(|c| {
-        if kind != TEXTURE_2D || !(COLOR0..=COLOR7).contains(&attachment) {
+        if (COLOR0 + 8..=COLOR0 + 31).contains(&attachment) {
+            return Err(INVALID_OPERATION);
+        }
+        if !(COLOR0..=COLOR7).contains(&attachment) {
             return Err(INVALID_ENUM);
         }
-        if level != 0 {
-            return Err(INVALID_VALUE);
-        }
         let slot = if id == 0 {
+            // Detaching ignores both the texture target and level.
             None
         } else {
-            Some(Attachment::Texture(lock(&c.objects).textures.lookup(id)?))
+            if kind != TEXTURE_2D {
+                return Err(INVALID_OPERATION);
+            }
+            let tex = lock(&c.objects).textures.lookup(id)?;
+            texture::attachment_level(&tex, level, c.client)?;
+            Some(Attachment::Texture(tex, level))
         };
         c.frames.frame_mut(target)?.colors[(attachment - COLOR0) as usize] = slot;
         Ok(())
@@ -883,6 +921,8 @@ extern "C" fn check(target: u32) -> u32 {
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     let n = n.strip_suffix(b"EXT").unwrap_or(n);
     match n {
+        b"glCopyTexImage2D" => blit::copy::image as _,
+        b"glCopyTexSubImage2D" => blit::copy::sub as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
         b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,

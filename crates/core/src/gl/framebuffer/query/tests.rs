@@ -2,6 +2,8 @@ use super::*;
 use crate::gl::table;
 use std::ptr::null_mut;
 
+mod mip;
+
 const GUARD: i32 = 0x5566_7788;
 const ES: u32 = 0x30a0;
 const CORE: u32 = 0x30a2;

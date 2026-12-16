@@ -46,14 +46,19 @@ pub(super) unsafe extern "C" fn get_image(
 
 /// Reading an uploaded texture through a framebuffer must not replace
 /// its pixels with a render target, discard mip state or consume a GPU BO.
-pub(in crate::gl) unsafe fn attachment(c: &Binding, request: Request, tex: &Slot) -> Result<()> {
-    let base = lock(tex).level.clone().ok_or(0x506u32)?;
-    if !base.renderable() {
+pub(in crate::gl) unsafe fn attachment(
+    c: &Binding,
+    request: Request,
+    tex: &Slot,
+    level: i32,
+) -> Result<()> {
+    let image = lock(tex).at(level as usize).cloned().ok_or(0x506u32)?;
+    if !image.renderable() {
         return Err(0x506);
     }
     // SAFETY: the FBO read already validated its target and supplies the
     // same caller-owned storage contract as a texture read.
-    unsafe { read_level(c, request, Some(&base)) }
+    unsafe { read_level(c, request, Some(&image)) }
 }
 unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Result<()> {
     let size = level.map_or([0, 0], |l| l.size);

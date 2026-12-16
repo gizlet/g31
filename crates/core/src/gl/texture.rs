@@ -2,6 +2,7 @@
 //! selected image and sampler together. A subsequent upload may mutate a
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
+pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
     blocks::formats(client)
 }
@@ -41,7 +42,7 @@ const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
-const MAX_STORAGE: usize = 96 << 20;
+pub(super) const MAX_STORAGE: usize = 96 << 20;
 const NEAREST: i32 = 0x2600;
 const LINEAR: i32 = 0x2601;
 const REPEAT: i32 = 0x2901;
@@ -262,6 +263,23 @@ impl Sample {
                     self.sampler,
                     self.params,
                     level.srgb(),
+                );
+            }
+            Source::Rendered(p) if level.srgb() => {
+                let local = p
+                    .local(device)
+                    .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                return device.sample_mips(
+                    &local.buffer,
+                    level.size,
+                    &[g31_linux::LinearMip {
+                        offset: local.offset,
+                        row_pitch: local.stride,
+                    }],
+                    g31_linux::TextureFormat::Rgba8,
+                    true,
+                    self.sampler,
+                    self.params,
                 );
             }
             Source::Rendered(p) => device.sample_linear_with_sampler(
@@ -510,22 +528,69 @@ pub(super) type Slot = Arc<Mutex<Texture>>;
 pub(super) fn name(slot: &Slot) -> u32 {
     lock(slot).name
 }
-pub(super) fn info(slot: &Slot) -> Option<([u32; 2], u32)> {
+pub(super) fn attachment_level(slot: &Slot, level: i32, client: Client) -> Result<()> {
+    if !(0..=14).contains(&level) {
+        return Err(INVALID_VALUE);
+    }
+    if client == Client::Es {
+        let texture = lock(slot);
+        if texture.immutable && level as usize >= texture.immutable_levels() {
+            return Err(INVALID_VALUE);
+        }
+    }
+    Ok(())
+}
+
+// GLES 3.2 §9.4.1. A non-layered immutable image is independent of the
+// sampler's window. Mutable attachments must be in [base,q] and, away
+// from the base, form a complete chain even with a non-mipmapped filter.
+pub(super) fn es_attachment_complete(slot: &Slot, level: i32) -> bool {
+    let t = lock(slot);
+    let index = level as usize;
+    if t.immutable {
+        return t.at(index).is_some();
+    }
+    let (first, limit) = t.window();
+    let Some(base) = t.at(first) else {
+        return false;
+    };
+    if base.size.contains(&0) {
+        return false;
+    }
+    let last = limit.min(first + levels_for(base.size) - 1);
+    if !(first..=last).contains(&index) {
+        return false;
+    }
+    index == first
+        || (first + 1..=last).all(|n| {
+            t.at(n).is_some_and(|image| {
+                image.size == mip_extent(base.size, n - first)
+                    && image.channels() == base.channels()
+                    && image.srgb() == base.srgb()
+                    && image.block() == base.block()
+            })
+        })
+}
+
+pub(super) fn info(slot: &Slot, level: i32) -> Option<([u32; 2], u32)> {
     let tex = lock(slot);
-    let base = tex.level.as_ref()?;
-    Some((base.size, base.internal))
+    let image = tex.at(level as usize)?;
+    Some((image.size, image.internal))
 }
-pub(super) fn backing(slot: &Slot) -> Option<g31_linux::Buffer> {
-    lock(slot).level.as_ref()?.source.buffer().cloned()
+pub(super) fn backing(slot: &Slot, level: i32) -> Option<g31_linux::Buffer> {
+    lock(slot).at(level as usize)?.source.buffer().cloned()
 }
-pub(super) fn dimensions(slot: &Slot) -> Option<[u32; 2]> {
+pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
-    let base = tex.level.as_ref()?;
-    base.renderable().then_some(base.size)
+    let image = tex.at(level as usize)?;
+    image.renderable().then_some(image.size)
 }
-pub(super) fn blit_source(slot: &Slot, device: &Device) -> Result<Plane> {
-    let level = lock(slot).level.clone().ok_or(INVALID_OPERATION)?;
-    image_plane(&level, device)
+pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
+    let image = lock(slot)
+        .at(level as usize)
+        .cloned()
+        .ok_or(INVALID_OPERATION)?;
+    image_plane(&image, device)
 }
 
 fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
@@ -537,7 +602,7 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
-            let plane = Plane::allocate(device, old.size)?;
+            let plane = Plane::texture(device, old.size, &store.budget)?;
             for (i, row) in store
                 .bytes
                 .chunks_exact(old.size[0] as usize * 4)
@@ -553,16 +618,16 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
     }
 }
 
-pub(super) fn render_target(slot: &Slot, device: &Device) -> Result<Plane> {
+pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
-    // The next framebuffer write invalidates any uploaded version of the
-    // base contained in a mip chain. Already recorded draws keep their Arc.
-    let old = tex.level.clone().ok_or(INVALID_OPERATION)?;
+    // Invalidate the sampled chain but only replace this attachment.
+    // Earlier draws retain their snapshots of the previous generation.
+    let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
     let plane = image_plane(&old, device)?;
     tex.chain = None;
     if let Source::Owned(store) = &old.source {
         tex.plane_budget = Some(store.budget.clone());
-        tex.level = Some(Arc::new(Level::new(
+        *tex.at_mut(level)? = Some(Arc::new(Level::new(
             old.size,
             old.internal,
             Source::Rendered(plane.clone()),
@@ -976,7 +1041,7 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if levels as usize > levels_for(size) {
             return Err(INVALID_OPERATION);
         }
-        super::framebuffer::before_update(c, &slot, 0)?;
+        super::framebuffer::before_replace(c, &slot)?;
         let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(&slot);
         if tex.immutable {
@@ -1003,14 +1068,11 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     })
 }
 extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
-    if !synchronize() {
-        return;
-    }
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.active(target)?;
+        let slot = c.textures.active(target)?.clone();
         let img = interop::image(key).ok_or(INVALID_VALUE)?;
         if img.planes.len() != 1
             || !matches!(
@@ -1023,8 +1085,9 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         {
             return Err(INVALID_OPERATION);
         }
+        super::framebuffer::before_replace(c, &slot)?;
         let budget = lock(&c.objects).textures.budget.clone();
-        let mut tex = lock(slot);
+        let mut tex = lock(&slot);
         if tex.immutable {
             return Err(INVALID_OPERATION);
         }
@@ -1096,14 +1159,13 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
     )))
 }
 extern "C" fn generate_mipmap(target: u32) {
-    if !synchronize() {
-        return;
-    }
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let mut tex = lock(c.textures.active(target)?);
+        let texture = c.textures.active(target)?.clone();
+        super::framebuffer::before_replace(c, &texture)?;
+        let mut tex = lock(&texture);
         let (first, last) = tex.window();
         let base = tex.at(first).ok_or(INVALID_OPERATION)?;
         if base.block().is_some() && c.client == Client::Es {
@@ -1157,6 +1219,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
 #[cfg(test)]
 mod tests {
     mod application;
+    mod mip_budget;
     mod samplers;
     mod uploads;
     use super::super::dispatch::table;

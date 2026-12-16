@@ -66,6 +66,7 @@ struct Attached {
     kind: u32,
     name: u32,
     format: u32,
+    level: u32,
 }
 impl Attached {
     fn buffer(shared: &Shared) -> Self {
@@ -74,6 +75,7 @@ impl Attached {
             kind: RBO,
             name: b.name,
             format: b.image_format(),
+            level: 0,
         }
     }
 
@@ -83,10 +85,11 @@ impl Attached {
                 .as_ref()
                 .map(|color| match color {
                     Attachment::Buffer(b) => Self::buffer(b),
-                    Attachment::Texture(t) => Self {
+                    Attachment::Texture(t, level) => Self {
                         kind: TEXTURE,
                         name: texture::name(t),
-                        format: texture::info(t).map_or(0, |(_, format)| format),
+                        format: texture::info(t, *level).map_or(0, |(_, format)| format),
+                        level: *level as u32,
                     },
                 }),
             DEPTH => frame.depth.as_ref().map(Self::buffer),
@@ -130,8 +133,8 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
     Ok(match pname {
         OBJECT_TYPE => image.kind,
         OBJECT_NAME => image.name,
-        // The only supported texture attachment is GL_TEXTURE_2D, level 0.
-        TEXTURE_LEVEL | CUBE_FACE | TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
+        TEXTURE_LEVEL if image.kind == TEXTURE => image.level,
+        CUBE_FACE | TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
         COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
         COMPONENT_TYPE => {

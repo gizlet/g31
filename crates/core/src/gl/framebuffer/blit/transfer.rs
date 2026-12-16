@@ -136,6 +136,7 @@ pub(super) struct Copy {
     region: Region,
     route: Route,
     channels: u8,
+    initialize: Option<[u8; 4]>,
     textures: Vec<SampledImage>,
 }
 
@@ -206,8 +207,16 @@ impl Copy {
             region,
             route,
             channels,
+            initialize: None,
             textures: Vec::new(),
         })
+    }
+
+    /// A newly allocated texture has no previous pixels to load. Missing
+    /// channels must retain zero RGB and one alpha after a masked draw.
+    pub(super) fn initialize_texture(mut self) -> Self {
+        self.initialize = Some([0, 0, 0, if self.channels == 15 { 0 } else { 255 }]);
+        self
     }
 
     fn aliases(&self) -> bool {
@@ -321,7 +330,9 @@ impl Copy {
         }
         let full = self.channels == 15
             && self.region.area == [0, 0, dst.size[0] as i32, dst.size[1] as i32];
-        let load = if full {
+        let load = if let Some(value) = self.initialize {
+            ColorLoad::Clear(value)
+        } else if full {
             ColorLoad::Clear([0; 4])
         } else {
             ColorLoad::Keep

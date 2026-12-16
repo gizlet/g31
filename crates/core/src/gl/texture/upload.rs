@@ -243,7 +243,6 @@ fn patch(
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
-    tex.chain = None;
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
     let signed = match input {
         Input::Saved(_, s) | Input::Client(_, s) => s,
@@ -262,7 +261,9 @@ fn patch(
             unsafe { rows.copy(src, size, &mut data.bytes, [0; 2], size[0], 4) };
             Ok(())
         })?;
-        return blocks::rgtc::update(old, at, size, data, signed);
+        blocks::rgtc::update(old, at, size, data, signed)?;
+        tex.chain = None;
+        return Ok(());
     }
     if signed {
         return Err(INVALID_ENUM);
@@ -291,7 +292,7 @@ fn patch(
         let forked = Arc::strong_count(old) > 1;
         let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
         let p = if forked {
-            let replacement = Plane::allocate(device, full)?;
+            let replacement = Plane::texture(device, full, &budget)?;
             if size != full {
                 let src = existing.local(device)?;
                 let target = g31_linux::ColorAttachment {
@@ -326,6 +327,7 @@ fn patch(
         if forked {
             *old = Arc::new(Level::new(full, old.internal, Source::Rendered(p)));
         }
+        tex.chain = None;
         return Ok(());
     }
     input.access(c, rows.span, |source| {
@@ -352,5 +354,7 @@ fn patch(
             rows.copy(source, size, &mut store.bytes, at, full[0], channels);
         }
         Ok(())
-    })
+    })?;
+    tex.chain = None;
+    Ok(())
 }

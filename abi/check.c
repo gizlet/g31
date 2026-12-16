@@ -708,6 +708,37 @@ static int color_slots(const struct g31_gl_api *gl, uint32_t client) {
             mask[0]!=1 || mask[1]!=(i!=7) || mask[2]!=(i!=7) || mask[3]!=1 ||
             mask[4]!=37 || got[0]!=19 || got[1]!=pixels[i] || got[2]!=23) return 88;
     }
+    /* Read attachment 7 into a distinct mip level. Patch it from 3,
+     * switch the read route and verify through the original table prefix. */
+    const struct g31_frame_copy *copy=(const void *)frame;
+    LOAD(void, glTexParameteri, U, U, int);
+    LOAD(void, glCopyTexImage2D, U, int, U, int, int, int, int, int);
+    LOAD(void, glCopyTexSubImage2D, U, int, int, int, int, int, int, int);
+    if (!copy->copy_tex) return 146;
+    U dst=0, got=0;
+    glGenTextures(1,&dst);
+    glBindTexture(TEX,dst);
+    glTexParameteri(TEX,0x813d,1);
+    glTexParameteri(TEX,0x813c,1);
+    glCopyTexImage2D(TEX,1,0x8058,0,0,1,1,0);
+    if (!dst || glGetError()) return 147;
+    glFramebufferTexture2D(FRAME,FIRST,TEX,dst,1);
+    glReadBuffer(FIRST);
+    frame->read(0,0,1,1,RGBA,BYTE,&got);
+    if (glGetError() || got!=pixels[7]) return 148;
+    glReadBuffer(FIRST+3);
+    glCopyTexSubImage2D(TEX,1,0,0,0,0,1,1);
+    glCopyTexSubImage2D(TEX,1,1,0,0,0,1,1);
+    if (glGetError()!=0x501) return 149;
+    glReadBuffer(FIRST);
+    frame->read(0,0,1,1,RGBA,BYTE,&got);
+    if (glGetError() || got!=pixels[3]) return 150;
+    glReadBuffer(FIRST+6);
+    struct g31_copy_request req={.target=TEX,.level=1,.rect={0,0,1,1},.sub=true};
+    if (copy->copy_tex(req,NULL)) return 151;
+    glReadBuffer(FIRST);
+    frame->read(0,0,1,1,RGBA,BYTE,&got);
+    if (glGetError() || got!=pixels[6]) return 152;
     if (glGetError() || !gl->unbind(ctx)) return 89;
     gl->destroy(ctx);
     return 0;
@@ -975,7 +1006,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED|G31_GRAPHICS_INDIRECT|G31_GRAPHICS_COUNT|G31_GL_COPY_TEX);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;

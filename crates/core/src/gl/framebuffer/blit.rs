@@ -1,6 +1,9 @@
 //! Validate the entire GL operation before acquiring writable images. A
 //! resolve is a new read of the layered renderbuffer, never a state change
 //! on the original attachment. Staging for a clipped resolve stays on-GPU.
+pub(super) mod copy;
+#[cfg(test)]
+mod mip;
 mod transfer;
 use super::{region::Region, *};
 use g31_abi::blit::{Request, Target};
@@ -101,7 +104,9 @@ impl<'a> Side<'a> {
             Self::Object(f) => {
                 let (size, samples) = f.extent().ok_or(INVALID_FRAMEBUFFER)?;
                 let color = match Self::attachment(f, slot) {
-                    Some(Attachment::Texture(t)) => texture::info(t).ok_or(INVALID_FRAMEBUFFER)?.1,
+                    Some(Attachment::Texture(t, level)) => {
+                        texture::info(t, *level).ok_or(INVALID_FRAMEBUFFER)?.1
+                    }
                     Some(Attachment::Buffer(b)) => lock(b).image_format(),
                     None => 0,
                 };
@@ -143,7 +148,9 @@ impl<'a> Side<'a> {
                 Attachment::Buffer(object.clone()).resolve(d)?
             }
             Self::Object(f) => match Self::attachment(f, slot).ok_or(INVALID_FRAMEBUFFER)? {
-                Attachment::Texture(t) if slot.is_none() => texture::blit_source(t, d)?,
+                Attachment::Texture(t, level) if slot.is_none() => {
+                    texture::blit_source(t, *level, d)?
+                }
                 attachment => attachment.resolve(d)?,
             },
         };
@@ -168,15 +175,10 @@ impl<'a> Side<'a> {
                 let right = b.depth.as_ref().or(b.stencil.as_ref());
                 left.zip(right).is_some_and(|(x, y)| Arc::ptr_eq(x, y))
             }
-            (Self::Object(a), Self::Object(b)) => {
-                match (a.read_attachment(), Self::attachment(b, slot)) {
-                    (Some(Attachment::Texture(x)), Some(Attachment::Texture(y))) => {
-                        Arc::ptr_eq(x, y)
-                    }
-                    (Some(Attachment::Buffer(x)), Some(Attachment::Buffer(y))) => Arc::ptr_eq(x, y),
-                    _ => false,
-                }
-            }
+            (Self::Object(a), Self::Object(b)) => a
+                .read_attachment()
+                .zip(Self::attachment(b, slot))
+                .is_some_and(|(x, y)| x.same_image(y)),
             _ => false,
         }
     }
