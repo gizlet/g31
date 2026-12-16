@@ -5,6 +5,7 @@ use crate::{COMPUTE_BYTES, Error, compute::checked_record, end, word};
 use std::sync::Arc;
 
 mod emit;
+pub mod indirect;
 
 /// Raw user uniform words and distinct floating literals share the final
 /// 24 FAU pairs. u0..u7 contain bounds, addresses and pack constants.
@@ -162,6 +163,9 @@ pub struct Prepared {
     code: Arc<[u8]>,
     job: [u8; COMPUTE_BYTES],
     refs: References,
+    grid: Grid,
+    target: Target,
+    input: Option<Target>,
 }
 
 impl Kernel {
@@ -281,7 +285,7 @@ impl Kernel {
                 Some(Span { va, bytes })
             }
         };
-        let source = if let Some(src) = source {
+        let read_span = if let Some(src) = source {
             let limit = disjoint(src.gpu, src.bytes)?;
             if scratch.is_some_and(|s| s.va < limit && src.gpu < s.va + s.bytes) {
                 return Err(Error::Overlap);
@@ -293,10 +297,13 @@ impl Kernel {
         Ok(Prepared {
             code: code.clone(),
             job,
+            grid,
+            target,
+            input: source,
             refs: References {
                 output,
                 scratch,
-                source,
+                source: read_span,
             },
         })
     }
