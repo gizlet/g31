@@ -82,7 +82,10 @@ pub const VARYING_DATA: usize = 1920;
 pub const TILER_JOB: usize = 192;
 pub const POSITIONS: usize = 1024;
 pub const CONTEXT: usize = 1088;
+/// Size and alignment of one lazily backed Panfrost heap granule.
 pub const HEAP_BYTES: u32 = 2 << 20;
+/// A batch can reserve at most 32 granules in the 32-bit GPU VA space.
+pub const MAX_HEAP_BYTES: u32 = 32 * HEAP_BYTES;
 pub(crate) const VS: usize = 448;
 pub(crate) const FS: usize = 512;
 pub(crate) const TLS: usize = 640;
@@ -231,12 +234,22 @@ pub struct Triangle {
     pub clear: [u8; 4],
 }
 
-fn validate(a: Addresses, target_bytes: u64, code_bytes: u64) -> Result<(), Error> {
+fn validate(
+    a: Addresses,
+    target_bytes: u64,
+    code_bytes: u64,
+    heap_bytes: u32,
+) -> Result<(), Error> {
+    if !(HEAP_BYTES..=MAX_HEAP_BYTES).contains(&heap_bytes)
+        || !heap_bytes.is_multiple_of(HEAP_BYTES)
+    {
+        return Err(Error::InvalidTiler);
+    }
     let regions = [
         (a.geometry, GEOMETRY_BYTES as u64, 64),
         (a.fragment, CLEAR_BYTES as u64, 64),
         (a.code, code_bytes, 16),
-        (a.heap, u64::from(HEAP_BYTES), u64::from(HEAP_BYTES)),
+        (a.heap, u64::from(heap_bytes), u64::from(HEAP_BYTES)),
         (a.target, target_bytes, 64),
     ];
     for (i, &(gpu, len, alignment)) in regions.iter().enumerate() {
@@ -328,7 +341,7 @@ impl Triangle {
         {
             return Err(Error::InvalidExtent);
         }
-        self.encode_with_order(a, tiler_features, StoreOrder::Rgba, mode)
+        self.encode_with_order(a, tiler_features, StoreOrder::Rgba, mode, HEAP_BYTES)
     }
     fn encode_with_order(
         &self,
@@ -336,6 +349,7 @@ impl Triangle {
         tiler_features: u64,
         order: StoreOrder,
         mode: SampleMode,
+        heap_bytes: u32,
     ) -> Result<Jobs, Error> {
         let [w, h] = self.size;
         if self.points.iter().flatten().any(|x| !x.is_finite()) {
@@ -343,7 +357,7 @@ impl Triangle {
         }
         let mut fragment = [0; CLEAR_BYTES];
         let target_bytes = mode.color_bytes(self)?;
-        validate(a, target_bytes, isa::GRAPHICS_CODE_BYTES as u64)?;
+        validate(a, target_bytes, isa::GRAPHICS_CODE_BYTES as u64, heap_bytes)?;
         let addr = |offset: usize| a.geometry + offset as u64;
         let color = Target {
             surface: Surface {
@@ -459,7 +473,7 @@ impl Triangle {
             samples: mode.samples(),
             features: tiler_features,
             heap_gpu: a.heap,
-            heap_bytes: HEAP_BYTES,
+            heap_bytes,
         };
         b[CONTEXT..VS_PUSH].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
         Ok(Jobs {
@@ -506,6 +520,21 @@ impl Triangle {
         order: StoreOrder,
         mode: SampleMode,
     ) -> Result<Jobs<&'a [u8]>, Error> {
+        self.encode_linked_with_heap(a, tiler_features, stages, order, mode, HEAP_BYTES)
+    }
+
+    /// Draw lists in a single batch share one private tiler heap.
+    /// Every record must describe its complete reservation, aligned to
+    /// HEAP_BYTES regardless of the number of reserved granules.
+    pub fn encode_linked_with_heap<'a>(
+        &self,
+        a: Addresses,
+        tiler_features: u64,
+        stages: Stages<'a, '_>,
+        order: StoreOrder,
+        mode: SampleMode,
+        heap_bytes: u32,
+    ) -> Result<Jobs<&'a [u8]>, Error> {
         let Stages {
             code,
             fragment_entry,
@@ -533,12 +562,12 @@ impl Triangle {
         {
             return Err(Error::InvalidUniform);
         }
-        validate(a, mode.color_bytes(self)?, code.len() as u64)?;
+        validate(a, mode.color_bytes(self)?, code.len() as u64, heap_bytes)?;
         let Jobs {
             mut geometry,
             fragment,
             ..
-        } = self.encode_with_order(a, tiler_features, order, mode)?;
+        } = self.encode_with_order(a, tiler_features, order, mode, heap_bytes)?;
         let b = &mut geometry;
         let addr = |pos: usize| a.geometry + pos as u64;
         double(b, FS, a.code + fragment_entry as u64);

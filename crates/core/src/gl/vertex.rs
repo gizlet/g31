@@ -1291,14 +1291,25 @@ impl Inputs {
     // Preserve API draw boundaries. Two commands that look identical
     // can still name different generations of uniforms or texture data.
     // Only one ordinary triangle pass can use the list encoder.
-    fn triangle_runs<'a>(&self, ops: usize, sizes: &'a mut [usize]) -> Option<&'a [usize]> {
-        use g31_linux::{MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+    fn triangle_runs<'a>(
+        &self,
+        ops: usize,
+        sizes: &'a mut [usize],
+        enable_mesh: bool,
+    ) -> Option<&'a [usize]> {
+        use g31_linux::{MAX_MESH_PASS_TRIANGLES, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+        let mesh = enable_mesh && self.pending.iter().any(|p| p.extra.is_some());
+        let (pass_limit, packet_limit) = if mesh {
+            (MAX_MESH_PASS_TRIANGLES, MAX_MESH_PASS_TRIANGLES)
+        } else {
+            (MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES)
+        };
         if self.clear.is_none()
             || self.pending.is_empty()
             || !self.clears.is_empty()
             || !self.barriers.is_empty()
             || self.gpu_draw.is_some()
-            || ops > MAX_PACKED_PASS_TRIANGLES
+            || ops > pass_limit
         {
             return None;
         }
@@ -1306,8 +1317,11 @@ impl Inputs {
         let mut total = 0usize;
         for (slot, packet) in sizes.iter_mut().zip(&self.pending) {
             let n = packet.vertices.len();
-            if !(2..=MAX_PACKED_TRIANGLES).contains(&n)
-                || packet.per_instance != n
+            if !(2..=packet_limit).contains(&n)
+                || packet.per_instance == 0
+                || !n.is_multiple_of(packet.per_instance)
+                || packet.extra.is_some() && !mesh
+                || packet.extra.is_none() && packet.per_instance != n
                 || packet.occlusion.is_some()
                 || packet.generated.is_some()
                 || packet.flat_integer.is_some()
@@ -1872,7 +1886,7 @@ fn submit_bound(
                 if c.packed_triangles
                     && !restore
                     && !dst.bgra()
-                    && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes) =>
+                    && let Some(runs) = i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
             {
                 device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
             }

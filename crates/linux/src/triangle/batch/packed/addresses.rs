@@ -20,10 +20,11 @@ impl Block {
     ) -> io::Result<Streams> {
         let p = record.program.ok_or(invalid("missing packed shader"))?;
         if !compatible(p)
-            || self.streams != p.interpolator_count()
+            || Inputs::for_program(p) != Some(self.inputs)
+            || self.inputs.streams() != p.interpolator_count()
             || record.vertices != 3
             || record.programmable
-            || record.texture.is_none()
+            || record.texture.is_some() != p.needs_sampled_image()
             || record.counter.is_some()
             || record.fetch.is_some()
             || record.polygon.is_some()
@@ -36,13 +37,20 @@ impl Block {
         }
         let layout = self.layout()?;
         let length = 16 * self.vertices;
-        let input_bytes = length * if p.position_components() == 2 { 1 } else { 3 };
+        let attributes = if p.four_attributes().is_some() {
+            4
+        } else if p.position_components() == 2 {
+            1
+        } else {
+            1 + usize::from(p.uv_attribute().is_some()) + usize::from(p.color_attribute().is_some())
+        };
+        let input_bytes = length * attributes;
         let position = self
             .start
             .checked_add(input_bytes.next_multiple_of(64))
             .ok_or(invalid("packed input overflow"))?;
         let end = position
-            .checked_add((1 + self.streams) * length.next_multiple_of(64))
+            .checked_add((1 + p.interpolator_count()) * length.next_multiple_of(64))
             .filter(|end| *end <= LIMIT && *end as u64 <= geom.size)
             .ok_or(invalid("truncated packed geometry"))?;
         if end - self.start != layout.bytes() {
@@ -53,7 +61,7 @@ impl Block {
             vertices: self.vertices,
             input: Address::new(geom.bo(), self.start as u64, input_bytes as u64),
             positions: Address::new(geom.bo(), position as u64, length as u64),
-            varyings: self.streams,
+            varyings: p.interpolator_count(),
         })
     }
 }
@@ -90,7 +98,7 @@ impl Streams {
                 .checked_add(table.bytes)
                 .is_none_or(|end| end > self.input.offset)
             || !data.offset.is_multiple_of(64)
-            || !matches!(stride, 16 | 48)
+            || !matches!(stride, 16 | 48 | 64)
             || data.bytes != self.vertices as u64 * u64::from(stride)
             || words[0] & 63 != 1
             || words[1] != (data.bytes << 32) | u64::from(stride)

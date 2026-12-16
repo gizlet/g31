@@ -6,7 +6,9 @@ mod draw;
 pub use draw::IndirectBatch;
 mod indirect;
 pub(super) mod packed;
-pub use packed::{MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+pub use packed::{
+    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
+};
 mod tiles;
 mod verify;
 use super::mrt;
@@ -54,6 +56,7 @@ struct Plan<'a> {
 }
 
 struct Packet {
+    tiler_features: u64,
     draws: Vec<[u8; GEOMETRY_BYTES]>,
     fragment: [u8; g31_bifrost::MAX_CLEAR_BYTES],
     indirect: Option<indirect::Relocations>,
@@ -269,7 +272,23 @@ impl<'a> Plan<'a> {
         self.packed.map(|lists| lists.block(i)).transpose()
     }
 
+    fn heap_bytes(&self) -> io::Result<u32> {
+        let Some(lists) = self.packed else {
+            return Ok(HEAP_BYTES);
+        };
+        if lists.blocks.len() != self.draws.len() {
+            return Err(invalid("packed heap count mismatch"));
+        }
+        packed::heap_bytes(
+            self.draws
+                .iter()
+                .zip(&lists.blocks)
+                .map(|(draw, block)| block.heap_load(draw.program.four_attributes().is_some())),
+        )
+    }
+
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
+        let heap_bytes = self.heap_bytes()?;
         if let Some(mrt) = self.mrt
             && (self.stream.is_some()
                 || !(1..=8).contains(&mrt.frame.count)
@@ -380,7 +399,7 @@ impl<'a> Plan<'a> {
                 .ok_or(invalid("job address overflow"))?;
             let mut instance = item
                 .triangle
-                .encode_linked_with_samples(
+                .encode_linked_with_heap(
                     Addresses {
                         code,
                         geometry,
@@ -397,6 +416,7 @@ impl<'a> Plan<'a> {
                     },
                     self.order,
                     self.mode,
+                    heap_bytes,
                 )
                 .map_err(io::Error::other)?;
             if item.program.clip_distance_mask() != 0 {
@@ -462,7 +482,7 @@ impl<'a> Plan<'a> {
                     .copied()
                     .flatten()
                     .ok_or(invalid("unbound additional attributes"))?;
-                if self.stream.is_some() || polygon.is_some() || self.packed.is_some() {
+                if self.stream.is_some() || polygon.is_some() {
                     return Err(invalid("conflicting four-attribute fetches"));
                 }
                 triangle::bind_four_inputs(&mut instance.geometry, geometry, attrs)
@@ -550,6 +570,7 @@ impl<'a> Plan<'a> {
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
         Ok(Packet {
+            tiler_features: features,
             draws,
             fragment,
             indirect: None,
@@ -564,8 +585,26 @@ impl<'a> Plan<'a> {
         if let Some(lists) = self.packed {
             lists.validate(self.draws.len())?;
         }
-        if image.draws.len() != self.draws.len() {
+        if self.draws.is_empty() || image.draws.len() != self.draws.len() {
             return Err(invalid("incomplete draw image"));
+        }
+        // Rebuild the first, shared context solely from trusted metadata.
+        // This also covers the hierarchy mask and every reserved/state word.
+        let address = mappings[0]
+            .gpu_va
+            .checked_add(triangle::CONTEXT as u64)
+            .ok_or(invalid("tiler context address overflow"))?;
+        let expected = g31_bifrost::Tiler {
+            extent: self.draws[0].triangle.size,
+            samples: self.mode.samples(),
+            features: image.tiler_features,
+            heap_gpu: mappings[3].gpu_va,
+            heap_bytes: self.heap_bytes()?,
+        }
+        .encode(address)
+        .map_err(io::Error::other)?;
+        if image.draws[0][triangle::CONTEXT..triangle::VS_PUSH] != expected {
+            return Err(invalid("invalid initial tiler context or heap"));
         }
         self.verify_code(mappings[2])?;
         let direct = self.stream_push()?;
@@ -908,7 +947,7 @@ impl Device {
         let geometry = self.allocate(size, MemoryKind::Data)?;
         let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
         let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
-        let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
+        let heap = self.allocate(plan.heap_bytes()?, MemoryKind::TilerHeap)?;
         let mut image = plan.encode(
             Addresses {
                 geometry: geometry.gpu_va(),
@@ -2517,5 +2556,35 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn shared_tiler_rejects_every_modified_context_word_and_forged_heap_length() {
+        let p = gradient().unwrap();
+        let draws = [BatchDraw {
+            program: &p,
+            uniforms: &[1.; 6],
+            triangle: INPUT,
+        }; 2];
+        let plan = Plan::new(&draws).unwrap();
+        let mut image = plan.encode(BASE, 0x209).unwrap();
+        let valid = |packet: &Packet, maps: [Mapping; 5]| {
+            plan.graph(packet, maps).is_ok_and(|(space, js1, js0)| {
+                space.check(&js1).is_ok() && space.check(&js0).is_ok()
+            })
+        };
+        assert!(valid(&image, map()));
+        for i in (triangle::CONTEXT..triangle::VS_PUSH).step_by(4) {
+            image.draws[0][i] ^= 1;
+            assert!(!valid(&image, map()), "byte {i}");
+            image.draws[0][i] ^= 1;
+        }
+        let mut fake = map();
+        fake[3].size += u64::from(HEAP_BYTES);
+        assert!(!valid(&image, fake));
+        // A consistent but larger length and top are still not authorized.
+        image.draws[0][1284..1288].copy_from_slice(&(2 * HEAP_BYTES).to_le_bytes());
+        image.draws[0][1304..1312].copy_from_slice(&(BASE.heap + fake[3].size).to_le_bytes());
+        assert!(!valid(&image, fake));
     }
 }

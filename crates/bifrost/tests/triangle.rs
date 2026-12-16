@@ -399,3 +399,92 @@ fn triangle_address_and_input_checks() {
     );
     assert!(PASS.encode(A, 0).is_err());
 }
+
+#[test]
+fn draw_list_heap_length_is_independent_of_its_two_mib_alignment() {
+    use g31_bifrost::isa::{FRAGMENT_ENTRY, flat_shaders};
+    let code = flat_shaders();
+    let stages = || Stages {
+        code: &code,
+        fragment_entry: FRAGMENT_ENTRY,
+        vertex_push: &[0; 6],
+        fragment_push: &[],
+        varying: false,
+    };
+    let draw = Triangle {
+        size: [640, 480],
+        stride: 2560,
+        ..PASS
+    };
+    let encode = |a, n| {
+        draw.encode_linked_with_heap(a, 0x209, stages(), StoreOrder::Rgba, SampleMode::Single, n)
+    };
+    let full = 24 * HEAP_BYTES;
+    let a = Addresses {
+        heap: 0x1220_0000,
+        ..A
+    }; // aligned to 2 MiB, not 48 MiB
+    assert!(!a.heap.is_multiple_of(u64::from(full)));
+    let old = draw.encode_linked(a, 0x209, stages()).unwrap();
+    assert_eq!(encode(a, HEAP_BYTES).unwrap().geometry, old.geometry);
+    for size in [HEAP_BYTES, full, MAX_HEAP_BYTES] {
+        let b = encode(a, size).unwrap().geometry;
+        let ptr = |pos: usize| u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
+        assert_eq!(wd(&b, 1096), 0x41);
+        assert_eq!(ptr(1112), a.geometry + 1280);
+        assert_eq!(wd(&b, 1284), size);
+        assert_eq!(ptr(1288), a.heap);
+        assert_eq!(ptr(1296), a.heap);
+        assert_eq!(ptr(1304), a.heap + u64::from(size));
+    }
+    for size in [
+        0,
+        4096,
+        HEAP_BYTES + 4096,
+        MAX_HEAP_BYTES + HEAP_BYTES,
+        u32::MAX,
+    ] {
+        assert!(encode(a, size).is_err(), "size {size}");
+    }
+    for heap in [a.heap + 4096, 0xffe0_0000] {
+        assert!(encode(Addresses { heap, ..a }, full).is_err());
+    }
+    let tail = a.heap + u64::from(full) - 64;
+    for overlap in [
+        Addresses {
+            geometry: tail,
+            ..a
+        },
+        Addresses {
+            fragment: tail,
+            ..a
+        },
+        Addresses { target: tail, ..a },
+        Addresses {
+            code: tail - 4096,
+            ..a
+        },
+    ] {
+        assert!(matches!(encode(overlap, full), Err(Error::Overlap)));
+    }
+    assert!(
+        encode(
+            Addresses {
+                target: tail + 64,
+                ..a
+            },
+            full
+        )
+        .is_ok()
+    );
+    assert!(
+        encode(
+            Addresses {
+                heap: (1u64 << 32) - u64::from(full),
+                ..a
+            },
+            full
+        )
+        .is_ok()
+    );
+}

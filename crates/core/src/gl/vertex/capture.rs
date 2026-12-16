@@ -543,7 +543,11 @@ fn triangle_runs_preserve_draw_boundaries_and_refuse_partial_conversions() {
     let (_ctx, error) = open([0, 1, 3]);
     let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
     let runs = |expected: usize, slots: &mut [usize]| {
-        current(|c| Ok(c.inputs.triangle_runs(expected, slots).map(|r| r.to_vec())))
+        current(|c| {
+            Ok(c.inputs
+                .triangle_runs(expected, slots, false)
+                .map(|r| r.to_vec()))
+        })
     };
     begin(0xff008800);
     assert_eq!(runs(0, &mut sizes), None);
@@ -635,6 +639,7 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
         Ok(true)
     });
     assert!(ready, "GL error {:#x}", error());
+    begin(0xff002233);
     let pos = [[1f32, 2., 3.], [4., 5., 6.], [7., 8., 9.]];
     let axes = [[1f32, 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let delta = std::array::from_fn::<_, 68, _>(|i| [i as f32, 0., 0., 1.]);
@@ -702,6 +707,13 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
         let packet = &c.inputs.pending[0];
         assert_eq!(packet.vertices.len(), 23_936);
         assert_eq!(packet.per_instance, 352);
+        let mut counts = [0; g31_linux::MAX_PACKED_DRAWS];
+        assert!(c.inputs.triangle_runs(23_936, &mut counts, false).is_none());
+        assert_eq!(
+            c.inputs.triangle_runs(23_936, &mut counts, true),
+            Some(&[23_936][..])
+        );
+        assert!(c.inputs.triangle_runs(23_935, &mut counts, true).is_none());
         let extra = packet.extra.as_ref().unwrap();
         for (i, item) in packet.vertices.iter().enumerate() {
             let [normals, offsets, colors] = extra[i];

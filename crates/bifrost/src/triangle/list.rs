@@ -1,20 +1,21 @@
 //! A bounded, non-indexed, single-instance JM triangle list.
 //!
-//! Only the linked XY/UV and XYZW + UV + RGBA layouts are eligible.
+//! Input layouts match the original per-triangle descriptor tables.
 //! The caller must also prove the linked shader uses neither IDs nor
 //! primitive expansion, and validate BO roles against the submission graph.
 use super::{
-    EXTENDED_INPUT, EXTENDED_VERTICES, FS, FS_PUSH, GEOMETRY_BYTES, INPUT, INPUT_BUFFER, OUTPUT,
-    POSITIONS, TILER_JOB, VARYING_BUFFERS, VARYING_DATA, VERTICES, VS, VS_PUSH, double, end, vec4,
-    word,
+    EXTENDED_INPUT, EXTENDED_VERTICES, FOUR_VERTICES, FS, FS_PUSH, GEOMETRY_BYTES, INPUT,
+    INPUT_BUFFER, OUTPUT, POSITIONS, TILER_JOB, VARYING_BUFFERS, VARYING_DATA, VERTICES, VS,
+    VS_PUSH, double, end, vec4, word,
 };
 use crate::{
     Error, JobHeader, JobType,
     raster::{Primitive, RasterState},
 };
 
-/// Application-side batching limit, not a hardware counter width.
-pub const MAX_TRIANGLES: usize = 64;
+/// Bound per-list storage to one ordinary batch. v7 invocation counts,
+/// primitive counts and 1D buffer lengths are all 32-bit fields.
+pub const MAX_TRIANGLES: usize = 1024;
 pub const MAX_VERTICES: usize = 3 * MAX_TRIANGLES;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,8 +31,19 @@ pub struct Vertex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     vertices: usize,
-    streams: usize,
+    inputs: Inputs,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Inputs {
+    Xy,
+    XyUv,
+    Xyz,
+    XyzUv,
+    PositionUvColor,
+    Four,
+}
+
 type Record = [u8; GEOMETRY_BYTES];
 
 fn get(b: &Record, at: usize) -> u32 {
@@ -42,25 +54,68 @@ fn ptr(b: &Record, at: usize) -> u64 {
 }
 
 impl Layout {
-    /// One smooth stream uses a packed XYUV input. Two streams use
-    /// three interleaved vec4s with UV expanded to (u,v,0,1).
+    /// One smooth stream uses packed XYUV. Two streams use three
+    /// interleaved vec4s with UV expanded to (u,v,0,1).
     pub fn new(vertices: usize, streams: usize) -> Result<Self, Error> {
+        let inputs = match streams {
+            1 => Inputs::XyUv,
+            2 => Inputs::PositionUvColor,
+            _ => return Err(Error::InvalidTarget),
+        };
+        Self::with_inputs(vertices, inputs)
+    }
+
+    /// A position with optional UV and one smooth output. XY shares a
+    /// descriptor with UV. XYZ uses a second descriptor when UV is present.
+    pub fn position(vertices: usize, components: u8, uv: bool) -> Result<Self, Error> {
+        let inputs = match (components, uv) {
+            (2, false) => Inputs::Xy,
+            (2, true) => Inputs::XyUv,
+            (3, false) => Inputs::Xyz,
+            (3, true) => Inputs::XyzUv,
+            _ => return Err(Error::InvalidTarget),
+        };
+        Self::with_inputs(vertices, inputs)
+    }
+
+    /// Four F32 vec4 slots, with XYZ1 in the first two, and one smooth
+    /// output. Bind only after `bind_four_inputs` has built the template.
+    pub fn four_attributes(vertices: usize) -> Result<Self, Error> {
+        Self::with_inputs(vertices, Inputs::Four)
+    }
+
+    fn with_inputs(vertices: usize, inputs: Inputs) -> Result<Self, Error> {
         if !(3..=MAX_VERTICES).contains(&vertices) || !vertices.is_multiple_of(3) {
             return Err(Error::InvalidExtent);
         }
-        if !matches!(streams, 1 | 2) {
-            return Err(Error::InvalidTarget);
-        }
-        Ok(Self { vertices, streams })
+        Ok(Self { vertices, inputs })
     }
+
     pub fn vertices(self) -> usize {
         self.vertices
     }
     pub fn streams(self) -> usize {
-        self.streams
+        if self.inputs == Inputs::PositionUvColor {
+            2
+        } else {
+            1
+        }
     }
     pub fn stride(self) -> usize {
-        if self.streams == 1 { 16 } else { 48 }
+        match self.inputs {
+            Inputs::Xy | Inputs::XyUv | Inputs::Xyz => 16,
+            Inputs::XyzUv => 32,
+            Inputs::PositionUvColor => 48,
+            Inputs::Four => 64,
+        }
+    }
+
+    fn input_offset(self) -> usize {
+        match self.inputs {
+            Inputs::Xy | Inputs::XyUv => VERTICES,
+            Inputs::Xyz | Inputs::XyzUv | Inputs::PositionUvColor => EXTENDED_VERTICES,
+            Inputs::Four => FOUR_VERTICES,
+        }
     }
     fn span(self) -> usize {
         (self.vertices * 16).next_multiple_of(64)
@@ -69,10 +124,20 @@ impl Layout {
         (self.vertices * self.stride()).next_multiple_of(64)
     }
     pub fn varying_offset(self, index: usize) -> Option<usize> {
-        (index < self.streams).then(|| self.position_offset() + (index + 1) * self.span())
+        (index < self.streams()).then(|| self.position_offset() + (index + 1) * self.span())
     }
     pub fn bytes(self) -> usize {
-        self.position_offset() + (self.streams + 1) * self.span()
+        self.position_offset() + (self.streams() + 1) * self.span()
+    }
+
+    fn triangle_offset(self, out: &[u8], index: usize) -> Result<usize, Error> {
+        if out.len() < self.bytes() {
+            return Err(Error::Truncated);
+        }
+        if index >= self.vertices / 3 {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(index * 3 * self.stride())
     }
 
     /// The slice begins at the arena, never at the containing BO's base.
@@ -83,35 +148,66 @@ impl Layout {
         index: usize,
         vertices: [Vertex; 3],
     ) -> Result<(), Error> {
-        if out.len() < self.bytes() {
-            return Err(Error::Truncated);
-        }
-        if index >= self.vertices / 3 {
-            return Err(Error::InvalidExtent);
-        }
-        if vertices.iter().any(|v| {
-            v.position
-                .iter()
-                .chain(&v.uv)
-                .chain(&v.color)
-                .any(|n| !n.is_finite())
-        }) {
+        let first = self.triangle_offset(out, index)?;
+        if self.inputs == Inputs::Four
+            || vertices.iter().any(|v| {
+                v.position
+                    .iter()
+                    .chain(&v.uv)
+                    .chain(&v.color)
+                    .any(|n| !n.is_finite())
+            })
+        {
             return Err(Error::InvalidTarget);
         }
         for (i, v) in vertices.into_iter().enumerate() {
-            let at = (3 * index + i) * self.stride();
+            let at = first + i * self.stride();
+            let [x, y, z, _] = v.position;
             let [u, t] = v.uv;
-            if self.streams == 1 {
-                vec4(out, at, [v.position[0], v.position[1], u, t]);
-            } else {
-                vec4(out, at, v.position);
-                vec4(out, at + 16, [u, t, 0., 1.]);
-                vec4(out, at + 32, v.color);
+            // Preserve the original single-triangle defaults for unused
+            // lanes, including the Z of a position-only XY input.
+            match self.inputs {
+                Inputs::Xy => vec4(out, at, [x, y, 0.5, 1.]),
+                Inputs::XyUv => vec4(out, at, [x, y, u, t]),
+                Inputs::Xyz | Inputs::XyzUv => {
+                    vec4(out, at, [x, y, z, 1.]);
+                    if self.inputs == Inputs::XyzUv {
+                        vec4(out, at + 16, [u, t, 0., 1.]);
+                    }
+                }
+                Inputs::PositionUvColor => {
+                    vec4(out, at, v.position);
+                    vec4(out, at + 16, [u, t, 0., 1.]);
+                    vec4(out, at + 32, v.color);
+                }
+                Inputs::Four => unreachable!(),
             }
         }
         Ok(())
     }
 
+    /// Each vertex contains position XYZ1, another XYZ1 and two vec4s.
+    /// The caller assembles indices and attribute divisors before packing.
+    pub fn write_four_triangle(
+        self,
+        out: &mut [u8],
+        index: usize,
+        vertices: [[[f32; 4]; 4]; 3],
+    ) -> Result<(), Error> {
+        let first = self.triangle_offset(out, index)?;
+        if self.inputs != Inputs::Four
+            || vertices.iter().any(|v| v[0][3] != 1. || v[1][3] != 1.)
+            || vertices.iter().flatten().flatten().any(|v| !v.is_finite())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        for (i, vertex) in vertices.into_iter().enumerate() {
+            for (slot, value) in vertex.into_iter().enumerate() {
+                vec4(out, first + i * 64 + slot * 16, value);
+            }
+        }
+        Ok(())
+    }
     fn bounds(self, geometry: u64, arena: u64, len: usize) -> Result<(), Error> {
         if len < self.bytes() {
             return Err(Error::Truncated);
@@ -133,6 +229,8 @@ impl Layout {
         let tiler = JobHeader::decode(&b[TILER_JOB..])?;
         if vs.kind != JobType::Vertex
             || tiler.kind != JobType::Tiler
+            || vs.barrier
+            || tiler.barrier
             || b[..16] != [0; 16]
             || b[TILER_JOB..TILER_JOB + 16] != [0; 16]
             || vs.next != gpu + TILER_JOB as u64
@@ -144,6 +242,10 @@ impl Layout {
             || get(b, 40) != 5 << 26
             || get(b, 64) != 3
             || ptr(b, 68) != 0
+            // None of the supported vertex shaders binds sampler tables.
+            || ptr(b, 96) != 0
+            || ptr(b, 104) != 0
+            || get(b, VS + 8) != 0
             || get(b, 232) & !(1 << 15) != 8 | (3 << 16) | (6 << 26)
             || ptr(b, 236) != 0
             || ptr(b, 248) != 0
@@ -192,10 +294,10 @@ impl Layout {
             return Err(Error::Overlap);
         }
         let attrs = self.stride() / 16;
-        let ext = self.streams == 2;
+        let ext = self.input_offset() != VERTICES;
         let table = if ext { EXTENDED_INPUT } else { INPUT };
-        if get(b, VS + 12) != ((self.streams as u32 + 1) << 16) | attrs as u32
-            || get(b, FS + 12) >> 16 != self.streams as u32
+        if get(b, VS + 12) != ((self.streams() as u32 + 1) << 16) | attrs as u32
+            || get(b, FS + 12) != (self.streams() as u32) << 16
             || ptr(b, 112) != gpu + VS_PUSH as u64
             || ptr(b, 120) != gpu + VS as u64
             || ptr(b, 376) != gpu + FS as u64
@@ -210,7 +312,7 @@ impl Layout {
         {
             return Err(Error::InvalidAddress);
         }
-        let input = if ext { EXTENDED_VERTICES } else { VERTICES };
+        let input = self.input_offset();
         if ptr(b, INPUT_BUFFER) != (gpu + input as u64) | 1
             || get(b, INPUT_BUFFER + 8) != self.stride() as u32
             || get(b, INPUT_BUFFER + 12) != (self.stride() * 3) as u32
@@ -224,7 +326,7 @@ impl Layout {
                 return Err(Error::InvalidStride);
             }
         }
-        for slot in 0..=self.streams {
+        for slot in 0..=self.streams() {
             let desc = VARYING_BUFFERS + slot * 16;
             let (at, format) = if slot == 0 {
                 (POSITIONS, 94)
@@ -239,7 +341,7 @@ impl Layout {
                 return Err(Error::InvalidStride);
             }
         }
-        let terminator = VARYING_BUFFERS + (self.streams + 1) * 16;
+        let terminator = VARYING_BUFFERS + (self.streams() + 1) * 16;
         if b[terminator..terminator + 16] != [0; 16] {
             return Err(Error::InvalidStride);
         }
@@ -255,14 +357,10 @@ impl Layout {
         for at in [32, 224, 244] {
             word(b, at, n - 1);
         }
-        let original = if self.streams == 1 {
-            VERTICES
-        } else {
-            EXTENDED_VERTICES
-        };
+        let original = self.input_offset();
         double(b, INPUT_BUFFER, arena.unwrap_or(gpu + original as u64) | 1);
         word(b, INPUT_BUFFER + 12, n * self.stride() as u32);
-        for slot in 0..=self.streams {
+        for slot in 0..=self.streams() {
             let ptr = if let Some(addr) = arena {
                 addr + (self.position_offset() + slot * self.span()) as u64
             } else if slot == 0 {
@@ -300,16 +398,22 @@ impl Layout {
         len: usize,
     ) -> Result<(), Error> {
         self.bounds(geometry, arena, len)?;
-        let ext = self.streams == 2;
+        let z = self.input_offset() != VERTICES;
+        let uv = matches!(
+            self.inputs,
+            Inputs::XyUv | Inputs::XyzUv | Inputs::PositionUvColor
+        );
+        let color = self.inputs == Inputs::PositionUvColor;
         state.validate_vertex_inputs()?;
         if state.primitive != Primitive::Triangles
             || state.primitive_id != 0
             || state.instance_id != 0
             || state.flat_integer.is_some()
             || state.texel_extent.is_some()
-            || state.position_z.is_some() != ext
-            || state.colors.is_some() != ext
-            || state.uv.is_none()
+            || state.position_z.is_some() != z
+            || !color && state.position_w.is_some()
+            || state.colors.is_some() != color
+            || state.uv.is_some() != uv
         {
             return Err(Error::InvalidTarget);
         }

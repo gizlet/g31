@@ -194,7 +194,15 @@ fn batch_graph(
         return Err(invalid("unexpected attachment image length"));
     }
     let pixel = |at, len| Address::new(b, at, len);
-    let arena = Address::new(d, 0, u64::from(HEAP_BYTES));
+    let heap_bytes = batch::packed::heap_bytes(records.iter().map(|r| {
+        r.packed.map_or((false, 1), |block| {
+            block.heap_load(r.program.is_some_and(|p| p.four_attributes().is_some()))
+        })
+    }))?;
+    if heap.size != u64::from(heap_bytes) || !heap.gpu_va.is_multiple_of(HEAP_BYTES.into()) {
+        return Err(invalid("unexpected heap capacity or alignment"));
+    }
+    let arena = Address::new(d, 0, u64::from(heap_bytes));
     let context = Address::new(a, 1088, 192);
     let cursor = Address::new(a, 1280, 32);
     let mut first = Chain::new(Address::new(a, 0, 192));
@@ -288,10 +296,14 @@ fn batch_graph(
     mode.validate_geometry(base).map_err(io::Error::other)?;
     let heap_top = heap
         .gpu_va
-        .checked_add(u64::from(HEAP_BYTES))
+        .checked_add(u64::from(heap_bytes))
         .ok_or(invalid("heap address overflow"))?;
-    if ptr(base, 1304) != heap_top {
-        return Err(invalid("tiler heap end mismatch"));
+    if ptr(base, 1280) != u64::from(heap_bytes) << 32
+        || ptr(base, 1288) != heap.gpu_va
+        || ptr(base, 1296) != heap.gpu_va
+        || ptr(base, 1304) != heap_top
+    {
+        return Err(invalid("tiler heap descriptor mismatch"));
     }
     for chain in [&mut first, &mut second] {
         chain.reference(context, cursor, ptr(base, 1112));

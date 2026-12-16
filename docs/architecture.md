@@ -68,7 +68,7 @@ one program, uniform snapshot, sampler and raster state. The
 input and each writable output in separate aligned ranges. Both hardware
 chains retain the backing buffer through retirement.
 
-The planner accepts 2 to 64 triangles per draw, at most 64 draws and
+By default the planner accepts 2 to 64 triangles per draw, at most 64 draws and
 2,048 triangles per pass. Above 1,024 triangles it also limits the sum
 of tile coverage bounds from each scissor to the equivalent of 1,024
 full-target triangles. This bounds the estimate, with actual tiler memory
@@ -83,9 +83,32 @@ triangle jobs. The CPU still assembles the original triangle data.
 The [four-input path](../crates/compiler/tests/four_attributes.rs)
 reads a position and three more float attributes from a 64-byte vertex.
 It can combine vertex and instance data, including when the linker
-reorders locations. Direct triangles use the ordinary streaming path.
+reorders locations. Direct triangles normally use the streaming path.
 The CPU expands indices and instances before submission. Large meshes
 can span multiple batches with color and depth snapshots.
+
+Set `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=mesh` before creating the GL
+context to try [larger lists](../crates/linux/src/triangle/batch/packed.rs).
+A cleared, single-sample pass with four-input geometry can also contain
+untextured XYZ draws with one varying and the ordinary textured layouts.
+The recorder preserves draw boundaries and instance order. An eligible
+program cannot observe primitive or instance IDs. Each list holds up to
+1,024 complete triangles, with at most 64 lists and 32,768 primitives per
+pass. Unsupported passes retain the existing path. A successful packed
+pass uses one geometry chain and one fragment chain without intermediate
+attachment snapshots.
+
+The [heap budget](../crates/linux/src/triangle/batch/packed/heap.rs)
+reserves 2 MiB of GPU address space per 1,024 primitives, rounded up,
+with a 64 MiB maximum. Both submission and graph validation compute the
+expected length from the lists. Physical residency, binning pressure
+and rendering speed require board measurements.
+
+Run `cargo test --locked --offline --release -p g31-linux --lib
+mesh_command_profile -- --ignored --nocapture` to compare host command
+construction and validation. It uses identical assembled input, the two
+job chain checks and alternating order. It excludes GL recording,
+device uploads, kernel submission, GPU execution and presentation.
 
 The [GLSL front end](../crates/compiler/src/glsl/graphics/loops.rs)
 accepts bounded ascending fragment loops with a total budget of 64

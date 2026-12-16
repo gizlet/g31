@@ -43,6 +43,7 @@ impl Device {
             && (d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
                 || d.buffer.handle() == dst.buffer.handle()
+                || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
                 || d.buffer.size() < u64::from(pass::footprint(dst.size, d.stride)?))
         {
@@ -65,6 +66,8 @@ impl Device {
 use crate::triangle::pass;
 use triangle::list::{Layout, Vertex};
 mod addresses;
+mod heap;
+pub(in crate::triangle) use heap::heap_bytes;
 #[cfg(test)]
 mod tests;
 
@@ -75,28 +78,77 @@ pub const MAX_PACKED_DRAWS: usize = 64;
 /// A tighter per-pass limit applies when the scissor does not restrict coverage.
 pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
 
-const _: () = assert!(MAX_PACKED_TRIANGLES == triangle::list::MAX_TRIANGLES);
-// XYZ/UV/RGBA plus position and two varyings at 16 bytes per lane.
-// Each draw has at most four spans rounded up to 64 bytes.
+/// Large passes retain their original draw boundaries. Each packet is
+/// lowered into bounded lists after checking the whole pass, including
+/// the last instance, before any GPU submission.
+pub const MAX_MESH_PASS_TRIANGLES: usize = 32 * input::MAX_BATCH_DRAWS;
+const LIST_LIMIT: usize = triangle::list::MAX_TRIANGLES;
+const _: () = assert!(MAX_PACKED_TRIANGLES <= LIST_LIMIT && LIST_LIMIT <= input::MAX_BATCH_DRAWS);
+
+// Even the four-input path uses at most 96 bytes per vertex, including
+// the writable position and varying. Each span has <= 48 bytes padding.
 const LIMIT: usize =
-    MAX_PACKED_PASS_TRIANGLES * 3 * 96 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
+    MAX_MESH_PASS_TRIANGLES * 3 * 96 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inputs {
+    Quad,
+    Color,
+    Four,
+    Position,
+}
+
+impl Inputs {
+    fn for_program(p: &Program) -> Option<Self> {
+        if p.four_attributes().is_some() {
+            return (p.interpolator_count() == 1
+                && !p.needs_sampled_image()
+                && p.position_components() == 3
+                && p.uv_attribute().is_none()
+                && p.color_attribute().is_none())
+            .then_some(Self::Four);
+        }
+        match (
+            p.position_components(),
+            p.uv_attribute().is_some(),
+            p.color_attribute().is_some(),
+            p.interpolator_count(),
+            p.needs_sampled_image(),
+        ) {
+            (2, true, false, 1, true) => Some(Self::Quad),
+            (3, true, true, 2, true) => Some(Self::Color),
+            (3, false, false, 1, false) => Some(Self::Position),
+            _ => None,
+        }
+    }
+
+    fn streams(self) -> usize {
+        if self == Self::Color { 2 } else { 1 }
+    }
+
+    fn layout(self, vertices: usize) -> io::Result<Layout> {
+        match self {
+            Self::Four => Layout::four_attributes(vertices),
+            Self::Position => Layout::position(vertices, 3, false),
+            Self::Quad | Self::Color => Layout::new(vertices, self.streams()),
+        }
+        .map_err(io::Error::other)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::triangle) struct Block {
     start: usize,
-    streams: usize,
-    vertices: usize,
+    inputs: Inputs,
+    pub(in crate::triangle) vertices: usize,
 }
 
 impl Block {
     fn layout(self) -> io::Result<Layout> {
-        if !(6..=MAX_PACKED_TRIANGLES * 3).contains(&self.vertices)
-            || !self.vertices.is_multiple_of(3)
-            || !matches!(self.streams, 1 | 2)
-        {
+        if !(6..=LIST_LIMIT * 3).contains(&self.vertices) || !self.vertices.is_multiple_of(3) {
             return Err(invalid("invalid packed draw dimensions"));
         }
-        Layout::new(self.vertices, self.streams).map_err(io::Error::other)
+        self.inputs.layout(self.vertices)
     }
     fn arena(self, base: u64) -> io::Result<u64> {
         base.checked_add(self.start as u64)
@@ -132,7 +184,7 @@ impl Block {
 }
 
 pub(super) struct Lists {
-    blocks: Vec<Block>,
+    pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
 }
 
@@ -151,7 +203,12 @@ impl Lists {
             next += block.layout()?.bytes();
             total += block.vertices / 3;
         }
-        if total > MAX_PACKED_PASS_TRIANGLES || next > LIMIT || self.data.len() != next - headers {
+        let limit = if self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
+            MAX_MESH_PASS_TRIANGLES
+        } else {
+            MAX_PACKED_PASS_TRIANGLES
+        };
+        if total > limit || next > LIMIT || self.data.len() != next - headers {
             return Err(invalid("truncated packed vertex data"));
         }
         Ok(())
@@ -186,15 +243,7 @@ fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
 }
 
 fn compatible(p: &Program) -> bool {
-    matches!(
-        (
-            p.position_components(),
-            p.color_attribute().is_some(),
-            p.interpolator_count()
-        ),
-        (2, false, 1) | (3, true, 2)
-    ) && p.uv_attribute().is_some()
-        && p.needs_sampled_image()
+    Inputs::for_program(p).is_some()
         && !p.buffer_sampler()
         && p.output_mask() == 1
         && !p.dual_source()
@@ -220,32 +269,42 @@ fn fixed(state: RasterState) -> RasterState {
         colors: None,
         position_z: None,
         primitive_id: 0,
+        instance_id: 0,
         ..state
     }
 }
-fn matches(first: &RasterDraw<'_>, item: &RasterDraw<'_>, index: usize) -> bool {
+fn matches(
+    first: &RasterDraw<'_>,
+    item: &RasterDraw<'_>,
+    index: usize,
+    per_instance: usize,
+) -> bool {
     std::ptr::eq(first.draw.program, item.draw.program)
         && std::ptr::eq(first.draw.uniforms, item.draw.uniforms)
-        && matches!((first.texture,item.texture),(Some(a),Some(b)) if std::ptr::eq(a,b))
+        && match (first.texture, item.texture) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
         && item.occlusion.is_none()
-        && item.state.primitive_id == index as u32
-        && item.state.instance_id == 0
+        && item.state.primitive_id == (index % per_instance) as u32
+        && item.state.instance_id == (index / per_instance) as u32
         && fixed(first.state) == fixed(item.state)
         && item.draw.triangle.clear == first.draw.triangle.clear
         && item.draw.triangle.color == first.draw.triangle.color
 }
 
-fn vertices(draw: &RasterDraw<'_>) -> io::Result<[Vertex; 3]> {
+fn vertices(draw: &RasterDraw<'_>) -> [Vertex; 3] {
     let s = draw.state;
-    let uv = s.uv.ok_or(invalid("missing packed UV array"))?;
-    Ok(std::array::from_fn(|i| {
+    let uv = s.uv.unwrap_or([[0.; 2]; 3]);
+    std::array::from_fn(|i| {
         let [x, y] = draw.draw.triangle.points[i];
         Vertex {
             position: [x, y, s.position_z.map_or(0., |z| z[i]), 1.],
             uv: uv[i],
             color: s.colors.map_or([1.; 4], |c| c[i]),
         }
-    }))
+    })
 }
 
 fn capture<'a>(
@@ -258,42 +317,57 @@ fn capture<'a>(
 ) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
     if sizes.is_empty()
         || sizes.len() > MAX_PACKED_DRAWS
-        || ops.len() > MAX_PACKED_PASS_TRIANGLES
+        || ops.len() > MAX_MESH_PASS_TRIANGLES
         || sizes
             .iter()
-            .any(|n| !(2..=MAX_PACKED_TRIANGLES).contains(n))
+            .any(|n| !(2..=MAX_MESH_PASS_TRIANGLES).contains(n))
         || sizes.iter().sum::<usize>() != ops.len()
     {
         return Ok(None);
     }
+    let mesh = ops
+        .iter()
+        .any(|op| matches!(op, RenderOp::Draw(r) if r.draw.program.four_attributes().is_some()));
+    let jobs = sizes.iter().map(|n| n.div_ceil(LIST_LIMIT)).sum::<usize>();
+    if jobs > MAX_PACKED_DRAWS
+        || !mesh
+            && (ops.len() > MAX_PACKED_PASS_TRIANGLES
+                || sizes.iter().any(|n| *n > MAX_PACKED_TRIANGLES))
+    {
+        return Ok(None);
+    }
     pass::footprint(size, stride)?;
-    // Only extend the ordinary pass's primitive budget for scissored
-    // batches within its full-frame 16x16 tile coverage allowance.
-    let mut remaining = tiles(size, None) * input::MAX_BATCH_DRAWS as u64;
+    // Large four-input passes reserve one heap page per original
+    // primitive budget. Ordinary lists keep the single page and may use
+    // the existing scissor allowance.
+    let pages = if mesh {
+        ops.len().div_ceil(input::MAX_BATCH_DRAWS)
+    } else {
+        1
+    };
+    let mut remaining = tiles(size, None) * (pages * input::MAX_BATCH_DRAWS) as u64;
     let mut budget = blends::CodeBudget::default();
     let mut reps = Vec::new();
     let mut blocks = Vec::new();
-    reps.try_reserve_exact(sizes.len())
-        .map_err(io::Error::other)?;
-    blocks
-        .try_reserve_exact(sizes.len())
-        .map_err(io::Error::other)?;
-    let job_bytes = GEOMETRY_BYTES * sizes.len();
+    reps.try_reserve_exact(jobs).map_err(io::Error::other)?;
+    blocks.try_reserve_exact(jobs).map_err(io::Error::other)?;
+    let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
     let whole = ops;
     for &n in sizes {
         let (group, next) = ops.split_at(n);
         ops = next;
-        let RenderOp::Draw(mut first) = group[0] else {
+        let RenderOp::Draw(first) = group[0] else {
             return Ok(None);
         };
         let p = first.draw.program;
         let state = first.state;
         let colors = blends::single(&state);
         if !compatible(p)
+            || first.texture.is_some() != p.needs_sampled_image()
             || first
                 .texture
-                .is_none_or(|s| s.attachment_load || s.info.texels().is_some())
+                .is_some_and(|s| s.attachment_load || s.info.texels().is_some())
             || state.primitive != crate::Primitive::Triangles
             || state.position_w.is_some()
             || state.flat_integer.is_some()
@@ -312,11 +386,30 @@ fn capture<'a>(
             .validate_raster(size, depth)
             .map_err(io::Error::other)?;
         blends::validate(p, &colors, 1)?;
+        let Some(inputs) = Inputs::for_program(p) else {
+            return Ok(None);
+        };
+        if !mesh && inputs == Inputs::Position {
+            return Ok(None);
+        }
+        // Core already resolved divisors in instance-major order. IDs and
+        // side effects are ineligible, but still check the entire sequence.
+        let per_instance = if inputs == Inputs::Four {
+            group
+                .iter()
+                .position(|op| matches!(op, RenderOp::Draw(d) if d.state.instance_id != 0))
+                .unwrap_or(n)
+        } else {
+            n
+        };
+        if per_instance == 0 || !n.is_multiple_of(per_instance) {
+            return Ok(None);
+        }
         for (index, op) in group.iter().enumerate() {
             let RenderOp::Draw(item) = op else {
                 return Ok(None);
             };
-            if !matches(&first, item, index) {
+            if !matches(&first, item, index, per_instance) {
                 return Ok(None);
             }
             let t = item.draw.triangle;
@@ -328,19 +421,41 @@ fn capture<'a>(
                 return Err(invalid("invalid packed vertex or draw bindings"));
             }
             vertex_bindings(p, &item.state)?;
+            item.validate_extra()?;
+            if item
+                .extra
+                .is_some_and(|attrs| attrs[0].iter().any(|normal| normal[3] != 1.))
+            {
+                return Ok(None);
+            }
         }
-        let block = Block {
-            start: end,
-            streams: p.interpolator_count(),
-            vertices: 3 * n,
-        };
-        end = end
-            .checked_add(block.layout()?.bytes())
-            .filter(|v| *v <= LIMIT)
-            .ok_or(invalid("invalid packed geometry size"))?;
-        blocks.push(block);
-        first.draw.triangle.clear = color;
-        reps.push(first);
+        // Balance a long draw so e.g. 1025 primitives do not leave a
+        // single trailing primitive. No block ever crosses an API draw.
+        let parts = n.div_ceil(LIST_LIMIT);
+        let mut offset = 0;
+        for k in 0..parts {
+            let count = n / parts + usize::from(k < n % parts);
+            let RenderOp::Draw(mut rep) = group[offset] else {
+                return Err(invalid("missing packed list head"));
+            };
+            let block = Block {
+                start: end,
+                inputs,
+                vertices: count * 3,
+            };
+            end = end
+                .checked_add(block.layout()?.bytes())
+                .filter(|v| *v <= LIMIT)
+                .ok_or(invalid("invalid packed geometry size"))?;
+            blocks.push(block);
+            // List headers launch one non-indexed draw. All source IDs were
+            // checked above and cannot be observed by either shader.
+            rep.state.primitive_id = 0;
+            rep.state.instance_id = 0;
+            rep.draw.triangle.clear = color;
+            reps.push(rep);
+            offset += count;
+        }
     }
     let mut data = Vec::new();
     data.try_reserve_exact(end - job_bytes)
@@ -355,9 +470,16 @@ fn capture<'a>(
             let Some(RenderOp::Draw(draw)) = triangles.next() else {
                 return Err(invalid("missing packed vertices"));
             };
-            layout
-                .write_triangle(dst, i, vertices(draw)?)
-                .map_err(io::Error::other)?;
+            let vertices = vertices(draw);
+            if let Some(extra) = draw.extra {
+                let rows = std::array::from_fn(|j| {
+                    [vertices[j].position, extra[0][j], extra[1][j], extra[2][j]]
+                });
+                layout.write_four_triangle(dst, i, rows)
+            } else {
+                layout.write_triangle(dst, i, vertices)
+            }
+            .map_err(io::Error::other)?;
         }
     }
     Ok(Some((reps, Lists { blocks, data })))
