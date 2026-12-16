@@ -190,6 +190,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/board.c", "egl-board.c"),
         ("crates/egl/tests/compute.c", "egl-compute.c"),
         ("crates/egl/tests/indirect.c", "egl-indirect.c"),
+        ("crates/egl/tests/copy.c", "egl-copy.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -353,6 +354,7 @@ pub fn gles_reference() -> Result<()> {
     for fixture in [
         "compute",
         "indirect",
+        "copy",
         "sampler",
         "blocks",
         "msaa",
@@ -410,7 +412,7 @@ pub fn gles_reference() -> Result<()> {
         if fixture == "compute" {
             command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
         }
-        if matches!(fixture, "feedback" | "indirect") {
+        if matches!(fixture, "feedback" | "indirect" | "copy") {
             for bits in ["128", "256"] {
                 command.env("LP_NATIVE_VECTOR_WIDTH", bits);
                 let outcome = command.output()?;
@@ -422,10 +424,11 @@ pub fn gles_reference() -> Result<()> {
                     "{fixture} reference returned {}",
                     outcome.status
                 );
-                if fixture == "feedback" {
-                    verify_feedback(&log, bits)?;
-                } else {
-                    verify_indirect(&log, bits)?;
+                match fixture {
+                    "feedback" => verify_feedback(&log, bits)?,
+                    "indirect" => verify_indirect(&log, bits)?,
+                    "copy" => verify_copy(&log, bits)?,
+                    _ => unreachable!(),
                 }
             }
         } else {
@@ -433,6 +436,72 @@ pub fn gles_reference() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn verify_copy(log: &str, bits: &str) -> Result<()> {
+    let mut lines = log.lines();
+    for (profile, label, full, rejected) in [("GL core", "GL", 8, 11), ("GLES", "GLES", 6, 13)] {
+        let provider = lines.next().context("missing texture copy renderer")?;
+        ensure!(
+            ["Mesa", "Mesa/X.org"].into_iter().any(|vendor| {
+                provider.starts_with(&format!(
+                    "CPU reference {profile} vendor={vendor} renderer=llvmpipe ("
+                ))
+            }) && provider.ends_with(&format!(", {bits} bits)")),
+            "unexpected texture copy renderer {provider}"
+        );
+        // GLES rejects the two linear-to-sRGB image definitions. The
+        // subimage updates to preallocated storage still succeed.
+        let expected = format!(
+            "copy texture {label} full={full} sub=12 rejected={rejected} checks=21 pixels=5376 mips=3 pbo=2 srgb=55/30/90/109"
+        );
+        ensure!(
+            lines.next() == Some(expected.as_str()),
+            "incomplete {profile} texture copy results"
+        );
+    }
+    ensure!(
+        lines.next() == Some("copy texture verified profiles=2") && lines.next().is_none(),
+        "missing or duplicate texture copy results"
+    );
+    Ok(())
+}
+
+#[test]
+fn texture_copy_requires_both_profiles_and_all_results_at_the_selected_width() {
+    let log = "CPU reference GL core vendor=Mesa/X.org renderer=llvmpipe (LLVM, 128 bits)
+copy texture GL full=8 sub=12 rejected=11 checks=21 pixels=5376 mips=3 pbo=2 srgb=55/30/90/109
+CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+copy texture GLES full=6 sub=12 rejected=13 checks=21 pixels=5376 mips=3 pbo=2 srgb=55/30/90/109
+copy texture verified profiles=2";
+    verify_copy(log, "128").unwrap();
+    verify_copy(&log.replace("128 bits", "256 bits"), "256").unwrap();
+    assert!(verify_copy(log, "256").is_err());
+    assert!(verify_copy(&format!("{log}\n{log}"), "128").is_err());
+    for key in [
+        "GL core",
+        "GLES",
+        "Mesa/X.org",
+        "vendor=Mesa ",
+        "llvmpipe",
+        "128 bits",
+        "full=8",
+        "full=6",
+        "sub=12",
+        "rejected=11",
+        "rejected=13",
+        "checks=21",
+        "pixels=5376",
+        "mips=3",
+        "pbo=2",
+        "srgb=55/30/90/109",
+        "profiles=2",
+    ] {
+        assert!(
+            verify_copy(&log.replacen(key, "", 1), "128").is_err(),
+            "{key}"
+        );
+    }
 }
 
 fn verify_indirect(log: &str, bits: &str) -> Result<()> {
