@@ -40,7 +40,11 @@ enum Kind {
     Storage,
     Scalar,
     Address,
-    Atomic { return_values: bool, unbound: bool },
+    Atomic {
+        return_values: bool,
+        unbound: bool,
+        vk_robust: Option<bool>,
+    },
     Word(bool),
 }
 
@@ -168,7 +172,13 @@ impl Plan {
     }
 
     pub fn sink_bytes(self) -> u64 {
-        if self.guarded { 64 * self.stride } else { 0 }
+        if let Some(atomic) = self.atomic_guard() {
+            atomic.sink_bytes()
+        } else if self.guarded {
+            64 * self.stride
+        } else {
+            0
+        }
     }
 
     pub fn guard(self, sink: u64) -> Result<Option<robust::Plan>, Error> {
@@ -178,6 +188,9 @@ impl Plan {
             } else {
                 Err(Error::InvalidScratch)
             };
+        }
+        if matches!(self.kind, Kind::Atomic { .. }) {
+            return Err(Error::InvalidJob);
         }
         let max = if self.kind == Kind::Scalar {
             self.grid

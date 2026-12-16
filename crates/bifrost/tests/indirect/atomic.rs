@@ -292,3 +292,60 @@ fn identical_pushes_do_not_erase_atomic_operation_identity() {
     assert_eq!(add.helper(), min.helper());
     assert_ne!(add.atomic_program(), min.atomic_program());
 }
+
+#[test]
+fn vulkan_keeps_its_one_axis_limit_and_never_clips_a_live_counter() {
+    for local in [1, 7, 64] {
+        for range in [1, 3, 4, 7, 8, 11, 19, 65535 * 4 * u64::from(local) + 4] {
+            for robust in [false, true] {
+                let save = !robust || range >= 8;
+                let op = program(Add, save);
+                let plan = Plan::atomic_vk(local, range, save, robust).unwrap();
+                assert_eq!(plan.is_atomic_unbound(), range < 4);
+                assert_eq!(plan.atomic_robust(), Some(robust));
+                let code = plan
+                    .atomic_guard()
+                    .map_or_else(|| op.code(), |g| g.code(op).unwrap());
+                let mut a = A;
+                if plan.sink_bytes() != 0 {
+                    a.sink = SINK;
+                }
+                let p = plan.prepare_atomic(a, op, &code).unwrap();
+                check(&p, [0, 1, 1], Ok(Completion::Zero));
+                check(&p, [65535, 0, 1], Ok(Completion::Zero));
+                for bad in [[0, 2, 1], [1, 2, 0], [1, 1, 2], [65536, 0, 0]] {
+                    check(&p, bad, Err(Error::InvalidExtent));
+                }
+                for groups in [1, 3, 65535] {
+                    let grid = Dispatch1D::new(groups, local).unwrap();
+                    if !robust && op.output_bytes(grid) > range {
+                        check(&p, [groups, 1, 1], Err(Error::InvalidExtent));
+                        continue;
+                    }
+                    let (h, c) = execute(&p, [groups, 1, 1]);
+                    assert_eq!(p.completed(&h, &c), Ok(Completion::Executed(grid)));
+                    let mut counter = 0x8000_0001u32;
+                    let count = groups * local;
+                    for x in [0, 1, 2, 3, 64, 65, count - 1]
+                        .into_iter()
+                        .filter(|x| *x < count)
+                    {
+                        let old = counter;
+                        let store = consumer::invoke(&c, &code, x, &mut counter);
+                        assert_eq!(counter, old.wrapping_add(op.step));
+                        let byte = u64::from(x + 1) * 4;
+                        let expected = if byte + 4 <= range {
+                            A.output + byte
+                        } else {
+                            SINK + byte - (range & !3)
+                        };
+                        assert_eq!(store, save.then_some((expected, old)));
+                    }
+                    let mut corrupt = c;
+                    corrupt[344] ^= 4;
+                    assert!(p.completed(&h, &corrupt).is_err());
+                }
+            }
+        }
+    }
+}

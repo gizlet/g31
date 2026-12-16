@@ -162,3 +162,57 @@ fn old_values_encode_a_permutation_even_when_the_shared_counter_wraps() {
     assert!(values.into_iter().eq(0..127 * 31));
     assert_eq!(shared, start.wrapping_add(127 * 31));
 }
+
+#[test]
+fn robust_counter_survives_all_groups_and_each_overflow_store_is_private() {
+    use g31_bifrost::atomic::Guarded;
+    let groups = 29;
+    let local = 7;
+    let grid = Dispatch1D::new(groups, local).unwrap();
+    for range in [0, 1, 4, 7, 4 + grid.output_bytes(), u64::MAX] {
+        assert!(Guarded::new(grid, range).is_err());
+    }
+    for op in OPS {
+        let p = operation(op, true);
+        for range in [8, 11, 27, 28, 32, 35, 4 * 64 + 5, grid.output_bytes() + 3] {
+            let g = Guarded::new(grid, range).unwrap();
+            let (bound, overflow) = (g.output_bytes(), g.sink_bytes());
+            assert_eq!(bound, range & !3);
+            assert_eq!(bound + overflow, p.output_bytes(grid));
+            // Either candidate address may wrap when it should be discarded.
+            for (base, sink) in [
+                (BASE, 0x1_0000_0000 - overflow),
+                (0x1_0000_0000 - bound, 0x0600_0000),
+            ] {
+                let code = g.code(p).unwrap();
+                let job = g.job(p, JOB, CODE, base, sink).unwrap();
+                assert_eq!(decode::dimensions(&job), (groups, local));
+                let mut v = 0x7fff_fffa;
+                for i in 0..groups * local {
+                    let x = (groups - 1 - i % groups) * local + i / groups;
+                    let at = 4 * u64::from(x + 1);
+                    let addr = if at < bound {
+                        base + at
+                    } else {
+                        sink + at - bound
+                    };
+                    let old = v;
+                    assert_eq!(decode::invoke(&job, &code, x, &mut v), Some((addr, old)));
+                    assert_eq!(v, expected(p, old));
+                }
+            }
+            for va in [
+                0,
+                JOB,
+                CODE,
+                BASE,
+                BASE + 4,
+                0x0600_0001,
+                0x1_0000_0004 - overflow,
+            ] {
+                assert!(g.job(p, JOB, CODE, BASE, va).is_err());
+            }
+            assert!(g.code(operation(op, false)).is_err());
+        }
+    }
+}

@@ -9,7 +9,7 @@ pub(super) fn dimensions(job: &[u8]) -> (u32, u32) {
     assert_eq!(job.len(), 576);
     assert_eq!(u32_at(job, 16) & 0xff, 9);
     assert_eq!(u32_at(job, 208), 2 << 12);
-    assert!(matches!(u32_at(job, 240) >> 15, 3 | 4));
+    assert!(matches!(u32_at(job, 240) >> 15, 3..=5));
     assert_eq!(u32_at(job, 240) & 0x7fff, 1 << 12);
     let packed = u32_at(job, 32);
     let fields = u32_at(job, 36);
@@ -59,7 +59,7 @@ fn split(op: u32, old: u32) -> [u32; 2] {
 }
 
 pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<(u64, u32)> {
-    assert_eq!(u32_at(job, 240) >> 15, 3);
+    assert!(matches!(u32_at(job, 240) >> 15, 3 | 5));
     let va = u64::from_le_bytes(job[320..328].try_into().unwrap());
     execute(job, code, x, Some((va, word)))
 }
@@ -88,7 +88,7 @@ fn execute(
     let base = u64::from_le_bytes(job[320..328].try_into().unwrap());
     assert_eq!(base % 4, 0);
     let pairs = u32_at(job, 240) >> 15;
-    let at = if pairs == 3 { 320 } else { 328 };
+    let at = if pairs == 4 { 328 } else { 320 };
     let address = u64::from_le_bytes(job[at..at + 8].try_into().unwrap());
     assert_eq!(address, image.as_ref().map_or(0, |s| s.0));
     let (body, tail) = code.strip_suffix(&[0; 112]).unwrap().as_chunks::<16>();
@@ -118,6 +118,7 @@ fn execute(
         let read = |s: u32| match s & 7 {
             0 => r[p0 as usize].expect("uninitialized first operand"),
             1 => r[p1 as usize].expect("uninitialized second operand"),
+            2 if mode == 3 => r[bits(22, 6) as usize].expect("uninitialized third operand"),
             3 => {
                 assert_ne!(fma, 0x701963);
                 0
@@ -152,7 +153,13 @@ fn execute(
             if msg == 6 {
                 assert!(last && base != 0);
                 assert_eq!((fma, add & !63), (0x701963, 0x62c40));
-                assert_eq!(va, base + u64::from(pairs == 3) * 4 + 4 * u64::from(x));
+                let expected = if pairs == 5 && x >= u32_at(job, 352) {
+                    let scratch = u64::from_le_bytes(job[344..352].try_into().unwrap());
+                    scratch + 4 * u64::from(x - u32_at(job, 352))
+                } else {
+                    base + u64::from(pairs != 4) * 4 + 4 * u64::from(x)
+                };
+                assert_eq!(va, expected);
                 stored = Some((va, r[stage].unwrap()));
                 continue;
             }
@@ -196,8 +203,19 @@ fn execute(
         assert_eq!(stage, 0);
         assert!((!last || (pairs == 4 && image.is_none() && base == 0)) && dst < 16);
         r[dst] = Some(if fma == 0x701963 {
-            assert_eq!((mode, add & !63), (13, 0xbc600));
-            read(add).wrapping_add(read(add >> 3))
+            assert_eq!(mode, 13);
+            match add & !63 {
+                0xbc600 => read(add).wrapping_add(read(add >> 3)),
+                0xbd600 => read(add).wrapping_sub(read(add >> 3)),
+                _ => panic!("unknown ADD slot {add:#x}"),
+            }
+        } else if fma & !4095 == 0x2e7000 {
+            assert_eq!((mode, add), (3, 0x3d964));
+            if read(fma) >= read(fma >> 3) {
+                read(fma >> 6)
+            } else {
+                read(fma >> 9)
+            }
         } else {
             assert_eq!((mode, add), (9, 0x3d964));
             match fma {
@@ -214,7 +232,7 @@ fn execute(
         });
     }
     assert!(pending.is_none() && next == 0);
-    if pairs == 3 {
+    if pairs != 4 {
         assert_eq!(access, Some(7));
     } else {
         assert_eq!(access.is_some(), image.is_some());

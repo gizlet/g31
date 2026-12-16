@@ -241,3 +241,102 @@ fn invalid_ranges_foreign_buffers_and_failed_sources_stop_before_allocation() {
         b.begin_image_write(None).unwrap().complete();
     }
 }
+
+#[test]
+fn guarded_atomic_job_references_the_counter_and_exact_private_suffix() {
+    let program = AtomicProgram {
+        return_values: true,
+        ..ADD
+    };
+    let grid = Dispatch1D::new(17, 7).unwrap();
+    let (job, shader, target, sink) = (bo(1), bo(2), bo(3), bo(4));
+    let guard = Guarded::new(grid, 35).unwrap();
+    let out = Output {
+        grid,
+        target,
+        offset: 20,
+        range: 35,
+    };
+    let code = guard.code(program).unwrap();
+    let image = guard
+        .job(
+            program,
+            job.gpu_va,
+            shader.gpu_va,
+            target.gpu_va + 20,
+            sink.gpu_va,
+        )
+        .unwrap();
+    let check = |image: &Job, sink| graph_sink(program, out, job, shader, image, &code, sink);
+    let (mut space, chain) = check(&image, Some(sink)).unwrap();
+    assert_eq!(space.check(&chain).unwrap().handles(), [1, 2, 3, 4]);
+    assert_eq!(graph::load(&image, 344), sink.gpu_va);
+    assert_eq!(graph::load(&image, 352), 7);
+    space.remove(sink.bo()).unwrap();
+    assert!(space.check(&chain).is_err());
+    for at in [320, 328, 340, 344, 348, 352, 356] {
+        let mut changed = image;
+        changed[at] ^= 4;
+        assert!(check(&changed, Some(sink)).is_err());
+        changed[0] = 1;
+        assert!(check_direct(&image, &changed).is_err());
+    }
+    assert!(check(&image, None).is_err());
+    for wrong in [
+        Mapping {
+            size: guard.sink_bytes() - 1,
+            ..sink
+        },
+        Mapping {
+            generation: 0,
+            ..sink
+        },
+        Mapping { file: 8, ..sink },
+        Mapping { bda: true, ..sink },
+        Mapping {
+            gpu_va: sink.gpu_va + 4,
+            ..sink
+        },
+        Mapping {
+            reservation: target.reservation,
+            ..sink
+        },
+        Mapping {
+            handle: job.handle,
+            ..sink
+        },
+    ] {
+        assert!(check(&image, Some(wrong)).is_err());
+    }
+}
+
+#[test]
+fn vk_short_binding_and_foreign_arguments_are_checked_before_substitution() {
+    let d = fixture();
+    let grid = Dispatch1D::new(3, 7).unwrap();
+    let dst = Buffer::retirement_fixture_at(&d, 1);
+    let args = Buffer::retirement_fixture_at(&d, 2);
+    let foreign = Buffer::retirement_fixture_at(&fixture(), 3);
+    let reject =
+        |r: io::Result<Fence>| assert!(matches!(r,Err(e) if e.kind()==io::ErrorKind::InvalidInput));
+    for (bo, offset, range) in [
+        (&dst, 0, 0),
+        (&dst, 4096, 1),
+        (&dst, 1, 3),
+        (&foreign, 0, 2),
+    ] {
+        reject(d.dispatch_atomic_vk(ADD, grid, bo, offset, range, true, &[]));
+        reject(d.dispatch_atomic_indirect_vk(ADD, 7, bo, offset, range, true, &args, 0, &[]));
+    }
+    for n in 1..=3 {
+        reject(d.dispatch_atomic_vk(ADD, grid, &dst, 0, n, false, &[]));
+        for robust in [false, true] {
+            for (scope, at) in [(&args, 1), (&args, 4088), (&foreign, 0)] {
+                reject(d.dispatch_atomic_indirect_vk(ADD, 7, &dst, 0, n, robust, scope, at, &[]));
+            }
+        }
+    }
+    for b in [&dst, &args] {
+        b.begin_image_write(None).unwrap().complete();
+    }
+}

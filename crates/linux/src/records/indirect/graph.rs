@@ -261,13 +261,23 @@ impl Private {
         }
         if let Some(sink) = self.sink {
             space.insert(sink).map_err(io::Error::other)?;
+            if let Consumer::Atomic(_) = kernel {
+                // validate_indirect checked both the threshold and the
+                // private pointer in the submitted descriptor.
+                chain.reference(
+                    address(self.consumer, 320, 256),
+                    address(sink, 0, refs.sink_bytes),
+                    load(consumer, 344),
+                );
+                return Ok((space, chain));
+            }
             let guard = plan
                 .guard(sink.gpu_va)
                 .map_err(io::Error::other)?
                 .ok_or(invalid("missing indirect guard"))?;
             let (first, boundary) = match kernel {
                 Consumer::Standard(k) => k.fields(guard),
-                Consumer::Atomic(_) => return Err(invalid("atomic operations cannot use a sink")),
+                Consumer::Atomic(_) => unreachable!(),
                 Consumer::Workgroup { .. } => (0, (bindings.range % 8 >= 4).then_some(4)),
             };
             if refs

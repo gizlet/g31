@@ -93,6 +93,13 @@ impl Bindings {
         Ok(Some((input, output)))
     }
 
+    fn needs_snapshot(self, grid: Dispatch1D, consumer: Consumer<'_>) -> io::Result<bool> {
+        // Atomic graphs require an independent command even for a
+        // disjoint subrange of the same writable allocation.
+        Ok(self.direct_addresses(grid)?.is_none()
+            || self.args == self.dest && matches!(consumer, Consumer::Atomic(_)))
+    }
+
     fn addresses(self, grid: Dispatch1D) -> io::Result<(u64, u64)> {
         self.direct_addresses(grid)?
             .ok_or_else(|| invalid("indirect arguments require a private snapshot"))
@@ -246,7 +253,11 @@ impl Dispatch {
         let sink = if plan.sink_bytes() > 0 {
             let scratch = device.allocate(plan.sink_bytes() as u32, MemoryKind::Data)?;
             static ZERO: [u8; 64 * 128] = [0; 64 * 128];
-            scratch.write(0, &ZERO[..plan.sink_bytes() as usize])?;
+            // The atomic sink receives only STORE messages. Its rows are
+            // unique even across groups and no lane reads the scratch.
+            if plan.atomic_guard().is_none() {
+                scratch.write(0, &ZERO[..plan.sink_bytes() as usize])?;
+            }
             Some(scratch)
         } else {
             None
@@ -258,7 +269,10 @@ impl Dispatch {
             .transpose()?;
         let code = match (kernel, local) {
             (Consumer::Standard(k), None) => k.binary(plan, sink_va)?,
-            (Consumer::Atomic(program), None) => Cow::Owned(program.code()),
+            (Consumer::Atomic(program), None) => Cow::Owned(match plan.atomic_guard() {
+                Some(guard) => guard.code(program).map_err(io::Error::other)?,
+                None => program.code(),
+            }),
             (Consumer::Workgroup { .. }, Some(config)) => Cow::Owned(config.code()?),
             _ => return Err(invalid("inconsistent indirect WLS configuration")),
         };
@@ -523,7 +537,7 @@ impl Device {
         args: &Buffer,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        let direct = bindings.direct_addresses(plan.grid())?.is_some();
+        let snapshot = bindings.needs_snapshot(plan.grid(), first)?;
         let alias = dest.shares_image(args);
         if alias != (bindings.args == bindings.dest) {
             return Err(invalid("ambiguous indirect storage alias"));
@@ -531,15 +545,15 @@ impl Device {
         if !deps.is_empty() {
             submit::dependencies(self.id(), deps)?;
         }
-        if direct && last.is_none() {
+        if !snapshot && last.is_none() {
             let job = Dispatch::prepare(self, bindings, plan, first)?;
             let usage = ImageUse::Transfer(dest, (!alias).then_some(args));
             return job.submit(self, dest, args, deps, usage, None);
         }
 
         // Both visibility phases must consume the same triplet. A single
-        // phase needs the same protection only when the output binding
-        // overlaps the command. Reserve every consumer before the copy.
+        // phase can also require a snapshot for an aliased command.
+        // Reserve every consumer before the copy.
         let (prefix, tail) = if let Some(next) = last {
             let [head, tail] = self.reserve_visibility()?;
             (Some((next, head)), tail)

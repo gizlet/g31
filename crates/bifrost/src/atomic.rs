@@ -5,6 +5,9 @@ use crate::{
     isa::{ADD_NOP, FMA_NOP, PREFETCH_PADDING, clause, full_ports},
 };
 
+mod guarded;
+pub use guarded::Guarded;
+
 const NEXT: u128 = 3 << 11 | 1 << 16;
 const STORE: u128 = 6;
 const ATOMIC: u128 = 7;
@@ -115,7 +118,12 @@ impl Program {
     }
 
     pub fn code(self) -> Vec<u8> {
-        let mut code = Vec::with_capacity(self.size());
+        self.encode(false)
+    }
+
+    fn encode(self, guarded: bool) -> Vec<u8> {
+        let bytes = self.size() + if guarded { guarded::EXTRA } else { 0 };
+        let mut code = Vec::with_capacity(bytes);
         // r0 is the shared word address u0.w0, never indexed. All live
         // addresses are verified to fit the low 32 bits by checked_record.
         let (r, _) = full_ports(0, &[], false).unwrap();
@@ -135,9 +143,12 @@ impl Program {
             let (r, s) = full_ports(1, &[1], true).unwrap();
             code.extend(clause(r | 0x82, FMA_NOP, 0xbc620 | s, NEXT));
         }
+        if guarded {
+            guarded::select(&mut code);
+        }
         self.append(&mut code, 0, 1);
         code.extend([0; PREFETCH_PADDING]);
-        debug_assert_eq!(code.len(), self.size());
+        debug_assert_eq!(code.len(), bytes);
         code
     }
 

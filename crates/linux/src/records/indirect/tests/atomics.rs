@@ -184,3 +184,77 @@ fn gles_empty_axes_do_not_widen_other_indirect_clients_or_allow_nonempty_y() {
         }
     }
 }
+
+#[test]
+fn vulkan_atomic_snapshot_and_guard_have_complete_disjoint_physical_closures() {
+    let program = AtomicProgram {
+        op: Add,
+        step: 17,
+        compare: 0,
+        return_values: true,
+    };
+    let kernel = Consumer::Atomic(program);
+    let plan = Plan::atomic_vk(7, 35, true, true).unwrap();
+    let guard = plan.atomic_guard().unwrap();
+    let code = guard.code(program).unwrap();
+    let mut maps = private(plan);
+    let sink = Mapping {
+        size: guard.sink_bytes(),
+        ..mapping(7)
+    };
+    maps.sink = Some(sink);
+    for arg_offset in [0, 20, 24] {
+        let b = Bindings {
+            args: public(35).dest,
+            arg_offset,
+            ..public(35)
+        };
+        assert!(b.needs_snapshot(plan.grid(), kernel).unwrap());
+        let b = b.with_snapshot(mapping(9)).unwrap();
+        assert!(!b.needs_snapshot(plan.grid(), kernel).unwrap());
+        let p = kernel
+            .arm(plan, maps.addresses(b, plan).unwrap(), &code, None)
+            .unwrap();
+        let (mut space, chain) = maps.graph(b, plan, kernel, &p).unwrap();
+        assert_eq!(
+            space.check(&chain).unwrap().handles(),
+            [2, 3, 4, 5, 6, 7, 9]
+        );
+        let jobs = run(&p, [65535, 1, 1]);
+        assert_eq!(
+            p.completed(&jobs[0], &jobs[1]),
+            Ok(Completion::Executed(Dispatch1D::new(65535, 7).unwrap()))
+        );
+        space.remove(sink.bo()).unwrap();
+        assert!(space.check(&chain).is_err());
+        for at in [320, 328, 344, 348, 352] {
+            let mut changed = jobs;
+            changed[1][at] ^= 4;
+            assert!(checked(&p, &changed).is_err());
+        }
+        for stale in [
+            None,
+            Some(Mapping {
+                size: sink.size - 1,
+                ..sink
+            }),
+            Some(Mapping {
+                generation: 0,
+                ..sink
+            }),
+            Some(Mapping {
+                reservation: b.dest.reservation,
+                ..sink
+            }),
+        ] {
+            assert!(
+                Private {
+                    sink: stale,
+                    ..maps
+                }
+                .graph(b, plan, kernel, &p)
+                .is_err()
+            );
+        }
+    }
+}

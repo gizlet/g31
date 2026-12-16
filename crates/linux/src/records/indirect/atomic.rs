@@ -1,7 +1,8 @@
-//! One private, seeded SSBO. Every invocation modifies the same first
+//! One initialized SSBO. Every invocation modifies the same first
 //! word. Only the optional old values have a per-invocation footprint.
 use super::*;
 use crate::{AtomicOperation, AtomicProgram};
+use g31_bifrost::atomic::Guarded;
 
 fn validate(program: AtomicProgram) -> io::Result<()> {
     if program.op != AtomicOperation::CompSwap && program.compare != 0 {
@@ -20,6 +21,7 @@ fn span(program: AtomicProgram, output: Output) -> io::Result<(u64, u64)> {
     Ok((base, bytes))
 }
 
+#[cfg(test)]
 fn graph(
     program: AtomicProgram,
     output: Output,
@@ -28,15 +30,52 @@ fn graph(
     image: &Job,
     code: &[u8],
 ) -> io::Result<(AddressSpace, Chain)> {
-    let (base, bytes) = span(program, output)?;
+    graph_sink(program, output, job, shader, image, code, None)
+}
+
+fn graph_sink(
+    program: AtomicProgram,
+    output: Output,
+    job: Mapping,
+    shader: Mapping,
+    image: &Job,
+    code: &[u8],
+    sink: Option<Mapping>,
+) -> io::Result<(AddressSpace, Chain)> {
+    let (bytes, expected, binary) = if let Some(sink) = sink {
+        let guard = Guarded::new(output.grid, output.range).map_err(io::Error::other)?;
+        if sink.bda
+            || sink.size < guard.sink_bytes()
+            || sink.generation == 0
+            || guard.output_bytes() != output.range & !3
+            || guard.output_bytes() + guard.sink_bytes() != program.output_bytes(output.grid)
+        {
+            return Err(invalid("invalid atomic scratch"));
+        }
+        (
+            guard.output_bytes(),
+            guard.job(
+                program,
+                job.gpu_va,
+                shader.gpu_va,
+                output.base()?,
+                sink.gpu_va,
+            ),
+            guard.code(program).map_err(io::Error::other)?,
+        )
+    } else {
+        let (base, bytes) = span(program, output)?;
+        (
+            bytes,
+            program.job(job.gpu_va, shader.gpu_va, output.grid, base),
+            program.code(),
+        )
+    };
     if job.size < COMPUTE_BYTES as u64
         || job.bda
         || shader.bda
-        || image
-            != &program
-                .job(job.gpu_va, shader.gpu_va, output.grid, base)
-                .map_err(io::Error::other)?
-        || code != program.code()
+        || image != &expected.map_err(io::Error::other)?
+        || code != binary
     {
         return Err(invalid("invalid atomic job or shader"));
     }
@@ -61,6 +100,20 @@ fn graph(
         Address::new(output.target.bo(), output.offset, bytes),
         graph::load(image, 320),
     );
+    if let Some(sink) = sink {
+        if roles
+            .iter()
+            .any(|bo| bo.handle == sink.handle || bo.reservation == sink.reservation)
+        {
+            return Err(invalid("aliased atomic scratch"));
+        }
+        space.insert(sink).map_err(io::Error::other)?;
+        chain.reference(
+            Address::new(job.bo(), 320, 256),
+            Address::new(sink.bo(), 0, program.output_bytes(output.grid) - bytes),
+            graph::load(image, 344),
+        );
+    }
     Ok((space, chain))
 }
 
@@ -82,37 +135,46 @@ pub(super) fn validate_indirect(
 ) -> io::Result<()> {
     validate(program)?;
     let (groups, local) = plan.grid().dimensions();
-    let expected = if plan.is_atomic_unbound() {
-        if b.range != 4 || b.offset != 0 {
-            return Err(invalid("invalid private atomic placeholder"));
-        }
+    if plan.is_atomic_unbound() && (b.range != 4 || b.offset != 0 || b.dest.bda) {
+        return Err(invalid("invalid private atomic placeholder"));
+    }
+    let expected = if let Some(robust) = plan.atomic_robust() {
+        let logical = if plan.is_atomic_unbound() { 1 } else { b.range };
+        Plan::atomic_vk(local, logical, program.return_values, robust)
+    } else if plan.is_atomic_unbound() {
         Plan::atomic_unbound(local, program.return_values)
     } else {
         Plan::atomic(local, b.range, program.return_values)
     }
     .map_err(io::Error::other)?;
-    // Derive the physical closure independently from the effective
-    // binding. A counter by itself never limits the number of groups.
     let per_group = 4 * u64::from(local);
-    let limit = if plan.is_atomic_unbound() {
+    let robust = plan.atomic_robust() == Some(true);
+    let limit = if robust {
+        65535
+    } else if plan.is_atomic_unbound() {
         0
     } else if program.return_values {
-        ((b.range - 4) / per_group).min(65535)
+        (b.range.saturating_sub(4) / per_group).min(65535)
     } else {
         65535
     };
-    let bytes = if program.return_values {
+    let total = if program.return_values {
         4 + per_group * limit
     } else {
         4
     };
+    let bytes = total.min(b.range & !3);
+    let scratch = total - bytes;
     let operands = u64::from(program.step) | (u64::from(program.compare) << 32);
     // A zero limit admits NULL only. Its descriptor has one placeholder group.
     if plan != expected
         || u64::from(groups) != limit.max(1)
         || graph::load(image, 328) != operands
         || refs.output_bytes != bytes
-        || refs.sink_bytes != 0
+        || refs.sink_bytes != scratch
+        || scratch != 0
+            && (graph::load(image, 344) != refs.addresses.sink
+                || graph::load(image, 352) != bytes / 4 - 1)
         || !refs.sink_refs.is_empty()
         || b.dest.handle == b.args.handle
         || b.dest.reservation == b.args.reservation
@@ -134,38 +196,45 @@ impl Device {
         range: u64,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        if self.is_lost() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-        if dest.file_id() != self.id() || !dest.address_data() {
-            return Err(invalid("invalid atomic output buffer"));
-        }
-        let output = Output {
-            grid,
-            target: dest.mapping(),
-            offset,
-            range,
+        self.dispatch_atomic_vk(program, grid, dest, offset, range, false, deps)
+    }
+
+    fn submit_atomic(
+        &self,
+        program: AtomicProgram,
+        output: Output,
+        dest: &Buffer,
+        guard: Option<Guarded>,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        let (base, code, sink) = if let Some(guard) = guard {
+            (
+                output.base()?,
+                guard.code(program).map_err(io::Error::other)?,
+                Some(self.allocate(guard.sink_bytes() as u32, MemoryKind::Data)?),
+            )
+        } else {
+            (span(program, output)?.0, program.code(), None)
         };
-        let (base, _) = span(program, output)?;
-        if !deps.is_empty() {
-            submit::dependencies(self.id(), deps)?;
-        }
-        let code = program.code();
         let shader = self.allocate(
             u32::try_from(code.len()).map_err(|_| invalid("oversized atomic shader"))?,
             MemoryKind::Code,
         )?;
         let job = self.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
-        let image = program
-            .job(job.gpu_va(), shader.gpu_va(), grid, base)
-            .map_err(io::Error::other)?;
-        let (space, chain) = graph(
+        let image = match (guard, sink.as_ref()) {
+            (Some(g), Some(s)) => g.job(program, job.gpu_va(), shader.gpu_va(), base, s.gpu_va()),
+            (None, None) => program.job(job.gpu_va(), shader.gpu_va(), output.grid, base),
+            _ => return Err(invalid("inconsistent atomic scratch")),
+        }
+        .map_err(io::Error::other)?;
+        let (space, chain) = graph_sink(
             program,
             output,
             job.mapping(),
             shader.mapping(),
             &image,
             &code,
+            sink.as_ref().map(Buffer::mapping),
         )?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
         job.write(0, &image)?;
@@ -176,9 +245,10 @@ impl Device {
             audit.read(0, &mut actual)?;
             check_direct(&image, &actual)
         });
+        let buffers = [&job, &shader, dest, sink.as_ref().unwrap_or(dest)];
         self.submit_checked(
             &checked,
-            &[&job, &shader, dest],
+            &buffers[..3 + usize::from(sink.is_some())],
             deps,
             Stage::VertexTiler,
             ImageUse::Transfer(dest, None),
@@ -235,3 +305,4 @@ impl Device {
 
 #[cfg(test)]
 mod tests;
+mod vulkan;
