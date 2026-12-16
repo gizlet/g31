@@ -39,11 +39,7 @@ impl Module<'_> {
         if width < 2 || parts.len() > width {
             return None;
         }
-        let mut value = Value {
-            idx: [0; 16],
-            len: 0,
-            columns: 1,
-        };
+        let mut value = Value::floats(0, 1);
         for &part in parts {
             let Def::Data {
                 value: src,
@@ -122,11 +118,7 @@ impl Module<'_> {
         {
             return None;
         }
-        let mut result = Value {
-            len: 4,
-            idx: [0; 16],
-            columns: 1,
-        };
+        let mut result = Value::floats(4, 1);
         for (i, slot) in result.idx[..4].iter_mut().enumerate() {
             *slot = self.push(Expr::Input(Type::F32, i as u8))?;
         }
@@ -188,11 +180,7 @@ impl Module<'_> {
                 if x.len < 2 || y.len < 2 || lanes.len() < 2 || lanes.len() != self.width(*ty)? {
                     return None;
                 }
-                let mut result = Value {
-                    idx: [0; 16],
-                    len: lanes.len(),
-                    columns: 1,
-                };
+                let mut result = Value::floats(lanes.len(), 1);
                 for (i, &lane) in lanes.iter().enumerate() {
                     let lane = lane as usize;
                     result.idx[i] = if lane < x.len {

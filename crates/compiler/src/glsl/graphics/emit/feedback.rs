@@ -140,6 +140,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         advanced: Default::default(),
         varying: None,
         sampler: None,
+        buffer_class: None,
         sampled_binding: None,
         uv: None,
         depth_restore: false,
@@ -197,11 +198,7 @@ fn capture(v: &Shader<'_>, name: &str) -> Result<(Source, u8, u8)> {
     if len == 0 || start + len > max {
         return Err(error(1, "invalid clip-distance capture"));
     }
-    let mut value = Value {
-        idx: [0; 16],
-        len,
-        columns: 1,
-    };
+    let mut value = Value::floats(len, 1);
     for i in 0..len {
         value.idx[i] = v.clip[start + i].ok_or(error(1, "unassigned clip distance"))?;
     }
@@ -303,11 +300,7 @@ pub(super) fn unbound(
             });
             let part = match source {
                 Source::Vector(v) => {
-                    let mut part = Value {
-                        idx: [0; 16],
-                        len: width as usize,
-                        columns: 1,
-                    };
+                    let mut part = Value::floats(width as usize, 1);
                     for lane in 0..part.len {
                         part.idx[lane] = v.idx[start as usize + lane];
                         live[part.idx[lane]] = true;

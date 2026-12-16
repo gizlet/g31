@@ -357,7 +357,7 @@ fn reject_mixed_resources_and_unimplemented_coordinate_types() {
         source.replace(",pick", ",pick,0"),
         source.replace("texelFetch", "texture"),
         source.replace("samplerBuffer", "sampler2D"),
-        source.replace("samplerBuffer", "isamplerBuffer"),
+        source.replace("samplerBuffer", "sampler2DArray"),
         source.replace("texelFetch(t,pick)", "texelFetch(t,pick)+texelFetch(t,1)"),
         source.replace("out vec4", "in vec2 uv;out vec4"),
     ] {
@@ -431,3 +431,6 @@ fn compatibility_identifiers_follow_the_declared_version() {
         }
     }
 }
+
+#[path = "texel_buffer/integers.rs"]
+mod integers;

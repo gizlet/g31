@@ -2,9 +2,11 @@
 //! RGBA32F records and matrices are column-major. Unsupported constructs
 //! produce source-line diagnostics before a job is assembled.
 pub mod blocks;
+mod buffer;
 mod emit;
 mod integer;
 mod size;
+use g31_bifrost::texel::Class;
 mod spirv;
 mod targets;
 pub use emit::{
@@ -61,6 +63,9 @@ impl Language {
 
 #[derive(Clone, Copy, Debug)]
 struct Value {
+    // A raw integer texel can be swizzled or named, but must reach a
+    // legal float conversion before any floating-point arithmetic.
+    class: Class,
     idx: [usize; 16],
     len: usize,
     // One column for scalars and vectors. A mat2 and a vec4 both have
@@ -69,8 +74,17 @@ struct Value {
 }
 
 impl Value {
+    fn floats(len: usize, columns: usize) -> Self {
+        Self {
+            class: Class::Float,
+            idx: [0; 16],
+            len,
+            columns,
+        }
+    }
     fn single(i: usize) -> Self {
         Self {
+            class: Class::Float,
             idx: [i; 16],
             len: 1,
             columns: 1,
@@ -136,6 +150,7 @@ pub struct Shader<'a> {
     sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
+    buffer_sampler: Option<Class>,
     fetch: Option<Fetch>,
     sampled_binding: Option<(u32, u32)>,
     uv: Option<Decl<'a>>,
@@ -230,7 +245,8 @@ struct Reader<'a> {
     profile: Profile,
     compat_fragment: bool,
     sampler: Option<&'a str>,
-    buffer_sampler: bool,
+    buffer_sampler: Option<Class>,
+    sampler_precisions: [bool; 3],
     sizes: size::Sizes<'a>,
     fetch: Option<Fetch>,
     sampled: bool,
@@ -457,11 +473,7 @@ impl<'a> Reader<'a> {
     }
 
     fn leaf(&mut self, d: Decl<'a>, first: usize) -> Result<Value> {
-        let mut v = Value {
-            idx: [0; 16],
-            len: d.width,
-            columns: if d.width == 16 { 4 } else { 1 },
-        };
+        let mut v = Value::floats(d.width, if d.width == 16 { 4 } else { 1 });
         for lane in 0..v.len {
             v.idx[lane] = self
                 .p
@@ -483,11 +495,16 @@ impl<'a> Reader<'a> {
         let width = if self.profile == Profile::Sampled && ty.text == "sampler2D" {
             0
         } else if self.profile == Profile::Sampled
-            && ty.text == "samplerBuffer"
+            && let Some(class) = buffer::sampler_type(ty.text)
             && matches!(self.language, Language::Desktop(140..) | Language::Es(320))
-            && (precision || !matches!(self.language, Language::Es(_)))
         {
-            self.buffer_sampler = true;
+            if !precision
+                && matches!(self.language, Language::Es(_))
+                && !self.sampler_precisions[class as usize]
+            {
+                return Err(error(line, "buffer sampler requires a precision qualifier"));
+            }
+            self.buffer_sampler = Some(class);
             0
         } else if !precision && !self.default_precision {
             return Err(error(line, "expected explicit floating-point precision"));
@@ -530,7 +547,7 @@ impl<'a> Reader<'a> {
     }
 
     fn buffer_fetch(&mut self, line: usize) -> Result<Value> {
-        if !self.buffer_sampler || self.sampled {
+        if self.buffer_sampler.is_none() || self.sampled {
             return Err(error(line, "expected one samplerBuffer fetch"));
         }
         self.p.expect("(")?;
@@ -562,7 +579,7 @@ impl<'a> Reader<'a> {
     }
 
     fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
-        if self.buffer_sampler {
+        if self.buffer_sampler.is_some() {
             return Err(error(line, "samplerBuffer requires texelFetch"));
         }
         if self.sampled || (self.language.modern() != modern && !(self.compat_fragment && !modern))
@@ -588,11 +605,8 @@ impl<'a> Reader<'a> {
 
     fn texel(&mut self, line: usize) -> Result<Value> {
         self.sampled = true;
-        let mut value = Value {
-            idx: [0; 16],
-            len: 4,
-            columns: 1,
-        };
+        let mut value = Value::floats(4, 1);
+        value.class = self.buffer_sampler.unwrap_or(Class::Float);
         for (i, node) in value.idx[..4].iter_mut().enumerate() {
             *node = self.p.push(Expr::Input(Type::F32, i as u8), line)?;
         }
@@ -657,7 +671,15 @@ impl<'a> Reader<'a> {
                 break;
             }
             self.p.take()?;
-            let rhs = self.expr(precedence + 1, depth + 1)?;
+            let mut rhs = self.expr(precedence + 1, depth + 1)?;
+            if lhs.class != Class::Float && rhs.class != Class::Float {
+                return Err(error(
+                    op.line,
+                    "integer vector arithmetic requires integer lowering",
+                ));
+            }
+            lhs = self.float_operand(lhs, op.line)?;
+            rhs = self.float_operand(rhs, op.line)?;
             if op.text == "*"
                 && (lhs.columns > 1 || rhs.columns > 1)
                 && lhs.len != 1
@@ -708,11 +730,10 @@ impl<'a> Reader<'a> {
                 "uniform block reads require floating-point values",
             ));
         }
-        let mut value = Value {
-            idx: [0; 16],
-            len: usize::from(selection.shape.rows) * usize::from(selection.shape.columns),
-            columns: usize::from(selection.shape.columns),
-        };
+        let mut value = Value::floats(
+            usize::from(selection.shape.rows) * usize::from(selection.shape.columns),
+            usize::from(selection.shape.columns),
+        );
         if let Some(slot) = index {
             let index = self.block_node(slot, line)?;
             let mut ids = selection.slots;
@@ -779,6 +800,9 @@ impl<'a> Reader<'a> {
             }
             "-" => {
                 let v = self.expr(3, depth + 1)?;
+                if v.class != Class::Float {
+                    return Err(error(t.line, "integer negation unsupported"));
+                }
                 let mut result = v;
                 let minus_one = self
                     .p
@@ -802,7 +826,8 @@ impl<'a> Reader<'a> {
                 self.p.expect(",")?;
                 let z = self.expr(0, depth + 1)?;
                 self.p.expect(")")?;
-                if x.columns != 1
+                if [x, y, z].iter().any(|v| v.class != Class::Float)
+                    || x.columns != 1
                     || y.columns != 1
                     || z.columns != 1
                     || x.len != y.len
@@ -850,11 +875,7 @@ impl<'a> Reader<'a> {
         if inner != rhs.len / columns {
             return Err(error(line, "incompatible matrix dimensions"));
         }
-        let mut result = Value {
-            idx: [0; 16],
-            len: rows * columns,
-            columns: if rows == 1 { 1 } else { columns },
-        };
+        let mut result = Value::floats(rows * columns, if rows == 1 { 1 } else { columns });
         for col in 0..columns {
             for row in 0..rows {
                 let mut sum = None;
@@ -915,11 +936,7 @@ impl<'a> Reader<'a> {
                 self.p.push(Expr::Input(Type::F32, PRIMITIVE_INPUT), line)?,
             ));
         }
-        let mut v = Value {
-            idx: [0; 16],
-            len: 0,
-            columns: 1,
-        };
+        let mut v = Value::floats(0, 1);
         loop {
             if v.len == n {
                 return Err(error(line, "extra constructor argument"));
@@ -982,6 +999,19 @@ impl<'a> Reader<'a> {
                 if matches!(self.language, Language::Desktop(110 | 120)) {
                     return Err(error(self.p.current().line, "precision not supported"));
                 }
+                if let [_, precision, ty, end, ..] = ahead
+                    && let Some(class) = buffer::sampler_type(ty.text)
+                {
+                    if !matches!(self.language, Language::Desktop(140..) | Language::Es(320))
+                        || !matches!(precision.text, "lowp" | "mediump" | "highp")
+                        || end.text != ";"
+                    {
+                        return Err(error(ty.line, "invalid default sampler precision"));
+                    }
+                    self.sampler_precisions[class as usize] = true;
+                    self.p.at += 4;
+                    continue;
+                }
                 self.default_precision |= ahead.get(2).is_some_and(|t| t.text == "float");
             }
             if self.blocks.declaration(&mut self.p)? {
@@ -1029,7 +1059,7 @@ impl<'a> Reader<'a> {
         let mut forwarded = [false; 2];
         while !self.p.eat("}") {
             let t = self.p.current();
-            if self.size_local()? {
+            if self.texel_local()? || self.size_local()? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1082,7 +1112,7 @@ impl<'a> Reader<'a> {
                 if d.width == 0 || value.len != d.width || value.columns > 1 && d.width != 16 {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
-                self.define(d, value)?;
+                self.define(d, self.float_operand(value, t.line)?)?;
             } else if self.stage == Stage::Fragment {
                 let target = self.p.take()?;
                 let builtin = match target.text {
@@ -1099,6 +1129,7 @@ impl<'a> Reader<'a> {
                 };
                 self.p.expect("=")?;
                 let value = self.expr(0, 0)?;
+                let value = self.float_operand(value, target.line)?;
                 if let Some((kind, index)) = builtin {
                     self.outputs
                         .assign_builtin(kind, index, value, target.line)?;
@@ -1153,11 +1184,7 @@ impl<'a> Reader<'a> {
                     && (varying.is_some()
                         || point_size.is_some()
                         || clip.iter().any(Option::is_some)))
-                .then_some(Value {
-                    idx: [0; 16],
-                    len: 0,
-                    columns: 1,
-                })
+                .then_some(Value::floats(0, 1))
             })
             .ok_or(error(tail.line, "missing shader output"))?;
         if self.stage == Stage::Vertex {
@@ -1189,6 +1216,7 @@ impl<'a> Reader<'a> {
             sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
+            buffer_sampler: self.buffer_sampler,
             fetch: self.fetch,
             sampled_binding: None,
             uv: self.uv,
@@ -1207,7 +1235,9 @@ impl<'a> Reader<'a> {
         };
         shader.check_integer(tail.line)?;
         if self.profile == Profile::Sampled {
-            if self.buffer_sampler && (self.input.is_some() || self.color_varying.is_some()) {
+            if self.buffer_sampler.is_some()
+                && (self.input.is_some() || self.color_varying.is_some())
+            {
                 return Err(error(tail.line, "buffer texture with varyings unsupported"));
             }
             let live = emit::live_inputs(&shader, None);
@@ -1304,7 +1334,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
                 .take_while(|t| t.text != "void")
                 .any(|t| {
                     t.text == "sampler2D"
-                        || (language == Language::Desktop(140) && t.text == "samplerBuffer")
+                        || (language == Language::Desktop(140)
+                            && buffer::sampler_type(t.text).is_some())
                 }) {
                 Profile::Sampled
             } else {
@@ -1351,7 +1382,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         profile,
         compat_fragment,
         sampler: None,
-        buffer_sampler: false,
+        buffer_sampler: None,
+        sampler_precisions: [false; 3],
         sizes: Default::default(),
         fetch: None,
         sampled: false,

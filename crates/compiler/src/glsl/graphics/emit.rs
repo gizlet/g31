@@ -84,6 +84,7 @@ pub struct Program {
     advanced: super::targets::BlendSupport,
     varying: Option<String>,
     sampler: Option<String>,
+    buffer_class: Option<g31_bifrost::texel::Class>,
     sampled_binding: Option<(u32, u32)>,
     uv: Option<String>,
     depth_restore: bool,
@@ -316,6 +317,17 @@ impl Program {
             None,
         )
     }
+    pub fn buffer_sampler_class(&self) -> Option<g31_bifrost::texel::Class> {
+        self.buffer_class
+    }
+    pub fn buffer_sampler_type(&self) -> Option<u32> {
+        use g31_bifrost::texel::Class;
+        self.buffer_class.map(|class| match class {
+            Class::Float => 0x8dc2, // GL_SAMPLER_BUFFER
+            Class::Sint => 0x8dd0,  // GL_INT_SAMPLER_BUFFER
+            Class::Uint => 0x8dd8,  // GL_UNSIGNED_INT_SAMPLER_BUFFER
+        })
+    }
     pub fn buffer_sampler(&self) -> bool {
         self.fragment_push
             .iter()
@@ -384,7 +396,7 @@ impl Program {
         id: u32,
         view: &g31_bifrost::texel::Prepared,
     ) -> Result<Vec<u32>> {
-        if self.texel_count_slot().is_none() {
+        if self.texel_count_slot().is_none() || self.buffer_class != Some(view.class()) {
             return Err(error(1, "missing buffer sampler"));
         }
         self.resolve_push(
@@ -413,6 +425,7 @@ impl Program {
         instance: u32,
     ) -> Result<Vec<u32>> {
         if self.texel_count_slot().is_none()
+            || self.buffer_class != Some(view.class())
             || self.flat_integer.is_none()
             || instance > i32::MAX as u32
         {
@@ -788,9 +801,25 @@ impl Emitter<'_> {
             for lane in 0..4 {
                 self.emit(Op::TexelMask { lane, limit })?;
             }
-            if !direct {
-                for i in 0..4 {
-                    self.emit(Op::Move { dst: 8 + i, src: i })?;
+            // Direct exports stay in the BLEND staging vector. Other
+            // expressions read converted lanes from the input registers.
+            let class = self
+                .shader
+                .buffer_sampler
+                .ok_or(error(1, "missing buffer sampler type"))?;
+            for lane in 0..4 {
+                if inputs & (1 << lane) == 0 {
+                    continue;
+                }
+                let dst = if direct { lane } else { 8 + lane };
+                if class != g31_bifrost::texel::Class::Float {
+                    self.emit(Op::IntegerToFloat {
+                        dst,
+                        src: lane,
+                        signed: class == g31_bifrost::texel::Class::Sint,
+                    })?;
+                } else if !direct {
+                    self.emit(Op::Move { dst, src: lane })?;
                 }
             }
         } else if inputs & 15 != 0 {
@@ -892,11 +921,7 @@ impl Emitter<'_> {
                 // Densely pack only enabled distances. A full precision
                 // varying stores four distances in ascending plane order.
                 let mut slot = 1 + u8::from(write_varying) + u8::from(self.shader.color.is_some());
-                let mut group = Value {
-                    idx: [0; 16],
-                    len: 0,
-                    columns: 1,
-                };
+                let mut group = Value::floats(0, 1);
                 for plane in 0..8 {
                     if clip & (1 << plane) == 0 {
                         continue;
@@ -1540,6 +1565,7 @@ fn link_bound(
         broadcast,
         advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,
+        buffer_class: fragment.buffer_sampler,
         sampled_binding: fragment.sampled_binding,
         varying,
     })

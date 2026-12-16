@@ -15,7 +15,7 @@ impl Reader<'_> {
         let line = self.p.current().line;
         self.p.expect("textureSize")?;
         self.p.expect("(")?;
-        if !self.buffer_sampler || self.sampler != Some(self.p.name()?) {
+        if self.buffer_sampler.is_none() || self.sampler != Some(self.p.name()?) {
             return Err(error(
                 line,
                 "textureSize requires the declared samplerBuffer",
@@ -26,7 +26,7 @@ impl Reader<'_> {
     }
 
     pub(super) fn size_local(&mut self) -> Result<bool> {
-        if !self.buffer_sampler {
+        if self.buffer_sampler.is_none() {
             return Ok(false);
         }
         let root = self.p.current();
@@ -61,7 +61,7 @@ impl Reader<'_> {
 
     pub(super) fn size_cast(&mut self, line: usize) -> Result<Option<Value>> {
         let root = self.p.current().text;
-        if !self.buffer_sampler {
+        if self.buffer_sampler.is_none() {
             return Ok(None);
         }
         if root == "textureSize" && self.p.tokens[self.p.at + 1].text == "(" {

@@ -314,11 +314,7 @@ impl<'a> Module<'a> {
             (INPUT, Ty::Float(n), Some(Decoration::LocationZero))
                 if self.input.is_none() && (n == 2 || self.stage == Stage::Fragment && n >= 2) =>
             {
-                let mut value = Value {
-                    idx: [0; 16],
-                    len: n,
-                    columns: 1,
-                };
+                let mut value = Value::floats(n, 1);
                 for (i, node) in value.idx[..n].iter_mut().enumerate() {
                     *node = self.push(Expr::Input(Type::F32, i as u8))?;
                 }
@@ -585,6 +581,7 @@ impl<'a> Module<'a> {
             main,
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),
+            buffer_sampler: None,
             fetch: None,
             sampled_binding: self.sampled_binding,
             uv: None,

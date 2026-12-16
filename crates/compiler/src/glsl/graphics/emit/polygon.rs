@@ -217,6 +217,7 @@ impl Recipe {
         out.broadcast = p.broadcast;
         out.advanced = p.advanced;
         out.sampler = p.sampler.as_deref().map(owned).transpose()?;
+        out.buffer_class = p.buffer_class;
         out.sampled_binding = p.sampled_binding;
         out.fragment_push
             .try_reserve_exact(p.fragment_push.len())
@@ -322,6 +323,7 @@ fn metadata(p: &Program) -> Result<Program> {
         advanced: Default::default(),
         varying: None,
         sampler: None,
+        buffer_class: None,
         sampled_binding: None,
         uv: None,
         depth_restore: false,

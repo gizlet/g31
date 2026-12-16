@@ -400,6 +400,12 @@ pub enum GraphicsOp {
     /// address in r4..6 feed the next LD_CVT directly.
     TexelAddress,
     TexelLoad,
+    /// Convert an integer texel lane numerically after the bounds mask.
+    IntegerToFloat {
+        dst: u8,
+        src: u8,
+        signed: bool,
+    },
     /// Mask out a texel redirected by TexelIndex. Preserve in-range bits.
     TexelMask {
         lane: u8,
@@ -487,6 +493,7 @@ impl GraphicsOp {
             Some(
                 Push { .. }
                     | SignedPush { .. }
+                    | IntegerToFloat { .. }
                     | SelectWord { .. }
                     | Move { .. }
                     | Arithmetic { .. }
@@ -637,6 +644,12 @@ impl GraphicsOp {
                 let candidate = 4 + u32::from(word & 1);
                 let fma = 0x2e3000 | (s & 7) | 3 << 3 | candidate << 6 | fallback << 9;
                 clause(regs | u128::from(0x80 + word / 2), fma, ADD_NOP, header)
+            }
+            IntegerToFloat { dst, src, signed } => {
+                let (regs, port) = ports(dst, &[src], true)?;
+                // v7 ADD.S32_TO_F32 and ADD.U32_TO_F32 read a register.
+                let op = if signed { 0x3cbc0 } else { 0x3cbc8 };
+                clause(regs, FMA_NOP, op | port, header)
             }
             SignedPush { dst, word } => {
                 if word >= 64 {

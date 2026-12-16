@@ -21,21 +21,33 @@ fn convert(attribute: u32, format: u32, pixel: &[u8]) -> [u32; 4] {
     let channels = ((format >> 3) & 3) as usize + 1;
     let family = format & !0x18;
     assert_eq!((attribute >> 10) & 4095, if channels < 4 { 16 } else { 0 });
-    assert!(channels != 3 || family == 167);
+    // Buffer RGB is only legal for 32-bit components in the ES profile.
+    assert!(channels != 3 || matches!(family, 133 | 167 | 197));
     let bytes = match family {
-        163 => 1,
-        164 | 199 => 2,
-        167 => 4,
+        131 | 163 | 195 => 1,
+        132 | 164 | 196 | 199 => 2,
+        133 | 167 | 197 => 4,
         _ => panic!("unsupported v7 texel format"),
     };
     assert_eq!(pixel.len(), channels * bytes);
-    let mut out = [0, 0, 0, 1f32.to_bits()];
+    // LD_CVT writes 32-bit words according to the descriptor's native
+    // register class. The shader's explicit casts happen afterwards.
+    let alpha = if matches!(family,131..=133|195..=197) {
+        1
+    } else {
+        1f32.to_bits()
+    };
+    let mut out = [0, 0, 0, alpha];
     for (channel, src) in out.iter_mut().zip(pixel.chunks_exact(bytes)) {
         *channel = match family {
+            131 => u32::from(src[0]),
+            132 => u32::from(u16::from_le_bytes(src.try_into().unwrap())),
+            195 => i32::from(src[0] as i8) as u32,
+            196 => i32::from(i16::from_le_bytes(src.try_into().unwrap())) as u32,
             163 => (f32::from(src[0]) / 255.).to_bits(),
             164 => (f32::from(u16::from_le_bytes(src.try_into().unwrap())) / 65535.).to_bits(),
             199 => half(u16::from_le_bytes(src.try_into().unwrap())),
-            167 => word(src, 0),
+            133 | 167 | 197 => word(src, 0),
             _ => unreachable!(),
         };
     }
@@ -111,6 +123,16 @@ impl Memory<'_> {
             };
             let dst = ((a >> 16) & 63) as usize;
             match add {
+                0x3cbc0 | 0x3cbc8 => {
+                    assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
+                    assert_eq!((a >> 8) & 255, 0);
+                    let value = read(add);
+                    r[dst] = if add == 0x3cbc0 {
+                        (value as i32 as f32).to_bits()
+                    } else {
+                        (value as f32).to_bits()
+                    };
+                }
                 0x3cbc4 | 0x3cbc5 => {
                     assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
                     r[dst] = (read(add) as i32 as f32).to_bits();
