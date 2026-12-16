@@ -195,6 +195,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/gl-probe.h", "gl-probe.h"),
         ("crates/egl/tests/uniforms.c", "egl-uniforms.c"),
         ("crates/egl/tests/texels.c", "egl-texels.c"),
+        ("crates/egl/tests/flat.c", "egl-flat.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
@@ -367,12 +368,19 @@ pub fn gles_reference() -> Result<()> {
         "texture selector",
         texels::recorded,
     )?;
+    record_fixture(
+        &inputs.join("egl-flat.c"),
+        &dir.join("flat-record"),
+        "flat selector",
+        texels::flat_recorded,
+    )?;
     for fixture in [
         "compute",
         "indirect",
         "copy",
         "uniforms",
         "texels",
+        "flat",
         "sampler",
         "blocks",
         "msaa",
@@ -407,7 +415,7 @@ pub fn gles_reference() -> Result<()> {
         }
         run(cc.arg("-o").arg(&app))?;
         run_gles_reference(fixture, &app, &inputs, false)?;
-        if matches!(fixture, "uniforms" | "texels") {
+        if matches!(fixture, "uniforms" | "texels" | "flat") {
             // Mesa's 3.1 compatibility override is process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
         }
@@ -526,7 +534,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
         .env("EGL_PLATFORM", "surfaceless")
         .env(
             "LP_NUM_THREADS",
-            if matches!(fixture, "uniforms" | "texels") {
+            if matches!(fixture, "uniforms" | "texels" | "flat") {
                 "1"
             } else {
                 "2"
@@ -543,7 +551,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
     }
     if matches!(
         fixture,
-        "feedback" | "indirect" | "copy" | "uniforms" | "texels"
+        "feedback" | "indirect" | "copy" | "uniforms" | "texels" | "flat"
     ) {
         for bits in ["128", "256"] {
             command.env("LP_NATIVE_VECTOR_WIDTH", bits);
@@ -562,6 +570,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, compat: bool) ->
                 "copy" => verify_copy(&log, bits)?,
                 "uniforms" => verify_uniforms(&log, bits, compat)?,
                 "texels" => texels::reference(&log, bits, compat)?,
+                "flat" => texels::flat_reference(&log, bits, compat)?,
                 _ => unreachable!(),
             }
         }

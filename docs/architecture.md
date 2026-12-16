@@ -215,11 +215,58 @@ two instances per call, replaces storage, reuses a deleted buffer name
 and changes the selector. CI runs the packaged recorder in both UBO
 modes and checks pixels separately at two llvmpipe vector widths.
 The [batch test](../crates/linux/src/triangle/batch/tests/texels.rs)
-decodes the chained fragment jobs. These tests use identical geometry
-in both instances. Per-instance shader inputs, integer samplers,
-`textureSize`, vertex fetches from buffer textures, arbitrary index
-expressions and combinations with other samplers or varyings still need
-separate implementation and testing.
+decodes the chained fragment jobs. A separate [indexed application](../crates/egl/tests/flat.c)
+uses different positions per instance.
+
+The fragment shader can also cast `textureSize(src)` to float, either
+directly or through an integer local. The size and the fetch share a
+single count. If the shader only queries size, the recorder validates the bound
+view and captures the number of complete texels. It skips producer
+waits, copying, GPU upload and the attribute descriptor. A job with
+an extent must have no physical texture references. To compare CPU
+capture and residency with the full path, set
+`G31_GL_TEXEL_EXTENT=full` before linking. The program and its variants
+then retain the full view even though the instructions still issue
+no texel load. Integer
+samplers, vertex texture fetches, arbitrary index expressions and
+combinations with other samplers still require separate work.
+
+## Indexed instances and flat integer inputs
+
+Direct GL draws can use `float(gl_InstanceID)` in a vertex expression.
+[Primitive assembly](../crates/core/src/gl/vertex/polygon.rs) derives
+the instance ordinal and primitive number from the original draw.
+An index restart discards the unfinished primitive. Job slicing leaves
+the ordinal intact, and a new draw starts again at zero. Each vertex
+job that needs the ordinal receives it as an integer. The shader converts
+it to a float with S32_TO_F32. Vulkan draw parameters use their own
+slots.
+
+For a buffer texture lookup, a direct triangle draw can pass one signed
+integer attribute through a flat varying. The attribute has its own
+logical location. [The VAO reader](../crates/core/src/gl/vertex/vao/integer.rs)
+uses the original bytes, sign extends narrow signed values and keeps
+all 32 bits of an int. A float conversion could select a different texel
+for values outside the exact integer range of a float. Position and
+integer data interleaved in a single buffer use one pinned read.
+
+Each raster job covers one assembled primitive. When the only consumer
+of the flat varying is the texel index, the linker can forward the
+provoking vertex's attribute word directly to the fragment push bank.
+This path also accepts an instance offset with a nonnegative signed
+decimal stride. [The compiler](../crates/compiler/src/glsl/graphics/integer.rs)
+keeps the stride, input and instance ordinal separate. The fragment
+program computes the final index before checking the view's bounds.
+It uses the same integer bits for the first and last provoking vertex
+conventions. Triangle lists, strips and fans preserve the selected
+vertex when their positions rotate for rasterization.
+
+An active instance or flat integer input is limited to the implemented
+direct paths. Capture through transform feedback or generated geometry,
+polygon expansion and external indirect streams have separate data
+requirements. The linker and draw checks reject unsupported combinations.
+Compatibility display lists save integer constants at compile time.
+Instanced draws during list compilation raise INVALID_OPERATION.
 
 ## Sampling and pixel transfers
 

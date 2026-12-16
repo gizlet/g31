@@ -159,7 +159,7 @@ static bool integer(GLenum pname, GLint expected)
     return true;
 }
 
-static bool block_value(GLuint program, GLuint block_id, GLenum key, GLint expected)
+static inline bool block_value(GLuint program, GLuint block_id, GLenum key, GLint expected)
 {
     GLint got = -77;
     glGetActiveUniformBlockiv(program, block_id, key, &got);

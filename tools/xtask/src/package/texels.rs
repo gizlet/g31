@@ -2,20 +2,33 @@
 //! application verifies the original and replacement pixels separately.
 use super::{Context, Result, ensure, renderer};
 
+enum Selector {
+    Texture,
+    Flat,
+}
+
 pub(super) fn recorded(log: &str) -> Result<()> {
-    verify(log, None, &["GL core", "GLES", "GL compat"])
+    verify(log, None, false, Selector::Texture)
 }
 
 pub(super) fn reference(log: &str, bits: &str, compat: bool) -> Result<()> {
-    let profiles: &[&str] = if compat {
-        &["GL compat"]
-    } else {
-        &["GL core", "GLES"]
-    };
-    verify(log, Some(bits), profiles)
+    verify(log, Some(bits), compat, Selector::Texture)
 }
 
-fn verify(log: &str, bits: Option<&str>, profiles: &[&str]) -> Result<()> {
+pub(super) fn flat_recorded(log: &str) -> Result<()> {
+    verify(log, None, false, Selector::Flat)
+}
+
+pub(super) fn flat_reference(log: &str, bits: &str, compat: bool) -> Result<()> {
+    verify(log, Some(bits), compat, Selector::Flat)
+}
+
+fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Result<()> {
+    let profiles: &[&str] = match (bits, compat) {
+        (None, _) => &["GL core", "GLES", "GL compat"],
+        (Some(_), true) => &["GL compat"],
+        (Some(_), false) => &["GL core", "GLES"],
+    };
     let mut lines = log.lines();
     let (prefix, result) = if bits.is_some() {
         ("", "pixels=256")
@@ -30,6 +43,30 @@ fn verify(log: &str, bits: Option<&str>, profiles: &[&str]) -> Result<()> {
                 width,
             )?;
         }
+        if let Selector::Flat = selector {
+            let (convention, rejected) = if profile == "GL core" {
+                ("last/first/last", 5)
+            } else {
+                ("last/last/last", 4)
+            };
+            for (delta, rejected, limits) in [
+                (0, rejected, ""),
+                (
+                    2,
+                    rejected + 1,
+                    " texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16",
+                ),
+            ] {
+                let expected = format!(
+                    "{prefix}flat {profile} delta={delta} draws=3 instances=2+2+1 restart=255 convention={convention} stride=16 offset=12 rejected={rejected}{limits} {result}"
+                );
+                ensure!(
+                    lines.next() == Some(expected.as_str()),
+                    "missing or invalid {profile} flat selector with delta {delta}"
+                );
+            }
+            continue;
+        }
         let ranges = if profile == "GLES" { 2 } else { 0 };
         let expected = format!(
             "{prefix}selector {profile} formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges={ranges} picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 {result}"
@@ -43,13 +80,17 @@ fn verify(log: &str, bits: Option<&str>, profiles: &[&str]) -> Result<()> {
             "invalid {profile} texture selector result {observed}"
         );
     }
+    let name = match selector {
+        Selector::Texture => "texture",
+        Selector::Flat => "flat",
+    };
     let end = format!(
-        "{prefix}texture selectors verified profiles={}",
+        "{prefix}{name} selectors verified profiles={}",
         profiles.len()
     );
     ensure!(
         lines.next() == Some(end.as_str()) && lines.next().is_none(),
-        "missing or duplicated texture selector results"
+        "missing or duplicated {name} selector results"
     );
     Ok(())
 }
@@ -120,5 +161,71 @@ G31 record texture selectors verified profiles=3";
             assert!(recorded(&CPU.replacen(from, to, 1)).is_err(), "{from}");
         }
         assert!(recorded(&format!("{CPU}\n{CPU}")).is_err());
+    }
+
+    #[test]
+    fn flat_requires_both_instance_offsets_and_each_profiles_own_convention() {
+        const REF: &str = "CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+flat GL core delta=0 draws=3 instances=2+2+1 restart=255 convention=last/first/last stride=16 offset=12 rejected=5 pixels=256
+flat GL core delta=2 draws=3 instances=2+2+1 restart=255 convention=last/first/last stride=16 offset=12 rejected=6 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pixels=256
+CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+flat GLES delta=0 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=4 pixels=256
+flat GLES delta=2 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=5 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pixels=256
+flat selectors verified profiles=2";
+        const LEGACY: &str = "CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
+flat GL compat delta=0 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=4 pixels=256
+flat GL compat delta=2 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=5 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pixels=256
+flat selectors verified profiles=1";
+        const REC: &str = "G31 record flat GL core delta=0 draws=3 instances=2+2+1 restart=255 convention=last/first/last stride=16 offset=12 rejected=5 pending=1 pixels=not-read
+G31 record flat GL core delta=2 draws=3 instances=2+2+1 restart=255 convention=last/first/last stride=16 offset=12 rejected=6 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pending=1 pixels=not-read
+G31 record flat GLES delta=0 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=4 pending=1 pixels=not-read
+G31 record flat GLES delta=2 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=5 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pending=1 pixels=not-read
+G31 record flat GL compat delta=0 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=4 pending=1 pixels=not-read
+G31 record flat GL compat delta=2 draws=3 instances=2+2+1 restart=255 convention=last/last/last stride=16 offset=12 rejected=5 texels=6/8/7 bytes=27/35/31 block=32 arrayStride=16 pending=1 pixels=not-read
+G31 record flat selectors verified profiles=3";
+
+        flat_recorded(REC).unwrap();
+        assert!(flat_recorded(&REC.replace("pixels=not-read", "pixels=256")).is_err());
+        assert!(flat_recorded(&REC.replace("pending=1", "pending=0")).is_err());
+        assert!(flat_recorded(&REC.replace("profiles=3", "profiles=2")).is_err());
+        assert!(flat_recorded(&format!("{REC}\n{REC}")).is_err());
+        assert!(flat_recorded(CPU).is_err() && recorded(REC).is_err());
+        for (data, legacy) in [(REF, false), (LEGACY, true)] {
+            flat_reference(data, "128", legacy).unwrap();
+            flat_reference(&data.replace("128 bits", "256 bits"), "256", legacy).unwrap();
+            assert!(flat_reference(data, "128", !legacy).is_err());
+            assert!(flat_reference(data, "256", legacy).is_err());
+            assert!(flat_reference(REC, "128", legacy).is_err());
+            assert!(flat_recorded(data).is_err());
+            assert!(flat_reference(&format!("{data}\n{data}"), "128", legacy).is_err());
+            for (from, to) in [
+                ("delta=2", "delta=0"),
+                ("draws=3", "draws=2"),
+                ("instances=2+2+1", "instances=1+2+2"),
+                ("restart=255", "restart=0"),
+                ("last/last/last", "last/first/last"),
+                ("stride=16", "stride=12"),
+                ("offset=12", "offset=8"),
+                ("rejected=4", "rejected=0"),
+                ("texels=6/8/7", "texels=6/6/6"),
+                ("bytes=27/35/31", "bytes=24/32/28"),
+                ("block=32", "block=16"),
+                ("arrayStride=16", "arrayStride=4"),
+            ] {
+                assert!(
+                    flat_reference(&data.replacen(from, to, 1), "128", legacy).is_err(),
+                    "{from}"
+                );
+                assert!(flat_recorded(&REC.replacen(from, to, 1)).is_err(), "{from}");
+            }
+        }
+        assert!(
+            flat_reference(
+                &REF.replace("last/first/last", "last/last/last"),
+                "128",
+                false
+            )
+            .is_err()
+        );
     }
 }
