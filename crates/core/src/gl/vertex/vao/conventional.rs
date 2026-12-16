@@ -289,7 +289,7 @@ pub(in crate::gl::vertex) unsafe fn draw(
         return Err(INVALID_ENUM);
     }
     if instances == 0 || count == 0 {
-        return Ok(());
+        return c.inputs.vaos.validate_empty_draw(index.is_some());
     }
     if count.saturating_mul(instances) > legacy::MAX_VERTICES {
         return Err(OUT_OF_MEMORY);

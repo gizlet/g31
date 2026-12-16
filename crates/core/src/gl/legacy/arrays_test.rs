@@ -712,6 +712,45 @@ fn mapped_edge_vbo_is_rejected_and_compiled_quad_keeps_copied_flags_after_deleti
 }
 
 #[test]
+fn range_elements_captures_compatibility_lists_but_base_requires_a_newer_profile() {
+    let _ctx = Context::new(DESKTOP_COMPAT);
+    wire();
+    let draw = gl!(
+        c"glDrawRangeElements",
+        unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void)
+    );
+    let base = gl!(
+        c"glDrawRangeElementsBaseVertex",
+        unsafe extern "C" fn(u32, u32, u32, i32, u32, *const c_void, i32)
+    );
+    let edge = gl!(c"glEdgeFlagPointer", EdgePointer);
+    let enable = gl!(c"glEnableClientState", State);
+    let open = gl!(c"glNewList", Bind);
+    let finish = gl!(c"glEndList", extern "C" fn());
+    let call = gl!(c"glCallList", State);
+    let mut flags = [1u8, 0, 1, 0];
+    let mut indices = [0u16, 1, 2, 3];
+    // SAFETY: four live client indices, flags and positions at compile time.
+    unsafe {
+        edge(0, flags.as_ptr().cast());
+        enable(EDGE);
+        base(TRIANGLES, 0, 3, 3, USHORT, indices.as_ptr().cast(), 0);
+        expect_error(INVALID_OPERATION);
+        open(8, 0x1300);
+        draw(QUADS, 0, 3, 4, USHORT, indices.as_ptr().cast());
+        finish();
+    }
+    expect_error(0);
+    flags.fill(0);
+    indices.fill(0);
+    assert!(edges().is_empty());
+    call(8);
+    expect_error(0);
+    // Quad (0,1,2,3) keeps edges 0→1 and 2→3. Both diagonals stay hidden.
+    assert_eq!(edges(), [0b001, 0b010]);
+}
+
+#[test]
 fn restart_and_instances_preserve_polygon_boundaries_and_list_values() {
     let _ctx = Context::new(DESKTOP_COMPAT);
     wire();

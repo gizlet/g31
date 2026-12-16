@@ -638,6 +638,14 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
     result
 }
 
+/// Bounds describe the raw indices before base-vertex addition. They are
+/// a hint, never authorization to read outside an index or vertex buffer.
+struct IndexRange {
+    start: u32,
+    end: u32,
+    with_base: bool,
+}
+
 /// # Safety
 /// Client indices and enabled client arrays, where allowed by the active
 /// profile, are readable through return for the requested vertices.
@@ -648,8 +656,19 @@ unsafe fn draw(
     index: Option<(usize, usize)>,
     instances: i32,
     base: i32,
+    range: Option<IndexRange>,
 ) {
     command(|c| {
+        if let Some(bounds) = range {
+            // The 3.1 compatibility profile has DrawRangeElements but
+            // does not advertise ARB_draw_elements_base_vertex.
+            if bounds.with_base && c.compatibility {
+                return Err(INVALID_OPERATION);
+            }
+            if bounds.end < bounds.start {
+                return Err(INVALID_VALUE);
+            }
+        }
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
@@ -705,7 +724,7 @@ unsafe fn draw(
             .feedback
             .validate_mode(geometry.as_ref().map_or(class, |g| g.output_class()))?;
         if primitives == 0 || instances == 0 {
-            return Ok(());
+            return c.inputs.vaos.validate_empty_draw(index.is_some());
         }
         let count = if !restart && matches!(mode, 1 | TRIANGLES | PATCHES) {
             primitives * width
@@ -856,10 +875,10 @@ fn zeros<T: Default>(n: usize) -> Result<Vec<T>> {
 
 unsafe extern "C" fn arrays(mode: u32, first: i32, count: i32) {
     // SAFETY: GL draw entry points require readable client arrays.
-    unsafe { draw(mode, first, count, None, 1, 0) }
+    unsafe { draw(mode, first, count, None, 1, 0, None) }
 }
 unsafe extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
-    unsafe { draw(mode, first, count, None, instances, 0) }
+    unsafe { draw(mode, first, count, None, instances, 0, None) }
 }
 unsafe fn indexed(
     mode: u32,
@@ -868,6 +887,7 @@ unsafe fn indexed(
     offset: *const c_void,
     instances: i32,
     base: i32,
+    range: Option<IndexRange>,
 ) {
     let bytes = match ty {
         0x1401 => 1,
@@ -885,11 +905,12 @@ unsafe fn indexed(
             Some((offset as usize, bytes)),
             instances,
             base,
+            range,
         )
     }
 }
 unsafe extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
-    unsafe { indexed(mode, count, ty, offset, 1, 0) }
+    unsafe { indexed(mode, count, ty, offset, 1, 0, None) }
 }
 unsafe extern "C" fn base_elements(
     mode: u32,
@@ -898,7 +919,42 @@ unsafe extern "C" fn base_elements(
     offset: *const c_void,
     base: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, 1, base) }
+    unsafe { indexed(mode, count, ty, offset, 1, base, None) }
+}
+
+unsafe extern "C" fn range_elements(
+    mode: u32,
+    start: u32,
+    end: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+) {
+    let range = IndexRange {
+        start,
+        end,
+        with_base: false,
+    };
+    // SAFETY: the same client storage contract applies as to DrawElements.
+    unsafe { indexed(mode, count, ty, offset, 1, 0, Some(range)) }
+}
+
+unsafe extern "C" fn range_base_elements(
+    mode: u32,
+    start: u32,
+    end: u32,
+    count: i32,
+    ty: u32,
+    offset: *const c_void,
+    base: i32,
+) {
+    let range = IndexRange {
+        start,
+        end,
+        with_base: true,
+    };
+    // SAFETY: the original index stream is borrowed only through this call.
+    unsafe { indexed(mode, count, ty, offset, 1, base, Some(range)) }
 }
 unsafe extern "C" fn instanced_elements(
     mode: u32,
@@ -907,7 +963,7 @@ unsafe extern "C" fn instanced_elements(
     offset: *const c_void,
     instances: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, instances, 0) }
+    unsafe { indexed(mode, count, ty, offset, instances, 0, None) }
 }
 unsafe extern "C" fn instanced_base_elements(
     mode: u32,
@@ -917,7 +973,7 @@ unsafe extern "C" fn instanced_base_elements(
     instances: i32,
     base: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, instances, base) }
+    unsafe { indexed(mode, count, ty, offset, instances, base, None) }
 }
 
 /// A pass boundary is part of the deferred stream. Both window surfaces
@@ -1521,6 +1577,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDrawArrays" => arrays as _,
         b"glDrawElements" => elements as _,
         b"glDrawElementsBaseVertex" => base_elements as _,
+        b"glDrawRangeElements" => range_elements as _,
+        b"glDrawRangeElementsBaseVertex" => range_base_elements as _,
         b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" => instanced_arrays as _,
         b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" => instanced_elements as _,
         b"glDrawElementsInstancedBaseVertex" => instanced_base_elements as _,

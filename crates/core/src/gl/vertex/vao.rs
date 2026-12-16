@@ -114,6 +114,32 @@ impl Arrays {
             .and_then(Option::as_mut)
             .ok_or(INVALID_OPERATION)
     }
+    fn unmapped_attributes(&self) -> Result<&Array> {
+        // Non-persistent mappings invalidate every enabled array, including
+        // locations omitted by the linked executable. Drop each lock before
+        // touching another binding since stores can alias.
+        let array = self.active()?;
+        for attr in array.attrs.iter().chain(array.conventional.values()) {
+            if attr.enabled
+                && let Some(store) = &attr.buffer
+                && lock(store).mapping.is_some()
+            {
+                return Err(INVALID_OPERATION);
+            }
+        }
+        Ok(array)
+    }
+    pub(super) fn validate_empty_draw(&self, indexed: bool) -> Result<()> {
+        // No indices will be read. Avoid syncing GPU writes to the CPU.
+        let array = self.unmapped_attributes()?;
+        if indexed
+            && let Some(store) = &array.element
+            && lock(store).mapping.is_some()
+        {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(())
+    }
     /// # Safety
     /// For enabled client arrays, the GL caller keeps every indexed element
     /// readable through this draw. No client borrow survives capture.
@@ -465,18 +491,7 @@ impl VertexOrder {
         base_vertex: i32,
         restart: Option<u32>,
     ) -> Result<Self> {
-        // A non-persistent mapping invalidates any enabled array, including
-        // locations omitted by the linked executable. Do not retain these
-        // locks across the element read because bindings can alias.
-        let array = arrays.active()?;
-        for attr in array.attrs.iter().chain(array.conventional.values()) {
-            if attr.enabled
-                && let Some(store) = &attr.buffer
-                && lock(store).mapping.is_some()
-            {
-                return Err(INVALID_OPERATION);
-            }
-        }
+        let array = arrays.unmapped_attributes()?;
         let mut indices = Vec::new();
         indices
             .try_reserve_exact(count)

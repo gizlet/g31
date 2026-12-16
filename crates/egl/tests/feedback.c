@@ -314,6 +314,26 @@ static bool lines(const struct scene *s)
     return true;
 }
 
+static bool ranges(const struct scene *s)
+{
+    TEST(use(s->interleaved, shifted));
+    TEST(bind_range(s->streams[0], 0, WORDS, 8));
+    const GLushort indices[] = {65535, 0, 1, 2, 3, 2, 4, 65535};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+    CHECK_GL();
+    count_begin(s);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawRangeElements(GL_TRIANGLES, 0, 2, 3, GL_UNSIGNED_SHORT, (const void *)(uintptr_t)2);
+    /* The supplied interval covers 3,2,4 before subtracting one. */
+    glDrawRangeElementsBaseVertex(GL_TRIANGLES, 2, 4, 3, GL_UNSIGNED_SHORT,
+                                  (const void *)(uintptr_t)8, -1);
+    glEndTransformFeedback();
+    TEST(count_end(s, "range and base vertex", 2, 2));
+    const int order[] = {0,1,2,2,1,3};
+    return check("range and base vertex", s->streams[0], 0, false, order, 6, shifted);
+}
+
 static bool instances(const struct scene *s)
 {
     TEST(use(s->interleaved, shifted));
@@ -420,7 +440,7 @@ static bool exercise(bool es)
     struct scene s = {.es = es};
     if (es)
         glGenTransformFeedbacks(2, s.objects);
-    bool ok = prepare(&s) && triangles(&s) && lines(&s) && instances(&s) &&
+    bool ok = prepare(&s) && triangles(&s) && lines(&s) && ranges(&s) && instances(&s) &&
               overflow(&s) && (!es || pause_and_resume(&s)) && simultaneous(&s);
     glFinish();
     glUseProgram(0);

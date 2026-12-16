@@ -172,6 +172,10 @@ draw_wrappers! {
     elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
         => b"glDrawElementsBaseVertex";
+    ranged(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc)
+        => b"glDrawRangeElements";
+    ranged_base(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
+        => b"glDrawRangeElementsBaseVertex";
     arrays_instanced(mode: u32, first: i32, count: i32, instances: i32)
         => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB";
     elements_instanced(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32)
@@ -299,6 +303,10 @@ mod tests {
         assert!(calls.contains("glLogicOp") && calls.contains("glBindFragDataLocationIndexed"));
         assert!(calls.contains("glBlendBarrier"));
         assert!(
+            calls.contains("glDrawRangeElements")
+                && calls.contains("glDrawRangeElementsBaseVertex")
+        );
+        assert!(
             calls.contains("glBeginTransformFeedback") && calls.contains("glGetQueryObjectuiv")
         );
         for name in calls {
@@ -315,6 +323,8 @@ mod tests {
             c"glDrawArrays",
             c"glDrawElements",
             c"glDrawElementsBaseVertex",
+            c"glDrawRangeElements",
+            c"glDrawRangeElementsBaseVertex",
             c"glDrawArraysInstanced",
             c"glDrawElementsInstanced",
             c"glDrawElementsInstancedBaseVertex",

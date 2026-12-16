@@ -9,6 +9,8 @@ mod boundary;
 mod geometry_cases;
 #[path = "primitives.rs"]
 mod primitives;
+#[path = "ranges.rs"]
+mod ranges;
 #[path = "tessellation.rs"]
 mod tessellation_cases;
 
