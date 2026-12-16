@@ -1185,6 +1185,7 @@ pub(crate) mod faults {
 
     mod draw;
     mod gather;
+    mod image_store;
     mod indirect;
     mod timestamp;
     mod visibility_pair;
@@ -1198,6 +1199,7 @@ pub(crate) mod faults {
             fd: fd.into(),
             id: next_id().unwrap(),
             buffers: Default::default(),
+            image_scratch: Default::default(),
             progress: Default::default(),
             lost: Default::default(),
             workgroup: None,

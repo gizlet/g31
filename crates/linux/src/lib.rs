@@ -5,6 +5,7 @@ mod blit;
 mod compute;
 mod feedback;
 mod gather;
+mod image;
 pub mod kms;
 mod memory;
 mod probe;
@@ -24,6 +25,7 @@ pub use g31_bifrost::address::Operation as AddressOperation;
 pub use g31_bifrost::ballot::Operation as BallotOperation;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
 pub use g31_bifrost::dot::Shape as DotShape;
+pub use g31_bifrost::image::{Grid as ImageStoreGrid, Kernel as ImageStoreKernel};
 pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
     RasterState, StencilOp, StencilTest,
@@ -104,6 +106,9 @@ struct Render {
     workgroup: Option<records::workgroup::Limits>,
     timestamp: Option<g31_abi::TimestampInfo>,
     buffers: memory::Registry,
+    // Uncharged Rust destinations share this bounded image-store sink
+    // counter across every Device clone of the same render file.
+    image_scratch: Arc<std::sync::atomic::AtomicUsize>,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     lost: std::sync::atomic::AtomicBool,
 }
@@ -154,6 +159,7 @@ impl Device {
                         fd,
                         id: next_id()?,
                         buffers: Default::default(),
+                        image_scratch: Default::default(),
                         progress: Default::default(),
                         lost: Default::default(),
                     })

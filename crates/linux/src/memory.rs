@@ -24,6 +24,9 @@ const PC_SEGMENT: u64 = 16 << 20;
 const DMA_BUF_READ: u64 = 1;
 const DMA_BUF_WRITE: u64 = 2;
 const DMA_BUF_END: u64 = 4;
+// Match the GL group's texture budget. This is also the aggregate
+// allowance for uncharged destinations on each render file.
+const IMAGE_SCRATCH_LIMIT: usize = 96 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
@@ -460,6 +463,33 @@ impl Buffer {
     }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
+    }
+
+    /// Charge redirected image stores independently of the destination.
+    /// Only share its accounting domain. A live destination must not pin
+    /// a retired sink, and a private sink must not pin a GL level.
+    pub(super) fn image_scratch_charge(
+        &self,
+        bytes: u64,
+    ) -> io::Result<Option<(u32, Arc<TextureCharge>)>> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let device = &self.0.device;
+        let page = device.info.page_size;
+        let rounded = bytes
+            .checked_next_multiple_of(u64::from(page))
+            .filter(|n| *n <= IMAGE_SCRATCH_LIMIT as u64)
+            .ok_or(io::ErrorKind::OutOfMemory)? as u32;
+        let (budget, limit) = self
+            .0
+            .texture_charge
+            .get()
+            .map_or((&device.image_scratch, IMAGE_SCRATCH_LIMIT), |source| {
+                (&source.budget, source.limit)
+            });
+        let token = TextureCharge::reserve(budget, limit, rounded, page)?;
+        Ok(Some((rounded, token)))
     }
     pub(super) fn charge_texture(
         &mut self,
