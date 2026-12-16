@@ -16,6 +16,28 @@ pub(super) fn reflect(
     let Some(ops) = d.uniform_ops else {
         return Ok(Vec::new());
     };
+    if let Some(render) = &d.queue.backend.render
+        && let Some(table) = unsafe { render.api.compute_robust() }
+    {
+        // The shader's entire declared block must fit the device limit.
+        // Its active word offsets are checked against the descriptor later.
+        for index in 0..=4096 {
+            let mut block = g31_abi::UniformBlock::default();
+            match unsafe { (table.uniform_block)(raw, index, &mut block) } {
+                0 => break,
+                1 if index < 4096 && block.bytes > 0 => (),
+                _ => return Err(INVALID),
+            }
+            let inline = layout
+                .sets
+                .get(block.set as usize)
+                .and_then(|set| set.descriptor(block.binding))
+                .is_some_and(|(ty, _, _)| ty == vk::DescriptorType::INLINE_UNIFORM_BLOCK);
+            if u64::from(block.bytes) > binding::UNIFORM_RANGE || inline && block.bytes > 256 {
+                return Err(INVALID);
+            }
+        }
+    }
     let mut inputs = Uniforms::default();
     // SAFETY: the pipeline owns the live core token and this output.
     if !unsafe { (ops.uniforms)(raw, &mut inputs) } {

@@ -84,6 +84,7 @@ unsafe extern "system" fn properties2(
                 vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => set!(
                     PhysicalDeviceVulkan12Properties,
                     max_timeline_semaphore_value_difference = u64::MAX,
+                    robust_buffer_access_update_after_bind = vk::TRUE,
                     max_update_after_bind_descriptors_in_all_pools = 500000,
                     max_per_stage_descriptor_update_after_bind_uniform_buffers = 12,
                     max_descriptor_set_update_after_bind_uniform_buffers = 12,
@@ -99,6 +100,7 @@ unsafe extern "system" fn properties2(
                 ),
                 vk::StructureType::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => set!(
                     PhysicalDeviceDescriptorIndexingProperties,
+                    robust_buffer_access_update_after_bind = vk::TRUE,
                     max_update_after_bind_descriptors_in_all_pools = 500000,
                     max_per_stage_descriptor_update_after_bind_uniform_buffers = 12,
                     max_descriptor_set_update_after_bind_uniform_buffers = 12,

@@ -37,11 +37,15 @@ impl Budget {
             Op::Event(e) => e.retained_bytes(),
             _ => 0,
         };
-        if self.ops >= MAX_OPS || extra > INLINE_LIMIT - self.inline {
+        let ops = 1 + match op {
+            Op::Graphics(packet) => packet.preparation_ops(),
+            _ => 0,
+        };
+        if ops > MAX_OPS - self.ops || extra > INLINE_LIMIT - self.inline {
             return Err(Error::BudgetExceeded);
         }
         Ok(Self {
-            ops: self.ops + 1,
+            ops: self.ops + ops,
             inline: self.inline + extra,
         })
     }
@@ -241,6 +245,7 @@ impl Queue {
 
 #[derive(Default)]
 struct Batch {
+    vertices: crate::device::graphics::VertexScratch,
     addresses: Option<Arc<address::Snapshot>>,
     layouts: layouts::Pending,
     budget: Budget,
@@ -276,7 +281,7 @@ impl Batch {
             self.work.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
             match op {
                 Op::Graphics(packet) => {
-                    if let Some(draw) = packet.resolve()? {
+                    if let Some(mut draw) = packet.resolve()? {
                         // Validate the view selected at queue admission, including
                         // update-after-bind replacements and every visible mip.
                         if let Some((image, levels, layout)) = draw.sampled_levels() {
@@ -288,6 +293,14 @@ impl Batch {
                                     None,
                                 ))?;
                             }
+                        }
+                        if packet.preparation_ops() != 0 {
+                            self.work
+                                .try_reserve(1 + packet.preparation_ops())
+                                .map_err(|_| Error::OutOfMemory)?;
+                            let ops = draw.prepare_vertices(&mut self.vertices)?;
+                            self.work
+                                .extend(ops.into_iter().flatten().map(Work::Transfer));
                         }
                         self.work.push(Work::Graphics(draw));
                     }

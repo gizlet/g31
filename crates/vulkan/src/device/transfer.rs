@@ -55,6 +55,51 @@ impl Recorded {
 }
 
 impl Invocation {
+    // Private GPU copies are an implementation of vertex fetch. The public
+    // VkBuffer only needs VERTEX_BUFFER usage. Never require TRANSFER_SRC or
+    // read across a hole between attributes, even when the BO is larger.
+    pub(super) fn pad_vertices(
+        src: &Arc<Allocation>,
+        at: u64,
+        stride: u32,
+        valid: u8,
+        dst: &Arc<Allocation>,
+    ) -> std::result::Result<[Option<Self>; 3], Error> {
+        if valid > 2
+            || dst.size != 24
+            || Arc::ptr_eq(src, dst)
+            || !at.is_multiple_of(4)
+            || !stride.is_multiple_of(4)
+        {
+            return Err(Error::InvalidRange);
+        }
+        let mut ops = [
+            Some(Self {
+                source: Source::Pattern(0),
+                destination: dst.clone(),
+                offset: 0,
+                bytes: 24,
+            }),
+            None,
+            None,
+        ];
+        for i in 0..valid {
+            let start = at
+                .checked_add(u64::from(i) * u64::from(stride))
+                .ok_or(Error::InvalidRange)?;
+            if start.checked_add(8).is_none_or(|end| end > src.size) {
+                return Err(Error::InvalidRange);
+            }
+            ops[usize::from(i) + 1] = Some(Self {
+                source: Source::Copy(src.clone(), start),
+                destination: dst.clone(),
+                offset: u64::from(i) * 8,
+                bytes: 8,
+            });
+        }
+        Ok(ops)
+    }
+
     pub(crate) fn accesses(&self) -> (Option<Access>, Access) {
         let access = |memory: &Arc<Allocation>, start, mode| {
             // The ICD allocates a unique BO for each DeviceMemory and has

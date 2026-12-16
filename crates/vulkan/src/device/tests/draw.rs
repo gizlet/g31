@@ -3,6 +3,8 @@
 pub(super) mod msaa;
 #[cfg(target_os = "linux")]
 pub(super) mod reference;
+#[cfg(target_os = "linux")]
+pub(super) mod robust;
 pub(super) mod sampled;
 use super::*;
 #[cfg(target_os = "linux")]
@@ -342,6 +344,19 @@ pub(super) fn draw_case(
     coherent: u32,
     promoted: bool,
 ) {
+    draw_with_vertices(d, dynamic, readback, coherent, promoted, None, false);
+}
+
+#[cfg(target_os = "linux")]
+fn draw_with_vertices(
+    d: &ash::Device,
+    dynamic: bool,
+    readback: bool,
+    coherent: u32,
+    promoted: bool,
+    vertices_case: Option<robust::Case>,
+    strict: bool,
+) {
     let format = if dynamic {
         vk::Format::B8G8R8A8_UNORM
     } else {
@@ -453,9 +468,12 @@ pub(super) fn draw_case(
         } else {
             load_pipeline(d, pass, format, None, |_| {})
         };
-        let (vertices, mem) = vertex_buffer(d, coherent);
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .unwrap();
+        let (vertices, mem) = match vertices_case {
+            None => vertex_buffer(d, coherent),
+            Some(case) => case.vertices(d, cmd, coherent),
+        };
         let barrier = |old, new, src, dst, read, write| {
             vk::ImageMemoryBarrier2::default()
                 .image(image)
@@ -515,7 +533,7 @@ pub(super) fn draw_case(
             d.cmd_set_scissor(cmd, 0, &[AREA]);
         }
         d.cmd_bind_vertex_buffers(cmd, 0, &[vertices], &[8]);
-        d.cmd_draw(cmd, 3, 1, 1, 0);
+        d.cmd_draw(cmd, vertices_case.map_or(3, robust::Case::count), 1, 1, 0);
         if dynamic {
             d.cmd_end_rendering(cmd)
         } else {
@@ -556,6 +574,10 @@ pub(super) fn draw_case(
             for y in 0..8 {
                 for x in 0..16 {
                     let at = origin + y * pitch + 4 * x;
+                    if let Some(case) = vertices_case {
+                        case.verify(x, y, dynamic, &img[at..at + 4], strict);
+                        continue;
+                    }
                     let want = expected(x, y, dynamic);
                     let tolerance = if want == [0, 255, 0, 255] { 0 } else { 1 };
                     let pixel = &img[at..at + 4];
@@ -613,10 +635,15 @@ fn hardware(work: impl Fn(&ash::Device, bool)) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn hardware_with_sampling(sampled: bool, work: impl Fn(&ash::Device, bool)) {
+    hardware_features(sampled, false, work)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn hardware_features(sampled: bool, robust: bool, work: impl Fn(&ash::Device, bool)) {
     let physical = crate::physical::diagnostic()
         .expect("set G31_DIAGNOSTIC and G31_RENDER_NODE on a real G31 board");
     let p = vk::PhysicalDevice::from_raw(ptr::from_ref(&physical).expose_provenance() as u64);
-    let mut request = vk::PhysicalDeviceFeatures::default();
+    let mut request = vk::PhysicalDeviceFeatures::default().robust_buffer_access(robust);
     if sampled {
         let raw = crate::physical::lookup(b"vkGetPhysicalDeviceFeatures").unwrap();
         let mut supported = vk::PhysicalDeviceFeatures::default();
@@ -644,7 +671,7 @@ fn hardware_with_sampling(sampled: bool, work: impl Fn(&ash::Device, bool)) {
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .push_next(&mut features);
-        if sampled {
+        if sampled || robust {
             info = info.enabled_features(&request);
         }
         unsafe {

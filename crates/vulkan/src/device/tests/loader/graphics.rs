@@ -1,6 +1,7 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
 use super::*;
+pub(super) mod robust;
 mod sampled;
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget};
 
@@ -75,6 +76,7 @@ unsafe fn draw(program: Token, info: *const GraphicsDraw, coverage: Option<(u32,
             *out = u32::from_ne_bytes(*word);
         }
     }
+    robust::vertex(info.vertices);
     let image = Image {
         token: info.target.addr(),
         offset: info.target_offset,

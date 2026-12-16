@@ -204,6 +204,7 @@ unsafe extern "system" fn destroy<H: Object>(_: vk::Device, h: H, _: Alloc<'_>) 
 }
 
 struct Logical {
+    robust: bool,
     compute: &'static g31_abi::Compute,
     private: private::State,
     addresses: Option<Arc<address::Space>>,
@@ -304,6 +305,7 @@ impl Logical {
             uniform_ops
         };
         Self {
+            robust: false,
             sampled,
             private: private::State::default(),
             addresses: None,
@@ -426,6 +428,10 @@ pub(super) unsafe extern "system" fn open(
                     .ok_or(UNSUPPORTED)?,
             );
         }
+        if enabled.robust && physical.render.api.compute_robust().is_none() {
+            return Err(UNSUPPORTED);
+        }
+        logical.robust = enabled.robust;
         logical.arithmetic = arithmetic::Enabled {
             standard_layout: enabled.standard_layout,
             dot: enabled.dot_product,

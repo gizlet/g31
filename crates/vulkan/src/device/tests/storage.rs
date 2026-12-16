@@ -12,6 +12,7 @@ pub(super) struct Storage<'a> {
     memory: vk::DeviceMemory,
     base: u64,
     bytes: u64,
+    bound: u64,
 }
 impl<'a> Storage<'a> {
     pub fn new(d: &'a ash::Device, coherent: u32, offset: u64, size: u64, usage: Usage) -> Self {
@@ -46,6 +47,7 @@ impl<'a> Storage<'a> {
                 offset,
                 size,
                 bytes,
+                bound: req.size,
             }
         }
     }
@@ -84,12 +86,23 @@ impl<'a> Storage<'a> {
         })
     }
     pub fn inspect(&self, f: impl FnOnce(&[u32])) {
+        self.readback(true, f)
+    }
+    // RBA1 permits an independent reference driver to redirect an
+    // out-of-range store anywhere in the bound memory. Only check the
+    // unbound parts of the allocation unconditionally in that case.
+    pub fn readback(&self, strict: bool, f: impl FnOnce(&[u32])) {
         let start = ((self.offset + self.base) / 4) as usize;
         let end = start + self.size as usize / 4;
         self.words(false, |p, n| {
             let all = unsafe { std::slice::from_raw_parts(p, n) };
             for (i, &got) in all.iter().enumerate() {
-                if !(start..end).contains(&i) {
+                let protected = if strict {
+                    start..end
+                } else {
+                    (self.base / 4) as usize..((self.base + self.bound) / 4) as usize
+                };
+                if !protected.contains(&i) {
                     assert_eq!(
                         got, GUARD,
                         "storage guard at word {i}, payload {start}..{end}"

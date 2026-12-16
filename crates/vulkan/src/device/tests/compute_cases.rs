@@ -6,6 +6,7 @@ use vk::{BufferUsageFlags as Usage, DescriptorType as Descriptor, ShaderStageFla
 pub(super) mod dots;
 pub(super) mod layouts;
 mod reference;
+pub(super) mod robust;
 mod runner;
 use runner::Runner;
 

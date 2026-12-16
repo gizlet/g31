@@ -23,6 +23,7 @@ include!("../../../../registry/vulkan-features.inc");
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Enabled {
+    pub(super) robust: bool,
     pub(super) standard_layout: bool,
     pub(super) dot_product: bool,
     pub(super) dynamic_id: bool,
@@ -175,6 +176,11 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
                 return Err(INVALID);
             }
             match i * 4 {
+                n if n
+                    == std::mem::offset_of!(vk::PhysicalDeviceFeatures, robust_buffer_access) =>
+                {
+                    enabled.robust = true
+                }
                 n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int16) => {
                     enabled.int16 = true
                 }

@@ -51,6 +51,7 @@ pub(super) unsafe extern "C" fn capture(
     } else {
         Call::Fill(offset, bytes, pattern)
     };
+    unsafe { super::graphics::robust::observe(src, start, dst, offset, bytes, pattern, data) };
     CALLS.lock().unwrap().push(call);
     LIVE.fetch_add(1, Ordering::SeqCst);
     Box::into_raw(Box::new(false)).cast()

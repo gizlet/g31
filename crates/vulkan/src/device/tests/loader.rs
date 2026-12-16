@@ -22,6 +22,7 @@ mod compute_cases;
 mod graphics;
 mod ordering;
 mod pointers;
+mod robust;
 mod subgroups;
 mod transfer;
 mod uniforms;
@@ -123,7 +124,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::DOT_FEATURES) }.unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::ROBUST_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -138,52 +139,61 @@ unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u
     else {
         return false;
     };
+    robust::uniform_read(offset);
     let word = uniforms::read(ptr, offset, *value);
     unsafe { out.write_unaligned(word) };
     true
 }
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<g31_abi::ComputeDot> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeRobust> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        g31_abi::ComputeDot {
-            compile_dot: compute_cases::compile,
-            destroy_dot: compute_cases::destroy,
-            submit_dot: compute_cases::submit,
-            base: g31_abi::ComputeLayout {
-                compile_layout: unsafe { core().compute_layout().unwrap().compile_layout },
-                base: g31_abi::ComputeBallot {
-                    compile_ballot: ballots::compile,
-                    destroy_ballot: ballots::destroy,
-                    submit_ballot: ballots::submit,
-                    base: g31_abi::ComputeSubgroup {
-                        compile_subgroup: subgroups::compile,
-                        destroy_subgroup: subgroups::destroy,
-                        submit_subgroup: subgroups::submit,
-                        base: g31_abi::ComputeVisibility {
-                            compile_visibility: ordering::compile,
-                            destroy_visibility: ordering::destroy,
-                            submit_visibility: ordering::submit,
-                            base: g31_abi::ComputeAddress {
-                                buffer_address: pointers::va,
-                                compile_address: pointers::compile,
-                                destroy_address: pointers::destroy,
-                                submit_address: pointers::submit,
-                                base: ComputeUniforms {
-                                    uniforms: ext.uniforms,
-                                    read_uniform,
-                                    base: Compute {
-                                        compile: api.compile,
-                                        reflect: api.reflect,
-                                        destroy: api.destroy,
-                                        submit,
-                                        map,
-                                        unmap,
-                                        gpu_id: api.gpu_id,
-                                        grid: api.grid,
-                                        submit_1d,
-                                        read_dispatch,
+        g31_abi::ComputeRobust {
+            standard: robust::submit::<0>,
+            visibility: robust::submit::<1>,
+            subgroup: robust::submit::<2>,
+            ballot: robust::submit::<3>,
+            dot: robust::submit::<4>,
+            uniform_block: unsafe { core().compute_robust().unwrap().uniform_block },
+            base: g31_abi::ComputeDot {
+                compile_dot: compute_cases::compile,
+                destroy_dot: compute_cases::destroy,
+                submit_dot: compute_cases::submit,
+                base: g31_abi::ComputeLayout {
+                    compile_layout: unsafe { core().compute_layout().unwrap().compile_layout },
+                    base: g31_abi::ComputeBallot {
+                        compile_ballot: ballots::compile,
+                        destroy_ballot: ballots::destroy,
+                        submit_ballot: ballots::submit,
+                        base: g31_abi::ComputeSubgroup {
+                            compile_subgroup: subgroups::compile,
+                            destroy_subgroup: subgroups::destroy,
+                            submit_subgroup: subgroups::submit,
+                            base: g31_abi::ComputeVisibility {
+                                compile_visibility: ordering::compile,
+                                destroy_visibility: ordering::destroy,
+                                submit_visibility: ordering::submit,
+                                base: g31_abi::ComputeAddress {
+                                    buffer_address: pointers::va,
+                                    compile_address: pointers::compile,
+                                    destroy_address: pointers::destroy,
+                                    submit_address: pointers::submit,
+                                    base: ComputeUniforms {
+                                        uniforms: ext.uniforms,
+                                        read_uniform,
+                                        base: Compute {
+                                            compile: api.compile,
+                                            reflect: api.reflect,
+                                            destroy: api.destroy,
+                                            submit,
+                                            map,
+                                            unmap,
+                                            gpu_id: api.gpu_id,
+                                            grid: api.grid,
+                                            submit_1d,
+                                            read_dispatch,
+                                        },
                                     },
                                 },
                             },
@@ -642,6 +652,20 @@ fn loader_vk04_submit() {
             .push_next(&mut transitive);
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
+        robust::exercise(
+            physical,
+            gpa,
+            open,
+            get_features2,
+            symbol!(
+                c"vkGetPhysicalDeviceFeatures",
+                PFN_vkGetPhysicalDeviceFeatures
+            ),
+            symbol!(
+                c"vkGetPhysicalDeviceProperties2",
+                PFN_vkGetPhysicalDeviceProperties2
+            ),
+        );
         compute_cases::exercise(
             physical,
             gpa,
@@ -814,6 +838,26 @@ fn loader_vk04_submit() {
                 vk::Result::SUCCESS
             );
             graphics::exercise(d, gpa, dynamic);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+            let base = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
+            let mut flags = vk::PhysicalDeviceVulkan13Features::default()
+                .dynamic_rendering(dynamic)
+                .synchronization2(true);
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_features(&base)
+                .push_next(&mut flags);
+            let mut handle = vk::Device::null();
+            assert_eq!(
+                open(physical, &info, ptr::null(), &mut handle),
+                vk::Result::SUCCESS
+            );
+            graphics::robust::exercise(handle, gpa, dynamic);
+            let api = ash::Device::load_with(
+                |name| gpa(handle, name.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+                handle,
+            );
+            api.destroy_device(None);
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
         for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([

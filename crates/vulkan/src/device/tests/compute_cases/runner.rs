@@ -11,11 +11,24 @@ pub(super) struct Runner<'a> {
     fence: vk::Fence,
     pipeline: vk::Pipeline,
     pub output: Storage<'a>,
+    shift: u32,
 }
 impl<'a> Runner<'a> {
     pub fn new(target: Target<'a>, input: Input, bytes: u64) -> Self {
+        Self::with_shift(target, input, bytes, 0)
+    }
+    pub fn with_shift(target: Target<'a>, input: Input, bytes: u64, shift: u32) -> Self {
+        Self::bindings(target, input, bytes, shift, false)
+    }
+    pub fn bindings(target: Target<'a>, input: Input, bytes: u64, shift: u32, late: bool) -> Self {
+        assert!(!late || input == Input::Buffer && shift == 0);
         let d = target.device;
-        let offset = 68u64.next_multiple_of(target.storage_align);
+        let offset = 68u64.next_multiple_of(target.storage_align) + u64::from(shift);
+        let storage = if shift == 0 {
+            Descriptor::STORAGE_BUFFER
+        } else {
+            Descriptor::STORAGE_BUFFER_DYNAMIC
+        };
         let output = Storage::new(d, target.coherent, offset, bytes, Usage::STORAGE_BUFFER);
         let binding = |id, ty, n| {
             vk::DescriptorSetLayoutBinding::default()
@@ -25,8 +38,8 @@ impl<'a> Runner<'a> {
                 .stage_flags(Stages::COMPUTE)
         };
         let size = |ty, n| vk::DescriptorPoolSize::default().ty(ty).descriptor_count(n);
-        let mut bindings = vec![binding(0, Descriptor::STORAGE_BUFFER, 1)];
-        let mut sizes = vec![size(Descriptor::STORAGE_BUFFER, 1)];
+        let mut bindings = vec![binding(0, storage, 1)];
+        let mut sizes = vec![size(storage, 1)];
         if let Some((ty, n)) = input.binding() {
             if input == Input::Inline {
                 // Preserve binding numbers without sparse inline gaps on
@@ -38,17 +51,28 @@ impl<'a> Runner<'a> {
         }
         // SAFETY: the fixture owns all handles until the last fence retires.
         unsafe {
-            let schema = d
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                    None,
-                )
-                .unwrap();
+            let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 2];
+            let mut extra =
+                vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+            let schema = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+            let schema = if late {
+                schema
+                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .push_next(&mut extra)
+            } else {
+                schema
+            };
+            let schema = d.create_descriptor_set_layout(&schema, None).unwrap();
             let mut inline = vk::DescriptorPoolInlineUniformBlockCreateInfo::default()
                 .max_inline_uniform_block_bindings(1);
             let desc = vk::DescriptorPoolCreateInfo::default()
                 .pool_sizes(&sizes)
                 .max_sets(1);
+            let desc = if late {
+                desc.flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            } else {
+                desc
+            };
             let desc = if input == Input::Inline {
                 desc.push_next(&mut inline)
             } else {
@@ -65,7 +89,7 @@ impl<'a> Runner<'a> {
                 .unwrap()[0];
             let range;
             let layout = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-            let layout = if let Input::Push(n) = input {
+            let layout = if let Input::Push(n @ 1..) = input {
                 range = [vk::PushConstantRange::default()
                     .size(n)
                     .stage_flags(Stages::COMPUTE)];
@@ -74,17 +98,6 @@ impl<'a> Runner<'a> {
                 layout
             };
             let layout = d.create_pipeline_layout(&layout, None).unwrap();
-            let view = [vk::DescriptorBufferInfo::default()
-                .buffer(output.buffer)
-                .offset(offset)
-                .range(bytes)];
-            d.update_descriptor_sets(
-                &[vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .descriptor_type(Descriptor::STORAGE_BUFFER)
-                    .buffer_info(&view)],
-                &[],
-            );
             let pool = d
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
@@ -100,7 +113,7 @@ impl<'a> Runner<'a> {
                 )
                 .unwrap()[0];
             let fence = d.create_fence(&Default::default(), None).unwrap();
-            Self {
+            let runner = Self {
                 d,
                 schema,
                 layout,
@@ -111,14 +124,41 @@ impl<'a> Runner<'a> {
                 fence,
                 pipeline: vk::Pipeline::null(),
                 output,
-            }
+                shift,
+            };
+            runner.storage_range(bytes);
+            runner
+        }
+    }
+
+    pub fn storage_range(&self, bytes: u64) {
+        let ty = if self.shift == 0 {
+            Descriptor::STORAGE_BUFFER
+        } else {
+            Descriptor::STORAGE_BUFFER_DYNAMIC
+        };
+        let view = [vk::DescriptorBufferInfo::default()
+            .buffer(self.output.buffer)
+            .offset(self.output.offset - u64::from(self.shift))
+            .range(bytes)];
+        unsafe {
+            self.d.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .descriptor_type(ty)
+                    .buffer_info(&view)],
+                &[],
+            );
         }
     }
     pub fn uniform(&self, input: Input, buffer: vk::Buffer, offset: u64) {
+        self.uniform_range(input, buffer, offset, 128);
+    }
+    pub fn uniform_range(&self, input: Input, buffer: vk::Buffer, offset: u64, bytes: u64) {
         let view = [vk::DescriptorBufferInfo::default()
             .buffer(buffer)
             .offset(offset)
-            .range(128)];
+            .range(bytes)];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.set)
             .dst_binding(3)
@@ -138,6 +178,14 @@ impl<'a> Runner<'a> {
         unsafe { self.d.update_descriptor_sets(&[write], &[]) };
     }
     pub fn compile(&mut self, code: &[u8], local: Option<u32>) {
+        self.compile_flags(code, local, vk::PipelineShaderStageCreateFlags::empty());
+    }
+    pub fn compile_flags(
+        &mut self,
+        code: &[u8],
+        local: Option<u32>,
+        flags: vk::PipelineShaderStageCreateFlags,
+    ) {
         let words: Vec<_> = code
             .as_chunks::<4>()
             .0
@@ -157,6 +205,7 @@ impl<'a> Runner<'a> {
                 .unwrap();
             let stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(Stages::COMPUTE)
+                .flags(flags)
                 .module(module)
                 .name(c"main");
             let stage = if local.is_some() {
@@ -182,6 +231,15 @@ impl<'a> Runner<'a> {
         }
     }
     pub fn record(&self, groups: u32, offsets: &[u32], push: &[u32]) {
+        self.dispatch(groups, offsets, push, None);
+    }
+    pub fn dispatch(
+        &self,
+        groups: u32,
+        offsets: &[u32],
+        push: &[u32],
+        indirect: Option<&Storage<'_>>,
+    ) {
         let (d, cmd) = (self.d, self.cmd);
         let point = vk::PipelineBindPoint::COMPUTE;
         unsafe {
@@ -196,7 +254,11 @@ impl<'a> Runner<'a> {
                 bytes.fill(0xcc);
                 std::hint::black_box(bytes);
             }
-            d.cmd_dispatch(cmd, groups, 1, 1);
+            if let Some(buffer) = indirect {
+                d.cmd_dispatch_indirect(cmd, buffer.buffer, buffer.offset);
+            } else {
+                d.cmd_dispatch(cmd, groups, 1, 1);
+            }
             let visible = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::HOST_READ)];
@@ -213,7 +275,10 @@ impl<'a> Runner<'a> {
         }
     }
     pub fn submit(&self) {
-        self.output.initialize(&[]);
+        self.submit_with(&[]);
+    }
+    pub fn submit_with(&self, initial: &[[u32; 4]]) {
+        self.output.initialize(initial);
         let d = self.d;
         unsafe {
             let queue = d.get_device_queue(0, 0);

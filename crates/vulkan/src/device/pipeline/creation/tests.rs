@@ -47,7 +47,7 @@ pub(in crate::device) fn ballot_host(mask: u32) -> ash::Device {
         d.full_subgroups = true;
     })
 }
-fn fixture(
+pub(in crate::device) fn fixture(
     enabled: bool,
     maintenance4: bool,
     configure: impl FnOnce(&mut Logical, &'static g31_abi::Api),

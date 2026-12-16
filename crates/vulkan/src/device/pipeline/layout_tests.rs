@@ -1,7 +1,7 @@
 //! Compile the same declarations through the ICD and the actual core ABI.
 //! Command inspection ends before execution. The test BO has no render fd.
 use super::*;
-use creation::tests::{arithmetic_host, shader};
+use creation::tests::{fixture, shader};
 use vk::{DescriptorType as Ty, PipelineCreationFeedbackFlags as Feedback};
 
 const STAGE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
@@ -20,7 +20,15 @@ struct Host {
 }
 impl Host {
     fn new(enabled: bool, data: &[u8], ty: Ty, count: u32) -> Self {
-        let d = arithmetic_host(enabled, false, false, false, true);
+        Self::configured(enabled, false, data, ty, count)
+    }
+
+    fn configured(enabled: bool, robust: bool, data: &[u8], ty: Ty, count: u32) -> Self {
+        let d = fixture(true, true, |d, _| {
+            d.arithmetic.standard_layout = enabled;
+            d.inline = true;
+            d.robust = robust;
+        });
         let bindings = [(0, Ty::STORAGE_BUFFER, 1), (3, ty, count)].map(|(index, kind, n)| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(index)
@@ -268,11 +276,15 @@ fn mixed_cache_import_skips_only_disabled_entries_and_rechecks_merged_hits() {
 
 impl Host {
     fn record(&self, range: u64) -> Result {
+        self.capture(BLOCK, range)
+    }
+
+    fn capture(&self, shader_bytes: &[u8], range: u64) -> Result {
         const BASE: u64 = 64;
         const OFFSET: u64 = 128;
         const WORDS: [u32; 4] = [0xdeadbeef, 0xfffffff9, 0x5a5a5a5a, 0x80000017];
         let d = &self.d;
-        let pipeline = self.pipeline(BLOCK, false)?;
+        let pipeline = self.pipeline(shader_bytes, false)?;
         let inline = self.ty == Ty::INLINE_UNIFORM_BLOCK;
         let delta = (self.ty == Ty::UNIFORM_BUFFER_DYNAMIC).then_some(32u32);
         // SAFETY: inert allocation, retained through capture. Inspect only
@@ -357,30 +369,39 @@ impl Host {
             d.cmd_bind_pipeline(cmd, point, pipeline);
             d.cmd_dispatch(cmd, 3, 1, 1);
             let result = d.end_command_buffer(cmd).map(|()| {
-                let calls = queue::inspect_dispatches(&cmd.get().unwrap().stream).unwrap();
-                let [call] = calls.as_slice() else {
-                    panic!("expected one dispatch")
-                };
-                assert_eq!(
-                    (call.groups_x, call.output.offset, call.output.range),
-                    (3, BASE + 12, 84)
-                );
-                if inline {
-                    assert!(call.reads.is_empty());
+                // An executable can be admitted repeatedly. Both captures
+                // must retain the same effective offsets and zeroed tail.
+                let stream = &cmd.get().unwrap().stream;
+                let first = queue::inspect_dispatches(stream).unwrap();
+                let second = queue::inspect_dispatches(stream).unwrap();
+                for calls in [first, second] {
+                    let [call] = calls.as_slice() else {
+                        panic!("expected one dispatch")
+                    };
                     assert_eq!(
-                        call.push,
-                        [WORDS[1], WORDS[3]].map(u32::to_ne_bytes).as_flattened()
+                        (call.groups_x, call.output.offset, call.output.range),
+                        (3, BASE + 12, 84)
                     );
-                } else {
-                    assert_eq!(call.reads.len(), 2);
-                    assert_eq!(call.push, [0; 8]);
-                    for (i, (at, view)) in call.reads.iter().enumerate() {
-                        let start = BASE + OFFSET + u64::from(delta.unwrap_or(0));
+                    if inline {
+                        assert!(call.reads.is_empty());
                         assert_eq!(
-                            (*at, view.offset, view.range),
-                            (i * 4, start + [4, 12][i], 4)
+                            call.push,
+                            [WORDS[1], WORDS[3]].map(u32::to_ne_bytes).as_flattened()
                         );
-                        assert!(Arc::ptr_eq(&view.memory, &call.output.memory));
+                    } else {
+                        assert_eq!(
+                            call.reads.len(),
+                            usize::from(range >= 8) + usize::from(range >= 16)
+                        );
+                        assert_eq!(call.push, [0; 8]);
+                        for (i, (at, view)) in call.reads.iter().enumerate() {
+                            let start = BASE + OFFSET + u64::from(delta.unwrap_or(0));
+                            assert_eq!(
+                                (*at, view.offset, view.range),
+                                (i * 4, start + [4, 12][i], 4)
+                            );
+                            assert!(Arc::ptr_eq(&view.memory, &call.output.memory));
+                        }
                     }
                 }
             });
@@ -406,4 +427,139 @@ fn compact_reads_require_the_last_word_after_each_descriptor_base() {
     assert_eq!(inline.record(16), Ok(()));
     let short = Host::new(true, &[], Ty::INLINE_UNIFORM_BLOCK, 12);
     assert_eq!(short.check(BLOCK, false), Err(INVALID));
+}
+
+// Grow the active array, append an unused array at a distant offset or
+// add an unused scalar in the ordinary (no compact feature) profile.
+// All three forms retain exactly two reads, at byte offsets 4 and 12.
+#[derive(Clone, Copy)]
+enum Growth {
+    ActiveArray,
+    InactiveArray,
+    InactiveScalar,
+}
+fn sized_block(bytes: u32, growth: Growth) -> Vec<u8> {
+    const PLAIN: &[u8] = include_bytes!(
+        "../../../../compiler/tests/shaders/standard-layout/scalar-std140-vulkan1.2-opt.spv"
+    );
+    let plain = matches!(growth, Growth::InactiveScalar);
+    let mut w: Vec<_> = if plain { PLAIN } else { BLOCK }
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let mut i = 5;
+    let mut array = 0;
+    let mut length = 0;
+    let mut block = 0;
+    let mut decoration = 0;
+    while i < w.len() {
+        let n = (w[i] >> 16) as usize;
+        match (w[i] as u16, n) {
+            (28, 4) => {
+                array = w[i + 1];
+                length = w[i + 3];
+            }
+            (30, 3) if array != 0 && w[i + 2] == array => block = i,
+            (30, 4) if plain => block = i,
+            (72, 5) if plain && w[i + 3] == 35 && w[i + 2] == 1 => w[i + 4] = 12,
+            (71, _) if decoration == 0 => decoration = i,
+            _ => (),
+        }
+        i += n;
+    }
+    assert!(decoration != 0 && block != 0);
+    if plain {
+        let ty = w[block + 1];
+        let first = (decoration..block)
+            .find(|&i| w[i] == 5 << 16 | 72 && w[i + 1..i + 4] == [ty, 0, 35])
+            .unwrap();
+        w[first + 4] = 4;
+        w[block] = 5 << 16 | 30;
+        w.insert(block + 4, w[block + 2]);
+        w.splice(decoration..decoration, [5 << 16 | 72, ty, 2, 35, bytes - 4]);
+    } else if matches!(growth, Growth::InactiveArray) {
+        let ty = w[block + 1];
+        w[block] = 4 << 16 | 30;
+        w.insert(block + 3, array);
+        w.splice(
+            decoration..decoration,
+            [5 << 16 | 72, ty, 1, 35, bytes - 16],
+        );
+    } else {
+        let mut i = 5;
+        while i < block {
+            if w[i] == 4 << 16 | 43 && w[i + 2] == length {
+                assert_eq!(w[i + 3], 4);
+                w[i + 3] = bytes / 4;
+                break;
+            }
+            i += (w[i] >> 16) as usize;
+        }
+        assert!(i < block);
+    }
+    w.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+fn declared_limits_survive_merge_import_and_robust_descriptor_replay() {
+    // Warm both legal inline sizes and UBO-only sizes together. Even an
+    // executable compiled before layout rejection must be rechecked on hit.
+    for growth in [
+        Growth::ActiveArray,
+        Growth::InactiveArray,
+        Growth::InactiveScalar,
+    ] {
+        let compact = !matches!(growth, Growth::InactiveScalar);
+        let [small, inline_over, full, buffer_over] =
+            [256, 260, 16384, 16388].map(|size| sized_block(size, growth));
+        let mut producer = Host::new(true, &[], Ty::UNIFORM_BUFFER, 1);
+        for code in [&small, &inline_over, &full] {
+            assert_eq!(producer.check(code, false), Ok(compact));
+        }
+        assert_eq!(producer.check(&buffer_over, false), Err(INVALID));
+        let mixed = producer.merge();
+        for robust in [false, true] {
+            for ty in [
+                Ty::UNIFORM_BUFFER,
+                Ty::UNIFORM_BUFFER_DYNAMIC,
+                Ty::INLINE_UNIFORM_BLOCK,
+            ] {
+                let inline = ty == Ty::INLINE_UNIFORM_BLOCK;
+                let mut h =
+                    Host::configured(compact, robust, &mixed, ty, if inline { 256 } else { 1 });
+                for _ in 0..2 {
+                    assert_eq!(h.check(&small, true), Ok(compact));
+                    for code in [&inline_over, &full] {
+                        assert_eq!(
+                            h.check(code, true),
+                            if inline { Err(INVALID) } else { Ok(compact) }
+                        );
+                    }
+                    assert_eq!(h.check(&buffer_over, true), Err(INVALID));
+                    h.merge();
+                }
+                // A short bound UBO and an oversized *declaration* are
+                // independent. Only the former is affected by robustness.
+                if inline {
+                    assert_eq!(h.capture(&small, 16), Ok(()));
+                    assert_eq!(h.capture(&inline_over, 16), Err(INVALID));
+                } else {
+                    assert_eq!(h.capture(&full, 16), Ok(()));
+                    assert_eq!(
+                        h.capture(&full, 15),
+                        if robust { Ok(()) } else { Err(INVALID) }
+                    );
+                    assert_eq!(h.capture(&buffer_over, 16), Err(INVALID));
+                }
+                let cold = Host::configured(compact, robust, &[], ty, if inline { 256 } else { 1 });
+                assert_eq!(
+                    cold.check(if inline { &inline_over } else { &buffer_over }, false),
+                    Err(INVALID)
+                );
+            }
+        }
+    }
 }

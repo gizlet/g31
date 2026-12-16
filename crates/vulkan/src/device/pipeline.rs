@@ -36,6 +36,7 @@ impl Object for vk::ShaderModule {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct PipelineLayout {
+    pub robust: bool,
     pub device: vk::Device,
     pub sets: Vec<Layout>,
     pub push: usize,
@@ -160,7 +161,7 @@ impl Recorded {
         } else {
             self.kernel.required(self.groups_x)?
         };
-        if bytes > output.range {
+        if output.range == 0 || (bytes > output.range && !self.kernel.layout.robust) {
             return Err(Error::InvalidRange);
         }
         Ok(output)
@@ -252,7 +253,8 @@ impl Invocation {
         } else {
             self.groups_x
         };
-        if self.kernel.required(groups_x)? > self.output.range {
+        let short = self.kernel.required(groups_x)? > self.output.range;
+        if self.output.range == 0 || (short && !self.kernel.layout.robust) {
             return Err(Error::InvalidRange);
         }
         if !self.belongs_to(render) {
@@ -263,7 +265,29 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if matches!(self.kernel.program.profile, cache::Profile::Dot(_)) {
+            if self.kernel.layout.robust {
+                // Only enabled logical devices can take this path. BDA
+                // dispatches use a separate address and lifetime contract.
+                let robust = render.api.compute_robust().ok_or(Error::DeviceLost)?;
+                let submit = match self.kernel.program.profile {
+                    cache::Profile::Standard | cache::Profile::CompactUniform => robust.standard,
+                    cache::Profile::Subgroup(_) => robust.subgroup,
+                    cache::Profile::Ballot(_) => robust.ballot,
+                    cache::Profile::Dot(_) => robust.dot,
+                    cache::Profile::Visibility(_) => robust.visibility,
+                    cache::Profile::Address(_) => return Err(Error::InvalidRange),
+                };
+                submit(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    groups_x,
+                    self.output.range,
+                )
+            } else if matches!(self.kernel.program.profile, cache::Profile::Dot(_)) {
                 let ops = render.api.compute_dot().ok_or(Error::DeviceLost)?;
                 (ops.submit_dot)(
                     render.device,
@@ -388,6 +412,7 @@ unsafe extern "system" fn layout(
             out,
             alloc,
             Arc::new(PipelineLayout {
+                robust: device.get()?.robust,
                 device,
                 sets,
                 push,

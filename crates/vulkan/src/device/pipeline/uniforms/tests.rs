@@ -10,7 +10,7 @@ const LIMIT: u64 = 16384;
 const EXTRA: u64 = 2 * LIMIT + 128;
 const DELTA: u32 = 32;
 
-fn host() -> ash::Device {
+fn host(robust: bool) -> ash::Device {
     // SAFETY: use the linked compiler and an inspection-only command queue.
     unsafe {
         let api = g31_abi::resolve(
@@ -19,6 +19,7 @@ fn host() -> ash::Device {
         )
         .unwrap();
         let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
+        logical.robust = robust;
         logical.inline = true;
         logical.inline_update = true;
         logical.uniform_update = true;
@@ -99,7 +100,10 @@ struct Case {
 
 impl Case {
     fn new() -> Self {
-        let api = host();
+        Self::with_robust(false)
+    }
+    fn with_robust(robust: bool) -> Self {
+        let api = host(robust);
         // SAFETY: all descriptor arrays and extension structures remain
         // available during their calls. Handles belong to this device.
         unsafe {
@@ -177,7 +181,11 @@ impl Case {
                 .unwrap();
             let pipeline = build(&api, layout, &words(MIXED)).unwrap();
             let commands = api
-                .create_command_pool(&vk::CommandPoolCreateInfo::default(), None)
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )
                 .unwrap();
             let cmd = api
                 .allocate_command_buffers(
@@ -350,6 +358,45 @@ fn mixed_push_inline_and_deferred_uniform_reads_survive_two_admissions() {
     assert!(c.inspect().is_err());
     snapshot(&first[0], 0xff00_0107, 0x8000_0011, 32);
     snapshot(&second[0], 3, 99, LIMIT + 64);
+}
+
+#[test]
+fn robust_ubo_zeroes_only_incomplete_words_and_rechecks_late_bindings() {
+    let c = Case::with_robust(true);
+    c.record().unwrap();
+    c.inline(4, 7);
+    c.inline(252, 13);
+    assert!(c.inspect().is_err());
+    c.bind(0, 4, Ty::UNIFORM_BUFFER, 32, LIMIT);
+    let complete = c.inspect().unwrap();
+    for n in [1, 2, 3, 4, LIMIT - 4, LIMIT - 3, LIMIT - 2, LIMIT - 1] {
+        c.bind(0, 4, Ty::UNIFORM_BUFFER, 32, n);
+        let actual = c.inspect().unwrap();
+        let v = &actual[0];
+        assert_eq!(v.reads.len(), 1);
+        assert_eq!(
+            (v.reads[0].0, v.reads[0].1.offset),
+            (20, BASE + EXTRA + u64::from(DELTA) + 16)
+        );
+        assert_eq!(
+            v.push,
+            [13u32, 27, 7, 13, 0, 0]
+                .map(u32::to_ne_bytes)
+                .as_flattened()
+        );
+        snapshot(&complete[0], 7, 13, 32);
+    }
+    c.bind(0, 4, Ty::UNIFORM_BUFFER, 32, 1);
+    for n in 16..20 {
+        c.bind(1, 3, Ty::UNIFORM_BUFFER_DYNAMIC, EXTRA, n);
+        c.record().unwrap();
+        let v = c.inspect().unwrap();
+        assert!(v[0].reads.is_empty());
+        assert_eq!(v[0].push[16..], [0; 8]);
+    }
+    // The shifted descriptor itself still has to fit the binding.
+    c.bind(1, 3, Ty::UNIFORM_BUFFER_DYNAMIC, EXTRA + 96, 4);
+    assert_eq!(c.record(), Err(INVALID));
 }
 
 #[test]

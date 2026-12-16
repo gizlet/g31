@@ -168,11 +168,7 @@ impl View {
         } else {
             info.range
         };
-        if !info.offset.is_multiple_of(4)
-            || range == 0
-            || range > available
-            || (usage == vk::BufferUsageFlags::STORAGE_BUFFER && range < 4)
-        {
+        if !info.offset.is_multiple_of(4) || range == 0 || range > available {
             return Err(INVALID);
         }
         Ok(Descriptor {

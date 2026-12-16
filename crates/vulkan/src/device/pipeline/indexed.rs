@@ -8,9 +8,9 @@ const SHADER: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 const BASE: u64 = 16;
 
 fn host() -> ash::Device {
-    host_features(false)
+    host_features(false, false)
 }
-fn host_features(maintenance4: bool) -> ash::Device {
+fn host_features(maintenance4: bool, robust: bool) -> ash::Device {
     // SAFETY: the test CPU queue exposes the regular ICD PFN table.
     unsafe {
         let api = g31_abi::resolve(
@@ -20,6 +20,7 @@ fn host_features(maintenance4: bool) -> ash::Device {
         .unwrap();
         let mut logical = Logical::new(queue::host_fixture(), &*(api.compute)(), true, true);
         logical.maintenance4 = maintenance4;
+        logical.robust = robust;
         let device = vk::Device::new_handle(
             logical,
             Allocator::default(),
@@ -95,7 +96,23 @@ impl Case {
         push_size: u32,
         maintenance4: bool,
     ) -> Self {
-        let api = host_features(maintenance4);
+        Self::with_device(
+            host_features(maintenance4, false),
+            dynamic,
+            late,
+            size,
+            spv,
+            push_size,
+        )
+    }
+    fn with_device(
+        api: ash::Device,
+        dynamic: bool,
+        late: bool,
+        size: u64,
+        spv: &[u8],
+        push_size: u32,
+    ) -> Self {
         let ty = if dynamic {
             vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
         } else {
@@ -319,6 +336,69 @@ fn explicit_dynamic_ranges_hold_across_offsets_and_push_overwrites() {
         case.write(offset, size);
         assert_eq!(case.dispatch(&[0], [3, 1, 1]), Err(INVALID));
     }
+}
+
+#[test]
+fn robust_storage_keeps_effective_lengths_and_rejects_invalid_bindings() {
+    for enabled in [false, true] {
+        let c = Case::with_device(host_features(false, enabled), true, false, 224, SPIRV, 8);
+        for range in [1, 2, 3, 4, 27, 28, 29, 80, 81, 82, 83, 84, 85] {
+            c.write(8, range);
+            let result = c.dispatch(&[32], [3, 1, 1]);
+            if !enabled && range < 84 {
+                assert_eq!(result, Err(INVALID));
+                continue;
+            }
+            result.unwrap();
+            let work = c.inspect().unwrap();
+            assert_eq!(
+                (work[0].output.offset, work[0].output.range),
+                (BASE + 40, range)
+            );
+            assert_eq!(work[0].kernel.layout.robust, enabled);
+        }
+        for (at, range, shift) in [
+            (8, 0, 0),
+            (8, 3, 216),
+            (8, 16, 2),
+            (8, 217, 0),
+            (8, vk::WHOLE_SIZE, 4),
+        ] {
+            c.write(at, range);
+            assert_eq!(c.dispatch(&[shift], [3, 1, 1]), Err(INVALID));
+        }
+    }
+}
+
+#[test]
+fn robust_storage_update_after_bind_pins_each_admissions_range() {
+    let mut c = Case::with_device(host_features(false, true), false, true, 224, SPIRV, 8);
+    c.dispatch(&[], [3, 1, 1]).unwrap();
+    assert!(c.inspect().is_err());
+    c.write(4, 84);
+    let full = c.inspect().unwrap();
+    for n in [83, 1, 3, 12] {
+        c.write(8, n);
+        let current = c.inspect().unwrap();
+        assert_eq!(
+            (current[0].output.offset, current[0].output.range),
+            (BASE + 8, n)
+        );
+        assert_eq!(
+            (full[0].output.offset, full[0].output.range),
+            (BASE + 4, 84)
+        );
+    }
+    c.write(12, 213);
+    assert!(c.inspect().is_err());
+    c.write(0, 1);
+    let last = c.inspect().unwrap();
+    unsafe {
+        c.api.destroy_buffer(c.buffer, None);
+    }
+    c.buffer = vk::Buffer::null();
+    assert!(c.inspect().is_err());
+    assert_eq!(last[0].output.range, 1);
 }
 
 #[test]

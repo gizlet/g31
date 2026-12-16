@@ -256,7 +256,13 @@ impl Bound {
             };
             let mut view = v.shifted(self.delta(s))?;
             if u64::from(offset) + 4 > view.range {
-                return Err(INVALID);
+                // A missing binding, stale allocation, or invalid dynamic
+                // offset was already rejected. Never map a partial word.
+                return if pipeline.robust {
+                    Ok(Some(Uniform::Inline([0; 4])))
+                } else {
+                    Err(INVALID)
+                };
             }
             view.offset = view.offset.checked_add(u64::from(offset)).ok_or(INVALID)?;
             view.range = 4;

@@ -3,10 +3,13 @@
 //! Only accepted submissions hold strong references to device allocations.
 mod blit;
 mod compile;
+mod robust;
 use super::*;
 use crate::queue::Render;
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle as Token};
 use g31_execution::{Access, Mode, Stage};
+use robust::Fetch;
+pub(crate) use robust::VertexScratch;
 use std::sync::Weak;
 
 pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
@@ -105,6 +108,7 @@ struct Input {
     end: u64,
 }
 struct Vertices<M, P> {
+    fetch: Fetch,
     buffer: M,
     pipeline: P,
     offset: u64,
@@ -282,16 +286,18 @@ impl Recorded {
                     .filter(|b| b.memory.live())
                     .ok_or(Error::StaleObject)?;
                 let pipeline = v.pipeline.upgrade().ok_or(Error::StaleObject)?;
-                if Arc::ptr_eq(&binding.memory, &target.backing.memory) {
-                    // Only the sampled draw ABI permits sharing an allocation.
-                    // The recorded offset includes vertex binding and firstVertex.
-                    let end = v.offset + u64::from(v.count - 1) * u64::from(pipeline.stride) + 8;
+                if Arc::ptr_eq(&binding.memory, &target.backing.memory)
+                    && let Some(range) = v.range(pipeline.stride)
+                {
+                    // Only the bytes read by the draw (or boundary copy)
+                    // must be disjoint from all planes of this target mip.
                     let dst = target.backing.offset + level.offset;
-                    if pipeline.sampled.is_none() || (v.offset < dst + level.bytes && dst < end) {
+                    if range.start < dst + level.bytes && dst < range.end {
                         return Err(Error::InvalidRange);
                     }
                 }
                 Some(Vertices {
+                    fetch: v.fetch,
                     buffer: binding.memory.clone(),
                     pipeline,
                     offset: v.offset,
@@ -429,9 +435,9 @@ impl Invocation {
         let src = self
             .vertices
             .as_ref()
-            .map(|v| {
-                let end = v.offset + u64::from(v.count - 1) * u64::from(v.pipeline.stride) + 8;
-                access(&v.buffer, v.offset..end, Stage::Vertex, Mode::Read)
+            .and_then(|v| {
+                let range = v.range(v.pipeline.stride)?;
+                Some(access(&v.buffer, range, Stage::Vertex, Mode::Read))
             })
             .or_else(|| {
                 self.resolve_src
@@ -527,7 +533,11 @@ impl Invocation {
             info.vertices = v.buffer.bo;
             info.vertex_count = v.count;
             info.vertex_offset = v.offset;
-            info.vertex_stride = v.pipeline.stride;
+            info.vertex_stride = match v.fetch {
+                Fetch::Direct => v.pipeline.stride,
+                Fetch::Prepared => 8,
+                Fetch::Boundary(_) => return Err(Error::InvalidRange),
+            };
             program = v.pipeline.program.raw;
         }
         // SAFETY: handles and immutable program stay live through retirement.
@@ -681,9 +691,7 @@ unsafe extern "system" fn draw(
             let count = count / 3 * 3;
             let stride = u64::from(p.stride);
             let mut at = input.offset + u64::from(p.offset) + u64::from(first) * stride;
-            if !at.is_multiple_of(4) || at + u64::from(count - 1) * stride + 8 > input.end {
-                return Err(INVALID);
-            }
+            let (count, tail) = robust::split(at, input.end, p.stride, count, p.layout.robust)?;
             // The simple vertex shader has no side effects. If no sample is
             // writable the load clear still belongs to the scope's next draw.
             if p.mask == 0 {
@@ -694,10 +702,9 @@ unsafe extern "system" fn draw(
             if count.div_ceil(per_batch) as usize > queue::MAX_OPS {
                 return Err(OOM);
             }
-            let mut left = count;
-            while left > 0 {
-                let n = left.min(per_batch);
+            let mut emit = |at, n, fetch| {
                 let vertices = Vertices {
+                    fetch,
                     buffer: input.binding.clone(),
                     pipeline: state.pipeline.clone(),
                     offset: at,
@@ -713,9 +720,17 @@ unsafe extern "system" fn draw(
                         clear: scope.clear.take(),
                         vertices: Some(vertices),
                     })
-                    .map_err(error)?;
+                    .map_err(error)
+            };
+            let mut left = count;
+            while left > 0 {
+                let n = left.min(per_batch);
+                emit(at, n, Fetch::Direct)?;
                 at += u64::from(n) * stride;
                 left -= n;
+            }
+            if let Some(n) = tail {
+                emit(at, 3, Fetch::Boundary(n))?;
             }
             Ok(())
         })
