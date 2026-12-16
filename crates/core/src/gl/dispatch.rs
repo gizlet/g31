@@ -157,6 +157,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
     binding.trace_lists = binding.mesh_lists
         && std::env::var_os("G31_GL_LIST_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    binding.dual_alu = diagnostic
+        && std::env::var_os("G31_GL_DUAL_ALU").as_deref() == Some(std::ffi::OsStr::new("1"));
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {

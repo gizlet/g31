@@ -6,6 +6,8 @@
 //! compiler or generated packer is linked or called here.
 use crate::Error;
 pub mod blend;
+mod forward;
+pub use forward::Forward;
 mod blit;
 pub(crate) use blit::blit_program;
 pub(crate) mod record;
@@ -543,6 +545,8 @@ pub enum GraphicsOp {
         src: u8,
         word: u8,
     },
+    /// FP32 FMA-to-ADD passthrough with one ADD write.
+    Forward(Forward),
     Viewport(u8),
     VaryingAddress(u8),
     StoreVarying,
@@ -600,6 +604,7 @@ impl GraphicsOp {
                     | SelectWord { .. }
                     | Move { .. }
                     | Arithmetic { .. }
+                    | Forward(_)
                     | ArithmeticPush { .. }
                     | Interpolate
                     | PointCoord
@@ -843,6 +848,7 @@ impl GraphicsOp {
                 let bits = u128::from_le_bytes(bytes);
                 ((bits & ((1 << 83) - 1)) | (header << 83)).to_le_bytes()
             }
+            Forward(pair) => pair.encode(header)?,
             Viewport(axis) => {
                 if axis >= 3 {
                     return Err(Error::InvalidRegister);

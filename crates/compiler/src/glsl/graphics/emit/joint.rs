@@ -152,10 +152,13 @@ impl Emitter<'_> {
                 uses[s] += 1;
             }
         }
+        let mut previous = None;
         for (i, node) in ordered.enumerate() {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
                 continue;
             }
+            let forward = source.dual_alu
+                && previous.is_some_and(|id| uses[id] == 1 && node.sources().any(|s| s == id));
             let start = self.instructions.len();
             for s in node.sources() {
                 self.ensure(s, &mut regs, &mut free)?;
@@ -189,6 +192,20 @@ impl Emitter<'_> {
                 self.emit(Op::ArithmeticPush { dst, op, src, word })?;
             } else {
                 self.emit(Op::Arithmetic { dst, op })?;
+            }
+            // No intervening push or message is allowed. A single
+            // remaining use counts output roots too, so no later lane
+            // can observe the discarded physical register write.
+            previous = Some(i);
+            if forward
+                && start != 0
+                && self.instructions.len() == start + 1
+                && let Some(pair) =
+                    self.instructions[start - 1].forward_to(self.instructions[start])
+            {
+                self.instructions[start - 1] = pair;
+                self.instructions.pop();
+                previous = None;
             }
             regs[i] = dst;
         }

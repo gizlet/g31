@@ -183,6 +183,15 @@ without sharing. Eligible floating-point operations can read a single
 push word through the fast access unit (FAU). Other sources retain their
 original order and arithmetic semantics.
 
+For a diagnostic GL context, `G31_GL_DUAL_ALU=1` together with
+`G31_DIAGNOSTIC=1` enables [FP32 forwarding](../crates/bifrost/src/isa/forward.rs).
+The scheduler can place two adjacent dependent operations in the FMA
+and ADD slots of a single tuple. The first result must die at that use,
+including all output references. The ADD slot reads the rounded value
+and is the sole register writer. Incompatible FAU pairs, extra register
+ports and unsupported consumers keep separate instructions. The setting
+is captured on link and also applies to later variants of that executable.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

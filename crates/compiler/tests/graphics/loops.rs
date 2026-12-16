@@ -64,7 +64,14 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         vec3 n=normalize(vec3(grad,1.0));
         result=vec4(n.xy,pow(n.z,12.0),value);";
     for text in [body.to_owned(), body.replace("i++", "++i")] {
-        let p = pair(VS, &fragment(&text));
+        let source = fragment(&text);
+        let p = pair(VS, &source);
+        let mut fs = compile_shader(Stage::Fragment, &source).unwrap();
+        fs.enable_dual_alu();
+        let dual = link(&compile_shader(Stage::Vertex, VS).unwrap(), &fs).unwrap();
+        assert!(dual.code().len() < p.code().len());
+        assert_eq!(p.fragment_entry(), dual.fragment_entry());
+        assert_eq!(p.uniforms(), dual.uniforms());
         let code = &p.code()[p.fragment_entry()..];
         let words = code.as_chunks::<16>().0;
         let count = |op| {
@@ -114,6 +121,10 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
+            assert_eq!(
+                run(&dual, xy, params).map(f32::to_bits),
+                result.map(f32::to_bits)
+            );
             for (have, want) in
                 result
                     .into_iter()
@@ -213,4 +224,43 @@ fn malformed_or_unbounded_loops_and_unsupported_exponents_are_not_lowered() {
     let src = fragment(&format!("float f=0.0; {a}{a} result=vec4(f);"));
     let err = compile_shader(Stage::Fragment, &src).err().unwrap();
     assert_eq!(err.reason, "loop iteration limit");
+}
+
+#[test]
+fn forwarded_product_is_rounded_before_the_add() {
+    use g31_bifrost::isa::{Alu, GraphicsOp::*, PREFETCH_PADDING};
+    let input = Arithmetic {
+        dst: 10,
+        op: Alu::FMul(8, 9),
+    };
+    let output = ArithmeticPush {
+        dst: 0,
+        op: Alu::FAdd(10, 5),
+        src: 5,
+        word: 0,
+    };
+    let pair = input.forward_to(output).unwrap();
+    let ops = [
+        Interpolate,
+        pair,
+        Push { dst: 1, word: 1 },
+        Push { dst: 2, word: 1 },
+        Push { dst: 3, word: 2 },
+        AlphaTest,
+        Blend,
+    ];
+    let mut code = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        code.extend_from_slice(&op.encode(ops.get(i + 1).copied()).unwrap());
+    }
+    code.resize(code.len() + PREFETCH_PADDING, 0);
+    let x = 1. + f32::EPSILON;
+    let y = 1. - f32::EPSILON;
+    let expected = x * y - 1.;
+    assert_ne!(x.mul_add(y, -1.), expected);
+    let value = model(&code, &[-1f32, 0., 1.].map(f32::to_bits), [x, y, 0., 0.])[0].unwrap();
+    assert_eq!(
+        value.map(f32::to_bits),
+        [expected, 0., 0., 1.].map(f32::to_bits)
+    );
 }

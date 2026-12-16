@@ -154,6 +154,7 @@ pub struct Shader<'a> {
     discards: Vec<Predicate>,
     staged_discard: bool,
     staged_tint: bool,
+    dual_alu: bool,
     point_size: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
@@ -173,6 +174,11 @@ pub struct Shader<'a> {
 }
 
 impl Shader<'_> {
+    /// Opt in to single-tuple FP32 forwarding for pure GLSL fragments.
+    pub fn enable_dual_alu(&mut self) {
+        self.dual_alu = self.stage == Stage::Fragment && self.language != Language::Spirv;
+    }
+
     /// Compare against the full fragment staging path on the next link.
     pub fn require_staged_discard(&mut self) {
         self.staged_discard = true;
@@ -1338,6 +1344,7 @@ impl<'a> Reader<'a> {
             discards,
             staged_discard: false,
             staged_tint: false,
+            dual_alu: false,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying,

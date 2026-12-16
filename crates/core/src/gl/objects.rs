@@ -186,6 +186,7 @@ struct Executable {
     needs_compatibility: bool,
     staged_discard: bool,
     staged_tint: bool,
+    dual_alu: bool,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -229,6 +230,9 @@ impl Executable {
         }
         if self.staged_tint {
             fs.require_staged_tint();
+        }
+        if self.dual_alu {
+            fs.enable_dual_alu();
         }
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
@@ -638,6 +642,7 @@ impl Objects {
         compatibility: bool,
         staged_discard: bool,
         staged_tint: bool,
+        dual_alu: bool,
     ) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
@@ -679,6 +684,9 @@ impl Objects {
                     }
                     if staged_tint && stage == Stage::Fragment {
                         s.require_staged_tint();
+                    }
+                    if dual_alu && stage == Stage::Fragment {
+                        s.enable_dual_alu();
                     }
                     (s, source.clone())
                 })
@@ -769,6 +777,7 @@ pub struct Binding {
     pub(super) general_ubo_gather: bool,
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
+    pub(super) dual_alu: bool,
     pub(super) packed_triangles: bool,
     pub(super) mesh_lists: bool,
     pub(super) indexed_lists: bool,
@@ -806,6 +815,7 @@ impl Binding {
             general_ubo_gather: false,
             staged_discard: false,
             staged_tint: false,
+            dual_alu: false,
             packed_triangles: true,
             mesh_lists: false,
             indexed_lists: false,
@@ -906,6 +916,7 @@ impl Binding {
                 self.compatibility,
                 self.staged_discard,
                 self.staged_tint,
+                self.dual_alu,
             )
             .and_then(|stages| {
                 let program = &stages.program;
@@ -971,6 +982,7 @@ impl Binding {
                     needs_compatibility,
                     staged_discard: self.staged_discard,
                     staged_tint: self.staged_tint,
+                    dual_alu: self.dual_alu,
                     program: Arc::new(program),
                     locations,
                     sources,
@@ -1212,6 +1224,58 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_link_keeps_its_fragment_schedule_across_shared_clip_variants() {
+        let shared = Group::default();
+        let mut normal = Binding::new(Client::Desktop, shared.clone());
+        let mut opt_in = Binding::new(Client::Desktop, shared.clone());
+        opt_in.dual_alu = true;
+        let mut t = lock(&shared);
+        let p = t.new_program().unwrap();
+        for (stage, source) in [
+            (
+                Stage::Vertex,
+                "#version 330 core\nin vec2 pos;out vec2 field;out float gl_ClipDistance[1];void main(){field=pos;gl_Position=vec4(pos,0.0,1.0);gl_ClipDistance[0]=pos.x;}",
+            ),
+            (
+                Stage::Fragment,
+                "#version 330 core\nin vec2 field;uniform vec4 params;out vec4 result;void main(){
+                vec2 grad=vec2(0.0);float a=0.8;float total=0.0;
+                for(int i=3;i<27;i++){
+                    float f=float(i);vec2 axis=vec2(cos(f),sin(f));
+                    float angle=dot(axis,field)*f+params.x;
+                    grad+=axis*(a*f*cos(angle));total+=a*sin(angle);a*=params.y;
+                }
+                vec3 n=normalize(vec3(grad,1.0));result=vec4(n.xy,pow(n.z,12.0),total);
+            }",
+            ),
+        ] {
+            let id = t.new_shader(stage).unwrap();
+            let shader = t.shader_mut(id).unwrap();
+            shader.source = Arc::from(source);
+            shader.compile(Client::Desktop);
+            assert!(shader.compiled(), "{}", shader.log);
+            t.attach(p, id, Client::Desktop).unwrap();
+        }
+        drop(t);
+        normal.link(p).unwrap();
+        opt_in.use_program(p).unwrap();
+        let mut linking = Binding::new(Client::Desktop, shared);
+        linking.dual_alu = true;
+        linking.link(p).unwrap();
+        normal.use_program(p).unwrap();
+        let scalar = opt_in.bound.as_ref().unwrap().1.graphics().unwrap();
+        let paired = normal.bound.as_ref().unwrap().1.graphics().unwrap();
+        for mask in [0, 1] {
+            let a = scalar.variant(mask, 1).unwrap();
+            let b = paired.variant(mask, 1).unwrap();
+            assert!(b.code().len() < a.code().len());
+            assert_eq!(a.fragment_entry(), b.fragment_entry());
+            assert_eq!(a.uniforms(), b.uniforms());
+            assert!(Arc::ptr_eq(&a, &scalar.variant(mask, 1).unwrap()));
+            assert!(Arc::ptr_eq(&b, &paired.variant(mask, 1).unwrap()));
+        }
+    }
     #[test]
     fn later_clip_variants_keep_the_discard_mode_of_their_link() {
         let shared = Group::default();

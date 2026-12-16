@@ -68,6 +68,40 @@ pub(super) fn model_samples<const N: usize>(
         next = Some(d >> 27);
         let sr = (d >> 5) & 63;
         match add {
+            // Explicit single-result forwarding. Decode each operation
+            // separately to detect any contraction or operand reordering.
+            _ if fma != 0x701963 && (add == 0x3e82b || matches!(add & !63, 0x20000 | 0x20100)) => {
+                assert_eq!(msg, 0);
+                let mode = b >> 7 & 15;
+                assert_eq!(if mode == 0 { b >> 3 & 15 } else { mode }, 13);
+                let dst = (a >> 16) & 63;
+                assert_eq!((a >> 22) & 63, dst);
+                let ports = [(a >> 28) | ((b & 1) << 4), (b >> 1) & 63];
+                let input = |op: u32, t: Option<f32>| match op & 7 {
+                    n @ 0..=1 => r[ports[n as usize] as usize],
+                    3 => t.unwrap(),
+                    n @ (4 | 5) => {
+                        let fau = (a >> 8) & 255;
+                        assert!((0x80..=0x9f).contains(&fau));
+                        f32::from_bits(push[(2 * (fau - 128) + (n & 1)) as usize])
+                    }
+                    _ => panic!("invalid forwarded slot"),
+                };
+                let (x, y) = (input(fma, None), input(fma >> 3, None));
+                let t = match fma & !63 {
+                    0x0400c0 => x.mul_add(y, -0.),
+                    0x2c0000 => x + y,
+                    0x2c0100 => x - y,
+                    _ => panic!("unexpected forwarding producer"),
+                };
+                r[dst as usize] = if add == 0x3e82b {
+                    t.round_ties_even()
+                } else {
+                    assert_ne!(add & 7 == 3, add >> 3 & 7 == 3);
+                    let (x, y) = (input(add, Some(t)), input(add >> 3, Some(t)));
+                    if add & (1 << 8) == 0 { x + y } else { x - y }
+                };
+            }
             0x43808 | 0x43848 | 0x43888 | 0x438c8 => {
                 assert_eq!((msg, sr), (2, 8));
                 r[8..12].copy_from_slice(&inputs[((add >> 6) & 15) as usize]);
