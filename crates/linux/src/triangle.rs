@@ -659,27 +659,30 @@ fn batch_graph(
                     second.indirect(arena, texture);
                     second.indirect(arena, sampler);
                 }
+                let pointer = if views.is_some() {
+                    ptr(g, pair::TEXTURES + 32 * unit + 16)
+                } else {
+                    ptr(bytes, 16)
+                };
                 for chain in [&mut first, &mut second] {
-                    let pointer = if views.is_some() {
-                        ptr(g, pair::TEXTURES + 32 * unit + 16)
-                    } else {
-                        ptr(bytes, 16)
-                    };
                     chain.reference(texture, level, pointer);
                     if paired {
                         chain.reference(texture, level, ptr(bytes, 48));
                     }
-                    let mut base = offset;
-                    for mip in 0..usize::from(info.levels) {
-                        if let Some(external) = info.external(mip) {
-                            base = external.offset.into();
-                        }
-                        let at = table_size as usize + 32 + 16 * mip;
-                        let (va, size) = info.mip_span(mip, ptr(bytes, at), ptr(bytes, at + 8))?;
-                        let pixels = Address::new(source, base, size);
-                        chain.reference(level, pixels, va);
-                        base += size;
+                }
+                // Both jobs use this immutable table. Check each mip once,
+                // then retain its complete backing range in each graph.
+                let mut base = offset;
+                for mip in 0..usize::from(info.levels) {
+                    if let Some(external) = info.external(mip) {
+                        base = external.offset.into();
                     }
+                    let at = table_size as usize + 32 + 16 * mip;
+                    let (va, size) = info.mip_span(mip, ptr(bytes, at), ptr(bytes, at + 8))?;
+                    let pixels = Address::new(source, base, size);
+                    first.reference(level, pixels, va);
+                    second.reference(level, pixels, va);
+                    base += size;
                 }
             }
         } else if record.texture.is_some()
