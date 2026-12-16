@@ -132,6 +132,16 @@ pub(crate) struct Surface {
 // SAFETY: exclusive context ownership and the surface mutex serialize operations.
 // The only native pointer is a generation-checked registry key, never dereferenced.
 unsafe impl Send for Surface {}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // An abandoned poll can still have an in-flight writer. Close
+        // the native generation before dropping (and cancelling) its
+        // ticket, otherwise another EGLSurface could reuse that slot.
+        if self.polling {
+            self.lose();
+        }
+    }
+}
 fn linear_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return None;
@@ -508,6 +518,65 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn abandoned_native_submission_closes_the_generation_before_releasing_the_ticket() {
+        use std::cell::Cell;
+        thread_local! {static ORDER:Cell<u32>=const{Cell::new(0)};}
+        extern "C" fn unregister(_: P, _: u64) {
+            ORDER.set(ORDER.get() * 10 + 1)
+        }
+        extern "C" fn cancel(_: P, _: u64, _: u64) -> bool {
+            ORDER.set(ORDER.get() * 10 + 2);
+            true
+        }
+        static TABLE: std::sync::OnceLock<SurfaceRegistry> = std::sync::OnceLock::new();
+        let registry = TABLE.get_or_init(|| {
+            // SAFETY: the linked core keeps the negotiated table resident.
+            let api =
+                unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::SURFACES) }.unwrap();
+            SurfaceRegistry {
+                unregister,
+                cancel,
+                ..*registry(api)
+            }
+        });
+        let window = Window {
+            native: null_mut(),
+            generation: 1,
+            registry,
+        };
+        for (polling, failed, expected) in [(false, false, 2), (true, false, 12), (true, true, 12)]
+        {
+            ORDER.set(0);
+            let lease = Lease {
+                window,
+                image: Image {
+                    ticket: 1,
+                    ..Default::default()
+                },
+            };
+            let mut surface = Surface {
+                config_id: 0,
+                depth_stencil: false,
+                depth: None,
+                target: Target::Native(window, Some(lease)),
+                size: [16, 16],
+                layout: Layout {
+                    swap_rb: false,
+                    opaque: false,
+                },
+                swaps: 0,
+                polling,
+                failed: false,
+            };
+            if failed {
+                surface.lose();
+            }
+            drop(surface);
+            assert_eq!(ORDER.get(), expected);
+        }
+    }
+
     #[test]
     fn stride_preserves_padding_and_rejects_size_overflow() {
         assert_eq!(linear_size(17, 7), Some((128, 896)));
