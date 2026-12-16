@@ -210,24 +210,34 @@ _Static_assert(offsetof(struct g31_api_v1,surfaces) == 88, "surface registry");
 _Static_assert(sizeof(struct g31_surface_registry) == 104, "surface callbacks");
 _Static_assert(sizeof(struct g31_surface_image) == 32, "surface lease");
 
+/* The G31 ABI uses the same representation for function and data
+ * addresses. Keep a missing symbol as a typed null pointer. */
+#define LOAD_AS(ret, name, symbol, ...) \
+    ret (*name)(__VA_ARGS__) = NULL; \
+    do { \
+        const void *address = gl->get_proc(symbol); \
+        _Static_assert(sizeof(name) == sizeof(address), "G31 pointer width"); \
+        if (address) memcpy(&name, &address, sizeof(name)); \
+    } while (0)
+
 static int feedback(const struct g31_gl_api *gl, uint32_t program);
 
 /* Exercise the actual packaged callbacks without creating a physical device. */
 static int shaders(const struct g31_gl_api *gl) {
     void *ctx = gl->create(0x30a0, NULL);
     if (!ctx || !gl->bind(ctx)) return 5;
-    uint32_t (*make)(uint32_t) = gl->get_proc("glCreateShader");
-    uint32_t (*program)(void) = gl->get_proc("glCreateProgram");
-    void (*source)(uint32_t,int,const char *const *,const int *)=gl->get_proc("glShaderSource");
-    void (*compile)(uint32_t)=gl->get_proc("glCompileShader");
-    void (*attach)(uint32_t,uint32_t)=gl->get_proc("glAttachShader");
-    void (*link)(uint32_t)=gl->get_proc("glLinkProgram");
-    void (*use)(uint32_t)=gl->get_proc("glUseProgram");
-    void (*query)(uint32_t,uint32_t,int*)=gl->get_proc("glGetProgramiv");
-    int (*uniform)(uint32_t,const char*)=gl->get_proc("glGetUniformLocation");
-    uint32_t (*get_error)(void)=gl->get_proc("glGetError");
-    void (*del_shader)(uint32_t)=gl->get_proc("glDeleteShader");
-    void (*del_program)(uint32_t)=gl->get_proc("glDeleteProgram");
+    LOAD_AS(uint32_t, make, "glCreateShader", uint32_t);
+    LOAD_AS(uint32_t, program, "glCreateProgram", void);
+    LOAD_AS(void, source, "glShaderSource", uint32_t, int, const char *const *, const int *);
+    LOAD_AS(void, compile, "glCompileShader", uint32_t);
+    LOAD_AS(void, attach, "glAttachShader", uint32_t, uint32_t);
+    LOAD_AS(void, link, "glLinkProgram", uint32_t);
+    LOAD_AS(void, use, "glUseProgram", uint32_t);
+    LOAD_AS(void, query, "glGetProgramiv", uint32_t, uint32_t, int *);
+    LOAD_AS(int, uniform, "glGetUniformLocation", uint32_t, const char *);
+    LOAD_AS(uint32_t, get_error, "glGetError", void);
+    LOAD_AS(void, del_shader, "glDeleteShader", uint32_t);
+    LOAD_AS(void, del_program, "glDeleteProgram", uint32_t);
     if (!make || !program || !source || !compile || !attach || !link || !use ||
         !query || !uniform || !get_error || !del_shader || !del_program ||
         gl->get_proc("glNotAFunction")) return 6;
@@ -256,12 +266,12 @@ static int shaders(const struct g31_gl_api *gl) {
     use(0);
     /* Compute reflection and validation use the very same resident DSO.
      * A nonempty dispatch without a device must fail, never CPU-emulate. */
-    void (*dispatch)(uint32_t,uint32_t,uint32_t)=gl->get_proc("glDispatchCompute");
-    void (*set_uint)(int,uint32_t)=gl->get_proc("glUniform1ui");
-    void (*get_uint)(uint32_t,int,uint32_t *)=gl->get_proc("glGetUniformuiv");
-    uint32_t (*index)(uint32_t,uint32_t,const char*)=gl->get_proc("glGetProgramResourceIndex");
-    void (*props)(uint32_t,uint32_t,uint32_t,int,const uint32_t *,int,int *,int *)=
-        gl->get_proc("glGetProgramResourceiv");
+    LOAD_AS(void, dispatch, "glDispatchCompute", uint32_t, uint32_t, uint32_t);
+    LOAD_AS(void, set_uint, "glUniform1ui", int, uint32_t);
+    LOAD_AS(void, get_uint, "glGetUniformuiv", uint32_t, int, uint32_t *);
+    LOAD_AS(uint32_t, index, "glGetProgramResourceIndex", uint32_t, uint32_t, const char *);
+    LOAD_AS(void, props, "glGetProgramResourceiv",
+            uint32_t, uint32_t, uint32_t, int, const uint32_t *, int, int *, int *);
     if (!dispatch || !set_uint || !get_uint || !index || !props || !gl->finish_compute) return 81;
     const char *cs="#version 310 es\nprecision highp int; layout(local_size_x=7) in;"
         "layout(location=4) uniform uint base;"
@@ -331,8 +341,8 @@ static int shaders(const struct g31_gl_api *gl) {
 
     /* A patch program has two separate programmable tessellation stages.
      * Setting the input size never overwrites the linked output size. */
-    void (*patch)(uint32_t,int)=gl->get_proc("glPatchParameteri");
-    void (*integer)(uint32_t,int *)=gl->get_proc("glGetIntegerv");
+    LOAD_AS(void, patch, "glPatchParameteri", uint32_t, int);
+    LOAD_AS(void, integer, "glGetIntegerv", uint32_t, int *);
     if (!patch || !integer || get_error()) return 116;
     int size[3]={13,0,17};
     integer(0x8e72,size+1);
@@ -394,20 +404,20 @@ static int shaders(const struct g31_gl_api *gl) {
 /* Exercise desktop compatibility via the packaged function table. This
  * deliberately stops before submission and needs no DRM device. */
 static int legacy(const struct g31_gl_api *gl) {
-    void (*begin)(uint32_t)=gl->get_proc("glBegin");
-    void (*vertex)(float,float,float)=gl->get_proc("glVertex3f");
-    void (*end)(void)=gl->get_proc("glEnd");
-    void (*new_list)(uint32_t,uint32_t)=gl->get_proc("glNewList");
-    void (*end_list)(void)=gl->get_proc("glEndList");
-    void (*call_list)(uint32_t)=gl->get_proc("glCallList");
-    void (*translate)(float,float,float)=gl->get_proc("glTranslatef");
-    void (*mode)(uint32_t,uint32_t)=gl->get_proc("glPolygonMode");
-    void (*edge)(uint8_t)=gl->get_proc("glEdgeFlag");
-    void (*integer)(uint32_t,int *)=gl->get_proc("glGetIntegerv");
-    void (*flags)(int,const void *)=gl->get_proc("glEdgeFlagPointer");
-    void (*pointer)(uint32_t,void **)=gl->get_proc("glGetPointerv");
+    LOAD_AS(void, begin, "glBegin", uint32_t);
+    LOAD_AS(void, vertex, "glVertex3f", float, float, float);
+    LOAD_AS(void, end, "glEnd", void);
+    LOAD_AS(void, new_list, "glNewList", uint32_t, uint32_t);
+    LOAD_AS(void, end_list, "glEndList", void);
+    LOAD_AS(void, call_list, "glCallList", uint32_t);
+    LOAD_AS(void, translate, "glTranslatef", float, float, float);
+    LOAD_AS(void, mode, "glPolygonMode", uint32_t, uint32_t);
+    LOAD_AS(void, edge, "glEdgeFlag", uint8_t);
+    LOAD_AS(void, integer, "glGetIntegerv", uint32_t, int *);
+    LOAD_AS(void, flags, "glEdgeFlagPointer", int, const void *);
+    LOAD_AS(void, pointer, "glGetPointerv", uint32_t, void **);
     if (!mode||!edge||!integer||!flags||!pointer) return 107;
-    uint32_t (*error)(void)=gl->get_proc("glGetError");
+    LOAD_AS(uint32_t, error, "glGetError", void);
     if (!begin||!vertex||!end||!new_list||!end_list||!call_list||!translate||!error) return 11;
     void *modern=gl->create(0x30a2,NULL);
     if (!modern||!gl->bind(modern)) return 12;
@@ -453,7 +463,7 @@ static int legacy(const struct g31_gl_api *gl) {
 }
 
 #define LOAD(ret, name, ...) \
-    ret (*name)(__VA_ARGS__) = gl->get_proc(#name); \
+    LOAD_AS(ret, name, #name, __VA_ARGS__); \
     if (!name) return 21
 
 /* Capacity is four bytes short of one whole clip-space triangle. The draw
@@ -1010,6 +1020,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
     LOAD(void, glDeleteTextures, int, const U *);
     LOAD(void, glDeleteProgram, U);
 #undef LOAD
+#undef LOAD_AS
     const U p = glCreateProgram();
     for (int i=0; i<2; ++i) {
         U s = glCreateShader(i ? 0x8b30 : 0x8b31);

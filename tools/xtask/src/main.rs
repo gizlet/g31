@@ -34,6 +34,7 @@ fn verify() -> Result<()> {
         "-std=c11",
         "-Wall",
         "-Wextra",
+        "-Wpedantic",
         "-Werror",
         "-fsyntax-only",
         "-Iabi/include",
