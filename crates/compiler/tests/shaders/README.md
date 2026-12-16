@@ -355,6 +355,10 @@ spirv-val --target-env vulkan1.2 visibility-consumer-family-barrier.spv
 
 ## Compute subgroups
 
+The [workgroup exchange fixtures](workgroup/README.md) cover zero
+initialization and communication across subgroups. They use local invocation
+coordinates and do not assume any particular subgroup or lane numbering.
+
 The BASIC shaders write one 32-byte std430 record per global X invocation
 to set 0 binding 0. Their only group operation is
 [OpGroupNonUniformElect](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpGroupNonUniformElect).

@@ -8,6 +8,7 @@ mod types;
 
 pub(crate) const INPUT: u32 = 1;
 pub(crate) const UNIFORM: u32 = 2;
+pub(crate) const WORKGROUP: u32 = 4;
 pub(crate) const FUNCTION: u32 = 7;
 pub(crate) const PUSH: u32 = 9;
 pub(crate) const STORAGE: u32 = 12;
@@ -19,6 +20,7 @@ pub(crate) enum Model {
     Subgroup,
     Ballot,
     Dot,
+    Workgroup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub(crate) enum Def<'a, V, P> {
     Label,
     Constant { ty: u32, word: u32, special: bool },
     Composite([u32; 3]),
+    NullArray(u32),
     Local(u32, Option<V>),
     Pointer(u32, P),
     Value(u32, V),
@@ -85,6 +88,8 @@ pub(crate) struct Parser<'a, V, P> {
     op: u16,
     pub(crate) push: Option<u32>,
     pub(crate) input: Option<u32>,
+    pub(crate) local_input: Option<u32>,
+    pub(crate) shared: Option<u32>,
     pub(crate) storage: Option<u32>,
     subgroup: [Option<u32>; 9],
     pub(crate) scalar_caps: u8,
@@ -202,7 +207,13 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             let bit = match *cap {
                 1 => SHADER,
                 5347 if self.model == Model::Physical => ADDRESS,
-                5345 if !matches!(self.model, Model::Ballot | Model::Dot) => VULKAN,
+                5345 if matches!(
+                    self.model,
+                    Model::Physical | Model::Logical | Model::Subgroup
+                ) =>
+                {
+                    VULKAN
+                }
                 5346 if matches!(self.model, Model::Physical | Model::Logical) => DEVICE,
                 61 if matches!(self.model, Model::Subgroup | Model::Ballot) => BASIC,
                 64 if self.model == Model::Ballot => BALLOT,
@@ -240,6 +251,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 Model::Subgroup => BASIC,
                 Model::Ballot => BASIC | BALLOT,
                 Model::Dot => DOT,
+                Model::Workgroup => 0,
             };
         self.device_scope = capabilities & DEVICE != 0;
         self.vulkan_memory = capabilities & VULKAN != 0;
@@ -368,6 +380,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
         let all = self.code[1] >= 0x10400;
         let mut expected = [
             self.input,
+            self.local_input,
+            all.then_some(self.shared).flatten(),
             all.then_some(self.push).flatten(),
             all.then_some(self.storage).flatten(),
         ]
@@ -391,7 +405,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             if ty != Type::Uint
                 && !(self.model == Model::Ballot
                     && matches!(ty, Type::Bool | Type::Packed(..) | Type::Unsigned(64)))
-                && !(self.model == Model::Dot && matches!(ty, Type::Packed(..) | Type::Vector(_)))
+                && !(matches!(self.model, Model::Dot | Model::Workgroup)
+                    && matches!(ty, Type::Packed(..) | Type::Vector(_)))
             {
                 return None;
             }
@@ -454,6 +469,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             op: 0,
             push: None,
             input: None,
+            local_input: None,
+            shared: None,
         };
         let m = parser
             .parse(entry, specs)

@@ -13,6 +13,7 @@ pub mod spirv;
 pub mod subgroup;
 pub mod tessellation;
 pub mod visibility;
+pub mod workgroup;
 
 pub use g31_bifrost::COMPUTE_BYTES;
 use g31_bifrost::{

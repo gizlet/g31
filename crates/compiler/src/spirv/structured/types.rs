@@ -40,8 +40,10 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 d.relaxed = true
             }
             (71, [25])
-                if matches!(self.model, Model::Subgroup | Model::Ballot | Model::Dot)
-                    && !d.non_readable =>
+                if matches!(
+                    self.model,
+                    Model::Subgroup | Model::Ballot | Model::Dot | Model::Workgroup
+                ) && !d.non_readable =>
             {
                 d.non_readable = true
             }
@@ -62,6 +64,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     && matches!(
                         (self.model, *stride),
                         (Model::Physical, 4)
+                            | (Model::Workgroup, 8)
                             | (Model::Logical, 16)
                             | (Model::Subgroup | Model::Dot, 32)
                             | (Model::Ballot, 4 | 64 | 128)
@@ -86,6 +89,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 d.builtin = Some(*b)
             }
             (71, [11, b @ (25 | 28)]) if d.builtin.is_none() => d.builtin = Some(*b),
+            (71, [11, 27]) if self.model == Model::Workgroup && d.builtin.is_none() => {
+                d.builtin = Some(27)
+            }
             (72, [i, 35, offset]) if *i < 17 && offset.is_multiple_of(4) => {
                 let encoded = std::num::NonZeroU32::new(offset.checked_add(1)?)?;
                 if d.offset[*i as usize].replace(encoded).is_some() {
@@ -93,8 +99,10 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 }
             }
             (72, [0, 25])
-                if matches!(self.model, Model::Subgroup | Model::Ballot | Model::Dot)
-                    && d.write_only == 0 =>
+                if matches!(
+                    self.model,
+                    Model::Subgroup | Model::Ballot | Model::Dot | Model::Workgroup
+                ) && d.write_only == 0 =>
             {
                 d.write_only = 1
             }
@@ -150,6 +158,9 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             (21, [id, 32, 0]) => (*id, Uint),
             (21, [id, 32, 1]) => (*id, Int),
             (23, [id, t, 3]) if self.ty(*t)? == Uint => (*id, Vector(*t)),
+            (23, [id, t, 2]) if self.model == Model::Workgroup && self.ty(*t)? == Uint => {
+                (*id, Packed(*t, 2))
+            }
             (23, [id, t, n @ 2..=4])
                 if self.model == Model::Dot
                     && matches!(self.ty(*t)?, Uint | Int | Unsigned(8 | 16) | Signed(8 | 16)) =>
@@ -171,6 +182,18 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     return None;
                 }
                 (*id, Fixed(*t, n))
+            }
+            (28, [id, t, len]) if self.model == Model::Workgroup && self.ty(*t)? == Uint => {
+                let n = self.integer(*len, true)?;
+                if !(1..=64).contains(&n) {
+                    return None;
+                }
+                (*id, Fixed(*t, n))
+            }
+            (29, [id, t])
+                if self.model == Model::Workgroup && matches!(self.ty(*t)?, Packed(_, 2)) =>
+            {
+                (*id, Array(*t))
             }
             (29, [id, t]) if self.model == Model::Ballot && matches!(self.ty(*t)?, Struct(_)) => {
                 (*id, Array(*t))
@@ -209,12 +232,15 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 let element = self.ty(*t)?;
                 match (*class, element) {
                     (INPUT, Uint | Vector(_)) | (FUNCTION, Uint) | (PUSH, Uint | Struct(_)) => (),
+                    (WORKGROUP, Uint | Fixed(..)) | (STORAGE, Packed(_, 2))
+                        if self.model == Model::Workgroup => {}
                     (PUSH, Pointer(PHYSICAL, _))
                     | (PHYSICAL, Uint | Struct(_) | Pointer(PHYSICAL, _))
                         if self.model == Model::Physical => {}
                     (INPUT, Packed(_, 4)) | (FUNCTION, Packed(..) | Bool | Unsigned(64))
                         if self.model == Model::Ballot => {}
-                    (FUNCTION, Packed(..) | Vector(_)) if self.model == Model::Dot => (),
+                    (FUNCTION, Packed(..) | Vector(_))
+                        if matches!(self.model, Model::Dot | Model::Workgroup) => {}
                     (UNIFORM, Uint | Struct(_))
                         if self.model == Model::Dot && self.version() < 0x10400 => {}
                     (STORAGE, Uint | Struct(_))
@@ -267,10 +293,56 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     }
                     *dst = word;
                 }
-                if self.model == Model::Dot && op == 51 && self.builtin(*id) == Some(25) {
+                if matches!(self.model, Model::Dot | Model::Workgroup)
+                    && op == 51
+                    && self.builtin(*id) == Some(25)
+                {
                     self.specialized_group = true;
                 }
                 return self.define(*id, Def::Composite(words));
+            }
+            (46, [ty, id])
+                if self.model == Model::Workgroup && matches!(self.ty(*ty)?, Fixed(..)) =>
+            {
+                return self.define(*id, Def::NullArray(*ty));
+            }
+            // The local-size specialization feeds both the array bound and
+            // the final peer index. Resolve the typed expression before
+            // checking either against the effective workgroup size.
+            (52, [ty, id, op, a, b]) if self.model == Model::Workgroup && self.ty(*ty)? == Uint => {
+                if self.ids.get(*id as usize)?.decor.spec.is_some() {
+                    return None;
+                }
+                let word = match (op, self.def(*a)?) {
+                    (81, Def::Composite(size)) if *b == 0 => size[0],
+                    (130, Def::Constant { ty: t, word, .. }) if t == *ty => {
+                        let one = Def::Constant {
+                            ty: *ty,
+                            word: 1,
+                            special: false,
+                        };
+                        if self.def(*b)? != one {
+                            return None;
+                        }
+                        word.checked_sub(1)?
+                    }
+                    _ => return None,
+                };
+                return self.define(
+                    *id,
+                    Def::Constant {
+                        ty: *ty,
+                        word,
+                        special: true,
+                    },
+                );
+            }
+            (59, [ptr, id, WORKGROUP, init]) if self.model == Model::Workgroup => {
+                let ty = self.pointer(*ptr, WORKGROUP)?;
+                if self.def(*init)? != Def::NullArray(ty) || self.shared.replace(*id).is_some() {
+                    return None;
+                }
+                return self.define(*id, Def::Global(*ptr));
             }
             (59, [ptr, id, class]) => {
                 let element = self.ty(self.pointer(*ptr, *class)?)?;
@@ -284,6 +356,11 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                                 .buffer_block =>
                     {
                         &mut self.push
+                    }
+                    (INPUT, Vector(_))
+                        if self.model == Model::Workgroup && self.builtin(*id) == Some(27) =>
+                    {
+                        &mut self.local_input
                     }
                     (INPUT, Vector(_)) => &mut self.input,
                     (STORAGE | UNIFORM, Struct(_)) if self.model != Model::Physical => {
@@ -339,12 +416,20 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                         return None;
                     }
                 }
+                Def::Global(_) if self.local_input == Some(index as u32) => {
+                    if d.builtin.take() != Some(27) {
+                        return None;
+                    }
+                }
                 Def::Global(_) if self.subgroup.contains(&Some(index as u32)) => {
                     d.builtin.take()?;
                     d.relaxed = false;
                 }
                 Def::Global(_) if self.storage == Some(index as u32) => {
-                    if matches!(self.model, Model::Subgroup | Model::Ballot | Model::Dot) {
+                    if matches!(
+                        self.model,
+                        Model::Subgroup | Model::Ballot | Model::Dot | Model::Workgroup
+                    ) {
                         if !d.non_readable {
                             return None;
                         }
@@ -362,6 +447,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     d.builtin = None;
                 }
                 Def::Type(Type::Array(_)) if d.stride.is_some() => d.stride = None,
+                Def::Type(Type::Fixed(..))
+                    if self.model == Model::Workgroup && d.stride.is_none() => {}
                 Def::Type(Type::Fixed(..)) if d.stride == Some(4) => d.stride = None,
                 Def::Type(Type::Fixed(..)) => return None,
                 Def::Type(Type::Array(_)) => return None,

@@ -1,0 +1,16 @@
+#version 450
+#extension GL_EXT_null_initializer : require
+layout(local_size_x=7) in;
+shared uint scratch[7] = {};
+layout(set=0,binding=0,std430) writeonly buffer Result { uvec2 rows[]; } outp;
+layout(push_constant, std430) uniform Params { uint bias; } p;
+void main(){
+    uint x=gl_GlobalInvocationID.x;
+    uint local=gl_LocalInvocationID.x;
+    uint peer=6u-local;
+    uint initial=scratch[peer];
+    barrier();
+    scratch[local]=x+p.bias;
+    barrier();
+    outp.rows[x]=uvec2(initial,scratch[peer]);
+}
