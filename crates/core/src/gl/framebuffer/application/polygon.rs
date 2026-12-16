@@ -252,8 +252,9 @@ fn ids_ignore_restart_and_generated_edges_but_follow_the_source_instance() {
             let base = p.raster.resolve(64, false, true)?;
             for v in 0..4 {
                 let (native, expanded) =
-                    crate::gl::vertex::polygon::state_for(p, base, v, 0, [64; 2], true);
+                    crate::gl::vertex::polygon::state_for(p, base, v, 0, [64; 2], true).unwrap();
                 assert_eq!(native.primitive_id, v as u32 % 2);
+                assert_eq!(native.instance_id, v as u32 / 2);
                 assert_eq!(expanded, i < 2);
                 let words = fs
                     .push_for_primitive(

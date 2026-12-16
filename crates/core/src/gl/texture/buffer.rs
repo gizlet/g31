@@ -190,4 +190,4 @@ pub(super) fn level(c: &Binding, level: i32, key: u32) -> Result<i32> {
 mod capture;
 #[cfg(test)]
 mod tests;
-pub(in crate::gl) use capture::{TexelCache, capture_texels};
+pub(in crate::gl) use capture::{TexelCache, capture_texels, texel_extent};

@@ -14,7 +14,54 @@ fn lost(c: &Binding) -> bool {
         || c.inputs.storage.failed.load(Ordering::Acquire)
         || c.frames.device.as_ref().is_some_and(Device::is_lost)
 }
+// Only the live allocation length and mapping state determine whether a
+// range is valid. Count queries must not touch a producer or any user byte.
+fn span(
+    capacity: usize,
+    mapped: bool,
+    range: Option<(usize, usize)>,
+    stride: usize,
+    limit: usize,
+) -> Result<Range<usize>> {
+    let (offset, size) = range.unwrap_or((0, capacity));
+    if mapped
+        || stride == 0
+        || limit == 0
+        || size < stride
+        || offset.checked_add(size).is_none_or(|end| end > capacity)
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let n = (size / stride).min(limit) * stride;
+    Ok(offset..offset + n)
+}
 impl TextureStore {
+    pub(in crate::gl) fn texel_extent(
+        &self,
+        c: &Binding,
+        range: Option<(usize, usize)>,
+        stride: usize,
+        limit: usize,
+    ) -> Result<u32> {
+        if lost(c) {
+            return Err(CONTEXT_LOST);
+        }
+        let bytes = {
+            let store = lock(&self.0);
+            span(
+                store.data.len(),
+                store.mapping.is_some(),
+                range,
+                stride,
+                limit,
+            )?
+        };
+        if lost(c) {
+            return Err(CONTEXT_LOST);
+        }
+        u32::try_from(bytes.len() / stride).map_err(|_| INVALID_OPERATION)
+    }
+
     pub(in crate::gl) fn capture_texels<T>(
         &self,
         c: &Binding,
@@ -28,19 +75,16 @@ impl TextureStore {
             return Err(CONTEXT_LOST);
         }
         let mut store = lock(&self.0);
-        let (offset, size) = range.unwrap_or((0, store.data.len()));
-        if store.mapping.is_some()
-            || stride == 0
-            || size < stride
-            || offset
-                .checked_add(size)
-                .is_none_or(|end| end > store.data.len())
-            || store.writes.len() > MAX_PENDING
-        {
+        let span = span(
+            store.data.len(),
+            store.mapping.is_some(),
+            range,
+            stride,
+            limit,
+        )?;
+        if store.writes.len() > MAX_PENDING {
             return Err(INVALID_OPERATION);
         }
-        let n = (size / stride).min(limit) * stride;
-        let span = offset..offset + n;
         let mut writers = Vec::new();
         if !store.writes.is_empty() {
             writers
@@ -237,5 +281,20 @@ mod tests {
             );
             assert_eq!(got, Err(code));
         }
+    }
+
+    #[test]
+    fn extent_rejects_lost_context_and_overflowing_ranges() {
+        let c = Binding::new(Client::Es, Group::default());
+        let store = lock(&c.objects).buffers.bind(1, true).unwrap().unwrap();
+        lock(&store).resize(64).unwrap();
+        let store = TextureStore(store);
+        assert_eq!(store.texel_extent(&c, None, 4, 65_536), Ok(16));
+        assert_eq!(
+            store.texel_extent(&c, Some((64, usize::MAX)), 4, 65_536),
+            Err(INVALID_OPERATION)
+        );
+        c.inputs.storage.failed.store(true, Ordering::Release);
+        assert_eq!(store.texel_extent(&c, None, 4, 65_536), Err(CONTEXT_LOST));
     }
 }

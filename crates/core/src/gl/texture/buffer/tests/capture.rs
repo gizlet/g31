@@ -152,3 +152,41 @@ fn float_sampler_freezes_exactly_the_visible_texels_for_each_profile() {
         });
     }
 }
+
+#[test]
+fn extent_has_no_pixel_budget_and_rechecks_type_mapping_and_live_capacity() {
+    context(ES, |_| {
+        let size = || current(|c| Ok(Some(texel_extent(c, 0)))).unwrap();
+        let budget = current(|c| Ok(Some(lock(&c.objects).textures.budget.clone()))).unwrap();
+        let a = storage(256);
+        texture();
+        assert_eq!(size(), Err(INVALID_OPERATION));
+        range(TARGET, RGBA8, a, 64, 19);
+        assert_eq!(budget.swap(MAX_STORAGE, Ordering::AcqRel), 0);
+        assert_eq!(size(), Ok(4));
+        assert_eq!(capture(0).err(), Some(OUT_OF_MEMORY));
+        assert_eq!(budget.swap(0, Ordering::AcqRel), MAX_STORAGE);
+        let map = gl!(
+            c"glMapBufferRange",
+            extern "C" fn(u32, isize, isize, u32) -> *mut c_void
+        );
+        assert!(!map(TARGET, 0, 4, 2).is_null());
+        assert_eq!(size(), Err(INVALID_OPERATION));
+        assert_eq!(gl!(c"glUnmapBuffer", extern "C" fn(u32) -> u8)(TARGET), 1);
+        resize(82);
+        assert_eq!(query(WIDTH), 4);
+        assert_eq!(size(), Err(INVALID_OPERATION));
+        resize(83);
+        assert_eq!(size(), Ok(4));
+        attach(TARGET, 0x8236, a);
+        assert_eq!(size(), Err(INVALID_OPERATION));
+        attach(TARGET, RGBA8, a);
+        for n in [0, 1, 3] {
+            resize(n);
+            assert_eq!(size(), Err(INVALID_OPERATION));
+        }
+        resize(4);
+        assert_eq!(size(), Ok(1));
+        assert_eq!(budget.load(Ordering::Acquire), 0);
+    });
+}

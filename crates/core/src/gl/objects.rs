@@ -184,7 +184,7 @@ struct Executable {
     program: Arc<Program>,
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
-    locations: [u8; 3],
+    locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
@@ -233,7 +233,7 @@ impl Executable {
             .into_iter()
             .flat_map(|f| f.varyings().iter().map(|v| v.name.as_str()))
             .collect();
-        let compiled = graphics::link_with_feedback(
+        let mut compiled = graphics::link_with_feedback(
             &vs,
             Some(&fs),
             mask,
@@ -243,8 +243,17 @@ impl Executable {
             capture.is_none_or(|f| f.interleaved()),
         )
         .map_err(|_| INVALID_OPERATION)?;
+        // Variants retain the capture policy of their linked generation.
+        if self.program.texel_count_slot().is_some() {
+            compiled.require_texel_storage();
+        }
         if compiled.uniforms() != self.program.uniforms()
             || compiled.blocks() != self.program.blocks()
+            || compiled.sampler() != self.program.sampler()
+            || compiled.buffer_sampler() != self.program.buffer_sampler()
+            || compiled.size_only() != self.program.size_only()
+            || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
+            || compiled.flat_integer_location() != self.program.flat_integer_location()
             || compiled.uniform_words() != self.program.uniform_words()
             || !compiled
                 .indexed_targets()
@@ -742,9 +751,11 @@ pub struct Binding {
 }
 pub struct Recorded {
     pub program: Arc<Program>,
-    pub(super) locations: [u8; 3],
+    pub(super) locations: [u8; 4],
     pub values: Vec<f32>,
     pub(super) texture: Option<super::texture::Sample>,
+    // Count-only samplerBuffer programs require no sampled image.
+    pub(super) texel_extent: Option<u32>,
 }
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
@@ -865,12 +876,18 @@ impl Binding {
         match result {
             Ok((
                 Stages {
-                    program,
+                    mut program,
                     sources,
                     geometry,
                 },
                 locations,
             )) => {
+                if program.size_only()
+                    && std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
+                        == Some(std::ffi::OsStr::new("full"))
+                {
+                    program.require_texel_storage();
+                }
                 let gather = blocks::Gather::plan(&program)?;
                 let mut bindings = [0; blocks::COMBINED];
                 for (dst, b) in bindings.iter_mut().zip(&program.blocks().blocks) {
@@ -1037,23 +1054,26 @@ impl Binding {
                 .ok_or(INVALID_OPERATION)?
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
-        let texture = bin
-            .program
-            .sampler()
-            .filter(|_| !discard)
-            .map(|_| {
-                if program.buffer_sampler() {
-                    super::texture::capture_texels(self, sampler)
-                } else {
-                    self.textures.capture(sampler)
-                }
-            })
-            .transpose()?;
+        let (texture, texel_extent) = if discard || program.sampler().is_none() {
+            (None, None)
+        } else if program.size_only() {
+            (None, Some(super::texture::texel_extent(self, sampler)?))
+        } else if program.needs_sampled_image() {
+            let image = if program.buffer_sampler() {
+                super::texture::capture_texels(self, sampler)?
+            } else {
+                self.textures.capture(sampler)?
+            };
+            (Some(image), None)
+        } else {
+            return Err(INVALID_OPERATION);
+        };
         Ok(Recorded {
             program,
             locations: bin.locations,
             values,
             texture,
+            texel_extent,
         })
     }
 }

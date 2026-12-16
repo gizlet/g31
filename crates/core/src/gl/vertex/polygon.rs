@@ -236,15 +236,43 @@ pub(super) fn state_for(
     side: usize,
     size: [u32; 2],
     depth: bool,
-) -> (RasterState, bool) {
+) -> Result<(RasterState, bool)> {
+    let base = RasterState {
+        texel_extent: packet.state.texel_extent,
+        ..base
+    };
     if packet.generated.is_some() {
-        return (base, true);
+        return Ok((base, true));
+    }
+    if packet.per_instance == 0
+        || v >= packet.primitives()
+        || !packet.primitives().is_multiple_of(packet.per_instance)
+    {
+        return Err(INVALID_OPERATION);
     }
     let (mut state, expansion) = packet.raster.polygon_pass(base, side, size, depth);
     state.primitive_id = (v % packet.per_instance) as u32;
+    state.instance_id = (v / packet.per_instance) as u32;
+    // One job covers exactly one triangle. Capture the provoking input
+    // after strip/fan rotation and leave index arithmetic to the shader.
+    state.flat_integer = match (
+        &packet.flat_integer,
+        packet.state.program.flat_integer_attribute(),
+    ) {
+        (None, None) => None,
+        (Some(words), Some(_)) if expansion.is_none() => {
+            let lane = if packet.raster.first_provoking() {
+                0
+            } else {
+                2
+            };
+            Some(words.get(v).ok_or(INVALID_OPERATION)?[lane][0])
+        }
+        _ => return Err(INVALID_OPERATION),
+    };
     if expansion.is_some() {
-        (state, true)
+        Ok((state, true))
     } else {
-        (packet.triangle_state(v, state), false)
+        Ok((packet.triangle_state(v, state), false))
     }
 }

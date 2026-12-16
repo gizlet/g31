@@ -3,7 +3,7 @@
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
 mod buffer;
-pub(super) use buffer::{TexelCache, capture_texels};
+pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
 pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
     blocks::formats(client)

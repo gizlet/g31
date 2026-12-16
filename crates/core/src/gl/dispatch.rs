@@ -1168,10 +1168,10 @@ mod tests {
             let mut linked = -1;
             program_iv(p, 0x8b82, &mut linked);
             assert_eq!((linked, get_error()), (0, 0));
-            assert_eq!(current(|c| Ok(c.record()?.locations)), [1, 0, 0]);
+            assert_eq!(current(|c| Ok(c.record()?.locations)), [1, 0, 0, 0]);
             bind_attribute(p, 7, pos);
             link(p);
-            assert_eq!(current(|c| Ok(c.record()?.locations)), [7, 0, 0]);
+            assert_eq!(current(|c| Ok(c.record()?.locations)), [7, 0, 0, 0]);
             assert_eq!(get_error(), 0);
             unbind(a);
             destroy(a);

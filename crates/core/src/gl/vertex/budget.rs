@@ -102,7 +102,8 @@ impl Inputs {
         self.budget.check_count(n)?;
         let lanes = usize::from(state.program.position_components())
             + 2 * usize::from(state.program.uv_attribute().is_some())
-            + 4 * usize::from(state.program.color_attribute().is_some());
+            + 4 * usize::from(state.program.color_attribute().is_some())
+            + usize::from(state.program.flat_integer_attribute().is_some());
         let streams = allocation(&state.values) + n * 3 * lanes * size_of::<f32>();
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
         self.projected(n, streams, Entry::Draw, scratch, self.budget.expansion)
@@ -128,7 +129,8 @@ impl Inputs {
             + packet.position_z.as_ref().map_or(0, allocation)
             + packet.position_w.as_ref().map_or(0, allocation)
             + packet.uv.as_ref().map_or(0, allocation)
-            + packet.colors.as_ref().map_or(0, allocation);
+            + packet.colors.as_ref().map_or(0, allocation)
+            + packet.flat_integer.as_ref().map_or(0, allocation);
         let next = self.projected(
             packet.primitives() * packet.raster.passes(),
             streams,

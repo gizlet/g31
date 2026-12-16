@@ -181,9 +181,10 @@ pub(super) fn submit(
             edges,
             Recorded {
                 program: binary.clone(),
-                locations: [0, 1, 2],
+                locations: [0, 1, 2, 0],
                 values,
                 texture,
+                texel_extent: None,
             },
             BASIS,
             uv,

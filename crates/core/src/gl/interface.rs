@@ -28,8 +28,14 @@ impl Bindings {
         Ok(())
     }
 
-    pub fn resolve(&self, program: &Program) -> std::result::Result<[u8; 3], String> {
-        let mut assigned = program.attribute_locations();
+    pub fn resolve(&self, program: &Program) -> std::result::Result<[u8; 4], String> {
+        let [position, uv, color] = program.attribute_locations();
+        let flat = program
+            .flat_integer_location()
+            .map(u8::try_from)
+            .transpose()
+            .map_err(|_| "integer attribute location out of range")?;
+        let mut assigned = [position, uv, color, flat];
         let mut used = [false; MAX_ATTRIBS];
         // Ignore inactive names. Reserve all active explicit locations and
         // API bindings before choosing a slot for any automatic assignment.
@@ -95,6 +101,11 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
             index,
         })
     })
+    .chain(p.flat_integer_attribute().map(|name| Variable {
+        name,
+        ty: 0x1404,
+        index: 3,
+    }))
 }
 
 pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {

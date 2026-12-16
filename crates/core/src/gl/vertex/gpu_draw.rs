@@ -101,6 +101,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     if draw.locations[0] != 0
         || !draw.values.is_empty()
         || draw.texture.is_some()
+        || draw.texel_extent.is_some()
         || draw.program.vertex_only()
         || draw.program.dual_source()
     {

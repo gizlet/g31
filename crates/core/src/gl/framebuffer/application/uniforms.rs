@@ -583,5 +583,13 @@ fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
     }
 }
 
+#[path = "uniforms/instance.rs"]
+mod instance;
 #[path = "uniforms/texels.rs"]
 mod texels;
+
+#[path = "uniforms/flat.rs"]
+mod flat;
+
+#[path = "uniforms/extent.rs"]
+mod extent;

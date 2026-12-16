@@ -50,6 +50,7 @@ enum Op {
     End,
     Vertex([f32; 4]),
     Color([f32; 4]),
+    IntegerAttribute(super::vertex::IntegerAttribute),
     Texcoord(u32, [f32; 4]),
     ActiveTexture(u32),
     TextureParameter(u32, u32, texture::Value),
@@ -198,6 +199,9 @@ impl Default for State {
 impl State {
     pub(super) fn model_view_projection(&self) -> [f32; 16] {
         self.matrices.mvp()
+    }
+    pub(super) fn compiling(&self) -> bool {
+        self.compiler.is_some()
     }
     pub fn in_begin(&self) -> bool {
         self.primitive.is_some() || self.compiler.as_ref().is_some_and(|list| list.inside)
@@ -485,6 +489,12 @@ impl Execution {
                 }
                 _ => Err(INVALID_ENUM),
             },
+            // As with the other current attributes, integer values may
+            // change between Begin and End and belong to the replay context.
+            Op::IntegerAttribute(value) => {
+                value.apply(c);
+                Ok(())
+            }
             Op::Vertex(p) => c.legacy.append(*p),
             Op::End => {
                 let result = end(c, self.draw);
@@ -741,6 +751,12 @@ pub(super) fn query(c: &mut Binding, target: u32, id: Option<u32>) -> Result<()>
 }
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
     issue(c, Op::EnableTexture(enabled), super::legacy_draw::submit)
+}
+pub(super) fn integer_attribute(
+    c: &mut Binding,
+    value: super::vertex::IntegerAttribute,
+) -> Result<()> {
+    issue(c, Op::IntegerAttribute(value), super::legacy_draw::submit)
 }
 pub(super) fn bind_texture(c: &mut Binding, target: u32, name: u32) -> Result<()> {
     issue(c, Op::BindTexture(target, name), super::legacy_draw::submit)

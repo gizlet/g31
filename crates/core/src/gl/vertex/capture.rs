@@ -90,7 +90,10 @@ fn open_program(
         c.link(p)?;
         c.use_program(p)?;
         let state = c.record()?;
-        assert_eq!(state.locations.map(u32::from), locations);
+        assert_eq!(
+            state.locations.map(u32::from),
+            [locations[0], locations[1], locations[2], 0]
+        );
         assert_eq!(state.texture.is_some(), sampled);
         Ok(true)
     });

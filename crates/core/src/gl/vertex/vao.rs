@@ -3,6 +3,7 @@
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
 pub(super) mod conventional;
+mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;
 const CURRENT: u32 = 0x8626;
@@ -55,6 +56,7 @@ pub(super) struct Array {
 
 #[derive(Clone, Copy)]
 enum Value {
+    Initial,
     Float([f32; 4]),
     Signed([i32; 4]),
     Unsigned([u32; 4]),
@@ -62,6 +64,7 @@ enum Value {
 impl Value {
     fn floats(self) -> [f32; 4] {
         match self {
+            Self::Initial => [0., 0., 0., 1.],
             Self::Float(v) => v,
             Self::Signed(v) => v.map(|x| x as f32),
             Self::Unsigned(v) => v.map(|x| x as f32),
@@ -69,6 +72,7 @@ impl Value {
     }
     fn ints(self) -> [i32; 4] {
         match self {
+            Self::Initial => [0, 0, 0, 1],
             Self::Float(v) => v.map(|x| x.round_ties_even() as i32),
             Self::Signed(v) => v,
             Self::Unsigned(v) => v.map(|x| x as i32),
@@ -97,7 +101,7 @@ impl Default for Arrays {
             zero: Array::default(),
             named: HashMap::new(),
             cursor: 0,
-            values: [Value::Float([0., 0., 0., 1.]); MAX],
+            values: [Value::Initial; MAX],
         }
     }
 }
@@ -207,7 +211,7 @@ impl Arrays {
         location: usize,
         conventional_position: bool,
         order: &VertexOrder,
-        mut convert: impl FnMut([[f32; 4]; 3]) -> T,
+        convert: impl FnMut([[f32; 4]; 3]) -> T,
     ) -> Result<Vec<T>> {
         let array = self.active()?;
         let generic = array.attrs.get(location).ok_or(INVALID_VALUE)?;
@@ -220,41 +224,54 @@ impl Arrays {
         } else {
             generic
         };
+        if attr.enabled && attr.integer {
+            return Err(INVALID_OPERATION);
+        }
+        // SAFETY: gather_rows borrows exactly the source authorized above.
+        self.gather_rows(
+            attr,
+            order,
+            || Ok(self.values[location].floats()),
+            |data, index| unsafe { attr.read_source(data, index) },
+            convert,
+        )
+    }
+
+    // Both floating-point and integer attributes use the same assembled
+    // elements. The decode callback owns the scalar type and reads only
+    // actual vertices, never the padding of a point or line record.
+    fn gather_rows<L: Copy + Default, T>(
+        &self,
+        attr: &Attribute,
+        order: &VertexOrder,
+        current: impl FnOnce() -> Result<[L; 4]>,
+        mut read: impl FnMut(Option<&[u8]>, usize) -> Result<[L; 4]>,
+        mut convert: impl FnMut([[L; 4]; 3]) -> T,
+    ) -> Result<Vec<T>> {
+        if !(1..=3).contains(&order.width) || !order.indices.len().is_multiple_of(order.width) {
+            return Err(INVALID_OPERATION);
+        }
+        let draws = (order.indices.len() / order.width)
+            .checked_mul(order.instances)
+            .ok_or(OUT_OF_MEMORY)?;
         let mut out = Vec::new();
-        let draws = order.indices.len() / order.width * order.instances;
         out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
         if !attr.enabled {
-            // Disabled attributes take the current context value. This is
-            // deliberately independent of the bound VAO.
-            let current = self.values[location].floats();
-            out.resize_with(draws, || convert([current; 3]));
+            let value = current()?;
+            out.resize_with(draws, || convert([value; 3]));
             return Ok(out);
         }
-        if attr.integer {
-            return Err(INVALID_OPERATION);
-        } // all supported linked inputs are floating point
         let bytes = attr.buffer.as_ref().map(storage::readable).transpose()?;
-        if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
-            || bytes.is_none() && (self.bound != 0 || !attr.client)
-        {
+        if bytes.is_none() && (self.bound != 0 || !attr.client) {
             return Err(INVALID_OPERATION);
         }
         let data = bytes.as_ref().map(|b| b.data.as_slice());
-        for instance in 0..order.instances {
-            for indices in order.indices.chunks_exact(order.width) {
-                let mut tri = [[0.; 4]; 3];
-                for (dst, &v) in tri.iter_mut().zip(indices) {
-                    let index = if attr.divisor == 0 {
-                        v
-                    } else {
-                        instance / attr.divisor as usize
-                    };
-                    // SAFETY: explicit client pointer from the default VAO,
-                    // or an offset in the locked buffer, never a stale offset.
-                    *dst = unsafe { attr.read_source(data, index)? };
-                }
-                out.push(convert(tri));
+        for (instance, indices) in order.rows() {
+            let mut tri = [[L::default(); 4]; 3];
+            for (dst, &vertex) in tri.iter_mut().zip(indices) {
+                *dst = read(data, attr.element(vertex, instance))?;
             }
+            out.push(convert(tri));
         }
         Ok(out)
     }
@@ -315,11 +332,7 @@ impl Arrays {
             for (instance, block) in out.chunks_mut(order.indices.len()).enumerate() {
                 for (vertex, &index) in block.iter_mut().zip(&order.indices) {
                     let lanes = if attr.enabled {
-                        let src = if attr.divisor == 0 {
-                            index
-                        } else {
-                            instance / attr.divisor as usize
-                        };
+                        let src = attr.element(index, instance);
                         // SAFETY: same live client or locked VBO contract as gather.
                         unsafe { attr.read_source(data, src)? }
                     } else {
@@ -367,6 +380,10 @@ fn patch_indices(mut indices: Vec<usize>, width: usize) -> Result<Vec<usize>> {
     Ok(indices)
 }
 impl VertexOrder {
+    fn rows(&self) -> impl Iterator<Item = (usize, &[usize])> {
+        (0..self.instances).flat_map(|i| self.indices.chunks_exact(self.width).map(move |v| (i, v)))
+    }
+
     /// # Safety
     /// Count and the expanded triangle budget are validated by draw. Expand
     /// indices before reading any attribute so every stream sees the same
@@ -460,6 +477,9 @@ impl VertexOrder {
                 }
                 if let Some(colors) = &mut packet.colors {
                     colors[i].rotate_left(1)
+                }
+                if let Some(words) = &mut packet.flat_integer {
+                    words[i].rotate_left(1)
                 }
             }
         }
@@ -817,6 +837,25 @@ impl Attribute {
         // SAFETY: the buffer-backed path never dereferences client memory.
         unsafe { self.read_source(Some(data), index) }
     }
+    fn element(&self, vertex: usize, instance: usize) -> usize {
+        if self.divisor == 0 {
+            vertex
+        } else {
+            instance / self.divisor as usize
+        }
+    }
+
+    unsafe fn row<'a>(
+        &self,
+        data: Option<&'a [u8]>,
+        index: usize,
+        bytes: usize,
+    ) -> Result<&'a [u8]> {
+        let stride = if self.stride == 0 { bytes } else { self.stride };
+        let offset = index.checked_mul(stride).ok_or(INVALID_OPERATION)?;
+        // SAFETY: callers hold the live store or the authorized client span.
+        unsafe { source(data, self.offset, offset, bytes) }
+    }
     unsafe fn read_source(&self, data: Option<&[u8]>, index: usize) -> Result<[f32; 4]> {
         let word = scalar_bytes(self.ty)?;
         let count = if self.size == BGRA {
@@ -826,11 +865,8 @@ impl Attribute {
         };
         let packed = matches!(self.ty, SIGNED_PACKED | UNSIGNED_PACKED);
         let bytes = if packed { 4 } else { word * count };
-        let stride = if self.stride == 0 { bytes } else { self.stride };
-        let offset = index.checked_mul(stride).ok_or(INVALID_OPERATION)?;
-        // SAFETY: gather validated the source kind and holds the buffer lock
-        // or the current draw's client array contract for the whole read.
-        let src = unsafe { source(data, self.offset, offset, bytes)? };
+        // SAFETY: the source remains live for this draw.
+        let src = unsafe { self.row(data, index, bytes)? };
         let mut out = [0., 0., 0., 1.];
         let n = self.normalized;
         if packed {
@@ -876,6 +912,28 @@ impl Attribute {
     }
 }
 
+// Store the validated index and actual values, never the application's
+// source pointer or the context that originally built the display list.
+#[derive(Clone, Copy)]
+pub(in crate::gl) struct IntegerAttribute {
+    index: usize,
+    value: Value,
+}
+impl IntegerAttribute {
+    pub(in crate::gl) fn apply(self, c: &mut Binding) {
+        c.inputs.vaos.values[self.index] = self.value;
+    }
+}
+
+fn set_integer(c: &mut Binding, index: usize, value: Value) -> Result<()> {
+    let attr = IntegerAttribute { index, value };
+    if c.compatibility {
+        crate::gl::legacy::integer_attribute(c, attr)
+    } else {
+        attr.apply(c);
+        Ok(())
+    }
+}
 fn change(index: u32, value: Value) {
     command(|c| {
         c.inputs.vaos.values[location(index)?] = value;
@@ -896,10 +954,10 @@ extern "C" fn attrib4(index: u32, x: f32, y: f32, z: f32, w: f32) {
     change(index, Value::Float([x, y, z, w]))
 }
 extern "C" fn attrib_i(index: u32, x: i32, y: i32, z: i32, w: i32) {
-    change(index, Value::Signed([x, y, z, w]))
+    current(|c| set_integer(c, location(index)?, Value::Signed([x, y, z, w])))
 }
 extern "C" fn attrib_u(index: u32, x: u32, y: u32, z: u32, w: u32) {
-    change(index, Value::Unsigned([x, y, z, w]))
+    current(|c| set_integer(c, location(index)?, Value::Unsigned([x, y, z, w])))
 }
 
 unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
@@ -915,7 +973,7 @@ unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
 fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {
     let i = location(index)?;
     if key == CURRENT {
-        if index == 0 && c.client == Client::Desktop {
+        if index == 0 && c.compatibility {
             return Err(INVALID_OPERATION);
         }
         return Ok((c.inputs.vaos.values[i], 4));
@@ -962,8 +1020,19 @@ impl FromValue for i32 {
 }
 impl FromValue for u32 {
     fn convert(v: Value) -> [Self; 4] {
-        v.ints().map(|x| x as u32)
+        // Both integer getters return the actual four words. A cross-type
+        // CURRENT query is undefined; keep the underlying float bits in
+        // that case, including the initial f32 one in the last lane.
+        match v {
+            Value::Signed(words) => words.map(|x| x as u32),
+            Value::Unsigned(words) => words,
+            Value::Initial | Value::Float(_) => v.floats().map(f32::to_bits),
+        }
     }
+}
+unsafe extern "C" fn query_signed(index: u32, key: u32, out: *mut i32) {
+    // SAFETY: signed and unsigned integer results have identical layout.
+    unsafe { query::<u32>(index, key, out.cast()) }
 }
 impl FromValue for f64 {
     fn convert(v: Value) -> [Self; 4] {
@@ -995,7 +1064,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glIsVertexArray" | b"glIsVertexArrayOES" => is_vao as _,
         b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" => divisor as _,
         b"glVertexAttribIPointer" => integer_pointer as _,
-        b"glGetVertexAttribiv" | b"glGetVertexAttribIiv" => query::<i32> as _,
+        b"glGetVertexAttribiv" => query::<i32> as _,
+        b"glGetVertexAttribIiv" => query_signed as _,
         b"glGetVertexAttribIuiv" => query::<u32> as _,
         b"glGetVertexAttribfv" => query::<f32> as _,
         b"glGetVertexAttribdv" => query::<f64> as _,
@@ -1010,7 +1080,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glVertexAttrib4fv" => attrib_vec::<4> as _,
         b"glVertexAttribI4i" => attrib_i as _,
         b"glVertexAttribI4ui" => attrib_u as _,
-        _ => null(),
+        _ => integer::lookup(name),
     }
 }
 

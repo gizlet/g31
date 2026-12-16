@@ -213,6 +213,7 @@ pub(super) fn prepare<'a>(
         position_z: None,
         position_w: None,
         colors: None,
+        flat_integer: None,
     };
     Ok(Prepared {
         batches,

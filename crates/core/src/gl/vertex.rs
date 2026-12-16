@@ -33,6 +33,7 @@ pub(in crate::gl) use storage::uniform::{
     UniformRead, gather_uniforms, points as uniform_binding_limit,
 };
 pub(super) use storage::{dispatch, dispatch_indirect, finish, indirect};
+pub(super) use vao::IntegerAttribute;
 
 const INVALID_ENUM: u32 = 0x500;
 const TRIANGLES: u32 = 4;
@@ -228,6 +229,7 @@ pub(super) struct Inputs {
     inspect_indirect: bool,
     barriers: Vec<usize>,
 }
+type FlatWords = Vec<[[u32; 1]; 3]>;
 struct Packet {
     generated: Option<Box<geometry::Generated>>,
     // Primitive restart does not reset the ID. Each new instance does.
@@ -243,6 +245,7 @@ struct Packet {
     position_z: Option<Vec<[f32; 3]>>,
     position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
+    flat_integer: Option<FlatWords>,
 }
 impl Packet {
     fn primitives(&self) -> usize {
@@ -571,6 +574,7 @@ fn append(
     position_z: Option<Vec<[f32; 3]>>,
     position_w: Option<Vec<[f32; 3]>>,
     colors: Option<Vec<[[f32; 4]; 3]>>,
+    flat_integer: Option<FlatWords>,
 ) -> Result<()> {
     if uv
         .as_ref()
@@ -586,6 +590,10 @@ fn append(
         || position_w.is_some() != (state.program.position_components() == 4)
         || colors.as_ref().is_some_and(|v| v.len() != vertices.len())
         || colors.is_some() != state.program.color_attribute().is_some()
+        || flat_integer
+            .as_ref()
+            .is_some_and(|v| v.len() != vertices.len())
+        || flat_integer.is_some() != state.program.flat_integer_attribute().is_some()
     {
         return Err(INVALID_OPERATION);
     }
@@ -622,6 +630,7 @@ fn append(
         position_z,
         position_w,
         colors,
+        flat_integer,
         raster,
     };
     let page = c
@@ -669,6 +678,7 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
                 z,
                 None,
                 colors.map(single).transpose()?,
+                None,
             )
         });
     if result.is_err() {
@@ -702,11 +712,16 @@ unsafe fn draw(
     first: i32,
     count: i32,
     index: Option<(usize, usize)>,
-    instances: i32,
+    instances: Option<i32>,
     base: i32,
     range: Option<IndexRange>,
 ) {
     command(|c| {
+        // Compatibility display lists forbid the instanced commands,
+        // even when the supplied instance count is one.
+        if instances.is_some() && c.legacy.compiling() {
+            return Err(INVALID_OPERATION);
+        }
         if let Some(bounds) = range {
             // The 3.1 compatibility profile has DrawRangeElements but
             // does not advertise ARB_draw_elements_base_vertex.
@@ -721,7 +736,7 @@ unsafe fn draw(
             first,
             count,
             index,
-            instances,
+            instances: instances.unwrap_or(1),
             base,
         };
         // SAFETY: the call retains all client storage during capture.
@@ -827,6 +842,18 @@ impl Draw {
         if !discard && state.program.vertex_only() {
             return Err(INVALID_OPERATION);
         }
+        let flat = state.program.flat_integer_attribute().is_some();
+        if flat
+            && (!matches!(mode, TRIANGLES | 5 | 6)
+                || geometry.is_some()
+                || discard
+                || c.raster.polygon_mode()
+                || c.inputs.feedback_running()
+                || !state.program.buffer_sampler()
+                || state.program.position_components() != 2)
+        {
+            return Err(INVALID_OPERATION);
+        }
         let rotations = if matches!(mode, 5 | 6) && c.raster.first_provoking() && !discard {
             primitives.div_ceil(size_of::<usize>())
         } else {
@@ -873,9 +900,21 @@ impl Draw {
             + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
-        let [position, texture, color] = state.locations.map(usize::from);
+        let [position, texture, color, integer] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
+        let mut flat_integer = None;
         let (vertices, position_z, position_w) = match state.program.position_components() {
+            2 if flat && has_position => {
+                // SAFETY: the draw retains the source arrays until capture completes.
+                let (xy, words) = unsafe { arrays.gather_flat(position, integer, &order)? };
+                flat_integer = Some(words);
+                (xy, None, None)
+            }
+            2 if flat => {
+                // SAFETY: only the active integer attribute is read.
+                flat_integer = Some(unsafe { arrays.gather_integer::<1>(integer, &order, true)? });
+                (zeros(n)?, None, None)
+            }
             2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
             2 => (zeros(n)?, None, None),
             width @ (3 | 4) if has_position => {
@@ -929,7 +968,16 @@ impl Draw {
             polygon::Edges::PerPrimitive(std::mem::take(&mut order.boundary))
         };
         append(
-            c, class, edges, state, vertices, uv, position_z, position_w, colors,
+            c,
+            class,
+            edges,
+            state,
+            vertices,
+            uv,
+            position_z,
+            position_w,
+            colors,
+            flat_integer,
         )?;
         let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
         if outcome.is_err() {
@@ -952,10 +1000,10 @@ fn zeros<T: Default>(n: usize) -> Result<Vec<T>> {
 
 unsafe extern "C" fn arrays(mode: u32, first: i32, count: i32) {
     // SAFETY: GL draw entry points require readable client arrays.
-    unsafe { draw(mode, first, count, None, 1, 0, None) }
+    unsafe { draw(mode, first, count, None, None, 0, None) }
 }
 unsafe extern "C" fn instanced_arrays(mode: u32, first: i32, count: i32, instances: i32) {
-    unsafe { draw(mode, first, count, None, instances, 0, None) }
+    unsafe { draw(mode, first, count, None, Some(instances), 0, None) }
 }
 fn index_width(ty: u32) -> Result<usize> {
     match ty {
@@ -970,7 +1018,7 @@ unsafe fn indexed(
     count: i32,
     ty: u32,
     offset: *const c_void,
-    instances: i32,
+    instances: Option<i32>,
     base: i32,
     range: Option<IndexRange>,
 ) {
@@ -993,7 +1041,7 @@ unsafe fn indexed(
     }
 }
 unsafe extern "C" fn elements(mode: u32, count: i32, ty: u32, offset: *const c_void) {
-    unsafe { indexed(mode, count, ty, offset, 1, 0, None) }
+    unsafe { indexed(mode, count, ty, offset, None, 0, None) }
 }
 unsafe extern "C" fn base_elements(
     mode: u32,
@@ -1002,7 +1050,7 @@ unsafe extern "C" fn base_elements(
     offset: *const c_void,
     base: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, 1, base, None) }
+    unsafe { indexed(mode, count, ty, offset, None, base, None) }
 }
 
 unsafe extern "C" fn range_elements(
@@ -1019,7 +1067,7 @@ unsafe extern "C" fn range_elements(
         with_base: false,
     };
     // SAFETY: the same client storage contract applies as to DrawElements.
-    unsafe { indexed(mode, count, ty, offset, 1, 0, Some(range)) }
+    unsafe { indexed(mode, count, ty, offset, None, 0, Some(range)) }
 }
 
 unsafe extern "C" fn range_base_elements(
@@ -1037,7 +1085,7 @@ unsafe extern "C" fn range_base_elements(
         with_base: true,
     };
     // SAFETY: the original index stream is borrowed only through this call.
-    unsafe { indexed(mode, count, ty, offset, 1, base, Some(range)) }
+    unsafe { indexed(mode, count, ty, offset, None, base, Some(range)) }
 }
 unsafe extern "C" fn instanced_elements(
     mode: u32,
@@ -1046,7 +1094,7 @@ unsafe extern "C" fn instanced_elements(
     offset: *const c_void,
     instances: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, instances, 0, None) }
+    unsafe { indexed(mode, count, ty, offset, Some(instances), 0, None) }
 }
 unsafe extern "C" fn instanced_base_elements(
     mode: u32,
@@ -1056,7 +1104,7 @@ unsafe extern "C" fn instanced_base_elements(
     instances: i32,
     base: i32,
 ) {
-    unsafe { indexed(mode, count, ty, offset, instances, base, None) }
+    unsafe { indexed(mode, count, ty, offset, Some(instances), base, None) }
 }
 
 /// A pass boundary is part of the deferred stream. Both window surfaces
@@ -1547,7 +1595,7 @@ fn submit_bound<'a>(
             };
             for side in 0..packet.raster.passes() {
                 let (native, external) =
-                    polygon::state_for(packet, state, v, side, dst.size, has_depth);
+                    polygon::state_for(packet, state, v, side, dst.size, has_depth)?;
                 let draw = RasterDraw {
                     state: native,
                     texture: image,

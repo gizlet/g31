@@ -8,7 +8,7 @@ use std::sync::Weak;
 #[derive(Default)]
 pub(in crate::gl) struct TexelCache(Weak<Level>);
 
-pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32) -> Result<Sample> {
+fn binding(c: &Binding, unit: i32) -> Result<(View, Format, TexelFormat)> {
     if !(0..UNITS as i32).contains(&unit) {
         return Err(INVALID_OPERATION);
     }
@@ -36,9 +36,20 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32) -> Result<Sample> {
         0x8814 => TexelFormat::Rgba32Float,
         _ => return Err(INVALID_OPERATION),
     };
+    debug_assert_eq!(texels.stride() as usize, format.stride());
+    Ok((view, format, texels))
+}
+
+pub(in crate::gl) fn texel_extent(c: &Binding, unit: i32) -> Result<u32> {
+    let (view, format, _) = binding(c, unit)?;
+    view.store
+        .texel_extent(c, view.range, format.stride(), TEXELS)
+}
+
+pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32) -> Result<Sample> {
+    let (view, format, texels) = binding(c, unit)?;
     let budget = lock(&c.objects).textures.budget.clone();
-    let stride = texels.stride() as usize;
-    debug_assert_eq!(stride, format.stride());
+    let stride = format.stride();
     let (mut level, pending) =
         view.store
             .capture_texels(c, view.range, stride, TEXELS, |src, cache| {
