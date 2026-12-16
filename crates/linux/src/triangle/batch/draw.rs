@@ -1,4 +1,4 @@
-//! Vulkan draws use one immutable command layout and a private, fixed-capacity
+//! Indirect draws use one immutable command layout and a private, fixed-capacity
 //! stream. JS1 can enable prevalidated job types and fill their selected FAU
 //! words. Only the subsequent geometry and fragment work may consume them.
 use super::{
@@ -31,7 +31,8 @@ pub struct IndirectBatch<'a> {
     pub vertex_bytes: u64,
     pub stride: u32,
     pub attribute: u32,
-    /// Index binding, byte offset, byte length and element width (2 or 4).
+    /// Index binding, byte offset, byte length and element width.
+    /// GLES also accepts one-byte indices without primitive restart.
     pub indices: Option<(&'a Buffer, u64, u64, u32)>,
     pub draw_index: u32,
     pub robust: bool,
@@ -49,10 +50,22 @@ pub struct IndirectBatch<'a> {
 }
 
 impl IndirectBatch<'_> {
+    pub(in crate::triangle) fn validate_gles(
+        &self,
+        size: [u32; 2],
+        mode: SampleMode,
+        state: crate::RasterState,
+    ) -> io::Result<()> {
+        if self.count_buffer.is_some() || self.first_instance || self.draw_index != 0 {
+            return Err(invalid("unsupported GLES indirect command"));
+        }
+        crate::validate_gles_indirect(self.program, size, mode == SampleMode::Layered4, state)
+    }
+
     fn plan(&self, restore: u32) -> io::Result<Plan> {
         if !self.count.is_multiple_of(3)
             || self.indices.is_some_and(|(_, offset, _, w)| {
-                !matches!(w, 2 | 4) || !offset.is_multiple_of(u64::from(w))
+                !matches!(w, 1 | 2 | 4) || !offset.is_multiple_of(u64::from(w))
             })
         {
             return Err(invalid("invalid indirect triangle count or index width"));
@@ -110,6 +123,35 @@ impl IndirectBatch<'_> {
         .flatten()
     }
 
+    // A group retains its inputs between slices. Each helper also keeps
+    // its exact GPU reads pinned if the group wait is abandoned.
+    pub(in crate::triangle) fn reads(
+        &self,
+        dst: &Buffer,
+        handles: Option<&[u32]>,
+    ) -> io::Result<SampleReads> {
+        let mut planes: Vec<&Buffer> = Vec::new();
+        planes.try_reserve_exact(4).map_err(io::Error::other)?;
+        for bo in [
+            Some(self.command),
+            (self.vertex_bytes >= 8).then_some(self.vertices),
+            self.indices.filter(|v| v.2 >= u64::from(v.3)).map(|v| v.0),
+            self.count_buffer.map(|v| v.0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            // Disjoint reads in the destination share its exclusive lease.
+            if handles.is_none_or(|h| h.contains(&bo.handle()))
+                && !bo.shares_image(dst)
+                && !planes.iter().any(|other| bo.shares_image(other))
+            {
+                planes.push(bo);
+            }
+        }
+        SampleReads::acquire(&planes)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The checked graphics graphs and their private GPU allocations remain linked"
@@ -144,17 +186,7 @@ impl IndirectBatch<'_> {
         let mut available = vec![&job, &code, geometry, scratch];
         available.extend(self.sources());
         let bos = references(&checked, &available)?;
-        // The target writer covers disjoint suballocations in its own BO.
-        let mut planes: Vec<&Buffer> = Vec::new();
-        for bo in self.sources() {
-            if checked.handles().contains(&bo.handle())
-                && !bo.shares_image(dst)
-                && !planes.iter().any(|other| bo.shares_image(other))
-            {
-                planes.push(bo);
-            }
-        }
-        let reads = SampleReads::acquire(&planes)?;
+        let reads = self.reads(dst, Some(checked.handles()))?;
         let writer = RenderWrite::intermediate(scratch, graphics.writer.clone())?;
         let [helper, vertex, fragment] = d.reserve_draw()?;
         let result = fragment.defer();

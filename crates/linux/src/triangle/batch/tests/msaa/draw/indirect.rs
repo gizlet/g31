@@ -4,6 +4,8 @@ use super::*;
 use g31_bifrost::draw_indirect::{Addresses, Plan as Helper, SCRATCH_BYTES, STREAM_OFFSET, Span};
 use g31_bifrost::triangle::TILER_JOB;
 
+mod gles;
+
 #[test]
 fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity() {
     let d = crate::submit::faults::fixture();
@@ -35,6 +37,31 @@ fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity
         max_vertices: 3072,
     };
     let check = |r: IndirectBatch<'_>, keep, mode| r.validate(&d, &bo, 2048..4096, keep, mode);
+    let byte = IndirectBatch {
+        indices: Some((&bo, 2045, 3, 1)),
+        ..request
+    };
+    check(byte, true, SampleMode::Single).unwrap();
+    for bad in [
+        IndirectBatch {
+            indices: Some((&bo, 2045, 4, 1)),
+            ..request
+        },
+        IndirectBatch {
+            indices: Some((&bo, 2045, 3, 2)),
+            ..request
+        },
+        IndirectBatch {
+            indices: Some((&bo, 2045, 3, 3)),
+            ..request
+        },
+        IndirectBatch {
+            count_buffer: Some((&bo, 0)),
+            ..byte
+        },
+    ] {
+        assert!(check(bad, true, SampleMode::Single).is_err());
+    }
     check(request, true, SampleMode::Single).unwrap();
     let with_count = |buffer, offset| IndirectBatch {
         count_buffer: Some((buffer, offset)),
@@ -134,6 +161,10 @@ fn indirect_entry_validates_the_actual_binding_and_reserves_restoration_capacity
         stride: 64,
         bgra: true,
     };
+    let error = d
+        .render_indirect_at(dst, 2048, None, byte, None, &[])
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     let error = d
         .render_indirect_at(dst, 2048, None, request, Some((15, false)), &[])
         .unwrap_err();

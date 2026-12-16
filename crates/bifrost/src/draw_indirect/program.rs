@@ -5,11 +5,15 @@ use crate::isa::{self, ADD_NOP, Alu, FMA_NOP, PREFETCH_PADDING, clause, full_por
 use std::sync::OnceLock;
 
 pub(super) fn get(plan: Plan) -> &'static [u8] {
-    static PROGRAMS: [OnceLock<Vec<u8>>; 24] = [const { OnceLock::new() }; 24];
+    static PROGRAMS: [OnceLock<Vec<u8>>; 28] = [const { OnceLock::new() }; 28];
     let dynamic = usize::from(plan.draw_slots[0].is_some())
         | (usize::from(plan.draw_slots[1].is_some()) << 1);
-    let format = plan.width as usize / 2;
-    let key = format * 4 + dynamic + 12 * usize::from(plan.counted);
+    // Keep the byte program separate from the non-indexed cache entry.
+    let key = if plan.width == 1 {
+        24 + dynamic
+    } else {
+        plan.width as usize / 2 * 4 + dynamic + 12 * usize::from(plan.counted)
+    };
     PROGRAMS[key].get_or_init(|| program(plan.width, dynamic, plan.counted))
 }
 
@@ -153,7 +157,16 @@ fn program(width: u32, dynamic: usize, counted: bool) -> Vec<u8> {
             a.mulp(16, 16, 25);
             a.addp(16, 16, 4);
             a.sel(16, 10, 7, 16, 6, true); // select safe VA BEFORE LOAD
-            a.mem(if width == 2 { 0x63200 } else { 0x60c00 }, 17, 16, 3, false);
+            // LOAD.i8.w0.zext selects the word destination (0x63400)
+            // and sets the unsigned extension bit (9). A byte binding
+            // need not have room for a wider or aligned fetch.
+            let op = match width {
+                1 => 0x63600,
+                2 => 0x63200,
+                4 => 0x60c00,
+                _ => unreachable!(),
+            };
+            a.mem(op, 17, 16, 3, false);
             a.add(18, 17, 13);
             // Shifted, signed base a. Negative a spans unsigned
             // [2^31+bias,2^32). A negative mathematical result is

@@ -48,7 +48,7 @@ pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
     BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes, validate_mips,
 };
-pub use triangle::vertices::VertexBatch;
+pub use triangle::vertices::{VertexBatch, validate_gles_indirect};
 
 use std::{
     fs::File,

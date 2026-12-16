@@ -67,7 +67,7 @@ fn bindings(width: u32) -> (Inputs, Plan) {
 
 #[test]
 fn indirect_window_graph_covers_draw_slices_guards_and_every_owning_generation() {
-    for width in [0, 2, 4] {
+    for width in [0, 1, 2, 4] {
         let (inputs, request) = bindings(width);
         for (restore, skip, vertices) in [
             (0, 0, 3072),
@@ -98,7 +98,10 @@ fn indirect_window_graph_covers_draw_slices_guards_and_every_owning_generation()
                 p.geometry.gpu_va + u64::from(restore) * GEOMETRY_BYTES as u64 + 16
             );
             if width != 0 {
-                assert_eq!(prepared.indices().unwrap().bytes, 12300);
+                assert_eq!(
+                    prepared.indices().unwrap().bytes,
+                    if width == 1 { 12301 } else { 12300 }
+                );
             }
             let (mut space, chain) = inputs.graph(req, p, &prepared).unwrap();
             let checked = space.check(&chain).unwrap();

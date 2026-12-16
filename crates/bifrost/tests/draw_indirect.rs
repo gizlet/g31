@@ -6,6 +6,8 @@ use g31_bifrost::{
 };
 #[path = "draw_indirect/bounds.rs"]
 mod bounds;
+#[path = "draw_indirect/byte.rs"]
+mod byte;
 #[path = "draw_indirect/count.rs"]
 mod count;
 #[path = "draw_indirect/decode.rs"]
@@ -107,8 +109,12 @@ fn check(
             let ordinal = first + at;
             indices.push(a.indices.unwrap().va + u64::from(ordinal) * u64::from(p.width));
             let raw = index(ordinal);
-            i128::from(if p.width == 2 { raw & 0xffff } else { raw })
-                + i128::from(base_or_instance as i32)
+            i128::from(match p.width {
+                1 => raw & 0xff,
+                2 => raw & 0xffff,
+                4 => raw,
+                _ => unreachable!(),
+            }) + i128::from(base_or_instance as i32)
         } else {
             i128::from(first) + i128::from(at)
         };
@@ -179,7 +185,7 @@ fn sweep(rounds: u32) {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         (seed >> 32) as u32
     };
-    for width in [0, 2, 4] {
+    for width in [0, 1, 2, 4] {
         for k in 0..rounds {
             let (mut p, mut a) = setup(width, k % 8);
             p.stride = [0, 4, 8, 12, 2048][k as usize % 5];

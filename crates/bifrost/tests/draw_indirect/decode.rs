@@ -151,8 +151,12 @@ impl Program {
                 assert_eq!(f, 0x701963);
                 let va = u64::from(src(add)) | u64::from(src(add >> 3)) << 32;
                 match (t.msg, add & !63) {
-                    (5, tag @ (0x63240 | 0x60c40)) => {
-                        let n = if tag == 0x63240 { 2 } else { 4 };
+                    (5, tag @ (0x63640 | 0x63240 | 0x60c40)) => {
+                        let n = match tag {
+                            0x63640 => 1,
+                            0x63240 => 2,
+                            _ => 4,
+                        };
                         assert_eq!(va % n, 0);
                         let in_span = |s: Span| va >= s.va && va + n <= s.va + s.bytes;
                         r[t.stage] = Some(if self.counted && trace.count_load.is_none() {
@@ -170,7 +174,7 @@ impl Program {
                             assert_eq!(n, u64::from(plan.width));
                             trace.indices.push(va);
                             let raw = index(((va - s.va) / n) as u32);
-                            if n == 2 { raw & 0xffff } else { raw }
+                            raw & (u32::MAX >> (32 - n * 8))
                         } else if in_span(a.vertices) {
                             assert_eq!(n, 4);
                             trace.vertices.push(va);

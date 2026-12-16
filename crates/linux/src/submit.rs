@@ -313,10 +313,15 @@ impl Reservation {
 pub(super) struct RenderWrite {
     guard: Option<crate::ImageWrite>,
     failed: AtomicBool,
-    _lifetime: Lifetime,
+    lifetime: Lifetime,
 }
 enum Lifetime {
     Direct,
+    // A successful fragment may still be only a prefix of one logical
+    // draw. Keep it unpublished until the caller observes the last slot.
+    Group {
+        dirty: AtomicBool,
+    },
     // The final copy reads a private image. Also retain the original
     // handles and source lease until that last fence is terminal.
     Resolve {
@@ -338,6 +343,23 @@ impl RenderWrite {
     pub fn reserve(dst: &Buffer) -> io::Result<Arc<Self>> {
         Self::acquire(dst, Lifetime::Direct)
     }
+    pub(super) fn group(dst: &Buffer) -> io::Result<Arc<Self>> {
+        Self::acquire(
+            dst,
+            Lifetime::Group {
+                dirty: AtomicBool::new(false),
+            },
+        )
+    }
+    pub(super) fn publish_group(&self) -> io::Result<()> {
+        let Lifetime::Group { dirty } = &self.lifetime else {
+            return Err(invalid("missing logical draw lease"));
+        };
+        if self.failed.load(Ordering::Acquire) || !dirty.swap(false, Ordering::AcqRel) {
+            return Err(invalid("incomplete logical draw"));
+        }
+        Ok(())
+    }
     pub fn resolve(src: &Buffer, dst: &Buffer, alias: bool) -> io::Result<Arc<Self>> {
         let read = if alias { None } else { Some(src.image_read()?) };
         Self::acquire(
@@ -356,13 +378,14 @@ impl RenderWrite {
         Ok(Arc::new(Self {
             guard: Some(dst.begin_image_write(None)?),
             failed: AtomicBool::new(false),
-            _lifetime: lifetime,
+            lifetime,
         }))
     }
 }
 impl Drop for RenderWrite {
     fn drop(&mut self) {
         if !*self.failed.get_mut()
+            && !matches!(&self.lifetime, Lifetime::Group {dirty} if dirty.load(Ordering::Acquire))
             && let Some(write) = self.guard.take()
         {
             write.complete();
@@ -521,6 +544,14 @@ impl Leases {
     // Only called after the kernel accepts the job, before the observer
     // can publish completion or quarantine an unobservable submission.
     fn accepted(&mut self) {
+        // A rejected first ioctl has not touched the destination. Once
+        // accepted, even a late successful retirement after a caller
+        // timeout must not publish an incomplete logical draw.
+        if let Some(target) = &self.target
+            && let Lifetime::Group { dirty } = &target.lifetime
+        {
+            dirty.store(true, Ordering::Release);
+        }
         if let Some((writer, phase)) = self.visibility.take() {
             writer.failed.store(true, Ordering::Release);
             match phase {
@@ -1216,6 +1247,26 @@ pub(crate) mod faults {
         let fence = pending(device, vec![]).fence;
         fence.finish(status);
         fence
+    }
+
+    // Inject only acceptance and the observed kernel result. The normal
+    // image lease and fence retirement paths still run in their entirety.
+    pub(crate) fn group_fragment(
+        device: &Device,
+        writer: &Arc<RenderWrite>,
+    ) -> (Fence, impl FnOnce(Status) + use<>) {
+        let mut job = pending(device, vec![]);
+        let mut pin = Some(writer.clone());
+        job.leases = ImageUse::Fragment {
+            samples: SampleReads::default(),
+            writer: Some(&mut pin),
+        }
+        .reserve()
+        .unwrap();
+        job.leases.accepted();
+        (job.fence.clone(), move |status| {
+            assert!(job.advance_with(export, |_| Ok(status), ready));
+        })
     }
     fn export(_: &Fence) -> io::Result<OwnedFd> {
         Ok(UnixStream::pair()?.0.into())

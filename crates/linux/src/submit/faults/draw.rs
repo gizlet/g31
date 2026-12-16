@@ -4,6 +4,32 @@ use super::*;
 
 mod progress;
 
+#[test]
+fn a_rejected_fragment_ioctl_only_rolls_back_its_own_color_write() {
+    for prefix in [false, true] {
+        let d = fixture();
+        let target = Buffer::retirement_fixture_at(&d, 1);
+        let writer = RenderWrite::group(&target).unwrap();
+        if prefix {
+            let (_fence, retire) = group_fragment(&d, &writer);
+            retire(Status::Success);
+        }
+        let mut pin = Some(writer.clone());
+        let leases = ImageUse::Fragment {
+            samples: SampleReads::default(),
+            writer: Some(&mut pin),
+        }
+        .reserve()
+        .unwrap();
+        // SUBMIT rejects this JS0. Its own lease is cancelled without
+        // accepting the write, as it would be in submit_checked.
+        leases.release(true);
+        drop(writer);
+        assert_eq!(target.image_failed(), prefix);
+        assert_eq!(target.image_read().is_ok(), !prefix);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
     None,

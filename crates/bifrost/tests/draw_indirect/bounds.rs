@@ -107,7 +107,12 @@ fn the_only_writable_spans_are_private_and_no_relocation_can_wrap() {
 fn refuse_incoherent_shapes_and_live_slot_holes_before_building_a_helper() {
     let (p, a) = setup(4, 7);
     for bad in [
-        Plan { width: 1, ..p },
+        Plan {
+            width: 1,
+            counted: true,
+            ..p
+        },
+        Plan { width: 3, ..p },
         Plan {
             width: u32::MAX,
             ..p
@@ -187,7 +192,7 @@ fn refuse_incoherent_shapes_and_live_slot_holes_before_building_a_helper() {
 
 #[test]
 fn guards_prefix_status_order_and_all_instruction_bytes_are_verified() {
-    for width in [0, 2, 4] {
+    for width in [0, 1, 2, 4] {
         for mask in 0..8 {
             let (p, a) = setup(width, mask);
             let v = p.prepare(a).unwrap();

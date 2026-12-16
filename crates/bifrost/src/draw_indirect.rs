@@ -1,4 +1,4 @@
-//! Private JS1 helper for one bounded slice of a Vulkan indirect triangle
+//! Private JS1 helper for one bounded slice of an indirect triangle
 //! list. Read the command on the GPU, gather three positions per lane and
 //! select NULL or the original vertex/tiler types before geometry starts.
 //! The caller owns resource generations and ordering across submissions.
@@ -24,7 +24,8 @@ const EMPTY_COMMAND: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    /// Zero for non-indexed draws or the index width in bytes.
+    /// Zero for non-indexed draws or the index width in bytes. The
+    /// one-byte form is reserved for fixed GLES commands without restart.
     pub width: u32,
     pub triangles: u32,
     /// Vertices skipped by earlier batches of this logical draw.
@@ -74,7 +75,8 @@ pub struct Prepared {
 
 impl Plan {
     fn validate(self) -> Result<(), Error> {
-        if !matches!(self.width, 0 | 2 | 4)
+        if !matches!(self.width, 0 | 1 | 2 | 4)
+            || self.width == 1 && self.counted
             || !matches!(self.restore, 0 | 2 | 8)
             || !(1..=1024 - self.restore).contains(&self.triangles)
             || !(1..=MAX_INSTANCES).contains(&self.max_instances)
@@ -114,7 +116,7 @@ impl Plan {
         let command_bytes = if self.width == 0 { 16 } else { 20 };
         let input = match (self.width, a.indices) {
             (0, None) => Span { va: 0, bytes: 0 },
-            (2 | 4, Some(i)) => i,
+            (1 | 2 | 4, Some(i)) => i,
             _ => return Err(Error::InvalidAddress),
         };
         let private = [

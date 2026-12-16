@@ -116,7 +116,7 @@ fn replay(p: Plan, a: Addresses, initial: &[Record], cmd: [u32; 5]) {
 
 #[test]
 fn only_live_base_fields_are_overwritten_and_restore_slots_keep_their_original_chain() {
-    for width in [0, 2, 4] {
+    for width in [0, 1, 2, 4] {
         for mask in 0..8 {
             let (mut p, a) = setup(width, mask);
             p.restore = [0, 2, 8][mask as usize % 3];
@@ -139,7 +139,7 @@ fn inactive_slots_cannot_draw_even_if_zero_input_vertices_are_transformed_to_cov
         let [u, v] = xy[(i + 1) % 3];
         x * v - y * u > 0.
     }));
-    for width in [0, 2, 4] {
+    for width in [0, 1, 2, 4] {
         let (mut p, mut a) = setup(width, 7);
         a.vertices = Span { va: 0, bytes: 0 };
         for restore in [0, 2, 8] {
