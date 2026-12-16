@@ -4,6 +4,8 @@ use super::*;
 use crate::device::tests::storage::{GUARD, Storage};
 use msaa::{Image, Mode, Pixels};
 
+mod indexed;
+
 const TEST: &str = "device::tests::draw::direct::software_direct_reference";
 pub(in crate::device::tests) const FRAGMENT: &[u8] =
     include_bytes!("../../../../../compiler/tests/shaders/vulkan.frag.spv");

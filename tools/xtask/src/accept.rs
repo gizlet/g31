@@ -1,5 +1,6 @@
 //! Qualification is deliberately separate from publication and baseline changes.
 //! Keep all successful host checks when a board or external workload is absent.
+mod indexed;
 use crate::{bench, build, package, preflight, probe_glx, run, verdict, verify};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -59,6 +60,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         draw_parameters(&draws, Some(bits))?;
+        let indexed_draws = fixture_with_env(
+            "device::tests::draw::direct::indexed::software_indexed_draw_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        indexed::reference(&indexed_draws, bits)?;
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,
