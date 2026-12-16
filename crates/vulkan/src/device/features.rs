@@ -52,6 +52,8 @@ pub(super) struct Enabled {
     pub(super) dynamic_rendering: bool,
     pub(super) imageless: bool,
     pub(super) draw_parameters: bool,
+    pub(super) multi_draw_indirect: bool,
+    pub(super) draw_indirect_first_instance: bool,
     pub(super) zero_workgroup: bool,
     pub(super) host_query_reset: bool,
 }
@@ -198,6 +200,17 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
                     == std::mem::offset_of!(vk::PhysicalDeviceFeatures, robust_buffer_access) =>
                 {
                     enabled.robust = true
+                }
+                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, multi_draw_indirect) => {
+                    enabled.multi_draw_indirect = true
+                }
+                n if n
+                    == std::mem::offset_of!(
+                        vk::PhysicalDeviceFeatures,
+                        draw_indirect_first_instance
+                    ) =>
+                {
+                    enabled.draw_indirect_first_instance = true
                 }
                 n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, shader_int16) => {
                     enabled.int16 = true

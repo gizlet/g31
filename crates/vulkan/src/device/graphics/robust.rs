@@ -51,6 +51,10 @@ pub(super) fn split(
 
 impl<M, P> Vertices<M, P> {
     pub(super) fn range(&self) -> Option<Range<u64>> {
+        if let Some(batch) = &self.indirect {
+            return (batch.vertex_bytes != 0)
+                .then_some(self.offset..self.offset + batch.vertex_bytes);
+        }
         if let Some(s) = &self.indices {
             // Indices are device data, so account for the whole binding.
             return (s.request.vertex_bytes != 0)

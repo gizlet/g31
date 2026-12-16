@@ -1,6 +1,6 @@
 //! Direct-driver-loading exercises the real system loader in a child process.
 //! Only the final allocation, map and submit callbacks are intercepted. The
-//! recorder never computes a shader result or writes the mapped bytes.
+//! shared-secondary case models a producer on private BOs at this boundary.
 use super::*;
 use g31_abi::{Api, Compute, ComputeUniforms, Handle as Token};
 use std::sync::{
@@ -21,6 +21,7 @@ mod ballots;
 mod compute_cases;
 mod graphics;
 mod indirect;
+mod jm;
 mod ordering;
 mod pointers;
 mod robust;
@@ -104,7 +105,7 @@ unsafe extern "C" fn submit(
 unsafe extern "C" fn poll(ptr: Token) -> i32 {
     let observed = unsafe { &mut *ptr.cast::<bool>() };
     let done = std::mem::replace(observed, true);
-    if let Some(status) = indirect::poll(ptr, done) {
+    if let Some(status) = jm::poll(ptr, done).or_else(|| indirect::poll(ptr, done)) {
         return status;
     }
     if done {
@@ -350,6 +351,7 @@ fn loader_vk04_submit() {
         assert_eq!(props.limits.max_compute_work_group_invocations, 64);
         assert_eq!(props.limits.max_compute_shared_memory_size, 256);
         assert_eq!(props.limits.max_draw_indexed_index_value, 0x00ff_ffff);
+        assert_eq!(props.limits.max_draw_indirect_count, 64);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
             .queue_priorities(&[1.0])];
@@ -364,6 +366,13 @@ fn loader_vk04_submit() {
             c"vkGetPhysicalDeviceFeatures",
             PFN_vkGetPhysicalDeviceFeatures
         )(physical, &mut legacy);
+        assert_eq!(
+            (
+                legacy.multi_draw_indirect,
+                legacy.draw_indirect_first_instance
+            ),
+            (1, 1)
+        );
         assert_eq!(
             (
                 legacy.texture_compression_etc2,
@@ -393,8 +402,16 @@ fn loader_vk04_submit() {
             .push_next(&mut f13);
         get_features2(physical, &mut features);
         assert_eq!(features.features.texture_compression_etc2, 1);
+        assert_eq!(
+            (
+                features.features.multi_draw_indirect,
+                features.features.draw_indirect_first_instance
+            ),
+            (1, 1)
+        );
         assert_eq!(features.features.texture_compression_astc_ldr, 1);
         assert_eq!(features.features.texture_compression_bc, 0);
+        assert_eq!(f12.draw_indirect_count, 0);
         assert_eq!(f12.descriptor_binding_sampled_image_update_after_bind, 1);
         assert_eq!(f12.timeline_semaphore, 1);
         let mut single = vk::PhysicalDeviceImagelessFramebufferFeatures::default();
@@ -976,8 +993,9 @@ fn loader_vk04_submit() {
                 .dynamic_rendering(true);
             let mut timeline =
                 vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let base =
-                vk::PhysicalDeviceFeatures::default().robust_buffer_access(enabled == Some(true));
+            let base = vk::PhysicalDeviceFeatures::default()
+                .draw_indirect_first_instance(enabled == Some(false))
+                .robust_buffer_access(enabled == Some(true));
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_features(&base)
@@ -1001,10 +1019,14 @@ fn loader_vk04_submit() {
                 |name| gpa(handle, name.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
                 handle,
             );
+            if enabled == Some(false) {
+                jm::exercise(&api);
+            }
             api.destroy_device(None);
             graphics::direct::released();
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
+        graphics::indirect::exercise(physical, gpa, open);
         for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([
             (false, Mode::Indirect, Some(4)),
             (true, Mode::Indirect, Some(65536)),

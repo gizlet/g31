@@ -37,6 +37,25 @@ fn full_prefix_and_one_boundary_triangle_match_whole_attribute_reads() {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
+    Indirect {
+        argument: usize,
+        at: u64,
+        draw: u32,
+        enabled: u32,
+        robust: u32,
+        indices: usize,
+        width: u32,
+        index_at: u64,
+        index_bytes: u64,
+        vertex: usize,
+        vertex_at: u64,
+        vertex_bytes: u64,
+        stride: u32,
+        lane: u32,
+        count: u32,
+        instance: u32,
+        clear: bool,
+    },
     Gather {
         indices: usize,
         vertices: usize,
@@ -172,26 +191,39 @@ extern "C" fn graphics_table() -> *const Graphics {
     })
 }
 
-fn host(log: Log, enabled: bool, indexed: bool) -> ash::Device {
+fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 2]>) -> ash::Device {
     static TABLE: OnceLock<Api> = OnceLock::new();
     static INDEXED: OnceLock<Api> = OnceLock::new();
-    let table = if indexed { &INDEXED } else { &TABLE };
+    static INDIRECT: OnceLock<Api> = OnceLock::new();
+    let table = if indirect.is_some() {
+        &INDIRECT
+    } else if indexed {
+        &INDEXED
+    } else {
+        &TABLE
+    };
     let api = table.get_or_init(|| Api {
         create,
         destroy,
         close,
         transfer_buffer: transfer,
-        graphics: if indexed {
+        graphics: if indirect.is_some() {
+            gather::indirect::table
+        } else if indexed {
             gather::table
         } else {
             graphics_table
         },
-        header: if indexed {
+        header: if indirect.is_some() {
             original().header
+        } else if indexed {
+            g31_abi::Header::new(original().header.features & !g31_abi::GRAPHICS_INDIRECT)
         } else {
             g31_abi::Header::new(
                 original().header.features
-                    & !(g31_abi::GRAPHICS_PARAMETERS | g31_abi::GRAPHICS_INDEXED),
+                    & !(g31_abi::GRAPHICS_PARAMETERS
+                        | g31_abi::GRAPHICS_INDEXED
+                        | g31_abi::GRAPHICS_INDIRECT),
             )
         },
         fence_status: poll,
@@ -208,6 +240,10 @@ fn host(log: Log, enabled: bool, indexed: bool) -> ash::Device {
         let mut logical = Logical::new(queue, &*(api.compute)(), false, false);
         logical.robust = enabled;
         logical.dynamic_rendering = true;
+        if let Some([multi, first]) = indirect {
+            logical.multi_draw_indirect = multi;
+            logical.draw_indirect_first_instance = first;
+        }
         let d = vk::Device::new_handle(
             logical,
             Allocator::default(),
@@ -344,8 +380,19 @@ impl Client {
         alias: Option<u64>,
         indexed: bool,
     ) -> Self {
+        Self::with_indirect(enabled, len, stride, samples, alias, indexed, None)
+    }
+    fn with_indirect(
+        enabled: bool,
+        len: u64,
+        stride: u32,
+        samples: Samples,
+        alias: Option<u64>,
+        indexed: bool,
+        indirect: Option<[bool; 2]>,
+    ) -> Self {
         let log = Log::default();
-        let d = host(log.clone(), enabled, indexed);
+        let d = host(log.clone(), enabled, indexed, indirect);
         unsafe {
             let q = d.get_device_queue(0, 0);
             let pool = d

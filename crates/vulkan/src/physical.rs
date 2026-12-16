@@ -30,6 +30,10 @@ impl Physical {
         (ok && info.reserved == 0 && info.frequency_hz != 0 && (36..=64).contains(&info.valid_bits))
             .then_some(info)
     }
+    pub(super) fn indirect_draw(&self) -> bool {
+        // SAFETY: the live render object pins the negotiated table.
+        unsafe { self.render.api.graphics_indirect().is_some() }
+    }
     pub(super) fn draw_parameters(&self) -> bool {
         // SAFETY: the render file pins the core's complete negotiated table.
         unsafe { self.render.api.graphics_parameters().is_some() }
@@ -205,8 +209,11 @@ unsafe fn clear<T: Default>(out: *mut T) {
 
 fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let sampled = physical.is_some_and(|p| p.graphics() && p.transfers());
+    let indirect = physical.is_some_and(Physical::indirect_draw);
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
+        .multi_draw_indirect(indirect)
+        .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())
         .shader_int64(physical.is_some())
         .texture_compression_etc2(sampled)
@@ -272,6 +279,9 @@ unsafe extern "system" fn properties(
         out.device_type = vk::PhysicalDeviceType::CPU;
     }
     let l = &mut out.limits;
+    // Vulkan features-multiDrawIndirect fixes the limit at one when
+    // feature support is absent, including a core with only the prefix.
+    l.max_draw_indirect_count = 1;
     l.max_memory_allocation_count = super::device::address::LIMIT;
     if let Some(clock) = device.clock() {
         l.timestamp_compute_and_graphics = vk::TRUE;
@@ -314,6 +324,9 @@ unsafe extern "system" fn properties(
             l.max_draw_indexed_index_value = 0x00ff_ffff;
         }
         l.max_vertex_input_attributes = 1;
+        if device.indirect_draw() {
+            l.max_draw_indirect_count = g31_abi::INDIRECT_DRAWS;
+        }
         l.max_vertex_input_bindings = 1;
         l.max_vertex_input_attribute_offset = 2047;
         l.max_vertex_input_binding_stride = 2048;
@@ -482,6 +495,26 @@ unsafe extern "system" fn extensions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefix_only_core_keeps_single_draw_limit_without_exposing_indirect_features() {
+        crate::wsi::fixture::install(Some(Arc::default()));
+        let physical = discover().unwrap();
+        crate::wsi::fixture::install(None);
+        assert!(!physical.indirect_draw());
+        let p = vk::PhysicalDevice::from_raw(ptr::from_ref(&physical).expose_provenance() as u64);
+        let mut out = vk::PhysicalDeviceProperties::default();
+        let mut f = vk::PhysicalDeviceFeatures::default();
+        // SAFETY: the in-process test physical device outlives both queries.
+        unsafe {
+            properties(p, &mut out);
+            features(p, &mut f);
+        }
+        assert_eq!(out.limits.max_draw_indirect_count, 1);
+        assert_eq!(f.multi_draw_indirect, 0);
+        assert_eq!(f.draw_indirect_first_instance, 0);
+        assert_eq!(out.api_version, 0);
+    }
+
     #[test]
     fn diagnostic_discovery_never_runs_in_host_tests() {
         assert!(discover().is_none());

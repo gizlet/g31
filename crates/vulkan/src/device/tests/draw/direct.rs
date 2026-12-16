@@ -1,10 +1,12 @@
 //! Direct draws must keep their original shader-visible base values
-//! across internal batches. Vulkan indirect draw features stay disabled.
+//! across internal batches. The indirect tests also reuse these shaders.
 use super::*;
 use crate::device::tests::storage::{GUARD, Storage};
 use msaa::{Image, Mode, Pixels};
 
 pub(in crate::device::tests) mod indexed;
+pub(in crate::device::tests) mod jm;
+mod producer;
 
 const TEST: &str = "device::tests::draw::direct::software_direct_reference";
 pub(in crate::device::tests) const FRAGMENT: &[u8] =

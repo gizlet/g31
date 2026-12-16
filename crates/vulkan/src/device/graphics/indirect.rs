@@ -1,0 +1,290 @@
+//! One fixed schedule per API argument record. The command address and
+//! draw ordinal are immutable. Its four or five words remain device data
+//! through admission, cancellation and every executable replay.
+use super::*;
+use g31_abi::{INDIRECT_DRAWS, INDIRECT_INSTANCES, INDIRECT_VERTICES, IndirectDraw};
+use std::ops::Range;
+
+#[derive(Clone)]
+struct Region<M> {
+    buffer: M,
+    bytes: Range<u64>,
+}
+
+impl Region<Weak<memory::Backing>> {
+    fn resolve(
+        &self,
+        target: &image::Binding,
+        level: image::Level,
+    ) -> std::result::Result<Region<Arc<memory::Allocation>>, Error> {
+        let backing = self
+            .buffer
+            .upgrade()
+            .filter(|b| b.memory.live())
+            .ok_or(Error::StaleObject)?;
+        let dst = target.backing.offset + level.offset;
+        if self.bytes.start < backing.offset
+            || self.bytes.end > backing.memory.size
+            || Arc::ptr_eq(&backing.memory, &target.backing.memory)
+                && self.bytes.start < dst + level.bytes
+                && dst < self.bytes.end
+        {
+            return Err(Error::InvalidRange);
+        }
+        Ok(Region {
+            buffer: backing.memory.clone(),
+            bytes: self.bytes.clone(),
+        })
+    }
+}
+
+impl Region<Arc<memory::Allocation>> {
+    fn access(&self, stage: Stage) -> Access {
+        let id = Arc::as_ptr(&self.buffer) as u64;
+        Access {
+            allocation: id,
+            reservation: id,
+            bytes: self.bytes.clone(),
+            image: None,
+            stage,
+            mode: Mode::Read,
+            owner: Some(0),
+        }
+    }
+}
+
+pub(super) struct Batch<M> {
+    arguments: Region<M>,
+    indices: Option<Region<M>>,
+    width: u32,
+    pub(super) vertex_bytes: u64,
+    draw_index: u32,
+    first_instance: bool,
+    instance: u32,
+    first_lane: u32,
+    count: u32,
+}
+
+impl Batch<Weak<memory::Backing>> {
+    pub(super) fn resolve(
+        &self,
+        target: &image::Binding,
+        level: image::Level,
+    ) -> std::result::Result<Box<Batch<Arc<memory::Allocation>>>, Error> {
+        let arguments = self.arguments.resolve(target, level)?;
+        let indices = self
+            .indices
+            .as_ref()
+            .map(|r| r.resolve(target, level))
+            .transpose()?;
+        Ok(Box::new(Batch {
+            arguments,
+            indices,
+            width: self.width,
+            vertex_bytes: self.vertex_bytes,
+            draw_index: self.draw_index,
+            first_instance: self.first_instance,
+            instance: self.instance,
+            first_lane: self.first_lane,
+            count: self.count,
+        }))
+    }
+}
+
+impl Batch<Arc<memory::Allocation>> {
+    pub(super) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        let same = |r: &Region<Arc<memory::Allocation>>| {
+            !r.buffer.bo.is_null()
+                && r.buffer
+                    .render
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, render))
+        };
+        same(&self.arguments) && self.indices.as_ref().is_none_or(same)
+    }
+
+    pub(super) fn command(&self, p: &Pipeline) -> IndirectDraw {
+        let (indices, index_offset, index_bytes) =
+            self.indices.as_ref().map_or((ptr::null_mut(), 0, 0), |r| {
+                (r.buffer.bo, r.bytes.start, r.bytes.end - r.bytes.start)
+            });
+        IndirectDraw {
+            arguments: self.arguments.buffer.bo,
+            argument_offset: self.arguments.bytes.start,
+            indices,
+            index_offset,
+            index_bytes,
+            index_width: self.width,
+            vertex_bytes: self.vertex_bytes,
+            attribute: p.offset,
+            draw_index: self.draw_index,
+            robust: p.layout.robust.into(),
+            first_instance: self.first_instance.into(),
+            samples: p.samples.as_raw(),
+            sample_mask: p.mask,
+            alpha_to_coverage: p.alpha_to_coverage.into(),
+            first_lane: self.first_lane,
+            count: self.count,
+            instance: self.instance,
+            reserved: 0,
+        }
+    }
+}
+
+impl Invocation {
+    pub(crate) fn indirect_access(&self) -> Option<(Access, Option<Access>)> {
+        let batch = self.vertices.as_ref()?.indirect.as_ref()?;
+        Some((
+            batch.arguments.access(Stage::Indirect),
+            batch.indices.as_ref().map(|r| r.access(Stage::Vertex)),
+        ))
+    }
+}
+
+// No size or stride spans are computed for an empty call. In particular
+// a single command ignores even a nonsensical stride. Validate the end of
+// the last record against VkBuffer, independently of DeviceMemory padding.
+pub(super) fn range(
+    bytes: u64,
+    start: u64,
+    draws: u32,
+    stride: u32,
+    record: u64,
+    multi: bool,
+) -> Result {
+    if draws > INDIRECT_DRAWS || (draws > 1 && !multi) || !start.is_multiple_of(4) {
+        return Err(INVALID);
+    }
+    if draws == 0 {
+        return Ok(());
+    }
+    let stride = u64::from(stride);
+    if draws > 1 && (!stride.is_multiple_of(4) || stride < record) {
+        return Err(INVALID);
+    }
+    let end = start
+        .checked_add(u64::from(draws - 1) * stride)
+        .and_then(|at| at.checked_add(record));
+    if end.is_none_or(|n| n > bytes) {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+pub(super) unsafe extern "system" fn record<const INDEXED: bool>(
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: u64,
+    count: u32,
+    stride: u32,
+) {
+    // SAFETY: command recording borrows handles only for this call. The
+    // sealed stream owns weak generations. No client pointer escapes.
+    unsafe {
+        command::record_graphics(cmd, |stream, state, scope| {
+            let d = cmd.get()?.device;
+            let logical = d.get()?;
+            if !logical
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .is_some_and(|r| r.api.graphics_indirect().is_some())
+            {
+                return Err(UNSUPPORTED);
+            }
+            let scope = scope.ok_or(INVALID)?;
+            let (p, vertex_stride) = state.draw_state(scope)?;
+            if p.sampled.is_some() {
+                return Err(UNSUPPORTED);
+            }
+            let vertex = state.input.as_ref().ok_or(INVALID)?;
+            if vertex.offset != vertex.end
+                && !(vertex.offset + u64::from(p.offset)).is_multiple_of(4)
+            {
+                return Err(INVALID);
+            }
+            let (indices, width, record) = if INDEXED {
+                let (source, width) = state.index.as_ref().ok_or(INVALID)?;
+                (
+                    Some(Region {
+                        buffer: source.binding.clone(),
+                        bytes: source.offset..source.end,
+                    }),
+                    *width,
+                    20,
+                )
+            } else {
+                (None, 0, 16)
+            };
+            let source = buffer.get()?;
+            let backing = source.backing(d, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+            range(
+                source.size,
+                offset,
+                count,
+                stride,
+                record,
+                logical.multi_draw_indirect,
+            )?;
+            if count == 0 || p.mask == 0 {
+                return Ok(());
+            }
+            let limit = 3 * (1024 - 2 * p.samples.as_raw());
+            let slices = INDIRECT_VERTICES.div_ceil(limit);
+            let budget = u64::from(count) * u64::from(INDIRECT_INSTANCES) * u64::from(slices);
+            if budget > queue::MAX_OPS as u64 {
+                return Err(OOM);
+            }
+            let origin = backing.offset + offset;
+            for draw_index in 0..count {
+                let start = origin + u64::from(draw_index) * u64::from(stride);
+                let arguments = Region {
+                    buffer: Arc::downgrade(backing),
+                    bytes: start..start + record,
+                };
+                for instance in 0..INDIRECT_INSTANCES {
+                    for n in 0..slices {
+                        let first_lane = n * limit;
+                        let batch = Batch {
+                            arguments: arguments.clone(),
+                            indices: indices.clone(),
+                            width,
+                            vertex_bytes: vertex.end - vertex.offset,
+                            draw_index,
+                            first_instance: logical.draw_indirect_first_instance,
+                            instance,
+                            first_lane,
+                            count: (INDIRECT_VERTICES - first_lane).min(limit),
+                        };
+                        let vertices = Vertices {
+                            indices: None,
+                            indirect: Some(Box::new(batch)),
+                            fetch: Fetch::Direct,
+                            parameters: None,
+                            stride: vertex_stride,
+                            buffer: vertex.binding.clone(),
+                            pipeline: state.pipeline.clone(),
+                            offset: vertex.offset,
+                            count: 0,
+                        };
+                        // Only the first slice consumes the load-clear, even
+                        // when the argument record later disables every lane.
+                        stream
+                            .graphics(Recorded {
+                                texture: None,
+                                target_mip: 0,
+                                target: Reference::Attachment(scope.capture()),
+                                resolve_src: None,
+                                region: None,
+                                clear: scope.clear.take(),
+                                vertices: Some(vertices),
+                            })
+                            .map_err(error)?;
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+}

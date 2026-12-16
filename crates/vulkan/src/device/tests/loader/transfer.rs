@@ -1,5 +1,5 @@
 //! VK-QUEUE and VK-ASYNC through the Linux loader. Capture at the core
-//! boundary. Nothing here executes a transfer or emulates GPU progress.
+//! boundary. Only the shared-secondary fixture models private BO writes.
 use super::*;
 use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
 
@@ -31,6 +31,12 @@ pub(super) unsafe extern "C" fn capture(
     };
     if bytes == 0 || !fits(dst, offset) {
         return ptr::null_mut();
+    }
+    if jm::active() {
+        if !data.is_null() || pattern != 0 || !src.is_null() && !fits(src, start) {
+            return ptr::null_mut();
+        }
+        return unsafe { jm::transfer(src, start, dst, offset, bytes) };
     }
     if let Some(fence) =
         unsafe { super::graphics::direct::capture(src, start, dst, offset, bytes, pattern, data) }

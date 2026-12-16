@@ -1,7 +1,7 @@
 //! The Vulkan worker must pass the retained argument BO to the final
 //! core callback. Only this CPU recorder decodes the fixture's 12 bytes.
 //! Zero work still has a real fence lifecycle. Failed grids surface as
-//! terminal fence failures. No synthetic shader output is written.
+//! terminal fence failures. Only jm models a dependent producer.
 use super::*;
 use g31_abi::IndirectDispatch;
 
@@ -223,6 +223,13 @@ pub(super) unsafe extern "C" fn submit<const SLOT: u8>(
         return ptr::null_mut();
     };
     let robust = c.robust != 0;
+    if jm::active() {
+        if SLOT != 0 || scalar || robust || bytes != 8 || size != 28 || offset != 512 || range != 32
+        {
+            return ptr::null_mut();
+        }
+        return unsafe { jm::dispatch(program, c, dest, dims, push) };
+    }
     let result = if scalar && dims[0] > 1 && !dims.contains(&0) {
         Outcome::Grid
     } else {

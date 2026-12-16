@@ -106,7 +106,9 @@ fn callbacks(enabled: bool) -> &'static Api {
             ptr::read(api)
         };
         let mut header = original.header;
-        header.features &= !(g31_abi::GRAPHICS_PARAMETERS | g31_abi::GRAPHICS_INDEXED);
+        header.features &= !(g31_abi::GRAPHICS_PARAMETERS
+            | g31_abi::GRAPHICS_INDEXED
+            | g31_abi::GRAPHICS_INDIRECT);
         if !enabled {
             header.features &= !g31_abi::BUFFER_TRANSFER;
         }

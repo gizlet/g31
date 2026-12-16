@@ -4,6 +4,7 @@
 use super::*;
 
 mod indirect;
+pub(in crate::device::tests) mod recorder;
 mod replay;
 use replay::Replay;
 

@@ -22,6 +22,25 @@ pub(super) unsafe extern "system" fn draw_indexed(
     unsafe { record(cmd, count, instances, first, Some(base), first_instance) }
 }
 
+impl State {
+    pub(super) fn draw_state(&self, scope: &rendering::Scope) -> Result<(Arc<Pipeline>, u32)> {
+        let p = self.pipeline.upgrade().ok_or(INVALID)?;
+        if p.dynamic != scope.dynamic
+            || p.format != scope.target.format
+            || p.samples != scope.target.samples
+        {
+            return Err(INVALID);
+        }
+        if p.viewport.or(self.viewport) != Some(scope.target.size)
+            || p.scissor.or(self.scissor) != Some(scope.target.size)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let stride = self.stride(&p)?;
+        Ok((p, stride))
+    }
+}
+
 unsafe fn record(
     cmd: vk::CommandBuffer,
     count: u32,
@@ -33,19 +52,7 @@ unsafe fn record(
     unsafe {
         command::record_graphics(cmd, |stream, state, scope| {
             let scope = scope.ok_or(INVALID)?;
-            let p = state.pipeline.upgrade().ok_or(INVALID)?;
-            if p.dynamic != scope.dynamic
-                || p.format != scope.target.format
-                || p.samples != scope.target.samples
-            {
-                return Err(INVALID);
-            }
-            if p.viewport.or(state.viewport) != Some(scope.target.size)
-                || p.scissor.or(state.scissor) != Some(scope.target.size)
-            {
-                return Err(UNSUPPORTED);
-            }
-            let active_stride = state.stride(&p)?;
+            let (p, active_stride) = state.draw_state(scope)?;
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.
             let index = base
@@ -131,6 +138,7 @@ unsafe fn record(
                 });
                 let vertices = Vertices {
                     indices,
+                    indirect: None,
                     fetch,
                     parameters,
                     stride: active_stride,

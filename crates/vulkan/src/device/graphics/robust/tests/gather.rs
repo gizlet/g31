@@ -2,6 +2,7 @@
 //! fake gather records the GPU request only. It never maps client data.
 use super::*;
 mod bind2;
+pub(super) mod indirect;
 use g31_abi::{GATHER_OFFSET, GraphicsIndexed, VertexGather};
 use vk::{BufferUsageFlags as Usage, IndexType as Index};
 

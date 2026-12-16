@@ -491,6 +491,18 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if let Some(draw) = packet.resolve_for(false)? {
             let (vertices, target) = draw.accesses();
+            if let Some((args, index)) = draw.indirect_access() {
+                if draw.sampled_access()?.is_some() {
+                    return Err(Error::InvalidRange);
+                }
+                return match (vertices, index) {
+                    (Some(v), Some(i)) => data.push(Op::Graphics(packet), &[args, i, v, target]),
+                    (Some(v), None) | (None, Some(v)) => {
+                        data.push(Op::Graphics(packet), &[args, v, target])
+                    }
+                    (None, None) => data.push(Op::Graphics(packet), &[args, target]),
+                };
+            }
             if let Some(i) = draw.index_access() {
                 let v = vertices.ok_or(Error::InvalidRange)?;
                 return match draw.sampled_access()? {

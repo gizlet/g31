@@ -5,6 +5,7 @@ mod blit;
 mod compile;
 mod draw;
 mod indexed;
+mod indirect;
 pub(crate) use indexed::Gather;
 mod robust;
 use super::*;
@@ -138,6 +139,7 @@ struct Input {
 }
 struct Vertices<M, P> {
     indices: Option<indexed::Source<M>>,
+    indirect: Option<Box<indirect::Batch<M>>>,
     fetch: Fetch,
     parameters: Option<g31_abi::DrawValues>,
     stride: u32,
@@ -334,6 +336,11 @@ impl Recorded {
                         .as_ref()
                         .map(|s| s.resolve(&target, level))
                         .transpose()?,
+                    indirect: v
+                        .indirect
+                        .as_deref()
+                        .map(|batch| batch.resolve(&target, level))
+                        .transpose()?,
                     fetch: v.fetch,
                     parameters: v.parameters,
                     stride: v.stride,
@@ -447,7 +454,9 @@ impl Invocation {
                 .sample
                 .as_ref()
                 .is_none_or(|s| same(&s.image.backing.memory))
-            && self.vertices.as_ref().is_none_or(|v| same(&v.buffer))
+            && self.vertices.as_ref().is_none_or(|v| {
+                same(&v.buffer) && v.indirect.as_ref().is_none_or(|i| i.belongs_to(render))
+            })
             && self
                 .resolve_src
                 .as_ref()
@@ -585,7 +594,14 @@ impl Invocation {
         // SAFETY: handles and immutable program stay live through retirement.
         // The optional clear array is borrowed only for this call.
         let fence = unsafe {
-            if let Some(values) = self.vertices.as_ref().and_then(|v| v.parameters.as_ref()) {
+            if let Some(v) = self.vertices.as_ref()
+                && let Some(batch) = v.indirect.as_ref()
+            {
+                let ops = device.api.graphics_indirect().ok_or(Error::DeviceLost)?;
+                let cmd = batch.command(&v.pipeline);
+                (ops.submit_indirect)(device.device, program, &info, &cmd, ptr::null())
+            } else if let Some(values) = self.vertices.as_ref().and_then(|v| v.parameters.as_ref())
+            {
                 let draw_ops = device.api.graphics_parameters().ok_or(Error::DeviceLost)?;
                 let mut levels = [g31_abi::GraphicsMip::default(); 15];
                 let sampling = self
@@ -767,6 +783,10 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetViewport" => entry!(set_viewport, vk::PFN_vkCmdSetViewport),
         b"vkCmdSetScissor" => entry!(set_scissor, vk::PFN_vkCmdSetScissor),
         b"vkCmdDraw" => entry!(draw::draw, vk::PFN_vkCmdDraw),
+        b"vkCmdDrawIndirect" => entry!(indirect::record::<false>, vk::PFN_vkCmdDrawIndirect),
+        b"vkCmdDrawIndexedIndirect" => {
+            entry!(indirect::record::<true>, vk::PFN_vkCmdDrawIndexedIndirect)
+        }
         b"vkCmdBindIndexBuffer" => entry!(indexed::bind, vk::PFN_vkCmdBindIndexBuffer),
         b"vkCmdDrawIndexed" => entry!(draw::draw_indexed, vk::PFN_vkCmdDrawIndexed),
         _ => None,
