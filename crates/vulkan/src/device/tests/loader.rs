@@ -17,6 +17,7 @@ static LOG: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
 type Dispatch = (u64, u32, u64, [u8; 8], u32);
 static INDEXED: Mutex<Vec<Dispatch>> = Mutex::new(Vec::new());
 static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+mod atomic;
 mod ballots;
 mod compute_cases;
 mod graphics;
@@ -120,7 +121,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::INDIRECT_FEATURES) }.unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::ATOMIC_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -144,11 +145,11 @@ extern "C" fn table() -> *const Compute {
     unsafe extern "C" fn limit(_: Token) -> u32 {
         64
     }
-    static COMPUTE: OnceLock<g31_abi::ComputeIndirect> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeAtomic> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        g31_abi::ComputeIndirect {
+        let base = g31_abi::ComputeIndirect {
             standard: indirect::submit::<0>,
             visibility: indirect::submit::<1>,
             subgroup: indirect::submit::<2>,
@@ -221,6 +222,13 @@ extern "C" fn table() -> *const Compute {
                     },
                 },
             },
+        };
+        g31_abi::ComputeAtomic {
+            base,
+            compile_atomic: atomic::compile,
+            submit_atomic: atomic::submit,
+            submit_atomic_indirect: atomic::submit_indirect,
+            destroy_atomic: atomic::destroy,
         }
     }))
     .cast()

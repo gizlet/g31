@@ -134,6 +134,9 @@ features, and election readback using two software subgroup widths.
 The [ballot and broadcast tests](docs/vulkan.md#broadcast-and-ballot) check
 static and runtime sources, packed extended types, subgroup masks, counts
 and the preservation of all unused output words.
+The [atomic storage tests](docs/vulkan.md#integer-storage-buffer-atomics)
+check shared signed and unsigned counters, old values, discarded returns
+and direct and indirect commands.
 The [memory model tests](docs/vulkan.md#vulkan-memory-model) check release
 and acquire across dispatches at queue family and device scope, with
 legacy barriers and synchronization2.

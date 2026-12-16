@@ -251,6 +251,10 @@ pub(super) fn exercise(
         assert!(PROGRAMS.lock().unwrap().is_empty());
         assert_eq!(LIVE.load(Ordering::SeqCst), 0);
     };
+    let queue = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.0])];
+    let create = vk::DeviceCreateInfo::default().queue_create_infos(&queue);
+    with(&create, &super::atomic::exercise);
+    assert!(super::atomic::retired());
     layouts::modes(false, |profile, input, info| {
         with(info, &|t| layout_trace(t, profile, input))
     });

@@ -52,6 +52,7 @@ pub(super) enum Profile {
     CompactUniform,
     DrawParameters,
     Dot(g31_abi::DotInfo),
+    Atomic(g31_abi::AtomicInfo),
     Workgroup(g31_abi::WorkgroupInfo),
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
@@ -80,6 +81,7 @@ struct Compiler {
     compute: &'static g31_abi::Compute,
     layout: Option<&'static g31_abi::ComputeLayout>,
     dots: Option<&'static g31_abi::ComputeDot>,
+    atomic: Option<&'static g31_abi::ComputeAtomic>,
     workgroup: Option<&'static g31_abi::ComputeWorkgroup>,
     arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
@@ -97,6 +99,22 @@ impl Compiler {
         match profile {
             Profile::DrawParameters if self.draw.is_none() => Err(UNSUPPORTED),
             Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
+            Profile::Atomic(info) => {
+                if self.atomic.is_none() {
+                    return Err(UNSUPPORTED);
+                }
+                if !(1..=subgroup::MAX_LOCAL).contains(&info.local_x)
+                    || info.set as usize >= pipeline::MAX_SETS
+                    || !info.push_bytes.is_multiple_of(4)
+                    || info.push_bytes as usize > pipeline::MAX_PUSH
+                    || info.return_values > 1
+                    || info.reserved != 0
+                    || info.push_mask >> (info.push_bytes / 4) != 0
+                {
+                    return Err(INVALID);
+                }
+                Ok(())
+            }
             Profile::Workgroup(info) => {
                 if self.workgroup.is_none() || info.maintenance4 != 0 && !self.maintenance4 {
                     return Err(UNSUPPORTED);
@@ -116,6 +134,12 @@ impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            atomic: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_atomic() }),
             layout: d
                 .queue
                 .backend
@@ -211,6 +235,7 @@ struct Requirements {
     device: bool,
     local_size_id: bool,
     atomic_add: bool,
+    atomic: bool,
     subgroup: bool,
     ballot: Option<u32>,
 }
@@ -220,6 +245,7 @@ impl Requirements {
         // Only classify features here. The compiler independently checks
         // every type, memory operation, scope, instruction and operand.
         let mut req = Requirements::default();
+        let (mut logical, mut compute) = (false, false);
         let mut code = &words[5..];
         while let Some(&word) = code.first() {
             let n = (word >> 16) as usize;
@@ -248,10 +274,15 @@ impl Requirements {
                 (14, [address, model]) => {
                     req.physical = *address == 5348;
                     req.vulkan |= *model == 3;
+                    logical = (*address, *model) == (0, 1); // Logical GLSL450
                 }
+                (15, [5, ..]) => compute = true,
                 (331, [_, 38, ..]) => req.local_size_id = true,
-                (234, _) => req.atomic_add = true, // OpAtomicIAdd
-                (54, _) if !req.vulkan || req.physical => break,
+                (234, _) if req.vulkan => req.atomic_add = true, // visibility producer
+                (229 | 230 | 234 | 236..=242, _) if logical && compute && !req.vulkan => {
+                    req.atomic = true;
+                }
+                (54, _) if req.physical || !(req.vulkan || logical && compute) => break,
                 _ => (),
             }
             code = &code[n..];
@@ -261,6 +292,7 @@ impl Requirements {
 
     fn supported(&self, device: Compiler) -> bool {
         (device.maintenance4 || !self.local_size_id)
+            && (!self.atomic || device.atomic.is_some())
             && (!self.workgroup || device.workgroup.is_some())
             && (!self.dot
                 || device.dots.is_some()
@@ -320,6 +352,8 @@ impl Key {
                     && !f.requirements.draw
                     && !v.requirements.workgroup
                     && !f.requirements.workgroup
+                    && !v.requirements.atomic
+                    && !f.requirements.atomic
                     && !v.requirements.dot
                     && !f.requirements.dot
                     && !v.requirements.subgroup
@@ -447,6 +481,23 @@ impl Key {
                         profile: Profile::Address(info),
                         raw,
                         destroy: ops.destroy_address,
+                    }
+                }
+                Input::Compute(s, specs) if s.requirements.atomic => {
+                    let ops = device.atomic.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::AtomicInfo::default();
+                    let raw = (ops.compile_atomic)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        profile: Profile::Atomic(info),
+                        raw,
+                        destroy: ops.destroy_atomic,
                     }
                 }
                 Input::Compute(s, specs) if device.layout.is_some() => {

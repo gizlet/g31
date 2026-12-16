@@ -748,6 +748,63 @@ The core receives at most 62 selected four-byte scalars. Unrelated
 entries neither cause reads of application data nor change the cache
 key. See [VkSpecializationMapEntry](https://docs.vulkan.org/refpages/latest/refpages/source/VkSpecializationMapEntry.html).
 
+## Integer storage buffer atomics
+
+One invocation updates word zero of a read/write int or uint storage array.
+The optional return stores the previous value at word one plus global X.
+The [compiler](../crates/compiler/src/spirv/atomic.rs) requires a four-byte
+array stride and one Logical GLSL450 entry. It accepts addition, signed
+and unsigned minimum and maximum, bitwise AND, OR and XOR, exchange and
+compare-exchange. The opcode determines how a minimum or maximum compares
+the words. [SPIR-V atomics](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_atomic_instructions)
+supply the replacement before the comparator. The supported scope is Device,
+with Relaxed semantics for both outcomes. The separate [Vulkan memory
+model path](#vulkan-memory-model) handles scoped visibility programs.
+
+Each operand must come from a literal, a specialization constant or a
+32-bit push word. The counter address and result index are checked before
+lowering. The driver records a bit per statically read push word. It checks
+the [declared ranges](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-resources-pushconst)
+against those bits and clears unused words in the submitted block. An unused
+word before or after the argument does not require an application write.
+The size of the block includes its last declared byte and is capped at 248.
+
+### ABI and submission
+
+`G31_COMPUTE_ATOMIC` is bit 42. The [compute table](../abi/include/g31_core.h)
+keeps its 400-byte indirect prefix. The extension adds compile, direct
+submit, indirect submit and destroy slots. Each token stays with its own
+compiler. A client checks the complete preceding feature set before
+reading the extension. The old table still handles ordinary programs.
+[Cache import](../crates/vulkan/src/device/cache.rs) checks the device
+features and recomputes the reflection from SPIR-V.
+
+A returning direct grid needs four bytes for the counter and four per
+invocation. A discarded result needs only the counter. The
+[Linux path](../crates/linux/src/records/indirect/atomic/vulkan.rs) keeps
+every invocation when a robust descriptor is short. With fewer than four
+bytes, it redirects the entire operation to a private counter. With four
+through seven bytes, the counter updates but the old values have no
+writable destination. For a partial stream, the shader selects a distinct
+private word for each out-of-range old value. An indirect grid may need
+almost 16 MiB of private storage at the maximum size. The GPU reads the
+count after its dependencies and snapshots the arguments on aliasing.
+A legal zero group count retires without running a counter operation.
+The GLES empty-grid limits remain independent.
+
+### Independent checks
+
+The [one-source fixtures](../crates/compiler/tests/shaders/atomic/README.md)
+produce 32 programs. Each of the two software vector widths checks
+36 direct calls and 72 indirect calls, including 36 empty commands.
+The [software implementation](../crates/vulkan/src/device/tests/compute_cases/atomic_reference.rs)
+compares the old values as a multiset and inspects the counter, guards and
+indirect commands. The [loader recorder](../crates/vulkan/src/device/tests/loader/atomic.rs)
+checks the selected module, program ownership, descriptor range, argument
+address and captured push data. It leaves the storage contents untouched.
+The decoder and software checks cannot establish real G31 cache visibility,
+contention, hardware execution order or completion.
+
 ## Vulkan memory model
 
 The diagnostic device reports `vulkanMemoryModel` and

@@ -114,6 +114,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         workgroup(&shared, Some(bits))?;
+        let atomics = fixture_with_env(
+            "device::tests::compute_cases::atomic_reference::software_atomic_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        atomic_workload(&atomics, Some(bits))?;
         let ballots = fixture_with_env(
             "device::tests::ballots::reference::software_ballot_reference",
             false,
@@ -643,6 +650,53 @@ fn robust_vertices(log: &str, software: bool) -> Result<()> {
     Ok(())
 }
 
+fn atomic_workload(log: &str, bits: Option<&str>) -> Result<()> {
+    let mut found = log
+        .lines()
+        .filter(|line| line.contains(" atomic int/uint "));
+    let row = found.next().context("missing atomic SSBO results")?;
+    ensure!(found.next().is_none(), "duplicate atomic SSBO results");
+    let common = "atomic int/uint modules=32 direct=36 indirect=72 empty=36";
+    let valid = match bits {
+        Some(bits) => row.starts_with("software llvmpipe (")
+            && row.ends_with(&format!(
+                ", {bits} bits), {common} old=1386 discarded=1386 guards=5418 arguments verified"
+            )),
+        None => {
+            row == format!(
+                "loader {common} commands=268 ranges=4/256 program, push and guard checks verified"
+            )
+        }
+    };
+    ensure!(valid, "incomplete atomic SSBO results");
+    Ok(())
+}
+
+#[test]
+fn atomic_evidence_separates_captured_commands_from_software_values() {
+    let loader = "loader atomic int/uint modules=32 direct=36 indirect=72 empty=36 commands=268 ranges=4/256 program, push and guard checks verified";
+    let software = "software llvmpipe (LLVM, 128 bits), atomic int/uint modules=32 direct=36 indirect=72 empty=36 old=1386 discarded=1386 guards=5418 arguments verified";
+    for (line, width) in [(loader, None), (software, Some("128"))] {
+        atomic_workload(line, width).unwrap();
+        assert!(atomic_workload("", width).is_err());
+        assert!(atomic_workload(&format!("{line}\n{line}"), width).is_err());
+        for token in line
+            .split_whitespace()
+            .skip_while(|token| *token != "atomic")
+        {
+            assert!(
+                atomic_workload(&line.replacen(token, "", 1), width).is_err(),
+                "{token}"
+            );
+        }
+    }
+    assert!(atomic_workload(loader, Some("128")).is_err());
+    assert!(atomic_workload(software, None).is_err());
+    assert!(atomic_workload(software, Some("256")).is_err());
+    assert!(atomic_workload(&software.replace("llvmpipe", "unknown"), Some("128")).is_err());
+    atomic_workload(&software.replace("128 bits", "256 bits"), Some("256")).unwrap();
+}
+
 fn arithmetic_workload(log: &str, reference: bool) -> Result<()> {
     let proof = |mode: String, software: &str, loader: &str| -> Result<()> {
         let done = if reference {
@@ -823,6 +877,7 @@ pub fn vk_commands() -> Result<()> {
     indirect_dispatch(&proof)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;
+    atomic_workload(&proof, None)?;
     robust_vertices(&proof, false)?;
     imageless(&proof, false)?;
     arithmetic_workload(&proof, false)?;

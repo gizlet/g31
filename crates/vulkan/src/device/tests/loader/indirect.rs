@@ -101,7 +101,7 @@ pub(super) fn poll(token: Token, done: bool) -> Option<i32> {
     })
 }
 
-fn decode(data: &[u8], at: u64) -> Option<[u32; 3]> {
+pub(super) fn decode(data: &[u8], at: u64) -> Option<[u32; 3]> {
     if !at.is_multiple_of(4) {
         return None;
     }

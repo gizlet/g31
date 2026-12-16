@@ -3,6 +3,7 @@
 use super::storage::{GUARD, Storage};
 use super::*;
 use vk::{BufferUsageFlags as Usage, DescriptorType as Descriptor, ShaderStageFlags as Stages};
+pub(super) mod atomic_reference;
 pub(super) mod dots;
 pub(super) mod layouts;
 mod reference;

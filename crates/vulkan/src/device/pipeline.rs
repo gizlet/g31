@@ -7,6 +7,8 @@ use super::{
 };
 
 #[cfg(test)]
+mod atomic_tests;
+#[cfg(test)]
 mod ballot_tests;
 pub(super) mod creation;
 #[cfg(test)]
@@ -104,6 +106,13 @@ impl Kernel {
         let mut push = Vec::new();
         push.try_reserve_exact(self.bytes).map_err(|_| OOM)?;
         push.extend_from_slice(&bytes[..self.bytes]);
+        if let cache::Profile::Atomic(info) = self.program.profile {
+            for (i, word) in push.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if info.push_mask & (1 << i) == 0 {
+                    word.fill(0);
+                }
+            }
+        }
         if let cache::Profile::Ballot(info) = self.program.profile {
             // A fixed source can leave the first word entirely outside the
             // declared push range. Do not pass unrelated bytes into the core.
@@ -118,6 +127,7 @@ impl Kernel {
     pub(super) fn push_mask(&self) -> u64 {
         match self.program.profile {
             cache::Profile::Ballot(info) => info.push_mask.into(),
+            cache::Profile::Atomic(info) => info.push_mask,
             _ => (1u64 << (self.bytes / 4)) - 1,
         }
     }
@@ -131,6 +141,14 @@ impl Kernel {
                     cache::Profile::Ballot(info) => u64::from(info.stride),
                     cache::Profile::Standard | cache::Profile::CompactUniform => 4,
                     cache::Profile::Dot(_) => g31_abi::DOT_STRIDE,
+                    cache::Profile::Atomic(info) => {
+                        // Every invocation updates word zero, even when its
+                        // optional previous value goes outside a robust range.
+                        let words = 1 + u64::from(info.return_values)
+                            * u64::from(x)
+                            * u64::from(self.local_x);
+                        return Ok(4 * words);
+                    }
                     cache::Profile::Workgroup(_) => g31_abi::WORKGROUP_STRIDE,
                     cache::Profile::DrawParameters | cache::Profile::Address(_) => {
                         return Err(Error::InvalidRange);
@@ -273,6 +291,13 @@ impl Invocation {
                     cache::Profile::Subgroup(_) => ops.subgroup,
                     cache::Profile::Ballot(_) => ops.ballot,
                     cache::Profile::Dot(_) => ops.dot,
+                    cache::Profile::Atomic(_) => {
+                        render
+                            .api
+                            .compute_atomic()
+                            .ok_or(Error::DeviceLost)?
+                            .submit_atomic_indirect
+                    }
                     cache::Profile::Workgroup(_) => ops.workgroup,
                     cache::Profile::DrawParameters | cache::Profile::Address(_) => {
                         return Err(Error::InvalidRange);
@@ -303,11 +328,26 @@ impl Invocation {
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
-            if matches!(self.kernel.program.profile, cache::Profile::Workgroup(_)) {
-                // A short range has already required robustBufferAccess above.
-                // The shared-memory callback keeps complete participating groups.
-                let ops = render.api.compute_workgroup().ok_or(Error::DeviceLost)?;
-                (ops.submit_workgroup)(
+            if let Some(submit) = match self.kernel.program.profile {
+                cache::Profile::Workgroup(_) => Some(
+                    render
+                        .api
+                        .compute_workgroup()
+                        .ok_or(Error::DeviceLost)?
+                        .submit_workgroup,
+                ),
+                cache::Profile::Atomic(_) => Some(
+                    render
+                        .api
+                        .compute_atomic()
+                        .ok_or(Error::DeviceLost)?
+                        .submit_atomic,
+                ),
+                _ => None,
+            } {
+                // Short ranges already required robustBufferAccess above.
+                // Preserve the full grid for barriers and atomic side effects.
+                submit(
                     render.device,
                     self.kernel.program.raw,
                     constants.as_ptr(),
@@ -329,6 +369,7 @@ impl Invocation {
                     cache::Profile::Visibility(_) => robust.visibility,
                     cache::Profile::DrawParameters
                     | cache::Profile::Address(_)
+                    | cache::Profile::Atomic(_)
                     | cache::Profile::Workgroup(_) => {
                         return Err(Error::InvalidRange);
                     }
@@ -550,6 +591,12 @@ unsafe fn compile(
         )?));
     }
     let storage = match program.profile {
+        cache::Profile::Atomic(info) => Some((
+            info.local_x,
+            info.set,
+            info.binding,
+            info.push_bytes as usize,
+        )),
         cache::Profile::Workgroup(info) => {
             if !request.logical.zero_workgroup
                 || info.maintenance4 != 0 && !request.logical.maintenance4
@@ -597,6 +644,7 @@ unsafe fn compile(
         launch.check(local_x)?;
         let set = set as usize;
         let covered = match program.profile {
+            cache::Profile::Atomic(info) => info.push_mask & !layout.push_words == 0,
             cache::Profile::Ballot(info) => {
                 u64::from(info.declared_push_mask) & !layout.push_words == 0
             }

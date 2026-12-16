@@ -1,6 +1,7 @@
 //! Real SPIR-V compilation and descriptor capture without a render node.
 use super::*;
 
+mod atomic;
 mod liveness;
 
 const SPIRV: &[u8] = include_bytes!("../../../../compiler/tests/shaders/indexed-vk.spv");
