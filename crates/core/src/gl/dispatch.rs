@@ -146,6 +146,11 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
     let diagnostic =
         std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if diagnostic
+        && std::env::var_os("G31_GL_BATCH_POOL").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        binding.batch_pool = Some(g31_linux::BatchPool::new());
+    }
     binding.indexed_lists =
         diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
     binding.mesh_lists = binding.indexed_lists
@@ -1302,6 +1307,36 @@ mod tests {
             assert_eq!(is_shader(s), 0);
             destroy(glx);
             destroy(egl);
+        }
+    }
+    #[test]
+    fn batch_pool_follows_its_context_and_does_not_require_an_encoder() {
+        let selected = std::env::var_os("G31_DIAGNOSTIC").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("G31_GL_BATCH_POOL").as_deref() == Some(std::ffi::OsStr::new("1"));
+        // SAFETY: these contexts are current only on the creating thread.
+        unsafe {
+            let a = create_with_checks(0x30a0, null_mut(), false);
+            assert!(!a.is_null() && bind(a));
+            let b = create_with_checks(0x30a0, a, true);
+            assert!(!b.is_null());
+            current(|c| {
+                assert_eq!(c.batch_pool.is_some(), selected);
+                assert!(c.batch_encoder.is_none());
+                c.batch_pool = None;
+                Ok(())
+            });
+            assert!(bind(b));
+            current(|c| {
+                assert_eq!(c.batch_pool.is_some(), selected);
+                assert!(c.batch_encoder.is_some());
+                Ok(())
+            });
+            assert!(bind(a));
+            assert!(!current(|c| Ok(c.batch_pool.is_some())));
+            assert!(unbind(a));
+            destroy(b);
+            destroy(a);
         }
     }
     #[test]

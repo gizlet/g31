@@ -45,7 +45,7 @@ pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
+    BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
     MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists,
     TriangleArrays,
 };
@@ -105,7 +105,7 @@ pub struct DeviceInfo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Device(Arc<Render>, Option<BatchEncoder>);
+pub struct Device(Arc<Render>, Option<BatchEncoder>, Option<BatchPool>);
 
 pub use g31_execution::BatchEncoder;
 
@@ -176,13 +176,13 @@ impl Device {
                     })
                 },
             )
-            .map(|render| Self(render, None))
+            .map(|render| Self(render, None, None))
     }
 
     /// Select an encoder only for the caller's GL pass. Other clients of
     /// the same DRM file, in particular Vulkan queues, keep their own mode.
     pub fn with_batch_encoder(&self, encoder: &BatchEncoder) -> Self {
-        Self(self.0.clone(), Some(encoder.clone()))
+        Self(self.0.clone(), Some(encoder.clone()), self.2.clone())
     }
 
     pub fn id(&self) -> u64 {

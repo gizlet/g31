@@ -328,3 +328,5 @@ fn malformed_or_sparse_indexed_inputs_never_submit() {
     plan.states[0] = prepared.draws[0].state;
     assert!(plan.encode(VA, 0x209).is_err());
 }
+
+mod pool;

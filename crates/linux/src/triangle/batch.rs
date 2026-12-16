@@ -12,6 +12,8 @@ pub use packed::{
     IndexedMesh, ListDraw, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
     MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
 };
+mod pool;
+pub use pool::BatchPool;
 mod tiles;
 mod verify;
 use super::mrt;
@@ -953,10 +955,20 @@ impl Device {
             .checked_add(plan.packed.map_or(0, |lists| lists.data.len()))
             .and_then(|size| u32::try_from(size).ok())
             .ok_or(invalid("geometry allocation overflow"))?;
-        let mut geometry = self.allocate(size, MemoryKind::Data)?;
-        let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
-        let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
-        let heap = self.allocate(plan.heap_bytes()?, MemoryKind::TilerHeap)?;
+        let pool::Scratch {
+            mut geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+        } = pool::acquire(
+            self,
+            plan,
+            size,
+            external.is_some(),
+            inputs,
+            |bytes, kind| self.allocate(bytes, kind),
+        )?;
         let mut image = plan.encode(
             Addresses {
                 geometry: geometry.gpu_va(),
@@ -977,7 +989,9 @@ impl Device {
             graph,
         );
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-        code.write(0, &plan.code)?;
+        if !cache.hit() {
+            code.write(0, &plan.code)?;
+        }
         let mut all = Vec::new();
         all.try_reserve_exact(
             textures.len()
@@ -1044,7 +1058,7 @@ impl Device {
             if let Some(lists) = plan.packed {
                 let ranges = lists.upload_ranges()?;
                 geometry.initialize_data(size, |dst| {
-                    ranges.copy(dst, image.draws.as_flattened(), &lists.data)
+                    cache.upload(dst, image.draws.as_flattened(), lists, &ranges)
                 })?;
             } else {
                 geometry.write(0, image.draws.as_flattened())?;
@@ -1137,6 +1151,7 @@ impl Device {
         if let (Some(trace), Some(middle)) = (markers, split) {
             trace.finish(self, &ready, middle, &finish)?;
         }
+        cache.publish(&geometry, &fragment, code, heap, &finish);
         Ok(super::Submitted {
             geometry,
             fragment,

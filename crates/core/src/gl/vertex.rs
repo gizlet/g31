@@ -1953,12 +1953,21 @@ fn submit_bound(
         };
         return Ok(submission.start(device, i));
     };
+    // The pool belongs to this context, not its share group. Only pass
+    // the view to an entire packed submission. Ordered fallback and
+    // deferred continuations still use the original device.
+    let pooled = c
+        .batch_pool
+        .as_ref()
+        .filter(|_| !multi && dst.samples == 0 && !i.observed() && !restore)
+        .map(|pool| device.with_batch_pool(pool));
+    let packed_device = pooled.as_ref().unwrap_or(device);
     let submitted = match commands {
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();
             }
-            device.submit_lists(batch, target, u64::from(dst.offset), ds, &[])
+            packed_device.submit_lists(batch, target, u64::from(dst.offset), ds, &[])
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             if multi {
@@ -2015,7 +2024,16 @@ fn submit_bound(
                             && let Some(runs) =
                                 i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
                     {
-                        device.try_render_packed(target, offset, load, &ops, runs, ds, restore, &[])
+                        packed_device.try_render_packed(
+                            target,
+                            offset,
+                            load,
+                            &ops,
+                            runs,
+                            ds,
+                            restore,
+                            &[],
+                        )
                     }
                     other => other,
                 };

@@ -409,6 +409,28 @@ impl Buffer {
         alias
     }
     #[cfg(test)]
+    pub(crate) fn batch_fixture(
+        device: &Device,
+        handle: u32,
+        kind: MemoryKind,
+        bytes: u32,
+    ) -> Self {
+        let mut b = Self::retirement_fixture_at(device, handle);
+        let storage = Arc::get_mut(&mut b.0).unwrap();
+        (storage.size, storage.flags) = kind.layout(bytes, device.info().page_size).unwrap();
+        storage.va = u64::from(handle) << 24;
+        assert!(
+            device
+                .0
+                .buffers
+                .lock()
+                .unwrap()
+                .insert(handle, Arc::downgrade(&b.0))
+                .is_none()
+        );
+        b
+    }
+    #[cfg(test)]
     pub(super) fn retirement_fixture_at(device: &Device, handle: u32) -> Self {
         Self(Arc::new(Storage {
             image: Arc::default(),
@@ -432,6 +454,47 @@ impl Buffer {
     pub fn generation(&self) -> u64 {
         self.0.generation
     }
+    /// A pooled BO is never a client allocation. Check actual uniqueness
+    /// rather than a racy strong-count sample. While holding the registry
+    /// lock, detach only its own weak pointer. Arc::get_mut now rejects
+    /// external Weak handles too, and the table is restored before unlock.
+    pub(crate) fn private_batch_storage(
+        &mut self,
+        device: &Device,
+        bytes: u32,
+        kind: MemoryKind,
+    ) -> bool {
+        let Ok((size, flags)) = kind.layout(bytes, device.info().page_size) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.0.device, &device.0)
+            || self.0.flags != flags
+            || self.0.size != size
+            || self.is_imported()
+            || self.0.texture_charge.get().is_some()
+            || self.image_failed()
+            || self.0.map.is_poisoned()
+        {
+            return false;
+        }
+        let Ok(mut table) = device.0.buffers.try_lock() else {
+            return false;
+        };
+        let Some(entry) = table.get_mut(&self.handle()) else {
+            return false;
+        };
+        if entry.as_ptr() != Arc::as_ptr(&self.0) {
+            return false;
+        }
+        *entry = Weak::new();
+        let private = Arc::get_mut(&mut self.0).is_some_and(|s| {
+            s.client_map.get_mut().is_ok_and(|map| map.is_none())
+                && Arc::get_mut(&mut s.image).is_some_and(|image| image.private_idle())
+        });
+        *entry = Arc::downgrade(&self.0);
+        private
+    }
+
     pub fn file_id(&self) -> u64 {
         self.0.device.id
     }
@@ -622,7 +685,7 @@ impl Buffer {
         })
     }
 
-    /// Initialize a fresh private GEM allocation with one host transfer.
+    /// Initialize a fresh or exclusively retired private GEM allocation.
     /// Only descriptor and input ranges need to be populated by the CPU.
     pub(super) fn initialize_data(
         &mut self,
@@ -643,7 +706,7 @@ impl Buffer {
         }
         self.access(0, len as usize, true, None, |ptr| {
             // SAFETY: access bounds and exclusively locks the mapped range.
-            // The fresh native data BO has not escaped to any client.
+            // The private data BO has not escaped to any client.
             encode(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
         })
     }

@@ -92,6 +92,15 @@ recorder decodes a divisor attribute once for all instances sharing that
 element. Repeated per-vertex indices can reuse a full-index match in a
 bounded local cache. The cache expires before the buffer lock is released.
 Client pointer reads keep their original order and frequency.
+Single-instance triangles that share indices in the first two faces
+can use eight local entries. Collisions always recheck the full index.
+
+The [fixed-function compatibility path](../crates/core/src/gl/legacy_draw.rs)
+can capture a group of textured triangles with one texture view and one
+matrix while retaining per-vertex positions, color and UVs. The group
+must have more than two triangles, unit position W, unit texture Q,
+one draw target and no polygon expansion. Display lists still resolve
+the current matrices, colors and texture at execution.
 
 Set `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=mesh` before creating the GL
 context to try [larger lists](../crates/linux/src/triangle/batch/packed.rs).
@@ -153,6 +162,13 @@ The two ordered intervals include queueing, dependencies and marker
 overhead. They do not give active shader cycles. Keep the trace disabled
 for throughput comparisons because it adds submissions and a terminal wait.
 
+On a completed standalone system timestamp job, the G31 can write a
+nonzero word at header offset 8. The [reader](../crates/linux/src/timing/marker.rs)
+requires a successful fence, COMPLETE status, zero incomplete task, the
+expected job, destination and intact guards. A nonzero writeback must fit
+the interval from the sampled tick through the final clock observation.
+The guarded output slot remains the sole timestamp source.
+
 The [GLSL front end](../crates/compiler/src/glsl/graphics/loops.rs)
 accepts bounded ascending fragment loops with a total budget of 64
 iterations. It unrolls these loops and preserves the sequence of dependent
@@ -209,6 +225,24 @@ as submitted. Failed completion leaves the writer invalid and reports
 context loss. Measuring GPU execution overlap requires board timestamps.
 
 ## GL batch checks
+
+Set `G31_DIAGNOSTIC=1` and `G31_GL_BATCH_POOL=1` before creating a GL
+context to exercise the
+[private scratch pool](../crates/linux/src/triangle/batch/pool.rs).
+Each context can retain two complete sets of geometry, fragment, code
+and tiler-heap buffers. Their combined page-rounded capacity and the CPU
+copy of each executable are limited to 8 MiB. The switch is opt-in.
+The pool only applies to direct single-sample, single-target packed
+lists with no external vertex stream, query report, timing markers or
+incoming dependency. Large mesh heaps retain their full allocation and
+stay outside the pool when a set exceeds the limit.
+
+Reuse requires a successful terminal fence, the original render file,
+an exact size and code match and exclusive ownership of every buffer.
+The executable stays immutable. Each new submission rewrites the job
+and attachment records, clears stale vertex output, resets the tiler
+cursors and validates the current address graph. Busy buffers never delay
+a checkout. A miss uses the ordinary allocator. Shared GL objects do not share this cache.
 
 Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`
 before creating a desktop GL or GLES context opts it into an experimental

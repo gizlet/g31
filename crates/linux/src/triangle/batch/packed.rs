@@ -283,7 +283,7 @@ impl UploadRanges {
 impl Lists {
     /// Only the immutable prefixes are inputs. The vertex shader writes
     /// positions and varyings, including the per-instance separation in
-    /// the private, freshly allocated BO. No output data is uploaded.
+    /// the private BO. No previous output data is uploaded.
     pub(super) fn upload_ranges(&self) -> io::Result<UploadRanges> {
         let mut ranges = UploadRanges {
             count: 0,
