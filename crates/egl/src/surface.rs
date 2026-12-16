@@ -316,7 +316,7 @@ impl Surface {
             depth.initialized = true;
         }
     }
-    pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi) -> Result<(), i32> {
+    pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi, color_only: bool) -> Result<(), i32> {
         if !(gl.pending)() {
             // End the previous color pass even if it did not contain triangles.
             // SAFETY: without packets core only drops the clear marker.
@@ -327,7 +327,9 @@ impl Surface {
         }
         let img = self.image()?;
         let format = self.layout.fourcc();
-        if self.depth_stencil {
+        // Indirect draws never touch the optional default depth plane.
+        // Do not allocate one or mark stale contents as initialized.
+        if self.depth_stencil && !color_only {
             let [w, h] = self.size;
             let d = self.ensure_depth(img.render)?;
             // SAFETY: surface lock excludes simultaneous use and destruction.

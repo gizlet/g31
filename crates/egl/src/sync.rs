@@ -96,7 +96,7 @@ impl Sync {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(super) fn failed_dependency(table: &'static Interop) -> Arc<Sync> {
     // A lost producer publishes failure before it has a native fence.
     // Waiting stops at that publication, without calling into DRM.

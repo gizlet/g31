@@ -250,6 +250,8 @@ pub struct Context {
     pub color: [u8; 4],
     pub error: u32,
     pub lost: bool,
+    // Retain the color-only pass kind across recoverable admission errors.
+    pub(super) indirect_pending: bool,
     shader: Option<Shader>,
 }
 struct Shader {
@@ -330,6 +332,15 @@ struct Current {
     context: Arc<Mutex<Context>>,
     draw: Option<Arc<Mutex<Surface>>>,
     read: Option<Arc<Mutex<Surface>>>,
+}
+// A weak token keeps the identity stable without making a detached
+// context look busy. Different contexts share the same resident GL API.
+pub(super) fn draw_owner() -> Option<Weak<Mutex<Context>>> {
+    CURRENT.with_borrow(|slot| {
+        let owner = &slot.as_ref()?.context;
+        let context = lock(owner);
+        (context.gl().is_some() && !context.stale()).then(|| Arc::downgrade(owner))
+    })
 }
 thread_local! {
     static CURRENT:RefCell<Option<Current>>=const{RefCell::new(None)};
@@ -438,43 +449,49 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
 }
 
 pub fn flush_current() -> Result<()> {
-    submit(false)
+    submit(false, false)
 }
 pub fn finish_current() -> Result<()> {
-    submit(true)
+    submit(true, false)
 }
-fn submit(wait: bool) -> Result<()> {
+pub(super) fn flush_indirect_current() -> Result<()> {
+    submit(false, true)
+}
+fn submit(wait: bool, indirect: bool) -> Result<()> {
     before_gpu()?;
     CURRENT.with_borrow(|slot| {
         let Some(current) = slot else { return Ok(()) };
         let mut context = lock(&current.context);
-        let Some(s) = &context.shader else {
+        let Some(table) = context.gl() else {
             return Ok(());
         };
         if context.stale() {
             return Ok(());
         }
+        let pending = (table.pending)();
+        if indirect && pending {
+            context.indirect_pending = true;
+        }
         // Compute dispatches submit immediately. Drain them before a render
         // pass or sync marker can signal completion of preceding commands.
-        if (wait || (s.table.pending)() || !context.markers.is_empty())
-            && (s.table.finish_compute)() != 0
-        {
+        if (wait || pending || !context.markers.is_empty()) && (table.finish_compute)() != 0 {
             context.lose();
             return Err(CONTEXT_LOST);
         }
-        let fbo = frames(s.table);
+        let fbo = frames(table);
         if (fbo.bound)(false) {
             context.framebuffer_result((fbo.flush)())?;
         } else if let Some(target) = &current.draw {
-            if let Err(e) = lock(target).flush(s.table) {
+            if let Err(e) = lock(target).flush(table, context.indirect_pending) {
                 if e == CONTEXT_LOST {
                     context.lose();
                 }
                 return Err(e);
             }
-        } else if (s.table.pending)() {
+        } else if pending {
             return Err(BAD_SURFACE);
         }
+        context.indirect_pending = false;
         context.markers.settle(Ok(()));
         Ok(())
     })
@@ -610,6 +627,8 @@ pub fn current<T>(
     })
 }
 
+#[cfg(test)]
+mod indirect;
 #[cfg(test)]
 mod tests {
     use super::*;
