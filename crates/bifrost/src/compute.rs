@@ -86,12 +86,34 @@ pub(crate) fn checked_record(
     inputs: &[u32],
     output_bytes: u64,
 ) -> Result<[u8; COMPUTE_BYTES], Error> {
+    checked_dispatch(
+        job_gpu,
+        code_gpu,
+        code_bytes,
+        inputs,
+        Some((dst_gpu, output_bytes)),
+    )
+}
+
+/// Some image programs have no linear result stream. A missing output
+/// encodes zero without manufacturing a pointer to unrelated storage.
+pub(crate) fn checked_dispatch(
+    job_gpu: u64,
+    code_gpu: u64,
+    code_bytes: u64,
+    inputs: &[u32],
+    output: Option<(u64, u64)>,
+) -> Result<[u8; COMPUTE_BYTES], Error> {
     if inputs.len() > usize::from(isa::MAX_INPUT_WORDS) {
         return Err(Error::InvalidUniform);
     }
     let job = job_gpu..end(job_gpu, COMPUTE_BYTES as u64, 64)?;
     let code = code_gpu..end(code_gpu, code_bytes, 16)?;
-    let output = dst_gpu..end(dst_gpu, output_bytes, 4)?;
+    let output = match output {
+        Some((va, bytes)) => va..end(va, bytes, 4)?,
+        None => 0..0,
+    };
+    let dst_gpu = output.start;
     if !code_bytes.is_multiple_of(16)
         || code_bytes < 32 + isa::PREFETCH_PADDING as u64
         || code.start >> 24 != (code.end - 1) >> 24

@@ -16,6 +16,7 @@ mod address;
 mod atomic;
 mod helper;
 mod program;
+mod word_image;
 pub use helper::kernel;
 pub use program::Record;
 
@@ -40,6 +41,7 @@ enum Kind {
     Scalar,
     Address,
     Atomic { return_values: bool, unbound: bool },
+    Word(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub struct References {
 pub struct Prepared {
     plan: Plan,
     atomic_program: Option<crate::atomic::Program>,
+    word_program: Option<(crate::word::Program, Option<u64>)>,
     helper: Job,
     consumer: Job,
     refs: References,
@@ -209,8 +212,10 @@ impl Plan {
         code: &[u8],
         record: Option<Record<'_>>,
     ) -> Result<Prepared, Error> {
-        if matches!(self.kind, Kind::Address | Kind::Atomic { .. })
-            || self.kind == Kind::Scalar && record.is_some()
+        if matches!(
+            self.kind,
+            Kind::Address | Kind::Atomic { .. } | Kind::Word(_)
+        ) || self.kind == Kind::Scalar && record.is_some()
         {
             return Err(Error::InvalidJob);
         }
@@ -303,6 +308,7 @@ impl Plan {
         Ok(Prepared {
             plan: self,
             atomic_program: None,
+            word_program: None,
             helper,
             consumer,
             refs,
@@ -315,6 +321,9 @@ fn field(job: &Job, at: usize) -> u32 {
 }
 
 impl Prepared {
+    pub fn word_program(&self) -> Option<(crate::word::Program, Option<u64>)> {
+        self.word_program
+    }
     /// A matching push layout alone cannot distinguish two atomic
     /// operations. Keep the typed identity verified against the ISA.
     pub fn atomic_program(&self) -> Option<crate::atomic::Program> {

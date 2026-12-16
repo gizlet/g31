@@ -9,7 +9,8 @@ pub(super) fn dimensions(job: &[u8]) -> (u32, u32) {
     assert_eq!(job.len(), 576);
     assert_eq!(u32_at(job, 16) & 0xff, 9);
     assert_eq!(u32_at(job, 208), 2 << 12);
-    assert_eq!(u32_at(job, 240), 3 << 15 | 1 << 12);
+    assert!(matches!(u32_at(job, 240) >> 15, 3 | 4));
+    assert_eq!(u32_at(job, 240) & 0x7fff, 1 << 12);
     let packed = u32_at(job, 32);
     let fields = u32_at(job, 36);
     let shift = fields & 31;
@@ -54,15 +55,43 @@ fn split(op: u32, old: u32) -> [u32; 2] {
 }
 
 pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<(u64, u32)> {
+    assert_eq!(u32_at(job, 240) >> 15, 3);
+    let va = u64::from_le_bytes(job[320..328].try_into().unwrap());
+    execute(job, code, x, Some((va, word)))
+}
+
+// Shared with the compiler and indirect tests. Supplying None forbids
+// all image operations, even reads from an apparently safe address.
+#[allow(dead_code, reason = "The SSBO-only test crates use invoke")]
+pub(super) fn word(
+    job: &[u8],
+    code: &[u8],
+    x: u32,
+    image: Option<(u64, &mut u32)>,
+) -> Option<(u64, u32)> {
+    assert_eq!(u32_at(job, 240) >> 15, 4);
+    execute(job, code, x, image)
+}
+
+fn execute(
+    job: &[u8],
+    code: &[u8],
+    x: u32,
+    mut image: Option<(u64, &mut u32)>,
+) -> Option<(u64, u32)> {
     let (groups, local) = dimensions(job);
     assert!(x < groups * local);
     let base = u64::from_le_bytes(job[320..328].try_into().unwrap());
     assert_eq!(base % 4, 0);
+    let pairs = u32_at(job, 240) >> 15;
+    let at = if pairs == 3 { 320 } else { 328 };
+    let address = u64::from_le_bytes(job[at..at + 8].try_into().unwrap());
+    assert_eq!(address, image.as_ref().map_or(0, |s| s.0));
     let (body, tail) = code.strip_suffix(&[0; 112]).unwrap().as_chunks::<16>();
     assert!(tail.is_empty());
     let mut r = [None; 64];
     r[60] = Some(x);
-    let mut atomic = false;
+    let mut access = None;
     let mut pending = None;
     let mut next = 0;
     let mut stored = None;
@@ -91,7 +120,7 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<
             }
             k @ (4 | 5) => {
                 let slot = bits(8, 8);
-                assert!((128..131).contains(&slot));
+                assert!((128..128 + pairs).contains(&slot));
                 u32_at(job, 320 + 8 * (slot as usize - 128) + 4 * (k as usize & 1))
             }
             _ => panic!("invalid selector"),
@@ -106,6 +135,9 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<
         if msg == 7 && !last {
             header |= 1 << 24 | 1 << 17;
         }
+        if msg == 5 && !last {
+            header |= 1 << 24;
+        }
         assert_eq!(raw >> 83, header);
         let post = fma & !1023 == 0x6ee400;
         assert_eq!(post, pending.is_some());
@@ -114,16 +146,23 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<
             let va = u64::from(read(add)) | u64::from(read(add >> 3)) << 32;
             assert!(va <= 0xffff_fffc && va.is_multiple_of(4));
             if msg == 6 {
-                assert!(last && atomic);
+                assert!(last && base != 0);
                 assert_eq!((fma, add & !63), (0x701963, 0x62c40));
-                assert_eq!(va, base + 4 + 4 * u64::from(x));
+                assert_eq!(va, base + u64::from(pairs == 3) * 4 + 4 * u64::from(x));
                 stored = Some((va, r[stage].unwrap()));
                 continue;
             }
-            assert_eq!((msg, stage, va), (7, 2, base));
-            assert!(!atomic);
-            atomic = true;
+            assert_eq!((stage, va), (2, address));
+            assert!(access.replace(msg).is_none());
+            let word = &mut *image.as_mut().expect("unexpected image operation").1;
             let old = *word;
+            if msg == 5 {
+                assert!(!last && pairs == 4 && next == 6);
+                assert_eq!((fma, add & !63), (0x701963, 0x60c40));
+                r[stage] = Some(old);
+                continue;
+            }
+            assert_eq!(msg, 7);
             let arg = r[stage].unwrap();
             match add {
                 n if n & !511 == 0xd7400 => {
@@ -151,7 +190,7 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<
             continue;
         }
         assert_eq!(stage, 0);
-        assert!(!last && dst < 16);
+        assert!((!last || (pairs == 4 && image.is_none() && base == 0)) && dst < 16);
         r[dst] = Some(if fma == 0x701963 {
             assert_eq!((mode, add & !63), (13, 0xbc600));
             read(add).wrapping_add(read(add >> 3))
@@ -170,6 +209,12 @@ pub(super) fn invoke(job: &[u8], code: &[u8], x: u32, word: &mut u32) -> Option<
             }
         });
     }
-    assert!(atomic && pending.is_none() && next == 0);
+    assert!(pending.is_none() && next == 0);
+    if pairs == 3 {
+        assert_eq!(access, Some(7));
+    } else {
+        assert_eq!(access.is_some(), image.is_some());
+        assert_eq!(stored.is_some(), base != 0);
+    }
     stored
 }

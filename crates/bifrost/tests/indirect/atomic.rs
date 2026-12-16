@@ -4,8 +4,6 @@ use g31_bifrost::atomic::{
     Operation::{self, *},
     Program,
 };
-#[path = "../atomic/decode.rs"]
-mod consumer;
 
 const OPS: [Operation; 8] = [Add, Min, Max, And, Or, Xor, Exchange, CompSwap];
 

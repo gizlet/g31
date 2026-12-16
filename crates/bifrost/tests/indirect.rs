@@ -2,12 +2,16 @@
 //! No command parameter is an input to Plan or either job encoder.
 #[path = "indirect/atomic.rs"]
 mod atomic;
+#[path = "atomic/decode.rs"]
+mod consumer;
 #[path = "polygon/decode.rs"]
 mod decode;
 #[path = "indirect/records.rs"]
 mod records;
 #[path = "indirect/special.rs"]
 mod special;
+#[path = "indirect/word.rs"]
+mod word_image;
 use g31_bifrost::{
     Dispatch1D, Error, JobHeader,
     indirect::{Addresses, Completion, Job, Plan, Prepared, Record, kernel},

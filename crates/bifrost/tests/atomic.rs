@@ -7,6 +7,8 @@ use g31_bifrost::{
 };
 #[path = "atomic/decode.rs"]
 mod decode;
+#[path = "atomic/word.rs"]
+mod word;
 
 const JOB: u64 = 0x0200_0000;
 const CODE: u64 = 0x0300_0000;

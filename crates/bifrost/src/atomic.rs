@@ -59,12 +59,16 @@ impl Program {
             0
         }
     }
-    fn size(self) -> usize {
-        let mut quads = 3 + usize::from(self.op == Operation::CompSwap);
+    pub(crate) fn body_quads(self) -> usize {
+        let mut quads = 2 + usize::from(self.op == Operation::CompSwap);
         if self.return_values {
-            quads += 4 + usize::from(self.op.computational().is_some());
+            quads += 1 + usize::from(self.op.computational().is_some());
         }
-        quads * 16 + PREFETCH_PADDING
+        quads
+    }
+    fn size(self) -> usize {
+        let prefix = if self.return_values { 4 } else { 1 };
+        (prefix + self.body_quads()) * 16 + PREFETCH_PADDING
     }
 
     pub fn job(
@@ -125,28 +129,41 @@ impl Program {
             let (r, s) = full_ports(1, &[1], true).unwrap();
             code.extend(clause(r | 0x82, FMA_NOP, 0xbc620 | s, NEXT));
         }
+        self.append(&mut code, 0, 1);
+        code.extend([0; PREFETCH_PADDING]);
+        debug_assert_eq!(code.len(), self.size());
+        code
+    }
+
+    /// The caller supplies r0 = atomic address, r1 = optional old-value
+    /// destination, and u0.w1 = the zero high half of that destination.
+    /// Only the address and operand FAU pairs differ between an SSBO and
+    /// a fixed image texel.
+    pub(crate) fn append(self, code: &mut Vec<u8>, address_pair: u8, operand_pair: u8) {
+        let address = u128::from(0x80 + address_pair);
+        let operands = u128::from(0x80 + operand_pair);
         // ACMPXCHG stages replacement then comparison (the opposite
         // order to GLSL). Every other operation only consumes r2.
         let pair = self.op == Operation::CompSwap;
         let (r, _) = full_ports(2, &[], false).unwrap();
         code.extend(clause(
-            r | 0x81,
+            r | operands,
             0x70196c,
             ADD_NOP,
             if pair { NEXT } else { NEXT | ATOMIC << 40 },
         ));
         if pair {
             let (r, _) = full_ports(3, &[], false).unwrap();
-            code.extend(clause(r | 0x81, 0x70196d, ADD_NOP, NEXT | ATOMIC << 40));
+            code.extend(clause(r | operands, 0x70196d, ADD_NOP, NEXT | ATOMIC << 40));
         }
         let mut header = ATOMIC << 35 | 2 << 18;
         if self.return_values {
             header |= NEXT | WAIT | STAGING_BARRIER;
         }
         let old = if let Some(op) = self.op.computational() {
-            // Both pipes read r0, u0.w1, r2 in the same tuple. Wait on
+            // Both pipes read r0, the VA high half and r2. Wait on
             // slot zero before folding the coalesced result in r2:r3.
-            let ports = (8 << 31) | (2 << 25) | 0x80;
+            let ports = (8 << 31) | (2 << 25) | address;
             let selectors = 5 << 3 | 1 << 6;
             let form = if self.return_values {
                 0x2f6000
@@ -176,7 +193,7 @@ impl Program {
                 header |= STORE << 40;
             }
             let op = if pair { 0x644c0 } else { 0x640c0 };
-            code.extend(clause((32 << 25) | 0x80, FMA_NOP, op | 5 << 3, header));
+            code.extend(clause((32 << 25) | address, FMA_NOP, op | 5 << 3, header));
             2
         };
         if self.return_values {
@@ -187,8 +204,5 @@ impl Program {
                 STORE << 35 | old << 18,
             ));
         }
-        code.extend([0; PREFETCH_PADDING]);
-        debug_assert_eq!(code.len(), self.size());
-        code
     }
 }
