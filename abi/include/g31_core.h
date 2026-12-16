@@ -39,6 +39,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_WORKGROUP (UINT64_C(1) << 33)
 #define G31_COMPUTE_TIMESTAMP (UINT64_C(1) << 34)
 #define G31_GRAPHICS_PARAMETERS (UINT64_C(1) << 35)
+#define G31_COMPUTE_INDIRECT (UINT64_C(1) << 36)
 #define G31_WORKGROUP_STRIDE UINT64_C(8)
 enum { G31_DOT_STRIDE = 32 };
 enum {
@@ -230,6 +231,24 @@ struct g31_compute_timestamp {
     void *(*write_timestamp)(void *device, void **marker);
     bool (*read_timestamp)(void *marker, uint64_t *ticks);
     void (*destroy_timestamp)(void *marker);
+};
+/* The count words are read by a GPU helper on each submission. Offset
+ * is relative to the command BO. The output range is in bytes. */
+struct g31_indirect_dispatch {
+    void *arguments;
+    uint64_t offset;
+    uint32_t robust, reserved;
+};
+typedef void *(*g31_indirect_submit)(void *device, void *program,
+                                    const uint8_t *inputs, size_t bytes,
+                                    void *bo, uint64_t offset, uint64_t range,
+                                    const struct g31_indirect_dispatch *command);
+struct g31_compute_indirect {
+    struct g31_compute_timestamp base;
+    g31_indirect_submit standard, visibility, subgroup, ballot, dot, workgroup;
+    void *(*address)(void *device, void *program, const uint8_t *inputs,
+                     size_t bytes, uint32_t max_groups, void *const *list,
+                     size_t count, const struct g31_indirect_dispatch *command);
 };
 struct g31_pixel_request {
     int32_t rect[4];

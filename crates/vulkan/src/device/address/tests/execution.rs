@@ -353,8 +353,98 @@ fn zero_indirect_grid_never_reads_or_submits_a_physical_range() {
     c.submit().unwrap();
     c.record(0, 0, 0, Some(counts.0)).unwrap();
     c.submit().unwrap();
+    assert_eq!(c.log.lock().unwrap().limits, [0, 0]);
     assert!(c.log.lock().unwrap().calls.is_empty());
     c.release(word);
+    c.release(counts);
+}
+
+#[test]
+fn indirect_stale_roots_allow_only_noops_and_never_rebind_the_same_address() {
+    let c = Client::new(DIRECT);
+    let counts = c.buffer(12, false);
+    let src = c.buffer(64, true);
+    let dst = c.buffer(64, true);
+    c.record(src.2, dst.2, 0, Some(counts.0)).unwrap();
+    c.release(src);
+    let reused = c.buffer(64, true);
+    assert_eq!(reused.2, src.2);
+    c.submit().unwrap();
+    unsafe {
+        let p =
+            c.d.map_memory(counts.1, 0, 12, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u32>();
+        std::ptr::copy_nonoverlapping([1u32; 3].as_ptr(), p, 3);
+        c.d.unmap_memory(counts.1);
+    }
+    assert_eq!(c.submit(), Err(LOST));
+    assert_eq!(c.log.lock().unwrap().limits, [0, 0]);
+    assert!(c.log.lock().unwrap().calls.is_empty());
+    c.release(counts);
+    c.release(dst);
+    c.release(reused);
+}
+
+#[test]
+fn indirect_table_capacity_excludes_unbound_allocations_and_dropped_aliases() {
+    let c = Client::new(TABLE);
+    let counts = c.buffer(12, false);
+    let table = c.buffer(16, true);
+    let large = c.allocate(true);
+    c.record(table.2, 0, 0, Some(counts.0)).unwrap();
+    c.submit().unwrap();
+    let active = c.buffer(84, true);
+    c.submit().unwrap();
+    c.release(active);
+    c.submit().unwrap();
+    assert_eq!(c.log.lock().unwrap().limits, [0, 3, 0]);
+    unsafe {
+        c.d.free_memory(large, None);
+    }
+    c.release(table);
+    c.release(counts);
+}
+
+#[test]
+fn indirect_uses_bound_ranges_and_same_allocation_separation_on_each_replay() {
+    let c = Client::new(DIRECT);
+    let counts = c.buffer(12, false);
+    let src = c.buffer(409, true);
+    let dst = c.buffer(256, true);
+    let write = |x: u32| unsafe {
+        let p =
+            c.d.map_memory(counts.1, 0, 12, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u32>();
+        std::ptr::copy_nonoverlapping([x, 1, 1].as_ptr(), p, 3);
+        c.d.unmap_memory(counts.1);
+    };
+    c.record(src.2 + 4, dst.2 + 28, 0, Some(counts.0)).unwrap();
+    // Both allocations are 2048 bytes. The second binding leaves only
+    // 228 bytes, so eight groups of seven u32 values fit.
+    for x in [8, 0, 3] {
+        write(x);
+        c.submit().unwrap();
+    }
+    c.record(src.2 + 4, src.2 + 60, 0, Some(counts.0)).unwrap();
+    for x in [2, 1, 0] {
+        write(x);
+        c.submit().unwrap();
+    }
+    c.record(dst.2 + 28, dst.2 + 28, 0, Some(counts.0)).unwrap();
+    write(8);
+    c.submit().unwrap();
+    {
+        let log = c.log.lock().unwrap();
+        assert_eq!(log.limits, [8, 8, 8, 2, 2, 2, 8]);
+        assert_eq!(log.calls.len(), 5);
+    }
+    write(9);
+    assert_eq!(c.submit(), Err(LOST));
+    assert_eq!(c.log.lock().unwrap().calls.len(), 5);
+    c.release(src);
+    c.release(dst);
     c.release(counts);
 }
 

@@ -152,6 +152,6 @@ pub(super) fn exercise(
     assert!(PROGRAMS.lock().unwrap().is_empty());
     assert_eq!(LIVE.load(Ordering::SeqCst), 0);
     eprintln!(
-        "loader subgroup indirect replay 3 -> 4 reread the command and rejected the short range before submit"
+        "loader subgroup indirect replay 3 -> 4 rejected the short range at fence completion"
     );
 }

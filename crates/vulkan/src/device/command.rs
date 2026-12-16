@@ -505,6 +505,11 @@ unsafe extern "system" fn dispatch_indirect(
                 return Err(INVALID);
             }
             let start = binding.offset.checked_add(offset).ok_or(INVALID)?;
+            if let Some(render) = binding.memory.render.as_ref()
+                && render.api.compute_indirect().is_none()
+            {
+                return Err(UNSUPPORTED);
+            }
             let indirect = (Arc::downgrade(binding), start);
             state.record_dispatch(
                 stream,

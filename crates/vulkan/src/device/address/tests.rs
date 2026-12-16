@@ -16,6 +16,7 @@ struct Stats {
     calls: Vec<Vec<u64>>,
     dropped: Vec<u64>,
     stall: Arc<AtomicBool>,
+    limits: Vec<u32>,
 }
 struct Storage {
     trace: Trace,
@@ -60,19 +61,44 @@ unsafe extern "C" fn unmap(_: Token) {}
 unsafe extern "C" fn address(_: Token, b: Token) -> u64 {
     unsafe { (*b.cast::<Storage>()).va }
 }
-unsafe extern "C" fn indirect(_: Token, b: Token, offset: u64, out: *mut u32) -> bool {
-    let s = unsafe { &*b.cast::<Storage>() };
-    let Some(bytes) = s
+unsafe extern "C" fn indirect(
+    d: Token,
+    kernel: Token,
+    push: *const u8,
+    bytes: usize,
+    limit: u32,
+    list: *const Token,
+    count: usize,
+    arg: *const g31_abi::IndirectDispatch,
+) -> Token {
+    // The recorder alone decodes the actual arguments. The command
+    // stream gave it a live token and upper bound, never the invocation count.
+    let c = unsafe { &*arg };
+    let storage = unsafe { &*c.arguments.cast::<Storage>() };
+    let Some(raw) = storage
         .bytes
-        .get(offset as usize..)
-        .and_then(|p| p.first_chunk::<12>())
+        .get(c.offset as usize..)
+        .and_then(|s| s.first_chunk::<12>())
     else {
-        return false;
+        return ptr::null_mut();
     };
-    for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        unsafe { out.add(i).write(u32::from_le_bytes(*word)) }
+    let [x, y, z] = raw
+        .as_chunks::<4>()
+        .0
+        .first_chunk::<3>()
+        .unwrap()
+        .map(u32::from_le_bytes);
+    storage.trace.lock().unwrap().limits.push(limit);
+    if x > 65535 || y > 1 || z > 1 {
+        return ptr::null_mut();
     }
-    true
+    if x == 0 || y == 0 || z == 0 {
+        return Box::into_raw(Box::new(storage.trace.lock().unwrap().stall.clone())).cast();
+    }
+    if x > limit {
+        return ptr::null_mut();
+    }
+    unsafe { submit(d, kernel, push, bytes, x, list, count) }
 }
 unsafe extern "C" fn submit(
     d: Token,
@@ -125,19 +151,26 @@ unsafe extern "C" fn no_grid(
 ) -> Token {
     ptr::null_mut()
 }
+unsafe extern "C" fn no_count(_: Token, _: Token, _: u64, _: *mut u32) -> bool {
+    false
+}
 unsafe extern "C" fn no_read(_: Token, _: Token, _: u64, _: *mut u32) -> bool {
     false
 }
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::ADDRESS_FEATURES).unwrap() }
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::INDIRECT_FEATURES).unwrap() }
 }
 extern "C" fn table() -> *const Compute {
-    static COMPUTE: OnceLock<ComputeAddress> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeIndirect> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let original = unsafe { core().compute_address().unwrap() };
         // SAFETY: these tables consist solely of immutable callbacks. The
         // compiler receives no render-device token. Replace memory operations.
-        ComputeAddress {
+        let mut full = unsafe { ptr::read(core().compute_indirect().unwrap()) };
+        full.address = indirect;
+        // All nested bases are repr(C) prefixes at byte zero.
+        let prefix = unsafe { &mut *ptr::from_mut(&mut full).cast::<ComputeAddress>() };
+        *prefix = ComputeAddress {
             buffer_address: address,
             submit_address: submit,
             compile_address: original.compile_address,
@@ -150,11 +183,12 @@ extern "C" fn table() -> *const Compute {
                     submit_1d: no_grid,
                     map,
                     unmap,
-                    read_dispatch: indirect,
+                    read_dispatch: no_count,
                     ..unsafe { ptr::read(&original.base.base) }
                 },
             },
-        }
+        };
+        full
     }))
     .cast()
 }
@@ -169,18 +203,7 @@ fn device(enabled: bool, trace: Trace) -> ash::Device {
         create: make,
         destroy: destroy_bo,
         compute: table,
-        // This fixture deliberately implements only the address prefix.
-        header: g31_abi::Header::new(
-            core().header.features
-                & !(g31_abi::COMPUTE_VISIBILITY
-                    | g31_abi::COMPUTE_SUBGROUP
-                    | g31_abi::COMPUTE_BALLOT
-                    | g31_abi::COMPUTE_LAYOUT
-                    | g31_abi::COMPUTE_DOT
-                    | g31_abi::COMPUTE_ROBUST
-                    | g31_abi::COMPUTE_WORKGROUP
-                    | g31_abi::COMPUTE_TIMESTAMP),
-        ),
+        header: g31_abi::Header::new(g31_abi::INDIRECT_FEATURES),
         close,
         fence_status: poll,
         fence_destroy: release,

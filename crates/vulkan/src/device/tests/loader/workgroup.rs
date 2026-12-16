@@ -4,7 +4,7 @@ use super::*;
 use crate::device::tests::compute_cases::{Target, workgroup as test};
 use g31_abi::WorkgroupInfo;
 
-static PROGRAMS: Mutex<Vec<(usize, WorkgroupInfo)>> = Mutex::new(Vec::new());
+pub(super) static PROGRAMS: Mutex<Vec<(usize, WorkgroupInfo)>> = Mutex::new(Vec::new());
 #[derive(Debug, PartialEq, Eq)]
 struct Call {
     // Compare opaque identities after teardown without retaining the objects.

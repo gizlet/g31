@@ -15,6 +15,19 @@ struct Call {
 }
 static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
 static READS: Mutex<Option<Vec<u64>>> = Mutex::new(None);
+pub(super) fn indirect_calls(slot: u8, words: &[u32], groups: [u32; 2], range: u64) {
+    let calls = std::mem::take(&mut *CALLS.lock().unwrap());
+    assert_eq!(
+        calls,
+        groups.map(|groups| Call {
+            slot,
+            words: words.to_vec(),
+            offset: 324,
+            groups,
+            range
+        })
+    );
+}
 pub(super) fn uniform_read(offset: u64) {
     if let Some(reads) = READS.lock().unwrap().as_mut() {
         reads.push(offset);

@@ -160,7 +160,9 @@ impl Recorded {
         // A valid descriptor can be captured before an earlier transfer
         // has written the indirect command. Validate its final span at start.
         let bytes = if self.indirect.is_some() {
-            4
+            // Even a non-robust 1..3 byte descriptor is valid when no
+            // work executes. The helper rejects an unsafe positive count.
+            1
         } else {
             self.kernel.required(self.groups_x)?
         };
@@ -228,43 +230,57 @@ impl Invocation {
     ) -> std::result::Result<Option<(&'static g31_abi::Api, g31_abi::Handle)>, Error> {
         let mem = &self.output.memory;
         let render = mem.render.as_ref().ok_or(Error::DeviceLost)?;
-        // Called by the queue worker only after earlier work has retired.
-        // Resubmitting an executable reads its current indirect parameters.
-        let groups_x = if let Some((commands, offset)) = &self.indirect {
-            let mut groups = [0; 3];
-            // SAFETY: both allocations and the validated 12-byte input
-            // range are held through the read. No client map is replaced.
-            if !self.belongs_to(render)
-                || !unsafe {
-                    (self.kernel.ops.read_dispatch)(
-                        render.device,
-                        commands.bo,
-                        *offset,
-                        groups.as_mut_ptr(),
-                    )
-                }
-            {
-                return Err(Error::DeviceLost);
-            }
-            if groups[0] > 65535 || groups[1] > 1 || groups[2] > 1 {
-                return Err(Error::InvalidRange);
-            }
-            if groups.contains(&0) {
-                return Ok(None);
-            }
-            groups[0]
-        } else {
-            self.groups_x
-        };
-        let short = self.kernel.required(groups_x)? > self.output.range;
-        if self.output.range == 0 || (short && !self.kernel.layout.robust) {
-            return Err(Error::InvalidRange);
-        }
         if !self.belongs_to(render) {
             return Err(Error::ForeignFile);
         }
         let mut data = [0u8; MAX_PUSH];
         let constants = self.constants(render, &mut data)?;
+        // Preserve the live argument BO and exact 12-byte offset. No host
+        // count is read or cached, even on a replay or a zero dispatch.
+        if let Some((commands, offset)) = &self.indirect {
+            let command = g31_abi::IndirectDispatch {
+                arguments: commands.bo,
+                offset: *offset,
+                robust: self.kernel.layout.robust.into(),
+                reserved: 0,
+            };
+            // SAFETY: all tokens remain pinned through acceptance. A
+            // separate typed callback is selected for each compiler.
+            let fence = unsafe {
+                let ops = render.api.compute_indirect().ok_or(Error::DeviceLost)?;
+                let submit = match self.kernel.program.profile {
+                    cache::Profile::Standard | cache::Profile::CompactUniform => ops.standard,
+                    cache::Profile::Visibility(_) => ops.visibility,
+                    cache::Profile::Subgroup(_) => ops.subgroup,
+                    cache::Profile::Ballot(_) => ops.ballot,
+                    cache::Profile::Dot(_) => ops.dot,
+                    cache::Profile::Workgroup(_) => ops.workgroup,
+                    cache::Profile::DrawParameters | cache::Profile::Address(_) => {
+                        return Err(Error::InvalidRange);
+                    }
+                };
+                submit(
+                    render.device,
+                    self.kernel.program.raw,
+                    constants.as_ptr(),
+                    constants.len(),
+                    mem.bo,
+                    self.output.offset,
+                    self.output.range,
+                    &command,
+                )
+            };
+            return if fence.is_null() {
+                Err(Error::DeviceLost)
+            } else {
+                Ok(Some((render.api, fence)))
+            };
+        }
+        let groups_x = self.groups_x;
+        let short = self.kernel.required(groups_x)? > self.output.range;
+        if self.output.range == 0 || short && !self.kernel.layout.robust {
+            return Err(Error::InvalidRange);
+        }
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {

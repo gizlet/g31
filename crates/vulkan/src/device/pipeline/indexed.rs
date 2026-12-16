@@ -525,6 +525,12 @@ fn indirect_checks_the_command_span_and_original_buffer_lifetime_at_replay() {
     for offset in [1, 2, 3, 21, 24, 28, 32, 64, u64::MAX - 3] {
         assert_eq!(case.indirect(input, offset), Err(INVALID));
     }
+    for n in 1..=3 {
+        case.write(0, n);
+        case.indirect(input, 20).unwrap();
+        assert_eq!(case.inspect().unwrap()[0].output.range, n);
+    }
+    case.write(0, 4);
     // Exact 12-byte tail. Only the command descriptor and push constants
     // may be captured here: a previous GPU job may still produce the grid.
     case.indirect(input, 20).unwrap();

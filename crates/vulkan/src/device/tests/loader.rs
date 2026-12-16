@@ -20,6 +20,7 @@ static COMMANDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 mod ballots;
 mod compute_cases;
 mod graphics;
+mod indirect;
 mod ordering;
 mod pointers;
 mod robust;
@@ -38,6 +39,7 @@ unsafe extern "C" fn destroy_bo(ptr: Token) {
     LIVE.fetch_sub(1, Ordering::SeqCst);
 }
 unsafe extern "C" fn map(ptr: Token, offset: u64, bytes: usize) -> *mut u8 {
+    indirect::mapped();
     let data = unsafe { &mut *ptr.cast::<Vec<u8>>() };
     if (offset as usize)
         .checked_add(bytes)
@@ -48,27 +50,10 @@ unsafe extern "C" fn map(ptr: Token, offset: u64, bytes: usize) -> *mut u8 {
     unsafe { data.as_mut_ptr().add(offset as usize) }
 }
 unsafe extern "C" fn unmap(_: Token) {}
-unsafe extern "C" fn read_dispatch(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
-    if ptr.is_null() || out.is_null() || !offset.is_multiple_of(4) {
-        return false;
-    }
-    if let Some(values) = pointers::counts(ptr, offset) {
-        unsafe {
-            ptr::copy_nonoverlapping(values.as_ptr(), out, 3);
-        }
-        return true;
-    }
-    // SAFETY: accepted work pins this test allocation. The fixture
-    // unmaps its application view before queue submission.
-    let data = unsafe { &*ptr.cast::<Vec<u8>>() };
-    let Some(words) = data.get(offset as usize..).and_then(|s| s.get(..12)) else {
-        return false;
-    };
-    COMMANDS.lock().unwrap().push(offset);
-    for (i, word) in words.as_chunks::<4>().0.iter().enumerate() {
-        unsafe { out.add(i).write_unaligned(u32::from_le_bytes(*word)) };
-    }
-    true
+unsafe extern "C" fn read_dispatch(_: Token, _: Token, _: u64, _: *mut u32) -> bool {
+    // A fallback to the legacy host read must fail even on the BDA path.
+    indirect::unexpected_read();
+    false
 }
 unsafe extern "C" fn submit_1d(
     _: Token,
@@ -119,6 +104,9 @@ unsafe extern "C" fn submit(
 unsafe extern "C" fn poll(ptr: Token) -> i32 {
     let observed = unsafe { &mut *ptr.cast::<bool>() };
     let done = std::mem::replace(observed, true);
+    if let Some(status) = indirect::poll(ptr, done) {
+        return status;
+    }
     if done {
         timestamp::completed(ptr);
     }
@@ -130,7 +118,7 @@ unsafe extern "C" fn destroy_fence(ptr: Token) {
 }
 
 fn core() -> &'static Api {
-    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::TIMESTAMP_FEATURES) }.unwrap()
+    unsafe { g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::INDIRECT_FEATURES) }.unwrap()
 }
 
 unsafe extern "C" fn read_uniform(_: Token, ptr: Token, offset: u64, out: *mut u32) -> bool {
@@ -154,66 +142,75 @@ extern "C" fn table() -> *const Compute {
     unsafe extern "C" fn limit(_: Token) -> u32 {
         64
     }
-    static COMPUTE: OnceLock<g31_abi::ComputeTimestamp> = OnceLock::new();
+    static COMPUTE: OnceLock<g31_abi::ComputeIndirect> = OnceLock::new();
     ptr::from_ref(COMPUTE.get_or_init(|| {
         let ext = unsafe { core().compute_uniforms().unwrap() };
         let api = &ext.base;
-        g31_abi::ComputeTimestamp {
-            timestamp_info: timestamp::info,
-            write_timestamp: timestamp::write,
-            read_timestamp: timestamp::read,
-            destroy_timestamp: timestamp::destroy,
-            base: g31_abi::ComputeWorkgroup {
-                workgroup_limit: limit,
-                compile_workgroup: workgroup::compile,
-                destroy_workgroup: workgroup::destroy,
-                submit_workgroup: workgroup::submit,
-                base: g31_abi::ComputeRobust {
-                    standard: robust::submit::<0>,
-                    visibility: robust::submit::<1>,
-                    subgroup: robust::submit::<2>,
-                    ballot: robust::submit::<3>,
-                    dot: robust::submit::<4>,
-                    uniform_block: unsafe { core().compute_robust().unwrap().uniform_block },
-                    base: g31_abi::ComputeDot {
-                        compile_dot: compute_cases::compile,
-                        destroy_dot: compute_cases::destroy,
-                        submit_dot: compute_cases::submit,
-                        base: g31_abi::ComputeLayout {
-                            compile_layout: unsafe {
-                                core().compute_layout().unwrap().compile_layout
-                            },
-                            base: g31_abi::ComputeBallot {
-                                compile_ballot: ballots::compile,
-                                destroy_ballot: ballots::destroy,
-                                submit_ballot: ballots::submit,
-                                base: g31_abi::ComputeSubgroup {
-                                    compile_subgroup: subgroups::compile,
-                                    destroy_subgroup: subgroups::destroy,
-                                    submit_subgroup: subgroups::submit,
-                                    base: g31_abi::ComputeVisibility {
-                                        compile_visibility: ordering::compile,
-                                        destroy_visibility: ordering::destroy,
-                                        submit_visibility: ordering::submit,
-                                        base: g31_abi::ComputeAddress {
-                                            buffer_address: pointers::va,
-                                            compile_address: pointers::compile,
-                                            destroy_address: pointers::destroy,
-                                            submit_address: pointers::submit,
-                                            base: ComputeUniforms {
-                                                uniforms: ext.uniforms,
-                                                read_uniform,
-                                                base: Compute {
-                                                    compile: api.compile,
-                                                    reflect: api.reflect,
-                                                    destroy: api.destroy,
-                                                    submit,
-                                                    map,
-                                                    unmap,
-                                                    gpu_id: api.gpu_id,
-                                                    grid: api.grid,
-                                                    submit_1d,
-                                                    read_dispatch,
+        g31_abi::ComputeIndirect {
+            standard: indirect::submit::<0>,
+            visibility: indirect::submit::<1>,
+            subgroup: indirect::submit::<2>,
+            ballot: indirect::submit::<3>,
+            dot: indirect::submit::<4>,
+            workgroup: indirect::submit::<5>,
+            address: pointers::submit_indirect,
+            base: g31_abi::ComputeTimestamp {
+                timestamp_info: timestamp::info,
+                write_timestamp: timestamp::write,
+                read_timestamp: timestamp::read,
+                destroy_timestamp: timestamp::destroy,
+                base: g31_abi::ComputeWorkgroup {
+                    workgroup_limit: limit,
+                    compile_workgroup: workgroup::compile,
+                    destroy_workgroup: workgroup::destroy,
+                    submit_workgroup: workgroup::submit,
+                    base: g31_abi::ComputeRobust {
+                        standard: robust::submit::<0>,
+                        visibility: robust::submit::<1>,
+                        subgroup: robust::submit::<2>,
+                        ballot: robust::submit::<3>,
+                        dot: robust::submit::<4>,
+                        uniform_block: unsafe { core().compute_robust().unwrap().uniform_block },
+                        base: g31_abi::ComputeDot {
+                            compile_dot: compute_cases::compile,
+                            destroy_dot: compute_cases::destroy,
+                            submit_dot: compute_cases::submit,
+                            base: g31_abi::ComputeLayout {
+                                compile_layout: unsafe {
+                                    core().compute_layout().unwrap().compile_layout
+                                },
+                                base: g31_abi::ComputeBallot {
+                                    compile_ballot: ballots::compile,
+                                    destroy_ballot: ballots::destroy,
+                                    submit_ballot: ballots::submit,
+                                    base: g31_abi::ComputeSubgroup {
+                                        compile_subgroup: subgroups::compile,
+                                        destroy_subgroup: subgroups::destroy,
+                                        submit_subgroup: subgroups::submit,
+                                        base: g31_abi::ComputeVisibility {
+                                            compile_visibility: ordering::compile,
+                                            destroy_visibility: ordering::destroy,
+                                            submit_visibility: ordering::submit,
+                                            base: g31_abi::ComputeAddress {
+                                                buffer_address: pointers::va,
+                                                compile_address: pointers::compile,
+                                                destroy_address: pointers::destroy,
+                                                submit_address: pointers::submit,
+                                                base: ComputeUniforms {
+                                                    uniforms: ext.uniforms,
+                                                    read_uniform,
+                                                    base: Compute {
+                                                        compile: api.compile,
+                                                        reflect: api.reflect,
+                                                        destroy: api.destroy,
+                                                        submit,
+                                                        map,
+                                                        unmap,
+                                                        gpu_id: api.gpu_id,
+                                                        grid: api.grid,
+                                                        submit_1d,
+                                                        read_dispatch,
+                                                    },
                                                 },
                                             },
                                         },
@@ -1031,6 +1028,7 @@ fn loader_vk04_submit() {
             [52, 44, 52, 44].map(|offset| (offset, 3, 84, values, 7))
         );
         assert_eq!(*COMMANDS.lock().unwrap(), [136, 148, 136, 148, 136, 136]);
+        indirect::verify(physical, gpa, open);
         destroy(instance, ptr::null());
         ENABLED.set(false);
         assert_eq!(dlclose(library), 0);

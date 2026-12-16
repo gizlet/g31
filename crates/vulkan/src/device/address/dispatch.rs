@@ -208,15 +208,17 @@ impl Kernel {
 
 impl Recorded {
     pub(crate) fn live(&self) -> bool {
+        // An indirect zero grid has no address reads. Invalid roots are
+        // reduced to an empty admissible domain at admission, never rebound.
+        if let Some((args, _)) = &self.counts {
+            return args.upgrade().is_some_and(|b| b.memory.live());
+        }
         let entries = self.kernel.space.entries.lock().unwrap();
         self.roots.iter().all(|r| {
             entries
                 .covering(r.address, r.len, Some(&r.memory))
                 .is_some()
-        }) && self
-            .counts
-            .as_ref()
-            .is_none_or(|(b, _)| b.upgrade().is_some_and(|b| b.memory.live()))
+        })
     }
     pub(crate) fn resolve(
         &self,
@@ -234,9 +236,13 @@ impl Recorded {
         };
         let entries = space.entries.lock().unwrap();
         for r in &self.roots {
-            let (b, n) = entries
-                .covering(r.address, r.len, Some(&r.memory))
-                .ok_or(Error::StaleObject)?;
+            let Some((b, n)) = entries.covering(r.address, r.len, Some(&r.memory)) else {
+                if self.counts.is_none() {
+                    return Err(Error::StaleObject);
+                }
+                roots.clear();
+                break;
+            };
             roots.push((b.memory.clone(), n));
         }
         let counts = match &self.counts {
@@ -289,30 +295,46 @@ impl Invocation {
                 .as_ref()
                 .is_none_or(|(c, _)| c.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render)))
     }
+    // Bound a possible dispatch by the actual bound buffer ranges. An
+    // empty valid address domain still permits a GPU-validated no-op.
+    fn limit(&self) -> u32 {
+        let Ok((va, spans)) = self.kernel.spans(&self.push, 1) else {
+            return 0;
+        };
+        if self.roots.len() != spans.iter().filter(|n| **n != 0).count()
+            || self
+                .roots
+                .iter()
+                .zip(spans)
+                .any(|((_, bytes), need)| *bytes < need)
+        {
+            return 0;
+        }
+        match self.kernel.info.operation {
+            PUBLISH => 1,
+            DIRECT => {
+                let mut bytes = self.roots[0].1.min(self.roots[1].1);
+                if va[0] != va[1] {
+                    bytes = bytes.min(va[0].abs_diff(va[1]));
+                }
+                (bytes / (4 * u64::from(self.kernel.info.local_x))).min(65535) as u32
+            }
+            INDIRECT => 65535,
+            _ => 0,
+        }
+    }
     pub(crate) fn start(
         &mut self,
     ) -> std::result::Result<Option<(&'static g31_abi::Api, Token)>, Error> {
         let space = &self.kernel.space;
-        let render = &space.render;
-        let groups = if let Some((c, off)) = &self.counts {
-            let mut grid = [0; 3];
-            // SAFETY: the indirect command is a pinned 12-byte span on this
-            // render file. Read only the group counts, never a pointer table.
-            if !unsafe {
-                (space.ops.base.base.read_dispatch)(render.device, c.bo, *off, grid.as_mut_ptr())
-            } {
-                return Err(Error::DeviceLost);
-            }
-            if grid[1] > 1 || grid[2] > 1 || grid[0] > 65535 {
-                return Err(Error::InvalidRange);
-            }
-            if grid.contains(&0) {
-                return Ok(None);
-            }
-            grid[0]
+        let groups = if self.counts.is_some() {
+            self.limit()
         } else {
             self.groups
         };
+        if groups == 0 && self.counts.is_some() {
+            return self.submit(0, &[]);
+        }
         let (_, span) = self
             .kernel
             .spans(&self.push, groups)
@@ -367,13 +389,23 @@ impl Invocation {
         if pending.next().is_some() {
             return Err(Error::StaleObject);
         }
-        let bytes = self.kernel.bytes(groups).map_err(|_| Error::InvalidRange)?;
-        if !admission
-            .pinned
+        // Residency includes every pinned address allocation, while a
+        // shader can only legally access bytes in a live buffer binding.
+        let largest = entries
+            .allocations
             .iter()
-            .chain(&self.late)
-            .any(|m| m.size >= bytes)
-        {
+            .flat_map(|region| &region.bindings)
+            .filter_map(|(weak, size)| weak.upgrade().filter(|b| b.memory.live()).map(|_| *size))
+            .max()
+            .unwrap_or(0);
+        // A GPU-resident pointer table can name any live BDA allocation.
+        // This is a conservative upper bound. The shader still requires
+        // each actual pointer to designate a sufficiently large range.
+        let capacity = (largest / (4 * u64::from(self.kernel.info.local_x))).min(65535) as u32;
+        if self.counts.is_some() {
+            return self.submit(capacity, &list);
+        }
+        if capacity < groups {
             return Err(Error::InvalidRange);
         }
         self.submit(groups, &list)
@@ -385,21 +417,43 @@ impl Invocation {
     ) -> std::result::Result<Option<(&'static g31_abi::Api, Token)>, Error> {
         let space = &self.kernel.space;
         let render = &space.render;
-        if list.is_empty() || list.len() > LIMIT as usize {
+        if (list.is_empty() && (self.counts.is_none() || groups != 0))
+            || list.len() > LIMIT as usize
+        {
             return Err(Error::InvalidRange);
         }
         // SAFETY: the program, push bytes and all listed handles are pinned.
         // The core acquires independent job references before returning.
         let fence = unsafe {
-            (space.ops.submit_address)(
-                render.device,
-                self.kernel.program.raw,
-                self.push.as_ptr(),
-                self.kernel.info.push_bytes as usize,
-                groups,
-                list.as_ptr(),
-                list.len(),
-            )
+            if let Some((arg, offset)) = &self.counts {
+                let ops = render.api.compute_indirect().ok_or(Error::DeviceLost)?;
+                let command = g31_abi::IndirectDispatch {
+                    arguments: arg.bo,
+                    offset: *offset,
+                    robust: 0,
+                    reserved: 0,
+                };
+                (ops.address)(
+                    render.device,
+                    self.kernel.program.raw,
+                    self.push.as_ptr(),
+                    self.kernel.info.push_bytes as usize,
+                    groups,
+                    list.as_ptr(),
+                    list.len(),
+                    &command,
+                )
+            } else {
+                (space.ops.submit_address)(
+                    render.device,
+                    self.kernel.program.raw,
+                    self.push.as_ptr(),
+                    self.kernel.info.push_bytes as usize,
+                    groups,
+                    list.as_ptr(),
+                    list.len(),
+                )
+            }
         };
         if fence.is_null() {
             Err(Error::DeviceLost)

@@ -8,6 +8,7 @@ use g31_abi::{ADDRESS_DIRECT, ADDRESS_INDIRECT, ADDRESS_PUBLISH, AddressInfo};
 struct Trace {
     allocations: Vec<usize>,
     count_update: Option<(usize, u64, [u32; 3])>,
+    max_groups: Option<u32>,
     read_count: u32,
     calls: Vec<Call>,
 }
@@ -115,15 +116,44 @@ pub(super) unsafe fn update(bo: Token, at: u64, src: *const u8, len: usize) {
     }
 }
 
-pub(super) fn counts(bo: Token, at: u64) -> Option<[u32; 3]> {
-    let mut guard = TRACE.lock().unwrap();
-    let trace = guard.as_mut()?;
-    let (id, offset, values) = trace.count_update?;
-    if id != bo.addr() || offset != at || offset != 288 {
-        return None;
+pub(super) unsafe extern "C" fn submit_indirect(
+    device: Token,
+    p: Token,
+    bytes: *const u8,
+    n: usize,
+    max_groups: u32,
+    handles: *const Token,
+    count: usize,
+    command: *const g31_abi::IndirectDispatch,
+) -> Token {
+    if command.is_null() || !command.is_aligned() || ENABLED.get() {
+        return ptr::null_mut();
     }
-    trace.read_count += 1;
-    Some(values)
+    let c = unsafe { *command };
+    if c.arguments.is_null() || c.reserved != 0 || c.robust != 0 || c.offset != 288 {
+        return ptr::null_mut();
+    }
+    let dims = {
+        // The recorder captured an earlier 12-byte transfer. Its mock BO
+        // remains untouched. Require the same allocation and absolute address.
+        let mut guard = TRACE.lock().unwrap();
+        let Some(t) = guard.as_mut() else {
+            return ptr::null_mut();
+        };
+        let Some((id, at, values)) = t.count_update.take() else {
+            return ptr::null_mut();
+        };
+        if id != c.arguments.addr() || at != c.offset || max_groups > 65535 {
+            return ptr::null_mut();
+        }
+        t.read_count += 1;
+        t.max_groups = Some(max_groups);
+        values
+    };
+    // SAFETY: the real address closure and program token remain pinned.
+    indirect::address(dims, max_groups, || unsafe {
+        submit(device, p, bytes, n, dims[0], handles, count)
+    })
 }
 
 fn expected(kind: u32, addresses: &[u64], data: &[u32], n: usize) -> Call {
@@ -182,6 +212,9 @@ pub(super) fn exercise(d: &ash::Device) {
     let dst = base(1) + 540;
     let shared = trace(d, address::shared);
     assert_eq!(shared.read_count, 1);
+    // The destination VkBuffer ends 512 bytes after its binding. The
+    // first output lies 28 bytes into it, not at the allocation base.
+    assert_eq!(shared.max_groups, Some((512 - 28) / (LOCAL * 4)));
     assert_eq!(
         shared.calls,
         [expected(ADDRESS_DIRECT, &[src, base(0) + 1052], &DIRECT, 1)]

@@ -3,7 +3,7 @@
 use super::super::compute_cases::{Input, Target, dots, layouts};
 use super::*;
 use g31_abi::DotInfo;
-static PROGRAMS: Mutex<Vec<(usize, DotInfo)>> = Mutex::new(Vec::new());
+pub(super) static PROGRAMS: Mutex<Vec<(usize, DotInfo)>> = Mutex::new(Vec::new());
 #[derive(Debug, PartialEq, Eq)]
 struct Call {
     info: DotInfo,

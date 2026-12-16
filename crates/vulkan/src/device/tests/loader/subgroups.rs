@@ -5,7 +5,7 @@ use super::*;
 use g31_abi::SubgroupInfo;
 mod indirect;
 
-static PROGRAMS: Mutex<Vec<(usize, SubgroupInfo)>> = Mutex::new(Vec::new());
+pub(super) static PROGRAMS: Mutex<Vec<(usize, SubgroupInfo)>> = Mutex::new(Vec::new());
 #[derive(PartialEq, Eq, Debug)]
 struct Call {
     info: SubgroupInfo,

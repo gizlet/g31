@@ -53,6 +53,8 @@ pub const COMPUTE_WORKGROUP: u64 = 1 << 33;
 pub const WORKGROUP_FEATURES: u64 = ROBUST_FEATURES | COMPUTE_WORKGROUP;
 pub const COMPUTE_TIMESTAMP: u64 = 1 << 34;
 pub const GRAPHICS_PARAMETERS: u64 = 1 << 35;
+pub const COMPUTE_INDIRECT: u64 = 1 << 36;
+pub const INDIRECT_FEATURES: u64 = TIMESTAMP_FEATURES | COMPUTE_INDIRECT;
 pub const GRAPHICS_PARAMETERS_FEATURES: u64 = GRAPHICS_TABLE_FEATURES | GRAPHICS_PARAMETERS;
 pub const TIMESTAMP_FEATURES: u64 = WORKGROUP_FEATURES | COMPUTE_TIMESTAMP;
 pub const WORKGROUP_STRIDE: u64 = 8;
@@ -608,7 +610,68 @@ pub struct ComputeTimestamp {
     pub destroy_timestamp: unsafe extern "C" fn(Handle),
 }
 
+/// Arguments refer to a live 12-byte Vulkan dispatch command. The
+/// provider reads the counts on the GPU once the predecessors retire.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IndirectDispatch {
+    pub arguments: Handle,
+    pub offset: u64,
+    pub robust: u32,
+    pub reserved: u32,
+}
+
+pub type IndirectSubmit = unsafe extern "C" fn(
+    Handle,
+    Handle,
+    *const u8,
+    usize,
+    Handle,
+    u64,
+    u64,
+    *const IndirectDispatch,
+) -> Handle;
+
+#[repr(C)]
+pub struct ComputeIndirect {
+    pub base: ComputeTimestamp,
+    pub standard: IndirectSubmit,
+    pub visibility: IndirectSubmit,
+    pub subgroup: IndirectSubmit,
+    pub ballot: IndirectSubmit,
+    pub dot: IndirectSubmit,
+    pub workgroup: IndirectSubmit,
+    /// The upper bound is the number of workgroups whose addresses are
+    /// covered by the logical bindings, independent of the command words.
+    pub address: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const u8,
+        usize,
+        u32,
+        *const Handle,
+        usize,
+        *const IndirectDispatch,
+    ) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated table must remain immutable and live for this borrow.
+    pub unsafe fn compute_indirect(&self) -> Option<&ComputeIndirect> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, INDIRECT_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.compute)().cast::<ComputeIndirect>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The provider keeps the negotiated compute table live and immutable.
     pub unsafe fn compute_timestamp(&self) -> Option<&ComputeTimestamp> {
@@ -944,6 +1007,19 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ComputeLayout, compile_layout), 200);
         assert_eq!(size_of::<DotInfo>(), 28);
         assert_eq!(size_of::<TimestampInfo>(), 16);
+        assert_eq!(size_of::<IndirectDispatch>(), 24);
+        assert_eq!(std::mem::offset_of!(IndirectDispatch, offset), 8);
+        assert_eq!(std::mem::offset_of!(IndirectDispatch, robust), 16);
+        assert_eq!(std::mem::offset_of!(IndirectDispatch, reserved), 20);
+        assert_eq!(size_of::<ComputeIndirect>(), 400);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, standard), 344);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, visibility), 352);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, subgroup), 360);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, ballot), 368);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, dot), 376);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, workgroup), 384);
+        assert_eq!(std::mem::offset_of!(ComputeIndirect, address), 392);
         assert_eq!(std::mem::offset_of!(TimestampInfo, valid_bits), 8);
         assert_eq!(size_of::<ComputeTimestamp>(), 344);
         assert_eq!(std::mem::offset_of!(ComputeTimestamp, base), 0);

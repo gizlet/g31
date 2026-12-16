@@ -82,14 +82,65 @@ pub(super) unsafe extern "C" fn submit(
     list: *const Handle,
     count: usize,
 ) -> Handle {
+    unsafe { dispatch(device, token, push, bytes, groups, list, count, None) }
+}
+
+pub(super) unsafe extern "C" fn submit_indirect(
+    device: Handle,
+    token: Handle,
+    push: *const u8,
+    bytes: usize,
+    limit: u32,
+    list: *const Handle,
+    count: usize,
+    cmd: *const g31_abi::IndirectDispatch,
+) -> Handle {
+    if cmd.is_null() || !cmd.is_aligned() || limit > 65535 {
+        return null_mut();
+    }
+    // SAFETY: the command is borrowed through this callback only.
+    let command = unsafe { *cmd };
+    if command.robust != 0
+        || command.reserved != 0
+        || command.arguments.is_null()
+        || !command.arguments.cast::<Buffer>().is_aligned()
+        || !command.offset.is_multiple_of(4)
+    {
+        return null_mut();
+    }
+    unsafe {
+        dispatch(
+            device,
+            token,
+            push,
+            bytes,
+            limit,
+            list,
+            count,
+            Some(command),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch(
+    device: Handle,
+    token: Handle,
+    push: *const u8,
+    bytes: usize,
+    groups: u32,
+    list: *const Handle,
+    count: usize,
+    command: Option<g31_abi::IndirectDispatch>,
+) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
         || token.is_null()
         || !token.cast::<Module>().is_aligned()
         || push.is_null()
-        || list.is_null()
-        || !list.is_aligned()
-        || !(1..=MAX_ADDRESS_BUFFERS).contains(&count)
+        || count != 0 && (list.is_null() || !list.is_aligned())
+        || count > MAX_ADDRESS_BUFFERS
+        || count == 0 && (command.is_none() || groups != 0)
     {
         return null_mut();
     }
@@ -99,15 +150,16 @@ pub(super) unsafe extern "C" fn submit(
         (
             &*device.cast::<Device>(),
             &*token.cast::<Module>(),
-            std::slice::from_raw_parts(list, count),
+            if count == 0 {
+                &[][..]
+            } else {
+                std::slice::from_raw_parts(list, count)
+            },
         )
     };
     if bytes != p.op.push_bytes() {
         return null_mut();
     }
-    let Ok(grid) = Dispatch1D::new(groups, p.local_x) else {
-        return null_mut();
-    };
     let input = unsafe { std::slice::from_raw_parts(push, bytes) };
     let mut buffers = Vec::new();
     if buffers.try_reserve_exact(count).is_err() {
@@ -119,5 +171,25 @@ pub(super) unsafe extern "C" fn submit(
         }
         buffers.push(unsafe { &*h.cast::<Buffer>() });
     }
+    if let Some(cmd) = command {
+        // Even a zero upper bound needs a real argument buffer. Only the
+        // GPU reads its command words and determines the job's actual size.
+        let args = unsafe { &*cmd.arguments.cast::<Buffer>() };
+        return crate::fence::issue(|| {
+            d.dispatch_address_indirect(
+                p.op,
+                p.local_x,
+                groups,
+                input,
+                &buffers,
+                args,
+                cmd.offset,
+                &[],
+            )
+        });
+    }
+    let Ok(grid) = Dispatch1D::new(groups, p.local_x) else {
+        return null_mut();
+    };
     crate::fence::issue(|| d.dispatch_address(p.op, grid, input, &buffers, &[]))
 }

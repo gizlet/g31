@@ -3,7 +3,7 @@
 use super::super::ballots as workload;
 use super::*;
 use g31_abi::BallotInfo;
-static PROGRAMS: Mutex<Vec<(usize, BallotInfo)>> = Mutex::new(Vec::new());
+pub(super) static PROGRAMS: Mutex<Vec<(usize, BallotInfo)>> = Mutex::new(Vec::new());
 #[derive(PartialEq, Eq, Debug)]
 struct Call {
     info: BallotInfo,

@@ -22,7 +22,7 @@ enum Event {
         len: u64,
     },
 }
-static PROGRAMS: Mutex<Vec<(usize, VisibilityInfo)>> = Mutex::new(Vec::new());
+pub(super) static PROGRAMS: Mutex<Vec<(usize, VisibilityInfo)>> = Mutex::new(Vec::new());
 static LOGGED: Mutex<Option<Vec<Event>>> = Mutex::new(None);
 
 pub(super) unsafe extern "C" fn compile(

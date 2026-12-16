@@ -13,13 +13,24 @@ mod address;
 mod arithmetic_tests;
 mod ballot;
 mod dot;
+mod indirect;
 mod robust;
 mod subgroup;
 mod timestamp;
 mod visibility;
 mod workgroup;
 
-static TABLE: g31_abi::ComputeTimestamp = g31_abi::ComputeTimestamp {
+static TABLE: g31_abi::ComputeIndirect = g31_abi::ComputeIndirect {
+    base: TIMESTAMPS,
+    standard: indirect::STANDARD,
+    visibility: indirect::VISIBILITY,
+    subgroup: indirect::SUBGROUP,
+    ballot: indirect::BALLOT,
+    dot: indirect::DOT,
+    workgroup: indirect::workgroup,
+    address: address::submit_indirect,
+};
+const TIMESTAMPS: g31_abi::ComputeTimestamp = g31_abi::ComputeTimestamp {
     timestamp_info: timestamp::info,
     write_timestamp: timestamp::write,
     read_timestamp: timestamp::read,
