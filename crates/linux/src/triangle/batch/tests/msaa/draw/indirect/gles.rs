@@ -2,16 +2,22 @@
 //! No presentation system, application memory or graphics device is used.
 use super::*;
 
-fn shader() -> Program {
+fn shader(discard: bool, color: bool) -> Program {
     use g31_compiler::graphics::{Stage, compile_shader, link};
     let vs = compile_shader(
         Stage::Vertex,
         "#version 300 es\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0.,1.);}",
     )
     .unwrap();
-    let fs=compile_shader(Stage::Fragment,
-        "#version 300 es\nprecision highp float;out vec4 color;void main(){color=vec4(1.,0.,0.,1.);}"
-    ).unwrap();
+    let source = "#version 300 es\nprecision highp float;out vec4 color;void main(){color=vec4(1.,0.,0.,1.);}";
+    let text = if !color {
+        "#version 300 es\nprecision highp float;void main(){discard;}".to_owned()
+    } else if discard {
+        source.replace("color=", "if(0.25 < 0.5) discard; color=")
+    } else {
+        source.to_owned()
+    };
+    let fs = compile_shader(Stage::Fragment, &text).unwrap();
     let p = link(&vs, &fs).unwrap();
     crate::triangle::vertices::validate_shader(&p).unwrap();
     p
@@ -44,7 +50,7 @@ fn request<'a>(program: &'a Program, bo: &'a Buffer) -> IndirectBatch<'a> {
 fn gles_only_allows_the_resolved_single_target_triangle_profile() {
     let d = crate::submit::faults::fixture();
     let bo = Buffer::retirement_fixture(&d);
-    let p = shader();
+    let p = shader(false, true);
     let draw = request(&p, &bo);
     let dst = crate::ColorAttachment {
         buffer: &bo,
@@ -120,9 +126,18 @@ fn gles_only_allows_the_resolved_single_target_triangle_profile() {
 
 #[test]
 fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
+    for discard in [false, true] {
+        armed(discard, true);
+    }
+    armed(true, false);
+}
+
+fn armed(discard: bool, color: bool) {
     let d = crate::submit::faults::fixture();
     let bo = Buffer::retirement_fixture(&d);
-    let p = shader();
+    let p = shader(discard, color);
+    assert_eq!(p.output_mask(), u8::from(color));
+    assert_eq!(p.may_discard(), discard);
     let draw = request(&p, &bo);
     let restore = sampled::program().unwrap();
     for mode in [SampleMode::Single, SampleMode::Layered4] {
@@ -141,9 +156,21 @@ fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
                 front_ccw: flip_y,
                 sample_mask: if four { 10 } else { u16::MAX },
                 alpha_to_coverage: four,
+                color_mask: if color { 15 } else { 0 },
                 ..Default::default()
             };
             draw.validate_gles(INPUT.size, mode, state).unwrap();
+            assert!(
+                draw.validate_gles(
+                    INPUT.size,
+                    mode,
+                    RasterState {
+                        color_mask: state.color_mask ^ 15,
+                        ..state
+                    }
+                )
+                .is_err()
+            );
             let mut draws = sampled::quad(&restore).repeat(mode.color_planes() as usize);
             let first = draws.len();
             draws.extend([item(&p); 2]);
@@ -168,6 +195,13 @@ fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
                 Some(Stream::with_mode(scratch, maps[4], STREAM_OFFSET, 8, 6, true, mode).unwrap());
             plan.states[first..].fill(state);
             let mut image = plan.encode(BASE, 0x809).unwrap();
+            // Neither a restore nor a future indirectly enabled draw may
+            // acquire a stale shader-coverage flag before helper arming.
+            for slot in [0, first] {
+                image.draws[slot][530] ^= 1;
+                assert!(plan.graph(&image, maps).is_err());
+                image.draws[slot][530] ^= 1;
+            }
             let (space, vt, fs) = plan.graph(&image, maps).unwrap();
             assert!(space.check(&vt).unwrap().handles().contains(&6));
             assert!(!space.check(&fs).unwrap().handles().contains(&6));
@@ -207,7 +241,19 @@ fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
             let prior = image.draws[..first].to_vec();
             helper.arm(&mut image.draws).unwrap();
             assert!(image.draws[..first] == prior);
+            assert!(prior.iter().all(|r| word(r, 528) == 0x2200));
             for rec in &image.draws[first..] {
+                let expected = if discard {
+                    0x01e1_2200
+                } else if four {
+                    0x01e0_2200
+                } else {
+                    0x2200
+                };
+                assert_eq!(word(rec, 528), expected);
+                if !color {
+                    assert_eq!(word(rec, 580) >> 28, 0);
+                }
                 assert_eq!(word(rec, 232) & (1 << 15), 0);
                 assert_eq!(word(rec, 320) & (1 << 5), u32::from(flip_y) << 5);
                 assert_eq!(word(rec, triangle::VS_PUSH + 8), scale.to_bits());
@@ -221,4 +267,46 @@ fn gles_window_and_last_provoking_vertex_survive_helper_arming_and_restore() {
             }
         }
     }
+}
+
+#[test]
+fn coverage_only_draw_updates_late_zs_after_both_layered_restores() {
+    let copy = sampled::program().unwrap();
+    let zs = g31_compiler::graphics::depth_restore().unwrap();
+    let user = shader(true, false);
+    let mut draws = sampled::quad(&copy).repeat(4);
+    draws.extend(sampled::quad(&zs).repeat(4));
+    draws.push(item(&user));
+    let mut plan = Plan::new(&draws).unwrap();
+    configure(&mut plan, true);
+    plan.mode = SampleMode::Layered4;
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(6, 384 * 64 * 4),
+        stride: 384,
+        depth: 1.,
+        stencil: 0,
+    });
+    // Use fixed-function write-enabled depth and stencil for the
+    // application draw. It must not select the restore shader's exports.
+    plan.states[16] = RasterState {
+        sample_mask: 5,
+        alpha_to_coverage: true,
+        ..RasterState::depth_restore()
+    };
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    let maps = mappings(4);
+    assert!(valid(&plan, &image, maps));
+    assert!(image.draws[..8].iter().all(|b| word(b, 528) == 0x2200));
+    assert!(
+        image.draws[8..16]
+            .iter()
+            .all(|b| word(b, 528) == 0x11e0_2300)
+    );
+    let b = &image.draws[16];
+    assert_eq!(word(b, 528), 0x01e1_2200);
+    assert_eq!(word(b, 544) & 0x0801_ffff, 0x0801_0005);
+    assert_eq!(word(b, 548) & 0x3ffff, 0x3ffff);
+    assert_eq!(word(b, 580) >> 28, 0);
+    image.draws[16][528..532].copy_from_slice(&0x11e0_2300u32.to_le_bytes());
+    assert!(!valid(&plan, &image, maps));
 }

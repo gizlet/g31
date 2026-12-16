@@ -377,3 +377,43 @@ fn losing_the_device_during_reservation_never_leaves_a_replayable_packet() {
         Ok(())
     });
 }
+
+#[test]
+fn coverage_only_direct_and_indirect_packets_never_claim_a_color_write() {
+    let (_scene, _, _) = setup();
+    let program = link_program([
+        [CString::new(src("vertex")).unwrap(), CString::default()],
+        [
+            CString::new("#version 320 es\nprecision highp float;void main(){discard;}").unwrap(),
+            CString::default(),
+        ],
+    ]);
+    gl!(c"glUseProgram", Cap)(program);
+    for clear in [false, true] {
+        if clear {
+            (api().begin)(0x8040_208f);
+        }
+        gl!(c"glDrawArraysIndirect", Arrays)(TRIANGLES, ptr(64));
+        expect(0);
+        current(|c| {
+            assert_eq!(written_slots(c), u8::from(clear));
+            let packet = c.inputs.gpu_draw.as_ref().unwrap();
+            assert_eq!(packet.state([16, 16], false).2.color_mask, 0);
+            Ok(())
+        });
+        close();
+    }
+    // Restore initialized geometry for a direct draw. Poisoned indirect
+    // source bytes must never be interpreted as host vertex data here.
+    geometry();
+    gl!(c"glEnable", Cap)(0x0b71);
+    draw(3);
+    current(|c| {
+        assert_eq!(written_slots(c), 0);
+        let packet = &c.inputs.pending[0];
+        assert!(packet.state.program.may_discard());
+        assert_eq!(packet.state.program.output_mask(), 0);
+        assert!(packet.raster.resolve(16, false, true)?.depth.is_some());
+        Ok(())
+    });
+}

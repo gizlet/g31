@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 mod tests;
 
 /// Validate the linked shader and resolved raster state without opening
-/// a device. The GLES path has one untextured color output and uses the
+/// a device. The GLES path has at most one untextured color output and uses the
 /// last vertex of each complete triangle as its provoking vertex.
 pub fn validate_gles_indirect(
     program: &Program,
@@ -18,7 +18,13 @@ pub fn validate_gles_indirect(
     state: RasterState,
 ) -> io::Result<()> {
     validate_shader(program)?;
+    let color_mask = match program.output_mask() {
+        1 => 15,
+        0 if program.may_discard() => 0,
+        _ => return Err(invalid("unsupported indirect fragment outputs")),
+    };
     let supported = RasterState {
+        color_mask,
         viewport: state.viewport,
         scissor: state.scissor,
         flip_y: state.flip_y,
@@ -28,7 +34,6 @@ pub fn validate_gles_indirect(
         ..Default::default()
     };
     if program.sampler().is_some()
-        || program.output_mask() != 1
         || program.draw_slots() != [None; 3]
         || state != supported
         || !samples4 && (state.sample_mask != u16::MAX || state.alpha_to_coverage)

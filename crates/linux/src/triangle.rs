@@ -46,6 +46,14 @@ fn graph(
     output_bytes: u64,
     program: Option<&Program>,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
+    crate::RasterState::default()
+        .validate_fragment_properties(
+            &image.geometry,
+            SampleMode::Single,
+            program.is_some_and(Program::may_discard),
+            program.is_some_and(Program::restores_depth),
+        )
+        .map_err(io::Error::other)?;
     let data = Record {
         geometry: &image.geometry,
         program,
@@ -774,12 +782,14 @@ impl Device {
                 code: fixed.as_slice(),
             }
         };
-        if let Some((p, _)) = linked
-            && p.clip_distance_mask() != 0
-        {
-            image
-                .bind_clip_streams(addresses.geometry, p.interpolator_count())
-                .map_err(io::Error::other)?;
+        if let Some((p, _)) = linked {
+            if p.clip_distance_mask() != 0 {
+                image
+                    .bind_clip_streams(addresses.geometry, p.interpolator_count())
+                    .map_err(io::Error::other)?;
+            } else if p.may_discard() {
+                image.apply_discard();
+            }
         }
         if linked.is_some_and(|(p, _)| p.writes_point_size()) {
             image
@@ -1037,6 +1047,10 @@ mod tests {
         assert_eq!(ptr(g, 512), BASE.code + p.fragment_entry() as u64);
         assert_eq!(ptr(g, 496) >> 15, vs.len() as u64 / 2);
         assert_eq!(ptr(g, 560) >> 15, fs.len() as u64 / 2);
+        assert!(!p.may_discard());
+        let mut stale = pack();
+        stale.apply_discard();
+        assert!(graph(map(), &stale, 64 * 64 * 4, Some(&p)).is_err());
         for offset in [112, 144, 368, 400, 408, 512, 1856, 1872] {
             let mut bad = pack();
             bad.geometry[offset] ^= 64;

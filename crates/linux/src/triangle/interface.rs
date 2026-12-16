@@ -45,7 +45,13 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
         return Err(invalid("invalid flat interpolation mask"));
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
-    interpolation(fragment, streams, p.flat_mask(), p.reads_point_coord())
+    interpolation(
+        fragment,
+        streams,
+        p.flat_mask(),
+        p.reads_point_coord(),
+        p.may_discard(),
+    )
 }
 
 fn outputs(code: &[u8], inputs: usize, streams: usize, point_size: bool) -> io::Result<()> {
@@ -86,8 +92,25 @@ fn outputs(code: &[u8], inputs: usize, streams: usize, point_size: bool) -> io::
     Ok(())
 }
 
-fn interpolation(code: &[u8], streams: usize, flat: u8, point: bool) -> io::Result<()> {
+fn interpolation(
+    code: &[u8],
+    streams: usize,
+    flat: u8,
+    point: bool,
+    discard: bool,
+) -> io::Result<()> {
+    let mut has_discard = false;
     for (message, add) in instructions(code)? {
+        // DISCARD.f32 is an isolated ADD instruction, not a load/store
+        // message. Cross-check the final variant after any prefix removal.
+        // v7 ISA.xml assigns widening values 0..4. The broader mask
+        // 0xff800 also includes ATEST (0xc8fxx), a separate message.
+        if (0xc8800..0xc8d00).contains(&add) {
+            if message != 0 {
+                return Err(invalid("unexpected fragment discard message"));
+            }
+            has_discard = true;
+        }
         if message != 1 {
             continue;
         }
@@ -111,6 +134,9 @@ fn interpolation(code: &[u8], streams: usize, flat: u8, point: bool) -> io::Resu
             ));
         }
     }
+    if has_discard != discard {
+        return Err(invalid("fragment discard disagrees with linked coverage"));
+    }
     Ok(())
 }
 
@@ -132,10 +158,11 @@ mod tests {
         assert!(outputs(vs, 1, 3, false).is_err());
         assert!(outputs(vs, 1, 2, true).is_err());
         assert!(outputs(vs, 0, 3, true).is_err());
-        assert!(interpolation(fs, 3, 0, true).is_err());
-        assert!(interpolation(fs, 3, 3, true).is_err());
-        assert!(interpolation(fs, 3, 1, false).is_err());
-        assert!(interpolation(fs, 2, 1, true).is_err());
+        assert!(interpolation(fs, 3, 0, true, true).is_err());
+        assert!(interpolation(fs, 3, 3, true, true).is_err());
+        assert!(interpolation(fs, 3, 1, false, true).is_err());
+        assert!(interpolation(fs, 2, 1, true, true).is_err());
+        assert!(interpolation(fs, 3, 1, true, false).is_err());
         let mut modified = vs.to_vec();
         let at = instructions(vs)
             .unwrap()

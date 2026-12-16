@@ -184,6 +184,7 @@ struct Executable {
     program: Arc<Program>,
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
+    staged_discard: bool,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -220,8 +221,11 @@ impl Executable {
         }
         let vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
-        let fs = compile_stage(Stage::Fragment, &self.sources[1], self.needs_compatibility)
+        let mut fs = compile_stage(Stage::Fragment, &self.sources[1], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
+        if self.staged_discard {
+            fs.require_staged_discard();
+        }
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
         let mut slots = [("", 0, 0); 8];
@@ -619,7 +623,12 @@ impl Objects {
             }
         }
     }
-    fn link_stages(&self, p: u32, compatibility: bool) -> std::result::Result<Stages, String> {
+    fn link_stages(
+        &self,
+        p: u32,
+        compatibility: bool,
+        staged_discard: bool,
+    ) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
         let gs = ids
@@ -654,7 +663,12 @@ impl Objects {
                 .as_ref()
                 .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
             compile_stage(stage, source, compatibility)
-                .map(|s| (s, source.clone()))
+                .map(|mut s| {
+                    if staged_discard && stage == Stage::Fragment {
+                        s.require_staged_discard();
+                    }
+                    (s, source.clone())
+                })
                 .map_err(|d| d.to_string())
         };
         let (vertex, a) = stage(Stage::Vertex)?;
@@ -739,6 +753,7 @@ pub struct Binding {
     pub(super) compatibility: bool,
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) general_ubo_gather: bool,
+    pub(super) staged_discard: bool,
     pub(super) prune_atomic_copies: bool,
     pub(super) inputs: super::vertex::Inputs,
     pub(super) textures: super::texture::Units,
@@ -766,6 +781,7 @@ impl Binding {
             compatibility: false,
             batch_encoder: None,
             general_ubo_gather: false,
+            staged_discard: false,
             prune_atomic_copies: false,
             inputs: Default::default(),
             textures: Default::default(),
@@ -855,7 +871,7 @@ impl Binding {
             return Ok(());
         }
         let result = table
-            .link_stages(name, self.compatibility)
+            .link_stages(name, self.compatibility, self.staged_discard)
             .and_then(|stages| {
                 let program = &stages.program;
                 // GLES 3.2 §7.3 requires both stages in a non-separable
@@ -918,6 +934,7 @@ impl Binding {
                     geometry,
                     builtin_mvp,
                     needs_compatibility,
+                    staged_discard: self.staged_discard,
                     program: Arc::new(program),
                     locations,
                     sources,
@@ -1146,6 +1163,53 @@ mod tests {
             &gl.record().unwrap().program,
             &ordinary.program
         ));
+    }
+
+    #[test]
+    fn later_clip_variants_keep_the_discard_mode_of_their_link() {
+        let shared = Group::default();
+        let mut fast = Binding::new(Client::Desktop, shared.clone());
+        let mut staged = Binding::new(Client::Desktop, shared.clone());
+        staged.staged_discard = true;
+        let mut table = lock(&shared);
+        let p = table.new_program().unwrap();
+        for (stage, source) in [
+            (
+                Stage::Vertex,
+                "#version 330 core\nin vec2 pos;out vec2 uv;out float gl_ClipDistance[1];void main(){uv=pos;gl_Position=vec4(pos,0.0,1.0);gl_ClipDistance[0]=pos.x;}",
+            ),
+            (
+                Stage::Fragment,
+                "#version 330 core\nin vec2 uv;uniform sampler2D tex;uniform float cutoff;out vec4 c;void main(){vec4 t=texture(tex,uv);if(t.a<cutoff)discard;c=t;}",
+            ),
+        ] {
+            let id = table.new_shader(stage).unwrap();
+            let shader = table.shader_mut(id).unwrap();
+            shader.source = Arc::from(source);
+            shader.compile(Client::Desktop);
+            assert!(shader.compiled(), "{}", shader.log);
+            table.attach(p, id, Client::Desktop).unwrap();
+        }
+        drop(table);
+        fast.link(p).unwrap();
+        staged.use_program(p).unwrap();
+        let mut relink = Binding::new(Client::Desktop, shared);
+        relink.staged_discard = true;
+        relink.link(p).unwrap();
+        fast.use_program(p).unwrap();
+        // Each drawing context now has the opposite preference to its
+        // installed executable. Both request a fresh clip variant.
+        for (owner, expected) in [(&fast, 15), (&staged, 6)] {
+            let exe = owner.bound.as_ref().unwrap().1.graphics().unwrap();
+            for mask in [0, 1] {
+                let shader = exe.variant(mask, 1).unwrap();
+                assert!(shader.may_discard());
+                assert_eq!(
+                    (shader.code().len() - shader.fragment_entry() - 112) / 16,
+                    expected + 2 * usize::from(mask)
+                );
+            }
+        }
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");

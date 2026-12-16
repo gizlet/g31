@@ -534,7 +534,14 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
             }
         }
     }
-    for (draw, offset) in [(63, 352), (63, 696), (64, 544), (71, 360)] {
+    for (draw, offset) in [
+        (63, 352),
+        (63, 530),
+        (63, 696),
+        (64, 531),
+        (64, 544),
+        (71, 360),
+    ] {
         packet.draws[draw][offset] ^= 1;
         assert!(!valid(&plan, &packet, maps));
         packet.draws[draw][offset] ^= 1;

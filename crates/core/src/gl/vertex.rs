@@ -1232,8 +1232,13 @@ impl Inputs {
 /// Inactive images can be sampled or busy in another context. Do not
 /// convert or acquire them just because they are attached to the FBO.
 pub(super) fn written_slots(c: &Binding) -> u8 {
-    if pending_indirect(c) {
-        return 1;
+    if let Some(packet) = &c.inputs.gpu_draw {
+        // A preceding full clear still writes the single attachment.
+        return if c.inputs.clear.is_some() {
+            1
+        } else {
+            packet.written_slots()
+        };
     }
     if c.inputs.clear.is_some() {
         return c.frames.all_slots();

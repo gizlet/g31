@@ -130,6 +130,8 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_ATOMIC_COPY").as_deref() == Some(std::ffi::OsStr::new("prune"));
     binding.general_ubo_gather =
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
+    binding.staged_discard =
+        std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
         let Ok(encoder) = g31_linux::BatchEncoder::shared() else {
             return null_mut();
@@ -1018,6 +1020,33 @@ mod tests {
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn discard_staging_is_selected_when_the_context_is_created() {
+        let staged =
+            std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
+        // SAFETY: the context retains all GL objects through this test.
+        unsafe {
+            let ctx = create(0x30a0, null_mut());
+            assert!(bind(ctx));
+            let p = attached(
+                include_str!("../../../compiler/tests/shaders/sampled.vert"),
+                "#version 300 es\nprecision highp float;
+                 in vec2 uv;uniform highp sampler2D image;uniform float cutoff;out vec4 color;
+                 void main(){vec4 t=texture(image,uv);if(t.a<cutoff)discard;color=t;}",
+            );
+            link(p);
+            use_program(p);
+            assert_eq!(get_error(), 0);
+            let packet = current(|c| c.record_discard().map(Some)).unwrap();
+            let program = &packet.program;
+            let clauses = (program.code().len() - program.fragment_entry() - 112) / 16;
+            assert!(program.may_discard());
+            assert_eq!(clauses, if staged { 15 } else { 6 });
+            eprintln!("staged={staged} fragment_clauses={clauses}");
+            assert!(unbind(ctx));
+            destroy(ctx);
+        }
+    }
     #[test]
     fn a_shared_ftransform_reads_the_drawing_context_and_hides_builtin_locations() {
         let vs = include_str!("../../../compiler/tests/shaders/compat.vert");

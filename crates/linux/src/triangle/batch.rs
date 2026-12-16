@@ -360,10 +360,15 @@ impl<'a> Plan<'a> {
                 instance
                     .bind_clip_streams(geometry, item.program.interpolator_count())
                     .map_err(io::Error::other)?;
-            } else if program.interpolator_count() > 1 {
-                instance
-                    .bind_smooth_streams(geometry, program.interpolator_count())
-                    .map_err(io::Error::other)?;
+            } else {
+                if program.interpolator_count() > 1 {
+                    instance
+                        .bind_smooth_streams(geometry, program.interpolator_count())
+                        .map_err(io::Error::other)?;
+                }
+                if program.may_discard() {
+                    instance.apply_discard();
+                }
             }
             // Every invocation of a VS that writes gl_PointSize needs a
             // live destination, even when its result is not used for tiling.
@@ -550,6 +555,14 @@ impl<'a> Plan<'a> {
             }
             self.states[i]
                 .validate_samples(geometry, self.mode)
+                .map_err(io::Error::other)?;
+            self.states[i]
+                .validate_fragment_properties(
+                    geometry,
+                    self.mode,
+                    program.may_discard(),
+                    program.restores_depth(),
+                )
                 .map_err(io::Error::other)?;
             if indirect.is_none() {
                 self.states[i]
@@ -1193,6 +1206,16 @@ mod tests {
                 BASE.geometry + (triangle::VARYING_DATA + i * 64) as u64 + 1
             );
         }
+        assert!(program.may_discard());
+        for bit in 0..32 {
+            let wrong = 0x01e1_2200u32 ^ (1 << bit);
+            image.draws[0][528..532].copy_from_slice(&wrong.to_le_bytes());
+            assert!(!valid(&image), "fragment properties bit {bit}");
+        }
+        image.draws[0][528..532].copy_from_slice(&0x2200u32.to_le_bytes());
+        assert!(!valid(&image));
+        image.draws[0][528..532].copy_from_slice(&0x01e1_2200u32.to_le_bytes());
+        assert!(valid(&image));
         for at in [
             144, 400, 408, 462, 526, 848, 856, 864, 2128, 2136, 2144, 2152, 2160, 2168,
         ] {

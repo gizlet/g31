@@ -25,13 +25,18 @@ fn mapping(handle: u32, size: u64) -> Mapping {
     }
 }
 
-fn clipped() -> Program {
+fn clipped(discard: bool) -> Program {
     let text = include_str!("../../../../../compiler/tests/shaders/clip.vert")
         .replace("out vec4 tint", "flat out vec4 tint")
         .replace("tint =", "gl_PointSize=position.y+3.;tint =");
     let vs = graphics::compile_shader(Shader::Vertex, &text).unwrap();
-    let fs=graphics::compile_shader(Shader::Fragment,
-        "#version 330 core\nflat in vec4 tint;layout(location=0)out vec4 a;layout(location=7)out vec4 b;void main(){a=tint;b=vec4(gl_PointCoord,tint.xy);}").unwrap();
+    let source = "#version 330 core\nflat in vec4 tint;layout(location=0)out vec4 a;layout(location=7)out vec4 b;void main(){a=tint;b=vec4(gl_PointCoord,tint.xy);}";
+    let text = if discard {
+        source.replace("a=tint;", "if(tint.x < 0.5) discard; a=tint;")
+    } else {
+        source.to_owned()
+    };
+    let fs = graphics::compile_shader(Shader::Fragment, &text).unwrap();
     graphics::link_with_clip_distances(&vs, &fs, 255).unwrap()
 }
 
@@ -174,6 +179,7 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
     assert!(space.check(&vt).is_err());
     assert!(space.check(&fs).is_ok());
     for (i, g) in packet.draws[1..total - 1].iter().enumerate() {
+        assert_eq!(ptr(g, 528) as u32 & (1 << 16) != 0, program.may_discard());
         let at = u64::from(
             ((groups - 1) * slots + i as u32) * layout.vertex_count() * layout.raster_stride(),
         );
@@ -234,7 +240,15 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
 
 #[test]
 fn expanded_vbo_lifetime_and_descriptor_bounds_in_mixed_batches() {
-    for p in [clipped(), sampled()] {
+    for (p, discard) in [
+        (clipped(false), false),
+        (clipped(true), true),
+        (sampled(), false),
+    ] {
+        let poly = p.polygon().unwrap();
+        assert!(!poly.capture().may_discard());
+        assert_eq!(poly.raster().may_discard(), discard);
+        assert_eq!(p.may_discard(), poly.clip_mask() != 0 || discard);
         for points in [true, false] {
             for mode in [SampleMode::Layered4, SampleMode::Single] {
                 let poly = p.polygon().unwrap();
@@ -313,7 +327,7 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
             output.indirect().mapping()
         );
         assert_eq!(source.slots(), 1);
-        assert!(output.expanded(&clipped()).is_err());
+        assert!(output.expanded(&clipped(false)).is_err());
         let too_big = GeometryOutput::fixture(&d, width, 4096 / (48 * width) + 1);
         assert!(too_big.expanded(&p).is_err());
         let state = RasterState {

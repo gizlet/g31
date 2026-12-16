@@ -47,6 +47,12 @@ pub(super) struct Packet {
     sources: Sources,
 }
 
+impl Packet {
+    pub(super) fn written_slots(&self) -> u8 {
+        self.fixed.program.output_mask()
+    }
+}
+
 #[cfg(test)]
 impl Packet {
     pub(super) fn inspect(&self) -> &storage::DrawInputs<usize> {
@@ -107,12 +113,13 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     {
         return Err(INVALID_OPERATION);
     }
+    let outputs = draw.program.output_mask();
     let fixed = Fixed {
         program: draw.program,
         raster: c
             .raster
             .for_primitive(c.client, TRIANGLES, false)?
-            .routed(1),
+            .routed(outputs),
         samples: c.frames.samples()?,
     };
     // Orientation and height are attributes of the actual target, which
