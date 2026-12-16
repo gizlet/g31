@@ -52,6 +52,19 @@ struct Packet {
 }
 
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
+    if !super::texel::valid_extent(program, state.texel_extent) {
+        return Err(invalid("invalid buffer texture size"));
+    }
+    if state.flat_integer.is_some() != program.flat_integer_attribute().is_some()
+        || state.flat_integer.is_some()
+            && (!program.buffer_sampler()
+                || program.polygon_input()
+                || state.primitive != crate::Primitive::Triangles)
+    {
+        return Err(invalid(
+            "flat integer input does not match the direct triangle",
+        ));
+    }
     if program.vertex_only() {
         return Err(invalid("capture-only vertices cannot enter a tiler pass"));
     }
@@ -252,11 +265,42 @@ impl<'a> Plan<'a> {
                 .and_then(TextureInfo::texels)
                 .map(|b| b.prepare())
                 .transpose()?;
-            if program.buffer_sampler() != texels.is_some() {
+            if program.texel_count_slot().is_some() != texels.is_some()
+                || program.size_only() && self.textures[i].is_some()
+            {
                 return Err(invalid("buffer sampler and texel source disagree"));
             }
             let push = |stage| {
+                if stage == ShaderStage::Fragment
+                    && let Some(count) = state.texel_extent
+                {
+                    return program
+                        .push_for_extent(
+                            item.triangle.size,
+                            item.uniforms,
+                            state.primitive_id,
+                            count,
+                        )
+                        .map_err(io::Error::other);
+                }
+                if stage == ShaderStage::Vertex && program.reads_instance_id() {
+                    return program
+                        .push_for_instance(item.triangle.size, item.uniforms, state.instance_id)
+                        .map_err(io::Error::other);
+                }
                 if let (ShaderStage::Fragment, Some(view)) = (stage, texels.as_ref()) {
+                    if let Some(first) = state.flat_integer {
+                        return program
+                            .push_for_buffer_with_flat(
+                                item.triangle.size,
+                                item.uniforms,
+                                state.primitive_id,
+                                view,
+                                first,
+                                state.instance_id,
+                            )
+                            .map_err(io::Error::other);
+                    }
                     return program
                         .push_for_buffer(
                             item.triangle.size,
@@ -522,6 +566,7 @@ impl<'a> Plan<'a> {
                 code_bytes: program.code().len() as u64,
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
+                texel_extent: self.states[i].texel_extent,
                 fetch: self.stream.and_then(|s| s.fetch(i)),
                 polygon: self.polygon(i),
                 indirect,

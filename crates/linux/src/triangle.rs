@@ -52,6 +52,7 @@ fn graph(
         code_offset: 0,
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
+        texel_extent: None,
         fetch: None,
         polygon: None,
         indirect: None,
@@ -79,6 +80,7 @@ struct Record<'a> {
     code_offset: u64,
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
+    texel_extent: Option<u32>,
     fetch: Option<vertices::Fetch>,
     polygon: Option<polygon::Fetch>,
     indirect: Option<(Mapping, u32)>,
@@ -482,14 +484,15 @@ fn batch_graph(
         );
         let positions = geo(POSITIONS as u64, bytes);
         let buffer = record.texture.and_then(|t| t.texels());
-        if program.is_some_and(Program::buffer_sampler) != buffer.is_some()
+        texel::check_extent(record)?;
+        if program.and_then(Program::texel_count_slot).is_some() != buffer.is_some()
             || buffer.is_none() && (ptr(g, 384) != 0 || ptr(g, 392) != 0 || word(524) & 0xffff != 0)
         {
             return Err(invalid("mismatched fragment attribute binding"));
         }
         if let Some(binding) = buffer {
             binding.reference(record, &mut space, tiler, arena, &mut first, &mut second)?;
-        } else if program.is_some_and(|p| p.sampler().is_some()) {
+        } else if program.is_some_and(Program::needs_sampled_image) {
             let info = record.texture.ok_or(invalid("missing sampled texture"))?;
             let m = info.mapping;
             if [a, b, c, d].contains(&m.bo())

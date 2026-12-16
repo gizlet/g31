@@ -30,6 +30,8 @@ pub struct VertexBatch<'a> {
 
 pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
     if p.position_components() != 2
+        || p.reads_instance_id()
+        || p.flat_integer_attribute().is_some()
         || p.attribute_locations() != [Some(0), None, None]
         || p.uniform_words() != 0
         || p.sampler().is_some() != p.sampled_binding().is_some()

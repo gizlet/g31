@@ -141,3 +141,40 @@ pub(super) fn validate_roles(
     }
     Ok(())
 }
+
+/// Size-only shaders retain the active sampler name at link time but
+/// consume a captured scalar. No table or pixel reference is admissible.
+pub(super) fn valid_extent(program: &Program, extent: Option<u32>) -> bool {
+    program.size_only() == extent.is_some()
+        && extent.is_none_or(|v| (1..=g31_bifrost::texel::MAX_TEXELS).contains(&v))
+}
+
+pub(super) fn check_extent(record: &Record<'_>) -> io::Result<()> {
+    let slot = record.program.and_then(Program::extent_slot);
+    match (slot, record.texel_extent, record.program) {
+        (None, None, _) => Ok(()),
+        (Some(at), Some(value), Some(program))
+            if valid_extent(program, Some(value)) && record.texture.is_none() =>
+        {
+            let g = record.geometry;
+            let pairs = (ptr(g, 560) >> 15) & 127;
+            let expected = g31_bifrost::triangle::FS_PUSH + 4 * usize::from(at);
+            if pairs != u64::from(program.fragment_push_pairs())
+                || u64::from(at) >= 2 * pairs
+                || g[expected..expected + 4] != value.to_le_bytes()
+            {
+                return Err(invalid("stale texture size or invalid preload count"));
+            }
+            Ok(())
+        }
+        _ => Err(invalid("missing or unexpected texture size")),
+    }
+}
+
+/// Reject a late mismatch before an earlier batch can reach the GPU.
+/// Both sampling paths can keep their descriptors in a SampledImage.
+pub(super) fn matches_image(program: &Program, image: Option<raster::TextureInfo>) -> bool {
+    program.needs_sampled_image() == image.is_some()
+        && program.texel_count_slot().is_some()
+            == image.and_then(raster::TextureInfo::texels).is_some()
+}

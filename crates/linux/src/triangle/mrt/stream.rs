@@ -284,7 +284,10 @@ impl<'a> Pass<'a> {
                     || t.stride != primary.target.stride
                     || t.points.iter().flatten().any(|v| !v.is_finite())
                     || d.program.uniform_words() != d.uniforms.len()
-                    || d.program.sampler().is_some() != draw.texture.is_some()
+                    || !super::super::texel::matches_image(
+                        d.program,
+                        draw.texture.map(|image| image.info),
+                    )
                     || d.program.restores_depth()
                 {
                     return Err(invalid("incompatible MRT geometry or shader"));

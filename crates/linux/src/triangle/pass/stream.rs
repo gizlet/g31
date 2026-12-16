@@ -36,7 +36,7 @@ impl Pass {
                     || t.stride != self.stride
                     || t.points.iter().flatten().any(|v| !v.is_finite())
                     || r.draw.uniforms.len() != p.uniform_words()
-                    || p.sampler().is_some() != r.texture.is_some()
+                    || !super::super::texel::matches_image(p, r.texture.map(|image| image.info))
                 {
                     return Err(invalid("invalid streamed triangle bindings"));
                 }
