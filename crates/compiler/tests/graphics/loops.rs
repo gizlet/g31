@@ -72,7 +72,28 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         assert!(dual.code().len() < p.code().len());
         assert_eq!(p.fragment_entry(), dual.fragment_entry());
         assert_eq!(p.uniforms(), dual.uniforms());
-        let code = &p.code()[p.fragment_entry()..];
+        let mut vs = compile_shader(Stage::Vertex, VS).unwrap();
+        let mut with_pairs = |dual_alu| {
+            let opt = g31_compiler::graphics::FragmentAlu {
+                dual_alu,
+                fau_pairs: true,
+            };
+            vs.set_fragment_alu(opt); // Ignored for vertex shaders.
+            fs.set_fragment_alu(opt);
+            let variant = link(&vs, &fs).unwrap();
+            let split = p.fragment_entry();
+            assert_eq!(
+                &variant.code()[..variant.fragment_entry()],
+                &p.code()[..split]
+            );
+            assert_eq!(variant.uniforms(), p.uniforms());
+            variant
+        };
+        let pairs = with_pairs(false);
+        let both = with_pairs(true);
+        assert!(pairs.code().len() < p.code().len());
+        assert!(both.code().len() < dual.code().len());
+        let code = &pairs.code()[pairs.fragment_entry()..];
         let words = code.as_chunks::<16>().0;
         let count = |op| {
             words
@@ -90,16 +111,34 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         // Check direct FAU reads in actual arithmetic, excluding MOV.i32.
         // At least one dynamic parameter and one constant must be encoded.
         let mut direct = [false; 2];
+        let params = [0.125, 0.875, -0., -1.];
+        let push = pairs.push(Stage::Fragment, [8, 8], &params).unwrap();
+        assert_eq!(push, both.push(Stage::Fragment, [8, 8], &params).unwrap());
+        assert_eq!(
+            push.len(),
+            p.push(Stage::Fragment, [8, 8], &params).unwrap().len()
+        );
+        assert_eq!(push[..4], params.map(f32::to_bits));
+        let mut paired = 0;
         for &bytes in words {
             let bits = u128::from_le_bytes(bytes);
             let op = ((bits >> 43) & 0x7f_ffff) as u32;
             let pair = ((bits >> 8) & 0xff) as usize;
+            if op == 0x160 {
+                assert!(pair >= 0x82);
+                let offset = (pair - 0x80) * 2;
+                let constants = [push[offset], push[offset + 1]].map(f32::from_bits);
+                assert!([[1. / 6., -1.], [-1. / 6., 1.], [1. / 24., -0.5]].contains(&constants));
+                paired += 1;
+            }
             if pair >= 0x80 && (op < 512 || matches!(op & !63, 0x2c0000 | 0x2c0100 | 0x0400c0)) {
                 assert!((0..3).any(|i| matches!((op >> (3 * i)) & 7, 4 | 5)));
                 direct[usize::from(pair >= 0x82)] = true;
             }
         }
         assert_eq!(direct, [true, true]);
+        // Two distinct phases per iteration, three paired FMAs per phase.
+        assert_eq!(paired, 2 * 3 * 24);
         for op in [0x67a80, 0x67a88] {
             assert_eq!(count(op), 48);
         }
@@ -121,10 +160,12 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            assert_eq!(
-                run(&dual, xy, params).map(f32::to_bits),
-                result.map(f32::to_bits)
-            );
+            for variant in [&dual, &pairs, &both] {
+                assert_eq!(
+                    run(variant, xy, params).map(f32::to_bits),
+                    result.map(f32::to_bits)
+                );
+            }
             for (have, want) in
                 result
                     .into_iter()

@@ -582,7 +582,7 @@ impl<'a> Module<'a> {
             discards: Vec::new(),
             staged_discard: false,
             staged_tint: false,
-            dual_alu: false,
+            fragment_alu: super::FragmentAlu::default(),
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),
             second_sampler: None,

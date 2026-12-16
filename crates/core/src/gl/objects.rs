@@ -186,7 +186,7 @@ struct Executable {
     needs_compatibility: bool,
     staged_discard: bool,
     staged_tint: bool,
-    dual_alu: bool,
+    fragment_alu: graphics::FragmentAlu,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -231,9 +231,7 @@ impl Executable {
         if self.staged_tint {
             fs.require_staged_tint();
         }
-        if self.dual_alu {
-            fs.enable_dual_alu();
-        }
+        fs.set_fragment_alu(self.fragment_alu);
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
         let mut slots = [("", 0, 0); 8];
@@ -642,7 +640,7 @@ impl Objects {
         compatibility: bool,
         staged_discard: bool,
         staged_tint: bool,
-        dual_alu: bool,
+        fragment_alu: graphics::FragmentAlu,
     ) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
@@ -685,9 +683,7 @@ impl Objects {
                     if staged_tint && stage == Stage::Fragment {
                         s.require_staged_tint();
                     }
-                    if dual_alu && stage == Stage::Fragment {
-                        s.enable_dual_alu();
-                    }
+                    s.set_fragment_alu(fragment_alu);
                     (s, source.clone())
                 })
                 .map_err(|d| d.to_string())
@@ -777,7 +773,7 @@ pub struct Binding {
     pub(super) general_ubo_gather: bool,
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
-    pub(super) dual_alu: bool,
+    pub(super) fragment_alu: graphics::FragmentAlu,
     pub(super) packed_triangles: bool,
     pub(super) mesh_lists: bool,
     pub(super) indexed_lists: bool,
@@ -815,7 +811,7 @@ impl Binding {
             general_ubo_gather: false,
             staged_discard: false,
             staged_tint: false,
-            dual_alu: false,
+            fragment_alu: graphics::FragmentAlu::default(),
             packed_triangles: true,
             mesh_lists: false,
             indexed_lists: false,
@@ -916,7 +912,7 @@ impl Binding {
                 self.compatibility,
                 self.staged_discard,
                 self.staged_tint,
-                self.dual_alu,
+                self.fragment_alu,
             )
             .and_then(|stages| {
                 let program = &stages.program;
@@ -982,7 +978,7 @@ impl Binding {
                     needs_compatibility,
                     staged_discard: self.staged_discard,
                     staged_tint: self.staged_tint,
-                    dual_alu: self.dual_alu,
+                    fragment_alu: self.fragment_alu,
                     program: Arc::new(program),
                     locations,
                     sources,
@@ -1229,7 +1225,10 @@ mod tests {
         let shared = Group::default();
         let mut normal = Binding::new(Client::Desktop, shared.clone());
         let mut opt_in = Binding::new(Client::Desktop, shared.clone());
-        opt_in.dual_alu = true;
+        opt_in.fragment_alu = graphics::FragmentAlu {
+            dual_alu: true,
+            fau_pairs: true,
+        };
         let mut t = lock(&shared);
         let p = t.new_program().unwrap();
         for (stage, source) in [
@@ -1261,19 +1260,34 @@ mod tests {
         normal.link(p).unwrap();
         opt_in.use_program(p).unwrap();
         let mut linking = Binding::new(Client::Desktop, shared);
-        linking.dual_alu = true;
-        linking.link(p).unwrap();
-        normal.use_program(p).unwrap();
         let scalar = opt_in.bound.as_ref().unwrap().1.graphics().unwrap();
-        let paired = normal.bound.as_ref().unwrap().1.graphics().unwrap();
-        for mask in [0, 1] {
-            let a = scalar.variant(mask, 1).unwrap();
-            let b = paired.variant(mask, 1).unwrap();
-            assert!(b.code().len() < a.code().len());
-            assert_eq!(a.fragment_entry(), b.fragment_entry());
-            assert_eq!(a.uniforms(), b.uniforms());
-            assert!(Arc::ptr_eq(&a, &scalar.variant(mask, 1).unwrap()));
-            assert!(Arc::ptr_eq(&b, &paired.variant(mask, 1).unwrap()));
+        for (dual_alu, fau_pairs) in [(false, true), (true, false), (true, true)] {
+            linking.fragment_alu = graphics::FragmentAlu {
+                dual_alu,
+                fau_pairs,
+            };
+            linking.link(p).unwrap();
+            normal.use_program(p).unwrap();
+            let paired = normal.bound.as_ref().unwrap().1.graphics().unwrap();
+            for mask in [0, 1] {
+                let a = scalar.variant(mask, 1).unwrap();
+                let b = paired.variant(mask, 1).unwrap();
+                assert!(b.code().len() < a.code().len());
+                assert_eq!(a.fragment_entry(), b.fragment_entry());
+                assert_eq!(a.uniforms(), b.uniforms());
+                let has_pairs = |p: &Program| {
+                    p.code()[p.fragment_entry()..]
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .any(|word| u128::from_le_bytes(*word) >> 43 & 0x7fffff == 0x160)
+                };
+                assert!(!has_pairs(&a));
+                assert_eq!(has_pairs(&b), fau_pairs);
+                assert!(Arc::ptr_eq(&a, &scalar.variant(mask, 1).unwrap()));
+                assert!(Arc::ptr_eq(&b, &paired.variant(mask, 1).unwrap()));
+            }
+            normal.use_program(0).unwrap();
         }
     }
     #[test]

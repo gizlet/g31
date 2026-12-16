@@ -548,6 +548,12 @@ pub enum GraphicsOp {
     /// FP32 FMA-to-ADD passthrough with one ADD write.
     Forward(Forward),
     Viewport(u8),
+    /// FMA.f32(src, FAU[pair].lo, FAU[pair].hi).
+    FmaPair {
+        dst: u8,
+        src: u8,
+        pair: u8,
+    },
     VaryingAddress(u8),
     StoreVarying,
     /// ST_CVT of one to four f32 components from r0 onwards. The
@@ -606,6 +612,7 @@ impl GraphicsOp {
                     | Arithmetic { .. }
                     | Forward(_)
                     | ArithmeticPush { .. }
+                    | FmaPair { .. }
                     | Interpolate
                     | PointCoord
                     | InterpolateClip(_)
@@ -855,6 +862,14 @@ impl GraphicsOp {
                 }
                 let (regs, _) = ports(axis, &[axis], false)?;
                 clause(regs | u128::from(0x80 + axis), 0x160, ADD_NOP, header)
+            }
+            FmaPair { dst, src, pair } => {
+                if pair >= 32 {
+                    return Err(Error::InvalidUniform);
+                }
+                let (regs, _) = ports(dst, &[src], false)?;
+                // As for Viewport, select port 0 and both halves of one FAU.
+                clause(regs | u128::from(0x80 + pair), 0x160, ADD_NOP, header)
             }
             VaryingAddress(index) => {
                 if index >= 16 || !matches!(next, Some(StoreVarying | StoreVaryingN(_))) {

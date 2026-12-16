@@ -49,6 +49,47 @@ fn reload(e: Expr) -> bool {
     matches!(e, Expr::Literal(..) | Expr::Input(_, 4..))
 }
 
+// Place two fresh literal words together before scalar rematerialization
+// interns either elsewhere. Never insert padding or move an existing slot.
+fn reserve_pair(slots: &mut Vec<Push>, factor: Expr, bias: Expr) {
+    use crate::Type::F32;
+    if let (Expr::Literal(F32, x), Expr::Literal(F32, y)) = (factor, bias)
+        && x != y
+        && slots.len() < 64
+        && slots.len().is_multiple_of(2)
+        && !slots.contains(&Push::Literal(x))
+        && !slots.contains(&Push::Literal(y))
+    {
+        slots.extend([Push::Literal(x), Push::Literal(y)]);
+    }
+}
+
+// Only remove the loads emitted for this exact node. Register allocation
+// and the lifetime of every persistent source have already been decided.
+fn paired(dst: u8, op: Alu, loads: &[Op], slots: &[Push]) -> Option<Op> {
+    let Alu::Fma(src, factor, bias) = op else {
+        return None;
+    };
+    let [Op::Push { dst: x, word: lo }, Op::Push { dst: y, word: hi }] = *loads else {
+        return None;
+    };
+    (src != factor
+        && src != bias
+        && factor != bias
+        && [x, y] == [factor, bias]
+        && lo.is_multiple_of(2)
+        && hi == lo + 1
+        && matches!(
+            slots.get(usize::from(lo)..=usize::from(hi)),
+            Some([Push::Literal(_), Push::Literal(_)])
+        ))
+    .then_some(Op::FmaPair {
+        dst,
+        src,
+        pair: lo / 2,
+    })
+}
+
 /// Each pure node can use the first identical ordered expression that
 /// dominates it. Expr equality includes the type, literal bits and every
 /// source in order. Do not fold, commute or contract float operations.
@@ -147,6 +188,10 @@ impl Emitter<'_> {
                 fixed |= 1 << r;
                 free &= !(1 << r);
                 regs[i] = r;
+            } else if source.fragment_alu.fau_pairs
+                && let Expr::Fma(_, y, z) = node
+            {
+                reserve_pair(&mut self.slots, source.nodes[y], source.nodes[z]);
             }
             for s in node.sources() {
                 uses[s] += 1;
@@ -157,7 +202,7 @@ impl Emitter<'_> {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
                 continue;
             }
-            let forward = source.dual_alu
+            let forward = source.fragment_alu.dual_alu
                 && previous.is_some_and(|id| uses[id] == 1 && node.sources().any(|s| s == id));
             let start = self.instructions.len();
             for s in node.sources() {
@@ -178,10 +223,14 @@ impl Emitter<'_> {
                 }
             }
             let dst = allocate(&mut free, line)?;
-            // A rematerialized scalar never survives this node. Only fold
-            // its last push, leaving any other pair in a real register.
-            // Source slots (including duplicate uses) retain their order.
-            if !vertex
+            // A rematerialized scalar never survives this node. Read a
+            // matching FAU pair or fold just the last push as before.
+            if source.fragment_alu.fau_pairs
+                && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
+            {
+                self.instructions.truncate(start);
+                self.emit(pair)?;
+            } else if !vertex
                 && matches!(
                     op,
                     Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
@@ -233,6 +282,66 @@ impl Emitter<'_> {
 mod tests {
     use super::*;
     use crate::Type;
+
+    #[test]
+    fn pair_allocation_preserves_preexisting_slots_literal_bits_and_capacity() {
+        let mut slots = vec![Push::Uniform(1), Push::Block(0)];
+        let make = |bits| Expr::Literal(Type::F32, bits);
+        let positive = make(0);
+        let negative = make(0x8000_0000);
+        reserve_pair(&mut slots, positive, positive);
+        reserve_pair(&mut slots, positive, Expr::Literal(Type::U32, 1));
+        assert_eq!(slots.len(), 2);
+        reserve_pair(&mut slots, positive, negative);
+        assert_eq!(
+            slots,
+            [
+                Push::Uniform(1),
+                Push::Block(0),
+                Push::Literal(0),
+                Push::Literal(0x8000_0000)
+            ]
+        );
+        reserve_pair(&mut slots, negative, make(1));
+        assert_eq!(slots.len(), 4);
+        for (len, expected) in [(61, 61), (62, 64), (63, 63), (64, 64)] {
+            let mut words = vec![Push::Uniform(1); len];
+            reserve_pair(&mut words, positive, negative);
+            assert_eq!(words.len(), expected);
+            assert!(words[..len].iter().all(|&v| v == Push::Uniform(1)));
+        }
+    }
+
+    #[test]
+    fn pair_requires_two_private_loads_in_exact_fma_operand_order() {
+        let op = Alu::Fma(7, 2, 3);
+        let load = |dst, word| Op::Push { dst, word };
+        let slots = [
+            Push::Uniform(0),
+            Push::Block(1),
+            Push::Literal(3),
+            Push::Literal(4),
+        ];
+        let loads = [load(2, 2), load(3, 3)];
+        let want = Op::FmaPair {
+            dst: 7,
+            src: 7,
+            pair: 1,
+        };
+        assert_eq!(paired(7, op, &loads, &slots), Some(want));
+        for wrong in [
+            [load(2, 0), load(3, 1)], // dynamic inputs
+            [load(2, 1), load(3, 2)], // across two FAU pairs
+            [load(2, 4), load(3, 5)], // out of range
+            [load(2, 3), load(3, 2)], // swapped halves
+            [load(3, 2), load(2, 3)], // swapped registers
+        ] {
+            assert_eq!(paired(7, op, &wrong, &slots), None);
+        }
+        assert_eq!(paired(7, op, &loads[..1], &slots), None);
+        assert_eq!(paired(7, Alu::FMul(2, 3), &loads, &slots), None);
+        assert_eq!(paired(7, Alu::Fma(2, 2, 3), &loads, &slots), None);
+    }
 
     #[test]
     fn reuse_keeps_float_bits_operand_order_and_type() {

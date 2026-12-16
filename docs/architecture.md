@@ -192,6 +192,14 @@ and is the sole register writer. Incompatible FAU pairs, extra register
 ports and unsupported consumers keep separate instructions. The setting
 is captured on link and also applies to later variants of that executable.
 
+An independent diagnostic option, `G31_GL_FAU_PAIRS=1`, lets an existing
+FP32 FMA read both halves of one FAU pair. Only two distinct fresh
+literal words can reserve a new aligned pair. The compiler never moves
+an existing word or pads the table for this optimization. The emitter
+removes only the two temporary loads for that exact instruction after
+checking operand order, registers and the two literal slots. All four
+option combinations are checked against the same [dynamic loop](../crates/compiler/tests/graphics/loops.rs).
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

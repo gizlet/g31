@@ -157,8 +157,13 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
     binding.trace_lists = binding.mesh_lists
         && std::env::var_os("G31_GL_LIST_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
-    binding.dual_alu = diagnostic
-        && std::env::var_os("G31_GL_DUAL_ALU").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let enabled = |name: &str| {
+        diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
+    };
+    binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
+        dual_alu: enabled("G31_GL_DUAL_ALU"),
+        fau_pairs: enabled("G31_GL_FAU_PAIRS"),
+    };
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
@@ -1054,6 +1059,29 @@ mod tests {
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn fragment_alu_options_require_diagnostics_and_are_independent() {
+        let enabled = |key: &str| std::env::var_os(key).is_some_and(|v| v == "1");
+        let diagnostic = enabled("G31_DIAGNOSTIC");
+        // SAFETY: this thread retains the context until after unbind.
+        unsafe {
+            let ctx = create(0x30a0, null_mut());
+            assert!(bind(ctx));
+            assert!(current(|c| {
+                assert_eq!(
+                    c.fragment_alu.dual_alu,
+                    diagnostic && enabled("G31_GL_DUAL_ALU")
+                );
+                assert_eq!(
+                    c.fragment_alu.fau_pairs,
+                    diagnostic && enabled("G31_GL_FAU_PAIRS")
+                );
+                Ok(true)
+            }));
+            assert!(unbind(ctx));
+            destroy(ctx);
+        }
+    }
     #[test]
     fn texture_tint_staging_is_independent_of_discard_staging() {
         let staged =

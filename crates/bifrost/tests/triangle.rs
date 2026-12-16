@@ -19,6 +19,30 @@ fn wd(b: &[u8], at: usize) -> u32 {
 }
 
 #[test]
+fn fp32_fma_reads_a_register_and_both_halves_of_one_fau_pair() {
+    use GraphicsOp::*;
+    let encode = |dst, src, pair| FmaPair { dst, src, pair }.encode(Some(AlphaTest));
+    for pair in 0..32 {
+        for src in 0..16 {
+            for dst in [0, src, 15] {
+                let bits = u128::from_le_bytes(encode(dst, src, pair).unwrap());
+                let field = |at: u32, mask: u128| ((bits >> at) & mask) as u8;
+                assert_eq!(field(8, 255), 0x80 + pair);
+                assert_eq!(field(16, 63), dst);
+                assert_eq!(field(28, 31), src);
+                assert_eq!((bits >> 43) & 0x7fffff, (4 << 3) | (5 << 6));
+                assert_eq!(field(107, 255), 1 << 6);
+                assert_eq!(field(118, 31), 0);
+                assert_eq!(field(123, 31), 13);
+            }
+        }
+    }
+    assert_eq!(encode(16, 0, 0), Err(Error::InvalidRegister));
+    assert_eq!(encode(0, 16, 0), Err(Error::InvalidRegister));
+    assert_eq!(encode(0, 0, 32), Err(Error::InvalidUniform));
+}
+
+#[test]
 fn fp32_push_operands_preserve_position_sign_and_physical_ports() {
     use g31_bifrost::isa::Alu::*;
     let encode = |op, src, word| {
