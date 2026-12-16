@@ -16,6 +16,7 @@ pub mod draw_indirect;
 pub mod feedback;
 mod frame;
 pub mod gather;
+pub mod image;
 pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target};
