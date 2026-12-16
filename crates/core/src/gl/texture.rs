@@ -603,16 +603,7 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
             let plane = Plane::texture(device, old.size, &store.budget)?;
-            for (i, row) in store
-                .bytes
-                .chunks_exact(old.size[0] as usize * 4)
-                .enumerate()
-            {
-                plane
-                    .buffer
-                    .write(i as u64 * u64::from(plane.stride), row)
-                    .map_err(|_| INVALID_OPERATION)?;
-            }
+            copy::seed(device, old, &plane)?;
             Ok(plane)
         }
     }

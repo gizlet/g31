@@ -276,7 +276,11 @@ fn patch(
         return Ok(());
     }
     let channels = old.channels();
-    if let Source::Rendered(existing) = &old.source {
+    if matches!(old.source, Source::Rendered(_)) {
+        // Pin the generation but release its name lock before capturing
+        // an unpack buffer or waiting on a GPU-produced region.
+        let previous = old.clone();
+        drop(tex);
         let mut data = Pixels::new(&budget, size)?;
         input.access(c, rows.span, |source| {
             if source.is_null() {
@@ -287,46 +291,45 @@ fn patch(
             unsafe { rows.copy(source, size, &mut data.bytes, [0; 2], size[0], channels) };
             Ok(())
         })?;
-        // A draw on the default surface may sample this level even
-        // after unbinding the FBO that produced it. Preserve that BO.
-        let forked = Arc::strong_count(old) > 1;
         let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-        let p = if forked {
-            let replacement = Plane::texture(device, full, &budget)?;
-            if size != full {
-                let src = existing.local(device)?;
-                let target = g31_linux::ColorAttachment {
-                    buffer: &replacement.buffer,
-                    size: full,
-                    stride: replacement.stride,
-                    bgra: false,
-                };
-                let prior = g31_linux::ColorAttachment {
-                    buffer: &src.buffer,
-                    size: full,
-                    stride: src.stride,
-                    bgra: src.bgra(),
-                };
-                device
-                    .snapshot_color(prior, src.offset, target)
-                    .and_then(|f| f.wait(std::time::Duration::from_secs(5)))
-                    .map_err(|_| INVALID_OPERATION)?;
-            }
-            replacement
-        } else {
-            existing.local(device)?
-        };
-        for (i, bytes) in data.bytes.chunks_exact(size[0] as usize * 4).enumerate() {
-            let offset = u64::from(p.offset)
-                + (i as u64 + u64::from(at[1])) * u64::from(p.stride)
-                + u64::from(at[0]) * 4;
+        let update = |p: &Plane| {
+            let offset =
+                u64::from(p.offset) + u64::from(at[1]) * u64::from(p.stride) + u64::from(at[0]) * 4;
             p.buffer
-                .write(offset, bytes)
-                .map_err(|_| INVALID_OPERATION)?;
+                .write_rows(offset, p.stride, size[0] * 4, &data.bytes)
+                .map_err(|_| INVALID_OPERATION)
+        };
+        let mut tex = lock(&slot);
+        let current = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
+        if !Arc::ptr_eq(current, &previous) {
+            return Err(INVALID_OPERATION);
         }
-        if forked {
-            *old = Arc::new(Level::new(full, old.internal, Source::Rendered(p)));
+        // The slot and our local pin are the only two references. No draw
+        // can capture a new one under the slot lock during this one write.
+        if Arc::strong_count(&previous) == 2 {
+            let Source::Rendered(existing) = &previous.source else {
+                unreachable!()
+            };
+            update(existing)?;
+            tex.chain = None;
+            return Ok(());
         }
+        drop(tex);
+        let replacement = Plane::texture(device, full, &budget)?;
+        if size != full {
+            copy::seed(device, &previous, &replacement)?;
+        }
+        update(&replacement)?;
+        let mut tex = lock(&slot);
+        let dest = tex.at_mut(level)?;
+        if dest.as_ref().is_none_or(|v| !Arc::ptr_eq(v, &previous)) {
+            return Err(INVALID_OPERATION);
+        }
+        *dest = Some(Arc::new(Level::new(
+            full,
+            previous.internal,
+            Source::Rendered(replacement),
+        )));
         tex.chain = None;
         return Ok(());
     }

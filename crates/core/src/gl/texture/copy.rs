@@ -271,20 +271,17 @@ impl Plan {
     }
 }
 
-fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
+pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
     match &old.source {
-        Source::Owned(pixels) => {
-            for (i, row) in pixels
-                .bytes
-                .chunks_exact(old.size[0] as usize * 4)
-                .enumerate()
-            {
-                dst.buffer
-                    .write(i as u64 * u64::from(dst.stride), row)
-                    .map_err(|_| INVALID_OPERATION)?;
-            }
-            Ok(())
-        }
+        Source::Owned(pixels) => dst
+            .buffer
+            .write_rows(
+                u64::from(dst.offset),
+                dst.stride,
+                old.size[0] * 4,
+                &pixels.bytes,
+            )
+            .map_err(|_| INVALID_OPERATION),
         Source::Rendered(existing) => {
             let src = existing.local(device)?;
             fn attachment(p: &Plane) -> g31_linux::ColorAttachment<'_> {

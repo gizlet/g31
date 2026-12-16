@@ -1,6 +1,7 @@
 //! Native GEM and PRIME buffer ownership. A handle names one object in one
 //! open DRM file. PRIME can return an existing handle without adding a ref.
 mod image;
+mod rows;
 use super::{Device, Render, drm, invalid, next_id, unsupported};
 pub use image::{ImageRead, ImageWrite};
 use std::{
