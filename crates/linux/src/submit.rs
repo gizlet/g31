@@ -31,6 +31,36 @@ fn requirements(stage: Stage, clock: bool) -> u32 {
     u32::from(stage == Stage::Fragment) | (u32::from(clock) << 1)
 }
 
+// The checked graph and input handles must stay live through SUBMIT.
+fn request(
+    chain: &CheckedChain<'_>,
+    stage: Stage,
+    in_syncs: &[u32],
+    out_sync: u32,
+) -> io::Result<drm::Submit> {
+    Ok(drm::Submit {
+        jc: chain.jc(),
+        in_syncs: if in_syncs.is_empty() {
+            0
+        } else {
+            in_syncs.as_ptr() as u64
+        },
+        in_sync_count: in_syncs
+            .len()
+            .try_into()
+            .map_err(|_| invalid("too many input fences"))?,
+        out_sync,
+        bo_handles: chain.handles().as_ptr() as u64,
+        bo_handle_count: chain
+            .handles()
+            .len()
+            .try_into()
+            .map_err(|_| invalid("too many BOs"))?,
+        requirements: requirements(stage, chain.cycle_count()),
+        ..Default::default()
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Active,
@@ -951,27 +981,7 @@ impl Device {
         };
         let (mut pending, spare) = reservation.pending(deps, buffers);
         let fence = pending.fence.clone();
-        let mut req = drm::Submit {
-            jc: chain.jc(),
-            in_syncs: if in_syncs.is_empty() {
-                0
-            } else {
-                in_syncs.as_ptr() as u64
-            },
-            in_sync_count: in_syncs
-                .len()
-                .try_into()
-                .map_err(|_| invalid("too many input fences"))?,
-            out_sync: fence.0.handle,
-            bo_handles: chain.handles().as_ptr() as u64,
-            bo_handle_count: chain
-                .handles()
-                .len()
-                .try_into()
-                .map_err(|_| invalid("too many BOs"))?,
-            requirements: requirements(stage, chain.cycle_count()),
-            ..Default::default()
-        };
+        let mut req = request(chain, stage, &in_syncs, fence.0.handle)?;
         // Hold map locks in handle order so a CPU transfer cannot start
         // between its WAIT_BO check and the job entering the reservation.
         let locks = pending

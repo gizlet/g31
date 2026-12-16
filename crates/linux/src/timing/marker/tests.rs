@@ -141,7 +141,7 @@ fn masked_ticks_allow_zero_ones_quantization_wrap_and_ignore_unimplemented_bits(
     ] {
         assert_eq!(
             ticks(a, b, gpu, &done, &stamp(a, value)).unwrap(),
-            value & ((1 << 36) - 1)
+            value & DOMAIN_MASK
         );
         assert!(ticks(a, b, gpu, &done, &initial(a)).is_err());
     }
@@ -236,4 +236,101 @@ fn reads_need_positive_retirement_both_mappings_and_an_intact_clock_domain() {
             .read_with(|_, _| unreachable!(), || unreachable!())
             .is_err()
     );
+}
+
+#[test]
+fn absent_clocks_never_read_a_counter_or_submit_a_marker() {
+    let d = faults::fixture();
+    let unsupported = io::ErrorKind::Unsupported;
+    assert_eq!(
+        d.system_with(|| unreachable!(), || unreachable!())
+            .unwrap_err()
+            .kind(),
+        unsupported
+    );
+    assert_eq!(d.write_timestamp(&[]).unwrap_err().kind(), unsupported);
+    assert_eq!(d.timestamp_guard().unwrap_err().kind(), unsupported);
+    assert_eq!(
+        d.probe_clock(std::time::Duration::ZERO).unwrap_err().kind(),
+        unsupported
+    );
+}
+
+#[test]
+fn synchronous_server_counter_is_independent_of_gpu_fences_and_checks_the_rate() {
+    let mut d = faults::fixture();
+    let hz = 24_000_000;
+    Arc::get_mut(&mut d.0).unwrap().timestamp = Some(TimestampInfo {
+        frequency_hz: hz,
+        valid_bits: 36,
+        reserved: 0,
+    });
+    let active = faults::test_fence(&d, Status::Active);
+    let raw = (0xab << 56) | (1 << 36) | 123;
+    assert_eq!(
+        d.system_with(|| Ok(raw), || Ok(hz)).unwrap(),
+        (1 << 36) | 123
+    );
+    assert_eq!(active.status(), Status::Active);
+    for rate in [0, hz - 1, hz + 1] {
+        assert!(d.system_with(|| Ok(raw), || Ok(rate)).is_err());
+    }
+    assert!(
+        d.system_with(|| Err(io::ErrorKind::WouldBlock.into()), || unreachable!())
+            .is_err()
+    );
+    assert!(
+        d.system_with(|| Ok(raw), || Err(io::ErrorKind::Unsupported.into()))
+            .is_err()
+    );
+    assert!(
+        d.system_with(
+            || Ok(raw),
+            || {
+                d.0.lost.store(true, Ordering::Release);
+                Ok(hz)
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        d.system_with(|| unreachable!(), || unreachable!())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENODEV)
+    );
+}
+
+#[test]
+fn readback_keeps_system_ticks_across_the_vulkan_wrap_and_replays_the_slot() {
+    let d = faults::fixture();
+    let mut marker = token(&d, Status::Success);
+    for (before, raw, after) in [
+        ((1 << 36) - 1, 1 << 36, (1 << 36) + 1),
+        ((1 << 36) - 1, (1 << 36) + 7, (1 << 36) + 7),
+        (DOMAIN_MASK - 3, u64::MAX, 1),
+        (DOMAIN_MASK - 3, 0, 1),
+        (20, 20, 20),
+        (17, (0xff << 56) | 22, 24),
+    ] {
+        marker.start = before;
+        let read = |value| {
+            marker.read_with(
+                |bo, data| {
+                    *data = if bo.handle() == marker.job.handle() {
+                        descriptor(marker.slot.gpu_va() + OFFSET as u64, true)
+                    } else {
+                        stamp(before, value)
+                    };
+                    Ok(())
+                },
+                || Ok(after),
+            )
+        };
+        let value = read(raw).unwrap();
+        assert_eq!(value, raw & DOMAIN_MASK);
+        assert_eq!(vulkan_ticks(value), raw & ((1 << 36) - 1));
+        assert!(read(before ^ HALF_DOMAIN).is_err());
+        assert!(read(after + 1).is_err());
+    }
 }

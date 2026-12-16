@@ -16,16 +16,18 @@ mod tests;
 // GET_PARAM 41 reads this clock and 42 returns arch_timer_get_cntfrq().
 // Arm DDI 0487G.a D11.1.2 guarantees at least 56 system-counter bits
 // (Linux drivers/clocksource/arm_arch_timer.c, arch_counter_get_width).
-// Expose only the Vulkan minimum. Ignore any implementation-specific
-// upper bits, even in the independent before/after domain check.
+// Keep the narrower Vulkan ticks separate from the system-counter domain.
 const VALID_BITS: u32 = 36;
-const DOMAIN_MASK: u64 = (1 << 56) - 1;
-const HALF_DOMAIN: u64 = 1 << 55;
+/// Minimum implemented width of the G31 system counter. This is a tick
+/// width, independent of the Vulkan queue width or GL nanosecond width.
+pub const SYSTEM_TIMESTAMP_BITS: u32 = 56;
+pub(super) const DOMAIN_MASK: u64 = (1 << SYSTEM_TIMESTAMP_BITS) - 1;
+pub(super) const HALF_DOMAIN: u64 = 1 << (SYSTEM_TIMESTAMP_BITS - 1);
 const OFFSET: usize = 24;
 const SIZE: usize = 64;
 type Bytes = [u8; SIZE];
 
-fn elapsed(start: u64, end: u64) -> u64 {
+pub(super) fn elapsed(start: u64, end: u64) -> u64 {
     end.wrapping_sub(start) & DOMAIN_MASK
 }
 
@@ -104,7 +106,7 @@ fn ticks(start: u64, end: u64, gpu: u64, job: &Bytes, bytes: &Bytes) -> io::Resu
     if span >= HALF_DOMAIN || elapsed(start, raw) > span {
         return Err(invalid("timestamp outside the observed GPU clock domain"));
     }
-    Ok(raw & ((1u64 << VALID_BITS) - 1))
+    Ok(raw & DOMAIN_MASK)
 }
 
 /// The client may drop the token and its fence in either order. The submit
@@ -123,6 +125,33 @@ impl Device {
         self.0.timestamp
     }
 
+    /// Synchronous server-side observation, independent of pending queue
+    /// work. Use a submitted marker for framebuffer-complete semantics.
+    pub fn system_timestamp(&self) -> io::Result<u64> {
+        self.system_with(|| self.timestamp(), || crate::param(&self.0.fd, 42))
+    }
+
+    fn system_with(
+        &self,
+        now: impl FnOnce() -> io::Result<u64>,
+        frequency: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let expected = self
+            .timestamp_info()
+            .ok_or(unsupported("system timestamp unavailable"))?;
+        let sample = now()?;
+        if frequency()? != expected.frequency_hz {
+            return Err(invalid("system timestamp frequency changed"));
+        }
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        Ok(sample & DOMAIN_MASK)
+    }
+
     pub fn write_timestamp(&self, inputs: &[&Fence]) -> io::Result<Timestamp> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
@@ -136,7 +165,7 @@ impl Device {
                 .map_err(io::Error::other)?;
         let (space, chain) = graph(job.mapping(), slot.mapping(), &encoded)?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
-        let start = self.timestamp()?;
+        let start = self.system_timestamp()?;
         slot.write(0, &initial(start))?;
         job.write(0, &encoded)?;
         let fence = self.submit(&checked, &[&job, &slot], inputs, Stage::VertexTiler)?;
@@ -158,7 +187,16 @@ impl Timestamp {
     /// Nonblocking. Buffer::read also checks implicit BO readiness and
     /// performs CPU access synchronization around both mappings.
     pub fn read(&self) -> io::Result<u64> {
-        self.read_with(|bo, bytes| bo.read(0, bytes), || self.device.timestamp())
+        self.read_system().map(vulkan_ticks)
+    }
+
+    /// Read the completed GPU sample before narrowing to the Vulkan
+    /// queue's exposed width. The system clock only bounds the sample.
+    pub fn read_system(&self) -> io::Result<u64> {
+        self.read_with(
+            |bo, bytes| bo.read(0, bytes),
+            || self.device.system_timestamp(),
+        )
     }
 
     fn read_with(
@@ -185,4 +223,8 @@ impl Timestamp {
             &bytes,
         )
     }
+}
+
+fn vulkan_ticks(raw: u64) -> u64 {
+    raw & ((1u64 << VALID_BITS) - 1)
 }

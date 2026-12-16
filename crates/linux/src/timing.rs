@@ -9,8 +9,8 @@ use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{io, time::Duration};
 
 mod marker;
-pub use marker::Timestamp;
 pub(crate) use marker::clock;
+pub use marker::{SYSTEM_TIMESTAMP_BITS, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockReport {
@@ -24,11 +24,12 @@ pub struct ClockReport {
     pub submissions: [u64; 4],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Host {
     before: u64,
     boot: u64,
     after: u64,
+    raw: u64,
 }
 
 impl Host {
@@ -48,6 +49,7 @@ impl Host {
             before: ns(libc::CLOCK_MONOTONIC)?,
             boot: ns(libc::CLOCK_BOOTTIME)?,
             after: ns(libc::CLOCK_MONOTONIC)?,
+            raw: ns(libc::CLOCK_MONOTONIC_RAW)?,
         })
     }
 
@@ -70,9 +72,60 @@ impl Host {
         if frequency == 0 || self.after > end.before || a > b || c > d || a > d || c > b {
             return Err(invalid("suspend or clock discontinuity"));
         }
-        (end.after - self.before)
+        // The raw clock is not slewed by wall-clock adjustments. It only
+        // bounds the sample interval and is never a query result.
+        end.raw
+            .checked_sub(self.raw)
+            .ok_or(invalid("backwards raw clock"))?
             .checked_add(1_000_000_000u64.div_ceil(frequency))
             .ok_or_else(|| invalid("clock bound overflow"))
+    }
+}
+
+/// Bounds a pair of hardware marker samples without publishing a host
+/// duration. Capture before submitting the first marker.
+#[derive(Clone, Copy, Debug)]
+pub struct TimestampGuard {
+    start: Host,
+    frequency_hz: u64,
+}
+
+impl Device {
+    pub fn timestamp_guard(&self) -> io::Result<TimestampGuard> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let clock = self
+            .timestamp_info()
+            .ok_or(unsupported("system timestamp unavailable"))?;
+        Ok(TimestampGuard {
+            start: Host::capture()?,
+            frequency_hz: clock.frequency_hz,
+        })
+    }
+}
+
+impl TimestampGuard {
+    /// Supply the modular difference of two successful read_system()
+    /// samples on this device, after the second GPU write is visible.
+    pub fn validate(&self, ticks: u64) -> io::Result<()> {
+        self.validate_at(ticks, Host::capture()?)
+    }
+
+    fn validate_at(&self, ticks: u64, end: Host) -> io::Result<()> {
+        if ticks >= marker::HALF_DOMAIN {
+            return Err(invalid("ambiguous system timestamp interval"));
+        }
+        let upper = self.start.elapsed_bound(end, self.frequency_hz)?;
+        ticks_to_ns(
+            0,
+            ticks,
+            SYSTEM_TIMESTAMP_BITS as u8,
+            self.frequency_hz,
+            upper,
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
     }
 }
 
@@ -87,16 +140,19 @@ fn report(
     }
     let frequency_hz = frequency[0];
     let upper = host[0].elapsed_bound(host[1], frequency_hz)?;
+    let ticks = ticks.map(|v| v & marker::DOMAIN_MASK);
     let [before, e0, e1, w0, w1, after] = ticks;
     // Every GPU marker must be in the same domain as GET_PARAM, and the
-    // sequence must be ordered even if a physical 64-bit wrap intervenes.
-    let delta =
-        |start, end| ticks_to_ns(start, end, 64, frequency_hz, upper).map_err(io::Error::other);
-    let span = after.wrapping_sub(before);
-    if span == 0
+    // sequence must be ordered even across the confirmed 56-bit wrap.
+    let delta = |start, end| {
+        ticks_to_ns(start, end, SYSTEM_TIMESTAMP_BITS as u8, frequency_hz, upper)
+            .map_err(io::Error::other)
+    };
+    let span = marker::elapsed(before, after);
+    if !(1..marker::HALF_DOMAIN).contains(&span)
         || ticks
             .windows(2)
-            .any(|w| w[0].wrapping_sub(before) > w[1].wrapping_sub(before))
+            .any(|w| marker::elapsed(before, w[0]) > marker::elapsed(before, w[1]))
     {
         return Err(invalid("unattributable GPU clock sequence"));
     }
@@ -149,10 +205,24 @@ fn empty_chain(
     Ok((space, chain))
 }
 
-fn marker(bo: &Buffer, offset: u64) -> io::Result<u64> {
-    let mut out = [0; 8];
-    bo.read(offset, &mut out)?;
-    Ok(u64::from_le_bytes(out))
+fn sentinel(before: u64) -> [u8; 24] {
+    let word = (before ^ marker::HALF_DOMAIN).to_le_bytes();
+    std::array::from_fn(|i| word[i % 8])
+}
+
+fn marker<const N: usize>(bo: &Buffer, before: u64) -> io::Result<[u64; N]> {
+    let mut out = [0; 24];
+    bo.read(0, &mut out)?;
+    decode_markers(&out, before)
+}
+
+fn decode_markers<const N: usize>(out: &[u8; 24], before: u64) -> io::Result<[u64; N]> {
+    if !matches!(N, 1 | 2) || out[8 * N..] != sentinel(before)[8 * N..] {
+        return Err(invalid("timestamp slot guard overwritten"));
+    }
+    Ok(std::array::from_fn(|i| {
+        u64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap())
+    }))
 }
 
 impl Device {
@@ -173,23 +243,20 @@ impl Device {
     /// Validate an empty marker pair and a cross-slot clear against the
     /// kernel clock. The same API must be re-probed after suspend or reset.
     pub fn probe_clock(&self, timeout: Duration) -> io::Result<ClockReport> {
-        if self.info().timestamp_frequency.is_none() {
-            return Err(unsupported("GPU timestamp unavailable"));
-        }
+        let clock = self
+            .timestamp_info()
+            .ok_or(unsupported("GPU timestamp unavailable"))?;
         const ROW: u32 = 1024;
         const COLOR: [u8; 4] = [101, 11, 42, 255];
         let alloc = |size| self.allocate(size, MemoryKind::Data);
-        let pair = alloc(16)?;
-        let begin = alloc(16)?;
-        let end = alloc(16)?;
+        let pair = alloc(24)?;
+        let begin = alloc(24)?;
+        let end = alloc(24)?;
         let pixels = alloc(ROW * 256)?;
         let pair_job = alloc(128)?;
         let clear_job = alloc(CLEAR_BYTES as u32)?;
         let first_job = alloc(64)?;
         let last_job = alloc(64)?;
-        for slot in [&pair, &begin, &end] {
-            slot.write(0, &[0xff; 16])?;
-        }
         let fragment =
             encode_clear_rgba8(clear_job.gpu_va(), pixels.gpu_va(), 256, 256, ROW, COLOR)
                 .map_err(io::Error::other)?;
@@ -200,8 +267,16 @@ impl Device {
         let first = stamp(&begin)?;
         let last = stamp(&end)?;
         let hz0 = param(&self.0.fd, 42)?;
+        if hz0 != clock.frequency_hz {
+            return Err(invalid("timestamp frequency changed"));
+        }
         let t0 = Host::capture()?;
         let before = self.timestamp()?;
+        // All ones can be a valid tick immediately before wrap. Pick a
+        // sentinel outside this probe's admissible half-domain instead.
+        for slot in [&pair, &begin, &end] {
+            slot.write(0, &sentinel(before))?;
+        }
         let empty = self.empty_markers(&pair_job, &pair)?;
         let start = self.issue(&first_job, &begin, &first, Stage::VertexTiler, &[&empty])?;
         let clear = self.issue(&clear_job, &pixels, &fragment, Stage::Fragment, &[&start])?;
@@ -230,14 +305,10 @@ impl Device {
         if image.as_chunks::<4>().0.iter().any(|p| *p != COLOR) {
             return Err(io::Error::other("timestamp fixture clear mismatch"));
         }
-        let ticks = [
-            before,
-            marker(&pair, 0)?,
-            marker(&pair, 8)?,
-            marker(&begin, 0)?,
-            marker(&end, 0)?,
-            after,
-        ];
+        let [a, b] = marker(&pair, before)?;
+        let [w0] = marker(&begin, before)?;
+        let [w1] = marker(&end, before)?;
+        let ticks = [before, a, b, w0, w1, after];
         report(
             [t0, t1],
             [hz0, hz1],
@@ -250,17 +321,20 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod domain;
     #[test]
     fn consume_only_ordered_gpu_ticks_in_an_unbroken_clock_domain() {
         let a = Host {
             before: 100,
             boot: 500,
             after: 110,
+            raw: 300,
         };
         let b = Host {
             before: 1100,
             boot: 1500,
             after: 1110,
+            raw: 1300,
         };
         let freq = [24_000_000; 2];
         let ids = [1, 2, 3, 4];

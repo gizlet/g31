@@ -36,7 +36,7 @@ pub use gather::VertexGather;
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status};
-pub use timing::{ClockReport, Timestamp};
+pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{BatchDraw, IndirectBatch};
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{

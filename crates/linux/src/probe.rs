@@ -11,7 +11,7 @@ use std::{io, time::Duration};
 pub(super) fn fresh(header: JobHeader) -> bool {
     header.exception_status == 0 && header.first_incomplete_task == 0 && header.fault_pointer == 0
 }
-fn address_graph(
+pub(super) fn address_graph(
     job: Mapping,
     dst: Mapping,
     encoded: &[u8],
