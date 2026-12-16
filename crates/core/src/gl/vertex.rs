@@ -12,6 +12,7 @@ mod capture;
 mod clears;
 mod feedback;
 mod geometry;
+mod gpu_draw;
 mod multi;
 mod polygon;
 pub(super) mod query;
@@ -194,6 +195,10 @@ pub(super) struct Inputs {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
+    // A GPU argument stream can only own a complete, isolated color pass.
+    gpu_draw: Option<Box<gpu_draw::Packet>>,
+    #[cfg(test)]
+    inspect_indirect: bool,
     barriers: Vec<usize>,
 }
 struct Packet {
@@ -252,6 +257,7 @@ impl Inputs {
             0x88ec => Ok(&mut self.pixel_unpack),
             storage::SHADER if client == Client::Es => Ok(&mut self.storage.generic),
             storage::INDIRECT if client == Client::Es => Ok(&mut self.storage.indirect),
+            storage::DRAW if client == Client::Es => Ok(&mut self.storage.draw),
             _ => Err(INVALID_ENUM),
         }
     }
@@ -506,7 +512,7 @@ extern "C" fn disabled(index: u32) {
     vao::enable(index, false)
 }
 fn admit(c: &Binding, n: usize) -> Result<()> {
-    if c.inputs.submission_failed {
+    if c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
     c.frames.require_draw()?;
@@ -701,6 +707,9 @@ impl Draw {
             instances,
             base,
         } = self;
+        if pending_indirect(c) {
+            return Err(INVALID_OPERATION);
+        }
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
@@ -1027,6 +1036,9 @@ extern "C" fn blend_barrier() {
         if lost(c) {
             return Err(0x507);
         }
+        if pending_indirect(c) {
+            return Err(INVALID_OPERATION);
+        }
         if has_work(c) {
             c.inputs.push_barrier()?
         }
@@ -1036,7 +1048,7 @@ extern "C" fn blend_barrier() {
 
 pub(super) extern "C" fn begin(color: u32) {
     current(|c| {
-        if c.inputs.submission_failed {
+        if c.inputs.submission_failed || pending_indirect(c) {
             return Err(INVALID_OPERATION);
         }
         c.inputs.discard_packets();
@@ -1069,7 +1081,7 @@ pub(super) fn clear_bound(
     color: u32,
     state: super::raster::State,
 ) -> Result<()> {
-    if c.legacy.in_begin() || c.inputs.submission_failed {
+    if c.legacy.in_begin() || c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
     if mask & !0x4500 != 0 {
@@ -1116,6 +1128,7 @@ impl Inputs {
         // A failed prefix must keep blocking that shortcut until teardown.
         self.submission_failed
             || self.load_dirty
+            || self.gpu_draw.is_some()
             || !self.pending.is_empty()
             || !self.clears.is_empty()
     }
@@ -1131,6 +1144,9 @@ impl Inputs {
 /// Inactive images can be sampled or busy in another context. Do not
 /// convert or acquire them just because they are attached to the FBO.
 pub(super) fn written_slots(c: &Binding) -> u8 {
+    if pending_indirect(c) {
+        return 1;
+    }
     if c.inputs.clear.is_some() {
         return c.frames.all_slots();
     }
@@ -1143,6 +1159,9 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
         .pending
         .iter()
         .fold(clears, |bits, p| bits | p.raster.written())
+}
+pub(super) fn pending_indirect(c: &Binding) -> bool {
+    c.inputs.gpu_draw.is_some()
 }
 pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
@@ -1230,6 +1249,7 @@ pub(super) unsafe extern "C" fn flush_depth(
 }
 enum Flush {
     Rejected(i32),
+    Indirect(Box<gpu_draw::Submission>),
     Active {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
@@ -1243,6 +1263,14 @@ impl Flush {
     fn wait(self, depth: Option<&super::framebuffer::Plane>, lost: impl FnOnce()) -> i32 {
         match self {
             Self::Rejected(code) => code,
+            Self::Indirect(draw) => {
+                if draw.execute().is_err() {
+                    lost();
+                    -1
+                } else {
+                    0
+                }
+            }
             Self::Active {
                 fence,
                 write,
@@ -1355,6 +1383,11 @@ fn submit_bound<'a>(
         .rposition(Option::is_some)
         .ok_or(INVALID_OPERATION)?
         + 1;
+    if pending_indirect(c) {
+        // The Linux group, including its Keep snapshots, owns the write
+        // lease. Acquiring a second one below would conflict with itself.
+        return gpu_draw::take(c, device, colors, flip_y);
+    }
     // The indexed pass keeps an implicit destination alpha of one for X
     // formats even when no other draw buffer is selected.
     let multi = count > 1
@@ -1616,6 +1649,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glEnableVertexAttribArray" => enabled as _,
         b"glDisableVertexAttribArray" => disabled as _,
         b"glDrawArrays" => arrays as _,
+        b"glDrawArraysIndirect" => gpu_draw::arrays as _,
+        b"glDrawElementsIndirect" => gpu_draw::elements as _,
         b"glDrawElements" => elements as _,
         b"glDrawElementsBaseVertex" => base_elements as _,
         b"glDrawRangeElements" => range_elements as _,

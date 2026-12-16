@@ -136,7 +136,7 @@ impl ComputeProgram {
 }
 
 fn check(c: &Binding) -> Result<()> {
-    if c.client != Client::Es || c.legacy.in_begin() {
+    if c.client != Client::Es || c.legacy.in_begin() || vertex::pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
     Ok(())

@@ -1,0 +1,269 @@
+//! A GLES indirect call forms an isolated pass. The EGL vendor first
+//! submits the preceding pass. Only binding ranges and immutable input BO
+//! leases cross this boundary. No command, index or vertex is expanded here.
+use super::*;
+use crate::gl::{
+    framebuffer::{Colors, Plane},
+    raster,
+};
+use g31_compiler::graphics::Program;
+use g31_linux::{ColorAttachment, Device, IndirectBatch, RasterState};
+use std::{io, time::Duration};
+
+const TRIANGLE_BUDGET: usize =
+    (g31_abi::INDIRECT_VERTICES / 3 * g31_abi::INDIRECT_INSTANCES) as usize;
+
+pub(super) extern "C" fn arrays(mode: u32, indirect: *const c_void) {
+    command(|c| record(c, mode, None, indirect.addr()))
+}
+pub(super) extern "C" fn elements(mode: u32, ty: u32, indirect: *const c_void) {
+    command(|c| record(c, mode, Some(ty), indirect.addr()))
+}
+
+struct Fixed {
+    program: Arc<Program>,
+    raster: raster::State,
+    samples: u32,
+}
+impl Fixed {
+    fn resolve(&self, size: [u32; 2], flip_y: bool, depth_stencil: bool) -> Result<RasterState> {
+        let mut state = self.raster.resolve(size[1], flip_y, depth_stencil)?;
+        self.raster.samples.apply(&mut state, self.samples);
+        g31_linux::validate_gles_indirect(&self.program, size, self.samples == 4, state)
+            .map_err(|_| INVALID_OPERATION)?;
+        Ok(state)
+    }
+}
+
+enum Sources {
+    Gpu(storage::DrawInputs),
+    // Inspect identities and offsets at the capture boundary in tests.
+    // No fake Buffer or host rendering path is exposed to the submitter.
+    #[cfg(test)]
+    Inspection(storage::DrawInputs<usize>),
+}
+pub(super) struct Packet {
+    fixed: Fixed,
+    sources: Sources,
+}
+
+#[cfg(test)]
+impl Packet {
+    pub(super) fn inspect(&self) -> &storage::DrawInputs<usize> {
+        let Sources::Inspection(inputs) = &self.sources else {
+            panic!("test expected an inspection packet")
+        };
+        inputs
+    }
+    pub(super) fn state(&self, size: [u32; 2], flip_y: bool) -> (usize, u32, RasterState) {
+        (
+            Arc::as_ptr(&self.fixed.program).addr(),
+            self.fixed.samples,
+            self.fixed.resolve(size, flip_y, false).unwrap(),
+        )
+    }
+}
+
+fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<()> {
+    if c.client != Client::Es {
+        return Err(INVALID_OPERATION);
+    }
+    match mode {
+        TRIANGLES => (),
+        0..=3 | 5 | 6 | PATCHES => return Err(INVALID_OPERATION),
+        _ => return Err(INVALID_ENUM),
+    }
+    let width = ty.map(index_width).transpose()?.unwrap_or(0) as u32;
+    if !offset.is_multiple_of(4) {
+        return Err(INVALID_VALUE);
+    }
+    // Arbitrary work and depth/stencil clears cannot be combined with
+    // this pass. A prior full color clear can still be consumed once.
+    if !c.inputs.pending.is_empty()
+        || !c.inputs.barriers.is_empty()
+        || !c.inputs.clears.is_empty()
+        || c.inputs.reset_zs
+    {
+        return Err(INVALID_OPERATION);
+    }
+    admit(c, TRIANGLE_BUDGET)?;
+    if c.inputs.feedback_running()
+        || c.inputs.queries.needs_generated()
+        || c.inputs.discard()
+        || c.geometry().is_some()
+        || c.frames.draw_slots() != 1
+        || c.clip_mask != 0
+    {
+        return Err(INVALID_OPERATION);
+    }
+    c.validate_blend()?;
+    let draw = c.record()?;
+    if draw.locations[0] != 0
+        || !draw.values.is_empty()
+        || draw.texture.is_some()
+        || draw.program.vertex_only()
+        || draw.program.dual_source()
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let fixed = Fixed {
+        program: draw.program,
+        raster: c
+            .raster
+            .for_primitive(c.client, TRIANGLES, false)?
+            .routed(1),
+        samples: c.frames.samples()?,
+    };
+    // Orientation and height are attributes of the actual target, which
+    // the vendor passes at flush. Reject unsupported state before any BO
+    // copies. Validate the resolved storage-space rectangle again there.
+    let (z, s) = c.frames.aspects();
+    fixed.resolve([1, 1], false, z || s)?;
+    #[cfg(test)]
+    if c.inputs.inspect_indirect {
+        let sources = Sources::Inspection(storage::inspect_draw(c, offset, width)?);
+        c.inputs.gpu_draw = Some(Box::new(Packet { fixed, sources }));
+        return Ok(());
+    }
+    let sources = Sources::Gpu(storage::draw_inputs(c, offset, width)?);
+    c.inputs.gpu_draw = Some(Box::new(Packet { fixed, sources }));
+    Ok(())
+}
+
+pub(super) struct Submission {
+    // The Linux token pins memory through the final fence. Keep the GL
+    // budget charges as well, even after the producer history is orphaned.
+    _packet: Box<Packet>,
+    group: g31_linux::PreparedIndirectGroup,
+}
+
+impl Submission {
+    pub(super) fn execute(self) -> io::Result<()> {
+        self.group.launch(Duration::from_secs(5))
+    }
+}
+
+// Validate everything the caller can retry before removing the pending
+// packet. Linux alone owns the exclusive destination lease across slices.
+pub(super) fn take(
+    c: &mut Binding,
+    device: &Device,
+    colors: &Colors,
+    flip_y: bool,
+) -> Result<Flush> {
+    let pending = c.inputs.gpu_draw.as_ref().ok_or(INVALID_OPERATION)?;
+    let target = colors[0].as_ref().ok_or(INVALID_OPERATION)?;
+    let (z, s) = c.frames.aspects();
+    if c.inputs.submission_failed
+        || pending.fixed.samples != target.samples
+        || colors[1..].iter().any(Option::is_some)
+        || !c.inputs.pending.is_empty()
+        || !c.inputs.clears.is_empty()
+        || !c.inputs.barriers.is_empty()
+        || c.inputs.reset_zs
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let state = pending.fixed.resolve(target.size, flip_y, z || s)?;
+
+    match reserve(
+        c,
+        |packet, clear| packet.prepare(device, target, state, clear),
+        || device.is_lost(),
+    ) {
+        Ok((packet, group)) => Ok(Flush::Indirect(Box::new(Submission {
+            _packet: packet,
+            group,
+        }))),
+        Err(code) => Ok(Flush::Rejected(code)),
+    }
+}
+
+// Reserving never submits. A busy target or a failed allocation leaves
+// every captured input in place. After this point even a late WouldBlock
+// is terminal: replaying an already issued prefix could duplicate writes.
+pub(super) fn reserve<T>(
+    c: &mut Binding,
+    prepare: impl FnOnce(&Packet, Option<[u8; 4]>) -> io::Result<T>,
+    lost: impl FnOnce() -> bool,
+) -> std::result::Result<(Box<Packet>, T), i32> {
+    let packet = c.inputs.gpu_draw.as_ref().ok_or(g31_abi::INVALID_LAYOUT)?;
+    let clear = c.inputs.clear.map(u32::to_le_bytes);
+    let group = match prepare(packet, clear) {
+        Ok(group) => group,
+        Err(_) if lost() => {
+            c.inputs.gpu_draw.take();
+            c.inputs.submitted(false);
+            return Err(-1);
+        }
+        Err(e) => {
+            return Err(match e.kind() {
+                io::ErrorKind::WouldBlock => g31_abi::BUSY,
+                io::ErrorKind::OutOfMemory => g31_abi::NO_MEMORY,
+                _ => g31_abi::INVALID_LAYOUT,
+            });
+        }
+    };
+    let packet = c.inputs.gpu_draw.take().ok_or(g31_abi::INVALID_LAYOUT)?;
+    c.inputs.submitted(true);
+    Ok((packet, group))
+}
+
+impl Packet {
+    fn prepare(
+        &self,
+        device: &Device,
+        dst: &Plane,
+        state: RasterState,
+        clear: Option<[u8; 4]>,
+    ) -> io::Result<g31_linux::PreparedIndirectGroup> {
+        #[cfg(not(test))]
+        let Sources::Gpu(inputs) = &self.sources;
+        #[cfg(test)]
+        let inputs = match &self.sources {
+            Sources::Gpu(gpu) => gpu,
+            Sources::Inspection(_) => {
+                return Err(io::Error::other("inspection cannot submit a draw"));
+            }
+        };
+        let draw = IndirectBatch {
+            program: &self.fixed.program,
+            command: &inputs.command.buffer,
+            command_offset: inputs.command.offset,
+            vertices: &inputs.vertices.buffer,
+            vertex_offset: inputs.vertices.offset,
+            vertex_bytes: inputs.vertices.bytes,
+            stride: inputs.stride,
+            attribute: 0,
+            indices: inputs
+                .indices
+                .as_ref()
+                .map(|(i, w)| (&i.buffer, i.offset, i.bytes, *w)),
+            first_instance: false,
+            robust: false,
+            draw_index: 0,
+            first_lane: 0,
+            instance: 0,
+            count: g31_abi::INDIRECT_VERTICES,
+            max_vertices: g31_abi::INDIRECT_VERTICES,
+            max_instances: g31_abi::INDIRECT_INSTANCES,
+            count_buffer: None,
+        };
+        let target = ColorAttachment {
+            buffer: &dst.buffer,
+            size: dst.size,
+            stride: dst.stride,
+            bgra: dst.bgra(),
+        };
+        device.prepare_indirect_group_at(
+            target,
+            dst.offset,
+            clear,
+            draw,
+            self.fixed.program.clone(),
+            dst.samples == 4,
+            &[],
+            state,
+        )
+    }
+}

@@ -2,8 +2,12 @@
 //! interval. The shared GL store waits for it on first use. Dispatching
 //! contexts also retain the fence across deletion, orphaning and rebinding.
 use super::*;
+mod draw;
 mod geometry;
 mod indirect;
+#[cfg(test)]
+pub(super) use draw::inspect_draw;
+pub(super) use draw::{DrawInputs, draw_inputs};
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
@@ -16,6 +20,7 @@ use std::{
 
 pub(super) const SHADER: u32 = 0x90d2;
 pub(super) const INDIRECT: u32 = 0x90ee;
+pub(super) const DRAW: u32 = 0x8f3f;
 const BINDING: u32 = 0x90d3;
 const START: u32 = 0x90d4;
 const SIZE: u32 = 0x90d5;
@@ -49,6 +54,7 @@ impl Indexed {
 pub(super) struct Bindings {
     pub generic: Option<Store>,
     pub indirect: Option<Store>,
+    pub draw: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
     pending: VecDeque<Arc<Write>>,
     // A discarded raster packet and an unobserved output have no Write
@@ -60,7 +66,7 @@ pub(super) struct Bindings {
 }
 impl Bindings {
     pub fn forget(&mut self, store: &Store) {
-        for slot in [&mut self.generic, &mut self.indirect] {
+        for slot in [&mut self.generic, &mut self.indirect, &mut self.draw] {
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, store)) {
                 *slot = None;
             }
@@ -142,6 +148,7 @@ fn retire_generated<T>(
     Ok(())
 }
 
+#[derive(Debug)]
 struct Charge {
     budget: Arc<AtomicUsize>,
     bytes: usize,
@@ -302,6 +309,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
     match name {
         BINDING => Ok(number(&c.inputs.storage.generic)),
         0x90ef => Ok(number(&c.inputs.storage.indirect)),
+        0x8f43 => Ok(number(&c.inputs.storage.draw)),
         0x90d6 | 0x90da => Ok(0),
         0x90dd => Ok(MAX_BINDINGS as i32),
         0x90de => Ok(LIMIT as i32),

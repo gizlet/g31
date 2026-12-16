@@ -1,0 +1,169 @@
+//! Freeze GL inputs while their stores are locked. Every operation that
+//! depends on earlier GPU work runs after all those locks are released.
+use super::*;
+
+enum Source {
+    Producer(Arc<Write>),
+    Private {
+        buffer: Buffer,
+        span: Range<usize>,
+        writes: Vec<Arc<Write>>,
+    },
+}
+
+pub(super) fn pinned<T>(
+    span: &Range<usize>,
+    history: &VecDeque<Arc<T>>,
+    range: impl Fn(&T) -> &Range<usize>,
+) -> Result<Vec<Arc<T>>> {
+    let mut writes = Vec::new();
+    for write in history {
+        let part = range(write);
+        if span.start < part.end && part.start < span.end && !part.is_empty() {
+            writes.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+            writes.push(write.clone());
+        }
+    }
+    Ok(writes)
+}
+
+fn stage(device: &Device, w: &Window<'_>) -> Result<Frozen<Source>> {
+    let b = w.store;
+    let len = w.span.len();
+    let direct = indirect::existing(
+        &w.span,
+        b.writes.iter().map(|p| (&p.target, p.projection.is_some())),
+    );
+    let (buffer, offset, charge) = if let Some((index, offset)) = direct {
+        let write = &b.writes[index];
+        (
+            Source::Producer(write.clone()),
+            offset,
+            write._charge.clone(),
+        )
+    } else {
+        let size = len
+            .checked_next_multiple_of(device.info().page_size as usize)
+            .ok_or(OUT_OF_MEMORY)?;
+        let charge = Arc::new(Charge::reserve(&b.gpu_budget, size)?);
+        let writes = pinned(&w.span, &b.writes, |w| &w.target)?;
+        let buffer = device
+            .allocate(
+                u32::try_from(len).map_err(|_| OUT_OF_MEMORY)?,
+                MemoryKind::Data,
+            )
+            .map_err(|e| classify(device, e))?;
+        // This BO has never been submitted. Writing its shadow once needs
+        // neither a predecessor fence nor a second full-size host copy.
+        let shadow = b.data.get(w.span.clone()).ok_or(INVALID_OPERATION)?;
+        buffer.write(0, shadow).map_err(|e| classify(device, e))?;
+        (
+            Source::Private {
+                buffer,
+                span: w.span.clone(),
+                writes,
+            },
+            0,
+            charge,
+        )
+    };
+    Ok(Frozen {
+        buffer,
+        offset,
+        bytes: len as u64,
+        _charge: charge,
+    })
+}
+
+fn complete(device: &Device, source: Frozen<Source>) -> Result<Buffer> {
+    let buffer = match source.buffer {
+        Source::Producer(write) => indirect::source(device, &write)?,
+        Source::Private {
+            buffer,
+            span,
+            writes,
+        } => {
+            for write in writes {
+                indirect::overlay(device, &span, &buffer, &write)?;
+            }
+            buffer
+        }
+    };
+    if buffer.file_id() != device.id()
+        || buffer.is_heap()
+        || source
+            .offset
+            .checked_add(source.bytes)
+            .is_none_or(|end| end > buffer.size())
+    {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(buffer)
+}
+
+// Plan::freeze calls stage once per distinct window. Preserve its subview
+// offsets and budget references while replacing each source with its slot.
+// Three slots cover all command, vertex and optional index inputs.
+pub(super) fn prepare<P, T: Clone>(
+    c: &Binding,
+    offset: usize,
+    width: u32,
+    mut stage: impl FnMut(&Window<'_>) -> Result<Frozen<P>>,
+    mut complete: impl FnMut(Frozen<P>) -> Result<T>,
+) -> Result<DrawInputs<T>> {
+    let mut sources = [None, None, None];
+    let views = capture(c, offset, width, |plan| {
+        let mut slots = sources.iter_mut().enumerate();
+        plan.freeze(|w| {
+            let (index, slot) = slots.next().ok_or(INVALID_OPERATION)?;
+            let src = stage(w)?;
+            let view = Frozen {
+                buffer: index,
+                offset: src.offset,
+                bytes: src.bytes,
+                _charge: src._charge.clone(),
+            };
+            *slot = Some(src);
+            Ok(view)
+        })
+    })?;
+    // capture returned only owned data. Even a failed wait or import must
+    // release every remaining source, destination and budget reservation.
+    let mut ready = [None, None, None];
+    for (dst, source) in ready.iter_mut().zip(sources) {
+        *dst = source.map(&mut complete).transpose()?;
+    }
+    let resolve = |v: Frozen<usize>| -> Result<Frozen<T>> {
+        let buffer = ready
+            .get(v.buffer)
+            .and_then(Option::as_ref)
+            .ok_or(INVALID_OPERATION)?;
+        Ok(Frozen {
+            buffer: buffer.clone(),
+            offset: v.offset,
+            bytes: v.bytes,
+            _charge: v._charge,
+        })
+    };
+    let indices = if let Some((idx, width)) = views.indices {
+        Some((resolve(idx)?, width))
+    } else {
+        None
+    };
+    Ok(DrawInputs {
+        command: resolve(views.command)?,
+        vertices: resolve(views.vertices)?,
+        stride: views.stride,
+        indices,
+    })
+}
+
+pub(super) fn freeze(c: &Binding, offset: usize, width: u32) -> Result<DrawInputs> {
+    prepare(
+        c,
+        offset,
+        width,
+        |w| stage(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?, w),
+        |s| complete(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?, s),
+    )
+}

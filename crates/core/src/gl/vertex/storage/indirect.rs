@@ -1,6 +1,6 @@
 //! GL stores have a CPU shadow and an ordered list of GPU-written intervals.
-//! Get the command from a live GPU producer, or assemble its exact twelve
-//! bytes without reading any GPU-written words on the host.
+//! Use a live GPU producer or assemble exactly the requested interval with
+//! GPU overlays. Never copy a GPU-written argument into the CPU shadow.
 use super::*;
 use g31_linux::{BufferTransfer, RobustProgram};
 use std::os::fd::AsFd;
@@ -48,7 +48,7 @@ pub(super) fn pieces(
     Ok(())
 }
 
-fn source(device: &Device, write: &Write) -> Result<Buffer> {
+pub(super) fn source(device: &Device, write: &Write) -> Result<Buffer> {
     write.wait(TIMEOUT)?;
     if write.buffer.file_id() == device.id() {
         return Ok(write.buffer.clone());
@@ -66,26 +66,31 @@ fn initialize(device: &Device, bytes: &Bytes, wanted: Range<usize>, dst: &Buffer
         if wanted.start >= w.target.end || w.target.start >= wanted.end {
             continue;
         }
-        let src = source(device, w)?;
-        pieces(
-            &wanted,
-            &w.target,
-            w.projection.as_ref(),
-            |from, to, len| {
-                // transfer_buffer takes an exclusive lease on its destination.
-                // Complete each overlay before acquiring the next one.
-                let copy = BufferTransfer::Copy {
-                    buffer: &src,
-                    offset: from as u64,
-                };
-                let fence = device
-                    .transfer_buffer(copy, dst, to as u64, len as u64, &[])
-                    .map_err(|e| classify(device, e))?;
-                fence.wait(TIMEOUT).map_err(|_| CONTEXT_LOST)
-            },
-        )?;
+        overlay(device, &wanted, dst, w)?;
     }
     Ok(())
+}
+
+// Apply just one retained write, in producer order. Drawing can own the
+// source independently of its GL store. Dispatch keeps its existing path.
+pub(super) fn overlay(
+    device: &Device,
+    wanted: &Range<usize>,
+    dst: &Buffer,
+    w: &Write,
+) -> Result<()> {
+    let src = source(device, w)?;
+    pieces(wanted, &w.target, w.projection.as_ref(), |from, to, len| {
+        // Each transfer takes an exclusive destination lease.
+        let copy = BufferTransfer::Copy {
+            buffer: &src,
+            offset: from as u64,
+        };
+        let fence = device
+            .transfer_buffer(copy, dst, to as u64, len as u64, &[])
+            .map_err(|e| classify(device, e))?;
+        fence.wait(TIMEOUT).map_err(|_| CONTEXT_LOST)
+    })
 }
 
 // Preserve a bounded interval queue without ever forcing a command-producing
@@ -104,7 +109,7 @@ fn snapshot<'a>(
         .unwrap_or_else(|| target.clone())
 }
 
-fn existing<'a>(
+pub(super) fn existing<'a>(
     command: &Range<usize>,
     writes: impl DoubleEndedIterator<Item = (&'a Range<usize>, bool)> + ExactSizeIterator,
 ) -> Option<(usize, u64)> {

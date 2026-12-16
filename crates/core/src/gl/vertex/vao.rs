@@ -76,6 +76,13 @@ impl Value {
     }
 }
 
+pub(super) struct Indirect<'a> {
+    pub vertices: &'a Store,
+    pub offset: usize,
+    pub stride: u32,
+    pub indices: Option<&'a Store>,
+}
+
 pub(super) struct Arrays {
     pub bound: u32,
     zero: Array,
@@ -129,6 +136,41 @@ impl Arrays {
         }
         Ok(array)
     }
+    // An indirect call cannot fall back to client memory, even for an
+    // enabled attribute that the current shader happens to omit.
+    pub(super) fn indirect(&self, indexed: bool) -> Result<Indirect<'_>> {
+        if self.bound == 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let a = self.unmapped_attributes()?;
+        if a.attrs.iter().any(|v| v.enabled && v.buffer.is_none()) {
+            return Err(INVALID_OPERATION);
+        }
+        let p = &a.attrs[0];
+        if !p.enabled
+            || p.client
+            || p.integer
+            || p.size != 2
+            || p.ty != FLOAT
+            || p.divisor != 0
+            || p.stride > 2048
+            || !p.stride.is_multiple_of(4)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(Indirect {
+            vertices: p.buffer.as_ref().ok_or(INVALID_OPERATION)?,
+            offset: p.offset,
+            // GL's traditional pointer call uses zero for tightly packed.
+            stride: if p.stride == 0 { 8 } else { p.stride as u32 },
+            indices: if indexed {
+                Some(a.element.as_ref().ok_or(INVALID_OPERATION)?)
+            } else {
+                None
+            },
+        })
+    }
+
     pub(super) fn validate_empty_draw(&self, indexed: bool) -> Result<()> {
         // No indices will be read. Avoid syncing GPU writes to the CPU.
         let array = self.unmapped_attributes()?;
