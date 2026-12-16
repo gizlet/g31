@@ -65,59 +65,6 @@ fn width(ty: &str) -> Option<usize> {
         _ => None,
     }
 }
-fn identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
-    let language = super::graphics::Language::Es(p.version);
-    let line = p.current().line;
-    let s = language.identifier(p)?;
-    // ESSL 3.10/3.20 §3.6. The shared declaration parser already
-    // handles type names and the common arithmetic/control keywords.
-    if matches!(
-        s,
-        "imageStore"
-            | "imageLoad"
-            | "barrier"
-            | "fma"
-            | "continue"
-            | "centroid"
-            | "patch"
-            | "sample"
-            | "precise"
-            | "inout"
-            | "noperspective"
-            | "subroutine"
-            | "common"
-            | "partition"
-            | "active"
-            | "asm"
-            | "class"
-            | "union"
-            | "enum"
-            | "typedef"
-            | "template"
-            | "this"
-            | "resource"
-            | "goto"
-            | "inline"
-            | "noinline"
-            | "public"
-            | "static"
-            | "extern"
-            | "external"
-            | "interface"
-            | "superp"
-            | "input"
-            | "output"
-            | "filter"
-            | "sizeof"
-            | "cast"
-            | "namespace"
-            | "using"
-            | "row_major"
-    ) {
-        return Err(error(line, "reserved image shader name"));
-    }
-    Ok(s)
-}
 fn claim(mask: &mut u64, explicit: Option<u8>, line: usize) -> Result<u8> {
     let loc = explicit.unwrap_or_else(|| mask.trailing_ones() as u8);
     if usize::from(loc) >= SLOTS || *mask & (1u64 << loc) != 0 {
@@ -218,7 +165,7 @@ pub(super) fn compile(mut p: Parser<'_>) -> Result<ImageStore<'_>> {
                 ));
             }
         };
-        let name = identifier(&mut p)?;
+        let name = super::compute_identifier(&mut p)?;
         if decls.len() >= SLOTS || decls.iter().any(|d: &Decl<'_>| d.name == name) {
             return Err(error(line, "duplicate or excessive image uniforms"));
         }
@@ -559,7 +506,7 @@ impl Reader<'_> {
         while !self.p.eat("imageStore") {
             self.p.eat("highp");
             let ty = self.p.take()?;
-            let name = identifier(&mut self.p)?;
+            let name = super::compute_identifier(&mut self.p)?;
             if self.locals.len() >= 256
                 || name == self.image
                 || Some(name) == self.source

@@ -1,8 +1,9 @@
-//! One std430 scalar store or a one-dimensional runtime-array store.
-//! The array subscript must resolve to the invocation ID itself. This
-//! gives the submitter one precise output span for the entire dispatch.
+//! One std430 scalar store, a one-dimensional runtime-array store, or
+//! an atomic update with an optional per-invocation old-value stream.
+mod atomic;
 use super::*;
 use crate::{compile, compile_indexed};
+pub use atomic::{AtomicKernel, AtomicModule};
 
 const SLOTS: usize = g31_bifrost::isa::MAX_INPUT_WORDS as usize;
 
@@ -19,6 +20,7 @@ struct Storage<'a> {
     member: &'a str,
     instance: Option<&'a str>,
     indexed: bool,
+    write_only: bool,
     ty: Type,
 }
 
@@ -99,14 +101,15 @@ impl<'a> Parser<'a> {
             return Err(error(self.current().line, "expected std430 storage"));
         }
         self.expect(")")?;
-        // Both a writeonly block and an ordinary read/write block are
-        // legal. Neither the member nor the instance is an expression input.
-        self.eat("writeonly");
+        // Atomic operations require a readable and writable member.
+        self.eat("coherent");
+        let write_only = self.eat("writeonly");
         self.expect("buffer")?;
-        let block = self.name()?;
+        let block = compute_identifier(self)?;
         self.expect("{")?;
+        self.eat("coherent");
         let ty = self.ty()?;
-        let member = self.name()?;
+        let member = compute_identifier(self)?;
         let indexed = self.eat("[");
         if indexed && !self.eat("]") {
             return Err(error(
@@ -119,7 +122,7 @@ impl<'a> Parser<'a> {
         let instance = if self.eat(";") {
             None
         } else {
-            let name = self.name()?;
+            let name = compute_identifier(self)?;
             self.expect(";")?;
             Some(name)
         };
@@ -129,6 +132,7 @@ impl<'a> Parser<'a> {
             member,
             instance,
             indexed,
+            write_only,
             ty,
         })
     }
@@ -185,7 +189,7 @@ impl<'a> Parser<'a> {
                 return Err(error(line, "uniform limit"));
             }
             let ty = self.ty()?;
-            let name = self.name()?;
+            let name = compute_identifier(self)?;
             self.expect(";")?;
             // A temporary input index is replaced after all explicit
             // locations and live expression dependencies have been seen.
@@ -201,9 +205,6 @@ impl<'a> Parser<'a> {
         let line = self.current().line;
         let storage = storage.ok_or(error(line, "missing std430 output block"))?;
         let local_size = local.ok_or(error(line, "missing workgroup size"))?;
-        if !storage.indexed && local_size[0] != 1 {
-            return Err(error(line, "scalar output requires one invocation"));
-        }
         if storage.block == storage.exposed()
             || declarations
                 .iter()
@@ -219,9 +220,11 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn assign(&mut self, interface: &Interface<'a>, root: usize) -> Result<Vec<Uniform<'a>>> {
+    fn live(&self, roots: &[usize]) -> [bool; MAX_NODES] {
         let mut live = [false; MAX_NODES];
-        live[root] = true;
+        for &root in roots {
+            live[root] = true;
+        }
         for (i, e) in self.nodes.iter().enumerate().rev() {
             if live[i] {
                 for child in e.sources() {
@@ -229,6 +232,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        live
+    }
+
+    fn assign(
+        &mut self,
+        interface: &Interface<'a>,
+        live: &[bool; MAX_NODES],
+    ) -> Result<Vec<Uniform<'a>>> {
         let mut used = interface.occupied;
         let mut uniforms =
             reserve(interface.declarations.len()).map_err(|_| error(1, "out of memory"))?;
@@ -264,7 +275,9 @@ impl<'a> Parser<'a> {
         Ok(uniforms)
     }
 
-    fn body(&mut self, output: &Storage<'a>) -> Result<(usize, usize)> {
+    // Stop just before an atomic local initializer. It is a side effect,
+    // never a dead arithmetic node, even if its old value goes unused.
+    fn prologue(&mut self, output: &Storage<'a>) -> Result<Option<&'a str>> {
         self.expect("void")?;
         self.expect("main")?;
         self.expect("(")?;
@@ -277,11 +290,17 @@ impl<'a> Parser<'a> {
         ) {
             let line = self.current().line;
             let ty = self.ty()?;
-            let name = self.name()?;
+            let name = compute_identifier(self)?;
             if name == output.exposed() || name == output.block {
                 return Err(error(line, "storage shadowing unsupported"));
             }
             self.expect("=")?;
+            if atomic::call_here(self) {
+                if ty != Type::U32 || self.names.iter().any(|&(n, _)| n == name) {
+                    return Err(error(line, "invalid atomic result variable"));
+                }
+                return Ok(Some(name));
+            }
             let index = self.expr(0, 0)?;
             self.expect(";")?;
             if self.nodes[index].ty() != ty {
@@ -292,6 +311,10 @@ impl<'a> Parser<'a> {
             }
             self.define(name, index, line)?;
         }
+        Ok(None)
+    }
+
+    fn storage_name(&mut self, output: &Storage<'_>) -> Result<usize> {
         let target = self.take()?;
         if target.text != output.exposed() {
             return Err(error(target.line, "unknown storage output"));
@@ -302,6 +325,17 @@ impl<'a> Parser<'a> {
                 return Err(error(target.line, "unknown storage output"));
             }
         }
+        Ok(target.line)
+    }
+
+    fn body(&mut self, output: &Storage<'a>) -> Result<(usize, usize)> {
+        if self.prologue(output)?.is_some() {
+            return Err(error(
+                self.current().line,
+                "atomic operation requires atomic lowering",
+            ));
+        }
+        let target_line = self.storage_name(output)?;
         if output.indexed {
             self.expect("[")?;
             let line = self.current().line;
@@ -322,7 +356,7 @@ impl<'a> Parser<'a> {
             return Err(error(self.current().line, "extra tokens after main"));
         }
         if self.nodes[root].ty() != output.ty {
-            return Err(error(target.line, "storage output type mismatch"));
+            return Err(error(target_line, "storage output type mismatch"));
         }
         if !output.indexed
             && let Some(i) = self
@@ -335,7 +369,7 @@ impl<'a> Parser<'a> {
                 "invocation ID requires indexed output",
             ));
         }
-        Ok((root, target.line))
+        Ok((root, target_line))
     }
 
     fn version(&mut self) -> Result<()> {
@@ -356,8 +390,14 @@ impl<'a> Parser<'a> {
 
     fn parse(mut self) -> Result<Module<'a>> {
         let interface = self.interface()?;
+        if !interface.storage.indexed && interface.local_size[0] != 1 {
+            return Err(error(
+                self.current().line,
+                "scalar output requires one invocation",
+            ));
+        }
         let (root, line) = self.body(&interface.storage)?;
-        let uniforms = self.assign(&interface, root)?;
+        let uniforms = self.assign(&interface, &self.live(&[root]))?;
         let block = interface.storage;
         let lower = if block.indexed {
             compile_indexed
@@ -402,6 +442,7 @@ pub fn compile_compute(source: &str) -> Result<Module<'_>> {
 #[derive(Debug)]
 pub enum ComputeStage<'a> {
     Storage(Box<Module<'a>>),
+    Atomic(Box<AtomicModule<'a>>),
     Image(ImageStore<'a>),
 }
 
@@ -411,6 +452,8 @@ pub fn compile_compute_stage(source: &str) -> Result<ComputeStage<'_>> {
     let p = parser(source)?;
     if p.tokens.iter().any(|t| t.text == "image2D") {
         super::image::compile(p).map(ComputeStage::Image)
+    } else if atomic::has_call(&p) {
+        atomic::compile(p).map(Box::new).map(ComputeStage::Atomic)
     } else {
         p.parse().map(Box::new).map(ComputeStage::Storage)
     }

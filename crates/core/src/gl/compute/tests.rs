@@ -710,3 +710,65 @@ fn indirect_image_validates_the_window_without_interpreting_command_words() {
         gl.expect(0);
     }
 }
+#[test]
+fn atomic_relink_keeps_old_effects_and_validates_direct_and_indirect_domains() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let source = "#version 320 es
+        layout(local_size_x=7) in;
+        layout(std430,binding=2) buffer Output {highp uint value[];} dst;
+        layout(location=61) uniform uint step;
+        uniform uint dead;
+        void main(){dst.value[1u+gl_GlobalInvocationID.x]=atomicAdd(dst.value[0],step);}";
+    let (p, s) = gl.install(source);
+    gl.local(p, Some(7));
+    gl.uniforms(p, 0x1405, &[(c"step", 61)]);
+    (gl.ui)(61, u32::MAX);
+    assert_eq!(gl.uint(p, 61), u32::MAX);
+    (gl.f)(61, 1.);
+    gl.expect(INVALID_OPERATION);
+    for grid in [[0, 2, 1], [4, 65535, 0], [65535, 0, 1]] {
+        (gl.direct)(grid[0], grid[1], grid[2]);
+        gl.expect(0);
+    }
+    (gl.direct)(1, 0, 2);
+    gl.expect(INVALID_VALUE);
+    (gl.direct)(1, 2, 1);
+    gl.expect(INVALID_OPERATION);
+    let args = gl.buffer(INDIRECT, &[0, 2, 1, 4, 65535, 0, 4, 1, 1, 0, 65536, 1]);
+    for (offset, expected) in [
+        (0, 0),
+        (12, 0),
+        (24, INVALID_OPERATION),
+        (36, INVALID_VALUE),
+        (40, INVALID_OPERATION),
+        (-1, INVALID_VALUE),
+    ] {
+        (gl.indirect)(offset);
+        gl.expect(expected);
+    }
+    gl.recompile(s, &source.replace("binding=2", "binding=8"));
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 0);
+    (gl.ui)(61, 0x8000_1234);
+    (gl.indirect)(0);
+    gl.expect(0);
+    gl.recompile(
+        s,
+        &source
+            .replace("dst.value[1u+gl_GlobalInvocationID.x]=", "")
+            .replace("0],step", "0],0u"),
+    );
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!(gl.parameter(p, 0x8b86), 0);
+    (gl.ui)(61, 13);
+    gl.expect(INVALID_OPERATION);
+    (gl.direct)(1, 1, 1);
+    gl.expect(INVALID_OPERATION);
+    // SAFETY: the client retains this name through deletion.
+    unsafe { (gl.delete)(1, &args) }
+    gl.expect(0);
+    (gl.indirect)(0);
+    gl.expect(INVALID_OPERATION);
+}

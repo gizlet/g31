@@ -1,7 +1,9 @@
-//! Write-only SSBO kernels use a private GPU output for the exact written
+//! SSBO kernels use a private GPU output for the exact written
 //! interval. The shared GL store waits for it on first use. Dispatching
 //! contexts also retain the fence across deletion, orphaning and rebinding.
 use super::*;
+mod atomic;
+pub(in crate::gl) use atomic::dispatch_atomic;
 mod draw;
 mod geometry;
 mod image;
@@ -54,13 +56,20 @@ impl Indexed {
     }
 }
 
+// An orphaned command keeps its GL page charge until this dispatch
+// retires, independently of how long the output stays in the GL store.
+struct Submission {
+    write: Arc<Write>,
+    _command: Option<draw::Frozen>,
+}
+
 #[derive(Default)]
 pub(super) struct Bindings {
     pub generic: Option<Store>,
     pub indirect: Option<Store>,
     pub draw: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
-    pending: VecDeque<Arc<Write>>,
+    pending: VecDeque<Submission>,
     images: image::Queue,
     // A discarded raster packet and an unobserved output have no Write
     // to retain their submission. Track each final JS1 fence separately.
@@ -70,6 +79,12 @@ pub(super) struct Bindings {
     failed: Arc<AtomicBool>,
 }
 impl Bindings {
+    fn track(&mut self, write: Arc<Write>, command: Option<draw::Frozen>) {
+        self.pending.push_back(Submission {
+            write,
+            _command: command,
+        });
+    }
     pub fn forget(&mut self, store: &Store) {
         for slot in [&mut self.generic, &mut self.indirect, &mut self.draw] {
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, store)) {
@@ -99,7 +114,7 @@ impl Bindings {
         }
         let start = Instant::now();
         while self.issued - (self.pending.len() as u64) < sequence {
-            let w = self.pending.front().ok_or(INVALID_OPERATION)?;
+            let w = &self.pending.front().ok_or(INVALID_OPERATION)?.write;
             if !wait && w.fence.status() == Status::Active {
                 return Ok(false);
             }
@@ -120,7 +135,7 @@ impl Bindings {
             },
         )
         .inspect_err(|_| self.failed.store(true, Ordering::Release))?;
-        while let Some(write) = self.pending.front() {
+        while let Some(Submission { write, .. }) = self.pending.front() {
             if write.failed.load(Ordering::Acquire) {
                 return Err(CONTEXT_LOST);
             }
@@ -722,7 +737,7 @@ pub(in crate::gl) fn dispatch(
         .writes
         .retain(|old| !covered(&old.target, &write.target));
     bytes.writes.push_back(write.clone());
-    buffers.pending.push_back(write);
+    buffers.track(write, None);
     buffers.issued += 1;
     Ok(())
 }
@@ -877,7 +892,7 @@ pub(super) fn capture(
         });
         bytes.writes.retain(|old| !covered(&old.target, &t.range));
         bytes.writes.push_back(w.clone());
-        buffers.pending.push_back(w);
+        buffers.track(w, None);
     }
     buffers.issued = next;
     buffers.last_feedback = next;

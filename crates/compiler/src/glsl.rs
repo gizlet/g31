@@ -4,7 +4,9 @@ use std::fmt;
 
 mod compute;
 mod image;
-pub use compute::{ComputeStage, compile_compute, compile_compute_stage};
+pub use compute::{
+    AtomicKernel, AtomicModule, ComputeStage, compile_compute, compile_compute_stage,
+};
 pub use image::{ImageInput, ImageStore};
 pub mod geometry;
 pub mod graphics;
@@ -71,6 +73,60 @@ pub struct Module<'a> {
 struct Token<'a> {
     text: &'a str,
     line: usize,
+}
+
+fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
+    let language = graphics::Language::Es(p.version);
+    let line = p.current().line;
+    let s = language.identifier(p)?;
+    // ESSL 3.10/3.20 §3.6. The shared declaration parser already
+    // handles type names and the common arithmetic/control keywords.
+    if matches!(
+        s,
+        "imageStore"
+            | "imageLoad"
+            | "barrier"
+            | "fma"
+            | "continue"
+            | "centroid"
+            | "patch"
+            | "sample"
+            | "precise"
+            | "inout"
+            | "noperspective"
+            | "subroutine"
+            | "common"
+            | "partition"
+            | "active"
+            | "asm"
+            | "class"
+            | "union"
+            | "enum"
+            | "typedef"
+            | "template"
+            | "this"
+            | "resource"
+            | "goto"
+            | "inline"
+            | "noinline"
+            | "public"
+            | "static"
+            | "extern"
+            | "external"
+            | "interface"
+            | "superp"
+            | "input"
+            | "output"
+            | "filter"
+            | "sizeof"
+            | "cast"
+            | "namespace"
+            | "using"
+            | "row_major"
+    ) {
+        return Err(error(line, "reserved compute shader name"));
+    }
+    Ok(s)
 }
 
 fn lex(source: &str) -> Result<Vec<Token<'_>>> {

@@ -30,8 +30,12 @@ pub(super) fn gl_type(ty: Type) -> u32 {
     }
 }
 
+enum BufferKernel {
+    Store(Box<ScalarKernel>),
+    Atomic(glsl::AtomicKernel),
+}
 pub(super) struct Storage {
-    kernel: ScalarKernel,
+    kernel: BufferKernel,
     pub block: String,
     pub member: String,
     pub member_type: Type,
@@ -45,8 +49,34 @@ pub(super) enum Dispatch {
     Indirect(isize),
 }
 
+impl Storage {
+    fn new(
+        kernel: BufferKernel,
+        block: &str,
+        instance: Option<&str>,
+        member: &str,
+        member_type: Type,
+        indexed: bool,
+    ) -> Self {
+        let mut name = if instance.is_some() {
+            format!("{block}.{member}")
+        } else {
+            member.to_owned()
+        };
+        if indexed {
+            name.push_str("[0]");
+        }
+        Self {
+            kernel,
+            block: block.to_owned(),
+            member: name,
+            member_type,
+            indexed,
+        }
+    }
+}
 enum Output {
-    Buffer(Box<Storage>),
+    Buffer(Storage),
     Image {
         kernel: g31_linux::ImageStoreKernel,
         source_unit: Option<u32>,
@@ -85,26 +115,38 @@ impl ComputeProgram {
                 {
                     return Err("compute uniform layout exceeds the push-word budget".into());
                 }
-                let mut member = if m.instance.is_some() {
-                    format!("{}.{}", m.block, m.member)
-                } else {
-                    m.member.to_owned()
-                };
-                if m.indexed {
-                    member.push_str("[0]");
-                }
-                let storage = Storage {
-                    kernel: m.kernel,
-                    block: m.block.to_owned(),
-                    member,
-                    member_type: m.member_type,
-                    indexed: m.indexed,
-                };
+                let storage = Storage::new(
+                    BufferKernel::Store(Box::new(m.kernel)),
+                    m.block,
+                    m.instance,
+                    m.member,
+                    m.member_type,
+                    m.indexed,
+                );
                 (
                     m.binding,
                     m.local_size,
                     m.uniforms.into_iter().map(scalar).collect(),
-                    Output::Buffer(Box::new(storage)),
+                    Output::Buffer(storage),
+                )
+            }
+            glsl::ComputeStage::Atomic(m) => {
+                if m.binding >= 8 || m.uniforms.iter().any(|u| u.location >= 62) {
+                    return Err("atomic block binding or location exceeds device limits".into());
+                }
+                let storage = Storage::new(
+                    BufferKernel::Atomic(m.kernel),
+                    m.block,
+                    m.instance,
+                    m.member,
+                    Type::U32,
+                    m.indexed,
+                );
+                (
+                    m.binding,
+                    m.local_size,
+                    m.uniforms.into_iter().map(scalar).collect(),
+                    Output::Buffer(storage),
                 )
             }
             glsl::ComputeStage::Image(m) => {
@@ -205,19 +247,32 @@ impl ComputeProgram {
         let words = *lock(&self.words);
         match &self.output {
             Output::Buffer(b) => {
-                let inputs = &words[..usize::from(b.kernel.stats().input_words)];
+                let kernel = match &b.kernel {
+                    BufferKernel::Store(k) => k,
+                    BufferKernel::Atomic(k) => {
+                        let program = k.resolve(&words).ok_or(INVALID_OPERATION)?;
+                        return vertex::dispatch_atomic(
+                            c,
+                            self.slot,
+                            program,
+                            self.local[0],
+                            request,
+                        );
+                    }
+                };
+                let inputs = &words[..usize::from(kernel.stats().input_words)];
                 match request {
                     Dispatch::Direct(groups) => {
                         if groups[1] != 1 || !b.indexed && groups != [1; 3] {
                             return Err(INVALID_OPERATION);
                         }
                         vertex::dispatch(
-                            c, self.slot, &b.kernel, inputs, self.local, groups, b.indexed,
+                            c, self.slot, kernel, inputs, self.local, groups, b.indexed,
                         )
                     }
-                    Dispatch::Indirect(offset) => vertex::dispatch_indirect(
-                        c, self.slot, &b.kernel, inputs, self.local, offset,
-                    ),
+                    Dispatch::Indirect(offset) => {
+                        vertex::dispatch_indirect(c, self.slot, kernel, inputs, self.local, offset)
+                    }
                 }
             }
             Output::Image {

@@ -76,15 +76,16 @@ fn stage(device: &Device, w: &Window<'_>) -> Result<Frozen<Source>> {
 }
 
 fn complete(device: &Device, source: Frozen<Source>) -> Result<Buffer> {
+    let start = Instant::now();
     let buffer = match source.buffer {
-        Source::Producer(write) => indirect::source(device, &write)?,
+        Source::Producer(write) => indirect::source(device, &write, start)?,
         Source::Private {
             buffer,
             span,
             writes,
         } => {
             for write in writes {
-                indirect::overlay(device, &span, &buffer, &write)?;
+                indirect::overlay(device, &span, &buffer, &write, start)?;
             }
             buffer
         }

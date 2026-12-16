@@ -384,7 +384,7 @@ pub(in crate::gl::vertex) fn publish_geometry(
         if w.projection.is_some() {
             storage.last_feedback = storage.issued;
         }
-        storage.pending.push_back(w);
+        storage.track(w, None);
     }
     Ok((output, generated, written))
 }

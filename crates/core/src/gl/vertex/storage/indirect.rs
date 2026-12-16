@@ -8,8 +8,6 @@ use std::os::fd::AsFd;
 #[cfg(test)]
 mod tests;
 
-const COMMAND: usize = 12;
-
 fn writable(
     span: Option<Range<usize>>,
     capacity: usize,
@@ -48,8 +46,8 @@ pub(super) fn pieces(
     Ok(())
 }
 
-pub(super) fn source(device: &Device, write: &Write) -> Result<Buffer> {
-    write.wait(TIMEOUT)?;
+pub(super) fn source(device: &Device, write: &Write, start: Instant) -> Result<Buffer> {
+    write.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
     if write.buffer.file_id() == device.id() {
         return Ok(write.buffer.clone());
     }
@@ -62,11 +60,12 @@ pub(super) fn source(device: &Device, write: &Write) -> Result<Buffer> {
 fn initialize(device: &Device, bytes: &Bytes, wanted: Range<usize>, dst: &Buffer) -> Result<()> {
     let shadow = bytes.data.get(wanted.clone()).ok_or(INVALID_OPERATION)?;
     dst.write(0, shadow).map_err(|e| classify(device, e))?;
+    let start = Instant::now();
     for w in &bytes.writes {
         if wanted.start >= w.target.end || w.target.start >= wanted.end {
             continue;
         }
-        overlay(device, &wanted, dst, w)?;
+        overlay(device, &wanted, dst, w, start)?;
     }
     Ok(())
 }
@@ -78,8 +77,9 @@ pub(super) fn overlay(
     wanted: &Range<usize>,
     dst: &Buffer,
     w: &Write,
+    start: Instant,
 ) -> Result<()> {
-    let src = source(device, w)?;
+    let src = source(device, w, start)?;
     pieces(wanted, &w.target, w.projection.as_ref(), |from, to, len| {
         // Each transfer takes an exclusive destination lease.
         let copy = BufferTransfer::Copy {
@@ -89,14 +89,16 @@ pub(super) fn overlay(
         let fence = device
             .transfer_buffer(copy, dst, to as u64, len as u64, &[])
             .map_err(|e| classify(device, e))?;
-        fence.wait(TIMEOUT).map_err(|_| CONTEXT_LOST)
+        fence
+            .wait(TIMEOUT.saturating_sub(start.elapsed()))
+            .map_err(|_| CONTEXT_LOST)
     })
 }
 
 // Preserve a bounded interval queue without ever forcing a command-producing
 // write into the CPU shadow. At capacity, include the nearest pending range
 // in the private snapshot. The shader's writable bound remains unchanged.
-fn snapshot<'a>(
+pub(super) fn snapshot<'a>(
     target: &Range<usize>,
     writes: impl ExactSizeIterator<Item = &'a Range<usize>>,
 ) -> Range<usize> {
@@ -122,26 +124,6 @@ pub(super) fn existing<'a>(
     }
     let offset = command.start - write.start;
     offset.is_multiple_of(4).then_some((n, offset as u64))
-}
-
-fn input(device: &Device, bytes: &Bytes, command: Range<usize>) -> Result<(Buffer, u64)> {
-    if bytes.mapping.is_some() || command.end > bytes.data.len() {
-        return Err(INVALID_OPERATION);
-    }
-    if let Some((index, offset)) = existing(
-        &command,
-        bytes
-            .writes
-            .iter()
-            .map(|w| (&w.target, w.projection.is_some())),
-    ) {
-        return Ok((source(device, &bytes.writes[index])?, offset));
-    }
-    let assembled = device
-        .allocate(COMMAND as u32, MemoryKind::Data)
-        .map_err(|e| classify(device, e))?;
-    initialize(device, bytes, command, &assembled)?;
-    Ok((assembled, 0))
 }
 
 pub(in crate::gl) fn dispatch_indirect(
@@ -194,7 +176,7 @@ fn issue(
     let span = binding.map(|b| b.span.clone());
     // Snapshot before taking the output lock. Both names may refer to the
     // same store, and named stores may be rebound or orphaned independently.
-    let (args, arg_offset) = input(device, &lock(source), command)?;
+    let args = draw::freeze_command(device, source, command)?;
     let mut bytes = lock(&target_store);
     if bytes.mapping.is_some() {
         return Err(INVALID_OPERATION);
@@ -244,15 +226,14 @@ fn issue(
         .filter(|w| w.buffer.file_id() == device.id())
         .map(|w| &w.fence);
     let fence = device
-        .dispatch_indirect(
+        .dispatch_gles_indirect(
             program,
             local[0],
             &output,
             (bound.start - target.start) as u64,
             bound.len().max(1) as u64,
-            false,
-            &args,
-            arg_offset,
+            &args.buffer,
+            args.offset,
             prior.as_slice(),
         )
         .map_err(|e| classify(device, e))?;
@@ -270,7 +251,7 @@ fn issue(
             .retain(|old| !covered(&old.target, &write.target));
         bytes.writes.push_back(write.clone());
     }
-    buffers.pending.push_back(write);
+    buffers.track(write, Some(args));
     buffers.issued = next;
     Ok(())
 }
