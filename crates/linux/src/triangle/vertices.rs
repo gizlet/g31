@@ -208,6 +208,20 @@ pub(super) struct External<'a> {
     pub writer: Option<Arc<RenderWrite>>,
 }
 
+fn output_span(
+    dst: ColorAttachment<'_>,
+    offset: u32,
+    mode: SampleMode,
+) -> io::Result<std::ops::Range<u64>> {
+    let start = u64::from(offset);
+    let bytes = super::pass::footprint(dst.size, dst.stride)?;
+    let end = start + u64::from(bytes) * u64::from(mode.color_planes());
+    if end > dst.buffer.size() {
+        return Err(invalid("vertex draw writeback exceeds destination"));
+    }
+    Ok(start..end)
+}
+
 impl Device {
     /// Execute one linear color pass using a GPU-resident vertex array.
     /// Missing clear means preserve color. A pass without vertices must
@@ -332,9 +346,12 @@ impl Device {
             {
                 return Err(invalid("ineligible vertex BO"));
             }
-            let output = texture
-                .map(|image| self.validate_source(dst, offset, image, mode))
-                .transpose()?;
+            // A shared VBO is covered by the same exclusive writer as
+            // the output through both slots, including any Keep copy.
+            let output = match texture {
+                Some(image) => self.validate_source(dst, offset, image, mode)?,
+                None => output_span(dst, offset, mode)?,
+            };
             let stream = Stream::checked(
                 v.buffer.mapping(),
                 dst.buffer.mapping(),
@@ -343,7 +360,7 @@ impl Device {
                 v.count,
                 clear.is_none(),
                 mode,
-                output,
+                Some(output),
             )?;
             draws
                 .try_reserve_exact(stream.triangles)
@@ -384,11 +401,8 @@ impl Device {
         mode: SampleMode,
     ) -> io::Result<std::ops::Range<u64>> {
         image.validate(self)?;
-        let from = u64::from(offset);
-        let span = from..from
-            + u64::from(dst.stride) * u64::from(dst.size[1]) * u64::from(mode.color_planes());
-        if span.end > dst.buffer.size()
-            || image.buffer.shares_image(dst.buffer)
+        let span = output_span(dst, offset, mode)?;
+        if image.buffer.shares_image(dst.buffer)
             || image
                 .source
                 .as_ref()
@@ -476,6 +490,60 @@ mod tests {
             size: 168,
             bda: false,
         }
+    }
+
+    #[test]
+    fn shared_storage_accounts_for_every_color_plane_and_the_final_vec2() {
+        let d = crate::submit::faults::fixture();
+        let bo = Buffer::retirement_fixture(&d);
+        let target = ColorAttachment {
+            buffer: &bo,
+            size: [11, 8],
+            stride: 64,
+            bgra: false,
+        };
+        for mode in [SampleMode::Single, SampleMode::Layered4] {
+            let end = 1024 + 512 * u64::from(mode.color_planes());
+            let span = output_span(target, 1024, mode).unwrap();
+            assert_eq!(span, 1024..end);
+            let m = bo.mapping();
+            let check =
+                |input, at| Stream::checked(input, m, at, 8, 3, false, mode, Some(span.clone()));
+            assert!(check(m, 1000).is_ok());
+            assert!(check(m, 1004).is_err());
+            assert!(check(m, end - 4).is_err());
+            assert!(check(m, end).is_ok());
+            assert!(
+                check(
+                    Mapping {
+                        generation: m.generation + 1,
+                        ..m
+                    },
+                    end
+                )
+                .is_err()
+            );
+            assert!(check(Mapping { handle: 2, ..m }, end).is_err());
+            assert!(
+                check(
+                    Mapping {
+                        file: m.file + 1,
+                        ..m
+                    },
+                    end
+                )
+                .is_err()
+            );
+        }
+        assert!(output_span(target, 2112, SampleMode::Single).is_ok());
+        assert!(output_span(target, 2112, SampleMode::Layered4).is_err());
+        // Once the write lease failed, the very same disjoint inputs
+        // cannot resurrect either the vertex or the color allocation.
+        drop(bo.begin_image_write(None).unwrap());
+        assert!(
+            d.render_vertices_at(target, 1024, Some([0; 4]), None, &[])
+                .is_err()
+        );
     }
 
     #[test]

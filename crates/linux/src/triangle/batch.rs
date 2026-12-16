@@ -1726,8 +1726,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn spirv_fetches_from_external_bo_only_on_js1() {
+    fn plain_vulkan_program() -> Program {
         use g31_compiler::graphics::link_spirv;
         let words = |bytes: &[u8]| {
             bytes
@@ -1743,7 +1742,120 @@ mod tests {
         let fs = words(include_bytes!(
             "../../../compiler/tests/shaders/vulkan-named.frag.spv"
         ));
-        let p = link_spirv(&vs, "draw", &fs, "paint").unwrap();
+        link_spirv(&vs, "draw", &fs, "paint").unwrap()
+    }
+
+    #[test]
+    fn plain_vertex_and_color_suballocations_share_one_handle_in_each_chain() {
+        let program = plain_vulkan_program();
+        let copy = crate::triangle::sampled::program().unwrap();
+        let mut maps = map();
+        maps[0].size = 65536;
+        maps[2].size = 16384;
+        maps[4].size = 128 << 10;
+        let dst = maps[4];
+        let snapshot = TextureInfo::probe(Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            gpu_va: 0x07000000,
+            ..maps[0]
+        });
+        for mode in [SampleMode::Single, SampleMode::Layered4] {
+            let layers = mode.color_planes() as usize;
+            let span = 4096..4096 + 16384 * layers as u64;
+            for keep in [false, true] {
+                let mut draws = Vec::new();
+                if keep {
+                    for _ in 0..layers {
+                        draws.extend(crate::triangle::sampled::quad(&copy));
+                    }
+                }
+                let first = draws.len();
+                draws.push(BatchDraw {
+                    triangle: INPUT,
+                    program: &program,
+                    uniforms: &[],
+                });
+                let mut plan = Plan::new(&draws).unwrap();
+                plan.suballocated = true;
+                plan.output_offset = span.start as u32;
+                plan.mode = mode;
+                plan.states[first].first_provoking = true;
+                for i in 0..first {
+                    plan.textures[i] = Some(snapshot);
+                    plan.states[i].sample_mask = 1 << (i / 2);
+                }
+                for stride in [0, 4, 8] {
+                    let len = 2 * u64::from(stride) + 8;
+                    for start in [span.start - len, span.end] {
+                        plan.stream = Some(
+                            Stream::checked(
+                                dst,
+                                dst,
+                                start,
+                                stride,
+                                3,
+                                keep,
+                                mode,
+                                Some(span.clone()),
+                            )
+                            .unwrap(),
+                        );
+                        let packet = plan.encode(BASE, 0x809).unwrap();
+                        let (space, vt, fs) = plan.graph(&packet, maps).unwrap();
+                        let (vt, fs) = (space.check(&vt).unwrap(), space.check(&fs).unwrap());
+                        assert_eq!(
+                            vt.handles(),
+                            if keep {
+                                &[1, 3, 4, 5, 6][..]
+                            } else {
+                                &[1, 3, 4, 5]
+                            }
+                        );
+                        assert_eq!(
+                            fs.handles(),
+                            if keep {
+                                &[1, 2, 3, 4, 5, 6][..]
+                            } else {
+                                &[1, 2, 3, 4, 5]
+                            }
+                        );
+                        let vertex = &packet.draws[first];
+                        assert_eq!(
+                            (ptr(vertex, 768) & !63) + (ptr(vertex, 832) >> 32),
+                            BASE.target + start
+                        );
+                        assert_eq!(ptr(&packet.fragment, 224), BASE.target + span.start);
+                        plan.suballocated = false;
+                        assert!(plan.graph(&packet, maps).is_err());
+                        plan.suballocated = true;
+                        // Even a stale admission range cannot override
+                        // the final FBD's real writeback computed by JS0.
+                        plan.stream = Some(
+                            Stream::checked(
+                                dst,
+                                dst,
+                                span.end - 4,
+                                stride,
+                                3,
+                                keep,
+                                mode,
+                                Some(0..64),
+                            )
+                            .unwrap(),
+                        );
+                        let overlap = plan.encode(BASE, 0x809).unwrap();
+                        assert!(plan.graph(&overlap, maps).is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spirv_fetches_from_external_bo_only_on_js1() {
+        let p = plain_vulkan_program();
         let copy = crate::triangle::sampled::program().unwrap();
         let mut maps = map();
         maps[0].size = 16384;

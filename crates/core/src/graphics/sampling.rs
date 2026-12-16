@@ -308,7 +308,7 @@ pub(super) unsafe extern "C" fn submit_sampled(
     }
     // SAFETY: Request pointers and tokens are borrowed from a live ICD invocation.
     let (draw, source) = unsafe { (&*draw, &*source) };
-    if !valid_draw(draw, true, source.samples, true)
+    if !valid(draw, true, source.samples)
         || !draw.target.cast::<Buffer>().is_aligned()
         || !draw.vertices.cast::<Buffer>().is_aligned()
     {

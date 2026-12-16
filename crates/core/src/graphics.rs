@@ -98,9 +98,6 @@ fn end(target: &GraphicsTarget, layers: u32) -> Option<u64> {
 }
 
 fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
-    valid_draw(draw, pipeline, layers, false)
-}
-fn valid_draw(draw: &GraphicsDraw, pipeline: bool, layers: u32, suballocated: bool) -> bool {
     let target = GraphicsTarget {
         target: draw.target,
         target_offset: draw.target_offset,
@@ -138,10 +135,13 @@ fn valid_draw(draw: &GraphicsDraw, pipeline: bool, layers: u32, suballocated: bo
             .vertex_offset
             .checked_add(u64::from(draw.vertex_count - 1) * u64::from(draw.vertex_stride) + 8)
             .is_some_and(|end| {
+                // Sampled and plain draws share one target lease across
+                // JS1 and JS0. All sample planes, including pitch padding,
+                // must be disjoint from the complete RG32F input stream.
                 end <= u64::from(u32::MAX)
                     && (draw.vertices != draw.target
-                        || suballocated
-                            && (end <= draw.target_offset || draw.vertex_offset >= write_end))
+                        || end <= draw.target_offset
+                        || draw.vertex_offset >= write_end)
             })
 }
 
@@ -399,6 +399,64 @@ mod tests {
             assert!((g.submit)(null_mut(), pipeline, ptr::null()).is_null());
             (g.destroy)(pipeline);
             (g.destroy)(null_mut());
+        }
+    }
+
+    #[test]
+    fn plain_vertex_suballocations_must_clear_the_entire_writeback() {
+        // Compare handle identity only. Nothing here is submitted.
+        let sample = [7u8; 4];
+        let handle = ptr::from_ref(&sample).cast_mut().cast();
+        for clear in [ptr::null(), sample.as_ptr()] {
+            let draw = GraphicsDraw {
+                target: handle,
+                target_offset: 4096,
+                row_pitch: 128,
+                width: 18,
+                height: 9,
+                bgra: 0,
+                clear,
+                vertices: handle,
+                vertex_count: 3,
+                vertex_stride: 8,
+                vertex_offset: 4096 - 24,
+            };
+            for layers in [1, 4] {
+                let end = 4096 + 128 * 9 * u64::from(layers);
+                assert!(valid(&draw, true, layers));
+                for (start, ok) in [
+                    (4096 - 20, false),
+                    (4096, false),
+                    (end - 4, false),
+                    (end, true),
+                ] {
+                    assert_eq!(
+                        valid(
+                            &GraphicsDraw {
+                                vertex_offset: start,
+                                ..draw
+                            },
+                            true,
+                            layers
+                        ),
+                        ok
+                    );
+                }
+                let repeat = GraphicsDraw {
+                    vertex_stride: 0,
+                    vertex_offset: 4096 - 8,
+                    ..draw
+                };
+                assert!(valid(&repeat, true, layers));
+                assert!(!valid(
+                    &GraphicsDraw {
+                        vertex_offset: 4096 - 4,
+                        ..repeat
+                    },
+                    true,
+                    layers
+                ));
+            }
         }
     }
 

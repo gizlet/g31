@@ -313,8 +313,7 @@ fn sampled_vertex_suballocation_must_avoid_all_target_layers() {
         bgra: 0,
         clear: ptr::null(),
     };
-    assert!(valid_draw(&d, true, 4, true));
-    assert!(!valid(&d, true, 4));
+    assert!(valid(&d, true, 4));
     for (off, ok) in [
         (40, true),
         (44, false),
@@ -323,14 +322,13 @@ fn sampled_vertex_suballocation_must_avoid_all_target_layers() {
         (64 + 1024, true),
     ] {
         assert_eq!(
-            valid_draw(
+            valid(
                 &GraphicsDraw {
                     vertex_offset: off,
                     ..d
                 },
                 true,
-                4,
-                true
+                4
             ),
             ok
         );
