@@ -88,6 +88,7 @@ impl FeedbackProgram {
         for slot in &self.push {
             words.push(match *slot {
                 Push::Literal(v) => v,
+                Push::Draw(_) => return Err(error(1, "draw system input in vertex feedback")),
                 Push::PrimitiveId => return Err(error(1, "fragment input in vertex feedback")),
                 Push::Uniform(i) => values[i as usize].to_bits(),
                 // The first three register pairs remain reserved but no

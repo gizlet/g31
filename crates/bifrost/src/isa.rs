@@ -407,6 +407,11 @@ pub enum GraphicsOp {
         dst: u8,
         word: u8,
     },
+    /// One OpConvertSToF from a 32-bit signed draw system value.
+    SignedPush {
+        dst: u8,
+        word: u8,
+    },
     Arithmetic {
         dst: u8,
         op: Alu,
@@ -459,6 +464,7 @@ impl GraphicsOp {
             next,
             Some(
                 Push { .. }
+                    | SignedPush { .. }
                     | Move { .. }
                     | Arithmetic { .. }
                     | Interpolate
@@ -560,6 +566,20 @@ impl GraphicsOp {
             Move { dst, src } => {
                 let (regs, sel) = ports(dst, &[src], false)?;
                 clause(regs, 0x701968 | sel, ADD_NOP, header)
+            }
+            SignedPush { dst, word } => {
+                if word >= 64 {
+                    return Err(Error::InvalidUniform);
+                }
+                // v7 ADD.S32_TO_F32 (round=none). FAU selectors 4/5
+                // read a low/high word of one u-register pair directly.
+                let (regs, _) = ports(dst, &[], true)?;
+                clause(
+                    regs | u128::from(0x80 + word / 2),
+                    FMA_NOP,
+                    0x3cbc4 | u32::from(word & 1),
+                    header,
+                )
             }
             Push { dst, word } => {
                 if word >= 64 {

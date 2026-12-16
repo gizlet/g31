@@ -96,6 +96,7 @@ impl Module<'_> {
         }
         let value = match place {
             Place::Sampler => return self.define(id, Def::SampledImage),
+            Place::Draw(n) => return self.define(id, Def::Draw(n)),
             Place::Input => self.input?,
             Place::Lane(i) => Value::single(self.input?.idx[i]),
             Place::Local(v) => v?,
@@ -209,6 +210,13 @@ impl Module<'_> {
             }
             (83, [ty, id, obj]) => self.result(*id, *ty, self.operand(*obj, *ty)?),
             (87, [ty, id, image, uv]) => self.sample(*ty, *id, *image, *uv),
+            (111, [ty, id, obj]) if self.ty(*ty)? == Ty::Float(1) => {
+                let Def::Draw(n) = self.def(*obj)? else {
+                    return None;
+                };
+                let node = self.push(Expr::Input(Type::F32, DRAW_INPUT + n))?;
+                self.result(*id, *ty, Value::single(node))
+            }
             (127, [ty, id, obj]) => {
                 let mut v = self.operand(*obj, *ty)?;
                 let neg = self.push(Expr::Literal(Type::F32, (-1.0f32).to_bits()))?;

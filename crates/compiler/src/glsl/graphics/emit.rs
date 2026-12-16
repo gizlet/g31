@@ -1,7 +1,8 @@
 //! Per-component liveness and input/output staging for linked shader pairs.
 use super::{Builtin, Interpolation, Language, targets::Slots};
 use super::{
-    COLOR_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage, Value, error, reserve,
+    COLOR_INPUT, DRAW_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage, Value, error,
+    reserve,
 };
 use crate::Expr;
 mod feedback;
@@ -26,9 +27,19 @@ pub struct Uniform {
 enum Push {
     Uniform(u8),
     PrimitiveId,
+    Draw(u8),
     Literal(u32),
     Viewport(u8),
     Depth,
+}
+
+/// Preserve the bit patterns provided by the command. For indexed draws
+/// base_vertex carries the two's complement bits of vertexOffset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawParameters {
+    pub base_vertex: u32,
+    pub base_instance: u32,
+    pub draw_index: u32,
 }
 
 #[derive(Debug)]
@@ -235,6 +246,29 @@ impl Program {
         values: &[f32],
         id: u32,
     ) -> Result<Vec<u32>> {
+        self.resolve_push(stage, viewport, values, id, None)
+    }
+    /// Stage-local word offsets in BaseVertex, BaseInstance, DrawIndex order.
+    /// An unused field has no storage. These are distinct from literals.
+    pub fn draw_slots(&self) -> [Option<u8>; 3] {
+        std::array::from_fn(|i| {
+            self.vertex_push
+                .iter()
+                .position(|slot| *slot == Push::Draw(i as u8))
+                .map(|j| j as u8)
+        })
+    }
+    pub fn push_for_draw(&self, viewport: [u32; 2], params: DrawParameters) -> Result<Vec<u32>> {
+        self.resolve_push(Stage::Vertex, viewport, &[], 0, Some(params))
+    }
+    fn resolve_push(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        id: u32,
+        draw: Option<DrawParameters>,
+    ) -> Result<Vec<u32>> {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
             if stage == Stage::Fragment {
                 return Err(error(1, "capture-only program has no fragment stage"));
@@ -256,6 +290,10 @@ impl Program {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::PrimitiveId => (id as f32).to_bits(),
+                Push::Draw(index) => {
+                    let p = draw.ok_or(error(1, "missing vertex draw parameters"))?;
+                    [p.base_vertex, p.base_instance, p.draw_index][usize::from(index)]
+                }
                 Push::Literal(bits) => bits,
                 Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
                 Push::Depth => 0.5f32.to_bits(),
@@ -285,6 +323,7 @@ struct Emitter<'a> {
     cuts: polygon::Cuts,
     uniform_map: [u8; 56],
     primitive_slot: Option<u8>,
+    draw_slots: [Option<u8>; 3],
     point_coord: bool,
 }
 
@@ -383,6 +422,11 @@ impl Emitter<'_> {
             };
             let r = |node: usize| self.assigned[node];
             let op = match e {
+                Expr::Input(_, slot @ DRAW_INPUT..=69) => Op::SignedPush {
+                    dst,
+                    word: self.draw_slots[usize::from(slot - DRAW_INPUT)]
+                        .ok_or(error(line, "unbound vertex draw parameter"))?,
+                },
                 Expr::Input(_, PRIMITIVE_INPUT) => Op::Push {
                     dst,
                     word: self
@@ -734,6 +778,16 @@ fn prepare<'a>(
         // shader literals into these two mutable viewport words.
         slots.extend([Push::Depth; 2]);
     }
+    let mut draw_slots = [None; 3];
+    for (i, slot) in draw_slots.iter_mut().enumerate() {
+        if live & (1u128 << (usize::from(DRAW_INPUT) + i)) != 0 {
+            if shader.stage != Stage::Vertex || shader.language != Language::Spirv {
+                return Err(error(1, "vertex draw parameters require SPIR-V"));
+            }
+            *slot = Some(slots.len() as u8);
+            slots.push(Push::Draw(i as u8));
+        }
+    }
     let point_coord = (live >> POINT_INPUT) & 3 != 0;
     let primitive = live & (1 << PRIMITIVE_INPUT) != 0;
     let live = live >> 4;
@@ -780,6 +834,7 @@ fn prepare<'a>(
     let mut emitter = Emitter {
         shader,
         primitive_slot,
+        draw_slots,
         cuts: Default::default(),
         point_coord,
         slots,

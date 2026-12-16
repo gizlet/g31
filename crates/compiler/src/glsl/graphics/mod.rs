@@ -5,12 +5,12 @@ mod emit;
 mod spirv;
 mod targets;
 pub use emit::{
-    FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram, Program, Uniform,
-    clear_target, copy_target, depth_restore, link, link_evaluation, link_geometry,
+    DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram, Program,
+    Uniform, clear_target, copy_target, depth_restore, link, link_evaluation, link_geometry,
     link_with_broadcast, link_with_clip_distances, link_with_feedback, link_with_indexed_targets,
     link_with_targets,
 };
-pub use spirv::link_spirv;
+pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 use targets::{Builtin, Outputs};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
@@ -162,6 +162,7 @@ pub const COMPAT_MVP: &str = "gl_ModelViewProjectionMatrix";
 const COLOR_INPUT: u8 = 60;
 const POINT_INPUT: u8 = 64;
 const PRIMITIVE_INPUT: u8 = 66;
+const DRAW_INPUT: u8 = 67;
 
 struct Reader<'a> {
     p: Parser<'a>,

@@ -5,8 +5,8 @@
 mod body;
 
 use super::{
-    Decl, Expr, Language, MAX_NODES, Program, Result, Shader, Stage, Type, Value, error, link,
-    reserve,
+    DRAW_INPUT, Decl, Expr, Language, MAX_NODES, Program, Result, Shader, Stage, Type, Value,
+    error, link, reserve,
 };
 use crate::spirv::{LogicalModel, MAX_WORDS, string_prefix};
 
@@ -31,6 +31,7 @@ enum Ty {
 #[derive(Clone, Copy)]
 enum Place {
     Input,
+    Draw(u8),
     Lane(usize),
     Output,
     Position,
@@ -45,6 +46,7 @@ enum Def {
     Glsl450,
     Type(Ty),
     Index(u32),
+    Draw(u8),
     SampledImage,
     Data {
         ty: u32,
@@ -62,6 +64,7 @@ enum Def {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Decoration {
     Block,
+    Draw(u8),
     LocationZero,
     Position,
 }
@@ -104,6 +107,10 @@ struct Module<'a> {
     stage: Stage,
     version: u32,
     model: LogicalModel,
+    draw_enabled: bool,
+    draw_capability: bool,
+    draw_extension: bool,
+    draw_mask: u8,
     phase: Phase,
     ids: Vec<Id>,
     entry_id: u32,
@@ -183,6 +190,13 @@ impl<'a> Module<'a> {
             (71, [30, 0]) if m.decoration.is_none() => {
                 m.decoration = Some(Decoration::LocationZero)
             }
+            (71, [11, n @ 4424..=4426])
+                if m.decoration.is_none()
+                    && self.stage == Stage::Vertex
+                    && self.draw_capability =>
+            {
+                m.decoration = Some(Decoration::Draw((*n - 4424) as u8));
+            }
             (71, [11, 0]) if m.decoration.is_none() => m.decoration = Some(Decoration::Position),
             (71, [33, binding]) if m.binding.is_none() => m.binding = Some(*binding),
             (71, [34, set]) if m.set.is_none() => m.set = Some(*set),
@@ -251,6 +265,10 @@ impl<'a> Module<'a> {
             (32, [class @ (INPUT | OUTPUT | FUNCTION), data]) => {
                 match self.ty(*data)? {
                     Ty::Float(_) => (),
+                    Ty::Int(true)
+                        if *class == INPUT
+                            && self.stage == Stage::Vertex
+                            && self.draw_capability => {}
                     Ty::PerVertex(_) if *class == OUTPUT => (),
                     _ => return None,
                 }
@@ -288,6 +306,10 @@ impl<'a> Module<'a> {
                 let m = &mut self.ids[id as usize].metadata;
                 self.sampled_binding = Some((m.set.take()?, m.binding.take()?));
                 Place::Sampler
+            }
+            (INPUT, Ty::Int(true), Some(Decoration::Draw(n))) if self.draw_mask & (1 << n) == 0 => {
+                self.draw_mask |= 1 << n;
+                Place::Draw(n)
             }
             (INPUT, Ty::Float(n), Some(Decoration::LocationZero))
                 if self.input.is_none() && (n == 2 || self.stage == Stage::Fragment && n >= 2) =>
@@ -380,14 +402,36 @@ impl<'a> Module<'a> {
     fn instruction(&mut self, op: u16, args: &'a [u32], entry: &str) -> Option<()> {
         use Phase::*;
         match (self.phase, op, args) {
-            (Capability, 17 | 10, _) => self.model.declare(op, args)?,
+            (Capability, 17, [4427])
+                if self.draw_enabled
+                    && self.stage == Stage::Vertex
+                    && !self.draw_capability
+                    && !self.draw_extension =>
+            {
+                self.draw_capability = true
+            }
+            (Capability, 10, name)
+                if self.draw_capability
+                    && !self.draw_extension
+                    && string_prefix(name, "SPV_KHR_shader_draw_parameters") == Some(&[]) =>
+            {
+                self.draw_extension = true
+            }
+            (Capability, 17 | 10, _) if op != 17 || !self.draw_extension => {
+                self.model.declare(op, args)?
+            }
             (Capability | Imports, 11, [id, name @ ..])
                 if string_prefix(name, "GLSL.std.450") == Some(&[]) =>
             {
                 self.phase = Imports;
                 self.define(*id, Def::Glsl450)?;
             }
-            (Capability | Imports, 14, [0, model]) if self.model.accepts(self.version, *model) => {
+            (Capability | Imports, 14, [0, model])
+                if self.model.accepts(self.version, *model)
+                    && (!self.draw_capability
+                        || self.draw_extension
+                        || self.version >= 0x10300) =>
+            {
                 self.phase = Entry
             }
             (Entry, 15, [model, id, rest @ ..]) => {
@@ -398,7 +442,7 @@ impl<'a> Module<'a> {
                 }
                 self.entry_id = *id;
                 self.interfaces = string_prefix(rest, entry)?;
-                if self.interfaces.len() > 3
+                if self.interfaces.len() > (if self.draw_capability { 6 } else { 3 })
                     || self.interfaces.iter().enumerate().any(|(i, &var)| {
                         var == 0
                             || var as usize >= self.ids.len()
@@ -556,7 +600,7 @@ fn string(words: &[u32]) -> Option<()> {
     std::str::from_utf8(&bytes[..len]).ok().map(|_| ())
 }
 
-fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
+fn lower(stage: Stage, words: &[u32], entry: &str, draw_enabled: bool) -> Result<Shader<'static>> {
     let [0x0723_0203, version, _, bound, 0, ..] = words else {
         return Err(error(0, "invalid SPIR-V header"));
     };
@@ -581,6 +625,10 @@ fn lower(stage: Stage, words: &[u32], entry: &str) -> Result<Shader<'static>> {
         stage,
         version: *version,
         model: LogicalModel::default(),
+        draw_enabled,
+        draw_capability: false,
+        draw_extension: false,
+        draw_mask: 0,
         phase: Phase::Capability,
         ids,
         entry_id: 0,
@@ -635,8 +683,27 @@ pub fn link_spirv(
     fragment: &[u32],
     fragment_entry: &str,
 ) -> Result<Program> {
-    let mut vs = lower(Stage::Vertex, vertex, vertex_entry)?;
-    let fs = lower(Stage::Fragment, fragment, fragment_entry)?;
+    link_pair(vertex, vertex_entry, fragment, fragment_entry, false)
+}
+/// The caller must negotiate shaderDrawParameters before using this entry.
+/// Per-draw values are supplied later, separate from the compiled cache key.
+pub fn link_spirv_with_draw_parameters(
+    vertex: &[u32],
+    vertex_entry: &str,
+    fragment: &[u32],
+    fragment_entry: &str,
+) -> Result<Program> {
+    link_pair(vertex, vertex_entry, fragment, fragment_entry, true)
+}
+fn link_pair(
+    vertex: &[u32],
+    vertex_entry: &str,
+    fragment: &[u32],
+    fragment_entry: &str,
+    draw: bool,
+) -> Result<Program> {
+    let mut vs = lower(Stage::Vertex, vertex, vertex_entry, draw)?;
+    let fs = lower(Stage::Fragment, fragment, fragment_entry, false)?;
     // Both entries have a single location and their component types
     // are already known to be f32. Match the prefix before liveness
     // analysis so unused trailing components need no registers.

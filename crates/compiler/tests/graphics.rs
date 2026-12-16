@@ -3,6 +3,8 @@ use g31_compiler::graphics::{
     link_with_clip_distances,
 };
 
+#[path = "graphics/draw.rs"]
+mod draw;
 #[path = "graphics/feedback.rs"]
 mod feedback;
 #[path = "graphics/mrt.rs"]
@@ -147,6 +149,15 @@ fn model_exports<const N: usize>(
                     }
                 };
                 r[((a >> 16) & 63) as usize] = value;
+            }
+            0x3cbc4 | 0x3cbc5 => {
+                // S32_TO_F32 uses selector 4 or 5 directly, converts
+                // the loaded raw bits and writes through the ADD port.
+                assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
+                let pair = ((a >> 8) & 0xff).checked_sub(0x80).unwrap();
+                assert!(pair < 32);
+                let word = (2 * pair + (add & 1)) as usize;
+                r[((a >> 16) & 63) as usize] = push[word] as i32 as f32;
             }
             0x3d964 => {
                 assert_eq!(msg, 0);
