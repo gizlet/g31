@@ -6,6 +6,7 @@
 use crate::{Error, Expr, MAX_NODES, ScalarKernel, Type, compile, compile_indexed, reserve};
 use std::fmt;
 mod annotations;
+pub mod atomic;
 mod layout;
 mod scalar;
 pub(crate) mod structured;
@@ -98,8 +99,8 @@ pub struct UniformBlock {
 }
 
 #[derive(Debug)]
-pub struct Module {
-    pub kernel: ScalarKernel,
+pub struct Module<K = ScalarKernel> {
+    pub kernel: K,
     pub set: u32,
     pub binding: u32,
     /// Reflected local workgroup shape in X/Y/Z order.
@@ -146,6 +147,9 @@ enum Kind<'a> {
     InvocationVector(u32),
     ArrayPointer(u32, u32),
     OutputPointer(u32),
+    Counter(u32),
+    Ticket(u32),
+    OldValue(u32),
     Value {
         ty: u32,
         node: usize,
@@ -338,6 +342,11 @@ impl GroupSize {
     }
 }
 
+enum Effect {
+    Store(Option<usize>),
+    Atomic(Option<atomic::Kernel>),
+}
+
 struct Parser<'a> {
     ids: Vec<Id<'a>>,
     model: LogicalModel,
@@ -354,7 +363,7 @@ struct Parser<'a> {
     offsets: Offsets,
     standard_layout: bool,
     uniforms: Vec<UniformWord>,
-    output: Option<usize>,
+    effect: Effect,
 }
 
 impl<'a> Parser<'a> {
@@ -396,7 +405,10 @@ impl<'a> Parser<'a> {
                 self.phase = Imports;
                 define(&mut self.ids, *n, Import)?
             }
-            (Capability | Imports, 14, [0, model]) if self.model.accepts(self.version, *model) => {
+            (Capability | Imports, 14, [0, model])
+                if self.model.accepts(self.version, *model)
+                    && (*model == 1 || matches!(self.effect, Effect::Store(_))) =>
+            {
                 self.phase = Entry
             }
             (Entry, 15, [5, n, name @ ..]) => {
@@ -479,6 +491,10 @@ impl<'a> Parser<'a> {
                 let node = self.push(Expr::GlobalInvocationX)?;
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
             }
+            (Body, 229 | 230 | 234 | 236..=242, _) => self.atomic(op, args)?,
+            (Body, 83, [ty, n, source]) if id(&self.ids, *source)? == OldValue(*ty) => {
+                define(&mut self.ids, *n, OldValue(*ty))?;
+            }
             (Body, 83, [ty, n, source]) => {
                 let node = node(&self.ids, *source, *ty)?;
                 define(&mut self.ids, *n, Value { ty: *ty, node })?;
@@ -501,11 +517,22 @@ impl<'a> Parser<'a> {
                     self.ids[*p as usize].kind = Local(ty, Some(node(&self.ids, *v, ty)?));
                 }
                 OutputPointer(ty) => {
-                    self.output = Some(node(&self.ids, *v, ty)?);
+                    let Effect::Store(ref mut output) = self.effect else {
+                        return None;
+                    };
+                    *output = Some(node(&self.ids, *v, ty)?);
+                    self.phase = Return;
+                }
+                Ticket(ty) if id(&self.ids, *v)? == OldValue(ty) => {
+                    let Effect::Atomic(Some(ref mut k)) = self.effect else {
+                        return None;
+                    };
+                    k.return_values = true;
                     self.phase = Return;
                 }
                 _ => return None,
             },
+            (Body, 253, []) if matches!(self.effect, Effect::Atomic(Some(_))) => self.phase = End,
             (Return, 253, []) => self.phase = End,
             (End, 56, []) => self.phase = Done,
             _ => return None,
@@ -582,7 +609,8 @@ impl<'a> Parser<'a> {
                 };
                 let i = self.member_index(*index)?;
                 let field = *fields.get(i)?;
-                (PUSH, field, PushField(field, i as u8))
+                let word = u8::try_from(self.offsets.get(block, i)? / 4).ok()?;
+                (PUSH, field, PushField(field, word))
             }
             (UniformBlock(block), [_, ..]) => {
                 let d = self.ids.get(base as usize)?.decorations;
@@ -603,17 +631,11 @@ impl<'a> Parser<'a> {
                 match (id(&self.ids, *field)?, tail) {
                     (Scalar(_), []) => (class, *field, OutputPointer(*field)),
                     (RuntimeArray(t), []) => (class, *field, ArrayPointer(class, t)),
-                    (RuntimeArray(t), [index]) => {
-                        self.global_x(*index)?;
-                        (class, t, OutputPointer(t))
-                    }
+                    (RuntimeArray(t), [index]) => (class, t, self.destination(t, *index)?),
                     _ => return None,
                 }
             }
-            (ArrayPointer(class, t), [index]) => {
-                self.global_x(*index)?;
-                (class, t, OutputPointer(t))
-            }
+            (ArrayPointer(class, t), [index]) => (class, t, self.destination(t, *index)?),
             _ => return None,
         };
         (id(&self.ids, ptr)? == Pointer(class, pointee)).then_some(access)
@@ -735,12 +757,21 @@ impl<'a> Parser<'a> {
                         {
                             return None;
                         }
+                        if matches!(self.effect, Effect::Atomic(_))
+                            && (decorations.unreadable_member
+                                || table.get(*n as usize)?.decorations.non_readable)
+                        {
+                            return None;
+                        }
                         self.indexed = matches!(id(table, *field)?, RuntimeArray(_));
                         0
                     }
                     (UNIFORM, Struct(_, Some(layout)))
                         if decorations.block && !decorations.unreadable_member =>
                     {
+                        if matches!(self.effect, Effect::Atomic(_)) {
+                            return None;
+                        }
                         self.standard_layout |= layout.requires_standard()?;
                         return define(&mut self.ids, *n, UniformBlock(block));
                     }
@@ -748,13 +779,20 @@ impl<'a> Parser<'a> {
                         if decorations.block
                             && !decorations.unreadable_member
                             && fields.len() <= usize::from(crate::isa::MAX_INPUT_WORDS)
-                            && (0..fields.len())
-                                .all(|i| self.offsets.get(block, i) == Some(4 * i as u32))
                             && fields
                                 .iter()
                                 .all(|&f| matches!(id(table, f), Some(Scalar(_)))) =>
                     {
-                        self.push_bytes = fields.len() as u32 * 4;
+                        for i in 0..fields.len() {
+                            let offset = self.offsets.get(block, i)?;
+                            if offset / 4 >= u32::from(crate::isa::MAX_INPUT_WORDS)
+                                || (matches!(self.effect, Effect::Store(_))
+                                    && offset != 4 * i as u32)
+                            {
+                                return None;
+                            }
+                            self.push_bytes = self.push_bytes.max(offset + 4);
+                        }
                         1
                     }
                     _ => return None,
@@ -791,6 +829,26 @@ pub fn compile_spirv(
     entry: &str,
     specs: &[(u32, u32)],
 ) -> Result<Module, FrontendError> {
+    parse_module(bytes, entry, specs, Effect::Store(None), |parser| {
+        let Effect::Store(Some(output)) = parser.effect else {
+            return Err(FrontendError::Entry);
+        };
+        let lower = if parser.indexed {
+            compile_indexed
+        } else {
+            compile
+        };
+        lower(&parser.nodes, output).map_err(FrontendError::Lowering)
+    })
+}
+
+fn parse_module<K>(
+    bytes: &[u8],
+    entry: &str,
+    specs: &[(u32, u32)],
+    effect: Effect,
+    lower: impl FnOnce(&Parser<'_>) -> Result<K, FrontendError>,
+) -> Result<Module<K>, FrontendError> {
     use FrontendError::*;
     if bytes.len() > MAX_WORDS * 4 || entry.len() > 256 || specs.len() > 62 {
         return Err(ResourceLimit);
@@ -844,7 +902,7 @@ pub fn compile_spirv(
         uniforms: Vec::new(),
         offsets: Offsets::default(),
         standard_layout: false,
-        output: None,
+        effect,
     };
     let mut word = 5;
     while word < words.len() {
@@ -907,8 +965,14 @@ pub fn compile_spirv(
     // Require consistent effective dimensions when old glslang output
     // also contains a WorkgroupSize composite. The same shape bounds all
     // indexed writes and programs the job descriptor.
-    if parser.indexed != vars[2].is_some()
-        || (!parser.indexed && local_size != [1; 3])
+    let invalid_grid = match parser.effect {
+        Effect::Store(_) => {
+            parser.indexed != vars[2].is_some() || (!parser.indexed && local_size != [1; 3])
+        }
+        Effect::Atomic(Some(k)) => !parser.indexed || (k.return_values && vars[2].is_none()),
+        Effect::Atomic(None) => true,
+    };
+    if invalid_grid
         || parser.ids.iter().any(|id| {
             id.decorations.workgroup_size
                 && matches!(id.kind, Kind::VectorConstant(words) if words != local_size)
@@ -933,16 +997,12 @@ pub fn compile_spirv(
             return Err(Specialization);
         }
     }
-    let lower = if parser.indexed {
-        compile_indexed
-    } else {
-        compile
-    };
+    let kernel = lower(&parser)?;
     Ok(Module {
         uniforms: parser.uniforms,
         uniform_blocks,
         standard_layout: parser.standard_layout,
-        kernel: lower(&parser.nodes, parser.output.ok_or(Entry)?).map_err(Lowering)?,
+        kernel,
         set: d.set.ok_or(Layout)?,
         binding: d.binding.ok_or(Layout)?,
         local_size,

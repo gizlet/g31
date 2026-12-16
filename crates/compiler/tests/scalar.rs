@@ -516,3 +516,6 @@ fn es_rejects_invalid_layout_precision_and_syntax() {
 
 #[path = "scalar/signed.rs"]
 mod signed;
+
+#[path = "scalar/spirv_atomic.rs"]
+mod spirv_atomic;

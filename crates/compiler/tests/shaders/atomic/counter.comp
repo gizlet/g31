@@ -1,0 +1,32 @@
+#version 450
+#ifndef SCALAR
+#define SCALAR uint
+#endif
+#ifndef RMW
+#define RMW atomicAdd
+#endif
+
+layout(local_size_x = 7) in;
+layout(push_constant) uniform Params {
+#ifdef UNUSED
+    SCALAR unused;
+#endif
+    SCALAR step;
+#ifdef CAS
+    SCALAR compare;
+#endif
+} pc;
+layout(std430, set = 0, binding = 0) buffer Output {
+    SCALAR word[];
+} dst;
+
+void main() {
+#ifndef DROP
+    dst.word[1u + gl_GlobalInvocationID.x] =
+#endif
+#ifdef CAS
+        atomicCompSwap(dst.word[0], pc.compare, pc.step);
+#else
+        RMW(dst.word[0], pc.step);
+#endif
+}
