@@ -98,7 +98,11 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             c"vkCmdCopyImageToBuffer2",
             c"vkCreateImage",
             c"vkCmdClearColorImage",
+            c"vkCmdSetEvent",
+            c"vkCmdWaitEvents",
+            c"vkSetEvent",
             c"vkCmdSetEvent2",
+            c"vkCmdWaitEvents2",
             c"vkQueueSubmit2",
         ] {
             assert!(
@@ -227,15 +231,13 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         let event = api
             .create_event(&vk::EventCreateInfo::default(), None)
             .unwrap();
-        let set = vk::DependencyInfo::default();
-        api.cmd_set_event2(cmd, event, &set);
         let mut change = [vk::ImageMemoryBarrier2::default()
             .image(image)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .subresource_range(whole)
             .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(dst)
+            .new_layout(vk::ImageLayout::GENERAL)
             .src_stage_mask(Stage::TOP_OF_PIPE)
             .dst_stage_mask(Stage::CLEAR)
             .dst_access_mask(Access::TRANSFER_WRITE)];
@@ -243,6 +245,34 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             cmd,
             &vk::DependencyInfo::default().image_memory_barriers(&change),
         );
+        let host = api
+            .create_event(&vk::EventCreateInfo::default(), None)
+            .unwrap();
+        let legacy = api
+            .create_event(&vk::EventCreateInfo::default(), None)
+            .unwrap();
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        api.cmd_set_event(cmd, legacy, transfer);
+        let mut wait_for = [host, legacy];
+        let mut destination = [vk::ImageMemoryBarrier::default()
+            .image(image)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(whole)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(dst)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+        api.cmd_wait_events(
+            cmd,
+            &wait_for,
+            transfer | vk::PipelineStageFlags::HOST,
+            transfer,
+            &[],
+            &[],
+            &destination,
+        );
+        wait_for.fill(vk::Event::null());
+        destination.fill(vk::ImageMemoryBarrier::default());
         api.cmd_clear_color_image(
             cmd,
             image,
@@ -259,11 +289,19 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             .src_access_mask(Access::TRANSFER_WRITE)
             .dst_stage_mask(Stage::COPY)
             .dst_access_mask(Access::TRANSFER_READ);
-        api.cmd_pipeline_barrier2(
+        let mut acquired = change;
+        api.cmd_set_event2(
             cmd,
+            event,
             &vk::DependencyInfo::default().image_memory_barriers(&change),
         );
         change.fill(vk::ImageMemoryBarrier2::default());
+        api.cmd_wait_events2(
+            cmd,
+            &[event],
+            &[vk::DependencyInfo::default().image_memory_barriers(&acquired)],
+        );
+        acquired.fill(vk::ImageMemoryBarrier2::default());
         let mut rect = [vk::BufferImageCopy2::default()
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
@@ -315,6 +353,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
                 .signal_semaphore_infos(&signal),
             vk::SubmitInfo2::default().wait_semaphore_infos(&signal),
         ];
+        api.set_event(host).unwrap();
         api.queue_submit2(q, &batch, fence).unwrap();
         batch.fill(vk::SubmitInfo2::default());
         waits.fill(vk::SemaphoreSubmitInfo::default());
@@ -322,6 +361,8 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         buffers.fill(vk::CommandBufferSubmitInfo::default());
         assert!(!api.get_fence_status(fence).unwrap());
         assert!(!api.get_event_status(event).unwrap());
+        assert!(!api.get_event_status(legacy).unwrap());
+        assert!(api.get_event_status(host).unwrap());
         assert!(CALLS.lock().unwrap().is_empty());
         api.signal_semaphore(
             &vk::SemaphoreSignalInfo::default()
@@ -332,6 +373,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         api.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
         assert_eq!(api.get_semaphore_counter_value(gate).unwrap(), target);
         assert!(api.get_event_status(event).unwrap());
+        assert!(api.get_event_status(legacy).unwrap());
         assert_eq!(
             *CALLS.lock().unwrap(),
             [
@@ -344,7 +386,11 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
                 Call::Copy(128, 128, 12, false)
             ]
         );
+        eprintln!("loader sync2 image event clear, wait and two copy rows verified");
         api.destroy_command_pool(pool, None);
+        eprintln!("loader legacy image events host+transfer, clear and two copy rows verified");
+        api.destroy_event(legacy, None);
+        api.destroy_event(host, None);
         api.destroy_event(event, None);
         api.destroy_image(image, None);
         api.free_memory(storage, None);

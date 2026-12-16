@@ -73,7 +73,8 @@ reader still requires synchronization and completion.
 * **VK-ASYNC** exercises legacy and synchronization2 commands, future timeline
   waits, binary dependencies, empty batches and allocator callback scope.
   Event waits require a prior host signal or an ordered matching device set.
-  Image transitions inside event dependencies remain unsupported.
+  Image event dependencies retain their ranges and layout transitions
+  separately from ordinary pipeline barriers.
 * **VK-QUEUE** includes byte-addressed buffer copies, fills, inline updates,
   color clears and pitched transfers. Each image has one 2D layer.
   RGBA8 UNORM and BGRA8 UNORM support color attachments at mip zero.
@@ -86,6 +87,27 @@ reader still requires synchronization and completion.
   and dynamic rendering share the JS1 vertex fetch and JS0 color path.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
+
+## Image event dependencies
+
+The [event recorder](../crates/vulkan/src/device/sync/event.rs) retains
+weak binding generations, access and stage masks, queue family indices
+and the original subresource ranges. Matching a Sync2 wait checks the
+set's exact scope, including remaining-level and remaining-layer sentinels.
+The legacy path takes its barriers at `vkCmdWaitEvents`. It checks the
+union of the producer stages, including HOST for a prior host signal,
+and rejects a mismatched Sync2 set. Both paths attach transitions to the
+wait. A queue submission can validate
+later commands against the projected per-mip layouts while the wait is
+blocked. A rejected or cancelled wait must not publish those layouts.
+Queue family ownership transfers remain outside this single-family path.
+
+The [image workload](../crates/vulkan/src/device/tests/draw/events.rs)
+uploads a patterned image, sets an event and waits in a second primary
+before copying a rectangle onto a blue background. Replaying A/B/A
+checks both images, the border, row padding and allocation guards. A
+separate loader trace checks the actual G31 command path. Testing on
+Lavapipe validates the expected pixels and synchronization rules.
 
 ## Draw parameters
 
@@ -987,7 +1009,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_direct_readback`, `hardware_indexed_readback`, `hardware_shared_secondary_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
+The explicitly ignored `hardware_direct_readback`, `hardware_image_event_readback`, `hardware_indexed_readback`, `hardware_shared_secondary_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
 `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,

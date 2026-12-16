@@ -81,6 +81,25 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         indexed::shared_reference(&shared, bits)?;
+        let images = fixture_with_env(
+            "device::tests::draw::events::software_image_event_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        for modern in [false, true] {
+            let suffix = format!(
+                ", {bits} bits), image events sync2={modern} primaries=2 phases=3 pixels=768 row_guards=192 copy and clear verified"
+            );
+            ensure!(
+                images
+                    .lines()
+                    .filter(|s| s.starts_with("software llvmpipe (") && s.ends_with(&suffix))
+                    .count()
+                    == 1,
+                "missing image event reference for {bits} bits with sync2={modern}"
+            );
+        }
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,
@@ -763,6 +782,23 @@ pub fn vk_commands() -> Result<()> {
     draw_parameters(&proof, None)?;
     indexed::loader(&proof)?;
     indexed::indirect_loader(&proof)?;
+    ensure!(
+        proof
+            .lines()
+            .filter(|s| *s == "loader sync2 image event clear, wait and two copy rows verified")
+            .count()
+            == 1,
+        "missing Sync2 image wait and copy result"
+    );
+    ensure!(
+        proof
+            .lines()
+            .filter(|s| *s
+                == "loader legacy image events host+transfer, clear and two copy rows verified")
+            .count()
+            == 1,
+        "missing legacy image wait and copy result"
+    );
     indirect_dispatch(&proof)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;

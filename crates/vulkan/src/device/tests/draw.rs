@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 pub(super) mod direct;
 #[cfg(target_os = "linux")]
+mod events;
+#[cfg(target_os = "linux")]
 pub(super) mod imageless;
 pub(super) mod msaa;
 #[cfg(target_os = "linux")]

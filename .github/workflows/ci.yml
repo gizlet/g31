@@ -146,7 +146,7 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
-      - name: Check GL and GLES textures, block compression, resolves, blending, feedback, programmable stages and compute on llvmpipe
+      - name: Check desktop GL timers plus GL and GLES feedback, blending, programmable stages and compute on llvmpipe
         run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx
@@ -162,7 +162,7 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/dist/runtime/lib
           VK_LOADER_LAYERS_DISABLE: '~implicit~'
         run: cargo test --offline --locked -p g31-vulkan system_loader -- --ignored
-      - name: Check indirect draws and dispatch, shared secondaries, timestamps and bounds through the Vulkan loader
+      - name: Check indirect draws, shared secondaries, legacy and Sync2 image events through the Vulkan loader
         run: cargo xtask probe-vk-commands
       - name: Exercise Vulkan swapchain ownership and private X11 events
         run: cargo xtask probe-wsi
