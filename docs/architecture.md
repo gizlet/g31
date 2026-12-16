@@ -84,7 +84,7 @@ The [four-input path](../crates/compiler/tests/four_attributes.rs)
 reads a position and three more float attributes from a 64-byte vertex.
 It can combine vertex and instance data, including when the linker
 reorders locations. Direct triangles normally use the streaming path.
-The CPU expands indices and instances before submission. Large meshes
+By default the CPU expands indices and instances before submission. Large meshes
 can span multiple batches with color and depth snapshots.
 
 During a single [VBO read](../crates/core/src/gl/vertex/vao.rs), the
@@ -122,6 +122,36 @@ construction and validation for individual triangles, lists built from
 triangle records and lists built from arrays. It uses identical assembled
 input, the two job chain checks and rotating order. It excludes GL recording,
 device uploads, kernel submission, GPU execution and presentation.
+
+### Indexed instancing on v7
+
+With `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=indexed`, eligible indexed
+triangle draws can retain a [compact snapshot](../crates/core/src/gl/vertex/vao/indexed.rs).
+The first two enabled VBO attributes supply positions and normals. The
+next two supply instance data. The recorder reads only referenced
+elements, remaps their indices to a dense zero-based u16 range and
+resolves instance divisors once. It retains no client pointers. Queries,
+shader-visible IDs and other unsupported inputs stay on the earlier
+paths. A later pre-submit decline expands the frozen snapshot without
+consulting the current VAO or buffer contents.
+
+The [native encoder](../crates/bifrost/src/triangle/native.rs) uses one
+vertex job and one tiler job. Both launch the real vertex range and
+instance count. Only the tiler consumes the element array. Per-instance
+position and varying storage uses the hardware's padded vertex count.
+The tiler heap still accounts for every rasterized primitive.
+The [reference graph](../crates/linux/src/triangle/batch/packed/addresses/native.rs)
+checks the two input tables, index bounds, divisor fields, launch and
+both output ranges. The host copies job headers and the input spans
+into private storage. Vertex shader output ranges stay GPU writable.
+
+For a separate diagnostic run, add `G31_GL_LIST_TRACE=1` to either
+list setting. Eligible passes emit `G31_LIST_TRACE` records on stderr.
+Each record contains submission IDs, layout sizes, counts computed from
+the verified descriptors and three GPU-written system timestamps.
+The two ordered intervals include queueing, dependencies and marker
+overhead. They do not give active shader cycles. Keep the trace disabled
+for throughput comparisons because it adds submissions and a terminal wait.
 
 The [GLSL front end](../crates/compiler/src/glsl/graphics/loops.rs)
 accepts bounded ascending fragment loops with a total budget of 64

@@ -594,6 +594,12 @@ fn triangle_runs_preserve_draw_boundaries_and_refuse_partial_conversions() {
 
 #[test]
 fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
+    for indexed in [false, true] {
+        full_instanced_draw(indexed);
+    }
+}
+
+fn full_instanced_draw(indexed: bool) {
     // SAFETY: all functions and the context come from this process's resident table.
     let (_session, error, divisor) = unsafe {
         let gl = &*table();
@@ -634,6 +640,8 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
         }
         c.link(p)?;
         c.use_program(p)?;
+        c.mesh_lists = true;
+        c.indexed_lists = indexed;
         let captured = c.record()?;
         assert_eq!(captured.locations, [0, 2, 1, 3]);
         Ok(true)
@@ -705,7 +713,18 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
     current(|c| {
         assert_eq!(c.inputs.pending.len(), 1);
         let packet = &c.inputs.pending[0];
-        assert_eq!(packet.vertices.len(), 23_936);
+        assert_eq!(packet.primitives(), 23_936);
+        assert_eq!(packet.indexed.is_some(), indexed);
+        if let Some(capture) = &packet.indexed {
+            assert!(
+                packet.vertices.is_empty() && packet.position_z.is_none() && packet.extra.is_none()
+            );
+            assert_eq!(capture.mesh.vertices().len(), 3);
+            assert_eq!(capture.mesh.indices(), idx);
+            assert_eq!(capture.mesh.instances().len(), 68);
+        } else {
+            assert_eq!(packet.vertices.len(), 23_936);
+        }
         assert_eq!(packet.per_instance, 352);
         let layout = stream::Layout {
             multi: false,
@@ -728,10 +747,15 @@ fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
             Some(&[23_936][..])
         );
         assert!(c.inputs.triangle_runs(23_935, &mut counts, true).is_none());
-        let extra = packet.extra.as_ref().unwrap();
-        for (i, item) in packet.vertices.iter().enumerate() {
-            let [normals, offsets, colors] = extra[i];
-            assert_eq!(*item, [[7., 8.], [4., 5.], [1., 2.]]);
+        let extra = packet.fallback_extra()?.unwrap();
+        assert_eq!(extra.len(), 23_936);
+        for (i, &[normals, offsets, colors]) in extra.iter().enumerate() {
+            let (xy, z) = packet.fallback_points(i);
+            assert_eq!(xy, [[7., 8.], [4., 5.], [1., 2.]]);
+            assert_eq!(
+                z.or_else(|| packet.position_z.as_ref().map(|v| v[i])),
+                Some([9., 6., 3.])
+            );
             assert_eq!(
                 normals,
                 [[0., 0., 1., 1.], [0., 1., 0., 1.], [1., 0., 0., 1.]]

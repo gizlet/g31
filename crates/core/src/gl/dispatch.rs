@@ -144,8 +144,14 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         && std::env::var_os("G31_GL_TILE_ROWS").as_deref() == Some(std::ffi::OsStr::new("force"));
     let packed = std::env::var_os("G31_GL_PACKED");
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
-    binding.mesh_lists = packed.as_deref() == Some(std::ffi::OsStr::new("mesh"))
-        && std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let diagnostic =
+        std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    binding.indexed_lists =
+        diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
+    binding.mesh_lists = binding.indexed_lists
+        || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
+    binding.trace_lists = binding.mesh_lists
+        && std::env::var_os("G31_GL_LIST_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {

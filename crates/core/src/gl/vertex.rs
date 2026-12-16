@@ -14,6 +14,7 @@ mod feedback;
 mod geometry;
 mod gpu_draw;
 pub(super) mod handoff;
+mod indexed;
 mod multi;
 mod polygon;
 pub(super) mod query;
@@ -258,9 +259,16 @@ struct Packet {
     colors: Option<Vec<[[f32; 4]; 3]>>,
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
+    indexed: Option<Box<indexed::Capture>>,
 }
 impl Packet {
+    fn mesh(&self) -> bool {
+        self.extra.is_some() || self.indexed.is_some()
+    }
     fn primitives(&self) -> usize {
+        if let Some(indexed) = &self.indexed {
+            return indexed.mesh.triangles();
+        }
         self.generated
             .as_ref()
             .map_or(self.vertices.len(), |g| g.capacity)
@@ -282,7 +290,7 @@ impl Inputs {
     pub(in crate::gl) fn pending_edges(&self) -> Vec<u8> {
         self.pending
             .iter()
-            .flat_map(|packet| (0..packet.vertices.len()).map(|i| packet.edges.at(i)))
+            .flat_map(|packet| (0..packet.primitives()).map(|i| packet.edges.at(i)))
             .collect()
     }
     pub(in crate::gl) fn record_generated(&mut self, n: usize) {
@@ -663,8 +671,13 @@ fn append(
         colors,
         flat_integer,
         extra,
+        indexed: None,
         raster,
     };
+    enqueue(c, packet)
+}
+
+fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
     let page = c
         .frames
         .device
@@ -942,6 +955,16 @@ impl Draw {
             + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
+        if dense
+            && index.is_some()
+            && !restart
+            && c.indexed_lists
+            && let Some(capture) = indexed::capture(c, &state, &order, n)?
+        {
+            let old = c.inputs.budget;
+            capture.enqueue(c, state)?;
+            return Self::complete(c, old, plan, &order, n / instances);
+        }
         let [position, texture, color, integer] = state.locations.map(usize::from);
         let has_position = state.program.active_attribute().is_some();
         let mut flat_integer = None;
@@ -1050,12 +1073,22 @@ impl Draw {
             flat_integer,
             extra,
         )?;
+        Self::complete(c, old, plan, &order, n / instances)
+    }
+
+    fn complete(
+        c: &mut Binding,
+        old: budget::Usage,
+        plan: feedback::Capture,
+        order: &vao::VertexOrder,
+        per_instance: usize,
+    ) -> Result<()> {
         let outcome = c.inputs.captured(c.frames.device.as_ref(), plan, None);
         if outcome.is_err() {
             c.inputs.pending.pop();
             c.inputs.budget = old;
         } else if let Some(packet) = c.inputs.pending.last_mut() {
-            packet.per_instance = n / instances;
+            packet.per_instance = per_instance;
             order.prepare_raster(packet)
         }
         outcome
@@ -1300,7 +1333,7 @@ impl Inputs {
         enable_mesh: bool,
     ) -> Option<&'a [usize]> {
         use g31_linux::{MAX_MESH_PASS_TRIANGLES, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
-        let mesh = enable_mesh && self.pending.iter().any(|p| p.extra.is_some());
+        let mesh = enable_mesh && self.pending.iter().any(Packet::mesh);
         let (pass_limit, packet_limit) = if mesh {
             (MAX_MESH_PASS_TRIANGLES, MAX_MESH_PASS_TRIANGLES)
         } else {
@@ -1318,12 +1351,12 @@ impl Inputs {
         let sizes = sizes.get_mut(..self.pending.len())?;
         let mut total = 0usize;
         for (slot, packet) in sizes.iter_mut().zip(&self.pending) {
-            let n = packet.vertices.len();
+            let n = packet.primitives();
             if !(2..=packet_limit).contains(&n)
                 || packet.per_instance == 0
                 || !n.is_multiple_of(packet.per_instance)
-                || packet.extra.is_some() && !mesh
-                || packet.extra.is_none() && packet.per_instance != n
+                || packet.mesh() && !mesh
+                || !packet.mesh() && packet.per_instance != n
                 || packet.occlusion.is_some()
                 || packet.generated.is_some()
                 || packet.flat_integer.is_some()
@@ -1804,7 +1837,7 @@ fn submit_bound(
             && !needs_bands
             && !c.force_tile_rows
             && (ds.is_none() || i.reset_zs)
-            && i.pending.iter().any(|p| p.extra.is_some())
+            && (c.trace_lists || i.pending.iter().any(Packet::mesh))
             && let Some(color) = i.clear
             && i.triangle_runs(layout.operations, &mut counts, true)
                 .is_some()
@@ -1871,7 +1904,12 @@ fn submit_bound(
         return Ok(submission.start(device, i));
     };
     let submitted = match commands {
-        Direct::Lists(batch) => device.submit_lists(batch, target, u64::from(dst.offset), ds, &[]),
+        Direct::Lists(mut batch) => {
+            if c.trace_lists {
+                batch.trace_timestamps();
+            }
+            device.submit_lists(batch, target, u64::from(dst.offset), ds, &[])
+        }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             if multi {
                 let targets = colors.each_ref().map(|p| {

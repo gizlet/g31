@@ -5,6 +5,7 @@ use super::*;
 pub(super) mod conventional;
 #[cfg(test)]
 mod gather;
+mod indexed;
 mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;

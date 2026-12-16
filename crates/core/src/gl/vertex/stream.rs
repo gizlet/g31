@@ -199,7 +199,19 @@ impl Layout {
             state.uv = None;
             state.colors = None;
             state.position_z = None;
-            arrays.push(g31_linux::TriangleArrays {
+            if let Some(indexed) = &packet.indexed {
+                if image.is_some() {
+                    return Err(INVALID_OPERATION);
+                }
+                arrays.push(g31_linux::ListDraw::Indexed {
+                    mesh: &indexed.mesh,
+                    program: &packet.state.program,
+                    uniforms: &packet.state.values,
+                    state,
+                });
+                continue;
+            }
+            arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program: &packet.state.program,
                 uniforms: &packet.state.values,
                 texture: image.as_ref().map(|t| &t.image),
@@ -210,17 +222,16 @@ impl Layout {
                 uv: packet.uv.as_deref(),
                 colors: packet.colors.as_deref(),
                 extra: packet.extra.as_deref(),
-            });
+            }));
         }
-        g31_linux::PreparedLists::prepare(size, stride, clear, &arrays, self.attached).map_err(
-            |e| {
+        g31_linux::PreparedLists::prepare_draws(size, stride, clear, &arrays, self.attached)
+            .map_err(|e| {
                 if e.kind() == io::ErrorKind::OutOfMemory {
                     OUT_OF_MEMORY
                 } else {
                     INVALID_OPERATION
                 }
-            },
-        )
+            })
     }
 
     pub(super) fn commands<'a>(
@@ -273,17 +284,17 @@ impl Layout {
                 break;
             };
             let state = self.raster(packet, height, dst.samples)?;
+            let extra = packet.fallback_extra()?;
             for v in 0..packet.primitives() {
-                let points = if packet.generated.is_some() {
-                    [[0.; 2]; 3]
-                } else {
-                    packet.vertices[v]
-                };
+                let (points, z) = packet.fallback_points(v);
                 for side in 0..packet.raster.passes() {
-                    let (native, external) =
+                    let (mut native, external) =
                         polygon::state_for(packet, state, v, side, dst.size, has_depth)?;
+                    if let Some(z) = z {
+                        native.position_z = Some(z);
+                    }
                     let draw = RasterDraw {
-                        extra: packet.extra.as_ref().map(|rows| &rows[v]),
+                        extra: extra.map(|rows| &rows[v]),
                         occlusion: packet
                             .occlusion
                             .as_ref()

@@ -127,6 +127,16 @@ impl Inputs {
         }
         Ok(())
     }
+    pub(super) fn indexed_fits(&self, state: &Recorded, capture: &indexed::Capture) -> bool {
+        self.projected(
+            capture.mesh.triangles(),
+            allocation(&state.values) + capture.reserved_bytes(),
+            Entry::Draw,
+            0,
+            self.budget.expansion,
+        )
+        .is_ok()
+    }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
         let streams = packet.generated.as_ref().map_or(0, |g| {
             size_of::<geometry::Generated>() + allocation(&g.outputs)
@@ -143,7 +153,11 @@ impl Inputs {
             + packet.uv.as_ref().map_or(0, allocation)
             + packet.colors.as_ref().map_or(0, allocation)
             + packet.flat_integer.as_ref().map_or(0, allocation)
-            + packet.extra.as_ref().map_or(0, allocation);
+            + packet.extra.as_ref().map_or(0, allocation)
+            + packet
+                .indexed
+                .as_ref()
+                .map_or(0, |mesh| mesh.reserved_bytes());
         let next = self.projected(
             packet.primitives() * packet.raster.passes(),
             streams,
