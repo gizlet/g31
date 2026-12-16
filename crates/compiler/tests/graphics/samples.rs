@@ -192,3 +192,94 @@ fn dead_first_lookup_cannot_redirect_the_second_result_or_its_coordinates() {
     assert_eq!(calls, 1);
     assert_eq!(out[0], Some([1., 0.25, 0.25, 0.875]));
 }
+
+fn normalized_messages(p: &Program) -> Vec<u32> {
+    p.code()[p.fragment_entry()..]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .filter_map(|&words| {
+            let q = u128::from_le_bytes(words);
+            match (q >> 118) & 31 {
+                1 | 3 => Some((((q >> 66) & 0x1ffff) | ((q & 7) << 17)) as u32),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn coordinate_aliases_keep_original_uv_and_shared_uniform_lanes() {
+    let p = shader(
+        "uniform vec2 factor;
+        void main(){
+            vec4 a=texture(texA,uv.yx);
+            float k=factor.x;
+            vec2 q=vec2(uv.x*k+k,uv.y*factor.y);
+            vec4 b=texture(texB,q);
+            vec4 c=texture(texB,vec2(uv.y,k*k));
+            vec4 d=texture(texA,uv);
+            color=vec4(a.x+b.y,c.x,d.y,a.y);
+        }",
+    )
+    .unwrap();
+    assert_eq!(
+        normalized_messages(&p),
+        [0x50304, 0x58008, 0x58448, 0x58448, 0x58008]
+    );
+    let push = p.push(Stage::Fragment, [640, 480], &[-1.25, 0.75]).unwrap();
+    let mut calls = Vec::new();
+    let out = clauses::model_samples(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        [[0.25, 0.625, f32::NAN, f32::NAN]],
+        |_, _| {},
+        |slot, x, y| {
+            calls.push((slot, x, y));
+            [x, y, 0., 1.]
+        },
+    );
+    assert_eq!(
+        calls,
+        [
+            (0, 0.625, 0.25),
+            (1, -1.5625, 0.46875),
+            (1, 0.625, 1.5625),
+            (0, 0.25, 0.625)
+        ]
+    );
+    assert_eq!(out.0[0], Some([1.09375, 0.625, 0.625, 0.25]));
+}
+
+#[test]
+fn a_full_carry_bank_reloads_instead_of_losing_the_last_two_components() {
+    // Phase two keeps four prior components while reserving four running
+    // sums. The live set fills all eight slots before the third sample.
+    let p = shader(
+        "void main(){
+        vec4 a=texture(texA,uv);
+        vec4 b=texture(texB,uv.yx);
+        vec4 c=texture(texA,uv*2.0);
+        color=a+b+c;
+    }",
+    )
+    .unwrap();
+    assert_eq!(
+        normalized_messages(&p),
+        [0x50304, 0x58008, 0x50304, 0x58448, 0x50304, 0x58008]
+    );
+    let push = p.push(Stage::Fragment, [32, 32], &[]).unwrap();
+    let mut calls = Vec::new();
+    let out = clauses::model_samples(
+        &p.code()[p.fragment_entry()..],
+        &push,
+        [[0.25, 0.625, f32::NAN, f32::NAN]],
+        |_, _| {},
+        |slot, x, y| {
+            calls.push((slot, x, y));
+            [x, y, calls.len() as f32, slot as f32]
+        },
+    );
+    assert_eq!(calls, [(0, 0.25, 0.625), (1, 0.625, 0.25), (0, 0.5, 1.25)]);
+    assert_eq!(out.0[0], Some([1.375, 2.125, 6., 1.]));
+}

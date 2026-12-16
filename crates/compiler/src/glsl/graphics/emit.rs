@@ -646,6 +646,7 @@ impl Emitter<'_> {
         }
         let mut free = scratch;
         let mut loaded = None;
+        let mut pushed: Option<(usize, u8, u8)> = None;
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
@@ -681,7 +682,7 @@ impl Emitter<'_> {
                 temp
             };
             let r = |node: usize| self.assigned[node];
-            let op = match e {
+            let mut op = match e {
                 Expr::Input(crate::Type::F32, slot @ 80..=95)
                     if !self.shader.attributes.is_empty() =>
                 {
@@ -739,6 +740,29 @@ impl Emitter<'_> {
                     dst,
                     op: joint::arithmetic(e, r, line)?,
                 },
+            };
+            // Only consume a fresh, local push if this operation accounts
+            // for every remaining use. A bound coordinate or saved texture
+            // value is never the result of that push.
+            if let Some((id, src, word)) = pushed
+                && let Op::Arithmetic { op: alu, .. } = op
+                && matches!(
+                    alu,
+                    Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+                )
+                && usize::from(self.refs[id]) == e.sources().filter(|&v| v == id).count()
+            {
+                self.instructions.pop();
+                op = Op::ArithmeticPush {
+                    dst,
+                    op: alu,
+                    src,
+                    word,
+                };
+            }
+            pushed = match op {
+                Op::Push { dst, word } if !bound.is_empty() => Some((i, dst, word)),
+                _ => None,
             };
             self.emit(op)?;
             self.assigned[i] = dst;

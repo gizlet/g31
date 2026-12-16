@@ -118,6 +118,9 @@ pub(super) fn model_samples<const N: usize>(
                 let texture = ((add >> 6) & 7) as usize;
                 assert_eq!((add >> 10) & 7, texture as u32);
                 let sampled = sample(texture, r[8], r[9]);
+                // Force coordinate and texture lifetimes to stay separate.
+                // A later lookup must reload or explicitly save its UV.
+                r[8..12].fill(f32::NAN);
                 r[..4].copy_from_slice(&sampled);
             }
             opcode if opcode & !(15 << 6) == 0xc0808 => {
