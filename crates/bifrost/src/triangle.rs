@@ -1,6 +1,7 @@
 //! One nonindexed opaque triangle for the JM graphics path. Communicate
 //! input positions and color through attribute and push data, with reusable
 //! executable code. Each draw owns fresh tiler context, heap and writebacks.
+pub mod list;
 use crate::{
     CLEAR_BYTES, ClearPass, Color, Error, JobType, Layout, Samples, Surface, Target, Tiler, double,
     end, isa, single, word,
