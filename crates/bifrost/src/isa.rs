@@ -165,6 +165,47 @@ pub(crate) fn full_ports(dst: u8, src: &[u8], add: bool) -> Result<(u128, u32), 
     Ok((bits, selectors))
 }
 
+// Replace every use of one rematerialized register by a single FAU
+// selector. Allocate ports for the remaining sources in original order.
+// Mesa ISA.xml FMA.f32 and FADD.f32 allow selectors 4 and 5 in all
+// source positions. FMUL keeps its implicit selector 3 (negative zero).
+fn arithmetic_push(dst: u8, op: Alu, src: u8, word: u8) -> Result<[u8; 16], Error> {
+    if word >= 64
+        || !matches!(
+            op,
+            Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+        )
+    {
+        return Err(Error::InvalidUniform);
+    }
+    encode_alu(dst, op, false, |dst, sources, add| {
+        if src >= 16 || !sources.contains(&src) {
+            return Err(Error::InvalidRegister);
+        }
+        let mut physical = [0; 3];
+        let mut n = 0;
+        for &r in sources {
+            if r != src {
+                physical[n] = r;
+                n += 1;
+            }
+        }
+        let (registers, mut available) = ports(dst, &physical[..n], add)?;
+        let mut selectors = 0;
+        for (i, &r) in sources.iter().enumerate() {
+            let select = if r == src {
+                4 + u32::from(word & 1)
+            } else {
+                let port = available & 7;
+                available >>= 3;
+                port
+            };
+            selectors |= select << (i * 3);
+        }
+        Ok((registers | u128::from(0x80 + word / 2), selectors))
+    })
+}
+
 /// Emit one arithmetic clause. Set before_store for the last computation,
 /// which announces a STORE in the successor and waits on memory slot zero.
 pub fn alu(dst: u8, op: Alu, before_store: bool) -> Result<[u8; 16], Error> {
@@ -495,6 +536,13 @@ pub enum GraphicsOp {
         dst: u8,
         op: Alu,
     },
+    /// Same operation with every read of src supplied by one push word.
+    ArithmeticPush {
+        dst: u8,
+        op: Alu,
+        src: u8,
+        word: u8,
+    },
     Viewport(u8),
     VaryingAddress(u8),
     StoreVarying,
@@ -552,6 +600,7 @@ impl GraphicsOp {
                     | SelectWord { .. }
                     | Move { .. }
                     | Arithmetic { .. }
+                    | ArithmeticPush { .. }
                     | Interpolate
                     | PointCoord
                     | InterpolateClip(_)
@@ -782,11 +831,16 @@ impl GraphicsOp {
                     header,
                 )
             }
-            Arithmetic { dst, op } => {
+            Arithmetic { dst, op } | ArithmeticPush { dst, op, .. } => {
                 if matches!(op, Alu::Uniform(_) | Alu::GlobalInvocationX) {
                     return Err(Error::InvalidUniform);
                 }
-                let bits = u128::from_le_bytes(alu(dst, op, false)?);
+                let bytes = if let ArithmeticPush { src, word, .. } = self {
+                    arithmetic_push(dst, op, src, word)?
+                } else {
+                    alu(dst, op, false)?
+                };
+                let bits = u128::from_le_bytes(bytes);
                 ((bits & ((1 << 83) - 1)) | (header << 83)).to_le_bytes()
             }
             Viewport(axis) => {

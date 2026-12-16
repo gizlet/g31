@@ -156,6 +156,7 @@ impl Emitter<'_> {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
                 continue;
             }
+            let start = self.instructions.len();
             for s in node.sources() {
                 self.ensure(s, &mut regs, &mut free)?;
             }
@@ -174,7 +175,21 @@ impl Emitter<'_> {
                 }
             }
             let dst = allocate(&mut free, line)?;
-            self.emit(Op::Arithmetic { dst, op })?;
+            // A rematerialized scalar never survives this node. Only fold
+            // its last push, leaving any other pair in a real register.
+            // Source slots (including duplicate uses) retain their order.
+            if !vertex
+                && matches!(
+                    op,
+                    Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+                )
+                && let Some(&Op::Push { dst: src, word }) = self.instructions[start..].last()
+            {
+                self.instructions.pop();
+                self.emit(Op::ArithmeticPush { dst, op, src, word })?;
+            } else {
+                self.emit(Op::Arithmetic { dst, op })?;
+            }
             regs[i] = dst;
         }
         // Parallel copy. Evacuate results in the output bank before any

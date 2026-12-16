@@ -19,6 +19,62 @@ fn wd(b: &[u8], at: usize) -> u32 {
 }
 
 #[test]
+fn fp32_push_operands_preserve_position_sign_and_physical_ports() {
+    use g31_bifrost::isa::Alu::*;
+    let encode = |op, src, word| {
+        GraphicsOp::ArithmeticPush {
+            dst: 15,
+            op,
+            src,
+            word,
+        }
+        .encode(Some(GraphicsOp::AlphaTest))
+    };
+    for word in 0u8..64 {
+        for (op, inputs, base) in [
+            (FAdd(15, 2), &[15, 2][..], 0x2c0000),
+            (FSub(2, 15), &[2, 15], 0x2c0100),
+            (FMul(0, 0), &[0, 0], 0x0400c0),
+            (Fma(15, 2, 7), &[15, 2, 7], 0),
+            (Fma(1, 15, 1), &[1, 15, 1], 0),
+            (Fma(0, 0, 0), &[0, 0, 0], 0),
+        ] {
+            for &src in inputs {
+                let bytes = encode(op, src, word).unwrap();
+                let bits = u128::from_le_bytes(bytes);
+                let get = |start: u32, n: u32| ((bits >> start) & ((1 << n) - 1)) as u32;
+                assert_eq!(get(16, 6), 15);
+                assert_eq!(get(8, 8), 0x80 + u32::from(word / 2));
+                assert_eq!(get(118, 5), 0);
+                assert_eq!(get(123, 5), 13);
+                let fma = get(43, 23);
+                assert_eq!(fma >> (3 * inputs.len()), base >> (3 * inputs.len()));
+                for (i, &r) in inputs.iter().enumerate() {
+                    let selector = (fma >> (3 * i)) & 7;
+                    if r == src {
+                        assert_eq!(selector, 4 + u32::from(word & 1));
+                    } else {
+                        // At most two physical sources remain, both below r16.
+                        assert!(selector < 2);
+                        assert_eq!(
+                            get(28 + 5 * selector, if selector == 0 { 5 } else { 6 }),
+                            u32::from(r)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(encode(FAdd(1, 2), 1, 64), Err(Error::InvalidUniform));
+    assert_eq!(encode(Fma(0, 1, 2), 3, 4), Err(Error::InvalidRegister));
+    assert_eq!(encode(FSub(15, 16), 15, 2), Err(Error::InvalidRegister));
+    assert_eq!(encode(FMul(16, 2), 16, 7), Err(Error::InvalidRegister));
+    assert!(encode(Uniform(0), 1, 1).is_err());
+    assert!(encode(Add(0, 1), 1, 1).is_err());
+    assert!(encode(Floor(1), 1, 1).is_err());
+}
+
+#[test]
 fn indexed_attribute_and_smooth_input_machine_words() {
     use GraphicsOp::*;
     // Decode the split ADD opcode, staging base, wait mask and the two

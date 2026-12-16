@@ -80,6 +80,19 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         // Each iteration still converts its induction variable. The sine
         // and cosine of each of two arguments share phase and table reads.
         assert_eq!(count(0x3cbc0), 24);
+        // Check direct FAU reads in actual arithmetic, excluding MOV.i32.
+        // At least one dynamic parameter and one constant must be encoded.
+        let mut direct = [false; 2];
+        for &bytes in words {
+            let bits = u128::from_le_bytes(bytes);
+            let op = ((bits >> 43) & 0x7f_ffff) as u32;
+            let pair = ((bits >> 8) & 0xff) as usize;
+            if pair >= 0x80 && (op < 512 || matches!(op & !63, 0x2c0000 | 0x2c0100 | 0x0400c0)) {
+                assert!((0..3).any(|i| matches!((op >> (3 * i)) & 7, 4 | 5)));
+                direct[usize::from(pair >= 0x82)] = true;
+            }
+        }
+        assert_eq!(direct, [true, true]);
         for op in [0x67a80, 0x67a88] {
             assert_eq!(count(op), 48);
         }
