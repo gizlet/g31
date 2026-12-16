@@ -78,6 +78,7 @@ impl Device {
         pixels.charge_texture(charge, None)?;
         buffer.charge_texture(&table_charge, Some(&pixels))?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: Some(pixels),
             info,

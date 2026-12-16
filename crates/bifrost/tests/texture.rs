@@ -347,3 +347,103 @@ fn texture_clause_consumes_interpolated_xy_and_announces_wait() {
     assert_eq!((high >> 11) & 255, 0x41);
     assert_eq!(high >> 27, 13);
 }
+
+#[test]
+fn texs_pair_uses_matching_units_implicit_lod_and_waits_for_each_response() {
+    for unit in 0..2 {
+        let next = Sample2DAt(1 - unit);
+        let sample = Sample2DAt(unit).encode(Some(next)).unwrap();
+        if unit == 0 {
+            assert_eq!(sample, Sample2D.encode(Some(next)).unwrap());
+        }
+        let add = ((word(&sample, 0) & 7) << 17) | ((word(&sample, 8) >> 2) & 0x1ffff);
+        assert_eq!(add & 0xfc000, 0x58000);
+        assert_eq!(add & 63, 8);
+        assert_eq!((add >> 6) & 7, u32::from(unit));
+        assert_eq!((add >> 10) & 7, u32::from(unit));
+        assert_eq!(add & ((1 << 9) | (1 << 13)), 0);
+        let header = word(&sample, 12);
+        assert_eq!((header >> 5) & 63, 0);
+        assert_eq!((header >> 11) & 255, 1);
+        assert_eq!((header >> 19) & 7, 0);
+        assert_eq!((header >> 22) & 31, 3);
+        assert_eq!(header >> 27, 3);
+    }
+    for bad in [2, 7, 255] {
+        assert!(Sample2DAt(bad).encode(Some(Blend)).is_err());
+        assert!(Interpolate.encode(Some(Sample2DAt(bad))).is_err());
+    }
+    assert_ne!(
+        SampleDepth.encode(Some(Blend)).unwrap(),
+        Sample2DAt(1).encode(Some(Blend)).unwrap()
+    );
+}
+
+#[test]
+fn two_sampler_headers_are_contiguous_but_keep_independent_mip_tables() {
+    use g31_bifrost::triangle::{Addresses, Triangle};
+    let a = Addresses {
+        geometry: 0x04000000,
+        fragment: 0x05000000,
+        code: 0x06000000,
+        heap: 0x07000000,
+        target: 0x08000000,
+    };
+    let t = Triangle {
+        size: [64, 64],
+        stride: 256,
+        points: [[-1., -1.], [1., -1.], [0., 1.]],
+        color: [0; 4],
+        clear: [0; 4],
+    };
+    let mut jobs = t.encode(a, 0x809).unwrap();
+    jobs.bind_smooth_streams(a.geometry, 2).unwrap();
+    let first = mip_descriptor(
+        Format::Rgba8,
+        Sampler {
+            min: Filter::Linear,
+            mag: Filter::Linear,
+            mip: Some(Filter::Linear),
+            wrap: [Wrap::Repeat; 2],
+        },
+        SamplerParams::default(),
+    )
+    .unwrap();
+    let second = Texture2D {
+        size: [32, 32],
+        format: Format::Bgra8,
+        srgb: true,
+        mips: &[LEVEL],
+    }
+    .encode(DESC + 4096, Sampler::NEAREST)
+    .unwrap();
+    let tables = [first, second];
+    let mut g = jobs.geometry;
+    pair::bind(&mut g, a.geometry, &tables).unwrap();
+    pair::validate(&g, a.geometry, &tables).unwrap();
+    assert_eq!(&g[2112..2144], &first[..32]);
+    assert_eq!(&g[2144..2176], &second[..32]);
+    assert_eq!(&g[2176..2208], &first[32..64]);
+    assert_eq!(&g[2208..2240], &second[32..64]);
+    assert_eq!(word(&g, 520), 0x20002);
+    assert_eq!(u64::from(word(&g, 352)), a.geometry + 2112);
+    assert_eq!(u64::from(word(&g, 360)), a.geometry + 2176);
+    assert_eq!(u64::from(word(&g, 2128)), DESC + 64);
+    assert_eq!(u64::from(word(&g, 2160)), DESC + 4096 + 64);
+    let before = g;
+    assert!(pair::bind(&mut g, a.geometry, &tables).is_err());
+    assert_eq!(before, g);
+    for at in (2112..2240).chain([352, 360, 520, 522, 144]) {
+        g[at] ^= 1;
+        assert!(
+            pair::validate(&g, a.geometry, &tables).is_err(),
+            "field {at}"
+        );
+        g[at] ^= 1;
+    }
+    let mut bad = tables;
+    bad[1][16..24].copy_from_slice(&(a.geometry + 2112).to_le_bytes());
+    assert!(pair::bind(&mut jobs.geometry, a.geometry, &bad).is_err());
+    jobs.bind_clip_streams(a.geometry, 2).unwrap();
+    assert!(pair::bind(&mut jobs.geometry, a.geometry, &tables).is_err());
+}

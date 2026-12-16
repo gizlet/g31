@@ -140,6 +140,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         advanced: Default::default(),
         varying: None,
         sampler: None,
+        second_sampler: None,
         buffer_class: None,
         sampled_binding: None,
         uv: None,

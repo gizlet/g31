@@ -21,6 +21,7 @@ mod retirement {
     fn base(d: &Device, handle: u32) -> SampledImage {
         let buffer = Buffer::retirement_fixture_at(d, handle);
         SampledImage {
+            second: None,
             info: TextureInfo::probe(buffer.mapping()),
             buffer,
             source: None,
@@ -30,6 +31,7 @@ mod retirement {
     fn rebound(d: &Device, handle: u32, previous: &SampledImage) -> SampledImage {
         let buffer = Buffer::retirement_fixture_at(d, handle);
         SampledImage {
+            second: None,
             info: previous.info.rebound(
                 buffer.mapping(),
                 Sampler::NEAREST,

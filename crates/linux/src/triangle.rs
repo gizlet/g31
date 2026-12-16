@@ -63,6 +63,7 @@ fn graph(
         code_offset: 0,
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
+        secondary: None,
         texel_extent: None,
         fetch: None,
         polygon: None,
@@ -93,6 +94,7 @@ struct Record<'a> {
     code_offset: u64,
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
+    secondary: Option<&'a raster::TextureInfo>,
     texel_extent: Option<u32>,
     fetch: Option<vertices::Fetch>,
     polygon: Option<polygon::Fetch>,
@@ -100,6 +102,12 @@ struct Record<'a> {
     blends: batch::blends::Calls,
     vertices: usize,
     programmable: bool,
+}
+
+impl Record<'_> {
+    fn textures(&self) -> impl Iterator<Item = raster::TextureInfo> {
+        self.texture.into_iter().chain(self.secondary.copied())
+    }
 }
 
 /// Validate all indirect fetches against the linked shader, independent
@@ -292,6 +300,13 @@ fn batch_graph(
     for (i, record) in records.iter().enumerate() {
         let g = record.geometry;
         let program = record.program;
+        if program.map_or(record.secondary.is_some(), |p| {
+            !raster::pair::matches(p, record.secondary.is_some())
+        }) || record.secondary.is_some()
+            && (record.fetch.is_some() || record.texture.is_none_or(|t| !raster::pair::ordinary(t)))
+        {
+            return Err(invalid("mismatched linked texture tables"));
+        }
         let code_bytes = record.code_bytes;
         code.executable(record.code_offset, code_bytes)
             .map_err(io::Error::other)?;
@@ -532,65 +547,127 @@ fn batch_graph(
         if let Some(binding) = buffer {
             binding.reference(record, &mut space, tiler, arena, &mut first, &mut second)?;
         } else if program.is_some_and(Program::needs_sampled_image) {
-            let info = record.texture.ok_or(invalid("missing sampled texture"))?;
-            let m = info.mapping;
-            if [a, b, c, d].contains(&m.bo())
-                || writes(m.bo())
-                || depth.is_some_and(|z| z.mapping.bo() == m.bo())
-            {
-                return Err(invalid("invalid texture binding"));
-            }
-            let bo = space.insert(m).map_err(io::Error::other)?;
-            let paired = info.plane().is_some_and(|p| p.depth_pair);
-            if program.is_some_and(Program::restores_depth) != paired
-                || paired && depth.is_none()
-                || ptr(g, 520) as u32 != if paired { 0x20001 } else { 0x10001 }
-            {
-                return Err(invalid("missing texture and sampler counts"));
-            }
-            let table_size = if paired { 64 } else { 32 };
-            let texture = Address::new(bo, 0, table_size);
-            let sampler = Address::new(bo, table_size, 32);
-            let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
-            let bytes = info.descriptor_with_features(texture_features)?;
-            let source = if let Some(mapping) = info.separate_storage() {
-                let source = mapping.bo();
-                let separated = disjoint_target && info.separated(dst, output_start..output_end)?;
-                if [a, b, c, d, bo].contains(&source)
-                    || writes(source) && !separated
-                    || depth.is_some_and(|z| z.mapping.bo() == source)
+            use g31_bifrost::texture::pair;
+            let primary = record.texture.ok_or(invalid("missing sampled texture"))?;
+            let views = if let Some(&other) = record.secondary {
+                // Both heads live in geometry; neither old descriptor
+                // nor pixel storage may alias a writer or private arena.
+                let overlaps = |m: Mapping| {
+                    [geom, frag, code, heap, dst]
+                        .iter()
+                        .any(|b| b.reservation == m.reservation)
+                        || depth.is_some_and(|d| d.mapping.reservation == m.reservation)
+                        || mrt.is_some_and(|f| {
+                            f.slots
+                                .iter()
+                                .flatten()
+                                .any(|p| p.mapping.reservation == m.reservation)
+                        })
+                };
+                if record
+                    .textures()
+                    .any(|t| overlaps(t.mapping) || t.separate_storage().is_some_and(overlaps))
                 {
-                    return Err(invalid("texture feedback or aliased output"));
+                    return Err(invalid("sampled texture pair aliases draw storage"));
                 }
-                space.insert(mapping).map_err(io::Error::other)?
+                let descriptors = raster::pair::descriptors(primary, other, texture_features)?;
+                pair::validate(g, geom.gpu_va + (i * GEOMETRY_BYTES) as u64, &descriptors)
+                    .map_err(io::Error::other)?;
+                Some(descriptors)
             } else {
-                bo
+                None
             };
-            let offset = info
-                .plane()
-                .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
-            first.reference(tiler, texture, ptr(g, 352));
-            first.reference(tiler, sampler, ptr(g, 360));
-            second.indirect(arena, texture);
-            second.indirect(arena, sampler);
-            for chain in [&mut first, &mut second] {
-                chain.reference(texture, level, ptr(&bytes, 16));
-                if paired {
-                    chain.reference(texture, level, ptr(&bytes, 48));
+            for (unit, info) in record.textures().enumerate() {
+                let m = info.mapping;
+                if [a, b, c, d].contains(&m.bo())
+                    || writes(m.bo())
+                    || depth.is_some_and(|z| z.mapping.bo() == m.bo())
+                {
+                    return Err(invalid("invalid texture binding"));
                 }
-                let mut base = offset;
-                for mip in 0..usize::from(info.levels) {
-                    if let Some(external) = info.external(mip) {
-                        base = external.offset.into();
+                let bo = space.insert(m).map_err(io::Error::other)?;
+                let paired = info.plane().is_some_and(|p| p.depth_pair);
+                if program.is_some_and(Program::restores_depth) != paired
+                    || paired && depth.is_none()
+                    || ptr(g, 520) as u32
+                        != if views.is_some() {
+                            0x20002
+                        } else if paired {
+                            0x20001
+                        } else {
+                            0x10001
+                        }
+                {
+                    return Err(invalid("missing texture and sampler counts"));
+                }
+                let table_size = if paired { 64 } else { 32 };
+                let (texture, sampler) = if views.is_some() {
+                    (
+                        geo(pair::TEXTURES as u64, 64),
+                        geo(pair::SAMPLERS as u64, 64),
+                    )
+                } else {
+                    (
+                        Address::new(bo, 0, table_size),
+                        Address::new(bo, table_size, 32),
+                    )
+                };
+                let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
+                let one;
+                let bytes = if let Some(tables) = &views {
+                    &tables[unit]
+                } else {
+                    one = info.descriptor_with_features(texture_features)?;
+                    &one
+                };
+                let source = if let Some(mapping) = info.separate_storage() {
+                    let source = mapping.bo();
+                    let separated =
+                        disjoint_target && info.separated(dst, output_start..output_end)?;
+                    if [a, b, c, d, bo].contains(&source)
+                        || writes(source) && !separated
+                        || depth.is_some_and(|z| z.mapping.bo() == source)
+                    {
+                        return Err(invalid("texture feedback or aliased output"));
                     }
-                    let at = table_size as usize + 32 + 16 * mip;
-                    let (va, size) = info.mip_span(mip, ptr(&bytes, at), ptr(&bytes, at + 8))?;
-                    let pixels = Address::new(source, base, size);
-                    chain.reference(level, pixels, va);
-                    base += size;
+                    space.insert(mapping).map_err(io::Error::other)?
+                } else {
+                    bo
+                };
+                let offset = info
+                    .plane()
+                    .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
+                if unit == 0 {
+                    first.reference(tiler, texture, ptr(g, 352));
+                    first.reference(tiler, sampler, ptr(g, 360));
+                    second.indirect(arena, texture);
+                    second.indirect(arena, sampler);
+                }
+                for chain in [&mut first, &mut second] {
+                    let pointer = if views.is_some() {
+                        ptr(g, pair::TEXTURES + 32 * unit + 16)
+                    } else {
+                        ptr(bytes, 16)
+                    };
+                    chain.reference(texture, level, pointer);
+                    if paired {
+                        chain.reference(texture, level, ptr(bytes, 48));
+                    }
+                    let mut base = offset;
+                    for mip in 0..usize::from(info.levels) {
+                        if let Some(external) = info.external(mip) {
+                            base = external.offset.into();
+                        }
+                        let at = table_size as usize + 32 + 16 * mip;
+                        let (va, size) = info.mip_span(mip, ptr(bytes, at), ptr(bytes, at + 8))?;
+                        let pixels = Address::new(source, base, size);
+                        chain.reference(level, pixels, va);
+                        base += size;
+                    }
                 }
             }
         } else if record.texture.is_some()
+            || record.secondary.is_some()
             || ptr(g, 352) != 0
             || ptr(g, 360) != 0
             || ptr(g, 520) as u32 != 0

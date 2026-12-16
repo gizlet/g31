@@ -118,7 +118,7 @@ pub(super) fn validate_roles(
         reserved.extend(r.fetch.map(|f| f.mapping.reservation));
         reserved.extend(r.indirect.map(|(m, _)| m.reservation));
         reserved.extend(r.polygon.map(|f| f.mapping.reservation));
-        if let Some(info) = r.texture {
+        for info in r.textures() {
             if let Some(binding) = info.texels() {
                 let id = binding.table.reservation;
                 let image = (binding.table, binding.source, binding.descriptor);

@@ -1651,7 +1651,7 @@ fn submit_bound(
             .state
             .texture
             .as_ref()
-            .map(|s| s.prepare(device))
+            .map(|s| s.prepare_draw(device, packet.state.second_texture.as_deref()))
             .transpose()
         {
             Ok(t) => images.push(t),

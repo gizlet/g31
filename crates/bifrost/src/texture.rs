@@ -2,6 +2,7 @@
 //! The surface array follows the two 32-byte descriptors, with one
 //! 16-byte pointer/stride entry for each mip. Keep each mip BO resident.
 mod format;
+pub mod pair;
 use crate::{Error, Layout, Surface, double, end, word};
 pub use format::{BlockFormat, Format};
 

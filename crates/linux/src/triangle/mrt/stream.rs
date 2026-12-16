@@ -380,6 +380,10 @@ impl<'a> Pass<'a> {
                     || t.stride != primary.target.stride
                     || t.points.iter().flatten().any(|v| !v.is_finite())
                     || d.program.uniform_words() != d.uniforms.len()
+                    || !super::super::raster::pair::matches(
+                        d.program,
+                        draw.texture.is_some_and(|image| image.second.is_some()),
+                    )
                     || !super::super::texel::matches_image(
                         d.program,
                         draw.texture.map(|image| image.info),
@@ -391,7 +395,9 @@ impl<'a> Pass<'a> {
                 vertex_bindings(d.program, &draw.state)?;
                 if let Some(image) = draw.texture {
                     image.validate(device)?;
-                    if feedback(&image.buffer) || image.source.as_ref().is_some_and(feedback) {
+                    if image.views().any(|view| {
+                        feedback(&view.buffer) || view.source.as_ref().is_some_and(feedback)
+                    }) {
                         return Err(invalid("MRT attachment sampled by the same draw pass"));
                     }
                 }

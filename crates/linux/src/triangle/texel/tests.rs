@@ -112,6 +112,7 @@ fn record<'a>(
         code_bytes: p.code().len() as u64,
         code_offset: 0,
         texture,
+        secondary: None,
         texel_extent: None,
         fetch: None,
         polygon: None,

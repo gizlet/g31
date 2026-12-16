@@ -258,6 +258,7 @@ impl Executable {
         if compiled.uniforms() != self.program.uniforms()
             || compiled.blocks() != self.program.blocks()
             || compiled.sampler() != self.program.sampler()
+            || compiled.second_sampler() != self.program.second_sampler()
             || compiled.buffer_sampler_type() != self.program.buffer_sampler_type()
             || compiled.size_only() != self.program.size_only()
             || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
@@ -282,7 +283,7 @@ impl Executable {
 struct Values {
     bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
-    sampler: i32,
+    samplers: [i32; 2],
 }
 #[derive(Clone)]
 enum Installed {
@@ -390,8 +391,10 @@ impl Link {
         let bin = binary.graphics()?;
         let index = location as usize;
         let values = lock(&bin.values);
-        if bin.program.sampler().is_some() && index == bin.program.uniforms().len() {
-            return Ok(UniformValue::Sampler(values.sampler));
+        if let Some(ordinal) = index.checked_sub(bin.program.uniforms().len())
+            && ordinal < bin.program.sampler_count()
+        {
+            return Ok(UniformValue::Sampler(values.samplers[ordinal]));
         }
         let u = bin.program.uniforms().get(index).ok_or(INVALID_OPERATION)?;
         if u.name.starts_with("gl_") {
@@ -545,15 +548,16 @@ impl Objects {
     pub(super) fn validate(&mut self, name: u32) -> Result<()> {
         self.program(name)?;
         let p = self.programs.get_mut(&name).unwrap();
-        // The current executable subset has at most one active sampler. No
-        // distinct sampler types can alias, but the selected unit must exist.
+        // A pair consists only of normalized sampler2D uniforms. The two
+        // uniforms may name the same unit, but both units must exist.
         p.validated = false;
         p.log.clear();
         if p.compute().is_some() {
             p.validated = true;
         } else if let Some(Installed::Graphics(bin)) = &p.executable {
-            if bin.program.sampler().is_some()
-                && (lock(&bin.values).sampler as usize) >= super::texture::UNITS
+            if lock(&bin.values).samplers[..bin.program.sampler_count()]
+                .iter()
+                .any(|&unit| unit as usize >= super::texture::UNITS)
             {
                 p.log
                     .push_str("sampler refers to an unavailable texture unit");
@@ -781,6 +785,7 @@ pub struct Recorded {
     pub(super) locations: [u8; 4],
     pub values: Vec<f32>,
     pub(super) texture: Option<super::texture::Sample>,
+    pub(super) second_texture: Option<Box<super::texture::Sample>>,
     // Count-only samplerBuffer programs require no sampled image.
     pub(super) texel_extent: Option<u32>,
 }
@@ -961,7 +966,7 @@ impl Binding {
                     values: Mutex::new(Values {
                         bindings,
                         numeric: values,
-                        sampler: 0,
+                        samplers: [0; 2],
                     }),
                 }));
                 link.log.clear();
@@ -1042,10 +1047,11 @@ impl Binding {
             return Ok(());
         }
         let bin = bin.graphics()?;
-        if bin.program.sampler().is_none() || location != bin.program.uniforms().len() as i32 {
-            return Err(INVALID_OPERATION);
-        }
-        lock(&bin.values).sampler = value;
+        let ordinal = (location as usize)
+            .checked_sub(bin.program.uniforms().len())
+            .filter(|&i| i < bin.program.sampler_count())
+            .ok_or(INVALID_OPERATION)?;
+        lock(&bin.values).samplers[ordinal] = value;
         Ok(())
     }
     /// Blend declarations belong to the installed executable. A failed
@@ -1079,10 +1085,10 @@ impl Binding {
         values
             .try_reserve_exact(program.uniform_words())
             .map_err(|_| OUT_OF_MEMORY)?;
-        let (sampler, bindings) = {
+        let ([sampler, other], bindings) = {
             let src = lock(&bin.values);
             values.extend_from_slice(&src.numeric);
-            (src.sampler, (!bin.gather.is_empty()).then(|| src.bindings))
+            (src.samplers, (!bin.gather.is_empty()).then(|| src.bindings))
         };
         // Never wait on an SSBO producer or texture while holding a
         // shared program lock. The installed executable pins this layout.
@@ -1118,7 +1124,15 @@ impl Binding {
         } else {
             return Err(INVALID_OPERATION);
         };
+        // Capture both levels and sampler parameters at the same draw
+        // boundary. Later active-unit and uniform changes cannot redirect it.
+        let second_texture = if !discard && program.second_sampler().is_some() {
+            Some(Box::new(self.textures.capture(other)?))
+        } else {
+            None
+        };
         Ok(Recorded {
+            second_texture,
             program,
             locations: bin.locations,
             values,

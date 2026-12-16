@@ -162,6 +162,7 @@ impl Device {
             &info.descriptor_with_features(self.info().texture_features)?,
         )?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: Some(source.clone()),
             info,

@@ -302,6 +302,7 @@ fn disabled_formats_and_guarded_resamples_fail_before_allocation() {
     assert_eq!(e.kind(), io::ErrorKind::Unsupported);
     let bo = Buffer::retirement_fixture(&d);
     let mut view = SampledImage {
+        second: None,
         info: TextureInfo {
             size: [4, 4],
             source: TextureSource::Inline(Format::Block(Bc4)),

@@ -32,8 +32,21 @@ pub(super) fn model_sample<const N: usize>(
     code: &[u8],
     push: &[u32],
     inputs: [[f32; 4]; N],
-    mut blend: impl FnMut(usize, [f32; 4]),
+    blend: impl FnMut(usize, [f32; 4]),
     mut sample: impl FnMut(f32, f32) -> [f32; 4],
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    model_samples(code, push, inputs, blend, |unit, u, v| {
+        assert_eq!(unit, 0);
+        sample(u, v)
+    })
+}
+
+pub(super) fn model_samples<const N: usize>(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; N],
+    mut blend: impl FnMut(usize, [f32; 4]),
+    mut sample: impl FnMut(usize, f32, f32) -> [f32; 4],
 ) -> ([Option<[f32; 4]>; 8], Option<f32>) {
     let mut coverage = None;
     let mut r = [f32::NAN; 16];
@@ -100,9 +113,11 @@ pub(super) fn model_sample<const N: usize>(
                     _ => x <= y,
                 };
             }
-            0x58008 => {
+            0x58008 | 0x58448 => {
                 assert_eq!((msg, sr), (3, 0));
-                let sampled = sample(r[8], r[9]);
+                let texture = ((add >> 6) & 7) as usize;
+                assert_eq!((add >> 10) & 7, texture as u32);
+                let sampled = sample(texture, r[8], r[9]);
                 r[..4].copy_from_slice(&sampled);
             }
             opcode if opcode & !(15 << 6) == 0xc0808 => {

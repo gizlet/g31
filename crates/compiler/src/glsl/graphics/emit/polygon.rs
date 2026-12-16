@@ -71,6 +71,11 @@ impl Program {
     /// Lazily assemble the two internal stages for polygon clipping. A
     /// single linked generation has one shared, immutable pair of binaries.
     pub fn polygon(&self) -> Option<&PolygonProgram> {
+        if self.second_sampler().is_some() {
+            // Expanded polygons cannot bind the second descriptor table.
+            // Do not expose a one-sampler variant of a two-sampler binary.
+            return None;
+        }
         if self.reads_instance_id() || self.flat_integer_attribute().is_some() {
             // This private capture spans instances and has just one push bank.
             return None;
@@ -329,6 +334,7 @@ fn metadata(p: &Program) -> Result<Program> {
         advanced: Default::default(),
         varying: None,
         sampler: None,
+        second_sampler: None,
         buffer_class: None,
         sampled_binding: None,
         uv: None,

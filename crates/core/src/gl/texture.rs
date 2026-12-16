@@ -212,8 +212,8 @@ struct Mips {
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
     pub(super) image: SampledImage,
-    _read: Option<g31_linux::ImageRead>,
-    _charge: Option<Arc<blocks::gpu::Charge>>,
+    _read: [Option<g31_linux::ImageRead>; 2],
+    _charge: [Option<Arc<blocks::gpu::Charge>>; 2],
 }
 impl Sample {
     pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
@@ -228,9 +228,24 @@ impl Sample {
         let view = self.descriptor(device)?;
         Ok(Prepared {
             image: view.image,
-            _read: pin,
-            _charge: view.charge,
+            _read: [pin, None],
+            _charge: [view.charge, None],
         })
+    }
+
+    pub(super) fn prepare_draw(
+        &self,
+        device: &Device,
+        other: Option<&Self>,
+    ) -> std::io::Result<Prepared> {
+        let mut first = self.prepare(device)?;
+        if let Some(second) = other {
+            let mut next = second.prepare(device)?;
+            first.image = device.sample_pair(&first.image, &next.image)?;
+            first._read[1] = next._read[0].take();
+            first._charge[1] = next._charge[0].take();
+        }
+        Ok(first)
     }
 
     fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {

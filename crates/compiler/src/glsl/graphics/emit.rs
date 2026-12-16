@@ -11,6 +11,7 @@ mod geometry;
 mod inputs;
 pub use geometry::{link_evaluation, link_geometry};
 mod polygon;
+mod samples;
 pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_feedback};
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 pub use polygon::PolygonProgram;
@@ -84,6 +85,7 @@ pub struct Program {
     advanced: super::targets::BlendSupport,
     varying: Option<String>,
     sampler: Option<String>,
+    second_sampler: Option<String>,
     buffer_class: Option<g31_bifrost::texel::Class>,
     sampled_binding: Option<(u32, u32)>,
     uv: Option<String>,
@@ -130,9 +132,8 @@ impl Program {
     /// linker, including uniforms shared by both stages.
     pub fn uses_uniform(&self, stage: Stage, index: usize) -> bool {
         let Some(uniform) = self.uniforms.get(index) else {
-            return index == self.uniforms.len()
-                && self.sampler.is_some()
-                && stage == Stage::Fragment;
+            return stage == Stage::Fragment
+                && self.sampler_at(index - self.uniforms.len()).is_some();
         };
         let words = uniform.word..uniform.word + uniform.components;
         if stage == Stage::Vertex && usize::from(uniform.word) < self.captured_inputs {
@@ -219,6 +220,20 @@ impl Program {
     /// index 0, both referencing one packed RGBA32F buffer (stride 16).
     pub fn varying(&self) -> Option<&str> {
         self.varying.as_deref()
+    }
+    /// GLSL sampler uniforms use tightly assigned descriptor ordinals.
+    pub fn second_sampler(&self) -> Option<&str> {
+        self.second_sampler.as_deref()
+    }
+    pub fn sampler_at(&self, slot: usize) -> Option<&str> {
+        match slot {
+            0 => self.sampler(),
+            1 => self.second_sampler(),
+            _ => None,
+        }
+    }
+    pub fn sampler_count(&self) -> usize {
+        usize::from(self.sampler.is_some()) + usize::from(self.second_sampler.is_some())
     }
     pub fn sampler(&self) -> Option<&str> {
         self.sampler.as_deref()
@@ -588,6 +603,15 @@ impl Emitter<'_> {
     }
 
     fn scalar_with(&mut self, root: usize, target: u8, scratch: u16) -> Result<()> {
+        self.scalar_bound(root, target, scratch, &[])
+    }
+    fn scalar_bound(
+        &mut self,
+        root: usize,
+        target: u8,
+        scratch: u16,
+        bound: &[Option<u8>],
+    ) -> Result<()> {
         let source = self.shader;
         let refs = &mut self.refs;
         refs.fill(0);
@@ -606,12 +630,21 @@ impl Emitter<'_> {
                 continue;
             }
             pending.push((i, true));
-            pending.extend(source.nodes[i].sources().rev().map(|s| (s, false)));
+            if !matches!(bound.get(i), Some(Some(_))) {
+                pending.extend(source.nodes[i].sources().rev().map(|s| (s, false)));
+            }
         }
         let mut free = scratch;
         for i in order {
             let line = source.lines[i];
             let e = source.nodes[i];
+            if let Some(&Some(src)) = bound.get(i) {
+                self.assigned[i] = src;
+                if i == root && target != src {
+                    self.emit(Op::Move { dst: target, src })?;
+                }
+                continue;
+            }
             if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = e {
                 let src = if slot < 4 {
                     8 + slot
@@ -1156,6 +1189,9 @@ impl Emitter<'_> {
                     slot += 1;
                 }
                 self.cuts.fragment_body = self.instructions.len();
+                if !self.shader.lookups.is_empty() {
+                    return self.sample_sequence(colors);
+                }
                 if self.direct_discard(colors)? || self.direct_tint(colors)? {
                     return Ok(());
                 }
@@ -1250,6 +1286,11 @@ fn dependencies(shader: &Shader<'_>, live: &mut [bool]) -> u128 {
         }
         if let Expr::Input(_, index) = node {
             mask |= 1 << index;
+            if let Some(access) = shader.lookups.iter().find(|t| t.result(i).is_some()) {
+                for id in access.uv {
+                    live[id] = true;
+                }
+            }
             if index < 4
                 && let Some(super::Fetch::Block(id)) = shader.fetch
             {
@@ -1585,7 +1626,8 @@ fn link_indexed(
 
 fn check_uniforms(vertex: &Shader<'_>, fragment: &Shader<'_>) -> Result<()> {
     for declared in &vertex.uniforms {
-        if Some(declared.name) == fragment.sampler {
+        if Some(declared.name) == fragment.sampler || Some(declared.name) == fragment.second_sampler
+        {
             return Err(error(declared.line, "sampler type mismatch"));
         }
         if let Some(other) = fragment.uniforms.iter().find(|d| d.name == declared.name)
@@ -1646,7 +1688,7 @@ fn link_bound(
     };
     let varying = if let Some(input) = fragment
         .input
-        .filter(|_| !fragment.sample_point && fragment_live & 15 != 0)
+        .filter(|_| !fragment.sample_point && fragment_live & super::lookups::ALL != 0)
     {
         let (output, value) = vertex
             .output
@@ -1780,6 +1822,7 @@ fn link_bound(
         broadcast,
         advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,
+        second_sampler: fragment.second_sampler.map(owned).transpose()?,
         buffer_class: fragment.buffer_sampler,
         sampled_binding: fragment.sampled_binding,
         varying,

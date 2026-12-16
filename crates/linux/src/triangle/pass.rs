@@ -217,6 +217,12 @@ impl RenderOp<'_> {
     fn triangles(&self, depth: bool) -> io::Result<usize> {
         Ok(match self {
             RenderOp::Draw(r) => {
+                if !super::raster::pair::matches(
+                    r.draw.program,
+                    r.texture.is_some_and(|image| image.second.is_some()),
+                ) {
+                    return Err(invalid("incompatible texture pair"));
+                }
                 super::batch::vertex_bindings(r.draw.program, &r.state)?;
                 if r.draw.program.output_mask() & !1 != 0 {
                     return Err(invalid("multiple shader outputs require MRT routing"));

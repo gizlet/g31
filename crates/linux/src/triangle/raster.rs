@@ -9,6 +9,7 @@ use g31_bifrost::{
 };
 use std::io;
 mod mips;
+pub(super) mod pair;
 mod texels;
 mod upload;
 pub use mips::{LinearMip, validate_mips};
@@ -16,6 +17,7 @@ pub use upload::{BlockSupport, texture_bytes};
 
 #[derive(Clone, Debug)]
 pub struct SampledImage {
+    pub(super) second: Option<std::sync::Arc<SampledImage>>,
     pub(super) buffer: Buffer,
     pub(super) source: Option<Buffer>,
     pub(super) info: TextureInfo,
@@ -32,7 +34,11 @@ impl SampledImage {
         mut self,
         charge: &std::sync::Arc<crate::TextureCharge>,
     ) -> io::Result<Self> {
-        if self.attachment_load || self.info.plane().is_some() || self.info.external(0).is_some() {
+        if self.second.is_some()
+            || self.attachment_load
+            || self.info.plane().is_some()
+            || self.info.external(0).is_some()
+        {
             return Err(invalid("attachment views do not own texture storage"));
         }
         self.info.check_owner(
@@ -51,7 +57,24 @@ impl SampledImage {
         }
     }
 
+    pub(super) fn views(&self) -> impl Iterator<Item = &SampledImage> {
+        std::iter::once(self).chain(self.second.as_deref())
+    }
     pub(super) fn validate(&self, device: &Device) -> io::Result<()> {
+        if let Some(second) = &self.second {
+            if self.attachment_load
+                || second.attachment_load
+                || second.second.is_some()
+                || !pair::ordinary(self.info)
+                || !pair::ordinary(second.info)
+            {
+                return Err(invalid("invalid nested or nonordinary sampler pair"));
+            }
+            second.validate_view(device)?;
+        }
+        self.validate_view(device)
+    }
+    fn validate_view(&self, device: &Device) -> io::Result<()> {
         if let Some(view) = self.info.texels() {
             if self.attachment_load {
                 return Err(invalid("buffer textures cannot restore attachments"));
@@ -584,6 +607,7 @@ impl Device {
         let descriptor = info.descriptor_with_features(self.info().texture_features)?;
         buffer.initialize_texture(plan.bytes, |out| plan.write(out, &descriptor))?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: None,
             info,
@@ -601,6 +625,9 @@ impl Device {
         params: SamplerParams,
     ) -> io::Result<SampledImage> {
         image.validate(self)?;
+        if image.second.is_some() {
+            return Err(invalid("resample individual views before pairing"));
+        }
         let old = image.info;
         if old.texels().is_some() {
             return Err(invalid("buffer textures have no sampler state"));
@@ -632,6 +659,7 @@ impl Device {
             &info.descriptor_with_features(self.info().texture_features)?,
         )?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: Some(source),
             info,
@@ -698,6 +726,7 @@ impl Device {
         };
         buffer.write(0, &info.descriptor()?)?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: Some(local),
             info,
@@ -733,6 +762,7 @@ impl Device {
         };
         buffer.write(0, &info.descriptor()?)?;
         Ok(SampledImage {
+            second: None,
             buffer,
             source: Some(bo.clone()),
             info,

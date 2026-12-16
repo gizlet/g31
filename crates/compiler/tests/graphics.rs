@@ -27,6 +27,8 @@ mod mrt;
 mod points;
 #[path = "graphics/polygon.rs"]
 mod polygon;
+#[path = "graphics/samples.rs"]
+mod samples;
 #[path = "graphics/tint.rs"]
 mod tint;
 
@@ -330,7 +332,20 @@ fn opt_in_texture_shader_and_descriptor_contract() {
         .collect();
     assert_eq!(ops, [0x50304, 0x58008, 0xc8f41, 0xca960]);
     assert!(compile_sampled_fragment(&source.replace("source, uv", "other, uv")).is_err());
-    assert!(compile_sampled_fragment(&source.replace("source, uv", "source, uv.yx")).is_err());
+    assert!(compile_sampled_fragment(&source.replace("source, uv", "source, uv.xyz")).is_err());
+    let swapped = source.replace("source, uv", "source, uv.yx");
+    let permuted = link(&vs, &compile_sampled_fragment(&swapped).unwrap()).unwrap();
+    let (colors, _) = clauses::model_samples(
+        &permuted.code()[permuted.fragment_entry()..],
+        &[],
+        [[0.25, 0.75, 0., 0.]],
+        |_, _| {},
+        |slot, u, v| {
+            assert_eq!((slot, u, v), (0, 0.75, 0.25));
+            [u, v, 1., 1.]
+        },
+    );
+    assert_eq!(colors[0], Some([0.75, 0.25, 1., 1.]));
     assert!(link(&compile_shader(Stage::Vertex, VS).unwrap(), &fs).is_err());
 }
 

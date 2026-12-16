@@ -507,3 +507,105 @@ fn recorded_draws_choose_the_uniform_unit_and_keep_the_original_sampler() {
     assert_eq!(d.sampler.wrap, [Wrap::Mirrored, Wrap::Repeat]);
     assert_eq!(d.params, SamplerParams::default());
 }
+#[test]
+fn two_samplers_freeze_distinct_units_or_the_same_texture_at_each_draw() {
+    use g31_compiler::graphics::Stage;
+    let _scope = context(ES, None);
+    let gl = Gl::load();
+    let program = current(|c| {
+        let p;
+        {
+            let mut objects = lock(&c.objects);
+            p = objects.new_program()?;
+            for (stage, source) in [
+                (
+                    Stage::Vertex,
+                    include_str!("../../../../../compiler/tests/shaders/sampled.vert"),
+                ),
+                (
+                    Stage::Fragment,
+                    "#version 300 es\nprecision highp float;in vec2 uv;
+                    uniform sampler2D a; uniform sampler2D b;uniform vec2 delta; out vec4 result;
+                    void main(){result=texture(a,uv)+texture(b,uv+delta);}",
+                ),
+            ] {
+                let id = objects.new_shader(stage)?;
+                let shader = objects.shader_mut(id)?;
+                shader.source = source.into();
+                shader.compile(c.client);
+                assert!(shader.compiled(), "{}", shader.log);
+                objects.attach(p, id, c.client)?;
+                objects.delete_shader(id)?;
+            }
+        }
+        c.link(p)?;
+        c.use_program(p)?;
+        Ok(p)
+    });
+    assert_ne!(program, 0);
+    // SAFETY: names are NUL-terminated and the program remains live.
+    let [delta, a, b] =
+        [c"delta", c"a", c"b"].map(|name| unsafe { (gl.location)(program, name.as_ptr()) });
+    assert_eq!([delta, a, b], [0, 1, 2]);
+    // SAFETY: the resident GL entry has the specified signature.
+    let query: unsafe extern "C" fn(u32, i32, *mut i32) = unsafe {
+        let f = ((*table()).get_proc)(c"glGetUniformiv".as_ptr());
+        assert!(!f.is_null());
+        std::mem::transmute(f)
+    };
+    let state = |location| {
+        let mut words = [888, -2, 999];
+        // SAFETY: the sampler writes one integer between sentinels.
+        unsafe { query(program, location, &mut words[1]) };
+        gl.expect(0);
+        assert_eq!([words[0], words[2]], [888, 999]);
+        words[1]
+    };
+    let record = || current(|c| Ok(Some(c.record()?))).unwrap();
+    let first = gl.upload();
+    let same = record();
+    assert!(Arc::ptr_eq(
+        &same.texture.as_ref().unwrap().level,
+        &same.second_texture.as_ref().unwrap().level
+    ));
+    assert_eq!([state(a), state(b)], [0, 0]);
+    (gl.active)(UNIT0 + 3);
+    let second = gl.upload();
+    assert_ne!(first, second);
+    (gl.uniform)(b, 3);
+    let distinct = record();
+    let [left, right] = [
+        &distinct.texture.as_ref().unwrap().level,
+        &distinct.second_texture.as_ref().unwrap().level,
+    ];
+    assert!(!Arc::ptr_eq(left, right));
+    assert_eq!([state(a), state(b)], [0, 3]);
+    (gl.uniform)(a, 3);
+    (gl.uniform)(b, 0);
+    let reversed = record();
+    assert!(Arc::ptr_eq(
+        right,
+        &reversed.texture.as_ref().unwrap().level
+    ));
+    assert!(Arc::ptr_eq(
+        left,
+        &reversed.second_texture.as_ref().unwrap().level
+    ));
+    (gl.texture)(TARGET, first);
+    let redirected = record();
+    assert!(Arc::ptr_eq(
+        left,
+        &redirected.texture.as_ref().unwrap().level
+    ));
+    assert!(!Arc::ptr_eq(
+        right,
+        &redirected.texture.as_ref().unwrap().level
+    ));
+    (gl.uniform)(b, UNITS as i32);
+    assert!(!current(|c| c.record().map(|_| true)));
+    gl.expect(INVALID_OPERATION);
+    (gl.uniform)(b, 0);
+    (gl.uniform)(b + 1, 3);
+    gl.expect(INVALID_OPERATION);
+    assert_eq!([state(a), state(b)], [3, 0]);
+}

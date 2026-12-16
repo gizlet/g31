@@ -45,13 +45,27 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
         return Err(invalid("invalid flat interpolation mask"));
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
-    interpolation(
+    let mask = interpolation(
         fragment,
         streams,
         p.flat_mask(),
         p.reads_point_coord(),
         p.may_discard(),
-    )
+    )?;
+    // Only depth restore pairs a second texture with sampler zero.
+    let expected = if p.restores_depth() {
+        1 | 4
+    } else if p.second_sampler().is_some() {
+        1 | 2
+    } else if p.needs_sampled_image() && !p.buffer_sampler() {
+        1
+    } else {
+        0
+    };
+    if mask != expected {
+        return Err(invalid("texture clauses differ from shader bindings"));
+    }
+    Ok(())
 }
 
 fn outputs(code: &[u8], inputs: usize, streams: usize, point_size: bool) -> io::Result<()> {
@@ -98,9 +112,25 @@ fn interpolation(
     flat: u8,
     point: bool,
     discard: bool,
-) -> io::Result<()> {
+) -> io::Result<u8> {
     let mut has_discard = false;
-    for (message, add) in instructions(code)? {
+    let mut samples = 0u8;
+    for (index, (message, add)) in instructions(code)?.enumerate() {
+        if message == 3 || add & 0xfc000 == 0x58000 {
+            let at = 16 * index + 12;
+            let header = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            // The next clause waits on slot zero. r8/r9 carry the UV
+            // pair. Both ordinary slots return all four lanes to r0.
+            if message != 3 || header & (1 << 11) == 0 || header & (7 << 19) != 0 {
+                return Err(invalid("invalid texture message dependency"));
+            }
+            samples |= match (add, (header >> 5) & 63) {
+                (0x58008, 0) => 1,
+                (0x58448, 0) => 2,
+                (0x5a048, 4) => 4,
+                _ => return Err(invalid("unbound texture, sampler or staging register")),
+            };
+        }
         // DISCARD.f32 is an isolated ADD instruction, not a load/store
         // message. Cross-check the final variant after any prefix removal.
         // v7 ISA.xml assigns widening values 0..4. The broader mask
@@ -137,7 +167,7 @@ fn interpolation(
     if has_discard != discard {
         return Err(invalid("fragment discard disagrees with linked coverage"));
     }
-    Ok(())
+    Ok(samples)
 }
 
 #[cfg(test)]
@@ -171,5 +201,22 @@ mod tests {
         // Make the size export two lanes wide without resizing its BO.
         modified[at * 16 + 9] ^= 8;
         assert!(outputs(&modified, 1, 3, true).is_err());
+    }
+
+    #[test]
+    fn texture_pair_requires_the_matching_f32_slots_and_waits() {
+        use g31_bifrost::isa::GraphicsOp::{AlphaTest, Sample2DAt};
+        let mut fs = vec![0; 32 + PREFETCH_PADDING];
+        fs[..16].copy_from_slice(&Sample2DAt(0).encode(Some(Sample2DAt(1))).unwrap());
+        fs[16..32].copy_from_slice(&Sample2DAt(1).encode(Some(AlphaTest)).unwrap());
+        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), 3);
+        // Change only the texture or sampler, LOD mode, staging base,
+        // dependency mask, scoreboard slot or message type.
+        for bit in [66 + 6, 66 + 10, 66 + 13, 101, 107, 115, 118] {
+            let at = 16 + bit / 8;
+            fs[at] ^= 1 << (bit % 8);
+            assert!(interpolation(&fs, 0, 0, false, false).is_err(), "{bit}");
+            fs[at] ^= 1 << (bit % 8);
+        }
     }
 }

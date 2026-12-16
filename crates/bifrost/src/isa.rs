@@ -434,6 +434,9 @@ pub enum GraphicsOp {
     Discard(DiscardComparison, u8, u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
+    /// A linked ordinary sampler slot (0 or 1), independent of the API
+    /// unit number. Consume normalized r8,r9 and stage RGBA in r0..3.
+    Sample2DAt(u8),
     /// Multiply a sampled component in r0..3 by one FP32 push word.
     Tint {
         lane: u8,
@@ -506,7 +509,7 @@ impl GraphicsOp {
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
             | Self::PointCoord => 1,
-            Self::Sample2D | Self::SampleDepth => 3,
+            Self::Sample2D | Self::Sample2DAt(_) | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) => 6,
             Self::AlphaTest => 13,
@@ -520,6 +523,9 @@ impl GraphicsOp {
     /// dedicated depth and color waits before coverage and output.
     pub fn encode(self, next: Option<Self>) -> Result<[u8; 16], Error> {
         use GraphicsOp::*;
+        if matches!(self, Sample2DAt(2..)) || matches!(next, Some(Sample2DAt(2..))) {
+            return Err(Error::InvalidSampler);
+        }
         if matches!(self, BlendTarget(8..)) || matches!(next, Some(BlendTarget(8..))) {
             return Err(Error::InvalidTarget);
         }
@@ -541,6 +547,7 @@ impl GraphicsOp {
                     | InterpolateClip(_)
                     | InterpolateFlat(_)
                     | Sample2D
+                    | Sample2DAt(_)
             )
         );
         let mut header = self.message() << 35;
@@ -693,7 +700,17 @@ impl GraphicsOp {
                 let regs = (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31);
                 clause(regs, FMA_NOP, 0xc9688, header)
             }
-            Sample2D => clause((8 << 20) | (9 << 25) | (8 << 31), FMA_NOP, 0x58008, header),
+            Sample2D | Sample2DAt(_) => {
+                // TEXS_2D.f32 pairs the texture at bits 6..8 with the
+                // sampler at bits 10..12. Keep bit 13 clear for implicit LOD.
+                let index = u32::from(matches!(self, Sample2DAt(1)));
+                clause(
+                    (8 << 20) | (9 << 25) | (8 << 31),
+                    FMA_NOP,
+                    0x58008 | (index << 6) | (index << 10),
+                    header,
+                )
+            }
             SampleDepth => clause(
                 (8 << 20) | (9 << 25) | (8 << 31),
                 FMA_NOP,

@@ -584,6 +584,8 @@ impl<'a> Module<'a> {
             staged_tint: false,
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),
+            second_sampler: None,
+            lookups: Vec::new(),
             buffer_sampler: None,
             fetch: None,
             sampled_binding: self.sampled_binding,

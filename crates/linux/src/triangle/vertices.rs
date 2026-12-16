@@ -34,6 +34,7 @@ pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
         || p.flat_integer_attribute().is_some()
         || p.attribute_locations() != [Some(0), None, None]
         || p.uniform_words() != 0
+        || p.second_sampler().is_some()
         || p.sampler().is_some() != p.sampled_binding().is_some()
         || p.sampler().is_some() && p.interpolator_count() != 1
         || p.clip_distance_mask() != 0
@@ -500,6 +501,8 @@ impl Device {
             validate_shader(v.program)?;
             if !v.buffer.transfer_data()
                 || (v.draw.is_none() && v.program.draw_slots() != [None; 3])
+                || v.program.second_sampler().is_some()
+                || texture.is_some_and(|t| t.second.is_some())
                 || v.program.sampler().is_some() != texture.is_some()
                 || (v.buffer.shares_image(dst.buffer) && v.buffer.mapping() != dst.buffer.mapping())
             {
@@ -568,7 +571,8 @@ impl Device {
     ) -> io::Result<std::ops::Range<u64>> {
         image.validate(self)?;
         let span = output_span(dst, offset, mode)?;
-        if image.buffer.shares_image(dst.buffer)
+        if image.second.is_some()
+            || image.buffer.shares_image(dst.buffer)
             || image
                 .source
                 .as_ref()

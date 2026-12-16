@@ -40,6 +40,8 @@ struct Plan<'a> {
     order: StoreOrder,
     mode: SampleMode,
     textures: Vec<Option<TextureInfo>>,
+    // Empty for one-sampler programs; only a two-sampler draw pays for this.
+    secondary: Vec<Option<&'a TextureInfo>>,
     texture_features: [u64; 4],
     suballocated: bool,
     sampled_planes: Vec<&'a Buffer>,
@@ -113,16 +115,28 @@ impl<'a> Plan<'a> {
         index: usize,
         src: &'a super::raster::SampledImage,
     ) -> io::Result<()> {
-        if let Some(plane) = src.sampled_plane()
-            && !self
-                .sampled_planes
-                .iter()
-                .any(|old| old.shares_image(plane))
-        {
-            self.sampled_planes
-                .try_reserve(1)
+        let second = src.second.as_deref().map(|v| &v.info);
+        if second.is_some() && self.secondary.is_empty() {
+            self.secondary
+                .try_reserve_exact(self.draws.len())
                 .map_err(io::Error::other)?;
-            self.sampled_planes.push(plane);
+            self.secondary.resize(self.draws.len(), None);
+        }
+        if let Some(slot) = self.secondary.get_mut(index) {
+            *slot = second;
+        }
+        for image in src.views() {
+            if let Some(plane) = image.sampled_plane()
+                && !self
+                    .sampled_planes
+                    .iter()
+                    .any(|old| old.shares_image(plane))
+            {
+                self.sampled_planes
+                    .try_reserve(1)
+                    .map_err(io::Error::other)?;
+                self.sampled_planes.push(plane);
+            }
         }
         self.textures[index] = Some(src.info);
         Ok(())
@@ -191,6 +205,7 @@ impl<'a> Plan<'a> {
             order: StoreOrder::Rgba,
             mode: SampleMode::Single,
             textures,
+            secondary: Vec::new(),
             texture_features: [0; 4],
             suballocated: false,
             sampled_planes: Vec::new(),
@@ -266,6 +281,10 @@ impl<'a> Plan<'a> {
             let state = self.states[i];
             let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
+            let secondary = self.secondary.get(i).copied().flatten();
+            if !super::raster::pair::matches(program, secondary.is_some()) {
+                return Err(invalid("shader disagrees with paired texture table"));
+            }
             let polygon = self.polygon(i);
             if program.polygon_input() != polygon.is_some() {
                 return Err(invalid("missing or unexpected polygon stream"));
@@ -437,6 +456,14 @@ impl<'a> Plan<'a> {
                     .texel_count_slot()
                     .ok_or(invalid("missing buffer size push"))?;
                 view.bind(&mut instance.geometry, geometry, slot)
+                    .map_err(io::Error::other)?;
+            } else if let Some(&second) = secondary {
+                let views = super::raster::pair::descriptors(
+                    self.textures[i].ok_or(invalid("missing primary sampled image"))?,
+                    second,
+                    self.texture_features,
+                )?;
+                g31_bifrost::texture::pair::bind(&mut instance.geometry, geometry, &views)
                     .map_err(io::Error::other)?;
             } else if let Some(info) = self.textures[i] {
                 let texture = info.mapping;
@@ -612,6 +639,7 @@ impl<'a> Plan<'a> {
                 code_bytes: program.code().len() as u64,
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
+                secondary: self.secondary.get(i).copied().flatten(),
                 texel_extent: self.states[i].texel_extent,
                 fetch: self.stream.and_then(|s| s.fetch(i)),
                 polygon: self.polygon(i),
@@ -772,14 +800,23 @@ impl Device {
         plan.texture_features = self.info().texture_features;
         let mut textures: Vec<&Buffer> = Vec::new();
         textures
-            .try_reserve_exact(draws.len() * 2)
+            .try_reserve_exact(
+                draws.len() * 2
+                    + 2 * draws
+                        .iter()
+                        .filter(|item| item.texture.is_some_and(|t| t.second.is_some()))
+                        .count(),
+            )
             .map_err(io::Error::other)?;
         for (i, record) in draws.iter().enumerate() {
             plan.states[i] = record.state;
             if let Some(src) = record.texture {
                 src.validate(self)?;
                 plan.bind_texture(i, src)?;
-                for bo in std::iter::once(&src.buffer).chain(src.source.iter()) {
+                for bo in src
+                    .views()
+                    .flat_map(|view| std::iter::once(&view.buffer).chain(view.source.iter()))
+                {
                     if !textures.iter().any(|old| old.handle() == bo.handle()) {
                         textures.push(bo);
                     }
@@ -1099,6 +1136,7 @@ mod tests {
     mod msaa;
     mod occlusion;
     mod outputs;
+    mod pair;
     mod polygon;
     mod primitives;
     mod sampled_vulkan;
@@ -1145,6 +1183,7 @@ mod tests {
         let source = Buffer::retirement_fixture(&device);
         let descriptor = Buffer::retirement_fixture_at(&device, 2);
         let tex = SampledImage {
+            second: None,
             source: Some(source.clone()),
             buffer: descriptor.clone(),
             attachment_load: false,

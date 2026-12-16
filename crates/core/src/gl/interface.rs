@@ -117,11 +117,17 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
             ty: float_type(u.components),
             index,
         })
-        .chain(p.sampler().map(|name| Variable {
-            name,
-            ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
-            index: p.uniforms().len(),
-        }))
+        .chain(
+            p.sampler()
+                .into_iter()
+                .chain(p.second_sampler())
+                .enumerate()
+                .map(|(i, name)| Variable {
+                    name,
+                    ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
+                    index: p.uniforms().len() + i,
+                }),
+        )
 }
 
 pub(super) fn max_name<'a>(vars: impl Iterator<Item = Variable<'a>>) -> i32 {

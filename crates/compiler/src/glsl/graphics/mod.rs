@@ -8,6 +8,7 @@ mod discard;
 mod emit;
 mod integer;
 mod keywords;
+mod lookups;
 mod math;
 mod size;
 use g31_bifrost::texel::Class;
@@ -156,6 +157,8 @@ pub struct Shader<'a> {
     sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
+    second_sampler: Option<&'a str>,
+    lookups: Vec<lookups::Lookup>,
     buffer_sampler: Option<Class>,
     fetch: Option<Fetch>,
     sampled_binding: Option<(u32, u32)>,
@@ -259,6 +262,8 @@ struct Reader<'a> {
     profile: Profile,
     compat_fragment: bool,
     sampler: Option<&'a str>,
+    second_sampler: Option<&'a str>,
+    lookups: Vec<lookups::Lookup>,
     buffer_sampler: Option<Class>,
     sampler_precisions: [bool; 3],
     sizes: size::Sizes<'a>,
@@ -392,12 +397,20 @@ impl<'a> Reader<'a> {
         }
         if self.profile == Profile::Sampled {
             match (input, output, decl.width) {
-                (true, false, 2) if self.input.is_none() => self.input = Some(decl),
+                (true, false, 2) if self.input.is_none() => {
+                    self.input = Some(decl);
+                    self.leaf(decl, usize::from(lookups::UV))?;
+                }
                 (true, false, 4) if self.color_varying.is_none() => {
                     self.color_varying = Some(decl);
                     self.leaf(decl, usize::from(COLOR_INPUT))?;
                 }
                 (false, false, 0) if self.sampler.is_none() => self.sampler = Some(decl.name),
+                (false, false, 0)
+                    if self.second_sampler.is_none() && self.buffer_sampler.is_none() =>
+                {
+                    self.second_sampler = Some(decl.name);
+                }
                 (false, false, 1..=4) => {
                     self.uniform(decl)?;
                 }
@@ -555,6 +568,7 @@ impl<'a> Reader<'a> {
             || self.extra.iter().any(|(d, _)| d.name == name)
             || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
+            || self.second_sampler == Some(name)
             || self.integer.declares(name)
             || name == "texelFetch"
             || (self.profile == Profile::Compatibility && name == "ftransform")
@@ -589,31 +603,6 @@ impl<'a> Reader<'a> {
             }
             Fetch::Literal(if neg { n.wrapping_neg() } else { n })
         });
-        self.p.expect(")")?;
-        self.texel(line)
-    }
-
-    fn sample(&mut self, line: usize, modern: bool) -> Result<Value> {
-        if self.buffer_sampler.is_some() {
-            return Err(error(line, "samplerBuffer requires texelFetch"));
-        }
-        if self.sampled || (self.language.modern() != modern && !(self.compat_fragment && !modern))
-        {
-            return Err(error(
-                line,
-                "only one texture lookup of the declared version is supported",
-            ));
-        }
-        self.p.expect("(")?;
-        if Some(self.language.identifier(&mut self.p)?) != self.sampler {
-            return Err(error(line, "unknown sampler"));
-        }
-        self.p.expect(",")?;
-        if self.language != Language::Desktop(110) && self.p.eat("gl_PointCoord") {
-            self.sample_point = true;
-        } else if Some(self.language.identifier(&mut self.p)?) != self.input.map(|d| d.name) {
-            return Err(error(line, "unknown texture coordinates"));
-        }
         self.p.expect(")")?;
         self.texel(line)
     }
@@ -828,7 +817,7 @@ impl<'a> Reader<'a> {
             }
             "texelFetch" if self.profile == Profile::Sampled => self.buffer_fetch(t.line)?,
             "texture" | "texture2D" if self.profile == Profile::Sampled => {
-                self.sample(t.line, t.text == "texture")?
+                self.sample(t.line, t.text == "texture", depth)?
             }
             "(" => {
                 let v = self.expr(0, depth + 1)?;
@@ -1309,6 +1298,8 @@ impl<'a> Reader<'a> {
             sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
+            second_sampler: self.second_sampler,
+            lookups: self.lookups,
             buffer_sampler: self.buffer_sampler,
             fetch: self.fetch,
             sampled_binding: None,
@@ -1335,12 +1326,13 @@ impl<'a> Reader<'a> {
             }
             let live = emit::live_inputs(&shader, None);
             let size_live = live & (1u128 << SIZE_INPUT) != 0;
-            if (!self.sampled || live & 15 == 0) && !size_live {
+            if (!self.sampled || live & lookups::ALL == 0) && !size_live {
                 return Err(error(tail.line, "expected live texture lookup"));
             }
             if shader.integer.active() && live & 15 == 0 {
                 return Err(error(tail.line, "expected live integer texel coordinate"));
             }
+            shader.finish_lookups(live, tail.line)?;
             if (live >> COLOR_INPUT) & 15 == 0 {
                 shader.color_varying = None;
             }
@@ -1409,9 +1401,8 @@ pub fn compile_uv_vertex(source: &str) -> Result<Shader<'_>> {
     compile_inputs(Stage::Vertex, source, Profile::PackedUv)
 }
 
-/// Unit zero, normalized UV, a single texture lookup and an optional
-/// vec4 uniform and smooth color. The lookup result participates in the
-/// same typed expression graph as locals and uniforms.
+/// Normalized UV lookups use linked sampler indices. Expression sampling
+/// has an independent per-stage register and instruction budget.
 pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
     compile_inputs(Stage::Fragment, source, Profile::Sampled)
 }
@@ -1477,6 +1468,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         profile,
         compat_fragment,
         sampler: None,
+        second_sampler: None,
+        lookups: Vec::new(),
         buffer_sampler: None,
         sampler_precisions: [false; 3],
         sizes: Default::default(),

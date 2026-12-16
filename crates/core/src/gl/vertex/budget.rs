@@ -105,7 +105,12 @@ impl Inputs {
             + 2 * usize::from(state.program.uv_attribute().is_some())
             + 4 * usize::from(state.program.color_attribute().is_some())
             + usize::from(state.program.flat_integer_attribute().is_some());
-        let streams = allocation(&state.values) + n * 3 * lanes * size_of::<f32>();
+        let streams = allocation(&state.values)
+            + n * 3 * lanes * size_of::<f32>()
+            + state
+                .second_texture
+                .as_deref()
+                .map_or(0, std::mem::size_of_val);
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
         self.projected(n, streams, Entry::Draw, scratch, self.budget.expansion)
             .map(|_| ())
@@ -126,6 +131,11 @@ impl Inputs {
             size_of::<geometry::Generated>() + allocation(&g.outputs)
         }) + packet.edges.bytes()
             + allocation(&packet.state.values)
+            + packet
+                .state
+                .second_texture
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)
             + packet.position_w.as_ref().map_or(0, allocation)

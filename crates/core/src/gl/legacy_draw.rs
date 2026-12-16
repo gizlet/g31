@@ -184,6 +184,7 @@ pub(super) fn submit(
                 locations: [0, 1, 2, 0],
                 values,
                 texture,
+                second_texture: None,
                 texel_extent: None,
             },
             BASIS,

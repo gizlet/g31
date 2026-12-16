@@ -29,6 +29,7 @@ fn mapping(handle: u32, size: u64) -> Mapping {
 fn image(handle: u32) -> SampledImage {
     let device = faults::fixture();
     SampledImage {
+        second: None,
         buffer: Buffer::retirement_fixture_at(&device, handle),
         source: None,
         attachment_load: false,

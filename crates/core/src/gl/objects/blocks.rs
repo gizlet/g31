@@ -82,9 +82,8 @@ impl Link {
     }
 
     pub(in crate::gl) fn member_base(&self) -> usize {
-        self.binary().map_or(0, |p| {
-            p.uniforms().len() + usize::from(p.sampler().is_some())
-        })
+        self.binary()
+            .map_or(0, |p| p.uniforms().len() + p.sampler_count())
     }
 
     pub(in crate::gl) fn member(&self, index: usize) -> Option<&Uniform> {

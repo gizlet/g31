@@ -304,8 +304,8 @@ pub(super) fn validate_roles(
             r.fetch.is_some_and(|p| shared(p.mapping))
                 || r.polygon.is_some_and(|p| shared(p.mapping))
                 || r.indirect.is_some_and(|(m, _)| shared(m))
-                || r.texture
-                    .is_some_and(|v| shared(v.mapping) || v.separate_storage().is_some_and(shared))
+                || r.textures()
+                    .any(|v| shared(v.mapping) || v.separate_storage().is_some_and(shared))
         })
     {
         return Err(invalid("occlusion report aliases graphics storage"));
