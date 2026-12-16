@@ -45,6 +45,13 @@ pub fn reference() -> Result<()> {
             ("LP_NATIVE_VECTOR_WIDTH", bits),
             ("MESA_SHADER_CACHE_DISABLE", "true"),
         ];
+        let clock = fixture_with_env(
+            "device::tests::timestamp::software_timestamp_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        timestamps(&clock, Some(bits))?;
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,
@@ -407,6 +414,66 @@ fn robust_buffers(log: &str, software: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+fn timestamps(log: &str, vector: Option<&str>) -> Result<()> {
+    let rows = log
+        .lines()
+        .filter_map(|l| {
+            let (device, payload) = l.split_once(" timestamp ")?;
+            let fits = match vector {
+                Some(bits) => {
+                    device.starts_with("software llvmpipe (")
+                        && device.ends_with(&format!(", {bits} bits),"))
+                }
+                None => device == "loader",
+            };
+            fits.then_some(payload)
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        rows.len() == 5,
+        "expected three timestamp modes and two rendering checks"
+    );
+    let mut width = None;
+    for (mode, count, early) in [
+        ("standalone", 8, 4),
+        ("promoted", 8, 4),
+        ("queue-only", 5, 1),
+    ] {
+        let prefix = format!("mode={mode} bits=");
+        let suffix =
+            format!(" dispatches={count} early_waits={early} reset, replay and copies verified");
+        let bits = rows
+            .iter()
+            .find_map(|s| {
+                s.strip_prefix(&prefix)?
+                    .strip_suffix(&suffix)?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .with_context(|| format!("missing timestamp result for {mode}"))?;
+        ensure!(
+            (36..=64).contains(&bits)
+                && (vector.is_some() || bits == 36)
+                && width.is_none_or(|n| n == bits),
+            "inconsistent timestamp width"
+        );
+        width = Some(bits);
+    }
+    let proof = if vector.is_some() {
+        "pixels verified"
+    } else {
+        "order captured"
+    };
+    for dynamic in [false, true] {
+        let marker = format!("dynamic={dynamic}, clear and draw {proof}");
+        ensure!(
+            rows.contains(&marker.as_str()),
+            "missing timestamp {marker}"
+        );
+    }
+    Ok(())
+}
+
 fn workgroup(log: &str, bits: Option<&str>) -> Result<()> {
     for (robust, count) in [(false, 1170), (true, 1752)] {
         let prefix = format!("workgroup robust={robust}, zero and peer");
@@ -604,6 +671,7 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    timestamps(&proof, None)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;
     robust_vertices(&proof, false)?;
@@ -767,6 +835,49 @@ pub fn assess(command: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timestamp_evidence_needs_consistent_width_both_resets_and_render_scopes() {
+        let mut loader = String::new();
+        for (mode, dispatches, waits) in [
+            ("standalone", 8, 4),
+            ("promoted", 8, 4),
+            ("queue-only", 5, 1),
+        ] {
+            loader.push_str(&format!("loader timestamp mode={mode} bits=36 dispatches={dispatches} early_waits={waits} reset, replay and copies verified\n"));
+        }
+        for dynamic in [false, true] {
+            loader.push_str(&format!(
+                "loader timestamp dynamic={dynamic}, clear and draw order captured\n"
+            ));
+        }
+        let software = loader
+            .replace("loader", "software llvmpipe (LLVM 20.1.2, 128 bits),")
+            .replace("bits=36", "bits=64")
+            .replace("order captured", "pixels verified");
+        for (log, vector) in [(&loader, None), (&software, Some("128"))] {
+            timestamps(log, vector).unwrap();
+            for bad in [
+                "standalone",
+                "promoted",
+                "queue-only",
+                "early_waits=4",
+                "dispatches=5",
+                "dynamic=false",
+                "dynamic=true",
+                "copies verified",
+            ] {
+                assert!(timestamps(&log.replace(bad, "missing"), vector).is_err());
+            }
+            assert!(timestamps(&log.replacen("bits=", "bits=9", 1), vector).is_err());
+            assert!(timestamps(&log.repeat(2), vector).is_err());
+            assert!(timestamps(log, Some("256")).is_err());
+        }
+        assert!(timestamps(&software, None).is_err());
+        assert!(timestamps(&loader.replace("bits=36", "bits=64"), None).is_err());
+        assert!(timestamps(&software.replacen("bits=64", "bits=43", 1), Some("128")).is_err());
+        assert!(timestamps(&software.replace("bits=64", "bits=0"), Some("128")).is_err());
+    }
+
     #[test]
     fn workgroup_requires_replay_partial_descriptors_and_the_expected_backend() {
         let mut loader = String::new();

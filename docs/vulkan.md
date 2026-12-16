@@ -336,6 +336,71 @@ verifies the untouched pixels and padding alongside the resolved pixels.
 The loader trace verifies the copied region data after the caller has
 overwritten its original arrays.
 
+## Timestamp queries
+
+The diagnostic ICD supports timestamp pools with up to 65,536 slots,
+host and queue resets, both timestamp write commands, host results and
+buffer copies. `hostQueryReset` must be enabled through the standalone
+or Vulkan 1.2 feature structure before calling `vkResetQueryPool`.
+`vkCmdWriteTimestamp2` requires synchronization2. Occlusion, pipeline
+statistics and calibrated timestamp extensions remain unsupported.
+
+### Device clock
+
+The optional `G31_COMPUTE_TIMESTAMP` tail follows the workgroup table.
+The [Linux backend](../crates/linux/src/timing/marker.rs) checks the
+device and kernel interface, counter frequency and advancing system
+counter at open. Missing support or an older core leaves
+`timestampValidBits` at zero. A device without a clock can still create
+and reset a pool. It cannot record timestamp writes.
+
+The single hardware queue exposes the low 36 bits when the clock is
+available. The implementation uses the minimum nonzero width allowed
+by [Vulkan](https://docs.vulkan.org/refpages/latest/refpages/source/VkQueueFamilyProperties.html)
+and checks the sample in the low 56 bits of the
+[Arm system counter](https://github.com/torvalds/linux/blob/master/drivers/clocksource/arm_arch_timer.c#L63-L76).
+The [Panfrost frequency](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panfrost/panfrost_drv.c#L95-L106)
+determines `timestampPeriod` in nanoseconds per tick. Query results
+contain raw ticks. Compute elapsed ticks modulo the reported width
+within an ordered, unambiguous interval.
+
+The timestamp job uses JS1 WRITE_VALUE with the per-submit clock
+requirement. The driver dedicates a buffer and job to each marker.
+It checks the successful fence, completed header, destination, guard
+bytes and clock interval before publishing the GPU-written value.
+Kernel clock reads bound that interval. They cannot supply a missing
+GPU result. This path still needs real G31 execution, including long
+JS0 fragment work and the full CLOCK-23 checks.
+
+### Reset, visibility and replay
+
+The [queue](../crates/vulkan/src/device/sync/query/state.rs) reserves
+slot transitions on every submission, including secondary replay.
+Rejected submissions unwind their reservations. A pending queue reset
+leaves the prior result visible until execution reaches the reset.
+Host reset takes effect immediately on an idle range. Recording an
+in-pass timestamp flushes a deferred load clear once. The queue waits
+for preceding operations to retire before issuing the marker.
+
+The [result layout](../crates/vulkan/src/device/sync/query/layout.rs)
+uses 32- or 64-bit words, optionally followed by same-width availability.
+A host read without WAIT preserves unavailable result words in this
+implementation, clears their availability and returns `VK_NOT_READY`.
+Portable consumers must use the availability or return status before
+reading a result. GPU copies require earlier writers and preserve
+destination padding. Both paths accept a byte range ending exactly at
+the last result. The [Vulkan query rules](https://docs.vulkan.org/spec/latest/chapters/queries.html#queries-timestamps)
+also allow equal timestamps.
+
+The [shared workload](../crates/vulkan/src/device/tests/timestamp.rs)
+submits 21 compute dispatches in three feature configurations. Nine
+reads use WAIT before waiting on the fence. Two additional graphics
+submissions bracket load clears and draws in classic and dynamic rendering.
+The loader injects known clock values and records transfer payloads.
+Lavapipe independently checks the pixels, compute output, copied query
+bytes and guards at two software vector widths. Neither source measures
+G31 performance.
+
 ## Zero-initialized workgroup memory
 
 The diagnostic compute path accepts a [shared array exchange](../crates/compiler/tests/shaders/workgroup/README.md)
@@ -738,7 +803,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_workgroup_readback`,
+The explicitly ignored `hardware_timestamp_readback`, `hardware_workgroup_readback`,
 `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,

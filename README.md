@@ -95,6 +95,10 @@ incomplete storage and uniform words, descriptor updates after recording,
 indirect replay and missing vertex attributes.
 The [imageless framebuffer test](docs/vulkan.md#imageless-framebuffers)
 alternates draw and resolve attachments on the same framebuffer.
+The [timestamp tests](docs/vulkan.md#timestamp-queries) check host and queue
+reset, ordered GPU markers, result copies and replay across compute and
+graphics work. The hardware clock path is diagnostic and requires a
+supported Panfrost system counter.
 The [workgroup test](docs/vulkan.md#zero-initialized-workgroup-memory)
 checks shared memory before and after inter-invocation communication,
 including cases where only one output row fits in the final group.
