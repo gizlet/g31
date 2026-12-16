@@ -347,6 +347,24 @@ the original order.
 Device checks remain necessary for edge coverage and depth precision.
 Vulkan currently accepts triangle lists only.
 
+## Range-restricted indexed draws
+
+The [GL and GLES dispatch](../crates/core/src/gl/vertex.rs) routes
+`glDrawRangeElements` and the supported base-vertex forms through the
+ordinary indexed path. The supplied interval applies to the unsigned
+elements before adding a signed base. The element buffer pointer is a
+byte offset. Restart detection also uses the original element. A reversed
+interval is invalid even for an empty draw. Empty and incomplete primitives
+still validate array and element-buffer mapping state without consuming
+index or attribute data. The 3.1 compatibility path records range draws
+in display lists and rejects the newer base-vertex command.
+
+The [range tests](../crates/core/src/gl/framebuffer/application/ranges.rs)
+exercise byte, halfword and word indices, signed displacement, restart
+and integer wrap. The [feedback workload](../crates/egl/tests/feedback.c)
+checks both primitive counts and the order of all six captured vertices
+across two range draws.
+
 ## Clipped polygon boundaries
 
 Desktop GL accepts `glPolygonMode` for both faces together. Compatibility

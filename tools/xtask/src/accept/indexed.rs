@@ -85,6 +85,85 @@ fn collect_reference(
     Ok(())
 }
 
+const SHARED: &str = "primaries=2 executions=6 pixels=768 GPU dispatch and draw records, device event and timeline verified";
+
+pub(super) fn shared_reference(log: &str, bits: &str) -> Result<()> {
+    collect_reference(
+        log,
+        bits,
+        " shared secondary",
+        SHARED,
+        BTreeSet::from([String::new()]),
+    )
+}
+
+fn loader_cases() -> BTreeSet<String> {
+    let mut required=BTreeSet::from([
+        "loader indirect draw feature gates, zero ranges and empty command clear verified".into(),
+        "loader shared secondary executions=6 copies=6 fills=12 dispatches=12 slices=48 argument replay verified".into(),
+    ]);
+    for width in [0, 2, 4] {
+        for samples in [1, 4] {
+            let indexed = width != 0;
+            required.insert(format!("loader indirect draw indexed={indexed} width={width} samples={samples} records=12 slices=96 zero and replay verified"));
+        }
+    }
+    required
+}
+
+pub(super) fn indirect_loader(log: &str) -> Result<()> {
+    let mut required = loader_cases();
+    for line in log.lines().filter(|line| {
+        line.starts_with("loader indirect draw ") || line.starts_with("loader shared secondary ")
+    }) {
+        ensure!(
+            required.remove(line),
+            "unexpected indirect draw check {line}"
+        );
+    }
+    ensure!(
+        required.is_empty(),
+        "missing indirect draw checks {required:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn indirect_loader_requires_all_index_forms_and_both_shared_slots() {
+    let log = loader_cases().into_iter().collect::<Vec<_>>().join("\n");
+    assert_eq!(log.lines().count(), 8);
+    indirect_loader(&log).unwrap();
+    for field in [
+        "samples=1",
+        "width=4",
+        "width=0",
+        "width=2",
+        "slices=96",
+        "copies=6",
+        "fills=12",
+        "dispatches=12",
+        "zero ranges",
+        "slices=48",
+    ] {
+        assert!(indirect_loader(&log.replacen(field, "", 1)).is_err());
+    }
+    assert!(indirect_loader(&format!("{log}\n{log}")).is_err());
+    let record = format!(
+        "software llvmpipe (LLVM, 128 bits), shared secondary timestamp_bits=36 {SHARED}\n"
+    );
+    shared_reference(&record, "128").unwrap();
+    assert!(shared_reference(&record, "256").is_err());
+    assert!(shared_reference(&record.repeat(2), "128").is_err());
+    for field in [
+        "pixels=768",
+        "primaries=2",
+        "timestamp_bits=36",
+        "device event",
+    ] {
+        assert!(shared_reference(&record.replace(field, ""), "128").is_err());
+    }
+}
+
 #[test]
 fn indirect_reference_requires_live_producers_and_both_count_forms() {
     let log=indirect_cases().into_iter().map(|case|format!("software llvmpipe (LLVM, 256 bits), indirect draw {case} timestamp_bits=64 {INDIRECT_PROOF}\n")).collect::<String>();

@@ -119,8 +119,8 @@ in classic and dynamic rendering, with both color formats.
 
 `vkCmdBindIndexBuffer` and `vkCmdDrawIndexed` accept unsigned 16-bit and
 32-bit indices on the same RG32F triangle path. The maximum advertised
-index is 0x00ffffff. Primitive restart, instance-rate vertex input,
-indirect graphics commands and `fullDrawIndexUint32` remain disabled.
+index is 0x00ffffff. Primitive restart, instance-rate vertex input
+and `fullDrawIndexUint32` remain disabled.
 A signed vertexOffset supplies BaseVertex. The byte offset of the index
 binding, firstIndex in elements and batch position each apply once.
 
@@ -146,6 +146,73 @@ staged uploads. The loader fixture observes the calls and simulates the
 two buffer operations. Only the isolated software ICD checks those pixels
 in CI. Real JS1 execution, cache visibility and JM-15 validation still
 require the selected board.
+
+### Explicit vertex bindings
+
+`vkCmdBindVertexBuffers2` accepts a byte size or `VK_WHOLE_SIZE`. The
+existing single binding can have a zero-length visible interval. Dynamic
+stride requires a pipeline declaring `VERTEX_INPUT_BINDING_STRIDE` and
+a valid setter. A static pipeline bind invalidates this dynamic value.
+Strides in this input profile are zero or four-byte aligned. For dynamic
+nonzero stride the complete attribute must fit within one stride.
+[Recording tests](../crates/vulkan/src/device/graphics/robust/tests/gather/bind2.rs)
+exercise changing and restoring the stride, short attributes, invalid
+ranges, aliasing and replay after object destruction.
+
+## GPU indirect triangle batches
+
+The diagnostic ICD supports `vkCmdDrawIndirect` and `vkCmdDrawIndexedIndirect`
+for its untextured triangle lists. The core negotiates
+`G31_GRAPHICS_INDIRECT` before exposing the 112-byte graphics table. The
+104-byte indexed prefix is unchanged. Only providers with this callback
+report `multiDrawIndirect` and `drawIndirectFirstInstance`. The
+[feature contract](https://docs.vulkan.org/spec/latest/chapters/features.html#features-multiDrawIndirect)
+sets the count limit to one without multi-draw support. The diagnostic
+limit with support is 64 records. Count-buffer entry points are not
+exported by the ICD.
+
+The [recorder](../crates/vulkan/src/device/graphics/indirect.rs) retains
+the argument BO, its 16- or 20-byte span, the source bindings and the
+command ordinal. It neither maps the arguments nor caches their contents.
+An empty API call records no draw and leaves the load clear pending.
+A nonempty call reserves eight slices per record, even if its device
+arguments turn out to be empty. This experimental budget covers four
+instances and 1,024 complete triangles per instance, with up to two
+unused trailing vertices. Nonempty requests exceeding the budget fail
+at retirement. This limit and the cost of empty slots preclude a general
+Vulkan version or performance claim.
+
+| Samples | First slice | Second slice | Reserved restore triangles |
+| --- | ---: | ---: | ---: |
+| 1 | 3,066 vertices | 6 vertices | 2 |
+| 4 | 3,048 vertices | 24 vertices | 8 |
+
+A [v7 JS1 program](../crates/bifrost/src/draw_indirect.rs) owns one
+physical triangle per invocation. Before reading any application index or
+position it selects a legal address or a private zero pair. It writes the
+XY stream, one status per triangle and only the live base values. DrawIndex
+comes from the original ordinal, including skipped records. Empty slots
+turn both the vertex and tiler job into NULL. Clearing the source vertices
+alone would still allow a shader to produce visible geometry.
+
+The [Linux path](../crates/linux/src/triangle/batch/draw.rs) checks the
+graph before arming the private geometry and uploading it once. It waits
+for successful helper retirement and validates the private writeback
+before submitting geometry, then links fragment work to that geometry.
+An absent audit, damaged guards, a missing status or device loss prevents
+successful completion. The progress thread reuses immutable checked
+chains and validates the actual BO handles, generations, addresses and
+sizes again before each kernel submission.
+
+The [shared-secondary test](../crates/vulkan/src/device/tests/draw/direct/jm.rs)
+records two dependent compute producers, a device event and an indirect
+draw per primary. Two primaries reuse a simultaneous-use secondary on one
+queue. The two active slots alternate over three submissions. The loader
+records 78 simulated fences. A separate Lavapipe run checks 768 pixels
+per vector width. The [multi-draw reference](../crates/vulkan/src/device/tests/draw/direct/indexed/indirect.rs)
+additionally compares fixed and GPU-counted calls on Lavapipe.
+These references leave actual NULL-job behavior, coherency and board
+results open.
 
 ## Robust buffer access
 
@@ -903,7 +970,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_direct_readback`, `hardware_indexed_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
+The explicitly ignored `hardware_direct_readback`, `hardware_indexed_readback`, `hardware_shared_secondary_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
 `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,

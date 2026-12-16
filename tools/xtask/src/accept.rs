@@ -74,6 +74,13 @@ pub fn reference() -> Result<()> {
             &env,
         )?;
         indexed::indirect_reference(&indirect_draws, bits)?;
+        let shared = fixture_with_env(
+            "device::tests::draw::direct::jm::software_shared_secondary_reference",
+            false,
+            Some(&manifest),
+            &env,
+        )?;
+        indexed::shared_reference(&shared, bits)?;
         let robust = fixture_with_env(
             "device::tests::compute_cases::robust::reference::software_robust_reference",
             false,
@@ -755,6 +762,7 @@ pub fn vk_commands() -> Result<()> {
     timestamps(&proof, None)?;
     draw_parameters(&proof, None)?;
     indexed::loader(&proof)?;
+    indexed::indirect_loader(&proof)?;
     indirect_dispatch(&proof)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;
