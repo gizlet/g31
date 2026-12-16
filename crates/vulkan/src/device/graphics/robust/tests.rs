@@ -5,6 +5,8 @@ use g31_abi::{Api, GraphicsDraw};
 use std::sync::OnceLock;
 use vk::{ImageLayout as Layout, SampleCountFlags as Samples};
 
+mod gather;
+
 #[test]
 fn full_prefix_and_one_boundary_triangle_match_whole_attribute_reads() {
     for stride in [0u32, 4, 8, 12, 2048] {
@@ -35,6 +37,12 @@ fn full_prefix_and_one_boundary_triangle_match_whole_attribute_reads() {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
+    Gather {
+        indices: usize,
+        vertices: usize,
+        scratch: usize,
+        request: g31_abi::VertexGather,
+    },
     Fill(usize, u64, u64, u32),
     Copy(usize, u64, usize, u64, u64),
     Draw {
@@ -69,7 +77,7 @@ unsafe extern "C" fn close(t: Token) {
 unsafe extern "C" fn create(device: Token, size: u32) -> Token {
     let log = unsafe { &*device.cast::<Log>() };
     let mut t = log.lock().unwrap();
-    if size == 24 && t.fail_alloc {
+    if (size == 24 || u64::from(size) == g31_abi::GATHER_BYTES) && t.fail_alloc {
         return ptr::null_mut();
     }
     t.allocations += 1;
@@ -164,15 +172,28 @@ extern "C" fn graphics_table() -> *const Graphics {
     })
 }
 
-fn host(log: Log, enabled: bool) -> ash::Device {
+fn host(log: Log, enabled: bool, indexed: bool) -> ash::Device {
     static TABLE: OnceLock<Api> = OnceLock::new();
-    let api = TABLE.get_or_init(|| Api {
+    static INDEXED: OnceLock<Api> = OnceLock::new();
+    let table = if indexed { &INDEXED } else { &TABLE };
+    let api = table.get_or_init(|| Api {
         create,
         destroy,
         close,
         transfer_buffer: transfer,
-        graphics: graphics_table,
-        header: g31_abi::Header::new(original().header.features & !g31_abi::GRAPHICS_PARAMETERS),
+        graphics: if indexed {
+            gather::table
+        } else {
+            graphics_table
+        },
+        header: if indexed {
+            original().header
+        } else {
+            g31_abi::Header::new(
+                original().header.features
+                    & !(g31_abi::GRAPHICS_PARAMETERS | g31_abi::GRAPHICS_INDEXED),
+            )
+        },
         fence_status: poll,
         fence_destroy: drop_fence,
         ..unsafe { ptr::read(original()) }
@@ -300,8 +321,18 @@ fn range() -> vk::ImageSubresourceRange {
 }
 impl Client {
     fn new(enabled: bool, len: u64, stride: u32, samples: Samples, alias: Option<u64>) -> Self {
+        Self::configured(enabled, len, stride, samples, alias, false)
+    }
+    fn configured(
+        enabled: bool,
+        len: u64,
+        stride: u32,
+        samples: Samples,
+        alias: Option<u64>,
+        indexed: bool,
+    ) -> Self {
         let log = Log::default();
-        let d = host(log.clone(), enabled);
+        let d = host(log.clone(), enabled, indexed);
         unsafe {
             let q = d.get_device_queue(0, 0);
             let pool = d
@@ -389,6 +420,13 @@ impl Client {
         }
     }
     fn record(&self, count: u32, first: u32, repeats: usize) -> Result {
+        self.commands(|cmd| unsafe {
+            for _ in 0..repeats {
+                self.d.cmd_draw(cmd, count, 1, first, 0);
+            }
+        })
+    }
+    fn commands(&self, encode: impl FnOnce(vk::CommandBuffer)) -> Result {
         let (d, c) = (&self.d, self.cmd);
         unsafe {
             d.begin_command_buffer(
@@ -438,9 +476,7 @@ impl Client {
                 &[vk::Viewport::default().width(16.).height(8.).max_depth(1.)],
             );
             d.cmd_set_scissor(c, 0, &[AREA]);
-            for _ in 0..repeats {
-                d.cmd_draw(c, count, 1, first, 0);
-            }
+            encode(c);
             d.cmd_end_rendering(c);
             d.end_command_buffer(c)
         }

@@ -301,9 +301,13 @@ impl Batch {
                             self.work
                                 .try_reserve(1 + packet.preparation_ops())
                                 .map_err(|_| Error::OutOfMemory)?;
-                            let ops = draw.prepare_vertices(&mut self.vertices)?;
-                            self.work
-                                .extend(ops.into_iter().flatten().map(Work::Transfer));
+                            if let Some(gather) = draw.prepare_indices(&mut self.vertices)? {
+                                self.work.push(Work::Gather(gather));
+                            } else {
+                                let ops = draw.prepare_vertices(&mut self.vertices)?;
+                                self.work
+                                    .extend(ops.into_iter().flatten().map(Work::Transfer));
+                            }
                         }
                         self.work.push(Work::Graphics(draw));
                     }
@@ -487,6 +491,13 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if let Some(draw) = packet.resolve_for(false)? {
             let (vertices, target) = draw.accesses();
+            if let Some(i) = draw.index_access() {
+                let v = vertices.ok_or(Error::InvalidRange)?;
+                return match draw.sampled_access()? {
+                    Some(s) => data.push(Op::Graphics(packet), &[i, v, s, target]),
+                    None => data.push(Op::Graphics(packet), &[i, v, target]),
+                };
+            }
             match (vertices, draw.sampled_access()?) {
                 (Some(v), Some(s)) => data.push(Op::Graphics(packet), &[v, s, target]),
                 (Some(v), None) | (None, Some(v)) => data.push(Op::Graphics(packet), &[v, target]),

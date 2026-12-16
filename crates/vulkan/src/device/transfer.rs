@@ -66,7 +66,8 @@ impl Invocation {
         dst: &Arc<Allocation>,
     ) -> std::result::Result<[Option<Self>; 3], Error> {
         if valid > 2
-            || dst.size != 24
+            // An earlier indexed draw may already have grown the private BO.
+            || dst.size < 24
             || Arc::ptr_eq(src, dst)
             || !at.is_multiple_of(4)
             || !stride.is_multiple_of(4)

@@ -1,0 +1,168 @@
+//! Capture logical parameters once and preserve element and byte offsets
+//! independently when a draw spans more than one hardware batch.
+use super::*;
+
+pub(super) unsafe extern "system" fn draw(
+    cmd: vk::CommandBuffer,
+    count: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+) {
+    unsafe { record(cmd, count, instances, first, None, first_instance) }
+}
+pub(super) unsafe extern "system" fn draw_indexed(
+    cmd: vk::CommandBuffer,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    unsafe { record(cmd, count, instances, first, Some(base), first_instance) }
+}
+
+unsafe fn record(
+    cmd: vk::CommandBuffer,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base: Option<i32>,
+    first_instance: u32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |stream, state, scope| {
+            let scope = scope.ok_or(INVALID)?;
+            let p = state.pipeline.upgrade().ok_or(INVALID)?;
+            if p.dynamic != scope.dynamic
+                || p.format != scope.target.format
+                || p.samples != scope.target.samples
+            {
+                return Err(INVALID);
+            }
+            if p.viewport.or(state.viewport) != Some(scope.target.size)
+                || p.scissor.or(state.scissor) != Some(scope.target.size)
+            {
+                return Err(UNSUPPORTED);
+            }
+            // Validate against the full command, including any unused last
+            // elements. Only complete triangles become physical batches.
+            let index = base
+                .map(|b| {
+                    let (bound, width) = state.index.as_ref().ok_or(INVALID)?;
+                    let offset = bound.offset + u64::from(first) * u64::from(*width);
+                    if offset + u64::from(count) * u64::from(*width) > bound.end {
+                        return Err(INVALID);
+                    }
+                    Ok((bound, *width, offset, b))
+                })
+                .transpose()?;
+            if instances == 0 || count < 3 {
+                return Ok(());
+            }
+            let bound = p
+                .sampled
+                .map(|idx| {
+                    state
+                        .sets
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .filter(|bound| bound.valid_for(&p.layout, idx))
+                        .cloned()
+                        .ok_or(INVALID)
+                })
+                .transpose()?;
+            let input = state.input.as_ref().ok_or(INVALID)?;
+            let count = count / 3 * 3;
+            let stride = u64::from(p.stride);
+            let (start, count, tail) = if index.is_some() {
+                if !(input.offset + u64::from(p.offset)).is_multiple_of(4) {
+                    return Err(INVALID);
+                }
+                (input.offset, count, None)
+            } else {
+                let start = input.offset + u64::from(p.offset) + u64::from(first) * stride;
+                let (count, tail) =
+                    robust::split(start, input.end, p.stride, count, p.layout.robust)?;
+                (start, count, tail)
+            };
+            // The simple vertex shader has no side effects. If no sample is
+            // writable the load clear still belongs to the scope's next draw.
+            if p.mask == 0 {
+                return Ok(());
+            }
+            // Each preserved sample needs two internal restore triangles.
+            let per_batch = 3 * (1024 - 2 * p.samples.as_raw());
+            let batches = count.div_ceil(per_batch) + u32::from(tail.is_some());
+            if u64::from(batches) * u64::from(instances) * (1 + u64::from(index.is_some()))
+                > queue::MAX_OPS as u64
+            {
+                return Err(OOM);
+            }
+            // Capture the logical command once, before splitting it into
+            // physical batches or replacing an incomplete final triangle.
+            let parameters = matches!(p.program.profile, cache::Profile::DrawParameters).then_some(
+                g31_abi::DrawValues {
+                    base_vertex: base.map_or(first, |b| b as u32),
+                    base_instance: first_instance,
+                    draw_index: 0,
+                    samples: p.samples.as_raw(),
+                    sample_mask: p.mask,
+                    alpha_to_coverage: p.alpha_to_coverage.into(),
+                },
+            );
+            let mut emit = |at, n, fetch, skip| {
+                let indices = index.map(|(bound, width, offset, base)| indexed::Source {
+                    buffer: bound.binding.clone(),
+                    request: g31_abi::VertexGather {
+                        index_offset: offset + u64::from(skip) * u64::from(width),
+                        vertex_offset: input.offset,
+                        vertex_bytes: input.end - input.offset,
+                        width,
+                        count: n,
+                        base,
+                        attribute: p.offset,
+                        stride: p.stride,
+                        robust: p.layout.robust.into(),
+                    },
+                });
+                let vertices = Vertices {
+                    indices,
+                    fetch,
+                    parameters,
+                    buffer: input.binding.clone(),
+                    pipeline: state.pipeline.clone(),
+                    offset: if index.is_some() { input.offset } else { at },
+                    count: n,
+                };
+                stream
+                    .graphics(Recorded {
+                        texture: bound.clone().map(Texture::Set),
+                        target_mip: 0,
+                        target: Reference::Attachment(scope.capture()),
+                        resolve_src: None,
+                        region: None,
+                        clear: scope.clear.take(),
+                        vertices: Some(vertices),
+                    })
+                    .map_err(error)
+            };
+            // The current pipeline has per-vertex input only. Each
+            // instance replays the same geometry and original BaseInstance.
+            for _ in 0..instances {
+                let mut at = start;
+                let mut left = count;
+                while left > 0 {
+                    let n = left.min(per_batch);
+                    emit(at, n, Fetch::Direct, count - left)?;
+                    at += u64::from(n) * stride;
+                    left -= n;
+                }
+                if let Some(n) = tail {
+                    emit(at, 3, Fetch::Boundary(n), 0)?;
+                }
+            }
+            Ok(())
+        })
+    }
+}

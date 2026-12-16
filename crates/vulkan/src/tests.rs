@@ -83,6 +83,8 @@ fn dispatch_domains_and_loader_required_entry_points() {
         }
         for name in [
             c"vkCmdDraw",
+            c"vkCmdBindIndexBuffer",
+            c"vkCmdDrawIndexed",
             c"vkGetPhysicalDeviceSurfaceSupportKHR",
             c"vkNoSuchCommand",
             c"",

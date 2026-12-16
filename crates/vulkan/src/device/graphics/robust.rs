@@ -51,11 +51,15 @@ pub(super) fn split(
 
 impl<M, P> Vertices<M, P> {
     pub(super) fn range(&self, stride: u32) -> Option<Range<u64>> {
+        if let Some(s) = &self.indices {
+            // Indices are device data, so account for the whole binding.
+            return Some(self.offset..self.offset + s.request.vertex_bytes);
+        }
         let (n, stride) = match self.fetch {
             Fetch::Direct => (self.count, stride),
             Fetch::Boundary(0) => return None,
             Fetch::Boundary(n) => (u32::from(n), stride),
-            Fetch::Prepared => (3, 8),
+            Fetch::Prepared => (self.count, 8),
         };
         Some(self.offset..self.offset + u64::from(n - 1) * u64::from(stride) + 8)
     }
@@ -63,6 +67,9 @@ impl<M, P> Vertices<M, P> {
 
 impl Recorded {
     pub(crate) fn preparation_ops(&self) -> usize {
+        if self.vertices.as_ref().is_some_and(|v| v.indices.is_some()) {
+            return 1;
+        }
         match self.vertices.as_ref().map(|v| v.fetch) {
             Some(Fetch::Boundary(n)) => 1 + usize::from(n),
             _ => 0,
@@ -74,6 +81,31 @@ impl Recorded {
 // buffer. This queue starts the next job only after the prior fence retires.
 #[derive(Default)]
 pub(crate) struct VertexScratch(Option<Arc<memory::Allocation>>);
+
+impl VertexScratch {
+    // Previously admitted draws retain their own allocation on growth.
+    pub(super) fn stream(
+        &mut self,
+        device: vk::Device,
+        render: &Arc<Render>,
+        size: u64,
+    ) -> std::result::Result<&Arc<memory::Allocation>, Error> {
+        if self.0.as_ref().is_none_or(|a| a.size < size) {
+            // SAFETY: allocation and transfer use the owning render file.
+            // The private owner releases a failed preparation on rollback.
+            let bo = unsafe { (render.api.create)(render.device, size as u32) };
+            if bo.is_null() {
+                return Err(Error::OutOfMemory);
+            }
+            self.0 = Some(memory::Allocation::presentation(device, render, bo, size));
+        }
+        let dst = self.0.as_ref().ok_or(Error::OutOfMemory)?;
+        if !dst.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render)) || dst.device != device {
+            return Err(Error::ForeignFile);
+        }
+        Ok(dst)
+    }
+}
 
 impl Invocation {
     pub(crate) fn prepare_vertices(
@@ -96,26 +128,7 @@ impl Invocation {
         {
             return Err(Error::DeviceLost);
         }
-        if scratch.0.is_none() {
-            // SAFETY: allocation and transfer use the owning render file.
-            // The private owner releases a failed preparation on rollback.
-            let bo = unsafe { (render.api.create)(render.device, 24) };
-            if bo.is_null() {
-                return Err(Error::OutOfMemory);
-            }
-            scratch.0 = Some(memory::Allocation::presentation(
-                v.pipeline.device,
-                render,
-                bo,
-                24,
-            ));
-        }
-        let dst = scratch.0.as_ref().ok_or(Error::OutOfMemory)?;
-        if !dst.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render))
-            || dst.device != v.pipeline.device
-        {
-            return Err(Error::ForeignFile);
-        }
+        let dst = scratch.stream(v.pipeline.device, render, 24)?;
         let ops =
             transfer::Invocation::pad_vertices(&v.buffer, v.offset, v.pipeline.stride, n, dst)?;
         v.buffer = dst.clone();

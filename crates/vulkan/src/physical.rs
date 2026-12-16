@@ -308,6 +308,11 @@ unsafe extern "system" fn properties(
         l.max_sampler_lod_bias = 16.;
         l.max_sampler_anisotropy = 1.;
         l.sampled_image_color_sample_counts = vk::SampleCountFlags::TYPE_1;
+        // SAFETY: Physical owns the same core table throughout this call.
+        if unsafe { device.render.api.graphics_indexed() }.is_some() {
+            // Keep fullDrawIndexUint32 disabled. Advertise the core floor.
+            l.max_draw_indexed_index_value = 0x00ff_ffff;
+        }
         l.max_vertex_input_attributes = 1;
         l.max_vertex_input_bindings = 1;
         l.max_vertex_input_attribute_offset = 2047;

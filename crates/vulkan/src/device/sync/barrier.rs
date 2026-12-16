@@ -10,6 +10,7 @@ pub(super) fn queue_stages(stages: Stage) -> Result {
         | Stage::DRAW_INDIRECT
         | Stage::COMPUTE_SHADER
         | Stage::VERTEX_INPUT
+        | Stage::INDEX_INPUT
         | Stage::VERTEX_ATTRIBUTE_INPUT
         | Stage::VERTEX_SHADER
         | Stage::FRAGMENT_SHADER
@@ -36,6 +37,9 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
         valid |= Access::INDIRECT_COMMAND_READ;
     }
     let graphics = all || stage.contains(Stage::ALL_GRAPHICS);
+    if graphics || stage.intersects(Stage::VERTEX_INPUT | Stage::INDEX_INPUT) {
+        valid |= Access::INDEX_READ;
+    }
     if graphics || stage.intersects(Stage::VERTEX_INPUT | Stage::VERTEX_ATTRIBUTE_INPUT) {
         valid |= Access::VERTEX_ATTRIBUTE_READ;
     }
@@ -174,6 +178,32 @@ pub(super) unsafe extern "system" fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_fetch_has_its_own_stage_and_the_shared_vertex_input_scope() {
+        for stage in [
+            Stage::INDEX_INPUT,
+            Stage::VERTEX_INPUT,
+            Stage::ALL_GRAPHICS,
+            Stage::ALL_COMMANDS,
+        ] {
+            barrier_scope(stage, Access::INDEX_READ).unwrap();
+        }
+        for stage in [
+            Stage::COPY,
+            Stage::VERTEX_ATTRIBUTE_INPUT,
+            Stage::VERTEX_SHADER,
+            Stage::DRAW_INDIRECT,
+        ] {
+            assert!(barrier_scope(stage, Access::INDEX_READ).is_err());
+        }
+        assert!(barrier_scope(Stage::INDEX_INPUT, Access::VERTEX_ATTRIBUTE_READ).is_err());
+        barrier_scope(
+            Stage::VERTEX_INPUT,
+            Access::INDEX_READ | Access::VERTEX_ATTRIBUTE_READ,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn resolve_and_blit_are_transfer_scopes_but_sampling_is_a_shader_access() {
         let reads = Access::TRANSFER_READ;

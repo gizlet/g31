@@ -217,7 +217,9 @@ pub(crate) fn render() -> Option<Arc<Render>> {
             destroy,
             export,
             graphics,
-            header: g31_abi::Header::new(real.header.features & !g31_abi::GRAPHICS_PARAMETERS),
+            header: g31_abi::Header::new(
+                real.header.features & !(g31_abi::GRAPHICS_PARAMETERS | g31_abi::GRAPHICS_INDEXED),
+            ),
             fence_status: poll,
             fence_destroy: destroy,
             ..unsafe { ptr::read(real) }
