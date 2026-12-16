@@ -176,6 +176,12 @@ _Static_assert(sizeof(struct g31_pixel_request)==32 && offsetof(struct g31_pixel
 _Static_assert(sizeof(struct g31_pixel_source)==24 && offsetof(struct g31_pixel_source,top_down)==20,"pixel source");
 _Static_assert(offsetof(struct g31_frame_api,blit)==48, "framebuffer prefix");
 _Static_assert(sizeof(struct g31_frame_api) == 56, "framebuffer callbacks");
+_Static_assert(G31_GL_COPY_TEX == (UINT64_C(1)<<40), "copy texture feature");
+_Static_assert(sizeof(struct g31_copy_request)==44, "texture copy request");
+_Static_assert(offsetof(struct g31_copy_request,sub)==40, "subimage selector");
+_Static_assert(sizeof(struct g31_frame_copy)==64, "extended framebuffer table");
+_Static_assert(offsetof(struct g31_frame_copy,base)==0, "framebuffer prefix");
+_Static_assert(offsetof(struct g31_frame_copy,copy_tex)==56, "copy texture callback");
 _Static_assert(sizeof(struct g31_blit_request)==40 && sizeof(struct g31_blit_target)==32, "blit argument layouts");
 _Static_assert(offsetof(struct g31_api_v1,open) == 16, "ABI prefix");
 _Static_assert(offsetof(struct g31_api_v1,transfer) == 72, "transfer call offset");

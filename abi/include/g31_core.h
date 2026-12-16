@@ -43,6 +43,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GRAPHICS_INDEXED (UINT64_C(1) << 37)
 #define G31_GRAPHICS_INDIRECT (UINT64_C(1) << 38)
 #define G31_GRAPHICS_COUNT (UINT64_C(1) << 39)
+#define G31_GL_COPY_TEX (UINT64_C(1) << 40)
 #define G31_INDIRECT_VERTICES 3072u
 #define G31_INDIRECT_INSTANCES 4u
 #define G31_INDIRECT_DRAWS 64u
@@ -78,6 +79,22 @@ struct g31_frame_api {
      * Errors and fully clipped or otherwise empty copies report zero. */
     uint32_t (*blit)(struct g31_blit_request, const struct g31_blit_target *read,
                      const struct g31_blit_target *draw, uint32_t *written);
+};
+/* G31_GL_COPY_TEX extends the framebuffer table. rect holds x, y,
+ * width, height in the current read buffer. For subimages set internal
+ * and border to zero. Definitions have dst = {0, 0}. */
+struct g31_copy_request {
+    uint32_t target;
+    int32_t level;
+    uint32_t internal;
+    int32_t border, rect[4], dst[2];
+    bool sub;
+};
+struct g31_frame_copy {
+    struct g31_frame_api base;
+    /* Borrow the default read target until return, or NULL for an FBO.
+     * Returns a GL error or zero. */
+    uint32_t (*copy_tex)(struct g31_copy_request, const struct g31_blit_target *read);
 };
 struct g31_compute {
     void *(*compile)(const uint32_t *spirv, size_t words, const char *entry,

@@ -1,5 +1,6 @@
 //! Header-only types shared by the five DSOs. No device state lives here.
 pub mod blit;
+pub mod copy;
 pub mod interop;
 pub mod open_file;
 pub mod pixel;
@@ -58,6 +59,8 @@ pub const GRAPHICS_INDEXED: u64 = 1 << 37;
 pub const GRAPHICS_INDIRECT: u64 = 1 << 38;
 pub const GRAPHICS_INDIRECT_FEATURES: u64 = GRAPHICS_INDEXED_FEATURES | GRAPHICS_INDIRECT;
 pub const GRAPHICS_COUNT: u64 = 1 << 39;
+/// A framebuffer table with a synchronous texture copy tail.
+pub const GL_COPY_TEX: u64 = 1 << 40;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
@@ -1007,6 +1010,37 @@ pub struct GlApi {
 }
 
 #[repr(C)]
+pub struct FrameCopy {
+    pub base: FrameApi,
+    /// Pass null for a user framebuffer. The vendor pins the default read
+    /// image through the call. No target pointer is retained.
+    pub copy_tex: unsafe extern "C" fn(copy::Request, *const blit::Target) -> u32,
+}
+
+impl Api {
+    /// # Safety
+    /// The provider must keep both negotiated tables live for this borrow.
+    pub unsafe fn frame_copy(&self) -> Option<&FrameCopy> {
+        let required =
+            SHADER_OBJECTS | FRAMEBUFFER | GL_PIXEL_TRANSFER | GL_FRAME_BLIT | GL_COPY_TEX;
+        if !self.header.supports(MAJOR, MINOR, API_BYTES, required) {
+            return None;
+        }
+        let gl = (self.gl)();
+        if !gl.is_aligned() {
+            return None;
+        }
+        // SAFETY: GL_PIXEL_TRANSFER covers the last field of GlApi.
+        let frame = (unsafe { gl.as_ref()? }.framebuffer)().cast::<FrameCopy>();
+        if !frame.is_aligned() {
+            return None;
+        }
+        // SAFETY: GL_COPY_TEX guarantees a complete extended frame table.
+        unsafe { frame.as_ref() }
+    }
+}
+
+#[repr(C)]
 pub struct FrameApi {
     pub associate: unsafe extern "C" fn(Handle, Handle) -> bool,
     pub bound: extern "C" fn(bool) -> bool,
@@ -1306,6 +1340,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(pixel::Source, top_down), 20);
         assert_eq!(std::mem::offset_of!(FrameApi, blit), 48);
         assert_eq!(size_of::<FrameApi>(), 56);
+        assert_eq!(GL_COPY_TEX, 1 << 40);
+        assert_eq!(std::mem::offset_of!(FrameCopy, base), 0);
+        assert_eq!(std::mem::offset_of!(FrameCopy, copy_tex), 56);
+        assert_eq!(size_of::<FrameCopy>(), 64);
+        assert_eq!(size_of::<copy::Request>(), 44);
+        assert_eq!(std::mem::offset_of!(copy::Request, sub), 40);
         assert_eq!(size_of::<blit::Request>(), 40);
         assert_eq!(size_of::<blit::Target>(), 32);
         let h = Header::new(PRIME);
