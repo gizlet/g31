@@ -89,7 +89,9 @@ DRI driver and the system GBM library. The ARM64 job also runs
 [uniform block](docs/architecture.md#uniform-buffer-objects),
 [buffer texture](docs/architecture.md#buffer-textures),
 [indexed instance](docs/architecture.md#indexed-instances-and-flat-integer-inputs)
-and [compute image](docs/architecture.md#compute-image-stores) tests.
+and [compute image load and store](docs/architecture.md#compute-image-stores)
+tests. The image tests chain RGBA8 compute passes across mip levels
+and check in-place reads, partial writes and missing inputs.
 The same fixtures check direct recordings against the packaged core
 without opening a render node. Only the independent software arm reads
 rendered pixels on the host.

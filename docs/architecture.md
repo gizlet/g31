@@ -926,18 +926,25 @@ nonempty submission on a G31 context without a render file.
 ### Compute image stores
 
 The [image compiler](../crates/compiler/src/glsl/image.rs) accepts GLSL
-ES 3.10 and 3.20 direct dispatches with one write-only, highp RGBA8
-image2D. A single store uses the invocation's XY coordinates. The four
+ES 3.10 and 3.20 direct dispatches with one write-only highp RGBA8
+image2D and an optional read-only highp RGBA8 image2D. Each invocation
+reads its own XY texel with imageLoad before the final imageStore at
+the same coordinates. Repeated loads share one memory operation. The four
 channels can use constant or uniform floats, global coordinates, vector
-swizzles, arithmetic and ES 3.20 fma. Unused scalar uniforms are omitted.
-The reflected image unit is fixed at link time. Its namespace is separate
+swizzles, arithmetic and ES 3.20 fma. The linker checks declared image
+bindings before omitting dead loads and inactive uniforms. Active image
+units are fixed at link time. The image unit namespace is separate
 from the texture sampling unit and the SSBO binding point.
 
 There are eight [image units](../crates/core/src/gl/texture/image.rs).
-The current executable limits are one compute image uniform, one combined
-image uniform and zero fragment image uniforms. These are below the ES
+The current executable limits are two compute image uniforms, two combined
+image uniforms and zero fragment image uniforms. These are below the ES
 3.2 minimums. An image must select an accessible level of immutable 2D
 RGBA8 storage. A missing level or unbound destination discards the write.
+A missing level or unbound source selects code with no memory read or
+source buffer reference. Invalid loads yield zero RGB. The implementation
+also returns zero alpha, which [ES 3.2 §8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=236)
+leaves undefined. The application writes its own alpha.
 Unit queries preserve the full signed mip index. A name reserved by
 glGenTextures remains invalid until it identifies an object. An invalid
 access enum yields INVALID_ENUM. The reference driver can differ on
@@ -950,19 +957,28 @@ group counts along X and Y are at most 65,535 per axis, and Z is one.
 Any zero group count suppresses dispatch after limit validation.
 Nonempty jobs must fit the v7 invocation descriptor's 32 packed bits.
 Image dimensions are at most 4,096 per axis on this path. The shader
-converts the computed color to normalized RGBA8. Every invocation
+[checks the source coordinates](../crates/bifrost/src/image/emit/load.rs)
+before the load. Out-of-range coordinates select the first valid word
+and mask the result to zero. A split reciprocal and a fused operation
+convert every input byte to the nearest float to its value divided by 255.
+The store converts the resulting color to normalized RGBA8. Every invocation
 outside the target is redirected to its own private word. No extra
 allocation is needed for fully covered rectangular grids with no excess
 invocations. [Submission](../crates/linux/src/image.rs) validates the
-target stride, range, code and any edge allocation before the kernel
-receives the complete handle list. The texture and the edge allocation
-are charged in whole pages until retirement.
+source and target strides, byte ranges, code and any edge allocation
+before the kernel receives the complete handle list. The source read
+lease and destination write leases last through completion. Texture
+storage and edge allocations are charged in whole pages.
 
-Each dispatch owns a fresh plane. A partial write first initializes
+A [source snapshot](../crates/core/src/gl/texture/image/load.rs) reuses
+a GPU plane directly or caches a page-charged upload for its CPU generation.
+The queue retains the source level so a later CPU update copies on write.
+Even when both units select the same mip, each dispatch reads the old
+plane and writes a distinct one. A partial write first initializes
 the untouched texels from the prior level. The [completion queue](../crates/core/src/gl/vertex/storage/image.rs)
 retains the captured object, mip and generation. Rebinding the image
-unit cannot redirect the pending store. A later write to the same mip
-waits for its predecessor, then captures the published level again.
+unit cannot redirect a pending read or write. A new dispatch waits for
+pending writers of either mip, then captures both published levels again.
 The image, texture fetch, texture update and framebuffer barriers drain
 pending image stores. A successful fence allows publication only if
 the old level still belongs to the captured object. A stale level cannot
@@ -971,15 +987,18 @@ A failed fence loses the context. Final context destruction drains
 remaining image work. Ordinary context changes can keep it queued.
 
 [The application](../crates/egl/tests/images.c) writes two textures over
-three mip levels. Each run includes three empty grids, five nonempty
-dispatches and 18 sampled readbacks. The packaged core checks image
-bindings, program reflection and the absence of a render device.
-The [instruction model](../crates/compiler/tests/image_store.rs) decodes
-the application's actual compute shader. llvmpipe separately checks
-the sampled pixels at both vector widths. These checks leave physical
-visibility and timing for the boards. Layered destinations, image
-loads, atomics, indirect image jobs, arbitrary shader addressing and
-other internal formats remain outside this implementation.
+three mip levels. Its first scene checks three empty grids and five
+nonempty writes. The second chains a producer and six transformations,
+including a smaller source, same-mip aliasing, an unbound unit and an
+undefined level. It checks 291 writes, 93 clipped invocations and 65
+zero-RGB inputs per profile. Each scene samples all six levels three
+times. The packaged core checks bindings, reflection and rejection of
+nonempty submissions without a render device. The [instruction model](../crates/compiler/tests/image/load.rs)
+decodes the actual shaders and follows the chain across distinct pitches.
+llvmpipe separately checks the sampled pixels at both vector widths.
+Physical visibility and timing remain for board tests. Layered images,
+atomics, indirect image jobs, general addressing and other internal
+formats remain outside this implementation.
 
 ## GLES indirect draws
 

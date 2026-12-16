@@ -17,11 +17,25 @@ fn summary(version: u16, recorded: bool) -> String {
     format!("{prefix}images glsl={version} dst=2 local=4x2x1 levels=3 rejected=20 empty=3 {check}")
 }
 
+fn load_summary(version: u16, recorded: bool) -> String {
+    let (prefix, check) = if recorded {
+        ("G31 record ", "no-device=5 pending=0 pixels=not-read")
+    } else {
+        (
+            "",
+            "transforms=6 in-place=1 zero-rgb=65 written=291 clipped=93 sampled=672 guards=3936",
+        )
+    };
+    format!("{prefix}loads glsl={version} src=1 dst=2 gain=0.25/1 empty=1 {check}")
+}
+
 pub(super) fn recorded(log: &str) -> Result<()> {
     let expected = [
         summary(320, true),
+        load_summary(320, true),
         summary(310, true),
-        "G31 record image stores verified shaders=2".into(),
+        load_summary(310, true),
+        "G31 record image stores verified shaders=4".into(),
     ];
     ensure!(log.lines().eq(expected), "incomplete image store recording");
     Ok(())
@@ -42,6 +56,7 @@ pub(super) fn reference(log: &str, bits: &str, es31: bool) -> Result<()> {
     ensure!(
         lines.eq([
             summary(version, false),
+            load_summary(version, false),
             "image stores verified profiles=1".into()
         ]),
         "invalid image store result for GLSL ES {version}"
@@ -53,13 +68,17 @@ pub(super) fn reference(log: &str, bits: &str, es31: bool) -> Result<()> {
 mod tests {
     use super::*;
     const CPU:&str="G31 record images glsl=320 dst=2 local=4x2x1 levels=3 rejected=20 empty=3 no-device=invalid-operation pending=0 pixels=not-read
+G31 record loads glsl=320 src=1 dst=2 gain=0.25/1 empty=1 no-device=5 pending=0 pixels=not-read
 G31 record images glsl=310 dst=2 local=4x2x1 levels=3 rejected=20 empty=3 no-device=invalid-operation pending=0 pixels=not-read
-G31 record image stores verified shaders=2";
+G31 record loads glsl=310 src=1 dst=2 gain=0.25/1 empty=1 no-device=5 pending=0 pixels=not-read
+G31 record image stores verified shaders=4";
     const GL:&str="CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
 images glsl=320 dst=2 local=4x2x1 levels=3 rejected=20 empty=3 batches=3 dispatches=5 written=192 clipped=56 readbacks=18 sampled=672 guards=3936
+loads glsl=320 src=1 dst=2 gain=0.25/1 empty=1 transforms=6 in-place=1 zero-rgb=65 written=291 clipped=93 sampled=672 guards=3936
 image stores verified profiles=1";
     const ES31:&str="CPU reference GLES 3.1 vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
 images glsl=310 dst=2 local=4x2x1 levels=3 rejected=20 empty=3 batches=3 dispatches=5 written=192 clipped=56 readbacks=18 sampled=672 guards=3936
+loads glsl=310 src=1 dst=2 gain=0.25/1 empty=1 transforms=6 in-place=1 zero-rgb=65 written=291 clipped=93 sampled=672 guards=3936
 image stores verified profiles=1";
 
     #[test]
@@ -76,7 +95,11 @@ image stores verified profiles=1";
             "no-device=",
             "pending=0",
             "not-read",
-            "shaders=2",
+            "shaders=4",
+            "loads glsl=310",
+            "src=1",
+            "no-device=5",
+            "gain=0.25/1",
         ] {
             assert!(recorded(&CPU.replacen(key, "", 1)).is_err(), "{key}");
         }
@@ -104,6 +127,13 @@ image stores verified profiles=1";
                 "clipped=",
                 "readbacks=",
                 "sampled=",
+                "transforms=6",
+                "in-place=1",
+                "zero-rgb=65",
+                "written=291",
+                "clipped=93",
+                "gain=0.25/1",
+                "src=1",
                 "guards=",
                 "profiles=",
             ] {

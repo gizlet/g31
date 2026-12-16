@@ -4,6 +4,8 @@ use g31_compiler::glsl::{ComputeStage, ImageStore, compile_compute_stage};
 use std::collections::BTreeSet;
 #[path = "../../bifrost/tests/image/decode.rs"]
 mod decode;
+#[path = "image/load.rs"]
+mod load;
 const PIXELS: u64 = 0x0500_0040;
 const EDGE: u64 = 0x0600_0000;
 fn build(source: &str) -> ImageStore<'_> {
@@ -13,9 +15,12 @@ fn build(source: &str) -> ImageStore<'_> {
     m
 }
 fn application(version: u16) -> String {
+    shader(version, "cs")
+}
+fn shader(version: u16, name: &str) -> String {
     let src = include_str!("../../egl/tests/images.c");
     let text = src
-        .split_once("static const char cs[] =")
+        .split_once(&format!("static const char {name}[] ="))
         .unwrap()
         .1
         .split_once("\";")

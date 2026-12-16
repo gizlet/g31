@@ -218,7 +218,7 @@ int main(int argc, char **argv)
         }
     }
 #ifdef PROBE_ES_ONLY
-    puts("G31 record " PROBE_NAME " verified shaders=2");
+    printf("G31 record " PROBE_NAME " verified shaders=%u\n", (unsigned)(PROFILE_COUNT * PROBE_SCENES));
 #else
     puts("G31 record " PROBE_NAME " verified profiles=3");
 #endif
