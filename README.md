@@ -91,7 +91,10 @@ DRI driver and the system GBM library. The ARM64 job also runs
 [indexed instance](docs/architecture.md#indexed-instances-and-flat-integer-inputs)
 and [compute image load and store](docs/architecture.md#compute-image-stores)
 tests. The image tests chain RGBA8 compute passes across mip levels
-and check in-place reads, partial writes and missing inputs.
+and check in-place reads, partial writes and missing inputs. The
+[indirect image test](docs/architecture.md#indirect-image-dispatch)
+uses shader-generated group counts and commands with a mix of host
+and GPU words.
 The same fixtures check direct recordings against the packaged core
 without opening a render node. Only the independent software arm reads
 rendered pixels on the host.

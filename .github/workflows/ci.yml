@@ -141,7 +141,7 @@ jobs:
       - name: Check grids, packed vertex streams, draw slots and RGBA8 image jobs in the v7 instruction model
         run: |
           cargo test --offline --locked --release -p g31-bifrost --test indirect --test gather --test draw_indirect --test image
-          cargo test --offline --locked --release -p g31-compiler --test image_store
+          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar
       - name: Compare two clean driver and package builds
         run: cargo xtask reproduce
       - name: Link and run the public SDK examples without a display or device

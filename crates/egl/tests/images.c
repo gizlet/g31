@@ -1,14 +1,16 @@
 /* GLES 3.1/3.2 image loads and stores. The core-only recorder checks both shader
  * versions and rejects real work. Only a rendering context checks pixels. */
 #define PROBE_NAME "image stores"
-#define PROBE_SCENES 2
+#define PROBE_SCENES 3
 #define PROBE_ES_ONLY
 #define EXTRA_PROCEDURES(X)                                          \
     X(glActiveTexture, PFNGLACTIVETEXTUREPROC)                       \
+    X(glBindBufferBase, PFNGLBINDBUFFERBASEPROC)                     \
     X(glBindImageTexture, PFNGLBINDIMAGETEXTUREPROC)                 \
     X(glBindTexture, PFNGLBINDTEXTUREPROC)                           \
     X(glDeleteTextures, PFNGLDELETETEXTURESPROC)                     \
     X(glDispatchCompute, PFNGLDISPATCHCOMPUTEPROC)                   \
+    X(glDispatchComputeIndirect, PFNGLDISPATCHCOMPUTEINDIRECTPROC)   \
     X(glGenTextures, PFNGLGENTEXTURESPROC)                           \
     X(glGetActiveUniform, PFNGLGETACTIVEUNIFORMPROC)                 \
     X(glGetIntegeri_v, PFNGLGETINTEGERI_VPROC)                       \
@@ -20,6 +22,7 @@
     X(glTexStorage2D, PFNGLTEXSTORAGE2DPROC)                         \
     X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC)                       \
     X(glUniform1f, PFNGLUNIFORM1FPROC)                               \
+    X(glUniform1ui, PFNGLUNIFORM1UIPROC)                             \
     X(glUniform1i, PFNGLUNIFORM1IPROC)
 #include "gl-probe.h"
 
@@ -27,7 +30,8 @@ enum { W = 13, H = 7, LEVELS = 3, INPUT = 1, UNIT = 2, SAMPLE = 1, TEX = GL_TEXT
 struct pixel { GLubyte r, g, b, a; };
 _Static_assert(sizeof(struct pixel) == 4, "RGBA8 texel");
 struct scene {
-    GLuint compute, sampler, vao, vbo, textures[2];
+    GLuint compute, sampler, vao, vbo, textures[2], args;
+    unsigned next;
     struct pixel want[2][LEVELS][W * H];
     unsigned rejects, batches, dispatches, zero, written, clipped, images, sampled, guards;
 };
@@ -328,6 +332,154 @@ static bool stores(struct scene *s)
     return true;
 }
 
+/* The indexed-es.comp producer uses one thread per output word here.
+ * Keep all nine commands in the same BO with distinct sentinel words. */
+static const char cs_args[] =
+    "layout(local_size_x=1,local_size_y=1,local_size_z=1) in;\n"
+    "layout(location=1) uniform uint factor;\n"
+    "layout(location=4) uniform uint bias;\n"
+    "layout(std430,binding=2) writeonly buffer Output{uint value[];} dst;\n"
+    "void main(){dst.value[gl_GlobalInvocationID.x]=gl_GlobalInvocationID.x*factor+bias;}\n";
+
+enum { COMMANDS = 9, PITCH = 16, WORDS = (COMMANDS + 1) * PITCH };
+static const GLuint groups[COMMANDS][3] = {
+    {0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {4, 4, 1}, {2, 2, 1},
+    {3, 3, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}
+};
+
+static unsigned command_word(unsigned i)
+{
+    /* The third producer supplies only Z. The indirect read also includes
+     * two preceding CPU words, so this command starts at byte 184. */
+    return (i + 1) * PITCH - (i == 2 ? 2 : 0);
+}
+
+static void command_data(GLuint words[WORDS])
+{
+    for (unsigned j = 0; j < WORDS; ++j)
+        words[j] = 0xbaa00000u ^ j;
+    for (unsigned i = 0; i < COMMANDS; ++i)
+        memcpy(&words[command_word(i)], groups[i], sizeof(groups[i]));
+}
+
+#ifdef G31_UBO_RECORD
+static bool recorded_offset(GLintptr offset, GLenum expected)
+{
+    CHECK_GL();
+    TEST(!dispatch->pending());
+    glDispatchComputeIndirect(offset);
+    TEST(glGetError() == expected && !dispatch->pending());
+    CHECK_GL();
+    return true;
+}
+#endif
+
+static bool prepare_commands(struct scene *s, unsigned profile)
+{
+    const unsigned count[COMMANDS] = {1, 2, 1, 2, 2, 2, 3, 3, 3};
+    GLuint seed[WORDS];
+    command_data(seed);
+#ifdef G31_UBO_RECORD
+    /* This arm can only validate CPU-buffered arguments. */
+    TEST(recorded_offset(64, GL_INVALID_OPERATION));
+#else
+    /* Invert empty and nonempty commands in the host shadow. Each word
+     * the shader produces must change, including both axes of {1,0,1}. */
+    for (unsigned i = 0; i < COMMANDS; ++i) {
+        const GLuint stale = i == 1 ? 2 : i < 3;
+        for (unsigned j = 0; j < count[i]; ++j)
+            seed[(i + 1) * PITCH + j] = stale;
+    }
+#endif
+    GLint alignment = 0;
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    TEST(alignment > 0 && (PITCH * 4) % alignment == 0);
+    GLuint p = glCreateProgram();
+    TEST(p && attach(p, GL_COMPUTE_SHADER, profile, cs_args) && link_stages(p, profile, false));
+    glGenBuffers(1, &s->args);
+    TEST(s->args);
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, s->args);
+    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, sizeof(seed), seed, GL_DYNAMIC_DRAW);
+    TEST(integer(GL_DISPATCH_INDIRECT_BUFFER_BINDING, (GLint)s->args));
+    unsigned generated = 0;
+    for (unsigned i = 0; i < COMMANDS; ++i) {
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 2, s->args, 4 * (i + 1) * PITCH, 4 * count[i]);
+        /* 1 - invocation.x yields {1,0} for the second command. All
+         * other writes broadcast one component of the expected grid. */
+        glUniform1ui(1, i == 1 ? UINT32_MAX : 0);
+        glUniform1ui(4, groups[i][i == 2 ? 2 : 0]);
+        CHECK_GL();
+        glDispatchCompute(count[i], 1, 1);
+#ifdef G31_UBO_RECORD
+        TEST(glGetError() == GL_INVALID_OPERATION && !dispatch->pending());
+#endif
+        CHECK_GL();
+        generated += count[i];
+    }
+    TEST(generated == 19);
+    glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, 0);
+    glUseProgram(s->compute);
+    glDeleteProgram(p);
+    CHECK_GL();
+    return true;
+}
+
+static bool image_dispatch(struct scene *s, GLuint x, GLuint y, GLuint z)
+{
+    if (s->args) {
+        const unsigned i = s->next++;
+        TEST(i < COMMANDS && x == groups[i][0] && y == groups[i][1] && z == groups[i][2]);
+        const GLintptr offset = (GLintptr)4 * command_word(i);
+#ifdef G31_UBO_RECORD
+        TEST(recorded_offset(offset, x && y && z ? GL_INVALID_OPERATION : GL_NO_ERROR));
+#else
+        glDispatchComputeIndirect(offset);
+#endif
+    } else {
+        glDispatchCompute(x, y, z);
+    }
+    CHECK_GL();
+    return true;
+}
+
+static bool check_commands(struct scene *s)
+{
+    TEST(s->next == COMMANDS && integer(GL_DISPATCH_INDIRECT_BUFFER_BINDING, (GLint)s->args));
+    GLuint expected[WORDS];
+    command_data(expected);
+    /* No argument is read by the host until all consumers have run. */
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    const GLuint *actual = glMapBufferRange(GL_DISPATCH_INDIRECT_BUFFER, 0, sizeof(expected),
+                                           GL_MAP_READ_BIT);
+    TEST(actual);
+    bool match = true;
+    for (unsigned i = 0; i < WORDS; ++i) {
+        if (actual[i] != expected[i]) {
+            fprintf(stderr, "argument word=%u got=%08x want=%08x\n", i, actual[i], expected[i]);
+            match = false;
+        }
+    }
+#ifdef G31_UBO_RECORD
+    TEST(recorded_offset(64, GL_INVALID_OPERATION));
+#endif
+    TEST(glUnmapBuffer(GL_DISPATCH_INDIRECT_BUFFER) == GL_TRUE && match);
+#ifdef G31_UBO_RECORD
+    TEST(recorded_offset(-4, GL_INVALID_VALUE));
+    TEST(recorded_offset(66, GL_INVALID_VALUE));
+    /* The third legal empty command ends exactly at the shortened BO end. */
+    glBufferData(GL_DISPATCH_INDIRECT_BUFFER, 196, expected, GL_DYNAMIC_DRAW);
+    TEST(recorded_offset(184, GL_NO_ERROR));
+    TEST(recorded_offset(188, GL_INVALID_OPERATION));
+#endif
+    glDeleteBuffers(1, &s->args);
+    CHECK_GL();
+#ifdef G31_UBO_RECORD
+    TEST(recorded_offset(64, GL_INVALID_OPERATION));
+#endif
+    return true;
+}
+
 struct transform {
     int src, in_level, dst, out_level, gx, gy, divisor;
 };
@@ -389,8 +541,7 @@ static bool load_and_store(struct scene *s, GLint gain, struct transform t, unsi
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
     glUseProgram(s->compute);
     TEST(select_images(s, gain, t));
-    glDispatchCompute(t.gx, t.gy, 1);
-    CHECK_GL();
+    TEST(image_dispatch(s, t.gx, t.gy, 1));
     const int w = W >> t.out_level, h = H >> t.out_level;
     const int sw = W >> t.in_level, sh = H >> t.in_level;
     unsigned writes = 0;
@@ -417,7 +568,7 @@ static bool load_and_store(struct scene *s, GLint gain, struct transform t, unsi
 }
 #endif
 
-static bool load_scene(struct scene *s, unsigned profile)
+static bool load_scene(struct scene *s, unsigned profile, bool indirect)
 {
     GLuint store = s->compute;
     s->compute = glCreateProgram();
@@ -426,9 +577,20 @@ static bool load_scene(struct scene *s, unsigned profile)
     const struct transform first = {0, 0, 1, 0, 4, 4, 4};
     /* B2 stays untouched through both of the first two readbacks. */
     TEST(select_images(s, gain, (struct transform){0, 0, 1, 2, 0, 1, 4}));
-    glDispatchCompute(0, 1, 1);
-    CHECK_GL();
+    if (indirect)
+        TEST(prepare_commands(s, profile));
+    TEST(image_dispatch(s, 0, 1, 1));
+    if (indirect) {
+        TEST(image_dispatch(s, 1, 0, 1));
+        TEST(image_dispatch(s, 1, 1, 0));
+    }
 #ifdef G31_UBO_RECORD
+    if (indirect) {
+        for (unsigned i = 3; i < COMMANDS; ++i)
+            TEST(image_dispatch(s, groups[i][0], groups[i][1], groups[i][2]));
+        glDeleteProgram(store);
+        return check_commands(s);
+    }
     /* A missing source still requires a real store of zero RGB. */
     const struct transform attempts[] = {
         first, {1, 0, 1, 1, 2, 2, 1}, {0, 0, 0, 0, 1, 1, 1},
@@ -463,7 +625,7 @@ static bool load_scene(struct scene *s, unsigned profile)
     TEST(zeros == 65 && s->images == 18 && s->sampled == 672 && s->guards == 3936);
 #endif
     glDeleteProgram(store);
-    return true;
+    return !indirect || check_commands(s);
 }
 
 static bool probe(unsigned profile, bool reference, unsigned scene)
@@ -471,7 +633,7 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     (void)reference;
     struct scene s = {0};
     TEST(prepare(&s, profile));
-    TEST(scene ? load_scene(&s, profile) : stores(&s));
+    TEST(scene ? load_scene(&s, profile, scene == 2) : stores(&s));
     glDeleteTextures(2, s.textures);
     TEST(binding_at(INPUT, 0, 0, GL_READ_ONLY, GL_R32UI));
     TEST(binding(0, 0, GL_READ_ONLY, GL_R32UI));
@@ -481,6 +643,17 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     glDeleteProgram(s.sampler);
     glDeleteProgram(s.compute);
     CHECK_GL();
+    if (scene == 2) {
+        printf(PREFIX "indirect-images glsl=%d src=1 dst=2 empty=3 ",
+               profile == ES31 ? 310 : 320);
+#ifdef G31_UBO_RECORD
+        puts("cpu-args=9 invalid=6 exact-end=1 no-device=9+6 pending=0 pixels=not-read");
+#else
+        puts("producers=9 gpu-words=19 host-words=8 arg-guards=133 transforms=6 "
+             "zero-rgb=65 written=291 clipped=93 sampled=672 guards=3936");
+#endif
+        return true;
+    }
     if (scene) {
         printf(PREFIX "loads glsl=%d src=1 dst=2 gain=0.25/1 empty=1 ",
                profile == ES31 ? 310 : 320);

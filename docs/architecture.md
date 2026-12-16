@@ -926,7 +926,7 @@ nonempty submission on a G31 context without a render file.
 ### Compute image stores
 
 The [image compiler](../crates/compiler/src/glsl/image.rs) accepts GLSL
-ES 3.10 and 3.20 direct dispatches with one write-only highp RGBA8
+ES 3.10 and 3.20 direct and indirect dispatches with one write-only highp RGBA8
 image2D and an optional read-only highp RGBA8 image2D. Each invocation
 reads its own XY texel with imageLoad before the final imageStore at
 the same coordinates. Repeated loads share one memory operation. The four
@@ -992,13 +992,61 @@ nonempty writes. The second chains a producer and six transformations,
 including a smaller source, same-mip aliasing, an unbound unit and an
 undefined level. It checks 291 writes, 93 clipped invocations and 65
 zero-RGB inputs per profile. Each scene samples all six levels three
-times. The packaged core checks bindings, reflection and rejection of
+times. The third scene repeats the transforms with indirect commands.
+The packaged core checks bindings, reflection and rejection of
 nonempty submissions without a render device. The [instruction model](../crates/compiler/tests/image/load.rs)
 decodes the actual shaders and follows the chain across distinct pitches.
 llvmpipe separately checks the sampled pixels at both vector widths.
 Physical visibility and timing remain for board tests. Layered images,
-atomics, indirect image jobs, general addressing and other internal
-formats remain outside this implementation.
+atomics, general addressing and other internal formats remain outside
+this implementation.
+
+### Indirect image dispatch
+
+For glDispatchComputeIndirect the [GL path](../crates/core/src/gl/vertex/storage/image.rs)
+validates a four-byte aligned, unmapped 12-byte command even if the
+destination is missing. It [captures the argument range](../crates/core/src/gl/vertex/storage/draw/upload.rs)
+and its page charge under the buffer lock, then releases the lock before
+waiting for producers. One covering GPU write supplies the command directly.
+Otherwise GPU copies overlay the host shadow in issue order. Only a
+device-free context can validate group counts directly from a CPU-only
+command. It cannot dispatch a nonempty grid to a real destination.
+
+The [two-job chain](../crates/bifrost/src/image/indirect.rs) gives every
+submission a private helper descriptor and consumer descriptor. The helper
+suppresses prefetch. Job 2 depends on job 1 and starts as NOT_STARTED.
+The [integer program](../crates/bifrost/src/image/indirect/program.rs)
+reads X, Y and Z from GPU memory, writes the invocation pair at bytes
+32–39 and then selects the job type at byte 16. The limits are 65,535
+groups per horizontal axis and one along Z. Any zero axis in a valid
+command selects NULL. A count above a limit selects NULL with a distinct
+failure marker. Integer shifts preserve all 26 bits required by a
+4096 × 4096 image with 3 × 5 local invocations.
+
+Only this shader subset permits clipping entire groups beyond the target.
+The sole side effect is a store to the invocation's own XY coordinate.
+Hardware bounds and scratch allocation cover the smallest whole-group
+rectangle containing the target. A smaller live rectangle still uses
+those same pitches and edge addresses. The driver always seeds a fresh
+plane from its predecessor. A partial dispatch preserves untouched texels.
+A legal NULL retires without replacing the current level.
+
+[Linux submission](../crates/linux/src/image/indirect.rs) checks the
+helper's executable, command range and patch window together with every
+consumer address. Both read leases and all output leases span the final
+audit. Only private JM records are inspected after completion. A failed
+fence or inconsistent writeback prevents publication and loses the context.
+The waits for overlay copies and the cost of seeding still need measurements.
+
+The [application](../crates/egl/tests/images.c) prepares nine commands
+at nonzero offsets. Nine SSBO dispatches produce 19 words. The host
+provides eight others. Three commands are empty, one for each axis.
+Six live commands produce 200 visible and 56 clipped writes following
+the initial direct pattern. The application checks all 27 command words
+and 133 guards after the last consumer. The [compiler regression](../crates/compiler/tests/scalar/image_dispatch.rs)
+decodes producer stores, helper execution and the resulting image jobs.
+The software reference and descriptor models cannot establish prefetch,
+cache visibility or NULL retirement on a board.
 
 ## GLES indirect draws
 

@@ -4,6 +4,8 @@
 use g31_compiler::{Error, Expr::*, Type::*, *};
 #[path = "scalar/compute.rs"]
 mod compute;
+#[path = "scalar/image_dispatch.rs"]
+mod image_dispatch;
 #[path = "scalar/indirect.rs"]
 mod indirect;
 #[path = "scalar/uniform.rs"]
