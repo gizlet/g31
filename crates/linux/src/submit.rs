@@ -186,6 +186,9 @@ impl Fence {
         self.0.id
     }
 
+    pub(super) fn belongs_to(&self, device: &Device) -> bool {
+        Arc::ptr_eq(&self.0.render, &device.0)
+    }
     pub fn status(&self) -> Status {
         *self.0.status.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1328,7 +1331,7 @@ pub(crate) mod faults {
                 timestamp_frequency: None,
             },
         });
-        Device(render, None)
+        Device(render, None, None)
     }
     fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
         let id = next_id().unwrap();
@@ -1351,6 +1354,18 @@ pub(crate) mod faults {
             export_attempts: 0,
         }
     }
+    pub(crate) fn batch_retirement(
+        device: &Device,
+        bos: &[&Buffer],
+        deps: Vec<Fence>,
+    ) -> (Fence, impl FnOnce(Status) + use<>) {
+        let mut job = pending(device, deps);
+        job.buffers = bos.iter().map(|b| (*b).clone()).collect();
+        (job.fence.clone(), move |status| {
+            assert!(job.advance_with(export, |_| Ok(status), ready));
+        })
+    }
+
     pub(crate) fn test_fence(device: &Device, status: Status) -> Fence {
         let fence = pending(device, vec![]).fence;
         fence.finish(status);

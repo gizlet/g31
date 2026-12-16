@@ -7,6 +7,8 @@ pub use draw::IndirectBatch;
 mod indirect;
 pub(super) mod packed;
 pub use packed::{MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+mod pool;
+pub use pool::BatchPool;
 mod verify;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
@@ -831,10 +833,13 @@ impl Device {
             .checked_add(plan.packed.map_or(0, |lists| lists.data.len()))
             .and_then(|size| u32::try_from(size).ok())
             .ok_or(invalid("geometry allocation overflow"))?;
-        let geometry = self.allocate(size, MemoryKind::Data)?;
-        let fragment = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
-        let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
-        let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
+        let pool::Scratch {
+            geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+        } = pool::acquire(self, plan, size, external.is_some(), inputs)?;
         let mut image = plan.encode(
             Addresses {
                 geometry: geometry.gpu_va(),
@@ -855,7 +860,9 @@ impl Device {
             graph,
         );
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-        code.write(0, &plan.code)?;
+        if !cache.hit() {
+            code.write(0, &plan.code)?;
+        }
         let mut all = Vec::new();
         all.try_reserve_exact(
             textures.len()
@@ -984,6 +991,7 @@ impl Device {
         };
         let finish = self.submit_inner(&fs, &all, &[&ready], Stage::Fragment, usage)?;
         claims.publish(&finish);
+        cache.publish(&geometry, &fragment, code, heap, &finish);
         Ok(super::Submitted {
             geometry,
             fragment,

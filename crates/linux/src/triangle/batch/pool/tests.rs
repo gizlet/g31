@@ -1,0 +1,378 @@
+//! Private UnixStream render files. The only injected parts are allocation,
+//! submit acceptance and the kernel's observed sync_file status.
+use super::*;
+use crate::submit::faults::{batch_retirement, fixture, test_fence};
+use std::sync::{Barrier, atomic::Ordering};
+
+const NORMAL: Lengths = Lengths {
+    geometry: 2 * GEOMETRY_BYTES as u32,
+    fragment: CLEAR_BYTES as u32,
+};
+const PROGRAM: &[u8] = b"shader with embedded\0bytes";
+fn reserve<'a>(d: &'a Device, base: u32, sizes: Lengths, code: &[u8]) -> Scratch<'a> {
+    let mut handle = base;
+    checkout(d, sizes, code, true, |bytes, kind| {
+        let b = Buffer::batch_fixture(d, handle, kind, bytes);
+        handle += 1;
+        Ok(b)
+    })
+    .unwrap()
+}
+fn pins<'a>(job: &'a Scratch<'_>) -> [&'a Buffer; 4] {
+    [&job.geometry, &job.fragment, &job.code, &job.heap]
+}
+fn store(job: Scratch<'_>, f: &Fence) {
+    job.cache
+        .publish(&job.geometry, &job.fragment, job.code, job.heap, f);
+}
+fn ids(job: &Scratch<'_>) -> [Mapping; 4] {
+    pins(job).map(Buffer::mapping)
+}
+fn retired(d: &Device, job: Scratch<'_>) {
+    store(job, &test_fence(d, Status::Success));
+}
+
+#[test]
+fn reuse_requires_exact_executable_bytes_sizes_device_and_context() {
+    let original = fixture();
+    let p = BatchPool::new();
+    let d = original.with_batch_pool(&p);
+    let cold = reserve(&d, 8, NORMAL, PROGRAM);
+    assert!(!cold.cache.hit());
+    let expected = ids(&cold);
+    retired(&d, cold);
+    assert!(original.2.is_none());
+    assert!(BatchPool::new().take(&d, NORMAL, PROGRAM).is_none());
+    assert!(p.take(&fixture(), NORMAL, PROGRAM).is_none());
+    let mut changed = PROGRAM.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    for (sizes, source) in [
+        (NORMAL, changed.as_slice()),
+        (NORMAL, &PROGRAM[..PROGRAM.len() - 1]),
+        (
+            Lengths {
+                geometry: NORMAL.geometry - 4,
+                ..NORMAL
+            },
+            PROGRAM,
+        ),
+        (
+            Lengths {
+                fragment: NORMAL.fragment + 64,
+                ..NORMAL
+            },
+            PROGRAM,
+        ),
+    ] {
+        assert!(p.take(&d, sizes, source).is_none());
+    }
+    for _ in 0..3 {
+        let reused = checkout(&d, NORMAL, PROGRAM, true, |_, _| {
+            panic!("allocating on hit")
+        })
+        .unwrap();
+        assert!(reused.cache.hit());
+        assert_eq!(ids(&reused), expected);
+        retired(&d, reused);
+    }
+    let active = reserve(&d, 16, NORMAL, PROGRAM);
+    drop(active); // e.g. an interrupted encode or failed private upload.
+    assert!(p.take(&d, NORMAL, PROGRAM).is_none());
+    assert!(d.0.buffers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn older_ready_frame_survives_newer_in_flight_and_the_reverse() {
+    for newest_busy in [true, false] {
+        let p = BatchPool::new();
+        let d = fixture().with_batch_pool(&p);
+        let ready = reserve(&d, 8, NORMAL, PROGRAM);
+        let busy = reserve(&d, 16, NORMAL, PROGRAM);
+        let expected = ids(&busy);
+        let (f, complete) = batch_retirement(&d, &pins(&busy), vec![]);
+        if newest_busy {
+            retired(&d, ready);
+            store(busy, &f);
+        } else {
+            store(busy, &f);
+            retired(&d, ready);
+        }
+        assert_eq!(p.take(&d, NORMAL, PROGRAM).unwrap().geometry.handle(), 8);
+        assert!(p.take(&d, NORMAL, PROGRAM).is_none());
+        assert_eq!(f.status(), Status::Active);
+        complete(Status::Success);
+        let next = reserve(&d, 24, NORMAL, PROGRAM);
+        assert_eq!(ids(&next), expected);
+        assert!(next.cache.hit());
+    }
+}
+
+#[test]
+fn failed_dependency_ambiguous_completion_and_lost_files_never_recycle() {
+    for (parent, status) in [
+        (Status::Success, Status::Failed(libc::EINVAL)),
+        (Status::Failed(libc::ENOMEM), Status::Success),
+        (Status::Success, Status::Unknown),
+    ] {
+        let p = BatchPool::default();
+        let d = fixture().with_batch_pool(&p);
+        let job = reserve(&d, 8, NORMAL, PROGRAM);
+        let (f, finish) = batch_retirement(&d, &pins(&job), vec![test_fence(&d, parent)]);
+        store(job, &f);
+        finish(status);
+        assert_ne!(f.status(), Status::Success);
+        assert!(p.take(&d, NORMAL, PROGRAM).is_none());
+        assert!(d.0.buffers.lock().unwrap().is_empty());
+    }
+    let p = BatchPool::new();
+    let d = fixture().with_batch_pool(&p);
+    retired(&d, reserve(&d, 8, NORMAL, PROGRAM));
+    d.0.lost.store(true, Ordering::Release);
+    let err = checkout(&d, NORMAL, PROGRAM, true, |_, _| {
+        panic!("allocation after loss")
+    })
+    .err()
+    .unwrap();
+    assert_eq!(err.raw_os_error(), Some(libc::ENODEV));
+    assert!(d.0.buffers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn private_ownership_requires_all_strong_weak_and_image_pins_to_leave() {
+    for i in 0..4 {
+        let p = BatchPool::default();
+        let d = fixture().with_batch_pool(&p);
+        let job = reserve(&d, 8, NORMAL, PROGRAM);
+        let caller = pins(&job)[i].clone();
+        retired(&d, job);
+        assert!(p.take(&d, NORMAL, PROGRAM).is_none());
+        let mut caller = caller;
+        assert_eq!(d.0.buffers.lock().unwrap().len(), 1);
+        let kind = [
+            MemoryKind::Data,
+            MemoryKind::Data,
+            MemoryKind::Code,
+            MemoryKind::TilerHeap,
+        ][i];
+        let len = caller.size() as u32;
+        let weak = Arc::downgrade(&caller.0);
+        assert!(!caller.private_batch_storage(&d, len, kind));
+        assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &caller.0));
+        drop(weak);
+        let pin = caller.image_read().unwrap();
+        assert!(!caller.private_batch_storage(&d, len, kind));
+        drop(pin);
+        assert!(caller.private_batch_storage(&d, len, kind));
+        drop(caller.begin_image_write(None).unwrap());
+        assert!(!caller.private_batch_storage(&d, len, kind));
+        assert!(
+            d.0.buffers
+                .lock()
+                .unwrap()
+                .get(&caller.handle())
+                .unwrap()
+                .upgrade()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn clearing_or_dropping_pool_does_not_release_an_unfinished_submit() {
+    let p = BatchPool::new();
+    let d = fixture().with_batch_pool(&p);
+    let file = Arc::downgrade(&d.0);
+    // JS1 was accepted but JS0 was not. Never call publish for this job.
+    let first = reserve(&d, 8, NORMAL, PROGRAM);
+    let vertex = [&first.geometry, &first.code, &first.heap];
+    let (f, finish) = batch_retirement(&d, &vertex, vec![]);
+    drop(first);
+    assert!(p.take(&d, NORMAL, PROGRAM).is_none());
+    assert_eq!(d.0.buffers.lock().unwrap().len(), 3);
+    finish(Status::Success);
+    drop(f);
+    assert!(d.0.buffers.lock().unwrap().is_empty());
+
+    let job = reserve(&d, 16, NORMAL, PROGRAM);
+    let (f, finish) = batch_retirement(&d, &pins(&job), vec![]);
+    store(job, &f);
+    drop(f);
+    drop(d);
+    drop(p);
+    assert_eq!(file.upgrade().unwrap().buffers.lock().unwrap().len(), 4);
+    finish(Status::Success);
+    assert!(file.upgrade().is_none());
+}
+
+#[test]
+fn bounded_eviction_and_allocation_failure_do_not_replay_a_submit() {
+    let p = BatchPool::new();
+    let d = fixture().with_batch_pool(&p);
+    for n in 0..3 {
+        retired(&d, reserve(&d, 8 + 4 * n, NORMAL, &[n as u8]));
+    }
+    assert_eq!(d.0.buffers.lock().unwrap().len(), 8);
+    assert!(p.take(&d, NORMAL, &[0]).is_none());
+    let large = Lengths {
+        geometry: 5 << 20,
+        ..NORMAL
+    };
+    retired(&d, reserve(&d, 20, large, PROGRAM));
+    assert_eq!(d.0.buffers.lock().unwrap().len(), 4);
+    let oversized = reserve(
+        &d,
+        24,
+        Lengths {
+            geometry: 7 << 20,
+            ..NORMAL
+        },
+        PROGRAM,
+    );
+    assert!(oversized.cache.pool.is_none());
+    retired(&d, oversized);
+    assert_eq!(d.0.buffers.lock().unwrap().len(), 4);
+    let mut calls = 0;
+    let job = checkout(&d, NORMAL, PROGRAM, true, |bytes, kind| {
+        calls += 1;
+        if calls == 3 {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        if calls == 4 {
+            assert!(d.0.buffers.lock().unwrap().is_empty());
+        }
+        Ok(Buffer::batch_fixture(&d, 32 + calls, kind, bytes))
+    })
+    .unwrap();
+    assert_eq!(calls, 7);
+    assert!(!job.cache.hit());
+    retired(&d, job);
+    let mut failed = 0;
+    assert!(
+        checkout(&d, NORMAL, b"changed", true, |_, _| {
+            failed += 1;
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .is_err()
+    );
+    assert_eq!(failed, 1);
+    assert!(p.purge());
+}
+
+#[test]
+fn only_one_concurrent_view_can_consume_a_completed_set() {
+    let p = BatchPool::new();
+    let d = fixture().with_batch_pool(&p);
+    retired(&d, reserve(&d, 8, NORMAL, PROGRAM));
+    let go = Barrier::new(4);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    go.wait();
+                    p.take(&d, NORMAL, PROGRAM).is_some()
+                })
+            })
+            .collect();
+        let hits = workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .filter(|v| *v)
+            .count();
+        assert_eq!(hits, 1);
+    });
+}
+#[test]
+fn disabled_or_segmented_paths_do_not_consume_or_refill_the_pool() {
+    let base = fixture();
+    let p = BatchPool::new();
+    let d = base.with_batch_pool(&p);
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let mut plan = Plan::new(&draws).unwrap();
+    let f = test_fence(&d, Status::Success);
+    assert!(eligible(&plan, false, &[]));
+    assert!(!eligible(&plan, false, &[&f]));
+    assert!(!eligible(&plan, true, &[]));
+    plan.mode = SampleMode::Resolve4;
+    assert!(!eligible(&plan, false, &[]));
+    plan.mode = SampleMode::Single;
+    plan.suballocated = true;
+    assert!(!eligible(&plan, false, &[]));
+    retired(&d, reserve(&d, 8, NORMAL, PROGRAM));
+    for (device, enabled) in [(&base, true), (&d, false)] {
+        let mut h = 15;
+        let job = checkout(device, NORMAL, PROGRAM, enabled, |bytes, kind| {
+            h += 1;
+            Ok(Buffer::batch_fixture(device, h, kind, bytes))
+        })
+        .unwrap();
+        assert!(job.cache.pool.is_none());
+        assert!(!job.cache.hit());
+        retired(device, job);
+    }
+    assert_eq!(d.0.buffers.lock().unwrap().len(), 4);
+    assert_eq!(p.take(&d, NORMAL, PROGRAM).unwrap().geometry.handle(), 8);
+}
+
+#[test]
+fn a_warm_submission_rebuilds_both_address_graphs_and_rewinds_the_tiler() {
+    use crate::triangle::{INPUT, gradient, ptr};
+    let pool = BatchPool::new();
+    let device = fixture().with_batch_pool(&pool);
+    let program = gradient().unwrap();
+    let mut last = None;
+    for (n, handle) in [24, 28].into_iter().enumerate() {
+        let values = [1., 1., n as f32, 1., 1., 1.];
+        let mut next = INPUT;
+        next.points[0][0] += 0.5 * n as f32;
+        next.clear[0] = n as u8;
+        let draws = [BatchDraw {
+            program: &program,
+            uniforms: &values,
+            triangle: next,
+        }; 2];
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.link_blends().unwrap();
+        let storage = reserve(&device, 8, NORMAL, &plan.code);
+        assert_eq!(storage.cache.hit(), n == 1);
+        let dst = Buffer::batch_fixture(&device, handle, MemoryKind::Data, 64 * 64 * 4);
+        let [g, f, c, h] = ids(&storage);
+        let packet = plan
+            .encode(
+                Addresses {
+                    geometry: g.gpu_va,
+                    fragment: f.gpu_va,
+                    code: c.gpu_va,
+                    heap: h.gpu_va,
+                    target: dst.gpu_va(),
+                },
+                0x809,
+            )
+            .unwrap();
+        let (space, js1, js0) = plan.graph(&packet, [g, f, c, h, dst.mapping()]).unwrap();
+        assert_eq!(space.check(&js1).unwrap().handles(), [8, 10, 11]);
+        assert_eq!(space.check(&js0).unwrap().handles(), [8, 9, 10, 11, handle]);
+        let bytes = &packet.draws[0];
+        assert_eq!(ptr(bytes, 1088), 0);
+        assert_eq!(ptr(bytes, 1288), h.gpu_va);
+        assert_eq!(ptr(bytes, 1296), h.gpu_va);
+        assert_eq!(ptr(bytes, 1304), h.gpu_va + u64::from(HEAP_BYTES));
+        for header in [&bytes[..], &bytes[192..], &packet.fragment[..]] {
+            assert_eq!(&header[..16], &[0; 16]);
+        }
+        if let Some((old_data, old_target, old_push)) = last {
+            assert_ne!(old_data, ptr(bytes, 960));
+            assert_ne!(old_target, ptr(&packet.fragment, 224));
+            assert_ne!(
+                old_push,
+                &bytes[triangle::FS_PUSH..triangle::VARYING_BUFFERS]
+            );
+        }
+        last = Some((
+            ptr(bytes, 960),
+            ptr(&packet.fragment, 224),
+            bytes[triangle::FS_PUSH..triangle::VARYING_BUFFERS].to_vec(),
+        ));
+        retired(&device, storage);
+    }
+}

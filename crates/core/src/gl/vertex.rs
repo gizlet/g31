@@ -1742,6 +1742,14 @@ fn submit_bound(
         .filter(|_| !deferred)
         .map(|e| device.with_batch_encoder(e));
     let device = threaded.as_ref().unwrap_or(device);
+    // The pool lives on the binding, never the shared render file.
+    // Compute, indirect chains and deferred callbacks keep their own policy.
+    let scratch = c
+        .batch_pool
+        .as_ref()
+        .filter(|_| !deferred && !multi && dst.samples == 0 && !i.observed())
+        .map(|pool| device.with_batch_pool(pool));
+    let device = scratch.as_ref().unwrap_or(device);
     let Some(stream::Commands { ops, mrt }) = commands else {
         let submission = stream::Submission {
             permit: permit.ok_or(INVALID_OPERATION)?,

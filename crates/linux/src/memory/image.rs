@@ -56,6 +56,10 @@ impl Drop for Access {
 }
 
 impl Access {
+    pub(super) fn private_idle(&self) -> bool {
+        self.pin.get().is_none() && self.state.load(Ordering::Acquire) == 0
+    }
+
     // Called only after PRIME has authenticated an import, or on the fd
     // returned by PRIME export. File metadata alone cannot admit a BO.
     fn register(self: &Arc<Self>, file: Arc<File>) -> io::Result<Arc<Self>> {

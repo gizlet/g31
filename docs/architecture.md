@@ -80,6 +80,21 @@ triangle jobs. The CPU still assembles the original triangle data.
 
 ## GL batch checks
 
+Set `G31_GL_BATCH_POOL=1` before context creation to exercise the
+[private scratch pool](../crates/linux/src/triangle/batch/pool.rs).
+Each context can retain two complete sets of geometry, fragment, code
+and tiler-heap buffers. Their combined page-rounded capacity and the CPU
+copy of each executable are limited to 8 MiB. The switch is opt-in.
+The pool only applies to direct single-sample, single-target batches
+with no external vertex stream, query report or incoming dependency.
+
+Reuse requires a successful terminal fence, the original render file,
+an exact size and code match and exclusive ownership of every buffer.
+The executable stays immutable. Each new submission rewrites the job
+and attachment records, resets the tiler cursors and validates the
+current address graph. Busy buffers never delay a checkout. A miss uses
+the ordinary allocator. Shared GL objects do not share this cache.
+
 Direct checks are the default. Setting `G31_GL_BATCH_CHECKS=threaded`
 before creating a desktop GL or GLES context opts it into an experimental
 [CPU worker](../crates/execution/src/batch.rs). The setting follows
