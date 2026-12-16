@@ -742,6 +742,12 @@ unsafe extern "C" fn get_integer(name: u32, out: *mut i32) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == super::vertex::query::TIMESTAMP {
+            let value = super::vertex::query::server_time(c)?;
+            // SAFETY: GL_TIMESTAMP returns one saturated signed integer.
+            unsafe { out.write_unaligned(value.min(i32::MAX as u64) as i32) }
+            return Ok(());
+        }
         if values(c, name, |i, value| {
             // SAFETY: GL supplies the destination size for this name.
             unsafe { out.add(i).write_unaligned(value.round() as i32) }

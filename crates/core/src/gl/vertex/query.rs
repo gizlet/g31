@@ -2,6 +2,8 @@
 //! Counts advance only on application primitive assembly. Driver clears,
 //! restores, blits and other internal draws never go through this API.
 use super::*;
+mod clock;
+pub(in crate::gl) use clock::{TIMESTAMP, server_time};
 
 const GENERATED: u32 = 0x8c87;
 const WRITTEN: u32 = 0x8c88;
@@ -21,12 +23,13 @@ fn target(value: u32) -> Result<usize> {
 pub(super) struct Queries {
     objects: HashMap<u32, Option<Query>>,
     last: u32,
-    active: [u32; 2],
+    active: [u32; 3],
+    timers: clock::Timers,
 }
 #[derive(Clone, Copy)]
 struct Query {
     index: usize,
-    count: u32,
+    count: u64,
     until: u64,
 }
 
@@ -40,24 +43,32 @@ impl Queries {
             if let Some(Some(query)) = self.objects.get_mut(&id) {
                 query.count = query
                     .count
-                    .saturating_add(u32::try_from(amount).unwrap_or(u32::MAX))
+                    .saturating_add(amount as u64)
+                    .min(u64::from(u32::MAX));
             }
         }
     }
-    fn start(&mut self, index: usize, id: u32) -> Result<()> {
-        if self.active[index] != 0 || self.active.contains(&id) {
+    fn validate(&self, index: usize, id: u32) -> Result<()> {
+        if id == 0 || self.active.get(index).is_some_and(|&v| v != 0) || self.active.contains(&id) {
             return Err(INVALID_OPERATION);
         }
-        let object = self.objects.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        let object = self.objects.get(&id).ok_or(INVALID_OPERATION)?;
         if object.is_some_and(|q| q.index != index) {
             return Err(INVALID_OPERATION);
         }
+        Ok(())
+    }
+    fn start(&mut self, index: usize, id: u32) -> Result<()> {
+        self.validate(index, id)?;
+        let object = self.objects.get_mut(&id).ok_or(INVALID_OPERATION)?;
         *object = Some(Query {
             index,
             count: 0,
             until: 0,
         });
-        self.active[index] = id;
+        if let Some(active) = self.active.get_mut(index) {
+            *active = id;
+        }
         Ok(())
     }
     fn stop(&mut self, index: usize, through: u64) -> Result<()> {
@@ -100,6 +111,7 @@ unsafe extern "C" fn delete(n: i32, ids: *const u32) {
             // SAFETY: each input is one of the n requested query names.
             let id = unsafe { ids.add(i).read_unaligned() };
             c.inputs.queries.objects.remove(&id);
+            c.inputs.queries.timers.forget(id);
         }
         Ok(())
     })
@@ -125,7 +137,9 @@ impl Inputs {
 }
 fn issue(mode: u32, id: Option<u32>) {
     command(|c| {
-        if c.compatibility {
+        if mode == clock::TIME_ELAPSED {
+            clock::elapsed(c, id)
+        } else if c.compatibility {
             super::super::legacy::query(c, mode, id)
         } else {
             c.inputs.query(mode, id)
@@ -140,11 +154,15 @@ extern "C" fn end(mode: u32) {
 }
 unsafe extern "C" fn query(mode: u32, key: u32, out: *mut i32) {
     command(|c| {
-        let index = target(mode)?;
-        let value = match key {
-            BITS if c.client == Client::Desktop => 32,
-            CURRENT => c.inputs.queries.active[index] as i32,
-            _ => return Err(INVALID_ENUM),
+        let value = if matches!(mode, TIMESTAMP | clock::TIME_ELAPSED) {
+            clock::state(c, mode, key)?
+        } else {
+            let index = target(mode)?;
+            match key {
+                BITS if c.client == Client::Desktop => 32,
+                CURRENT => c.inputs.queries.active[index] as i32,
+                _ => return Err(INVALID_ENUM),
+            }
         };
         if out.is_null() {
             return Err(INVALID_VALUE);
@@ -157,34 +175,34 @@ unsafe extern "C" fn query(mode: u32, key: u32, out: *mut i32) {
 trait Scalar: Copy {
     const DESKTOP: bool;
     const LONG: bool;
-    fn convert(n: u32) -> Self;
+    fn convert(n: u64) -> Self;
 }
 impl Scalar for u32 {
     const DESKTOP: bool = false;
     const LONG: bool = false;
-    fn convert(n: u32) -> Self {
-        n
+    fn convert(n: u64) -> Self {
+        n.min(u64::from(u32::MAX)) as u32
     }
 }
 impl Scalar for i32 {
     const DESKTOP: bool = true;
     const LONG: bool = false;
-    fn convert(n: u32) -> Self {
-        n.min(i32::MAX as u32) as i32
+    fn convert(n: u64) -> Self {
+        n.min(i32::MAX as u64) as i32
     }
 }
 impl Scalar for u64 {
     const DESKTOP: bool = true;
     const LONG: bool = true;
-    fn convert(n: u32) -> Self {
-        n.into()
+    fn convert(n: u64) -> Self {
+        n
     }
 }
 impl Scalar for i64 {
     const DESKTOP: bool = true;
     const LONG: bool = true;
-    fn convert(n: u32) -> Self {
-        n.into()
+    fn convert(n: u64) -> Self {
+        n.min(i64::MAX as u64) as i64
     }
 }
 unsafe extern "C" fn result<T: Scalar>(id: u32, key: u32, out: *mut T) {
@@ -199,11 +217,15 @@ unsafe extern "C" fn result<T: Scalar>(id: u32, key: u32, out: *mut T) {
             return Err(INVALID_ENUM);
         }
         let query = c.inputs.queries.completed(id)?;
-        let ready = c.inputs.storage.query_ready(query.until, key == RESULT)?;
-        let n = if key == RESULT {
-            query.count
+        let ready = if query.index >= clock::ELAPSED {
+            clock::ready(c, id, key == RESULT)?
         } else {
-            u32::from(ready)
+            c.inputs.storage.query_ready(query.until, key == RESULT)?
+        };
+        let n = if key == RESULT {
+            c.inputs.queries.completed(id)?.count
+        } else {
+            u64::from(ready)
         };
         // SAFETY: callers supply one integer of the entry point's width.
         unsafe { out.write_unaligned(T::convert(n)) }
@@ -217,6 +239,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDeleteQueries" => delete as _,
         b"glBeginQuery" => begin as _,
         b"glEndQuery" => end as _,
+        b"glQueryCounter" => clock::counter as _,
         b"glGetQueryiv" => query as _,
         b"glGetQueryObjectiv" => result::<i32> as _,
         b"glGetQueryObjectuiv" => result::<u32> as _,
@@ -242,14 +265,14 @@ mod tests {
         q.stop(1, 7).unwrap();
         assert_eq!(
             (q.completed(1).unwrap().count, q.completed(1).unwrap().until),
-            (u32::MAX, 0)
+            (u64::from(u32::MAX), 0)
         );
         assert_eq!(
             (q.completed(2).unwrap().count, q.completed(2).unwrap().until),
             (2, 7)
         );
         assert_eq!(q.start(0, 2), Err(INVALID_OPERATION));
-        assert_eq!(i32::convert(u32::MAX), i32::MAX);
+        assert_eq!(i32::convert(u64::from(u32::MAX)), i32::MAX);
         q.start(1, 2).unwrap();
         q.stop(1, 8).unwrap();
         assert_eq!(q.completed(2).unwrap().count, 0);

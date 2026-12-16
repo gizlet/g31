@@ -602,6 +602,37 @@ extern "C" fn finish() {
     })
 }
 
+// Defer symbol selection to the resident core. Empty or older tables
+// cannot acquire an entry point merely because the vendor has a wrapper.
+pub(super) fn wrap_query(name: &[u8], target: Proc) -> Proc {
+    if target.is_null() {
+        return target;
+    }
+    macro_rules! timed {
+        (($($arg:ident),+), $boundary:expr) => {{
+            type Call = extern "C" fn($(timed!(@word $arg)),+);
+            static CALL: std::sync::OnceLock<Call> = std::sync::OnceLock::new();
+            // SAFETY: the match arm selects the precise resident GL symbol.
+            CALL.get_or_init(|| unsafe { std::mem::transmute::<Proc, Call>(target) });
+            extern "C" fn invoke($($arg: u32),+) {
+                if with_current(|c, cur, s| !$boundary || realize(c, cur, s, SyncPoint::Finish))
+                    && let Some(call) = CALL.get()
+                {
+                    call($($arg),+)
+                }
+            }
+            invoke as Proc
+        }};
+        (@word $arg:ident)=>{u32};
+    }
+    match name {
+        b"glBeginQuery" => timed!((mode, id), mode == 0x88bf),
+        b"glEndQuery" => timed!((mode), mode == 0x88bf),
+        b"glQueryCounter" => timed!((id, mode), mode == 0x8e28),
+        _ => target,
+    }
+}
+
 extern "C" fn swap(d: P, xid: Xid) {
     let Some(c) = client(d) else { return };
     with_current(|owner, current, state| {
@@ -866,6 +897,28 @@ mod tests {
             assert!((gl.bind)(es.handle));
         }
         assert!(!desktop.unbind());
+        // No GLX owner remains. Neither timer nor primitive wrappers
+        // may apply an operation to EGL's new thread-local core binding.
+        unsafe {
+            let get = |name: &std::ffi::CStr| {
+                let p = wrap_query(name.to_bytes(), (gl.get_proc)(name.as_ptr()));
+                assert!(!p.is_null());
+                p
+            };
+            type Two = extern "C" fn(u32, u32);
+            let begin = std::mem::transmute::<Proc, Two>(get(c"glBeginQuery"));
+            let end = std::mem::transmute::<Proc, extern "C" fn(u32)>(get(c"glEndQuery"));
+            let counter = std::mem::transmute::<Proc, Two>(get(c"glQueryCounter"));
+            let error = std::mem::transmute::<Proc, extern "C" fn() -> u32>(get(c"glGetError"));
+            counter(0, 0x8e28);
+            assert_eq!(error(), 0);
+            for mode in [0x88bf, 0x8c87] {
+                begin(mode, 0);
+                assert_eq!(error(), 0);
+                end(mode);
+                assert_eq!(error(), 0);
+            }
+        }
         assert!(es.unbind());
         assert!(!es.unbind());
     }

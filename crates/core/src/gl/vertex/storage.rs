@@ -248,11 +248,12 @@ pub(super) fn readable(store: &Store) -> Result<MutexGuard<'_, Bytes>> {
     Ok(bytes)
 }
 
-fn progress(c: &mut Binding, all: bool) -> Result<()> {
+pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
     if c.inputs.submission_failed
         || c.inputs.storage.failed.load(Ordering::Acquire)
         || c.frames.device.as_ref().is_some_and(Device::is_lost)
         || c.inputs.storage.poll(all).is_err()
+        || all && c.inputs.queries.finish_timers().is_err()
     {
         c.inputs.submission_failed = true;
         return Err(CONTEXT_LOST);
@@ -389,6 +390,12 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
     command(|c| {
         if out.is_null() {
             return Err(INVALID_VALUE);
+        }
+        if name == query::TIMESTAMP {
+            let value = query::server_time(c)?;
+            // SAFETY: GL_TIMESTAMP returns a single integer.
+            unsafe { out.write_unaligned(value.min(i64::MAX as u64) as i64) }
+            return Ok(());
         }
         if super::super::dispatch::values(c, name, |i, v| {
             // SAFETY: only a documented range query emits the second value.

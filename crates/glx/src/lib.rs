@@ -85,7 +85,7 @@ unsafe extern "C" fn get_proc(name: *const u8) -> Proc {
         // SAFETY: versioned core returns a resident GL table. Original name
         // remains NUL terminated for the duration of the lookup.
         if let Some(gl) = unsafe { (api.gl)().as_ref() } {
-            return unsafe { (gl.get_proc)(name.cast()) };
+            return context::wrap_query(bytes, unsafe { (gl.get_proc)(name.cast()) });
         }
     }
     null()
@@ -175,6 +175,32 @@ mod tests {
                 !unsafe { get_proc(symbol.as_ptr().cast()) }.is_null(),
                 "missing vendor entry {name}"
             );
+        }
+    }
+    #[test]
+    fn absent_timers_do_not_gain_vendor_wrappers() {
+        for name in [c"glBeginQuery", c"glEndQuery", c"glQueryCounter"] {
+            assert!(context::wrap_query(name.to_bytes(), null()).is_null());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vendor_wraps_only_marker_issuance_and_leaves_polling_nonblocking() {
+        let core = g31_abi::core(REQUIRED).unwrap();
+        // SAFETY: the required ABI advertises its resident GL table.
+        let gl = unsafe { (core.gl)().as_ref() }.unwrap();
+        for (name, wrap) in [
+            (c"glBeginQuery", true),
+            (c"glEndQuery", true),
+            (c"glQueryCounter", true),
+            (c"glGetInteger64v", false),
+            (c"glGetQueryObjectui64v", false),
+        ] {
+            // SAFETY: each NUL-terminated name is static.
+            let raw = unsafe { (gl.get_proc)(name.as_ptr()) };
+            let vendor = unsafe { get_proc(name.as_ptr().cast()) };
+            assert!(!raw.is_null() && !vendor.is_null());
+            assert_eq!(raw != vendor, wrap);
         }
     }
     #[test]

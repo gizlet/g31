@@ -861,7 +861,7 @@ mod tests {
                 p
             };
             let core = |name: &CStr| {
-                let p = (table.get_proc)(name.as_ptr());
+                let p = super::super::gl::wrapped(table, name);
                 assert!(!p.is_null(), "missing core entry point {name:?}");
                 p
             };
@@ -887,6 +887,33 @@ mod tests {
             let generate = std::mem::transmute::<Proc, unsafe extern "C" fn(i32, *mut u32)>(core(
                 c"glGenFramebuffers",
             ));
+            type Two = extern "C" fn(u32, u32);
+            let begin = std::mem::transmute::<Proc, Two>(core(c"glBeginQuery"));
+            let end = std::mem::transmute::<Proc, extern "C" fn(u32)>(core(c"glEndQuery"));
+            let counter = std::mem::transmute::<Proc, Two>(core(c"glQueryCounter"));
+            let check_foreign = || {
+                counter(0, 0x8e28);
+                assert_eq!(error(), 0);
+                for mode in [0x88bf, 0x8c87] {
+                    begin(mode, 0);
+                    assert_eq!(error(), 0);
+                    end(mode);
+                    assert_eq!(error(), 0);
+                }
+            };
+            // An owned primitive query must not drain a pending clear
+            // when the default surface is absent.
+            let mut id = 0;
+            let names = std::mem::transmute::<Proc, unsafe extern "C" fn(i32, *mut u32)>(core(
+                c"glGenQueries",
+            ));
+            names(1, &mut id);
+            assert_eq!((table.clear_mask)(0x4000, 0), 0);
+            begin(0x8c87, id);
+            end(0x8c87);
+            assert_eq!(error(), 0);
+            assert!((table.pending)());
+            (table.begin)(0);
             #[cfg(target_os = "linux")]
             {
                 // An ordinary draw must not flush the preceding clear to a
@@ -899,6 +926,7 @@ mod tests {
             }
             let newer = (table.create)(0x30a2, null_mut());
             assert!(!newer.is_null() && (table.bind)(newer));
+            check_foreign(); // stale EGL owner
             let mut fbo = 0;
             generate(1, &mut fbo);
             assert_ne!(fbo, 0);
@@ -923,7 +951,8 @@ mod tests {
             finish();
             assert_eq!(error(), 0);
             assert!((table.bind)(handle));
-            (table.destroy)(newer);
+            counter(0, 0x8e28);
+            assert_eq!(error(), 0x507);
             #[cfg(target_os = "linux")]
             {
                 draw(4, 0, -1);
@@ -933,6 +962,10 @@ mod tests {
             assert_eq!(error(), 0x507);
             assert_eq!(error(), 0);
             unbind();
+            assert!((table.bind)(newer));
+            check_foreign(); // no EGL binding
+            assert!((table.unbind)(newer));
+            (table.destroy)(newer);
         }
     }
 

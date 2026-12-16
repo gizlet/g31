@@ -14,7 +14,7 @@ mod feedback;
 mod geometry;
 mod multi;
 mod polygon;
-mod query;
+pub(super) mod query;
 mod storage;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
@@ -704,6 +704,9 @@ impl Draw {
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
+        // Feedback and geometry can submit before a deferred color pass.
+        // Neither may overtake the preceding desktop timer marker.
+        c.inputs.queries.finish_timers()?;
         if c.compatibility && c.current() == 0 {
             // SAFETY: same client array lifetime as the programmable draw.
             return unsafe {

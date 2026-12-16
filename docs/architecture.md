@@ -316,6 +316,41 @@ compares the complete guarded byte arrays. llvmpipe validates the public
 workload independently. GPU writeback, fence timing and board performance
 remain unqualified.
 
+## Desktop timer queries
+
+The [Core 3.3 timer implementation](../crates/core/src/gl/vertex/query/clock.rs)
+shares the primitive-query object namespace. It accepts
+`glQueryCounter(id, GL_TIMESTAMP)`, plus
+`glBeginQuery` and `glEndQuery` for `GL_TIME_ELAPSED`. The compatibility
+and ES paths do not gain these desktop timer commands.
+
+The [EGL](../crates/egl/src/gl.rs) and
+[GLX](../crates/glx/src/context.rs) entry points finish preceding
+framebuffer and feedback work at each ordered timer boundary. Starting an
+interval waits for the first marker. The end marker or a timestamp query
+can remain pending. Reading availability polls that marker without waiting.
+A result request, a new timing boundary or `glFinish` retires it. Deleting
+the name cannot attach a late result to another object. This first
+implementation serializes timer boundaries and keeps at most one pending
+result per context.
+
+`glGetInteger64v(GL_TIMESTAMP)` instead samples the GL server clock without
+waiting for framebuffer completion. The [Linux marker](../crates/linux/src/timing/marker.rs)
+retains the low 56 system-counter bits for desktop conversion and the
+existing 36-bit API for Vulkan. The driver checks the frequency and uses
+wide arithmetic for nanoseconds. Host clocks bound an interval and detect
+suspend or a discontinuity. They never supply the GPU result. Without a
+qualified clock the diagnostic implementation reports zero counter bits
+and integer zero. The [timer query rules](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_timer_query.txt)
+also require a nonzero width of at least 30 and saturation for narrow
+integer result getters.
+
+The [feedback test](../crates/egl/tests/feedback.c) alternates two busy
+frames and an empty frame. It checks all four integer getter widths,
+availability, object reuse, deletion and readback of the clear or draw.
+The software vendor only validates the workload. Frequency stability and
+actual cross-slot completion around long fragments need board evidence.
+
 ## Points, lines and flat interpolation
 
 GL and GLES expand strips, loops and fans at primitive boundaries. Native

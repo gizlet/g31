@@ -54,6 +54,8 @@ int main(void) {
         "glTransformFeedbackVaryings","glGetTransformFeedbackVarying",
         "glBeginTransformFeedback","glEndTransformFeedback","glBindBufferBase","glBindBufferRange",
         "glGetInteger64i_v","glGenQueries","glBeginQuery","glEndQuery","glGetQueryObjectuiv",
+        "glGetInteger64v","glQueryCounter","glGetQueryiv","glGetQueryObjectiv",
+        "glGetQueryObjecti64v","glGetQueryObjectui64v","glDeleteQueries","glIsQuery",
         "glDrawArrays","glDrawArraysInstanced","glDrawArraysInstancedARB",
         "glDrawElements","glDrawElementsInstanced","glDrawElementsInstancedARB",
         "glDrawElementsBaseVertex","glDrawElementsInstancedBaseVertex",

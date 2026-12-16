@@ -461,6 +461,93 @@ static bool simultaneous(const struct scene *s)
     return pixels(true);
 }
 
+/* CLOCK-23. Test GL server clock and completion markers independently.
+ * The two counters can use different clocks and advertise different widths.
+ * A zero width proves only the mandated zero result. */
+static bool timer_result(GLuint query, GLint bits, GLuint64 *ns)
+{
+    GLuint64 u[3] = {71, UINT64_MAX, 89};
+    GLint64 s = -1;
+    GLint i = -1;
+    GLuint j = 0;
+    glGetQueryObjectui64v(query, GL_QUERY_RESULT, u + 1);
+    glGetQueryObjecti64v(query, GL_QUERY_RESULT, &s);
+    glGetQueryObjectiv(query, GL_QUERY_RESULT, &i);
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &j);
+    CHECK_GL();
+    TEST(u[0] == 71 && u[2] == 89);
+    TEST(bits == 64 || (u[1] >> bits) == 0);
+    TEST(s == (u[1] > INT64_MAX ? INT64_MAX : (GLint64)u[1]));
+    TEST(i == (u[1] > INT32_MAX ? INT32_MAX : (GLint)u[1]));
+    TEST(j == (u[1] > UINT32_MAX ? UINT32_MAX : (GLuint)u[1]));
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &j);
+    CHECK_GL();
+    TEST(j == GL_TRUE);
+    *ns = u[1];
+    return true;
+}
+
+static bool clock_queries(const struct scene *s)
+{
+    GLint elapsed = -1, timestamp = -1, current = -1;
+    glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &elapsed);
+    glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &timestamp);
+    CHECK_GL();
+    TEST(!elapsed || (elapsed >= 30 && elapsed <= 64));
+    TEST(!timestamp || (timestamp >= 30 && timestamp <= 64));
+    GLuint ids[3] = {0};
+    glGenQueries(3, ids);
+    TEST(ids[0] && ids[1] && ids[2]);
+    TEST(!glIsQuery(ids[0]));
+    TEST(use(s->raster, identity));
+    for (int frame = 0; frame < 3; frame++) {
+        glClearColor(0.f, 0.f, 1.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glQueryCounter(ids[0], GL_TIMESTAMP);
+        glBeginQuery(GL_TIME_ELAPSED, ids[1]);
+        glGetQueryiv(GL_TIME_ELAPSED, GL_CURRENT_QUERY, &current);
+        CHECK_GL();
+        TEST((GLuint)current == ids[1]);
+        GLint64 server = INT64_MIN;
+        glGetInteger64v(GL_TIMESTAMP, &server);
+        CHECK_GL();
+        TEST(server != INT64_MIN);
+        /* Include a no-op between the two busy frames. */
+        for (int n = 0; n < (frame == 1 ? 0 : 16); ++n)
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glEndQuery(GL_TIME_ELAPSED);
+        glQueryCounter(ids[2], GL_TIMESTAMP);
+        glFlush();
+        CHECK_GL();
+        glGetQueryiv(GL_TIME_ELAPSED, GL_CURRENT_QUERY, &current);
+        TEST(!current);
+        GLuint available = 2;
+        glGetQueryObjectuiv(ids[2], GL_QUERY_RESULT_AVAILABLE, &available);
+        CHECK_GL();
+        TEST(available <= GL_TRUE);
+        GLuint64 first = 0, duration = 0, last = 0;
+        TEST(timer_result(ids[2], timestamp, &last));
+        glGetQueryObjectuiv(ids[0], GL_QUERY_RESULT_AVAILABLE, &available);
+        CHECK_GL();
+        TEST(available == GL_TRUE);
+        TEST(timer_result(ids[0], timestamp, &first));
+        TEST(timer_result(ids[1], elapsed, &duration));
+        TEST(pixels(frame != 1));
+        if (timestamp == 64) TEST(last >= first);
+        printf("GL clock frame=%d elapsed_bits=%d timestamp_bits=%d first=%llu last=%llu elapsed=%llu server=%lld\n",
+               frame, elapsed, timestamp, (unsigned long long)first,
+               (unsigned long long)last, (unsigned long long)duration, (long long)server);
+    }
+    for (int i = 0; i < 3; i++) TEST(glIsQuery(ids[i]));
+    /* Reissue a query and discard its name before observing completion. */
+    glQueryCounter(ids[0], GL_TIMESTAMP);
+    glDeleteQueries(3, ids);
+    for (int i = 0; i < 3; i++) TEST(!glIsQuery(ids[i]));
+    CHECK_GL();
+    puts("GL core timer result widths, reuse, ordering and framebuffer readback verified");
+    return true;
+}
+
 static bool exercise(bool es)
 {
     struct scene s = {.es = es};
@@ -468,7 +555,8 @@ static bool exercise(bool es)
         glGenTransformFeedbacks(2, s.objects);
     bool ok = prepare(&s) && triangles(&s) && lines(&s) && ranges(&s) &&
               (es || multi_draw(&s)) && instances(&s) && overflow(&s) &&
-              (!es || pause_and_resume(&s)) && simultaneous(&s);
+              (!es || pause_and_resume(&s)) && simultaneous(&s) &&
+              (es || clock_queries(&s));
     glFinish();
     glUseProgram(0);
     if (es)

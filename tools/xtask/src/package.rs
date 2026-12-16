@@ -408,9 +408,128 @@ pub fn gles_reference() -> Result<()> {
         if fixture == "compute" {
             command.args(COMPUTE_INPUTS.map(|s| inputs.join(s)));
         }
-        run(&mut command)?;
+        if fixture == "feedback" {
+            for bits in ["128", "256"] {
+                command.env("LP_NATIVE_VECTOR_WIDTH", bits);
+                let outcome = command.output()?;
+                let log = String::from_utf8_lossy(&outcome.stdout);
+                print!("{log}");
+                eprint!("{}", String::from_utf8_lossy(&outcome.stderr));
+                ensure!(
+                    outcome.status.success(),
+                    "feedback reference returned {}",
+                    outcome.status
+                );
+                verify_feedback(&log, bits)?;
+            }
+        } else {
+            run(&mut command)?;
+        }
     }
     Ok(())
+}
+
+fn verify_feedback(log: &str, bits: &str) -> Result<()> {
+    for proof in [
+        "GL core multi-draw verified 6 primitives, 18 vertices and stream guards",
+        "GL core timer result widths, reuse, ordering and framebuffer readback verified",
+        "llvmpipe feedback reference passed",
+    ] {
+        ensure!(
+            log.lines().filter(|s| *s == proof).count() == 1,
+            "missing or duplicate {proof}"
+        );
+    }
+    for profile in ["GL core", "GLES"] {
+        let prefix = format!("CPU reference {profile} vendor=Mesa renderer=llvmpipe (");
+        let suffix = format!(", {bits} bits)");
+        ensure!(
+            log.lines()
+                .filter(|s| s.starts_with(&prefix) && s.ends_with(&suffix))
+                .count()
+                == 1,
+            "missing {profile} on {bits}-bit llvmpipe"
+        );
+    }
+    let mut frames = log.lines().filter_map(|s| s.strip_prefix("GL clock "));
+    let mut widths = None;
+    for frame in 0..3 {
+        let mut fields = frames
+            .next()
+            .context("missing timer sample")?
+            .split_whitespace();
+        let mut field = |prefix: &str| {
+            fields
+                .next()
+                .and_then(|word| word.strip_prefix(prefix))
+                .context("invalid timer sample")
+        };
+        ensure!(
+            field("frame=")?.parse::<u32>()? == frame,
+            "unexpected timer frame"
+        );
+        let elapsed = field("elapsed_bits=")?.parse::<u32>()?;
+        let stamp = field("timestamp_bits=")?.parse::<u32>()?;
+        let first = field("first=")?.parse::<u64>()?;
+        let last = field("last=")?.parse::<u64>()?;
+        let duration = field("elapsed=")?.parse::<u64>()?;
+        let server = field("server=")?.parse::<i64>()?;
+        ensure!(
+            fields.next().is_none() && server != i64::MIN,
+            "invalid GL server sample"
+        );
+        let fits =
+            |width: u32, n: u64| matches!(width, 0 | 30..=64) && (width == 64 || (n >> width) == 0);
+        ensure!(
+            *widths.get_or_insert((elapsed, stamp)) == (elapsed, stamp)
+                && fits(elapsed, duration)
+                && fits(stamp, first)
+                && fits(stamp, last)
+                && (stamp != 64 || first <= last),
+            "invalid GL timer width or result"
+        );
+    }
+    ensure!(frames.next().is_none(), "duplicate clock result");
+    Ok(())
+}
+
+#[test]
+fn require_timer_and_multi_draw_in_the_same_process() {
+    let log = "CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+GL core multi-draw verified 6 primitives, 18 vertices and stream guards
+GL clock frame=0 elapsed_bits=0 timestamp_bits=0 first=0 last=0 elapsed=0 server=0
+GL clock frame=1 elapsed_bits=0 timestamp_bits=0 first=0 last=0 elapsed=0 server=0
+GL clock frame=2 elapsed_bits=0 timestamp_bits=0 first=0 last=0 elapsed=0 server=0
+GL core timer result widths, reuse, ordering and framebuffer readback verified
+CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
+llvmpipe feedback reference passed";
+    verify_feedback(log, "128").unwrap();
+    let full = log
+        .replace("bits=0", "bits=64")
+        .replace("first=0 last=0", "first=20 last=20");
+    verify_feedback(&full, "128").unwrap();
+    for bad in [
+        log.replacen("last=0", "last=1", 1),
+        log.replace("elapsed_bits=0", "elapsed_bits=29"),
+        log.replace("timestamp_bits=0", "timestamp_bits=65"),
+        log.replacen("elapsed=0", "elapsed=1", 1),
+        full.replace("last=20", "last=19"),
+        full.replacen("elapsed_bits=64", "elapsed_bits=36", 1),
+    ] {
+        assert!(verify_feedback(&bad, "128").is_err());
+    }
+    assert!(verify_feedback(log, "256").is_err());
+    assert!(verify_feedback(&format!("{log}\n{log}"), "128").is_err());
+    for key in [
+        "multi-draw",
+        "GLES",
+        "GL core timer",
+        "frame=1",
+        "18 vertices",
+        "feedback reference passed",
+    ] {
+        assert!(verify_feedback(&log.replacen(key, "", 1), "128").is_err());
+    }
 }
 
 /// Verify both levels of the manifest using only the shipped tar archives.

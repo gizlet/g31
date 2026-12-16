@@ -136,10 +136,18 @@ fn before_draw() -> bool {
     !wait || submitted(state::before_gpu())
 }
 
+fn before_query(timer: bool) -> bool {
+    // A stale or absent EGL binding makes finish_current a successful
+    // no-op. Do not forward that call to another vendor's core context.
+    current(false, false, |c, _| c.gl().is_some()) && (!timer || submitted(state::finish_current()))
+}
+
 // Cache only the resident core procedure, never the TLS context. Resolve
 // the real symbol at vendor lookup time so a missing draw stays missing.
 macro_rules! draw_wrappers {
-    ($($entry:ident($($arg:ident: $ty:ty),+) => $name:literal $(| $alias:literal)*;)+) => {
+    (@ready) => {before_draw()};
+    (@ready $ready:expr) => {$ready};
+    ($($entry:ident($($arg:ident: $ty:ty),+) => $name:literal $(| $alias:literal)* $(, $ready:expr)?;)+) => {
         $(mod $entry {
             use super::*;
             type Draw = unsafe extern "C" fn($($ty),+);
@@ -152,7 +160,7 @@ macro_rules! draw_wrappers {
                 invoke as Proc
             }
             unsafe extern "C" fn invoke($($arg: $ty),+) {
-                if before_draw() && let Some(call) = CALL.get() {
+                if draw_wrappers!(@ready $($ready)?) && let Some(call) = CALL.get() {
                     // SAFETY: forward the original client data and indices
                     // while the GL caller's borrowed memory is still live.
                     unsafe { call($($arg),+) }
@@ -168,6 +176,14 @@ macro_rules! draw_wrappers {
     };
 }
 draw_wrappers! {
+    // Only timer queries must drain deferred color, FBO and feedback
+    // work. Primitive queries keep their original asynchronous cutoff.
+    begin_query(mode: u32, id: u32) => b"glBeginQuery",
+        before_query(mode == 0x88bf);
+    end_query(mode: u32) => b"glEndQuery",
+        before_query(mode == 0x88bf);
+    counter(id: u32, mode: u32) => b"glQueryCounter",
+        before_query(mode == 0x8e28);
     arrays(mode: u32, first: i32, count: i32) => b"glDrawArrays";
     elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
@@ -246,6 +262,16 @@ extern "C" fn bind_framebuffer(target: u32, name: u32) {
         (state::frames(api).bind)(target, name);
     }
 }
+pub(super) fn wrapped(api: &g31_abi::GlApi, name: &CStr) -> Proc {
+    // SAFETY: name is NUL terminated and retained by the caller.
+    let f = unsafe { (api.get_proc)(name.as_ptr()) };
+    if f.is_null() {
+        f
+    } else {
+        wrap_draw(name.to_bytes(), f)
+    }
+}
+
 pub(super) fn proc(name: &CStr) -> Proc {
     match name.to_bytes() {
         b"glBlitFramebuffer" | b"glBlitFramebufferEXT" => return blit_framebuffer as Proc,
@@ -255,10 +281,9 @@ pub(super) fn proc(name: &CStr) -> Proc {
         _ => {}
     }
     if let Ok(api) = state::dispatch() {
-        // SAFETY: name is NUL terminated and retained by the caller.
-        let f = unsafe { (api.get_proc)(name.as_ptr()) };
+        let f = wrapped(api, name);
         if !f.is_null() {
-            return wrap_draw(name.to_bytes(), f);
+            return f;
         }
     }
     match name.to_bytes() {
@@ -332,6 +357,9 @@ mod tests {
         let api = state::dispatch().unwrap();
         for name in [
             c"glDrawArrays",
+            c"glBeginQuery",
+            c"glEndQuery",
+            c"glQueryCounter",
             c"glDrawElements",
             c"glDrawElementsBaseVertex",
             c"glDrawRangeElements",
