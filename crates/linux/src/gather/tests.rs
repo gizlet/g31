@@ -218,6 +218,22 @@ fn final_descriptor_rejects_unrelated_or_out_of_bounds_bindings() {
 }
 
 #[test]
+fn malformed_postflight_size_never_reads_job_or_scratch() {
+    let p = public().prepare(request(), map(4), map(5)).unwrap();
+    for size in [
+        0,
+        63,
+        64,
+        87,
+        SCRATCH_BYTES as usize - 1,
+        SCRATCH_BYTES as usize + 1,
+    ] {
+        let mut bytes = vec![0; size];
+        assert!(verify(&p, &mut bytes, |_| unreachable!(), |_, _| unreachable!()).is_err());
+    }
+}
+
+#[test]
 fn publication_checks_only_the_header_guards_and_status_words() {
     let m = public();
     for robust in [false, true] {

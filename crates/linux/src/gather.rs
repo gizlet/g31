@@ -154,6 +154,9 @@ fn verify(
     read_job: impl FnOnce(&mut [u8]) -> io::Result<()>,
     mut read_scratch: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<()> {
+    if arena.len() != SCRATCH_BYTES as usize {
+        return Err(invalid("invalid gather postflight storage"));
+    }
     let mut job = [0; COMPUTE_BYTES];
     read_job(&mut job)?;
     let after = STREAM_OFFSET + p.stream().bytes;

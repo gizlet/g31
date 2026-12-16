@@ -3,6 +3,54 @@
 use super::*;
 
 #[test]
+fn loss_before_or_during_the_writeback_check_cannot_publish_success() {
+    for (before, malformed) in [(true, false), (false, false), (false, true)] {
+        let d = fixture();
+        let source = Buffer::retirement_fixture_at(&d, 1);
+        let scratch = Buffer::retirement_fixture_at(&d, 2);
+        let writer = RenderWrite::reserve(&scratch).unwrap();
+        let mut job = pending(&d, vec![]);
+        job.buffers = vec![source.clone(), scratch.clone()];
+        job.leases = ImageUse::Gather(SampleReads::acquire(&[&source]).unwrap(), writer.clone())
+            .reserve()
+            .unwrap();
+        let lost = d.clone();
+        let output = scratch.clone();
+        job.leases.check = Some(Box::new(move || {
+            assert!(!before, "postflight should be skipped after loss");
+            output.read_with(0, &mut [], Some(writer.guard()?))?;
+            lost.0.lost.store(true, Ordering::Release);
+            if malformed {
+                Err(invalid("corrupt postflight"))
+            } else {
+                Ok(())
+            }
+        }));
+        job.leases.accepted();
+        assert!(job.advance_with(
+            export,
+            |_| {
+                if before {
+                    d.0.lost.store(true, Ordering::Release);
+                }
+                Ok(Status::Success)
+            },
+            ready
+        ));
+        assert!(d.is_lost());
+        let reason = if malformed { libc::EIO } else { libc::ENODEV };
+        assert_eq!(job.fence.status(), Status::Failed(reason));
+        assert_eq!(
+            job.fence.wait(Duration::ZERO).unwrap_err().raw_os_error(),
+            Some(reason)
+        );
+        assert!(scratch.image_failed());
+        assert!(scratch.image_read().is_err());
+        source.begin_image_write(None).unwrap().complete();
+    }
+}
+
+#[test]
 fn gather_keeps_both_inputs_readable_but_scratch_unpublished_through_audit() {
     for success in [false, true] {
         let d = fixture();

@@ -575,10 +575,17 @@ impl Pending {
         if result == Status::Success
             && self.fence.status() == Status::Active
             && let Some(check) = self.leases.check.take()
+            && !render.lost.load(Ordering::Acquire)
             && check().is_err()
         {
             render.lost.store(true, Ordering::Release);
             result = Status::Failed(libc::EIO);
+        }
+        // Another submission can lose the render file during observation
+        // or a CPU readback. Commit success only if it is still live here.
+        // Keep a more specific completion or postflight error intact.
+        if result == Status::Success && render.lost.load(Ordering::Acquire) {
+            result = Status::Failed(libc::ENODEV);
         }
         // Release each job's image leases before waking the client.
         // The next queue item may immediately reuse either BO. A failed
