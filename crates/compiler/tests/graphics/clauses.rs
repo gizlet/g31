@@ -1,0 +1,171 @@
+// Interpret the actual graphics clauses using an independent split into
+// four physical dwords. Emulate only the scalar ALU. I/O messages capture
+// their staging vector, without pretending to rasterize or interpolate.
+pub(super) fn model(code: &[u8], push: &[u32], input: [f32; 4]) -> [Option<[f32; 4]>; 2] {
+    let [a, b, _, _] = model_all(code, push, [input, [f32::NAN; 4], [f32::NAN; 4]]);
+    [a, b]
+}
+
+pub(super) fn model_all(code: &[u8], push: &[u32], inputs: [[f32; 4]; 3]) -> [Option<[f32; 4]>; 4] {
+    let (out, _) = model_outputs(code, push, inputs);
+    out[..4].try_into().unwrap()
+}
+
+pub(super) fn model_outputs(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; 3],
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    model_exports(code, push, inputs, |_, _| {})
+}
+
+pub(super) fn model_exports<const N: usize>(
+    code: &[u8],
+    push: &[u32],
+    inputs: [[f32; 4]; N],
+    mut blend: impl FnMut(usize, [f32; 4]),
+) -> ([Option<[f32; 4]>; 8], Option<f32>) {
+    let mut coverage = None;
+    let mut r = [f32::NAN; 16];
+    let mut addr = None;
+    let mut output = [None; 8];
+    let mut discarded = false;
+    let mut next = None;
+    for (i, clause) in code.as_chunks::<16>().0.iter().enumerate() {
+        let [a, b, c, d] = std::array::from_fn(|n| {
+            u32::from_le_bytes(clause[n * 4..n * 4 + 4].try_into().unwrap())
+        });
+        assert_eq!(a & 0xf8, 0x48);
+        let fma = (b >> 11) | ((c & 3) << 21);
+        let add = (c >> 2) & 0x1ffff | (a & 7) << 17;
+        let msg = (d >> 22) & 31;
+        if let Some(expected) = next {
+            assert_eq!(msg, expected);
+        }
+        next = Some(d >> 27);
+        let sr = (d >> 5) & 63;
+        match add {
+            0x43808 | 0x43848 | 0x43888 | 0x438c8 => {
+                assert_eq!((msg, sr), (2, 8));
+                r[8..12].copy_from_slice(&inputs[((add >> 6) & 15) as usize]);
+            }
+            0x528a4 => {
+                assert_eq!((msg, sr), (1, 8));
+                // A synthetic hardware point coordinate, independent of
+                // ordinary interpolants. Poison any non-existent ZW lanes.
+                r[8..12].copy_from_slice(&[0.25, 0.75, f32::NAN, f32::NAN]);
+            }
+            0x53b03 | 0x53b0b | 0x53b13 => {
+                assert_eq!((msg, sr), (1, 8));
+                // The caller supplies each flat value from a single
+                // provoking vertex. This message has no sample operand.
+                r[8..12].copy_from_slice(&inputs[((add >> 3) & 31) as usize]);
+            }
+            0x50304 | 0x5030c | 0x50314 => {
+                assert_eq!((msg, sr), (1, 8));
+                r[8..12].copy_from_slice(&inputs[((add >> 3) & 31) as usize]);
+            }
+            0xc8ca0 => {
+                assert_eq!(msg, 0);
+                let r0 = ((a >> 28) | (b & 1) << 4) as usize;
+                assert_eq!(a >> 8 & 255, 0);
+                discarded |= r[r0] < 0.0;
+            }
+            0x58008 => {
+                assert_eq!((msg, sr), (3, 0));
+                // Synthetic sample keyed by the observed coordinates to
+                // check post-sample arithmetic and register preservation.
+                let sampled = [r[8], r[9], 0.75, 0.5];
+                r[..4].copy_from_slice(&sampled);
+            }
+            opcode if opcode & !(15 << 6) == 0xc0808 => {
+                assert_eq!((msg, sr), (2, 4));
+                addr = Some(((add >> 6) & 15) as usize);
+            }
+            opcode if opcode & !(3 << 9) == 0xc9888 => {
+                assert_eq!((msg, sr), (6, 0));
+                let count = 1 + ((add >> 9) & 3) as usize;
+                let mut out = [f32::NAN; 4];
+                out[..count].copy_from_slice(&r[..count]);
+                output[addr.take().unwrap()] = Some(out);
+            }
+            0xc8f41 => {
+                assert_eq!((msg, sr), (13, 60));
+                assert!(coverage.replace(r[3]).is_none(), "multiple ATEST clauses");
+            }
+            0xca960 => {
+                assert_eq!((msg, sr), (9, 0));
+                assert!(coverage.is_some(), "BLEND without ATEST");
+                let fau = (a >> 8) & 255;
+                assert!((8..=15).contains(&fau));
+                let target = (fau - 8) as usize;
+                blend(target, r[4..8].try_into().unwrap());
+                if !discarded {
+                    assert!(output[target].replace(r[..4].try_into().unwrap()).is_none());
+                }
+                // A BLEND call may destroy all low registers. Poison them
+                // to catch an export relying on stale interpolation or ALU.
+                r.fill(f32::NAN);
+            }
+            opcode if opcode & !7 == 0x66000 || matches!(opcode & !63, 0 | 0x10000) => {
+                assert_eq!(fma, 0x701963);
+                let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
+                let x = r[ports[(opcode & 7) as usize] as usize];
+                let value = if opcode & !7 == 0x66000 {
+                    x.recip()
+                } else {
+                    let y = r[ports[((opcode >> 3) & 7) as usize] as usize];
+                    if opcode & 0x10000 == 0 {
+                        x.max(y)
+                    } else {
+                        x.min(y)
+                    }
+                };
+                r[((a >> 16) & 63) as usize] = value;
+            }
+            0x3cbc4 | 0x3cbc5 => {
+                // S32_TO_F32 uses selector 4 or 5 directly, converts
+                // the loaded raw bits and writes through the ADD port.
+                assert_eq!((msg, fma, (b >> 3) & 15), (0, 0x701963, 13));
+                let pair = ((a >> 8) & 0xff).checked_sub(0x80).unwrap();
+                assert!(pair < 32);
+                let word = (2 * pair + (add & 1)) as usize;
+                r[((a >> 16) & 63) as usize] = push[word] as i32 as f32;
+            }
+            0x3d964 => {
+                assert_eq!(msg, 0);
+                let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
+                let get = |sel: u32| match sel & 7 {
+                    n @ 0..=2 => r[ports[n as usize] as usize],
+                    3 => 0.0,
+                    n @ (4 | 5) => {
+                        f32::from_bits(push[((a >> 8) & 127) as usize * 2 + (n & 1) as usize])
+                    }
+                    _ => panic!("unexpected selector"),
+                };
+                let x = get(fma);
+                let v = if fma & !7 == 0x701968 {
+                    x
+                } else {
+                    let y = get(fma >> 3);
+                    match fma & !63 {
+                        0x2c0000 => x + y,
+                        0x2c0100 => x - y,
+                        _ => {
+                            assert_eq!(fma & !0x401ff, 0);
+                            let z = get(fma >> 6);
+                            x.mul_add(y, if fma & 0x40000 != 0 { -z } else { z })
+                        }
+                    }
+                };
+                r[((a >> 16) & 63) as usize] = v;
+            }
+            _ => panic!("unknown opcode {add:x}"),
+        }
+        if ((c >> 30) | ((d & 1) << 2)) == 0 {
+            assert_eq!(&code[(i + 1) * 16..], &[0; 112]);
+            return (output, coverage);
+        }
+    }
+    panic!("missing termination")
+}

@@ -167,9 +167,10 @@ unsafe extern "C" fn block_values(p: u32, index: u32, key: u32, out: *mut i32) {
                 return Ok(());
             }
             0x8a44 => block.vertex.into(),
-            0x8a45 if !c.compatibility => 0,
+            // ES 3.2 table 7.7 exposes vertex and fragment through
+            // this command. The other stage flags are resource queries.
+            0x8a45 if c.client == Client::Desktop && !c.compatibility => 0,
             0x8a46 => block.fragment.into(),
-            0x84f0 | 0x84f1 | 0x90ec if c.client == Client::Es => 0,
             _ => return Err(INVALID_ENUM),
         };
         // SAFETY: remaining queries have one scalar output.

@@ -3,6 +3,10 @@
 //! draws have been recorded and the source binding has been deleted.
 use super::*;
 
+mod clauses {
+    include!("../../../../../compiler/tests/graphics/clauses.rs");
+}
+
 const CODE: &str = include_str!("../../../../../egl/tests/uniforms.c");
 const UBO: u32 = 0x8a11;
 const POINT: u32 = 2;
@@ -133,6 +137,225 @@ fn session(profile: usize, run: impl FnOnce()) {
     }
 }
 
+// Exercise the exact program bytes and arguments captured at glDrawArrays.
+// The test-only model implements center coverage for this fixture's flat
+// opaque quads. The production driver never invokes a CPU rasterizer.
+fn verify_tiles(packets: &[Packet]) {
+    let mut target = [[None; 16]; 16];
+    for packet in packets {
+        let record = &packet.state;
+        let (vs, fs) = record
+            .program
+            .code()
+            .split_at(record.program.fragment_entry());
+        let push = |stage| {
+            record
+                .program
+                .push(stage, [16, 16], &record.values)
+                .unwrap()
+        };
+        let vp = push(Stage::Vertex);
+        let fp = push(Stage::Fragment);
+        let pixel = clauses::model(fs, &fp, [0.; 4])[0].unwrap().map(|v| {
+            assert!((0.0..=1.0).contains(&v));
+            (v * 255.).round() as u8
+        });
+        for tri in &packet.vertices {
+            let corners = tri.map(|[x, y]| {
+                let [u, v, z, w] = clauses::model(vs, &vp, [x, y, 0., 1.])[0].unwrap();
+                assert_eq!([z, w], [0.5, 1.]);
+                assert!(u.is_finite() && v.is_finite());
+                [u, v]
+            });
+            for (y, row) in target.iter_mut().enumerate() {
+                for (x, slot) in row.iter_mut().enumerate() {
+                    let inside = (0..3).all(|i| {
+                        let [a, b] = corners[i];
+                        let [c, d] = corners[(i + 1) % 3];
+                        let (dx, dy) = (c - a, d - b);
+                        let edge = dx * (y as f32 + 0.5 - b) - dy * (x as f32 + 0.5 - a);
+                        edge > 0. || edge == 0. && (dy > 0. || dy == 0. && dx < 0.)
+                    });
+                    if inside {
+                        assert!(slot.replace(pixel).is_none(), "overlap at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+    let palette = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ];
+    for (y, row) in target.iter().enumerate() {
+        for (x, pixel) in row.iter().enumerate() {
+            assert_eq!(*pixel, Some(palette[2 * (y / 8) + x / 8]), "pixel {x},{y}");
+        }
+    }
+}
+
+fn recorded() -> Recorded {
+    current(|c| c.record().map(Some)).expect("complete uniform sources")
+}
+fn records_tile(record: &Recorded, i: usize) {
+    let expected = tile(i);
+    let layout = record.program.blocks();
+    assert_eq!(layout.words.len(), 11);
+    for (word, actual) in layout.words.iter().zip(&record.values[4..]) {
+        assert_eq!(
+            actual.to_bits(),
+            expected[word.offset as usize / 4].to_bits()
+        );
+    }
+}
+
+#[test]
+fn binding_points_belong_to_the_link_but_buffer_ranges_belong_to_the_context() {
+    let gl = api();
+    let bind = gl!(c"glBindBuffer", Bind);
+    let base = gl!(c"glBindBufferBase", Assign);
+    let assign = gl!(c"glUniformBlockBinding", Assign);
+    let use_program = gl!(c"glUseProgram", extern "C" fn(u32));
+    let relink = gl!(c"glLinkProgram", extern "C" fn(u32));
+    let detach = gl!(c"glDetachShader", extern "C" fn(u32, u32));
+    let populate = |at: u32, tile_id: usize| {
+        let [name] = names(gl!(c"glGenBuffers", Generate));
+        bind(UBO, name);
+        upload(UBO, &tile(tile_id));
+        base(UBO, at, name);
+    };
+    // SAFETY: handles remain live through every bind and the shader
+    // name remains attached until the explicit detach below.
+    unsafe {
+        let a = (gl.create)(0x30a0, null_mut());
+        let b = (gl.create)(0x30a0, a);
+        assert!(!a.is_null() && !b.is_null() && (gl.bind)(a));
+        let p = compile(1);
+        use_program(p);
+        populate(0, 0);
+        populate(POINT, 1);
+        assign(p, 0, POINT);
+        let first = recorded();
+        records_tile(&first, 1);
+        assert!((gl.bind)(b));
+        use_program(p);
+        populate(0, 2);
+        populate(POINT, 3);
+        records_tile(&recorded(), 3);
+        assign(p, 0, 0);
+        records_tile(&recorded(), 2);
+        assert!((gl.bind)(a));
+        records_tile(&recorded(), 0);
+        assign(p, 0, POINT);
+        relink(p);
+        expect(0);
+        let replacement = recorded();
+        records_tile(&replacement, 0);
+        assert!(!Arc::ptr_eq(&first.program, &replacement.program));
+        assert!((gl.bind)(b));
+        let previous = recorded();
+        records_tile(&previous, 3);
+        assert!(Arc::ptr_eq(&first.program, &previous.program));
+        use_program(p);
+        records_tile(&recorded(), 2);
+        let shader = current(|c| Ok(lock(&c.objects).program(p)?.shaders()[0]));
+        detach(p, shader);
+        relink(p);
+        expect(0);
+        assert!(!current(|c| Ok(lock(&c.objects).program(p)?.linked())));
+        records_tile(&recorded(), 2);
+        use_program(p);
+        expect(INVALID_OPERATION);
+        records_tile(&recorded(), 2);
+        records_tile(&first, 1);
+        assert!((gl.unbind)(b));
+        (gl.destroy)(a);
+        (gl.destroy)(b);
+    }
+}
+
+#[test]
+fn two_blocks_can_overlap_one_store_and_diverge_on_the_next_draw() {
+    session(1, || {
+        let (_, _, _, [a, b]) = prepare(1);
+        let sources=[
+            "layout(location=0) in vec2 position;layout(std140,binding=3) uniform Transform {vec2 shift;} transform;void main(){gl_Position=vec4(position+transform.shift,0.,1.);}",
+            "layout(std140,binding=3) uniform Theme {vec4 tint;} theme;layout(location=0) out vec4 result;void main(){result=theme.tint;}",
+        ].map(|src|[CString::new("#version 320 es\nprecision highp float;\n").unwrap(),CString::new(src).unwrap()]);
+        let p = link_program(sources);
+        gl!(c"glUseProgram", extern "C" fn(u32))(p);
+        let bind = gl!(c"glBindBuffer", Bind);
+        let assign = gl!(c"glUniformBlockBinding", Assign);
+        let range = gl!(
+            c"glBindBufferRange",
+            extern "C" fn(u32, u32, u32, isize, isize)
+        );
+        let base = gl!(c"glBindBufferBase", Assign);
+        let draw = gl!(c"glDrawArrays", extern "C" fn(u32, i32, i32));
+        let table = theme_index(p);
+        let first = [0.25, 0.75, 0.5, 1.];
+        let second = [1., 0., 1., 0.5];
+        let third = [0., 1., 0.25, 1.];
+        bind(UBO, a);
+        upload(UBO, &[first, second].concat());
+        range(UBO, 3, a, 0, 16);
+        range(UBO, 7, a, 16, 16);
+        draw(4, 0, 6);
+        assign(p, table, 7);
+        draw(4, 0, 6);
+        expect(0);
+        range(UBO, 7, a, 16, 12);
+        draw(4, 0, 6);
+        expect(INVALID_OPERATION);
+        assert_eq!(current(|c| Ok(c.inputs.pending.len())), 2);
+        bind(UBO, b);
+        upload(UBO, &third);
+        base(UBO, 7, b);
+        draw(4, 0, 6);
+        expect(0);
+        current(|c| {
+            assert_eq!(c.inputs.pending.len(), 3);
+            for (record, tint) in c.inputs.pending.iter().zip([first, second, third]) {
+                let blocks = record.state.program.blocks();
+                assert_eq!(blocks.blocks.len(), 2);
+                assert_eq!(blocks.words.len(), 6);
+                assert_eq!(record.state.values.len(), 6);
+                for (word, &actual) in blocks.words.iter().zip(&record.state.values) {
+                    let src = if word.block == table as usize {
+                        tint
+                    } else {
+                        first
+                    };
+                    assert_eq!(actual, src[word.offset as usize / 4]);
+                }
+            }
+            Ok(())
+        });
+        gl!(c"glLinkProgram", extern "C" fn(u32))(p);
+        let binding = gl!(
+            c"glGetActiveUniformBlockiv",
+            unsafe extern "C" fn(u32, u32, u32, *mut i32)
+        );
+        let mut point = -1;
+        // SAFETY: the block query writes one GLint.
+        unsafe { binding(p, theme_index(p), 0x8a3f, &mut point) };
+        assert_eq!(point, 3);
+        expect(0);
+    });
+    fn theme_index(p: u32) -> u32 {
+        let get = gl!(
+            c"glGetUniformBlockIndex",
+            unsafe extern "C" fn(u32, *const c_char) -> u32
+        );
+        // SAFETY: terminated name and a live program.
+        let id = unsafe { get(p, c"Theme".as_ptr()) };
+        assert_ne!(id, u32::MAX);
+        id
+    }
+}
+
 #[test]
 fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
     for profile in 0..3 {
@@ -183,6 +406,7 @@ fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
             expect(0);
             current(|c| {
                 assert_eq!(c.inputs.pending.len(), 4);
+                verify_tiles(&c.inputs.pending);
                 for (i, packet) in c.inputs.pending.iter().enumerate() {
                     let record = &packet.state;
                     assert_eq!(packet.primitives(), 2);

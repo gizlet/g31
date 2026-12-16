@@ -151,6 +151,53 @@ fn interface_indices_and_member_layouts_are_distinct_from_locations() {
 }
 
 #[test]
+fn default_uniforms_and_sampler_keep_their_locations_before_the_block_members() {
+    bound(|| {
+        let p = program(&[
+            (
+                ShaderKind::Graphics(Stage::Vertex),
+                "#version 320 es\nprecision highp float;layout(std140) uniform Shift {vec2 v;} scene;uniform float bias;in vec2 pos;in vec2 uv;out vec2 tex;void main(){tex=uv;gl_Position=vec4(pos*scene.v+bias,0.,1.);}",
+            ),
+            (
+                ShaderKind::Graphics(Stage::Fragment),
+                "#version 320 es\nprecision highp float;uniform highp sampler2D img;in vec2 tex;layout(location=0)out vec4 color;void main(){color=texture(img,tex);}",
+            ),
+        ]);
+        let names = [c"bias", c"img", c"Shift.v"].map(|s| s.as_ptr());
+        let mut ids = [u32::MAX; 3];
+        let mut active = [-1; 3];
+        // SAFETY: each pointer has storage for all named outputs.
+        unsafe {
+            get_indices(p, 3, names.as_ptr(), ids.as_mut_ptr());
+            block_values(p, 0, 0x8a43, active.as_mut_ptr());
+        }
+        assert_eq!(ids, [0, 1, 2]);
+        assert_eq!(active, [2, -1, -1]);
+        assert_eq!(
+            values(p, UNIFORM, 0, [0x92fa, 0x92fd, 0x930e]),
+            [0x1406, -1, 0]
+        );
+        assert_eq!(
+            values(p, UNIFORM, 1, [0x92fa, 0x92fd, 0x930e]),
+            [0x8b5e, -1, 1]
+        );
+        assert_eq!(
+            values(p, UNIFORM, 2, [0x92fa, 0x92fd, 0x930e]),
+            [0x8b50, 0, -1]
+        );
+        current(|c| {
+            c.use_program(p)?;
+            c.uniform(0, &[1.25])?;
+            c.sampler(1, 5)?;
+            assert_eq!(c.uniform(2, &[0., 1.]), Err(INVALID_OPERATION));
+            assert_eq!(c.sampler(2, 1), Err(INVALID_OPERATION));
+            Ok(())
+        });
+        assert_eq!(error(), 0);
+    })
+}
+
+#[test]
 fn rejected_queries_are_atomic_and_a_binding_change_does_not_change_layout() {
     bound(|| {
         let p = linked();
@@ -183,6 +230,14 @@ fn rejected_queries_are_atomic_and_a_binding_change_does_not_change_layout() {
             assert_eq!(len, 4);
             get_name::<true>(p, 1, 0, &mut len, null_mut());
             assert_eq!((error(), len), (0, 0));
+            for key in [0x8a45, 0x84f0, 0x84f1, 0x90ec] {
+                block_values(p, 1, key, out.as_mut_ptr());
+                assert_eq!((error(), out), (INVALID_ENUM, [-7; 5]));
+            }
+            assert_eq!(
+                values(p, UNIFORM_BLOCK, 1, [0x9307, 0x9308, 0x9309, 0x930b]),
+                [0; 4]
+            );
             block_values(p, 1, 0x8a43, out.as_mut_ptr());
             assert_eq!(out, [1, 2, 3, 4, -7]);
             assign(p, 1, 11);
