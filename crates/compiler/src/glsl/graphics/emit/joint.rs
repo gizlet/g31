@@ -49,6 +49,23 @@ fn reload(e: Expr) -> bool {
     matches!(e, Expr::Literal(..) | Expr::Input(_, 4..))
 }
 
+/// Each pure node can use the first identical ordered expression that
+/// dominates it. Expr equality includes the type, literal bits and every
+/// source in order. Do not fold, commute or contract float operations.
+fn representatives(nodes: &[Expr]) -> Option<Vec<usize>> {
+    let mut map = reserve(nodes.len()).ok()?;
+    let mut seen = std::collections::HashMap::new();
+    seen.try_reserve(nodes.len()).ok()?;
+    for (i, &expr) in nodes.iter().enumerate() {
+        if expr.sources().any(|s| s >= i) {
+            return None;
+        }
+        let key = expr.remap(&map);
+        map.push(*seen.entry(key).or_insert(i));
+    }
+    (seen.len() != nodes.len()).then_some(map)
+}
+
 impl Emitter<'_> {
     fn ensure(&mut self, id: usize, regs: &mut [u8], free: &mut u16) -> Result<()> {
         if regs[id] != u8::MAX {
@@ -77,8 +94,34 @@ impl Emitter<'_> {
     }
 
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
+        if self.shader.stage == Stage::Fragment
+            && let Some(map) = representatives(&self.shader.nodes)
+        {
+            // Sharing values can extend live ranges. If that exhausts
+            // registers, discard the partial schedule and keep the original.
+            let start = self.instructions.len();
+            let words = self.slots.len();
+            if self.schedule(value, Some(&map)).is_ok() {
+                return Ok(());
+            }
+            self.instructions.truncate(start);
+            self.slots.truncate(words);
+        }
+        self.schedule(value, None)
+    }
+
+    fn schedule(&mut self, mut value: Value, map: Option<&[usize]>) -> Result<()> {
         let source = self.shader;
+        if let Some(map) = map {
+            for root in &mut value.idx[..value.len] {
+                *root = *map.get(*root).ok_or(error(1, "invalid vector result"))?;
+            }
+        }
         let roots = &value.idx[..value.len];
+        let ordered = source
+            .nodes
+            .iter()
+            .map(|&node| map.map_or(node, |m| node.remap(m)));
         let vertex = source.stage == Stage::Vertex;
         if roots.is_empty() || roots.len() > 4 {
             return Err(error(1, "expected a pure arithmetic vector"));
@@ -92,7 +135,7 @@ impl Emitter<'_> {
             uses[root] += 1;
         }
         let mut fixed = 0u16;
-        for (i, &node) in source.nodes.iter().enumerate().rev() {
+        for (i, node) in ordered.clone().enumerate().rev() {
             if uses[i] == 0 {
                 continue;
             }
@@ -109,7 +152,7 @@ impl Emitter<'_> {
                 uses[s] += 1;
             }
         }
-        for (i, &node) in source.nodes.iter().enumerate() {
+        for (i, node) in ordered.enumerate() {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
                 continue;
             }
@@ -151,5 +194,37 @@ impl Emitter<'_> {
             self.emit(Op::Move { dst, src })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Type;
+
+    #[test]
+    fn reuse_keeps_float_bits_operand_order_and_type() {
+        use Expr::*;
+        let nodes = [
+            Literal(Type::F32, 0),
+            Literal(Type::F32, 0x8000_0000),
+            Literal(Type::F32, 0x7fc0_0001),
+            Literal(Type::F32, 0x7fc0_0002),
+            Literal(Type::U32, 0),
+            Literal(Type::F32, 0x7fc0_0001),
+            FAdd(0, 2),
+            FAdd(2, 0),
+            FAdd(0, 5),
+            FAdd(1, 2),
+            Fma(6, 2, 3),
+            Fma(8, 5, 3),
+            Fma(2, 8, 3),
+        ];
+        assert_eq!(
+            representatives(&nodes).unwrap(),
+            [0, 1, 2, 3, 4, 2, 6, 7, 6, 9, 10, 10, 12]
+        );
+        assert!(representatives(&nodes[..5]).is_none());
+        assert!(representatives(&[Floor(usize::MAX)]).is_none());
     }
 }

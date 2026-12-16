@@ -77,11 +77,11 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
                 })
                 .count()
         };
-        // Every iteration has one conversion and four independent
-        // trigonometric evaluations, each using both hardware tables.
+        // Each iteration still converts its induction variable. The sine
+        // and cosine of each of two arguments share phase and table reads.
         assert_eq!(count(0x3cbc0), 24);
         for op in [0x67a80, 0x67a88] {
-            assert_eq!(count(op), 96);
+            assert_eq!(count(op), 48);
         }
         for i in -15..=15 {
             let xy = [i as f32 / 16., (i * i) as f32 / 128.];
