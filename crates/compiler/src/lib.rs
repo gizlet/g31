@@ -31,6 +31,7 @@ pub enum Error {
     TooManyNodes,
     InvalidReference { node: usize, reference: usize },
     TypeMismatch { node: usize },
+    InvalidShift { node: usize },
     InputLayout,
     UniformLimit,
     RegisterPressure { node: usize },
@@ -67,6 +68,12 @@ pub enum Expr {
     IAdd(usize, usize),
     ISub(usize, usize),
     IMul(usize, usize),
+    Bitwise(isa::Bitwise, usize, usize),
+    /// Interpret the input word as signed or unsigned and convert its value.
+    IntegerToFloat {
+        input: usize,
+        signed: bool,
+    },
     FAdd(usize, usize),
     FSub(usize, usize),
     FMul(usize, usize),
@@ -78,7 +85,8 @@ impl Expr {
         use Expr::*;
         match self {
             Input(t, _) | Literal(t, _) => t,
-            GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) => Type::U32,
+            GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) | Bitwise(..) => Type::U32,
+            IntegerToFloat { .. } => Type::F32,
             FAdd(..) | FSub(..) | FMul(..) | Fma(..) => Type::F32,
         }
     }
@@ -88,7 +96,17 @@ impl Expr {
         let mut src = [0; 3];
         let n = match self {
             GlobalInvocationX | Input(..) | Literal(..) => 0,
-            IAdd(a, b) | ISub(a, b) | IMul(a, b) | FAdd(a, b) | FSub(a, b) | FMul(a, b) => {
+            IntegerToFloat { input, .. } => {
+                src[0] = input;
+                1
+            }
+            Bitwise(_, a, b)
+            | IAdd(a, b)
+            | ISub(a, b)
+            | IMul(a, b)
+            | FAdd(a, b)
+            | FSub(a, b)
+            | FMul(a, b) => {
                 src[..2].copy_from_slice(&[a, b]);
                 2
             }
@@ -107,6 +125,11 @@ impl Expr {
             IAdd(a, b) => IAdd(map[a], map[b]),
             ISub(a, b) => ISub(map[a], map[b]),
             IMul(a, b) => IMul(map[a], map[b]),
+            Bitwise(op, a, b) => Bitwise(op, map[a], map[b]),
+            IntegerToFloat { input, signed } => IntegerToFloat {
+                input: map[input],
+                signed,
+            },
             FAdd(a, b) => FAdd(map[a], map[b]),
             FSub(a, b) => FSub(map[a], map[b]),
             FMul(a, b) => FMul(map[a], map[b]),
@@ -117,7 +140,7 @@ impl Expr {
     fn fold(self, nodes: &[Expr]) -> Self {
         use Expr::*;
         let (x, y) = match self {
-            IAdd(a, b) | ISub(a, b) | IMul(a, b) => (nodes[a], nodes[b]),
+            Bitwise(_, a, b) | IAdd(a, b) | ISub(a, b) | IMul(a, b) => (nodes[a], nodes[b]),
             // Preserve f32 operations, including rounding points and NaNs.
             _ => return self,
         };
@@ -130,6 +153,15 @@ impl Expr {
                 IAdd(..) => a.wrapping_add(b),
                 ISub(..) => a.wrapping_sub(b),
                 IMul(..) => a.wrapping_mul(b),
+                Bitwise(kind, ..) => match kind {
+                    isa::Bitwise::Shl if b < 32 => a << b,
+                    isa::Bitwise::Shr if b < 32 => a >> b,
+                    isa::Bitwise::AShr if b < 32 => ((a as i32) >> b) as u32,
+                    isa::Bitwise::And => a & b,
+                    isa::Bitwise::Or => a | b,
+                    isa::Bitwise::Xor => a ^ b,
+                    _ => return self,
+                },
                 _ => unreachable!(),
             },
         )
@@ -335,11 +367,24 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
             if reference >= i {
                 return Err(Error::InvalidReference { node: i, reference });
             }
-            if source[reference].ty() != expr.ty() {
+            let operand = match expr {
+                Expr::IntegerToFloat { .. } => Type::U32,
+                _ => expr.ty(),
+            };
+            if source[reference].ty() != operand {
                 return Err(Error::TypeMismatch { node: i });
             }
         }
-        let simplified = expr.remap(&map).fold(&nodes);
+        let remapped = expr.remap(&map);
+        // Validate the folded count before eliminating dead nodes. The
+        // physical shift reads only the low byte of the register.
+        if let Expr::Bitwise(isa::Bitwise::Shl | isa::Bitwise::Shr | isa::Bitwise::AShr, _, count) =
+            remapped
+            && !matches!(nodes[count], Expr::Literal(Type::U32, 0..=31))
+        {
+            return Err(Error::InvalidShift { node: i });
+        }
+        let simplified = remapped.fold(&nodes);
         let canonical = *seen.entry(simplified).or_insert_with(|| {
             nodes.push(simplified);
             nodes.len() - 1
@@ -398,6 +443,15 @@ fn emit(nodes: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, Er
             Expr::IAdd(a, b) => Alu::Add(r(a), r(b)),
             Expr::ISub(a, b) => Alu::Sub(r(a), r(b)),
             Expr::IMul(a, b) => Alu::Mul(r(a), r(b)),
+            Expr::Bitwise(op, a, b) => Alu::Bitwise {
+                left: r(a),
+                right: r(b),
+                op,
+            },
+            Expr::IntegerToFloat { input, signed } => Alu::IntegerToFloat {
+                src: r(input),
+                signed,
+            },
             Expr::FAdd(a, b) => Alu::FAdd(r(a), r(b)),
             Expr::FSub(a, b) => Alu::FSub(r(a), r(b)),
             Expr::FMul(a, b) => Alu::FMul(r(a), r(b)),

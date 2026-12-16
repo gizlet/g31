@@ -145,10 +145,36 @@ impl Memory<'_> {
                     assert!(fma & 7 < 2 && (fma >> 3) & 7 < 2);
                     r[dst] = read(fma).wrapping_mul(read(fma >> 3));
                 }
-                op if op & !63 == 0xbc600 => {
+                0x3d964 if fma & 0x7ff838 == 0x335018 => {
+                    assert_eq!(msg, 0);
+                    assert_eq!((fma >> 9) & 3, 0);
+                    let count = read(fma >> 6) & 255;
+                    assert!(count < 32);
+                    r[dst] = ((read(fma) as i32) >> count) as u32;
+                }
+                0x3d964 if matches!(fma & !0x1ff, 0x307000 | 0x317000 | 0x319000 | 0x325000) => {
+                    assert_eq!(msg, 0);
+                    let count = read(fma >> 6) & 255;
+                    assert!(count < 32);
+                    let x = read(fma);
+                    let y = read(fma >> 3);
+                    r[dst] = match fma & !0x1ff {
+                        0x307000 => (x >> count) | y,
+                        0x317000 => (x << count) | y,
+                        0x319000 => (x << count) & y,
+                        0x325000 => (x << count) ^ y,
+                        _ => unreachable!(),
+                    };
+                }
+                op if matches!(op & !63, 0xbc600 | 0xbd600) => {
                     assert_eq!((msg, fma), (0, 0x701963));
                     assert!(op & 7 < 2 && (op >> 3) & 7 < 2);
-                    r[dst] = read(op).wrapping_add(read(op >> 3));
+                    let (x, y) = (read(op), read(op >> 3));
+                    r[dst] = if op & !63 == 0xbc600 {
+                        x.wrapping_add(y)
+                    } else {
+                        x.wrapping_sub(y)
+                    };
                 }
                 0x3d964 if fma & !7 == 0x701968 => r[dst] = read(fma),
                 0x3d964 if fma & !63 == 0x2c0000 => {

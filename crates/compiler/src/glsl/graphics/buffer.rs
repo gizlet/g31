@@ -1,7 +1,7 @@
-//! Source-level buffer sampler types. A program has one lookup and
-//! floating color exports, so a live integer lane can be converted once
-//! after LD_CVT. Keep its source type until GLSL permits that conversion.
-use super::{Class, Decl, Interpolation, Language, Reader, Result, Value, error};
+//! Preserve integer texels until an explicit constructor or a permitted
+//! implicit conversion. Signedness is a property of the expression, so a
+//! cast need not use the original sampler's interpretation.
+use super::{Class, Decl, Expr, Interpolation, Language, Reader, Result, Type, Value, error};
 
 pub(super) fn sampler_type(name: &str) -> Option<Class> {
     match name {
@@ -12,7 +12,7 @@ pub(super) fn sampler_type(name: &str) -> Option<Class> {
     }
 }
 
-fn integer_type(name: &str) -> Option<(Class, usize)> {
+pub(super) fn integer_type(name: &str) -> Option<(Class, usize)> {
     let (class, width) = match name {
         "int" => (Class::Sint, 1),
         "uint" => (Class::Uint, 1),
@@ -30,19 +30,99 @@ fn integer_type(name: &str) -> Option<(Class, usize)> {
 impl Reader<'_> {
     /// Desktop GLSL 1.40/3.30 §§4.1.10, 5.8 permit implicit conversion
     /// to float on assignment. ESSL needs a float or vector constructor.
-    pub(super) fn float_operand(&self, mut value: Value, line: usize) -> Result<Value> {
+    pub(super) fn float_operand(&mut self, value: Value, line: usize) -> Result<Value> {
         if value.class != Class::Float && matches!(self.language, Language::Es(_)) {
             return Err(error(
                 line,
                 "integer texels require explicit float conversion in ES",
             ));
         }
-        value.class = Class::Float;
+        self.cast_float(value, line)
+    }
+    pub(super) fn integer_texels(&self) -> bool {
+        matches!(self.buffer_sampler, Some(Class::Sint | Class::Uint))
+    }
+
+    pub(super) fn cast_float(&mut self, mut value: Value, line: usize) -> Result<Value> {
+        if value.class != Class::Float {
+            for input in &mut value.idx[..value.len] {
+                *input = self.p.push(
+                    Expr::IntegerToFloat {
+                        input: *input,
+                        signed: value.class == Class::Sint,
+                    },
+                    line,
+                )?;
+            }
+            value.class = Class::Float;
+        }
         Ok(value)
     }
 
+    pub(super) fn integer_literal(&mut self, text: &str, line: usize) -> Result<Value> {
+        let (class, number) = match text.strip_suffix('u') {
+            Some(digits) => (Class::Uint, digits),
+            None => (Class::Sint, text),
+        };
+        let bits = number
+            .parse::<u32>()
+            .map_err(|_| error(line, "integer out of range"))?;
+        if number.len() > 1 && number.starts_with('0')
+            || class == Class::Sint && bits > i32::MAX as u32
+        {
+            return Err(error(line, "expected a representable decimal integer"));
+        }
+        let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, bits), line)?);
+        v.class = class;
+        Ok(v)
+    }
+
+    pub(super) fn integer_binary(
+        &mut self,
+        op: &str,
+        mut a: Value,
+        b: Value,
+        line: usize,
+    ) -> Result<Value> {
+        use g31_bifrost::isa::Bitwise;
+        let shift = matches!(op, "<<" | ">>");
+        if !shift && a.class != b.class {
+            return Err(error(line, "signed and unsigned operands cannot be mixed"));
+        }
+        if a.len != b.len && b.len != 1 && (a.len != 1 || shift) {
+            return Err(error(line, "invalid integer vector dimensions"));
+        }
+        let left = a;
+        a.len = a.len.max(b.len);
+        for i in 0..a.len {
+            let (x, y) = (left.component(i), b.component(i));
+            let n = match op {
+                "+" => Expr::IAdd(x, y),
+                "-" => Expr::ISub(x, y),
+                "*" => Expr::IMul(x, y),
+                "&" => Expr::Bitwise(Bitwise::And, x, y),
+                "|" => Expr::Bitwise(Bitwise::Or, x, y),
+                "^" => Expr::Bitwise(Bitwise::Xor, x, y),
+                "<<" | ">>" => {
+                    if !matches!(self.p.nodes[y], Expr::Literal(Type::U32, 0..=31)) {
+                        return Err(error(line, "expected a constant shift in 0..32"));
+                    }
+                    let kind = match (op, left.class) {
+                        ("<<", _) => Bitwise::Shl,
+                        (_, Class::Sint) => Bitwise::AShr,
+                        _ => Bitwise::Shr,
+                    };
+                    Expr::Bitwise(kind, x, y)
+                }
+                _ => return Err(error(line, "invalid integer operation")),
+            };
+            a.idx[i] = self.p.push(n.fold(&self.p.nodes), line)?;
+        }
+        Ok(a)
+    }
+
     pub(super) fn texel_local(&mut self) -> Result<bool> {
-        let Some(sampler @ (Class::Sint | Class::Uint)) = self.buffer_sampler else {
+        if !self.integer_texels() {
             return Ok(false);
         };
         let head = self.p.current();
@@ -62,16 +142,12 @@ impl Reader<'_> {
         {
             return Ok(false);
         }
-        if class != sampler {
-            return Err(error(head.line, "integer texel type mismatch"));
-        }
+
         self.p.at = i + 1;
-        let name = self.p.name()?;
+        let name = self.language.identifier(&mut self.p)?;
         if self.names.len() + self.sizes.names.len() >= 256
             || self.lookup(name).is_some()
-            || self.language.buffer_keyword(name)
-            || integer_type(name).is_some()
-            || matches!(name, "sampler2D" | "texelFetch" | "texture" | "textureSize")
+            || matches!(name, "texelFetch" | "texture" | "textureSize")
         {
             return Err(error(head.line, "invalid integer texel local"));
         }

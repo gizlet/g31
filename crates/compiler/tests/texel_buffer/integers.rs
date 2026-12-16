@@ -180,7 +180,7 @@ fn type_rules_default_precision_and_integer_locals() {
             assert!(!parse(v, &ok.replace(ty, wrong)));
             for body in [
                 "c=texture(t,vec2(0.0));",
-                "c=vec4(-texelFetch(t,1));",
+                "c=vec4(texelFetch(t,1)&1.0);",
                 "c=vec4(texelFetch(t,1,0));",
                 "c=vec4(texelFetch(t,1.0));",
             ] {
@@ -249,6 +249,156 @@ fn sampler_class_is_checked_before_a_push_and_is_preserved_without_a_load() {
                     f == format
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn rgba_bytes_come_from_exact_uint_texels_before_conversion() {
+    const EXPR: &str =
+        "uint u=texelFetch(t,pick).r;c=vec4(uvec4(u,u>>8u,u>>16u,u>>24u)&uvec4(255u))*scale;";
+    let image = view(Format::R32Uint, 16);
+    let mut data = [0xd3; 80];
+    let mut seed = 0x3f80_0001u32;
+    for version in VERSIONS {
+        let src = source(version, Class::Uint, EXPR)
+            .replace("out vec4 c;", "uniform float scale;out vec4 c;");
+        for candidate in [
+            src.clone(),
+            src.replace("&uvec4(255u)", "&255u").replace(">>8u", ">>8"),
+            src.replace("uint u=", "uint v=")
+                .replace(";c=", ";uint u=(v^3735928559u)^3735928559u;c="),
+        ] {
+            let program = shader(version, &candidate);
+            assert_eq!(program.uniform_words(), 2);
+            for (i, word) in [
+                0,
+                1,
+                0x7fff_ffff,
+                0x8000_0000,
+                0x7f80_0001,
+                0x0100_0001,
+                0xffff_ffff,
+                0x89ab_cdef,
+            ]
+            .into_iter()
+            .chain((0..64).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed
+            }))
+            .enumerate()
+            {
+                let index = 1 + i % 2;
+                let start = 64 + 4 * index;
+                data[start..start + 4].copy_from_slice(&word.to_le_bytes());
+                let packet = draw(&program, &image, &[1. / 255., f32::from_bits(index as u32)]);
+                let (out, read) = run(&packet, program.code(), image.descriptor(), &data);
+                assert_eq!(read, start);
+                assert_eq!(
+                    out,
+                    word.to_le_bytes()
+                        .map(|b| (f32::from(b) * (1. / 255.)).to_bits())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_cancellation_keeps_the_low_bits_of_large_components() {
+    let image = view(Format::R32Sint, 4);
+    let mut data = [0u8; 68];
+    for version in VERSIONS {
+        for body in [
+            "int s=texelFetch(t,pick).r;c=vec4(float((s+1073741824)*3-7))*scale;",
+            "int s=texelFetch(t,pick).r;c=vec4(float((s+1073741824)*3+(-7)))*scale;",
+            "int s=texelFetch(t,pick).r;int k=s+1073741824;int n=3*k;c=vec4(n-7)*scale;",
+        ] {
+            let program = shader(
+                version,
+                &source(version, Class::Sint, body)
+                    .replace("out vec4 c;", "uniform float scale;out vec4 c;"),
+            );
+            for n in 3..=87i32 {
+                let x = n - 1_073_741_824;
+                data[64..].copy_from_slice(&x.to_le_bytes());
+                let packet = draw(&program, &image, &[1. / 255., 0.]);
+                let (out, at) = run(&packet, program.code(), image.descriptor(), &data);
+                assert_eq!(at, 64);
+                assert_eq!(out, [((n * 3 - 7) as f32 * (1. / 255.)).to_bits(); 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn bitwise_precedence_shift_limits_and_signedness() {
+    for version in VERSIONS {
+        let image = view(Format::R32Uint, 4);
+        let mut data = [0; 68];
+        let u = 0xa100_0123u32;
+        data[64..].copy_from_slice(&u.to_le_bytes());
+        let valid = source(
+            version,
+            Class::Uint,
+            "uint u=texelFetch(t,0).r;c=vec4(uvec4(u>>31u,u<<31>>31,u>>3+5&255u^4u|8u,u>>24u));",
+        );
+        let p = shader(version, &valid);
+        let g = draw(&p, &image, &[]);
+        let (out, _) = run(&g, p.code(), image.descriptor(), &data);
+        let expected = [u >> 31, u & 1, (((u >> 8) & 255) ^ 4) | 8, u >> 24];
+        assert_eq!(out, expected.map(|x| (x as f32).to_bits()));
+        for rhs in [
+            "u>>32",
+            "u<<33u",
+            "u>>u",
+            "u&255",
+            "u+1",
+            "u*1.0&1u",
+            "u|vec2(1.0)",
+            "u>>uvec2(1u)",
+            "u^true",
+            "u>>-1",
+            "u&&u",
+        ] {
+            let bad = source(
+                version,
+                Class::Uint,
+                &format!("uint u=texelFetch(t,0).r;c=vec4({rhs});"),
+            );
+            assert!(!parse(version, &bad), "{version} {rhs}");
+        }
+    }
+}
+
+#[test]
+fn right_shifts_use_the_left_expression_type_including_reinterpreted_words() {
+    let image = view(Format::R32Sint, 4);
+    let mut data = [0; 68];
+    for v in VERSIONS {
+        let p = shader(
+            v,
+            &source(
+                v,
+                Class::Sint,
+                "int x=texelFetch(t,0).r;c=vec4(x>>31u,uint(x)>>31,-(x>>16),x>>8);",
+            ),
+        );
+        let g = draw(&p, &image, &[]);
+        for bits in [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0xf100_807f] {
+            data[64..].copy_from_slice(&bits.to_le_bytes());
+            let (out, at) = run(&g, p.code(), image.descriptor(), &data);
+            let x = bits as i32;
+            assert_eq!(at, 64);
+            assert_eq!(
+                out.map(f32::from_bits),
+                [
+                    (x >> 31) as f32,
+                    (bits >> 31) as f32,
+                    -(x >> 16) as f32,
+                    (x >> 8) as f32
+                ]
+            );
         }
     }
 }

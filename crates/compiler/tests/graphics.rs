@@ -15,6 +15,8 @@ mod feedback;
 mod generated;
 #[path = "graphics/instance.rs"]
 mod instance;
+#[path = "graphics/keywords.rs"]
+mod keywords;
 #[path = "graphics/mrt.rs"]
 mod mrt;
 #[path = "graphics/points.rs"]

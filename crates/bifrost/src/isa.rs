@@ -13,8 +13,33 @@ pub(crate) mod record;
 pub const MAX_INPUT_WORDS: u8 = 62;
 pub const PREFETCH_PADDING: usize = 112;
 
+/// Two-register 32-bit integer operations. Shift counts occupy byte zero
+/// of the right register. Callers supply values in 0..32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bitwise {
+    Shl,
+    /// Logical right shift. No arithmetic sign extension.
+    Shr,
+    /// Arithmetic right shift, replicating the sign of the left word.
+    AShr,
+    And,
+    Or,
+    Xor,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alu {
+    Bitwise {
+        left: u8,
+        right: u8,
+        op: Bitwise,
+    },
+    /// Convert an integer texel lane numerically after the bounds mask.
+    IntegerToFloat {
+        src: u8,
+        signed: bool,
+    },
+
     Uniform(u8),
     GlobalInvocationX,
     Add(u8, u8),
@@ -135,6 +160,33 @@ fn encode_alu(
                 return Err(Error::InvalidRegister);
             }
             (global_x_ports(dst), 0x701968, ADD_NOP)
+        }
+        Bitwise { left, right, op } => {
+            use crate::isa::Bitwise::{AShr, And, Or, Shl, Shr, Xor};
+            let (regs, s) = ports(dst, &[left, right], false)?;
+            // Mesa v7 ISA.xml: (src0 << or >> src2.b0) OP src1.
+            // Use FMA selector 3 (zero) for the unused operand. OR
+            // encodes a non-inverted src1 at bit 14, AND encodes
+            // a non-inverted result at bit 15.
+            let fma = match op {
+                // Bifrost v7 has a dedicated ARSHIFT.i32. The middle
+                // source is fixed to selector 3 and src2 selects byte 0.
+                AShr => 0x335018 | (s & 7) | ((s >> 3) << 6),
+                Shl | Shr => {
+                    let base = if op == Shl { 0x317000 } else { 0x307000 };
+                    base | (s & 7) | (3 << 3) | (s >> 3) << 6
+                }
+                And => 0x319000 | s | (3 << 6),
+                Or => 0x317000 | s | (3 << 6),
+                Xor => 0x325000 | s | (3 << 6),
+            };
+            (regs, fma, ADD_NOP)
+        }
+        IntegerToFloat { src, signed } => {
+            let (regs, port) = ports(dst, &[src], true)?;
+            // v7 ADD.S32_TO_F32 and ADD.U32_TO_F32 read a register.
+            let op = if signed { 0x3cbc0 } else { 0x3cbc8 };
+            (regs, FMA_NOP, op | port)
         }
         Reciprocal(x) => {
             let (regs, src) = ports(dst, &[x], true)?;
@@ -400,12 +452,6 @@ pub enum GraphicsOp {
     /// address in r4..6 feed the next LD_CVT directly.
     TexelAddress,
     TexelLoad,
-    /// Convert an integer texel lane numerically after the bounds mask.
-    IntegerToFloat {
-        dst: u8,
-        src: u8,
-        signed: bool,
-    },
     /// Mask out a texel redirected by TexelIndex. Preserve in-range bits.
     TexelMask {
         lane: u8,
@@ -493,7 +539,6 @@ impl GraphicsOp {
             Some(
                 Push { .. }
                     | SignedPush { .. }
-                    | IntegerToFloat { .. }
                     | SelectWord { .. }
                     | Move { .. }
                     | Arithmetic { .. }
@@ -644,12 +689,6 @@ impl GraphicsOp {
                 let candidate = 4 + u32::from(word & 1);
                 let fma = 0x2e3000 | (s & 7) | 3 << 3 | candidate << 6 | fallback << 9;
                 clause(regs | u128::from(0x80 + word / 2), fma, ADD_NOP, header)
-            }
-            IntegerToFloat { dst, src, signed } => {
-                let (regs, port) = ports(dst, &[src], true)?;
-                // v7 ADD.S32_TO_F32 and ADD.U32_TO_F32 read a register.
-                let op = if signed { 0x3cbc0 } else { 0x3cbc8 };
-                clause(regs, FMA_NOP, op | port, header)
             }
             SignedPush { dst, word } => {
                 if word >= 64 {

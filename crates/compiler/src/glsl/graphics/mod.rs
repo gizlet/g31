@@ -5,6 +5,7 @@ pub mod blocks;
 mod buffer;
 mod emit;
 mod integer;
+mod keywords;
 mod size;
 use g31_bifrost::texel::Class;
 mod spirv;
@@ -42,17 +43,6 @@ pub enum Language {
 }
 
 impl Language {
-    // GLSL 1.30 reserves only samplerBuffer. ES 3.00 and 3.10 reserve
-    // all three names even before the ES 3.20 sampler types are available.
-    fn buffer_keyword(self, name: &str) -> bool {
-        match self {
-            Self::Desktop(130) => name == "samplerBuffer",
-            Self::Desktop(140..) | Self::Es(300..) => {
-                matches!(name, "samplerBuffer" | "isamplerBuffer" | "usamplerBuffer")
-            }
-            _ => false,
-        }
-    }
     fn modern(self) -> bool {
         matches!(self, Self::Es(300..) | Self::Desktop(130..))
     }
@@ -513,7 +503,7 @@ impl<'a> Reader<'a> {
         } else {
             width(ty.text).ok_or(error(line, "expected float, vector or mat4"))?
         };
-        let name = self.p.name()?;
+        let name = self.language.identifier(&mut self.p)?;
         if self.names.len() + self.sizes.names.len() >= 256
             || self.sizes.names.contains(&name)
             || self.names.iter().any(|(s, _)| *s == name)
@@ -531,8 +521,7 @@ impl<'a> Reader<'a> {
             || self.outputs.entries.iter().any(|d| d.name == Some(name))
             || self.sampler == Some(name)
             || self.integer.declares(name)
-            || self.language.buffer_keyword(name)
-            || matches!(name, "sampler2D" | "texelFetch")
+            || name == "texelFetch"
             || (self.profile == Profile::Compatibility && name == "ftransform")
             || (self.profile == Profile::Sampled && matches!(name, "texture" | "texture2D"))
         {
@@ -551,7 +540,7 @@ impl<'a> Reader<'a> {
             return Err(error(line, "expected one samplerBuffer fetch"));
         }
         self.p.expect("(")?;
-        if Some(self.p.name()?) != self.sampler {
+        if Some(self.language.identifier(&mut self.p)?) != self.sampler {
             return Err(error(line, "unknown buffer sampler"));
         }
         self.p.expect(",")?;
@@ -590,13 +579,13 @@ impl<'a> Reader<'a> {
             ));
         }
         self.p.expect("(")?;
-        if Some(self.p.name()?) != self.sampler {
+        if Some(self.language.identifier(&mut self.p)?) != self.sampler {
             return Err(error(line, "unknown sampler"));
         }
         self.p.expect(",")?;
         if self.language != Language::Desktop(110) && self.p.eat("gl_PointCoord") {
             self.sample_point = true;
-        } else if Some(self.p.name()?) != self.input.map(|d| d.name) {
+        } else if Some(self.language.identifier(&mut self.p)?) != self.input.map(|d| d.name) {
             return Err(error(line, "unknown texture coordinates"));
         }
         self.p.expect(")")?;
@@ -607,8 +596,13 @@ impl<'a> Reader<'a> {
         self.sampled = true;
         let mut value = Value::floats(4, 1);
         value.class = self.buffer_sampler.unwrap_or(Class::Float);
+        let ty = if value.class == Class::Float {
+            Type::F32
+        } else {
+            Type::U32
+        };
         for (i, node) in value.idx[..4].iter_mut().enumerate() {
-            *node = self.p.push(Expr::Input(Type::F32, i as u8), line)?;
+            *node = self.p.push(Expr::Input(ty, i as u8), line)?;
         }
         Ok(value)
     }
@@ -663,8 +657,12 @@ impl<'a> Reader<'a> {
         loop {
             let op = self.p.current();
             let precedence = match op.text {
-                "+" | "-" => 1,
-                "*" => 2,
+                "|" => 1,
+                "^" => 2,
+                "&" => 3,
+                "<<" | ">>" => 4,
+                "+" | "-" => 5,
+                "*" => 6,
                 _ => break,
             };
             if precedence < minimum {
@@ -673,10 +671,11 @@ impl<'a> Reader<'a> {
             self.p.take()?;
             let mut rhs = self.expr(precedence + 1, depth + 1)?;
             if lhs.class != Class::Float && rhs.class != Class::Float {
-                return Err(error(
-                    op.line,
-                    "integer vector arithmetic requires integer lowering",
-                ));
+                lhs = self.integer_binary(op.text, lhs, rhs, op.line)?;
+                continue;
+            }
+            if precedence < 5 {
+                return Err(error(op.line, "bitwise operators require integer input"));
             }
             lhs = self.float_operand(lhs, op.line)?;
             rhs = self.float_operand(rhs, op.line)?;
@@ -799,9 +798,19 @@ impl<'a> Reader<'a> {
                 v
             }
             "-" => {
-                let v = self.expr(3, depth + 1)?;
+                if self.integer_texels() && self.p.eat("2147483648") {
+                    let mut literal = Value::single(
+                        self.p
+                            .push(Expr::Literal(Type::U32, i32::MIN as u32), t.line)?,
+                    );
+                    literal.class = Class::Sint;
+                    return Ok(literal);
+                }
+                let v = self.expr(7, depth + 1)?;
                 if v.class != Class::Float {
-                    return Err(error(t.line, "integer negation unsupported"));
+                    let mut zero = Value::single(self.p.push(Expr::Literal(Type::U32, 0), t.line)?);
+                    zero.class = v.class;
+                    return self.integer_binary("-", zero, v, t.line);
                 }
                 let mut result = v;
                 let minus_one = self
@@ -817,7 +826,16 @@ impl<'a> Reader<'a> {
                 }
                 result
             }
-            ty if width(ty).is_some() => self.constructor(width(ty).unwrap(), depth, t.line)?,
+            ty if width(ty).is_some() => {
+                self.constructor(width(ty).unwrap(), depth, t.line, Class::Float)?
+            }
+            ty if self.integer_texels() && buffer::integer_type(ty).is_some() => {
+                let (class, n) = buffer::integer_type(ty).unwrap();
+                self.constructor(n, depth, t.line, class)?
+            }
+            s if self.integer_texels() && s.as_bytes()[0].is_ascii_digit() && !s.contains('.') => {
+                self.integer_literal(s, t.line)?
+            }
             "fma" if self.language == Language::Es(320) => {
                 self.p.expect("(")?;
                 let x = self.expr(0, depth + 1)?;
@@ -895,14 +913,15 @@ impl<'a> Reader<'a> {
         Ok(result)
     }
 
-    fn constructor(&mut self, n: usize, depth: usize, line: usize) -> Result<Value> {
+    fn constructor(&mut self, n: usize, depth: usize, line: usize, class: Class) -> Result<Value> {
         self.p.expect("(")?;
-        if n == 1
+        if class == Class::Float
+            && n == 1
             && let Some(size) = self.size_cast(line)?
         {
             return Ok(size);
         }
-        if n == 1 && self.p.eat("gl_InstanceID") {
+        if class == Class::Float && n == 1 && self.p.eat("gl_InstanceID") {
             if self.stage != Stage::Vertex
                 || !matches!(
                     self.language,
@@ -922,7 +941,7 @@ impl<'a> Reader<'a> {
         // Without a geometry stage one submitted primitive has a single
         // ID. Accept only the explicit conversion to this IR's float type,
         // leaving unsupported integer expressions to normal diagnostics.
-        if n == 1 && self.p.eat("gl_PrimitiveID") {
+        if class == Class::Float && n == 1 && self.p.eat("gl_PrimitiveID") {
             if self.stage != Stage::Fragment
                 || !matches!(self.language, Language::Desktop(330) | Language::Es(320))
             {
@@ -937,11 +956,20 @@ impl<'a> Reader<'a> {
             ));
         }
         let mut v = Value::floats(0, 1);
+        v.class = class;
         loop {
             if v.len == n {
                 return Err(error(line, "extra constructor argument"));
             }
             let arg = self.expr(0, depth + 1)?;
+            let arg = if class == Class::Float {
+                self.cast_float(arg, line)?
+            } else if arg.class == Class::Float {
+                return Err(error(line, "float to integer constructor unsupported"));
+            } else {
+                // Integer constructors retain the low 32 bits of each component.
+                arg
+            };
             if arg.columns != 1 {
                 return Err(error(line, "matrix conversion unsupported"));
             }
@@ -1099,7 +1127,9 @@ impl<'a> Reader<'a> {
                 let input = [self.uv, self.color][index];
                 self.p.take()?;
                 self.p.expect("=")?;
-                if forwarded[index] || Some(self.p.name()?) != input.map(|d| d.name) {
+                if forwarded[index]
+                    || Some(self.language.identifier(&mut self.p)?) != input.map(|d| d.name)
+                {
                     return Err(error(t.line, "expected matching varying passthrough"));
                 }
                 forwarded[index] = true;
@@ -1112,7 +1142,8 @@ impl<'a> Reader<'a> {
                 if d.width == 0 || value.len != d.width || value.columns > 1 && d.width != 16 {
                     return Err(error(t.line, "local variable type mismatch"));
                 }
-                self.define(d, self.float_operand(value, t.line)?)?;
+                let value = self.float_operand(value, t.line)?;
+                self.define(d, value)?;
             } else if self.stage == Stage::Fragment {
                 let target = self.p.take()?;
                 let builtin = match target.text {

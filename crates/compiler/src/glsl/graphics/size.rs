@@ -38,11 +38,10 @@ impl Reader<'_> {
             self.p.take()?;
         }
         self.p.expect("int")?;
-        let name = self.p.name()?;
+        let name = self.language.identifier(&mut self.p)?;
         if self.names.len() + self.sizes.names.len() >= 256
             || self.lookup(name).is_some()
-            || self.language.buffer_keyword(name)
-            || matches!(name, "textureSize" | "texelFetch" | "texture" | "sampler2D")
+            || matches!(name, "textureSize" | "texelFetch" | "texture")
         {
             return Err(error(root.line, "invalid buffer size local"));
         }

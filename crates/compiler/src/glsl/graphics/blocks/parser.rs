@@ -3,21 +3,6 @@ use super::{
     Qualifiers, Result, STAGE_BLOCKS, Scalar, Shape, error,
 };
 
-fn name<'a>(p: &mut Parser<'a>, language: Language) -> Result<&'a str> {
-    let line = p.current().line;
-    let name = p.name()?;
-    if Shape::parse(name).is_some()
-        || language.buffer_keyword(name)
-        || matches!(
-            name,
-            "sampler2D" | "samplerCube" | "sampler3D" | "atomic_uint" | "double"
-        )
-    {
-        return Err(error(line, "invalid identifier"));
-    }
-    Ok(name)
-}
-
 fn precision(p: &mut Parser<'_>) -> Option<Precision> {
     if p.eat("highp") {
         Some(Precision::High)
@@ -148,7 +133,7 @@ impl Declarations {
             }
             let dimensions = self.dimensions(p)?;
             loop {
-                let field = name(p, self.language)?;
+                let field = self.language.identifier(p)?;
                 if fields.iter().any(|(s, _)| s == field) {
                     return Err(error(line, "duplicate uniform member"));
                 }
@@ -202,7 +187,7 @@ impl Declarations {
         }
         if structure {
             p.take()?;
-            let ty = name(p, self.language)?;
+            let ty = self.language.identifier(p)?;
             self.global(ty, line)?;
             let fields = self.fields(p, false)?;
             p.expect(";")?;
@@ -231,7 +216,7 @@ impl Declarations {
             };
             return Ok(true);
         }
-        let ty = name(p, self.language)?;
+        let ty = self.language.identifier(p)?;
         self.global(ty, line)?;
         let fields = self.fields(p, true)?;
         let record = Node::record(ty, &fields, usize::from(row_major.unwrap_or(false)), line)?;
@@ -247,7 +232,7 @@ impl Declarations {
             if self.language == Language::Desktop(140) {
                 return Err(error(line, "block instances require GLSL 1.50"));
             }
-            let instance = name(p, self.language)?;
+            let instance = self.language.identifier(p)?;
             self.global(instance, line)?;
             let dims = self.dimensions(p)?;
             p.expect(";")?;

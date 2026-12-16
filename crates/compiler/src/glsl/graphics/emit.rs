@@ -675,6 +675,33 @@ impl Emitter<'_> {
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
                 Expr::Literal(_, bits) => self.literal(dst, bits, line)?,
+                Expr::IAdd(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Add(r(x), r(y)),
+                },
+                Expr::ISub(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Sub(r(x), r(y)),
+                },
+                Expr::IMul(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Mul(r(x), r(y)),
+                },
+                Expr::Bitwise(op, x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Bitwise {
+                        op,
+                        left: r(x),
+                        right: r(y),
+                    },
+                },
+                Expr::IntegerToFloat { input, signed } => Op::Arithmetic {
+                    dst,
+                    op: Alu::IntegerToFloat {
+                        src: r(input),
+                        signed,
+                    },
+                },
                 Expr::FAdd(x, y) => Op::Arithmetic {
                     dst,
                     op: Alu::FAdd(r(x), r(y)),
@@ -729,9 +756,22 @@ impl Emitter<'_> {
         }
         let inputs = dependencies(self.shader, &mut live);
         let direct = self.shader.sampler.is_some()
-            && value.idx[..4].iter().enumerate().all(|(i, &node)| {
-                self.shader.nodes[node] == Expr::Input(crate::Type::F32, i as u8)
-            });
+            && value.idx[..4]
+                .iter()
+                .enumerate()
+                .all(|(i, &node)| match self.shader.nodes[node] {
+                    Expr::Input(crate::Type::F32, lane) => lane == i as u8,
+                    Expr::IntegerToFloat { input, signed } => {
+                        self.shader.nodes[input] == Expr::Input(crate::Type::U32, i as u8)
+                            && self.shader.buffer_sampler
+                                == Some(if signed {
+                                    super::Class::Sint
+                                } else {
+                                    super::Class::Uint
+                                })
+                    }
+                    _ => false,
+                });
         self.fragment_inputs(inputs, direct)?;
         if direct {
             Ok(())
@@ -801,25 +841,27 @@ impl Emitter<'_> {
             for lane in 0..4 {
                 self.emit(Op::TexelMask { lane, limit })?;
             }
-            // Direct exports stay in the BLEND staging vector. Other
-            // expressions read converted lanes from the input registers.
-            let class = self
-                .shader
-                .buffer_sampler
-                .ok_or(error(1, "missing buffer sampler type"))?;
+            // Direct integer exports end in a cast of the same lane.
+            // Otherwise retain raw texel bits until the corresponding SSA cast.
             for lane in 0..4 {
                 if inputs & (1 << lane) == 0 {
                     continue;
                 }
-                let dst = if direct { lane } else { 8 + lane };
-                if class != g31_bifrost::texel::Class::Float {
-                    self.emit(Op::IntegerToFloat {
-                        dst,
+                if !direct {
+                    self.emit(Op::Move {
+                        dst: 8 + lane,
                         src: lane,
-                        signed: class == g31_bifrost::texel::Class::Sint,
                     })?;
-                } else if !direct {
-                    self.emit(Op::Move { dst, src: lane })?;
+                } else if let Some(kind @ (super::Class::Sint | super::Class::Uint)) =
+                    self.shader.buffer_sampler
+                {
+                    self.emit(Op::Arithmetic {
+                        dst: lane,
+                        op: Alu::IntegerToFloat {
+                            src: lane,
+                            signed: kind == super::Class::Sint,
+                        },
+                    })?;
                 }
             }
         } else if inputs & 15 != 0 {

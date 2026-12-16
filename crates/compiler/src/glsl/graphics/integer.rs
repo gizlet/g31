@@ -45,10 +45,8 @@ impl Reader<'_> {
         }
         self.p.eat("highp");
         self.p.expect("int")?;
-        let name = self.p.name()?;
-        if self.language.buffer_keyword(name)
-            || matches!(name, "texelFetch" | "texture" | "sampler2D" | "ftransform")
-        {
+        let name = self.language.identifier(&mut self.p)?;
+        if matches!(name, "texelFetch" | "texture" | "ftransform") {
             return Err(error(line, "reserved integer input name"));
         }
         self.blocks.global(name, line)?;
