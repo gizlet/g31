@@ -103,6 +103,9 @@ The [fragment discard reference](crates/egl/tests/discard.c) checks alpha
 thresholds, depth, stencil and occlusion queries on llvmpipe. See
 [fragment coverage and the staging switch](docs/architecture.md#fragment-discard-and-late-depth-tests)
 for the compiler subset and CPU instruction checks.
+[Sample query tests](docs/architecture.md#sample-queries) cover empty
+intervals, full clears, reused names, multisampling and framebuffer
+changes. Actual G31 sample counts and latency need board validation.
 The image-store and vertex fixtures also check recordings against the packaged core
 without opening a render node. Only the independent software arm reads
 rendered pixels on the host.

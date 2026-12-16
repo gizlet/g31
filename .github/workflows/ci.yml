@@ -154,7 +154,7 @@ jobs:
         run: cargo xtask probe-sdk
       - name: Exercise GLVND with the staged EGL vendor
         run: cargo xtask probe-egl
-      - name: Check GPU-generated GLES draws, GL timers, feedback, fragment discard, blending, programmable stages and compute on llvmpipe
+      - name: Check GPU-generated GLES draws, GL timers, feedback, occlusion queries, fragment discard, blending, programmable stages and compute on llvmpipe
         run: cargo xtask probe-gles-reference
       - name: Check GLX dispatch on two virtual screens
         run: cargo xtask probe-glx

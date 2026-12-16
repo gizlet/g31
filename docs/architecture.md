@@ -538,8 +538,45 @@ point coordinates, clipping and preserved alpha. The software probe runs
 GL 3.3 core and GLES 3.2 at two llvmpipe vector widths. Each profile and
 width runs 39 scenes with 351 visibility queries and 49,920 RGBA8 pixel
 checks. Separate draws distinguish preserved and modified D24S8 values.
-Only the software reference performs these queries. A board still needs
+This fixture runs only on the software reference. A board still needs
 independent coverage, early/late test and render-target checks.
+
+## Sample queries
+
+Desktop GL counts passing samples through `GL_SAMPLES_PASSED`. GL 3.3
+core and ES 3.2 also support `GL_ANY_SAMPLES_PASSED`. ES accepts its
+conservative variant and uses the exact Boolean result. The
+[object table](../crates/core/src/gl/vertex/query/occlusion.rs) belongs to
+one context. Each begin creates a fresh counter generation. Cleared,
+deleted or reused names cannot redirect earlier draws. A full clear
+preserves previous queried draws even when it overwrites all their pixels.
+
+The [Linux report](../crates/linux/src/triangle/occlusion.rs) is allocated
+on demand and reused across pass splits and attachment changes. The
+[hardware layout](../crates/bifrost/src/occlusion.rs) spans every core slot
+up to the highest present core, including holes. Each slot holds a
+little-endian 64-bit sample count. Only application draw descriptors name
+the report. Clear, copy, expansion, attachment restore and helper jobs
+do not increment it. Failed submissions and invalid reads remain errors.
+
+When the vendor and core negotiate `G31_GL_OCCLUSION`, a result request
+can flush the current framebuffer. Polling availability checks dependencies
+without a GPU wait. A [deferred stream](../crates/core/src/gl/vertex/stream.rs)
+pins the recorded packets and attachment leases while the existing
+[completion service](../crates/linux/src/submit/streams.rs) advances
+ready batches. Each step reserves room for up to four jobs for an indirect
+group, six for a single target or 27 for multiple targets. Geometry
+patching in a deferred step stops after 16 chunks. A later step retains
+the exact predecessor fence. The ordinary blocking path drains the same
+in-flight pass before using its destination again.
+
+The [comparison](../crates/egl/tests/occlusion.c) covers a full clear over
+a queried draw, empty draws, sample masks, depth, stencil, discard, query
+reuse and an interval spanning three targets. The host runs llvmpipe at
+two vector widths for GL 3.3 core, GL compatibility and ES 3.2. CPU tests
+also exercise queue saturation, polling, loss and malformed reports.
+Physical counter values, cache visibility, progress under load and timing
+still need independent validation on a board.
 
 ## Multisample framebuffers
 
