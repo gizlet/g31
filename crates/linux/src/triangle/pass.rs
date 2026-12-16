@@ -250,17 +250,34 @@ fn pass_count(ops: &[RenderOp<'_>], seed: bool, depth: bool) -> io::Result<usize
     Ok(n)
 }
 
+fn color_layout(size: [u32; 2]) -> io::Result<(u32, u32)> {
+    let pitch = size[0]
+        .checked_mul(4)
+        .and_then(|n| n.checked_next_multiple_of(64))
+        .ok_or(invalid("invalid color extent"))?;
+    Ok((footprint(size, pitch)?, pitch))
+}
+
 impl Device {
     /// Allocate a renderable, naturally pitched RGBA8 or BGRA8 plane.
     pub fn allocate_color(&self, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
-        if size.iter().any(|n| !(1..=16384).contains(n)) {
-            return Err(invalid("invalid color extent"));
-        }
-        let stride = (size[0] * 4).next_multiple_of(64);
-        Ok((
-            self.allocate(footprint(size, stride)?, MemoryKind::Data)?,
-            stride,
-        ))
+        let (bytes, stride) = color_layout(size)?;
+        Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
+    }
+
+    /// Reserve the physical backing against the GL share group's texture
+    /// budget before allocation. The charge follows the BO through retirement.
+    pub fn allocate_texture_color(
+        &self,
+        size: [u32; 2],
+        budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> io::Result<(Buffer, u32)> {
+        let (bytes, stride) = color_layout(size)?;
+        let charge = crate::TextureCharge::reserve(budget, limit, bytes, self.info().page_size)?;
+        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        buffer.charge_texture(&charge, None)?;
+        Ok((buffer, stride))
     }
 
     /// Copy a currently readable, single-sample texture to a new private
