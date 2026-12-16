@@ -11,6 +11,9 @@ use std::{
     path::{Component, Path},
 };
 
+mod index;
+mod recovery;
+
 const PLAN: &str = include_str!("../../../profiles/p0.toml");
 #[cfg(has_requirements)]
 const REQUIREMENTS: &str = include_str!("../../../profiles/requirements.json");
@@ -335,7 +338,7 @@ struct Record {
     result: Outcome,
     sha256: String,
 }
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Outcome {
     Pass,
@@ -431,6 +434,8 @@ struct Capture {
     checks: Vec<Check>,
     #[serde(default)]
     boundaries: Option<Value>,
+    #[serde(default)]
+    recovery: Option<Value>,
     #[serde(default)]
     frames: Vec<Frame>,
     game: Option<World>,
@@ -567,12 +572,22 @@ impl Capture {
                 && self.result == record.result,
             "record does not match raw data"
         );
+        // Only a matching collector, device, mode and candidate can
+        // establish failure. An interrupted run can already have failed
+        // an assertion before its remaining observations were collected.
+        if self.result == Outcome::Fail
+            || self.checks.iter().any(|c| c.expected != c.observed)
+            || self.case.starts_with("CTS-")
+                && self.cts.as_ref().is_some_and(|cts| {
+                    hash(&cts.suite_sha256)
+                        && cts.suite_sha256 == matrix.plan.workloads["cts"]
+                        && (cts.fail != 0 || cts.crash != 0)
+                })
+        {
+            return Ok(Outcome::Fail);
+        }
         if self.result == Outcome::Incomplete {
             return Ok(Outcome::Incomplete);
-        }
-        // Failure takes precedence over incomplete supplemental evidence.
-        if self.result == Outcome::Fail || self.checks.iter().any(|c| c.expected != c.observed) {
-            return Ok(Outcome::Fail);
         }
         let mut checks = BTreeSet::new();
         ensure!(
@@ -658,9 +673,6 @@ impl Capture {
                 hash(&cts.suite_sha256) && cts.suite_sha256 == matrix.plan.workloads["cts"],
                 "wrong CTS suite"
             );
-            if cts.fail != 0 || cts.crash != 0 {
-                return Ok(Outcome::Fail);
-            }
             ensure!(
                 cts.required > 0
                     && cts.pass == cts.required
@@ -686,10 +698,19 @@ impl Capture {
     }
 }
 
+type CaseId = (String, String);
+
+enum Observation {
+    Pass {
+        probe_sha256: String,
+        capture_sha256: String,
+    },
+    Fail,
+}
+
 #[derive(Default)]
 struct Report {
-    passed: usize,
-    observations: BTreeMap<(String, String), &'static str>,
+    observations: BTreeMap<CaseId, Observation>,
     failures: Vec<String>,
     incomplete: Vec<String>,
 }
@@ -697,17 +718,31 @@ struct Report {
 impl Report {
     fn finish(self, matrix: &Matrix, candidate: Option<&Candidate>) -> (u8, Value) {
         let mut cases: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
-        for key in matrix.tasks.keys() {
-            cases.entry(&key.0).or_default().insert(
-                &key.1,
-                self.observations.get(key).copied().unwrap_or("incomplete"),
-            );
+        let mut passed = 0;
+        let mut pending = Vec::new();
+        let mut verified = Vec::new();
+        for (key, mode) in &matrix.tasks {
+            let state = match self.observations.get(key) {
+                Some(Observation::Pass {
+                    probe_sha256,
+                    capture_sha256,
+                }) => {
+                    passed += 1;
+                    verified.push(json!({"board":key.0,"case":key.1,"mode":mode,
+                        "probe_sha256":probe_sha256,"capture_sha256":capture_sha256}));
+                    "pass"
+                }
+                Some(Observation::Fail) => "fail",
+                None => "incomplete",
+            };
+            if state != "pass" {
+                pending.push(json!({"board":key.0,"case":key.1,"mode":mode,"result":state}));
+            }
+            cases.entry(&key.0).or_default().insert(&key.1, state);
         }
         let (code, status) = if !self.failures.is_empty() {
             (1, "fail")
-        } else if !self.incomplete.is_empty()
-            || self.passed != matrix.tasks.len()
-            || candidate.is_none()
+        } else if !self.incomplete.is_empty() || passed != matrix.tasks.len() || candidate.is_none()
         {
             (2, "incomplete")
         } else {
@@ -719,132 +754,12 @@ impl Report {
                 "command":"verdict","exit":code,"status":status,
                 "manifest_sha256":candidate.map(|c| &c.digest), "plan_sha256":matrix.digest,
                 "requirements_sha256":build::digest(REQUIREMENTS.as_bytes()),
-                "required":matrix.tasks.len(),"passed":self.passed,
+                "required":matrix.tasks.len(),"passed":passed,
+                "pending":pending,"verified":verified,
                 "cases":cases,
                 "failures":self.failures,"incomplete":self.incomplete
             }),
         )
-    }
-
-    fn evidence(&mut self, root: &Path, candidate: &Candidate, matrix: &Matrix) -> Result<()> {
-        ensure!(
-            root.is_dir() && !root.is_symlink(),
-            "missing evidence directory"
-        );
-        let contents = fs::read(regular(root, "index.json")?)?;
-        let index: Index = serde_json::from_slice(&contents)?;
-        ensure!(
-            index.schema == 1
-                && index.manifest_sha256 == candidate.digest
-                && index.plan_sha256 == matrix.digest,
-            "evidence index refers to another plan or candidate"
-        );
-        let mut files = BTreeSet::from(["index.json".to_string()]);
-        fn read(
-            root: &Path,
-            files: &mut BTreeSet<String>,
-            name: String,
-            pin: &str,
-        ) -> Result<Vec<u8>> {
-            ensure!(files.insert(name.clone()), "duplicate evidence file {name}");
-            let data = fs::read(regular(root, &name)?)?;
-            ensure!(
-                hash(pin) && build::digest(&data) == pin,
-                "raw file digest mismatch {name}"
-            );
-            Ok(data)
-        }
-        let mut probes = BTreeMap::new();
-        let mut seen_probes = BTreeSet::new();
-        for reference in index.probes {
-            let board = &reference.board;
-            let mut load = || -> Result<()> {
-                let profile = matrix.boards.get(board).context("undeclared board")?;
-                ensure!(seen_probes.insert(board.clone()), "duplicate probe");
-                let data = read(
-                    root,
-                    &mut files,
-                    format!("raw/{board}/probe.json"),
-                    &reference.sha256,
-                )?;
-                check_probe(&serde_json::from_slice(&data)?, profile, candidate, matrix)
-            };
-            match load() {
-                Ok(()) => {
-                    probes.insert(board.clone(), reference.sha256);
-                }
-                Err(e) => self.incomplete.push(format!("{board} probe: {e:#}")),
-            }
-        }
-        let mut remaining = matrix.tasks.clone();
-        let mut seen_qpa = BTreeSet::new();
-        for record in index.records {
-            let key = (record.board.clone(), record.case.clone());
-            let name = format!("{}/{}", record.board, record.case);
-            let mut load = || -> Result<Outcome> {
-                let mode = remaining
-                    .remove(&key)
-                    .context("duplicate or undeclared case")?;
-                ensure!(mode == record.mode, "wrong execution mode");
-                let probe = probes
-                    .get(&record.board)
-                    .context("no matching device probe")?;
-                let bytes = read(root, &mut files, format!("raw/{name}.json"), &record.sha256)?;
-                let capture: Capture = serde_json::from_slice(&bytes)?;
-                let result = capture.check(&record, probe, candidate, matrix)?;
-                if result == Outcome::Pass
-                    && let Some(cts) = &capture.cts
-                {
-                    let count = crate::cts::audit(&record.case, &cts.logs, |leaf| {
-                        let file = format!("raw/{}/cts/{}/{}", record.board, record.case, leaf);
-                        ensure!(
-                            files.insert(file.clone()),
-                            "duplicate CTS evidence file {file}"
-                        );
-                        regular(root, &file)
-                    })?;
-                    if count.code() == 1 {
-                        return Ok(Outcome::Fail);
-                    }
-                    ensure!(
-                        count.code() == 0
-                            && count.required == cts.required
-                            && count.pass == cts.pass,
-                        "CTS capture disagrees with the complete raw logs"
-                    );
-                    for log in &cts.logs {
-                        ensure!(seen_qpa.insert(log.qpa_sha256.clone()), "reused CTS log");
-                    }
-                }
-                Ok(result)
-            };
-            match load() {
-                Ok(Outcome::Pass) => {
-                    self.observations.insert(key, "pass");
-                    self.passed += 1;
-                }
-                Ok(Outcome::Fail) => {
-                    self.observations.insert(key, "fail");
-                    self.failures.push(name);
-                }
-                Ok(Outcome::Incomplete) => self.incomplete.push(name),
-                Err(e) => self.incomplete.push(format!("{name}: {e:#}")),
-            }
-        }
-        for (board, case) in remaining.keys() {
-            self.incomplete.push(format!("{board}/{case}: missing"));
-        }
-        for path in package::files(root)? {
-            let relative = path
-                .strip_prefix(root)?
-                .to_str()
-                .context("invalid evidence path")?;
-            if !files.contains(relative) {
-                self.incomplete
-                    .push(format!("unclaimed sample: {relative}"));
-            }
-        }
-        Ok(())
     }
 }
 

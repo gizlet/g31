@@ -115,14 +115,63 @@ host benchmarks, QEMU checks and instrumented builds separately. Checksums
 bind bytes to a reviewed run. They cannot independently certify the collector
 or prove that a hardware assertion is truthful.
 
-## Gizlet OS recovery
+### Interrupted and duplicate observations
 
-The [R36S](boards/r36s.toml) and [R36MAX2](boards/r36max2.toml) plans
-require both `OTA-19` and `OTA-ROLLBACK`. Record the staged generation,
-the matching launcher and runtime, the first confirmed display event
-and the generation selected after interrupting activation. Confirm that
-the prior generation can boot and display a frame again. The separate
-[H700 host](boards/h700.toml) uses `HOST-ROLLBACK` instead.
+The report splits the fixed matrix into `pending` and `verified`. Each
+pending item includes its board, case, mode and latest outcome. A verified
+item includes the matching probe and capture digests. The manifest and
+plan digests apply to the entire report. This is a read-only assessment.
+Before resuming a run, recheck the original index and the current device
+and execution conditions. Do not infer eligibility from a past count.
+
+Every repeated board probe invalidates passes for that board. Every
+repeated case or reused CTS log invalidates all passes that depend on it,
+regardless of index order. A matching failed observation still counts as
+a failure when an interruption prevented the remaining checks. A failure
+in another build, plan, workload or mode cannot be substituted.
+
+## Gizlet OS and independent host recovery
+
+Five captures require an additional `recovery` object. Its `case` must match
+the indexed case. Record `staged`, `previous`, `previous_verdict_sha256`
+and the case-specific `observations` defined in
+[recovery.rs](../tools/xtask/src/verdict/recovery.rs). Both generations
+include the generation name, manifest SHA-256, Runtime 1 ID, image SHA-256,
+Weston SHA-256 and Launcher binary SHA-256. The staged manifest, image,
+runtime ID and Weston must agree with the selected candidate and board
+probe. Preserve the previous verified combination and its original verdict.
+Use the same staged and previous identities, including Launcher hashes
+and the previous verdict digest, across every recovery case on a board.
+Conflicting records invalidate the affected passes. A recorded digest
+alone cannot authenticate that earlier verdict.
+
+- `MIXED-GENERATION` records all four pairings of Runtime 1 with a
+  Weston/Launcher pair. Both checks must accept matching generations and
+  report `generation_mismatch` before activating either mixed combination.
+  Preserve both PIDs, the image of origin for initial mappings and delayed
+  loads, and the separate cache namespaces.
+- `OTA-19` on Gizlet OS records a private Launcher request and its actual
+  page-flip completion. The nonzero trial tag is the little-endian first
+  eight bytes of SHA-256 over generation name, one NUL and manifest digest
+  text, clamped to at least one. Display generation, frame, cookie, CRTC
+  and framebuffer must also match. KMS sequence zero is valid after wrap.
+  Link the Launcher frame to the capture by frame ID, readback digest and
+  the KMS event timestamp converted to nanoseconds. Measure submission,
+  completion and confirmation separately from the start of supervision
+  on one monotonic clock. Confirm exactly once after the completed visible
+  frame, with the expected renderer and no draw error, before 45 seconds.
+- `ROLLBACK` covers `probe`, `application` and `display` failures on all hosts.
+  `OTA-ROLLBACK` covers `manifest`, `extension`, `no_flip` and `interrupted`
+  separately on R36S and R36MAX2. The independent H700 `HOST-ROLLBACK`
+  records the selected staged combination in `active_before_interrupt`
+  for its `interrupted` drill. This provides no Gizlet OTA credit.
+  Each drill must leave the failed attempt unconfirmed, restore the entire
+  prior combination, show a Launcher frame, preserve saves and leave the
+  old process intact.
+
+Missing, duplicated, malformed or unrelated evidence remains incomplete.
+A verified mismatch in the observed behavior fails the case. Keep host
+fault injection and simulated event streams separate from device captures.
 
 ## Local prerequisite checks
 
