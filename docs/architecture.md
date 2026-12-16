@@ -82,6 +82,13 @@ the caller keeps the original graph and performs both checks directly.
 The last client drains and joins the worker. The independent timeline and
 fence service remains available even with the waiting slot occupied.
 
+Each distinct descriptor source range in a [chain](../crates/execution/src/chain.rs)
+has a private traversal index. Both modes use one visited flag per source.
+The checker still resolves each encoded target against the selected device,
+generation and byte range before following it. Repeated references to the
+same target must each carry a valid address. Overlapping source ranges
+remain distinct even if their starting addresses coincide.
+
 Run the [CPU comparison](../crates/linux/src/triangle/batch/tests/threaded.rs)
 in isolation with the following command.
 
@@ -313,6 +320,14 @@ Instanced draws during list compilation raise INVALID_OPERATION.
 
 ## Sampling and pixel transfers
 
+For unsigned byte uploads, GLES accepts matching `GL_ALPHA`,
+`GL_LUMINANCE` and `GL_LUMINANCE_ALPHA` base formats. The
+[unpacker](../crates/core/src/gl/texture/upload.rs) respects the source
+row width and alignment. The sample channels are (0,0,0,A), (L,L,L,1)
+and (L,L,L,A), respectively. This includes transparency in grayscale
+font atlases. These formats cannot serve as render targets or receive
+framebuffer subimage copies in the current implementation.
+
 The [texture implementation](../crates/core/src/gl/texture.rs) keeps
 object names in a share group. Each context selects its own active unit,
 textures and sampler bindings. A draw captures the selected mip levels,
@@ -494,6 +509,16 @@ need physical-board validation.
 
 ## Fragment discard and late depth tests
 
+The graphics parser supports a [single identifier](../crates/compiler/src/glsl/graphics/directives.rs)
+as the replacement in an object-like GLSL macro. It applies definitions
+in source order within each stage. Nested replacements, function macros
+and conflicting redefinitions remain unsupported.
+
+The GL dither enable starts on in every context. It follows compatibility
+display list execution. Current normalized render targets retain the full
+eight bits of each stored tile channel. Enabling dithering therefore leaves
+their quantization unchanged.
+
 The GLSL and GLSL ES [fragment reader](../crates/compiler/src/glsl/graphics/discard.rs)
 accepts unconditional discard, and a top-level `if` whose body contains
 one discard, with or without braces. It accepts scalar float comparisons
@@ -531,6 +556,13 @@ the context used for linking. That choice stays with the linked executable,
 including its lazily compiled clip and broadcast variants. Computed
 operands, multiple color targets, dual-source colors and buffer textures
 retain the staging path. Clause counts alone do not establish a speedup.
+
+An independent path handles a single color output where each sampled
+component multiplies a corresponding FP32 uniform. The emitter keeps
+the texture result in the color registers and reads the uniform words
+directly. Discard, reordered components, extra outputs, buffer textures
+and SPIR-V inputs keep the general path. Use `G31_GL_TINT=staged` before
+context creation to compare both paths with identical shader text.
 
 The [instruction tests](../crates/compiler/tests/graphics/discard.rs)
 check neighboring floats, signed zero, NaN, live uniforms and block inputs,
