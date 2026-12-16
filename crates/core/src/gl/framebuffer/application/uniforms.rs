@@ -16,7 +16,7 @@ type Assign = extern "C" fn(u32, u32, u32);
 
 fn text(key: &str, which: usize) -> String {
     let tail = CODE.split_once(key).unwrap().1;
-    let body = if key == "block[] =" {
+    let body = if key.ends_with("block[] =") {
         tail.split_once("\";").unwrap().0.to_owned() + "\""
     } else {
         tail.split_once("};").unwrap().0.to_string()
@@ -140,7 +140,7 @@ fn session(profile: usize, run: impl FnOnce()) {
 // Exercise the exact program bytes and arguments captured at glDrawArrays.
 // The test-only model implements center coverage for this fixture's flat
 // opaque quads. The production driver never invokes a CPU rasterizer.
-fn verify_tiles(packets: &[Packet]) {
+fn verify_image(packets: &[Packet], expected: impl Fn(usize, usize) -> [u8; 4]) {
     let mut target = [[None; 16]; 16];
     for packet in packets {
         let record = &packet.state;
@@ -183,15 +183,9 @@ fn verify_tiles(packets: &[Packet]) {
             }
         }
     }
-    let palette = [
-        [255, 0, 0, 255],
-        [0, 255, 0, 255],
-        [0, 0, 255, 255],
-        [255, 255, 0, 255],
-    ];
     for (y, row) in target.iter().enumerate() {
         for (x, pixel) in row.iter().enumerate() {
-            assert_eq!(*pixel, Some(palette[2 * (y / 8) + x / 8]), "pixel {x},{y}");
+            assert_eq!(*pixel, Some(expected(x, y)), "pixel {x},{y}");
         }
     }
 }
@@ -357,6 +351,152 @@ fn two_blocks_can_overlap_one_store_and_diverge_on_the_next_draw() {
 }
 
 #[test]
+fn decode_the_packaged_palette_after_the_last_index_is_overwritten() {
+    for profile in 0..3 {
+        session(profile, || {
+            let (_, _, _, [palette, _]) = prepare(profile);
+            let plain = usize::from(profile == 2);
+            let mut header = text("version[] = {", profile);
+            if profile == 1 {
+                header.push_str("precision highp int;\n");
+            }
+            let vs = text("palette_vertex[] = {", plain);
+            let fs = text("palette_block[] =", 0)
+                + &text("palette_instance[] = {", plain)
+                + &text("palette_fragment[] = {", plain);
+            let p = link_program([vs, fs].map(|s| {
+                [
+                    CString::new(header.as_str()).unwrap(),
+                    CString::new(s).unwrap(),
+                ]
+            }));
+            gl!(c"glUseProgram", extern "C" fn(u32))(p);
+            let bind = gl!(c"glBindBuffer", Bind);
+            let mut vertices = Vec::new();
+            for i in 0..4 {
+                let x = i as f32 * 0.5 - 1.;
+                vertices.extend_from_slice(&[
+                    x,
+                    -1.,
+                    x + 0.5,
+                    -1.,
+                    x,
+                    1.,
+                    x,
+                    1.,
+                    x + 0.5,
+                    -1.,
+                    x + 0.5,
+                    1.,
+                ]);
+            }
+            upload(ARRAY, &vertices);
+            let mut arena = [f32::from_bits(0xa7a7a7a7); 128];
+            arena[64..72].copy_from_slice(&[1., 0., 1., 1., 0., 1., 1., 1.]);
+            bind(UBO, palette);
+            upload(UBO, &arena);
+            gl!(
+                c"glBindBufferRange",
+                extern "C" fn(u32, u32, u32, isize, isize)
+            )(UBO, OTHER, palette, 256, 48);
+            gl!(c"glUniformBlockBinding", Assign)(p, 0, OTHER);
+            let update = gl!(
+                c"glBufferSubData",
+                unsafe extern "C" fn(u32, isize, isize, *const c_void)
+            );
+            let draw = gl!(c"glDrawArrays", extern "C" fn(u32, i32, i32));
+            for (i, pick) in [0i32, 1, 0, 1, 0].into_iter().enumerate() {
+                // SAFETY: one signed selector at the aligned member offset.
+                unsafe { update(UBO, 288, 4, std::ptr::from_ref(&pick).cast()) };
+                if i < 4 {
+                    draw(4, i as i32 * 6, 6);
+                }
+                expect(0);
+            }
+            current(|c| {
+                assert_eq!(c.inputs.pending.len(), 4);
+                verify_image(&c.inputs.pending, |x, _| {
+                    [[255, 0, 255, 255], [0, 255, 255, 255]][(x / 4) % 2]
+                });
+                Ok(())
+            });
+        });
+    }
+}
+
+#[test]
+fn dynamic_palette_selects_from_the_captured_range_using_the_same_fragment_binary() {
+    use g31_compiler::graphics::blocks::Scalar;
+    for profile in 0..3 {
+        session(profile, || {
+            let (_, _, _, [palette, _]) = prepare(profile);
+            let version = text("version[] = {", profile);
+            let sources = [
+                "in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
+                "layout(std140) uniform Palette {vec4 tint[2];int pick;};out vec4 color;void main(){color=tint[pick];}",
+            ].map(|s|[CString::new(version.as_str()).unwrap(),CString::new(s).unwrap()]);
+            let p = link_program(sources);
+            gl!(c"glUseProgram", extern "C" fn(u32))(p);
+            gl!(c"glBindBuffer", Bind)(UBO, palette);
+            let colors = [
+                [0x3f800000u32, 0x80000000, 0x3f400000, 0x3f800000],
+                [0x3e800000, 0x3f800000, 0x7fc12345, 0],
+            ];
+            let mut arena = [-37f32; 76];
+            for (i, rgba) in colors.iter().enumerate() {
+                arena[64 + 4 * i..68 + 4 * i].copy_from_slice(&rgba.map(f32::from_bits));
+            }
+            upload(UBO, &arena);
+            gl!(
+                c"glBindBufferRange",
+                extern "C" fn(u32, u32, u32, isize, isize)
+            )(UBO, 0, palette, 256, 48);
+            let update = gl!(
+                c"glBufferSubData",
+                unsafe extern "C" fn(u32, isize, isize, *const c_void)
+            );
+            let draw = gl!(c"glDrawArrays", extern "C" fn(u32, i32, i32));
+            let selections = [1u32, 0, 1, 1, 0];
+            for selector in selections {
+                // SAFETY: exactly one raw integer for pick, after two vec4s.
+                unsafe { update(UBO, 256 + 32, 4, std::ptr::from_ref(&selector).cast()) }
+                draw(4, 0, 6);
+                expect(0);
+            }
+            upload(UBO, &[0.; 4]);
+            current(|c| {
+                let packets = &c.inputs.pending;
+                assert_eq!(packets.len(), selections.len());
+                let compiled = &packets[0].state.program;
+                let layout = compiled.blocks();
+                assert_eq!(layout.blocks[0].size, 48);
+                assert_eq!(layout.words.len(), 9);
+                assert_eq!(layout.uniforms[1].offset, 32);
+                let key = layout
+                    .words
+                    .iter()
+                    .position(|w| w.scalar == Scalar::Int)
+                    .unwrap();
+                for (packet, selector) in packets.iter().zip(selections) {
+                    let rec = &packet.state;
+                    assert!(Arc::ptr_eq(compiled, &rec.program));
+                    assert_eq!(rec.values[key].to_bits(), selector);
+                    let push = rec
+                        .program
+                        .push(Stage::Fragment, [16, 16], &rec.values)
+                        .unwrap();
+                    let fs = &rec.program.code()[rec.program.fragment_entry()..];
+                    let result = clauses::model(fs, &push, [0.; 4])[0].unwrap();
+                    assert_eq!(result.map(f32::to_bits), colors[selector as usize]);
+                }
+                Ok(())
+            });
+            expect(0);
+        });
+    }
+}
+
+#[test]
 fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
     for profile in 0..3 {
         session(profile, || {
@@ -406,7 +546,13 @@ fn program_rebinding_range_replacement_and_orphaning_pin_the_original_words() {
             expect(0);
             current(|c| {
                 assert_eq!(c.inputs.pending.len(), 4);
-                verify_tiles(&c.inputs.pending);
+                let palette = [
+                    [255, 0, 0, 255],
+                    [0, 255, 0, 255],
+                    [0, 0, 255, 255],
+                    [255, 255, 0, 255],
+                ];
+                verify_image(&c.inputs.pending, |x, y| palette[2 * (y / 8) + x / 8]);
                 for (i, packet) in c.inputs.pending.iter().enumerate() {
                     let record = &packet.state;
                     assert_eq!(packet.primitives(), 2);

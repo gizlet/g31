@@ -124,7 +124,9 @@ stages currently have no block inputs of their own.
 Recording takes a [single snapshot](../crates/core/src/gl/vertex/storage/uniform/fetch.rs)
 of all used ranges in store identity order. All required ranges must
 cover the complete declared blocks, including final padding. Static
-member reads select only the required words. Aliased words are fetched
+member reads select only the required words. An array indexed at run
+time contributes the selector and the requested lanes of each candidate.
+Aliased words are fetched
 once. The shared program, store and name locks are released before waiting
 on GPU producers. Each requested byte comes from its last writer, using
 the captured physical stream projection for transform feedback. The
@@ -144,10 +146,19 @@ uses at most 64 hardware push words including built-ins and literals.
 The vertex viewport and depth range alone occupy six. A single static
 read near the end of a 16 KiB block uses one live word. When geometry
 or tessellation expansion intervenes, the original vertex and fragment
-programs use a common input layout. Unsupported dynamic indices, non-float
-reads, packed blocks, and blocks declared in geometry, tessellation or
-compute shaders still require further compiler work. A GPU-written UBO
-can incur a synchronous read of the selected values at draw time.
+programs use a common input layout. A GPU-written UBO can incur a
+synchronous read of the selected values at draw time.
+
+One array dimension may use an integer or unsigned integer selector
+from a uniform block. The [v7 selection sequence](../crates/compiler/src/glsl/graphics/emit/inputs.rs)
+tests the raw integer with CSEL and decrements a temporary with ISUB.
+The CPU does not choose an element or compile a new shader for a different
+selector. The eligible array length depends on the other live words,
+registers and stage. In the [isolated fragment test](../crates/compiler/tests/graphics/dynamic.rs)
+15 vec4 entries fit and 16 exceed the push limit. Larger logical blocks
+are still available through static indexing. General integer arithmetic,
+nested dynamic indices, packed blocks and blocks declared in geometry,
+tessellation or compute shaders still require further compiler work.
 
 [The application fixture](../crates/egl/tests/uniforms.c) has an 80-byte
 block with a matrix, shift, scale and color array, plus a default uniform.
@@ -156,8 +167,11 @@ and orphan the store. The three profiles run against the packaged core
 without a device, then separately against two llvmpipe widths. Only the
 latter arm reads software-rendered images. A [host-only clause test](../crates/core/src/gl/framebuffer/application/uniforms.rs)
 also decodes the instructions and push words of the recorded draws and
-checks all 256 fixture pixel centers. Physical GPU execution and timings
-require independent board evidence.
+checks all 256 fixture pixel centers. A second 48-byte block contains
+two colors and an integer selector. The same fragment program must render
+four adjacent stripes as the selector changes. The reference comparison
+covers both scenes. Physical GPU execution and timings require independent
+board evidence.
 
 ## Sampling and pixel transfers
 

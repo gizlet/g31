@@ -532,7 +532,7 @@ fn renderer(provider: &str, profile: &str, bits: &str) -> Result<()> {
     Ok(())
 }
 
-fn uniform_result(profile: &str, record: bool) -> String {
+fn uniform_results(profile: &str, record: bool) -> [String; 2] {
     let namespace = if profile == "GL compat" {
         "plain"
     } else {
@@ -543,18 +543,27 @@ fn uniform_result(profile: &str, record: bool) -> String {
     } else {
         ("", "pixels=256")
     };
-    format!(
-        "{prefix}uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 {check} buffer_bytes=768"
-    )
+    [
+        format!(
+            "{prefix}uniforms {profile} namespace={namespace} block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 {check} buffer_bytes=768"
+        ),
+        format!(
+            "{prefix}dynamic uniforms {profile} namespace={namespace} block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 {check} buffer_bytes=512"
+        ),
+    ]
 }
 
 fn verify_recorded_uniforms(log: &str) -> Result<()> {
     let mut lines = log.lines();
     for profile in ["GL core", "GLES", "GL compat"] {
-        let expected = uniform_result(profile, true);
+        let [expected, palette] = uniform_results(profile, true);
         ensure!(
             lines.next() == Some(expected.as_str()),
             "missing or invalid recorded {profile} UBO result"
+        );
+        ensure!(
+            lines.next() == Some(palette.as_str()),
+            "missing or invalid recorded {profile} dynamic UBO result"
         );
     }
     ensure!(
@@ -574,12 +583,16 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
     };
     for &profile in profiles {
         renderer(lines.next().context("missing UBO renderer")?, profile, bits)?;
-        let expected = uniform_result(profile, false);
+        let [expected, palette] = uniform_results(profile, false);
         let alternate = expected.replace("nonzero=invalid", "nonzero=mesa-alias");
         let observed = lines.next();
         ensure!(
             observed == Some(expected.as_str()) || observed == Some(alternate.as_str()),
             "incomplete {profile} UBO results"
+        );
+        ensure!(
+            lines.next() == Some(palette.as_str()),
+            "incomplete {profile} dynamic UBO result"
         );
     }
     let end = format!("uniform blocks verified profiles={}", profiles.len());
@@ -593,8 +606,11 @@ fn verify_uniforms(log: &str, bits: &str, compat: bool) -> Result<()> {
 #[test]
 fn packaged_uniform_recording_requires_three_strict_non_pixel_profiles() {
     let log="G31 record uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record dynamic uniforms GL core namespace=qualified block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pending=1 pixels=not-read buffer_bytes=512
 G31 record uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record dynamic uniforms GLES namespace=qualified block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pending=1 pixels=not-read buffer_bytes=512
 G31 record uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pending=1 pixels=not-read buffer_bytes=768
+G31 record dynamic uniforms GL compat namespace=plain block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pending=1 pixels=not-read buffer_bytes=512
 G31 record uniform blocks verified profiles=3";
     verify_recorded_uniforms(log).unwrap();
     for (from, to) in [
@@ -602,6 +618,9 @@ G31 record uniform blocks verified profiles=3";
         ("pixels=not-read", "pixels=256"),
         ("pending=1", "pending=0"),
         ("buffer_bytes=768", "buffer_bytes=767"),
+        ("selector=int", "selector=float"),
+        ("picks=0/1/0/1", "picks=0/1/1/1"),
+        ("buffer_bytes=512", "buffer_bytes=511"),
         ("GLES", "GL core"),
         ("GL compat", "GLES"),
         ("profiles=3", "profiles=2"),
@@ -619,14 +638,31 @@ G31 record uniform blocks verified profiles=3";
 fn uniform_blocks_require_complete_reflection_and_pixels_for_each_profile() {
     let log="CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
 uniforms GL core namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+dynamic uniforms GL core namespace=qualified block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pixels=256 buffer_bytes=512
 CPU reference GLES vendor=Mesa/X.org renderer=llvmpipe (LLVM, 128 bits)
 uniforms GLES namespace=qualified block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+dynamic uniforms GLES namespace=qualified block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pixels=256 buffer_bytes=512
 uniform blocks verified profiles=2";
     let legacy="CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
 uniforms GL compat namespace=plain block=Scene bytes=80 offsets=0/32/40/48 matrix=16 array=16 active=5 aliases=2 nonzero=invalid draws=4 rebinds=2 orphans=1 rejected=3 pixels=256 buffer_bytes=768
+dynamic uniforms GL compat namespace=plain block=Palette bytes=48 offsets=0/32 array=16 selector=int picks=0/1/0/1 draws=4 pixels=256 buffer_bytes=512
 uniform blocks verified profiles=1";
     for (data, compat) in [(log, false), (legacy, true)] {
         verify_uniforms(data, "128", compat).unwrap();
+        let without_palette = data
+            .lines()
+            .filter(|line| !line.starts_with("dynamic uniforms"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(verify_uniforms(&without_palette, "128", compat).is_err());
+        assert!(
+            verify_uniforms(
+                &data.replace("picks=0/1/0/1", "picks=0/1/0/0"),
+                "128",
+                compat
+            )
+            .is_err()
+        );
         verify_uniforms(
             &data.replace("nonzero=invalid", "nonzero=mesa-alias"),
             "128",

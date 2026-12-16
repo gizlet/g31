@@ -36,6 +36,7 @@ static const struct g31_gl_api *dispatch;
     X(glBindBufferRange, PFNGLBINDBUFFERRANGEPROC) \
     X(glBindVertexArray, PFNGLBINDVERTEXARRAYPROC) \
     X(glBufferData, PFNGLBUFFERDATAPROC) \
+    X(glBufferSubData, PFNGLBUFFERSUBDATAPROC) \
     X(glCompileShader, PFNGLCOMPILESHADERPROC) \
     X(glCreateProgram, PFNGLCREATEPROGRAMPROC) \
     X(glCreateShader, PFNGLCREATESHADERPROC) \
@@ -141,7 +142,26 @@ static const char *const fragment[] = {
     "void main(){result=tint[1]+bias;}\n"
 };
 
-static bool attach(GLuint p, GLenum stage, unsigned profile)
+static const char palette_block[] =
+    "layout(std140) uniform Palette {\n"
+    "    vec4 tint[2];\n"
+    "    int pick;\n"
+    "}";
+static const char *const palette_instance[] = {" palette;\n", ";\n"};
+static const char *const palette_vertex[] = {
+    "layout(location=0) in vec2 position;\n"
+    "void main(){gl_Position=vec4(position,0.0,1.0);}\n",
+    "in vec2 position;\n"
+    "void main(){gl_Position=vec4(position,0.0,1.0);}\n"
+};
+static const char *const palette_fragment[] = {
+    "layout(location=0) out vec4 result;\n"
+    "void main(){result=palette.tint[palette.pick];}\n",
+    "out vec4 result;\n"
+    "void main(){result=tint[pick];}\n"
+};
+
+static bool attach(GLuint p, GLenum stage, unsigned profile, bool dynamic)
 {
     const int plain = profile == COMPAT;
     const char *parts[] = {
@@ -150,7 +170,17 @@ static bool attach(GLuint p, GLenum stage, unsigned profile)
     };
     GLuint shader = glCreateShader(stage);
     TEST(shader);
-    glShaderSource(shader, 4, parts, NULL);
+    if (dynamic) {
+        const bool fs = stage == GL_FRAGMENT_SHADER;
+        const char *selection[] = {
+            version[profile], profile == ES ? "precision highp int;\n" : "",
+            fs ? palette_block : "", fs ? palette_instance[plain] : "",
+            fs ? palette_fragment[plain] : palette_vertex[plain]
+        };
+        glShaderSource(shader, 5, selection, NULL);
+    } else {
+        glShaderSource(shader, 4, parts, NULL);
+    }
     glCompileShader(shader);
     GLint ok = GL_FALSE;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -166,9 +196,10 @@ static bool attach(GLuint p, GLenum stage, unsigned profile)
     return true;
 }
 
-static bool link_scene(GLuint p, unsigned profile)
+static bool link_scene(GLuint p, unsigned profile, bool dynamic)
 {
-    TEST(attach(p, GL_VERTEX_SHADER, profile) && attach(p, GL_FRAGMENT_SHADER, profile));
+    TEST(attach(p, GL_VERTEX_SHADER, profile, dynamic));
+    TEST(attach(p, GL_FRAGMENT_SHADER, profile, dynamic));
     if (profile == COMPAT)
         glBindAttribLocation(p, 0, "position");
     glLinkProgram(p);
@@ -401,7 +432,7 @@ static bool pixels(void)
 static bool exercise(unsigned profile, bool reference)
 {
     GLuint p = glCreateProgram();
-    TEST(p && link_scene(p, profile));
+    TEST(p && link_scene(p, profile, false));
     const GLuint block_id = glGetUniformBlockIndex(p, "Scene");
     GLint bias = -1;
     bool nonzero_alias = false;
@@ -498,25 +529,151 @@ static bool exercise(unsigned profile, bool reference)
     return true;
 }
 
+enum { PALETTE_BYTES = 48, PICK = 32 };
+_Static_assert(sizeof(GLint) == 4, "32-bit std140 selector");
+
+static bool palette_layout(GLuint p, unsigned profile)
+{
+    const bool plain = profile == COMPAT;
+    const GLuint id = glGetUniformBlockIndex(p, "Palette");
+    TEST(id == 0);
+    TEST(block_value(p, id, GL_UNIFORM_BLOCK_DATA_SIZE, PALETTE_BYTES));
+    TEST(block_value(p, id, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, 2));
+    TEST(block_value(p, id, GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER, GL_FALSE));
+    TEST(block_value(p, id, GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER, GL_TRUE));
+    const GLchar *names[] = {
+        plain ? "tint[0]" : "Palette.tint[0]", plain ? "pick" : "Palette.pick",
+        plain ? "tint" : "Palette.tint", "palette.pick"
+    };
+    GLuint ids[4] = {0};
+    glGetUniformIndices(p, 4, names, ids);
+    CHECK_GL();
+    TEST(ids[0] < 2 && ids[1] < 2 && ids[0] != ids[1]);
+    TEST(ids[2] == ids[0] && ids[3] == GL_INVALID_INDEX);
+    const struct { GLenum key; GLint color, selector; } fields[] = {
+        {GL_UNIFORM_TYPE, GL_FLOAT_VEC4, GL_INT},
+        {GL_UNIFORM_SIZE, 2, 1},
+        {GL_UNIFORM_BLOCK_INDEX, 0, 0},
+        {GL_UNIFORM_OFFSET, 0, PICK},
+        {GL_UNIFORM_ARRAY_STRIDE, 16, 0}
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        GLint pair[2] = {-1,-1};
+        glGetActiveUniformsiv(p, 2, ids, fields[i].key, pair);
+        CHECK_GL();
+        TEST(pair[0] == fields[i].color && pair[1] == fields[i].selector);
+    }
+    glUniformBlockBinding(p, id, OTHER);
+    TEST(block_value(p, id, GL_UNIFORM_BLOCK_BINDING, OTHER));
+    return true;
+}
+
+static bool dynamic_palette(unsigned profile)
+{
+    GLuint p = glCreateProgram();
+    TEST(p && link_scene(p, profile, true) && palette_layout(p, profile));
+    GLuint vao = 0, names[2] = {0};
+    glGenVertexArrays(1, &vao);
+    glGenBuffers(2, names);
+    TEST(vao && names[0] && names[1]);
+    glBindVertexArray(vao);
+    GLfloat positions[24][2];
+    for (int i = 0; i < 4; ++i) {
+        const GLfloat x = -.5f * (2 - i);
+        const GLfloat vertices[6][2] = {
+            {x,-1}, {x+.5f,-1}, {x,1}, {x,1}, {x+.5f,-1}, {x+.5f,1}
+        };
+        memcpy(positions + 6 * i, vertices, sizeof(vertices));
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, names[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(positions), positions, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(positions[0]), NULL);
+    glEnableVertexAttribArray(0);
+    glViewport(0, 0, SIDE, SIDE);
+
+    const GLfloat colors[2][4] = {{1,0,1,1}, {0,1,1,1}};
+    GLubyte arena[2 * STEP];
+    memset(arena, 0xa7, sizeof(arena));
+    memcpy(arena + STEP, colors, sizeof(colors));
+    glBindBuffer(GL_UNIFORM_BUFFER, names[1]);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(arena), arena, GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_UNIFORM_BUFFER, OTHER, names[1], STEP, PALETTE_BYTES);
+    TEST(indexed(OTHER, GL_UNIFORM_BUFFER_BINDING, (GLint)names[1]));
+    TEST(indexed(OTHER, GL_UNIFORM_BUFFER_START, STEP));
+    TEST(indexed(OTHER, GL_UNIFORM_BUFFER_SIZE, PALETTE_BYTES));
 #ifdef G31_UBO_RECORD
+    TEST(!dispatch->pending());
+#else
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+#endif
+    /* Keep the program, block, binding and palette unchanged. Capture
+     * one selector per stripe, then overwrite it again before readback. */
+    const GLint picks[] = {0,1,0,1,0};
+    for (int i = 0; i < 5; ++i) {
+        glBufferSubData(GL_UNIFORM_BUFFER, STEP + PICK, sizeof(GLint), &picks[i]);
+        if (i < 4)
+            glDrawArrays(GL_TRIANGLES, 6 * i, 6);
+        CHECK_GL();
+#ifdef G31_UBO_RECORD
+        TEST(dispatch->pending());
+#endif
+    }
+#ifndef G31_UBO_RECORD
+    GLubyte actual[SIDE][SIDE][4] = {0};
+    const GLubyte expected[2][4] = {{255,0,255,255}, {0,255,255,255}};
+    glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, actual);
+    CHECK_GL();
+    for (int y = 0; y < SIDE; ++y) {
+        for (int x = 0; x < SIDE; ++x) {
+            if (memcmp(actual[y][x], expected[(x / 4) % 2], 4)) {
+                fprintf(stderr, "incorrect palette stripe %d at pixel %d,%d\n", x / 4, x, y);
+                return false;
+            }
+        }
+    }
+#endif
+    memcpy(arena + STEP + PICK, &picks[4], sizeof(GLint));
+    const void *saved = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(arena), GL_MAP_READ_BIT);
+    TEST(saved);
+    bool intact = !memcmp(saved, arena, sizeof(arena));
+    TEST(glUnmapBuffer(GL_UNIFORM_BUFFER) && intact);
+    glDeleteBuffers(2, names);
+    glDeleteVertexArrays(1, &vao);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+    printf(PREFIX "dynamic uniforms %s namespace=%s block=Palette bytes=48 offsets=0/32 "
+           "array=16 selector=int picks=0/1/0/1 draws=4 " RESULT " buffer_bytes=512\n",
+           label[profile], profile == COMPAT ? "plain" : "qualified");
+    return true;
+}
+
+#ifdef G31_UBO_RECORD
+static bool recorded(uint32_t client, unsigned profile, bool dynamic)
+{
+    void *ctx = dispatch->create(client, NULL);
+    if (!ctx)
+        return false;
+    bool ok = dispatch->bind(ctx);
+    if (ok) {
+        dispatch->configure(SIDE, SIDE, false);
+        ok = dispatch->is_current(ctx) &&
+             (dynamic ? dynamic_palette(profile) : exercise(profile, false));
+        if (!dispatch->unbind(ctx))
+            ok = false;
+    }
+    dispatch->destroy(ctx);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || strcmp(argv[1], "--record") || !load_core())
         return 2;
     const uint32_t clients[] = {0x30a2, 0x30a0, G31_DESKTOP_COMPAT};
     for (unsigned i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i) {
-        void *ctx = dispatch->create(clients[i], NULL);
-        if (!ctx)
-            return 2;
-        bool ok = dispatch->bind(ctx);
-        if (ok) {
-            dispatch->configure(SIDE, SIDE, false);
-            ok = dispatch->is_current(ctx) && exercise(i, false);
-            if (!dispatch->unbind(ctx))
-                ok = false;
-        }
-        dispatch->destroy(ctx);
-        if (!ok) {
+        if (!recorded(clients[i], i, false) || !recorded(clients[i], i, true)) {
             fprintf(stderr, "Failed G31 %s uniform block recording\n", label[i]);
             return 1;
         }
@@ -610,7 +767,7 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         goto done;
     printf("%s %s vendor=%s renderer=%s\n", reference ? "CPU reference" : "G31 diagnostic",
            label[profile], vendor, renderer);
-    result = exercise(profile, reference) ? 0 : 1;
+    result = exercise(profile, reference) && dynamic_palette(profile) ? 0 : 1;
 done:
     if (result)
         fprintf(stderr, "Failed %s uniform block test (EGL 0x%04x)\n", label[profile], eglGetError());
