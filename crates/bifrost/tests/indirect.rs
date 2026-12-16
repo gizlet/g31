@@ -398,6 +398,37 @@ fn all_dispatches_match_the_complete_direct_image() {
 }
 
 #[test]
+fn ordinary_short_binding_keeps_its_empty_template_within_the_real_span() {
+    for output in [(1 << 32) - 4, A.consumer - 4, A.consumer_code - 4] {
+        for range in [1, 3, 4] {
+            for local in [7, 32, 64] {
+                let plan = Plan::new(local, 4, range, false).unwrap();
+                let (job, code, a) = indexed(
+                    plan,
+                    Addresses { output, ..A },
+                    &[(0, Alu::GlobalInvocationX)],
+                    &[],
+                );
+                let pair = plan.prepare(a, &job, &code).unwrap();
+                let refs = pair
+                    .validate(pair.helper(), pair.consumer(), kernel().unwrap().code())
+                    .unwrap();
+                assert_eq!(refs.output_bytes, range);
+                assert_eq!(refs.sink_refs, [(0, SINK)]);
+                for cmd in [[0, 1, 1], [1, 0, 1], [65535, 1, 0]] {
+                    let (h, c) = execute(&pair, cmd);
+                    assert_eq!(pair.completed(&h, &c), Ok(Completion::Zero));
+                }
+                for cmd in [[1, 1, 1], [65535, 1, 1], [65536, 0, 1]] {
+                    let (h, c) = execute(&pair, cmd);
+                    assert_eq!(pair.completed(&h, &c), Err(Error::InvalidExtent));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn robust_only_trims_whole_groups_and_never_hides_an_invalid_command() {
     for local in [1, 3, 7, 32, 33, 63, 64] {
         let group = u64::from(local) * 4;

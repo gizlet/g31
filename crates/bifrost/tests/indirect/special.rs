@@ -12,6 +12,7 @@ fn scalar_uses_at_most_one_group_even_with_a_large_robust_binding() {
         for robust in [false, true] {
             let plan = Plan::scalar(range, robust).unwrap();
             let a = Addresses {
+                output: if range < 4 { (1 << 32) - 4 } else { A.output },
                 sink: if plan.sink_bytes() != 0 { SINK } else { 0 },
                 ..A
             };

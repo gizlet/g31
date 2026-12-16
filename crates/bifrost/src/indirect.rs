@@ -112,14 +112,14 @@ impl Plan {
         } else {
             (range / bytes).min(maximum) as u32
         };
-        let guarded = robust && range < maximum * bytes;
-        // Leave all lanes in the final partial group alive. When even
-        // one ordinary group cannot fit, the template's placeholder
-        // is never executable. Only zero work can succeed.
+        // Even the never-executed one-group template must fit the
+        // binding at the end of the GPU address space. Protect its
+        // partial group without raising the ordinary launch limit.
+        let guarded = limit == 0 || (robust && range < maximum * bytes);
         let groups = if guarded {
             range.div_ceil(bytes) as u32
         } else {
-            limit.max(1)
+            limit
         };
         Ok(Self {
             kind: Kind::Storage,
@@ -139,7 +139,7 @@ impl Plan {
         plan.kind = Kind::Scalar;
         plan.grid = Dispatch1D::new(1, 1)?;
         plan.limit = plan.limit.min(1);
-        plan.guarded = robust && range < 4;
+        plan.guarded = range < 4;
         Ok(plan)
     }
 
