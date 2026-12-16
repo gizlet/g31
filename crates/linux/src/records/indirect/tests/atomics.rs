@@ -3,7 +3,9 @@ use crate::{AtomicOperation::*, AtomicProgram};
 
 #[test]
 fn all_atomic_kernels_keep_the_argument_helper_and_their_exact_output_window() {
-    for op in [Add, Min, Max, And, Or, Xor, Exchange, CompSwap] {
+    for op in [
+        Add, Min, Max, SignedMin, SignedMax, And, Or, Xor, Exchange, CompSwap,
+    ] {
         for return_values in [false, true] {
             let program = AtomicProgram {
                 op,
@@ -41,8 +43,14 @@ fn all_atomic_kernels_keep_the_argument_helper_and_their_exact_output_window() {
             assert!(space.check(&chain).is_err());
             // Same-size opcode substitution is invisible in the operand
             // words. The typed identity must still cover it.
-            if matches!(op, Add | Min) {
-                let other = if op == Add { Min } else { Add };
+            if let Some(other) = match op {
+                Add => Some(Min),
+                Min => Some(SignedMin),
+                Max => Some(SignedMax),
+                SignedMin => Some(Min),
+                SignedMax => Some(Max),
+                _ => None,
+            } {
                 let alternate = Consumer::Atomic(AtomicProgram {
                     op: other,
                     ..program

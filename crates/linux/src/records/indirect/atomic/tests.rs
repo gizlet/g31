@@ -22,6 +22,54 @@ const ADD: AtomicProgram = AtomicProgram {
 };
 
 #[test]
+fn unsigned_replacement_of_either_comparison_field_is_rejected() {
+    use AtomicOperation::{Max, Min, SignedMax, SignedMin};
+    let job = bo(1);
+    let shader = bo(2);
+    let grid = Dispatch1D::new(3, 5).unwrap();
+    let output = Output {
+        grid,
+        target: bo(3),
+        offset: 20,
+        range: 64,
+    };
+    for (op, other) in [(SignedMin, Min), (SignedMax, Max)] {
+        for return_values in [false, true] {
+            let signed = AtomicProgram {
+                op,
+                return_values,
+                ..ADD
+            };
+            let unsigned = AtomicProgram {
+                op: other,
+                ..signed
+            };
+            let (base, bytes) = span(signed, output).unwrap();
+            assert_eq!(bytes, if return_values { 64 } else { 4 });
+            let image = signed.job(job.gpu_va, shader.gpu_va, grid, base).unwrap();
+            assert_eq!(
+                image,
+                unsigned.job(job.gpu_va, shader.gpu_va, grid, base).unwrap()
+            );
+            let code = signed.code();
+            let (space, chain) = graph(signed, output, job, shader, &image, &code).unwrap();
+            space.check(&chain).unwrap();
+            assert!(graph(unsigned, output, job, shader, &image, &code).is_err());
+            let mut changed = 0;
+            for (i, (&a, b)) in code.iter().zip(unsigned.code()).enumerate() {
+                if a != b {
+                    changed += 1;
+                    let mut wrong = code.clone();
+                    wrong[i] = b;
+                    assert!(graph(signed, output, job, shader, &image, &wrong).is_err());
+                }
+            }
+            assert_eq!(changed, 1 + usize::from(return_values));
+        }
+    }
+}
+
+#[test]
 fn the_last_counter_word_allows_the_full_grid_without_return_storage() {
     let job = bo(1);
     let shader = bo(2);

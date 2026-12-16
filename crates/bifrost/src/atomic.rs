@@ -1,4 +1,4 @@
-//! Global unsigned 32-bit atomic reduction on a shared SSBO word.
+//! Global 32-bit integer atomic reduction on a shared SSBO word.
 use crate::{
     COMPUTE_BYTES, Dispatch1D, Error,
     compute::checked_record,
@@ -14,13 +14,17 @@ const STAGING_BARRIER: u128 = 1 << 17;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Add,
+    /// Unsigned comparison.
     Min,
+    /// Unsigned comparison.
     Max,
     And,
     Or,
     Xor,
     Exchange,
     CompSwap,
+    SignedMin,
+    SignedMax,
 }
 
 impl Operation {
@@ -30,6 +34,8 @@ impl Operation {
     fn computational(self) -> Option<u32> {
         Some(match self {
             Self::Add => 2,
+            Self::SignedMin => 8,
+            Self::SignedMax => 9,
             Self::Min => 10,
             Self::Max => 11,
             Self::And => 12,
@@ -43,7 +49,7 @@ impl Operation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Program {
     pub op: Operation,
-    /// Operand, or the replacement word for CompSwap.
+    /// Raw operand bits, or the replacement word for CompSwap.
     pub step: u32,
     /// Only CompSwap accepts a nonzero comparison word.
     pub compare: u32,

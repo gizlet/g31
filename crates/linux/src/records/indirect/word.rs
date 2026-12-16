@@ -1,4 +1,4 @@
-//! Direct and GPU-selected one-dimensional R32UI operations. The image
+//! Direct and GPU-selected R32I and R32UI operations. The image
 //! supplies exactly one word. The optional result is a distinct SSBO.
 use super::*;
 use crate::{ImageStoreSource, ImageWord, IndirectImageResult};

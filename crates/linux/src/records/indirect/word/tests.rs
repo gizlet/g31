@@ -1,6 +1,7 @@
 use super::*;
 use crate::{AtomicOperation, AtomicProgram, TextureCharge, submit::faults::fixture};
 use std::sync::atomic::AtomicUsize;
+mod signed;
 
 fn add(returns: bool) -> ImageWord {
     ImageWord::Atomic(AtomicProgram {

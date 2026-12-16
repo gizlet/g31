@@ -41,6 +41,8 @@ fn fold(op: Operation, a: u32, v: u32) -> u32 {
         Add => a.wrapping_add(v),
         Max => a.max(v),
         Min => a.min(v),
+        SignedMin => (a as i32).min(v as i32) as u32,
+        SignedMax => (a as i32).max(v as i32) as u32,
         And => a & v,
         Or => a | v,
         Xor => a ^ v,

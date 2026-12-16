@@ -1,4 +1,4 @@
-//! One fixed R32UI image texel and a separate dense uint result stream.
+//! One fixed R32I or R32UI image texel and a separate raw word stream.
 use crate::{
     COMPUTE_BYTES, Dispatch1D, Error, atomic,
     compute::checked_dispatch,
@@ -89,7 +89,7 @@ impl Program {
                     NEXT | 1 << 24 | 2 << 18 | LOAD << 35 | STORE << 40,
                 ));
             } else {
-                // No image transaction. Invalid unsigned reads return 0.
+                // No image transaction. Invalid integer reads return 0.
                 let (r, _) = full_ports(2, &[], false).unwrap();
                 code.extend(clause(r, 0x70196b, ADD_NOP, NEXT | STORE << 40));
             }

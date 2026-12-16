@@ -35,6 +35,70 @@ fn reject(p: &Prepared, cmd: [u32; 3], empty: bool) {
         }
     );
 }
+
+#[test]
+fn signed_extrema_respect_coverage_and_reject_unsigned_replacements() {
+    let grid = Dispatch1D::new(65535, 64).unwrap();
+    for (op, alternate, value, step) in [
+        (SignedMin, Min, 17, i32::MIN),
+        (SignedMax, Max, -17, i32::MAX),
+    ] {
+        for save in [false, true] {
+            let atomic = Atomic {
+                op,
+                step: step as u32,
+                compare: 0,
+                return_values: save,
+            };
+            let signed = Program::Atomic(atomic);
+            let unsigned = Program::Atomic(Atomic {
+                op: alternate,
+                ..atomic
+            });
+            let bytes = signed.output_bytes(grid);
+            let a = Addresses {
+                output: if save { (1 << 32) - bytes } else { 0 },
+                ..A
+            };
+            let plan = Plan::word(64, bytes, save).unwrap();
+            for image in [Some(IMAGE), None] {
+                let code = plan.word_code(signed, image.is_some()).unwrap();
+                let p = plan.prepare_word(a, signed, image, &code).unwrap();
+                assert_eq!(p.word_program(), Some((signed, image)));
+                assert_eq!(span(&p), bytes);
+                reject(&p, [0, 65535, 1], true);
+                reject(&p, [65536, 1, 1], false);
+                let (h, c) = execute(&p, [65535, 1, 1]);
+                assert_eq!(p.completed(&h, &c), Ok(Completion::Executed(grid)));
+                let mut texel = value as u32;
+                for x in [65535 * 64 - 1, 0] {
+                    let before = texel;
+                    let write = consumer::word(&c, &code, x, image.map(|va| (va, &mut texel)));
+                    assert_eq!(
+                        write,
+                        save.then_some((
+                            a.output + 4 * u64::from(x),
+                            if image.is_some() { before } else { 0 }
+                        ))
+                    );
+                    assert_eq!(texel as i32, if image.is_some() { step } else { value });
+                }
+                if image.is_some() {
+                    let other = unsigned.code(true);
+                    assert!(plan.prepare_word(a, unsigned, image, &code).is_err());
+                    // Swapping only ATOM_POST must fail as well.
+                    for (i, (&x, &y)) in code.iter().zip(&other).enumerate() {
+                        if x != y {
+                            let mut broken = code.clone();
+                            broken[i] = y;
+                            assert!(plan.prepare_word(a, signed, image, &broken).is_err());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 #[test]
 fn every_positive_group_is_executed_or_rejected_without_partial_side_effects() {
     for program in [add(false), add(true), Program::Load] {

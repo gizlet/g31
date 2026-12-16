@@ -30,6 +30,8 @@ pub(super) fn dimensions(job: &[u8]) -> (u32, u32) {
 fn fold(op: u32, a: u32, b: u32) -> u32 {
     match op {
         2 => a.wrapping_add(b),
+        8 => (a as i32).min(b as i32) as u32,
+        9 => (a as i32).max(b as i32) as u32,
         10 => a.min(b),
         11 => a.max(b),
         12 => a & b,
@@ -45,6 +47,8 @@ fn split(op: u32, old: u32) -> [u32; 2] {
     let partial = 0xa55a_3c81;
     match op {
         2 => [old.wrapping_sub(partial), partial],
+        8 => [i32::MAX as u32, old],
+        9 => [i32::MIN as u32, old],
         10 => [u32::MAX, old],
         11 => [0, old],
         12 => [old | partial, old | !partial],

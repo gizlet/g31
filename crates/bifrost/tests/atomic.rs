@@ -7,13 +7,17 @@ use g31_bifrost::{
 };
 #[path = "atomic/decode.rs"]
 mod decode;
+#[path = "atomic/signed.rs"]
+mod signed;
 #[path = "atomic/word.rs"]
 mod word;
 
 const JOB: u64 = 0x0200_0000;
 const CODE: u64 = 0x0300_0000;
 const BASE: u64 = 0x0500_0004;
-const OPS: [Operation; 8] = [Add, Min, Max, And, Or, Xor, Exchange, CompSwap];
+const OPS: [Operation; 10] = [
+    Add, Min, Max, SignedMin, SignedMax, And, Or, Xor, Exchange, CompSwap,
+];
 
 fn operation(op: Operation, return_values: bool) -> Program {
     Program {
@@ -29,6 +33,8 @@ fn expected(p: Program, n: u32) -> u32 {
         Add => n.wrapping_add(v),
         Min => n.min(v),
         Max => n.max(v),
+        SignedMin => (n as i32).min(v as i32) as u32,
+        SignedMax => (n as i32).max(v as i32) as u32,
         And => n & v,
         Or => n | v,
         Xor => n ^ v,

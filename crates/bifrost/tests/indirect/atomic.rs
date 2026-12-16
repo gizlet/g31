@@ -5,7 +5,9 @@ use g31_bifrost::atomic::{
     Program,
 };
 
-const OPS: [Operation; 8] = [Add, Min, Max, And, Or, Xor, Exchange, CompSwap];
+const OPS: [Operation; 10] = [
+    Add, Min, Max, SignedMin, SignedMax, And, Or, Xor, Exchange, CompSwap,
+];
 
 fn program(op: Operation, return_values: bool) -> Program {
     Program {
@@ -79,6 +81,8 @@ fn all_operations_replay_with_exact_side_effect_count_and_original_bits() {
                                 Add => old.wrapping_add(n),
                                 Min => n.min(old),
                                 Max => n.max(old),
+                                SignedMin => (n as i32).min(old as i32) as u32,
+                                SignedMax => (n as i32).max(old as i32) as u32,
                                 And => old & n,
                                 Or => old | n,
                                 Xor => old ^ n,
