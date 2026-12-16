@@ -216,6 +216,17 @@ pub(super) struct Prepared {
     _charge: [Option<Arc<blocks::gpu::Charge>>; 2],
 }
 impl Sample {
+    /// A host snapshot may have a private upload cache, but cannot read
+    /// a previous pass's color or depth attachment through a GPU alias.
+    pub(super) fn host_snapshot(&self) -> bool {
+        self.level.source.buffer().is_none()
+            && self.chain.as_ref().is_none_or(|mips| {
+                mips.levels
+                    .iter()
+                    .all(|level| level.source.buffer().is_none())
+            })
+    }
+
     pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
         // The same level can be recorded before another context fails
         // to finish writing it. Recheck even on a descriptor cache hit.

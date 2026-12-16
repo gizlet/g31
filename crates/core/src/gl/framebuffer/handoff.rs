@@ -4,7 +4,7 @@ use super::*;
 use g31_abi::{FRAME_DECLINED as DECLINE, INVALID_LAYOUT, NO_MEMORY};
 
 fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
-    if !c.fbo_handoff
+    if c.fbo_handoff == vertex::handoff::Mode::Off
         || target != FBO
         || c.legacy.in_begin()
         || c.frames.draw != c.frames.read
@@ -35,10 +35,19 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
         {
             return Ok(DECLINE);
         }
-        // Storage and query completion can change the contents of these
-        // planes. Resolve the new generation only after the previous one.
+        // Storage and query publication must precede plane resolution.
+        // Only then can we compare actual color and depth reservations.
         vertex::handoff::prior(c)?;
-        let (device, out) = c.frames.resolve(1)?;
+        let (device, out) = match c.frames.resolve(1) {
+            Ok(view) => view,
+            Err(error) => {
+                // A concurrent completion can invalidate a shared plane
+                // before its observer publishes the failure. Report that
+                // loss before interpreting a failed attachment lookup.
+                vertex::handoff::join(c)?;
+                return Err(error);
+            }
+        };
         let status = vertex::handoff::submit(c, &device, &out.colors, out.depth.as_ref());
         if status != 0 {
             return Ok(status);

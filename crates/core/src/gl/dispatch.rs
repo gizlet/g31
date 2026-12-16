@@ -136,16 +136,16 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
-    binding.fbo_handoff = std::env::var_os("G31_DIAGNOSTIC").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-        && std::env::var_os("G31_GL_FBO_HANDOFF").as_deref() == Some(std::ffi::OsStr::new("1"));
-    binding.force_tile_rows = std::env::var_os("G31_DIAGNOSTIC").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
+    let diagnostic =
+        std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    binding.fbo_handoff = super::vertex::handoff::Mode::select(
+        diagnostic,
+        std::env::var_os("G31_GL_FBO_HANDOFF").as_deref(),
+    );
+    binding.force_tile_rows = diagnostic
         && std::env::var_os("G31_GL_TILE_ROWS").as_deref() == Some(std::ffi::OsStr::new("force"));
     let packed = std::env::var_os("G31_GL_PACKED");
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
-    let diagnostic =
-        std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
     if diagnostic
         && std::env::var_os("G31_GL_BATCH_POOL").as_deref() == Some(std::ffi::OsStr::new("1"))
     {

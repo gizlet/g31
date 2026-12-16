@@ -10,8 +10,11 @@ fn extension() -> &'static g31_abi::FrameHandoff {
 fn attach() -> impl FnOnce(bool) + Send + 'static {
     let (token, notify) = gpu_draw::Running::mock();
     current(|c| {
-        assert!(c.inputs.detached.is_none());
-        c.inputs.detached = Some(token);
+        assert!(!pending(c));
+        c.inputs.detached.0[0] = Some(Pass {
+            token,
+            outputs: None,
+        });
         Ok(())
     });
     notify
@@ -69,14 +72,14 @@ fn only_an_existing_fbo_can_start_during_an_unfinished_pass() {
     let fb = &ext.base.base.base;
     let name = existing();
     current(|c| {
-        c.fbo_handoff = false;
+        c.fbo_handoff = Mode::Off;
         Ok(())
     });
     let done = attach();
     assert!(super::super::pending());
     assert_eq!((ext.try_bind)(FBO, name), FRAME_DECLINED);
     current(|c| {
-        c.fbo_handoff = true;
+        c.fbo_handoff = Mode::Single;
         Ok(())
     });
     assert_eq!((ext.try_bind)(FBO, name + 1), FRAME_DECLINED);
@@ -100,7 +103,7 @@ fn detached_completion_never_claims_a_default_surface_or_discards_new_packets() 
     let (_ctx, error) = capture::open([0, 1, 3]);
     let name = existing();
     current(|c| {
-        c.fbo_handoff = true;
+        c.fbo_handoff = Mode::Single;
         Ok(())
     });
     let done = attach();
@@ -143,7 +146,7 @@ fn a_failed_fence_never_rebinds_the_target_or_signals_a_marker() {
     let (_ctx, _) = capture::open([0, 1, 3]);
     let name = existing();
     current(|c| {
-        c.fbo_handoff = true;
+        c.fbo_handoff = Mode::Single;
         Ok(())
     });
     let done = attach();
@@ -171,4 +174,147 @@ fn finish_waits_for_publication_even_with_no_current_surface() {
     assert!(!super::super::pending());
     task.join().unwrap();
     assert_eq!(error(), 0);
+}
+
+const A: Outputs = Outputs {
+    file: 42,
+    color: 11,
+    depth: Some(12),
+};
+const B: Outputs = Outputs {
+    file: 42,
+    color: 13,
+    depth: Some(14),
+};
+
+fn in_flight(outputs: Option<Outputs>) -> (Option<Pass>, impl FnOnce(bool)) {
+    let (token, done) = gpu_draw::Running::mock();
+    (Some(Pass { token, outputs }), done)
+}
+
+#[test]
+fn two_pass_mode_requires_an_explicit_diagnostic_choice() {
+    for (value, mode) in [
+        ("1", Mode::Single),
+        ("2", Mode::Pair),
+        ("3", Mode::Off),
+        ("", Mode::Off),
+    ] {
+        let value = Some(std::ffi::OsStr::new(value));
+        assert_eq!(Mode::select(true, value), mode);
+        assert_eq!(Mode::select(false, value), Mode::Off);
+    }
+    assert_eq!(Mode::select(true, None), Mode::Off);
+}
+
+#[test]
+fn color_depth_and_cross_plane_aliases_require_completion() {
+    let (a, done) = in_flight(Some(A));
+    let mut q = Queue([a, None]);
+    for conflict in [
+        None,
+        Some(A),
+        Some(Outputs { file: 43, ..B }),
+        Some(Outputs {
+            color: A.color,
+            ..B
+        }),
+        Some(Outputs {
+            depth: A.depth,
+            ..B
+        }),
+        Some(Outputs {
+            color: A.depth.unwrap(),
+            ..B
+        }),
+        Some(Outputs {
+            depth: Some(A.color),
+            ..B
+        }),
+    ] {
+        assert_eq!(q.prefix(conflict), 1);
+    }
+    assert_eq!(q.prefix(Some(B)), 0);
+    assert!(Outputs { depth: None, ..A }.independent(Outputs { depth: None, ..B }));
+    q.0[0].as_mut().unwrap().outputs = None;
+    assert_eq!(q.prefix(Some(B)), 1);
+    done(true);
+    q.advance(1).unwrap();
+}
+
+#[test]
+fn two_independent_submissions_wait_only_at_the_reuse_boundary() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let (a, done_a) = in_flight(Some(A));
+    let (b, done_b) = in_flight(Some(B));
+    current(|c| {
+        c.fbo_handoff = Mode::Pair;
+        c.inputs.detached = Queue([a, None]);
+        prior(c)?;
+        assert!(pending(c));
+        let n = c.inputs.detached.prefix(Some(B));
+        assert_eq!(n, 0);
+        advance(c, n)?;
+        c.inputs.detached.0[1] = b;
+        assert!(!ready(c, false)?);
+        assert_eq!(c.inputs.detached.prefix(Some(A)), 1);
+        assert_eq!(c.inputs.detached.prefix(Some(B)), 2);
+        assert_eq!(c.inputs.detached.prefix(None), 2);
+        assert_eq!(
+            c.inputs.detached.prefix(Some(Outputs {
+                file: 42,
+                color: 15,
+                depth: None
+            })),
+            1
+        );
+        Ok(())
+    });
+    assert_eq!(stream::before_flush(false), Some(OCCLUSION_RETRY));
+    done_a(true);
+    current(|c| {
+        advance(c, 1)?;
+        assert!(pending(c));
+        assert_eq!(c.inputs.detached.prefix(Some(A)), 0);
+        assert_eq!(c.inputs.detached.prefix(Some(B)), 1);
+        Ok(())
+    });
+    assert_eq!(stream::before_flush(false), Some(OCCLUSION_RETRY));
+    done_b(true);
+    assert_eq!(storage::finish(), 0);
+    assert!(!super::super::pending());
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn early_second_completion_never_hides_a_failed_predecessor() {
+    let (_ctx, _) = capture::open([0, 1, 3]);
+    let (a, done_a) = in_flight(Some(A));
+    let (b, done_b) = in_flight(Some(B));
+    current(|c| {
+        c.inputs.detached = Queue([a, b]);
+        Ok(())
+    });
+    done_b(true);
+    assert_eq!(stream::before_flush(false), Some(OCCLUSION_RETRY));
+    done_a(false);
+    assert_eq!(storage::finish(), 0x507);
+    assert_eq!(stream::before_flush(false), Some(-1));
+    assert!(super::super::pending());
+}
+
+#[test]
+fn a_failed_successor_is_detected_while_the_first_return_is_pending() {
+    let (_ctx, _) = capture::open([0, 1, 3]);
+    let (a, done_a) = in_flight(Some(A));
+    let (b, done_b) = in_flight(Some(B));
+    current(|c| {
+        c.inputs.detached = Queue([a, b]);
+        Ok(())
+    });
+    done_b(false);
+    assert_eq!(stream::before_flush(false), Some(-1));
+    done_a(true);
+    assert_eq!(storage::finish(), 0x507);
+    assert_eq!(stream::before_flush(true), Some(-1));
 }

@@ -218,11 +218,24 @@ when the default target has no pending draws.
 The [completion service](../crates/linux/src/submit/streams.rs) observes
 the submitted fence without reserving another hardware job. The
 [context](../crates/core/src/gl/vertex/handoff.rs) holds sampled leases
-and write ownership through completion. Subsequent submissions, reads
-of GPU-backed levels, updates and explicit finishes join the previous
-pass. An availability poll can retry without marking a default surface
-as submitted. Failed completion leaves the writer invalid and reports
-context loss. Measuring GPU execution overlap requires board timestamps.
+and write ownership through completion. In mode `1`, each submission
+joins its predecessor. An availability poll can retry without marking
+a default surface as submitted. Failed completion leaves the writer
+invalid and reports context loss.
+
+With diagnostics enabled, `G31_GL_FBO_HANDOFF=2` allows two outstanding
+passes on the same render file. Both must use local targets and sample
+only immutable host snapshots, including every mip level. The queue
+compares the actual reservation identities of color and depth in both
+directions after storage, image and timer publication. A conflict drains
+through its last owner. A full queue also waits for its oldest pass.
+Imported planes, GPU-backed sampled images and timestamp traces use
+the ordered path. Reads of GPU-backed levels, updates and explicit
+finishes still join all outstanding passes under a single deadline.
+
+This permits earlier submission without removing either job chain's
+kernel references. Shared texture buffers may still serialize work
+in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
 ## GL batch checks
 

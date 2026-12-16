@@ -215,7 +215,7 @@ pub(super) struct Inputs {
     queries: query::Queries,
     submission_failed: bool,
     flight: Option<stream::Flight>,
-    detached: Option<gpu_draw::Running>,
+    detached: handoff::Queue,
     client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
