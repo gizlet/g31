@@ -254,6 +254,15 @@ This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
+The packaged [EGL board example](../crates/egl/tests/board.c) checks
+both GLES and desktop GL. Run it with `--submit` and diagnostics enabled
+on a dedicated render node, once with handoff disabled and once in
+each mode. It checks every pixel on two independent targets, then
+binds a third framebuffer that reuses the first color image and the
+second depth buffer. A final draw at an intermediate depth must pass
+on one target and fail on the other. These checks cover visibility
+after both an explicit finish and a readback without that finish.
+
 ## GL batch checks
 
 Set `G31_DIAGNOSTIC=1` and `G31_GL_BATCH_POOL=1` before creating a GL
