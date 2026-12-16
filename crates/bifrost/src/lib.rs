@@ -6,6 +6,7 @@
 use std::fmt;
 
 pub mod address;
+pub mod atomic;
 pub mod ballot;
 pub mod blend;
 pub mod blit;

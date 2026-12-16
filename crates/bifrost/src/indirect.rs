@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod address;
+mod atomic;
 mod helper;
 mod program;
 pub use helper::kernel;
@@ -38,6 +39,7 @@ enum Kind {
     Storage,
     Scalar,
     Address,
+    Atomic { return_values: bool, unbound: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ pub struct Plan {
     stride: u64,
     range: u64,
     guarded: bool,
+    empty_y_limit: u32,
 }
 
 /// All addresses include their per-allocation offsets. The argument and
@@ -82,6 +85,7 @@ pub struct References {
 #[derive(Debug)]
 pub struct Prepared {
     plan: Plan,
+    atomic_program: Option<crate::atomic::Program>,
     helper: Job,
     consumer: Job,
     refs: References,
@@ -128,6 +132,7 @@ impl Plan {
             stride,
             range,
             guarded,
+            empty_y_limit: 1,
         })
     }
 
@@ -141,6 +146,16 @@ impl Plan {
         plan.limit = plan.limit.min(1);
         plan.guarded = range < 4;
         Ok(plan)
+    }
+
+    /// GLES advertises two workgroup axes. A one-dimensional consumer
+    /// can still accept any legal Y when X or Z is zero. Nonempty grids
+    /// require Y == 1. Address plans retain their Vulkan-only limits.
+    pub fn with_gles_limits(mut self) -> Self {
+        if matches!(self.kind, Kind::Storage | Kind::Scalar) {
+            self.empty_y_limit = GROUP_MAX;
+        }
+        self
     }
 
     /// Build the direct consumer template for this upper bound, then
@@ -194,7 +209,9 @@ impl Plan {
         code: &[u8],
         record: Option<Record<'_>>,
     ) -> Result<Prepared, Error> {
-        if self.kind == Kind::Address || self.kind == Kind::Scalar && record.is_some() {
+        if matches!(self.kind, Kind::Address | Kind::Atomic { .. })
+            || self.kind == Kind::Scalar && record.is_some()
+        {
             return Err(Error::InvalidJob);
         }
         let wls = match record {
@@ -285,6 +302,7 @@ impl Plan {
         consumer[32..40].fill(0);
         Ok(Prepared {
             plan: self,
+            atomic_program: None,
             helper,
             consumer,
             refs,
@@ -297,6 +315,11 @@ fn field(job: &Job, at: usize) -> u32 {
 }
 
 impl Prepared {
+    /// A matching push layout alone cannot distinguish two atomic
+    /// operations. Keep the typed identity verified against the ISA.
+    pub fn atomic_program(&self) -> Option<crate::atomic::Program> {
+        self.atomic_program
+    }
     /// The exact contract used to encode the GPU patcher. The consumer
     /// template alone cannot distinguish a zero limit from a one-group cap.
     pub fn plan(&self) -> Plan {

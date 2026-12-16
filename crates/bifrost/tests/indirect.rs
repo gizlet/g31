@@ -1,5 +1,7 @@
 //! Execute the emitted Bifrost instructions with an independent decoder.
 //! No command parameter is an input to Plan or either job encoder.
+#[path = "indirect/atomic.rs"]
+mod atomic;
 #[path = "polygon/decode.rs"]
 mod decode;
 #[path = "indirect/records.rs"]
@@ -325,7 +327,7 @@ fn execute(record: &Prepared, cmd: [u32; 3]) -> (Job, Job) {
     let hardware = kernel().unwrap();
     let mut helper = *record.helper();
     let mut consumer = *record.consumer();
-    let params: [f32; 21] = std::array::from_fn(|i| f32::from_bits(word(&helper, 336 + 4 * i)));
+    let params: [f32; 22] = std::array::from_fn(|i| f32::from_bits(word(&helper, 336 + 4 * i)));
     let patched = decode::run(hardware, &cmd.map(f32::from_bits), &params);
     assert_eq!(patched.len(), 6);
     for (i, v) in patched.into_iter().enumerate() {

@@ -10,7 +10,7 @@ fn address(m: Mapping, off: u64, bytes: u64) -> Address {
     Address::new(m.bo(), off, bytes)
 }
 
-fn descriptor(
+pub(super) fn descriptor(
     chain: &mut Chain,
     job: Mapping,
     code: Mapping,
@@ -198,7 +198,14 @@ impl Private {
         let refs = prepared
             .validate(helper, consumer, patch.code())
             .map_err(io::Error::other)?;
-        if refs.addresses != self.addresses(bindings, plan)?
+        let atomic = if let Consumer::Atomic(p) = kernel {
+            Some(p)
+        } else {
+            None
+        };
+        if prepared.atomic_program() != atomic
+            || prepared.plan() != plan
+            || refs.addresses != self.addresses(bindings, plan)?
             || refs.output_bytes > bindings.range
             || refs.sink_bytes != plan.sink_bytes()
         {
@@ -230,6 +237,9 @@ impl Private {
         );
         match (kernel, self.wls, refs.wls) {
             (Consumer::Standard(_), None, None) => (),
+            (Consumer::Atomic(program), None, None) => {
+                atomic::validate_indirect(program, bindings, plan, refs, consumer)?;
+            }
             (Consumer::Workgroup { .. }, Some((m, config)), Some((va, bytes))) => {
                 if !m.gpu_va.is_multiple_of(4096)
                     || va != m.gpu_va
@@ -257,6 +267,7 @@ impl Private {
                 .ok_or(invalid("missing indirect guard"))?;
             let (first, boundary) = match kernel {
                 Consumer::Standard(k) => k.fields(guard),
+                Consumer::Atomic(_) => return Err(invalid("atomic operations cannot use a sink")),
                 Consumer::Workgroup { .. } => (0, (bindings.range % 8 >= 4).then_some(4)),
             };
             if refs

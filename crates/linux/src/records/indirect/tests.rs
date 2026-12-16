@@ -5,6 +5,8 @@ use crate::triangle::decode;
 use g31_bifrost::indirect::Completion;
 use g31_compiler::{Expr::*, Type::U32, compile_indexed};
 
+mod atomics;
+
 fn mapping(n: u32) -> Mapping {
     Mapping {
         file: 3,
@@ -49,7 +51,7 @@ fn build(b: Bindings, p: Private, plan: Plan, k: Kernel<'_>) -> io::Result<v7::P
 
 fn run(job: &v7::Prepared, xyz: [u32; 3]) -> [Job; 2] {
     let mut result = [*job.helper(), *job.consumer()];
-    let params: [f32; 21] = std::array::from_fn(|i| {
+    let params: [f32; 22] = std::array::from_fn(|i| {
         let at = 336 + 4 * i;
         f32::from_le_bytes(result[0][at..at + 4].try_into().unwrap())
     });

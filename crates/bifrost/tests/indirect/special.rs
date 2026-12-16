@@ -7,6 +7,67 @@ fn outcome(p: &Prepared, x: u32) -> Result<Completion, Error> {
 }
 
 #[test]
+fn gles_y_limit_applies_only_to_empty_grids_with_explicit_opt_in() {
+    let indexed = Plan::new(3, 4, 12, false).unwrap();
+    let scalar = Plan::scalar(4, false).unwrap();
+    let scalar_pair = |plan: Plan| {
+        let mut code = isa::alu(0, Alu::Uniform(0), true).unwrap().to_vec();
+        code.extend(isa::store_and_end(0).unwrap());
+        code.extend([0; PREFETCH_PADDING]);
+        let direct = encode_scalar_compute(
+            A.consumer,
+            A.consumer_code,
+            code.len() as u64,
+            A.output,
+            &[3],
+        )
+        .unwrap();
+        plan.prepare(A, &direct, &code).unwrap()
+    };
+    for (default, gles) in [
+        (prepare(indexed), prepare(indexed.with_gles_limits())),
+        (scalar_pair(scalar), scalar_pair(scalar.with_gles_limits())),
+    ] {
+        assert_eq!(&default.helper()[..420], &gles.helper()[..420]);
+        assert_eq!(word(default.helper(), 420), 1f32.to_bits());
+        assert_eq!(word(gles.helper(), 420), 65535f32.to_bits());
+        assert_eq!(default.consumer(), gles.consumer());
+        assert_eq!(default.atomic_program(), None);
+        assert!(!gles.plan().is_atomic_unbound());
+        for (p, is_gles) in [(&default, false), (&gles, true)] {
+            let check = |args| {
+                let (h, c) = execute(p, args);
+                p.completed(&h, &c)
+            };
+            for zero in [[0, 2, 1], [4, 65535, 0], [0, 65535, 1]] {
+                assert_eq!(
+                    check(zero),
+                    if is_gles {
+                        Ok(Completion::Zero)
+                    } else {
+                        Err(Error::InvalidExtent)
+                    }
+                );
+            }
+            for bad in [
+                [1, 2, 1],
+                [1, 65535, 1],
+                [0, 65536, 1],
+                [65536, 1, 0],
+                [1, 65536, 0],
+                [0, 0, 2],
+            ] {
+                assert_eq!(check(bad), Err(Error::InvalidExtent));
+            }
+            assert_eq!(check([1, 1, 1]), Ok(Completion::Executed(p.plan().grid())));
+            assert_eq!(check([1, 0, 1]), Ok(Completion::Zero));
+        }
+    }
+    let address = Plan::address(1, 1).unwrap();
+    assert_eq!(address.with_gles_limits(), address);
+}
+
+#[test]
 fn scalar_uses_at_most_one_group_even_with_a_large_robust_binding() {
     for range in [1, 3, 4, 5, 65536] {
         for robust in [false, true] {

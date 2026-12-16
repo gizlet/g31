@@ -15,6 +15,7 @@ impl Plan {
             stride: 0,
             range: 0,
             guarded: false,
+            empty_y_limit: 1,
         })
     }
 

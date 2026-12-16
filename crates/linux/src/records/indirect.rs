@@ -13,6 +13,7 @@ use g31_bifrost::indirect::{
     self as v7, ARGUMENT_BYTES, Job, PATCH_BYTES, PATCH_OFFSET, Plan, Record,
 };
 
+mod atomic;
 mod graph;
 use graph::Private;
 pub(crate) use graph::{HelperGraph, helper_chain};
@@ -174,6 +175,7 @@ impl<'a> Kernel<'a> {
 #[derive(Clone, Copy)]
 enum Consumer<'a> {
     Standard(Kernel<'a>),
+    Atomic(crate::AtomicProgram),
     Workgroup {
         limits: workgroup::Limits,
         bias: u32,
@@ -183,7 +185,7 @@ enum Consumer<'a> {
 impl Consumer<'_> {
     fn local(self, plan: Plan, sink: u64) -> io::Result<Option<workgroup::Config>> {
         match self {
-            Self::Standard(_) => Ok(None),
+            Self::Standard(_) | Self::Atomic(_) => Ok(None),
             Self::Workgroup { limits, .. } => {
                 let guard = plan.guard(sink).map_err(io::Error::other)?;
                 limits.configure(plan.grid(), guard).map(Some)
@@ -199,6 +201,9 @@ impl Consumer<'_> {
     ) -> io::Result<v7::Prepared> {
         match (self, wls) {
             (Self::Standard(k), None) => k.arm(plan, a, code),
+            (Self::Atomic(program), None) => plan
+                .prepare_atomic(a, program, code)
+                .map_err(io::Error::other),
             (Self::Workgroup { bias, .. }, Some((mapping, config))) => {
                 let wls = mapping.gpu_va;
                 let image = config.image(a.consumer, a.consumer_code, a.output, bias, wls)?;
@@ -252,6 +257,7 @@ impl Dispatch {
             .transpose()?;
         let code = match (kernel, local) {
             (Consumer::Standard(k), None) => k.binary(plan, sink_va)?,
+            (Consumer::Atomic(program), None) => Cow::Owned(program.code()),
             (Consumer::Workgroup { .. }, Some(config)) => Cow::Owned(config.code()?),
             _ => return Err(invalid("inconsistent indirect WLS configuration")),
         };
@@ -356,6 +362,11 @@ fn check_jobs(
         .map_err(io::Error::other)
 }
 
+enum StorageProfile {
+    Device { robust: bool },
+    Gles,
+}
+
 impl Device {
     /// Submit a private GPU argument reader immediately before its terminal
     /// consumer. The returned software fence includes the writeback audit.
@@ -377,14 +388,73 @@ impl Device {
         deps: &[&Fence],
     ) -> io::Result<Fence> {
         let bindings = Bindings::new(self, dest, offset, range, args, arg_offset)?;
+        self.dispatch_storage_indirect(
+            program,
+            local_x,
+            bindings,
+            dest,
+            args,
+            deps,
+            StorageProfile::Device { robust },
+        )
+    }
+
+    /// GLES advertises a wider Y axis for image work. Zero X or Z
+    /// suppresses a storage dispatch for every valid Y, including Y > 1.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Separate effective output and command windows"
+    )]
+    pub fn dispatch_gles_indirect(
+        &self,
+        program: RobustProgram<'_>,
+        local_x: u32,
+        dest: &Buffer,
+        offset: u64,
+        range: u64,
+        args: &Buffer,
+        arg_offset: u64,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        let bindings = Bindings::new(self, dest, offset, range, args, arg_offset)?;
+        self.dispatch_storage_indirect(
+            program,
+            local_x,
+            bindings,
+            dest,
+            args,
+            deps,
+            StorageProfile::Gles,
+        )
+    }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Validated address metadata accompanies the pinned buffers"
+    )]
+    fn dispatch_storage_indirect(
+        &self,
+        program: RobustProgram<'_>,
+        local_x: u32,
+        bindings: Bindings,
+        dest: &Buffer,
+        args: &Buffer,
+        deps: &[&Fence],
+        profile: StorageProfile,
+    ) -> io::Result<Fence> {
         let grid = Dispatch1D::new(1, local_x).map_err(io::Error::other)?;
         let (first, last) = program.kernels(grid)?;
+        let range = bindings.range;
+        let robust = matches!(profile, StorageProfile::Device { robust: true });
         let plan = if matches!(program, RobustProgram::Scalar(..)) {
             Plan::scalar(range, robust)
         } else {
             Plan::new(local_x, first.stride()?, range, robust)
         }
         .map_err(io::Error::other)?;
+        let plan = match profile {
+            StorageProfile::Gles => plan.with_gles_limits(),
+            StorageProfile::Device { .. } => plan,
+        };
         self.launch_indirect(
             Consumer::Standard(first),
             last,

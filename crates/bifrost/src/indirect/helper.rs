@@ -7,7 +7,8 @@ use crate::polygon::Builder;
 use std::sync::OnceLock;
 
 const FIXED: usize = 4;
-const PARAMS: usize = FIXED + 17;
+const EMPTY_Y: usize = FIXED + 17;
+const PARAMS: usize = EMPTY_Y + 1;
 
 pub fn kernel() -> Result<&'static Kernel, Error> {
     static TEMPLATE: OnceLock<Result<Kernel, Error>> = OnceLock::new();
@@ -21,7 +22,9 @@ fn compile() -> Result<Kernel, Error> {
     let [x, y, z] = [0, 4, 8].map(|at| b.load_u32(at));
     // Reject invalid input even when another dimension is zero.
     let in_range = b.ge(b.literal(GROUP_MAX as f32), x, one, zero);
-    let in_range = b.ge(one, y, in_range, zero);
+    // Use the advertised Y limit only where no lane can execute.
+    let y_limit = b.gt(b.min(x, z), zero, one, b.uniform(EMPTY_Y as u8));
+    let in_range = b.ge(y_limit, y, in_range, zero);
     let in_range = b.ge(one, z, in_range, zero);
     let nonzero = b.gt(x, zero, one, zero);
     let nonzero = b.eq(y, one, nonzero, zero);
@@ -83,10 +86,11 @@ impl Plan {
             self.limit as f32,
             groups as f32,
         ]);
-        for (k, out) in p[FIXED..].iter_mut().enumerate() {
+        for (k, out) in p[FIXED..EMPTY_Y].iter_mut().enumerate() {
             let y = x + k as u32;
             *out = f32::from_bits(x | x << 5 | x << 10 | y << 16 | y << 22 | x << 28);
         }
+        p[EMPTY_Y] = self.empty_y_limit as f32;
         p
     }
 }
