@@ -215,6 +215,22 @@ coordinates, indexed uniform blocks and a flat vertex attribute.
 The tests check both the declared sampler type and the retrieved
 values, including the high bit of a 32-bit component.
 
+For integer buffer samplers, local scalars and vectors preserve the
+raw 32-bit lanes through addition, subtraction, multiplication, bitwise
+AND, OR, XOR and shifts. A decimal integer or a constant expression
+must supply each shift count in the range 0 through 31. A signed
+left operand uses arithmetic right shift. An unsigned left operand
+uses logical right shift. The expression tree records the conversion
+point separately, so two large integers can cancel before any loss of
+precision. The [word tests](../crates/compiler/tests/texel_buffer/integers.rs)
+also split each R32UI value into four bytes before converting to color.
+The application updates two neighboring words in three writes of three,
+two and three bytes. The middle update crosses their boundary.
+
+This path supports a single fetch and floating-point color outputs.
+It does not yet implement arbitrary control flow, integer attachment
+exports, or dynamic shift counts.
+
 The [recorder](../crates/core/src/gl/texture/buffer/capture.rs) freezes the
 complete visible slice. It can reuse a live CPU snapshot of the same
 format and bytes. Pending GPU writes may require readback. The recorder

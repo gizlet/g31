@@ -1,7 +1,7 @@
-/* Each row tests one integer TBO format. Read small values on the left
- * and high bits on the right, including the default 0, 0, 1 expansion. */
+/* Check integer TBO formats, then preserve raw words through signed
+ * arithmetic or unsigned byte extraction before converting to float. */
 #define PROBE_NAME "integer texels"
-#define PROBE_SCENES 2
+#define PROBE_SCENES 4
 #define EXTRA_PROCEDURES(X)                                      \
     X(glActiveTexture, PFNGLACTIVETEXTUREPROC)                   \
     X(glBindTexture, PFNGLBINDTEXTUREPROC)                       \
@@ -10,13 +10,14 @@
     X(glGenTextures, PFNGLGENTEXTURESPROC)                       \
     X(glGetTexLevelParameteriv, PFNGLGETTEXLEVELPARAMETERIVPROC) \
     X(glTexBuffer, PFNGLTEXBUFFERPROC)                           \
+    X(glUniform1f, PFNGLUNIFORM1FPROC)                           \
     X(glUniform1i, PFNGLUNIFORM1IPROC)                           \
     X(glUniform4f, PFNGLUNIFORM4FPROC)                           \
     X(glVertexAttribIPointer, PFNGLVERTEXATTRIBIPOINTERPROC)
 #include "gl-probe.h"
 
 enum { UNIT = 2, POINT = 3, HALF = SIDE / 2, TBO = GL_TEXTURE_BUFFER };
-enum { LITERAL, BLOCK, FLAT };
+enum { LITERAL, BLOCK, FLAT, WORDS };
 static const struct format {
     GLenum type[2];
     unsigned lanes, bytes;
@@ -36,7 +37,12 @@ static const char *const fragment[] = {
     "layout(std140) uniform Pick {int pick;};\n"
     "void main(){result=vec4(texelFetch(src,pick))*scale+bias;}\n",
     "flat in int coord;\n"
-    "void main(){result=vec4(texelFetch(src,coord))*scale+bias;}\n"
+    "void main(){result=vec4(texelFetch(src,coord))*scale+bias;}\n",
+    "layout(std140) uniform Pick {int pick;};\n"
+    "void main(){int s=texelFetch(src,pick).r;result=vec4(float((s+1073741824)*3-7))*scale;}\n",
+    "layout(std140) uniform Pick {int pick;};\n"
+    "void main(){uint u=texelFetch(src,pick).r;"
+    "result=vec4(uvec4(u,u>>8u,u>>16u,u>>24u)&uvec4(255u))*scale;}\n"
 };
 
 static bool program(GLuint p, unsigned profile, unsigned scene, unsigned route)
@@ -52,8 +58,9 @@ static bool program(GLuint p, unsigned profile, unsigned scene, unsigned route)
     const char *fs[] = {
         version[profile], profile == ES ? "uniform highp " : "uniform ",
         scene ? "usamplerBuffer src;\n" : "isamplerBuffer src;\n",
-        "uniform vec4 scale;uniform vec4 bias;\n", plain ? "" : "layout(location=0) ",
-        "out vec4 result;\n", fragment[route]
+        route == WORDS ? "uniform float scale;\n" : "uniform vec4 scale;uniform vec4 bias;\n",
+        plain ? "" : "layout(location=0) ", "out vec4 result;\n",
+        fragment[route == WORDS ? WORDS + scene : route]
     };
     TEST(p && shader_source(p, GL_VERTEX_SHADER, profile, 7, vs));
     TEST(shader_source(p, GL_FRAGMENT_SHADER, profile, 7, fs));
@@ -62,7 +69,7 @@ static bool program(GLuint p, unsigned profile, unsigned scene, unsigned route)
     TEST(link_program(p, profile));
     if (flat)
         TEST(glGetAttribLocation(p, "first") == 1);
-    if (route == BLOCK) {
+    if (route == BLOCK || route == WORDS) {
         GLuint block = glGetUniformBlockIndex(p, "Pick");
         TEST(block != GL_INVALID_INDEX);
         glUniformBlockBinding(p, block, POINT);
@@ -76,11 +83,19 @@ static bool program(GLuint p, unsigned profile, unsigned scene, unsigned route)
     GLint type = 0;
     glGetActiveUniformsiv(p, 1, &index, GL_UNIFORM_TYPE, &type);
     TEST(type == (scene ? GL_UNSIGNED_INT_SAMPLER_BUFFER : GL_INT_SAMPLER_BUFFER));
-    GLint sampler = glGetUniformLocation(p, name), bias = glGetUniformLocation(p, "bias");
-    TEST(sampler >= 0 && bias >= 0);
+    GLint sampler = glGetUniformLocation(p, name);
+    TEST(sampler >= 0);
     glUniform1i(sampler, UNIT);
-    GLfloat shift = scene ? 0 : 128.0f / 255;
-    glUniform4f(bias, shift, shift, shift, shift);
+    if (route == WORDS) {
+        GLint scale = glGetUniformLocation(p, "scale");
+        TEST(scale >= 0);
+        glUniform1f(scale, 1.0f / 255);
+    } else {
+        GLint bias = glGetUniformLocation(p, "bias");
+        TEST(bias >= 0);
+        GLfloat shift = scene ? 0 : 128.0f / 255;
+        glUniform4f(bias, shift, shift, shift, shift);
+    }
     CHECK_GL();
     return true;
 }
@@ -129,6 +144,53 @@ static bool stripe(GLuint p, GLuint data, unsigned scene, unsigned row, unsigned
     return true;
 }
 
+/* The first and last words stay untouched. Two adjacent 32-bit values
+ * may differ only in a low bit that a conversion to float would lose. */
+static const uint32_t packed[] = {
+    0x00000000u, 0xffffffffu, 0x80000000u, 0x7fffffffu,
+    0x7fa12345u, 0xffc05aa5u, 0x7fc00001u, 0x7fc00002u,
+    0x01000000u, 0x01000001u, 0x12345678u, 0x89abcdefu,
+    0x00000001u, 0x00ff00ffu, 0x3f800001u, 0xa5c3e709u
+};
+static const uint32_t increments[] = {3, 4, 5, 17, 29, 43, 64, 85, 7, 8, 9, 19, 31, 47, 65, 84};
+
+static bool words(unsigned profile, bool unsig, GLuint data)
+{
+    GLuint p = glCreateProgram();
+    TEST(program(p, profile, unsig, WORDS));
+    uint32_t storage[4] = {0xc000000cu, 0xc000000cu, 0xc0000012u, 0xc0000012u};
+    glBufferData(TBO, sizeof(storage), storage, GL_DYNAMIC_DRAW);
+    glTexBuffer(TBO, unsig ? GL_R32UI : GL_R32I, data);
+    for (unsigned row = 0; row < 8; ++row) {
+        for (unsigned i = 0; i < 2; ++i) {
+            const unsigned at = 2 * row + i;
+            storage[1 + i] = unsig ? packed[at] : 0xc0000000u + increments[at];
+        }
+        /* The middle write updates the last byte of one word and the
+         * first byte of the next. No draw sees an incomplete pair. */
+        const GLubyte *pair = (const GLubyte *)&storage + sizeof(storage[0]);
+        glBufferSubData(TBO, 4, 3, pair);
+        glBufferSubData(TBO, 7, 2, pair + 3);
+        glBufferSubData(TBO, 9, 3, pair + 5);
+        for (GLint pick = 1; pick <= 2; ++pick) {
+            glBufferSubData(GL_UNIFORM_BUFFER, 256, sizeof(pick), &pick);
+            glViewport((pick - 1) * HALF, (GLint)row, HALF, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            CHECK_GL();
+#ifdef G31_UBO_RECORD
+            TEST(dispatch->pending());
+#endif
+        }
+    }
+    const void *raw = glMapBufferRange(TBO, 0, sizeof(storage), GL_MAP_READ_BIT);
+    TEST(raw);
+    bool intact = !memcmp(raw, storage, sizeof(storage));
+    TEST(glUnmapBuffer(TBO) && intact);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    return true;
+}
+
 #ifndef G31_UBO_RECORD
 static bool pixels(unsigned scene, unsigned rows)
 {
@@ -145,7 +207,20 @@ static bool pixels(unsigned scene, unsigned rows)
     for (unsigned y = 0; y < SIDE; ++y) {
         for (unsigned x = 0; x < SIDE; ++x) {
             GLubyte want[4] = {0};
-            if (y < rows) {
+            if (scene >= 2) {
+                const unsigned at = y * 2 + (x >= HALF);
+                if (y >= 8) {
+                    want[0] = want[2] = want[3] = 255;
+                } else if (scene == 2) {
+                    static const GLubyte signed_result[] = {
+                        2, 5, 8, 44, 80, 122, 185, 248, 14, 17, 20, 50, 86, 134, 188, 245
+                    };
+                    memset(want, signed_result[at], 4);
+                } else {
+                    for (unsigned k = 0; k < 4; ++k)
+                        want[k] = (GLubyte)(packed[at] >> (8 * k));
+                }
+            } else if (y < rows) {
                 memcpy(want, absent[scene], 4);
                 const unsigned sample = x < HALF ? 0 : formats[y].bytes == 1 ? 1 : 2;
                 memcpy(want, expected[scene][sample], formats[y].lanes);
@@ -192,17 +267,23 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
 #ifdef G31_UBO_RECORD
     TEST(!dispatch->pending());
 #else
-    glClearColor(0, 0, 0, 0);
+    /* A zero word must be distinguishable from an unwritten pixel. */
+    GLfloat guard = scene >= 2 ? 1 : 0;
+    glClearColor(guard, 0, guard, guard);
     glClear(GL_COLOR_BUFFER_BIT);
 #endif
-    for (unsigned route = LITERAL; route <= FLAT; ++route) {
-        GLuint p = glCreateProgram();
-        TEST(program(p, profile, scene, route));
-        for (unsigned row = route * 3; row < (route == FLAT ? rows : route * 3 + 3); ++row)
-            for (unsigned half = 0; half < 2; ++half)
-                TEST(stripe(p, bo[2], scene, row, half));
-        glUseProgram(0);
-        glDeleteProgram(p);
+    if (scene >= 2) {
+        TEST(words(profile, scene == 3, bo[2]));
+    } else {
+        for (unsigned route = LITERAL; route <= FLAT; ++route) {
+            GLuint p = glCreateProgram();
+            TEST(program(p, profile, scene, route));
+            for (unsigned row = route * 3; row < (route == FLAT ? rows : route * 3 + 3); ++row)
+                for (unsigned half = 0; half < 2; ++half)
+                    TEST(stripe(p, bo[2], scene, row, half));
+            glUseProgram(0);
+            glDeleteProgram(p);
+        }
     }
     glBufferData(TBO, 0, NULL, GL_DYNAMIC_DRAW);
     CHECK_GL();
@@ -213,6 +294,12 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     glDeleteBuffers(3, bo);
     glDeleteVertexArrays(1, &vao);
     CHECK_GL();
+    if (scene >= 2) {
+        printf(PREFIX "integer words %s %s draws=16 picks=1/2 updates=3+2+3 " RESULT "\n",
+               label[profile], scene == 2 ? "type=int format=R32I op=add/mul/sub" :
+                                           "type=uint format=R32UI op=shift/mask");
+        return true;
+    }
     printf(PREFIX "integers %s type=%s formats=%u draws=%u coordinates=literal/ubo/flat "
            "bits=8/16/32 alpha=default " RESULT "\n", label[profile],
            scene ? "uint" : "int", rows, rows * 2);

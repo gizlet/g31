@@ -63,6 +63,18 @@ fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Re
                     "missing or invalid {profile} {ty} buffer texels"
                 );
             }
+            for operation in [
+                "type=int format=R32I op=add/mul/sub",
+                "type=uint format=R32UI op=shift/mask",
+            ] {
+                let expected = format!(
+                    "{prefix}integer words {profile} {operation} draws=16 picks=1/2 updates=3+2+3 {result}"
+                );
+                ensure!(
+                    lines.next() == Some(expected.as_str()),
+                    "missing or invalid {profile} packed integer result {operation}"
+                );
+            }
             continue;
         }
         if let Selector::Flat = selector {
@@ -254,18 +266,24 @@ G31 record flat selectors verified profiles=3";
         const MODERN: &str = "CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
 integers GL core type=int formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
 integers GL core type=uint formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integer words GL core type=int format=R32I op=add/mul/sub draws=16 picks=1/2 updates=3+2+3 pixels=256
+integer words GL core type=uint format=R32UI op=shift/mask draws=16 picks=1/2 updates=3+2+3 pixels=256
 CPU reference GLES vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
 integers GLES type=int formats=10 draws=20 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
 integers GLES type=uint formats=10 draws=20 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integer words GLES type=int format=R32I op=add/mul/sub draws=16 picks=1/2 updates=3+2+3 pixels=256
+integer words GLES type=uint format=R32UI op=shift/mask draws=16 picks=1/2 updates=3+2+3 pixels=256
 integer texels verified profiles=2";
         const LEGACY: &str = "CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM 19.1.7, 128 bits)
 integers GL compat type=int formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
 integers GL compat type=uint formats=9 draws=18 coordinates=literal/ubo/flat bits=8/16/32 alpha=default pixels=256
+integer words GL compat type=int format=R32I op=add/mul/sub draws=16 picks=1/2 updates=3+2+3 pixels=256
+integer words GL compat type=uint format=R32UI op=shift/mask draws=16 picks=1/2 updates=3+2+3 pixels=256
 integer texels verified profiles=1";
         let records = MODERN
             .lines()
             .chain(LEGACY.lines())
-            .filter(|line| line.starts_with("integers "))
+            .filter(|line| line.starts_with("integers ") || line.starts_with("integer words "))
             .map(|line| {
                 format!(
                     "G31 record {}\n",
@@ -295,6 +313,11 @@ integer texels verified profiles=1";
                 ("literal/ubo/flat", "literal/flat"),
                 ("bits=8/16/32", "bits=8/16"),
                 ("alpha=default", "alpha=zero"),
+                ("format=R32UI", "format=R32I"),
+                ("op=shift/mask", "op=shift"),
+                ("op=add/mul/sub", "op=add/sub"),
+                ("picks=1/2", "picks=1/1"),
+                ("updates=3+2+3", "updates=4+4"),
                 ("verified profiles=", "profiles="),
             ] {
                 assert!(
