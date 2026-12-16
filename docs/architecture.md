@@ -926,17 +926,25 @@ nonempty submission on a G31 context without a render file.
 ### GLES storage buffer atomics
 
 The [compute parser](../crates/compiler/src/glsl/compute/atomic.rs) accepts
-one highp unsigned atomic operation per invocation. The read/write
-std430 block contains a uint counter or an unsized uint array with
-the counter at element zero. The optional old value goes to element
+one highp integer atomic operation per invocation. The read/write
+std430 block contains an int or uint counter, either a scalar or element
+zero in an unsized array. The index must evaluate to zero without any
+uniforms or invocation inputs. The optional old value goes to element
 one plus global X. A discarded return still executes the operation.
 The [v7 compiler](../crates/bifrost/src/atomic.rs) supports atomicAdd,
 atomicMin, atomicMax, atomicAnd, atomicOr, atomicXor, atomicExchange
 and atomicCompSwap. Compare comes before replacement. See
 [ESSL 3.10 §8.11](https://registry.khronos.org/OpenGL/specs/es/3.1/GLSL_ES_Specification_3.10.pdf#page=139)
 and [ESSL 3.20 §8.11](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=167).
-The operand expressions can use constants, scalar uint uniforms and
-up to 64 live terms of wrapping addition, subtraction and multiplication.
+Both operands of a compare-and-swap must match the counter type.
+Signed min and max use operation codes 8 and 9 in both the atomic
+message and its return processing. Unsigned min and max use 10 and 11.
+The other operations use the same 32-bit representation for both types.
+Expressions allow int and uint literals in decimal, octal or hexadecimal,
+integer constructors, scalar uniforms and up to 64 live terms of wrapping
+addition, subtraction and multiplication. Explicit integer conversions
+preserve all bits. Signed GL uniforms use glUniform1i or glUniform1iv
+and retain the full range through queries and program switches.
 The linker keeps active locations, including sparse ones. The dispatch
 takes a snapshot of these invocation-invariant inputs. The read,
 modification and optional return of the shared word execute on JS1.
@@ -969,12 +977,12 @@ The [EGL application](../crates/egl/tests/compute.c) checks all eight
 operations at a nonzero binding offset, including unsigned wraparound,
 a successful compare-and-swap and a failed comparison. It verifies the
 multiset of returned values without requiring a particular workgroup
-order. Each ESSL version checks 287 returns and 21 updates with
+order. Each unsigned ESSL case checks 287 returns and 21 updates with
 discarded results. The latter feed an indirect dispatch without a CPU
 read in between. [Host instruction tests](../crates/compiler/tests/atomic.rs)
 decode the same shaders. Software reference results, disassembly and
 simulated serialization do not establish physical atomicity, cache
-visibility or contention cost. Signed and shared-memory atomics,
+visibility or contention cost. Shared-memory atomics,
 invocation-dependent operands and general SSBO access remain unsupported.
 
 To compare GPU copies when preparing atomic counters and result arrays,
@@ -1112,25 +1120,28 @@ decodes producer stores, helper execution and the resulting image jobs.
 The software reference and descriptor models cannot establish prefetch,
 cache visibility or NULL retirement on a board.
 
-### Unsigned image atomics
+### Integer image atomics
 
-The [unsigned image compiler](../crates/compiler/src/glsl/compute/word.rs)
+The [integer image compiler](../crates/compiler/src/glsl/compute/word.rs)
 accepts ESSL 3.20 imageAtomicAdd, Min, Max, And, Or, Xor, Exchange and
-CompSwap on one r32ui highp uimage2D. Optional old values go to an
-independent std430 uint array indexed by global X starting at element
-zero. The coordinate is an ivec2 of signed integer literals. Supported
-data operands are the same as for [SSBO atomics](#gles-storage-buffer-atomics).
+CompSwap on one r32i highp iimage2D or r32ui highp uimage2D. Optional
+old values go to a matching std430 int or uint array indexed by global X
+starting at element zero. An ivec2 constructor takes one or two scalar
+integer expressions. Coordinates and operands share the same uniform
+snapshot before any waits for earlier writes. Both support the integer
+expressions used for [SSBO atomics](#gles-storage-buffer-atomics).
+Invocation-dependent addresses are outside this subset.
 A standalone atomic keeps its side effect. Reading the red component
 with imageLoad is available in this subset in ESSL 3.10 and 3.20.
 This implementation does not advertise GL_OES_shader_image_atomic
 for 3.1. See [ESSL 3.20 §8.12](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=168).
 
-Immutable R32UI storage and a same-size R32UI view of immutable RGBA8
-storage use the texture's original format on publication, following
+Immutable R32I, R32UI and RGBA8 textures retain their original storage
+format when written through a compatible four-byte image view, following
 [ES 3.2 §8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=238).
-Only the image unit interprets the shared word as uint. The storage
+The image view determines how comparisons interpret the shared word. The storage
 format determines [filter completeness](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=224).
-For R32UI use NEAREST magnification and NEAREST or
+For R32I and R32UI use NEAREST magnification and NEAREST or
 NEAREST_MIPMAP_NEAREST minification. Missing or incomplete images,
 absent mip levels and out-of-bounds texels return zero to the stream
 without touching an image. The [v7 program](../crates/bifrost/src/word.rs)
@@ -1151,19 +1162,27 @@ A write starts from an exact copy of all visible texel words. The
 [GPU row copy](../crates/linux/src/blit/rows.rs) handles both pitches
 and leaves padding untouched. There is no normalized color conversion.
 
-R32UI uploads use RED_INTEGER and UNSIGNED_INT. The [readback path](../crates/abi/src/pixel.rs)
-supports RED_INTEGER and RGBA_INTEGER with UNSIGNED_INT, returning
+Integer uploads use RED_INTEGER with INT for R32I or UNSIGNED_INT for
+R32UI. The [readback path](../crates/abi/src/pixel.rs) supports RED_INTEGER
+and RGBA_INTEGER with the corresponding component type, returning
 (r, 0, 0, 1) for an expanded texel. Row skips, packing, clipped regions,
 buffer offsets and bounded read limits include the full integer width.
-Normalized draws, filtered sampling, normalized blits and generated
-mipmaps are unavailable for these integer levels.
+Every level of a mip chain must match the component type at its base.
+Normalized draws, filtered sampling, framebuffer-to-texture copies, blits
+and generated mipmaps are unavailable for these integer levels.
 
-The [application](../crates/egl/tests/compute.c) exercises both storage
-types with a 13 × 7 texture, three levels, and all groups contending at
+The [application](../crates/egl/tests/compute.c) exercises unsigned
+views of R32UI and RGBA8 with a 13 × 7 texture, three levels, and all groups contending at
 (2, 1) in level 1. Each format checks 287 returned values, 21 discarded
 updates, two add-zero queries, one load, six invalid accesses, 1,798
 stream guards and 2,576 framebuffer pixels. The indirect arguments
-include an empty grid and GPU-written counts. The host tests cannot
+include an empty grid and GPU-written counts.
+
+The [signed cases](../crates/compiler/tests/atomic/signed.rs) exercise
+SSBOs in ESSL 3.10 and 3.20, plus R32I and RGBA8 storage in 3.20.
+Each checks 245 old values, 14 discarded updates, one query and 1,194
+guard words. The final value is −16,777,217. Each signed image case
+also checks 1,792 framebuffer pixels. The host tests cannot
 establish actual cache visibility, prefetch or physical contention.
 
 ## GLES indirect draws

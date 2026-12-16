@@ -97,6 +97,25 @@ pub(super) fn reference(text: &str, bits: &str, es31: bool) -> Result<()> {
                 ),
             )?;
         }
+    }
+    for (storage, counter, pixels) in [
+        ("SSBO", "int", 0),
+        ("R32I", "R32I", 1792),
+        ("RGBA8", "R32I", 1792),
+    ] {
+        if es31 && storage != "SSBO" {
+            continue;
+        }
+        expect(
+            &mut log,
+            &format!(
+                "signed-atomics glsl={version} storage={storage} counter={counter} local=7 \
+                 offset=64 ops=8 returned=245 discarded=14 queries=1 indirect=0/5 \
+                 args=matched guards=1194 pixels={pixels} final=-16777217"
+            ),
+        )?;
+    }
+    if !es31 {
         block(&mut log, "Results", "pixels", 1, true)?;
         let mut bias = None;
         for indirect in [false, true] {
@@ -139,6 +158,9 @@ mod tests {
   generated indirect groups=1/5/0/2, mixed arguments and preserved suffix verified\n";
     const IMAGES: &str = "image-atomics glsl=320 storage=R32UI view=R32UI unit=3 mip=1 xy=2,1 ops=8 returned=287 discarded=21 queries=3 invalid=6 indirect=0/5/2/1 args=matched guards=1798 pixels=2576 final=245
 image-atomics glsl=320 storage=RGBA8 view=R32UI unit=3 mip=1 xy=2,1 ops=8 returned=287 discarded=21 queries=3 invalid=6 indirect=0/5/2/1 args=matched guards=1798 pixels=2576 final=245\n";
+    const SIGNED_SSBO: &str = "storage=SSBO counter=int local=7 offset=64 ops=8 returned=245 discarded=14 queries=1 indirect=0/5 args=matched guards=1194 pixels=0 final=-16777217";
+    const SIGNED_IMAGES:&str="signed-atomics glsl=320 storage=R32I counter=R32I local=7 offset=64 ops=8 returned=245 discarded=14 queries=1 indirect=0/5 args=matched guards=1194 pixels=1792 final=-16777217
+signed-atomics glsl=320 storage=RGBA8 counter=R32I local=7 offset=64 ops=8 returned=245 discarded=14 queries=1 indirect=0/5 args=matched guards=1194 pixels=1792 final=-16777217\n";
     const FMA: &str = "Results binding=1 dataSize=16 active=1 variable=0 compute=0
   pixels[0] type=0x1406 size=0 offset=0 stride=4 block=0 topSize=1 topStride=0 compute=0
   x location=2 type=0x1406
@@ -164,6 +186,11 @@ llvmpipe compute reference passed";
         s.push_str(&format!("atomics glsl={} local=7 binding=2 offset=64 ops=8 returned=287 discarded=21 indirect=0/5/2/1 wraps=1 cas=245 guards=16+17 args=matched\n",if es31 {310}else{320}));
         if !es31 {
             s.push_str(IMAGES);
+        }
+        let version = if es31 { 310 } else { 320 };
+        s.push_str(&format!("signed-atomics glsl={version} {SIGNED_SSBO}\n"));
+        if !es31 {
+            s.push_str(SIGNED_IMAGES);
             s.push_str(FMA);
         }
         s.push_str(END);
@@ -200,6 +227,42 @@ llvmpipe compute reference passed";
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn signed_atomics_need_the_exact_result_and_both_image_formats() {
+        for es31 in [true, false] {
+            let log = sample(es31);
+            for field in [
+                "counter=int",
+                "returned=245",
+                "discarded=14",
+                "queries=1",
+                "indirect=0/5",
+                "guards=1194",
+                "pixels=0",
+                "final=-16777217",
+            ] {
+                assert!(
+                    reference(&log.replacen(field, "", 1), "128", es31).is_err(),
+                    "{field}"
+                );
+            }
+            assert!(reference(&log.replace("-16777217", "-16777216"), "128", es31).is_err());
+        }
+        let es32 = sample(false);
+        for (from, to) in [
+            ("storage=R32I ", "storage=RGBA8 "),
+            ("counter=R32I", "counter=R32UI"),
+            ("pixels=1792", "pixels=0"),
+        ] {
+            assert!(
+                reference(&es32.replacen(from, to, 1), "128", false).is_err(),
+                "{from}"
+            );
+        }
+        let wrong = sample(true).replace(END, &format!("{SIGNED_IMAGES}{END}"));
+        assert!(reference(&wrong, "128", true).is_err());
     }
 
     #[test]

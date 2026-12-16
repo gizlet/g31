@@ -298,3 +298,6 @@ fn atomic_builtins_cannot_be_called_through_shadowing_variables() {
 
 #[path = "atomic/word.rs"]
 mod word;
+
+#[path = "atomic/signed.rs"]
+mod signed;
