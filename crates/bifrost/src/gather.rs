@@ -223,7 +223,7 @@ impl Plan {
 
 // Retain every guard byte. A fixed-size equality check lets the compiler
 // use wide loads even when a short stream leaves almost 40 KiB of padding.
-fn uniform<const BYTE: u8>(bytes: &[u8]) -> bool {
+pub(crate) fn uniform<const BYTE: u8>(bytes: &[u8]) -> bool {
     let (blocks, tail) = bytes.as_chunks::<64>();
     blocks.iter().all(|b| *b == [BYTE; 64]) && tail.iter().all(|&b| b == BYTE)
 }

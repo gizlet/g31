@@ -12,6 +12,7 @@ pub mod blit;
 mod compute;
 mod decode;
 pub mod dot;
+pub mod draw_indirect;
 pub mod feedback;
 mod frame;
 pub mod gather;
