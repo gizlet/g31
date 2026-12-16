@@ -747,6 +747,7 @@ pub fn vk_commands() -> Result<()> {
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     timestamps(&proof, None)?;
     draw_parameters(&proof, None)?;
+    indexed::loader(&proof)?;
     indirect_dispatch(&proof)?;
     robust_buffers(&proof, None)?;
     workgroup(&proof, None)?;

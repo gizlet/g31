@@ -244,7 +244,28 @@ unsafe fn record_indices(
     }
 }
 
-fn exercise(d: &ash::Device, coherent: u32, bits: u32, case: Case) {
+pub(in crate::device::tests) fn capture(
+    d: &ash::Device,
+    format: vk::Format,
+    dynamic: bool,
+    wide: bool,
+    copy: bool,
+) {
+    exercise(
+        d,
+        1,
+        None,
+        Case {
+            format,
+            dynamic,
+            wide,
+            copy,
+        },
+    )
+}
+
+fn exercise(d: &ash::Device, coherent: u32, readback: Option<u32>, case: Case) {
+    let bits = readback.unwrap_or_default();
     let Case {
         format,
         dynamic,
@@ -271,7 +292,7 @@ fn exercise(d: &ash::Device, coherent: u32, bits: u32, case: Case) {
     );
     let src = copy.then(|| Storage::new(d, coherent, 28, len, vk::BufferUsageFlags::TRANSFER_SRC));
     vbo.initialize(&vertices);
-    // SAFETY: one isolated CPU device, coherent allocations and no
+    // SAFETY: an isolated test device, coherent allocations and no
     // mutation of any resource while its submission is pending.
     unsafe {
         let image = Image::allocate(d, format, Mode::Attachment, false, coherent, true, None);
@@ -387,6 +408,15 @@ fn exercise(d: &ash::Device, coherent: u32, bits: u32, case: Case) {
                 )
                 .unwrap();
                 d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
+                // Observe both synchronization primitives independently.
+                // Lavapipe can retire the fence before its host counter updates.
+                d.wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default()
+                        .semaphores(&[progress])
+                        .values(&[step]),
+                    5_000_000_000,
+                )
+                .unwrap();
                 assert_eq!(d.get_semaphore_counter_value(progress).unwrap(), step);
                 d.reset_fences(&[fence]).unwrap();
                 if let Some(q) = queries {
@@ -413,6 +443,9 @@ fn exercise(d: &ash::Device, coherent: u32, bits: u32, case: Case) {
                 ibo.verify(records);
                 if let Some(source) = &src {
                     source.verify(records);
+                }
+                if readback.is_none() {
+                    continue;
                 }
                 let pixels = image.read(d);
                 if let Some(at) = mismatch(&pixels, mirror, bgra) {
@@ -466,51 +499,84 @@ fn software_indexed_draw_reference() {
             .enumerate()
             .filter(|(_, t)| t.property_flags.contains(need))
             .fold(0, |m, (j, _)| m | 1 << j);
-        let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
-        for promoted in [false, true] {
-            let mut single = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
-                .shader_draw_parameters(true);
-            let mut aggregate =
-                vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
-            let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
-            let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
-                .synchronization2(true)
-                .dynamic_rendering(true);
-            let info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .push_next(&mut v12)
-                .push_next(&mut v13);
-            let info = if promoted {
-                info.push_next(&mut aggregate)
-            } else {
-                info.push_next(&mut single)
-            };
-            let d = i.create_device(p, &info, None).unwrap();
-            for dynamic in [false, true] {
-                for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
-                    for wide in [false, true] {
-                        for copy in [false, true] {
-                            exercise(
-                                &d,
-                                coherent,
-                                bits,
-                                Case {
-                                    format,
-                                    dynamic,
-                                    wide,
-                                    copy,
-                                },
-                            );
-                            let width = if wide { 32 } else { 16 };
-                            eprintln!(
-                                "software {name}, indexed draw promoted={promoted} dynamic={dynamic} format={} index={width} copy={copy} timestamp_bits={bits} modules=8 submissions=24 pixels=3072 A/B/A signed offsets, timeline and guards verified",
-                                format.as_raw()
-                            );
-                        }
+        readback_indices(&format!("software {name},"), coherent, bits, |info| {
+            i.create_device(p, info, None).unwrap()
+        });
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires a selected G31 render node and submits real indexed draws"]
+fn hardware_indexed_readback() {
+    let physical = crate::physical::diagnostic().expect("select a G31 render node");
+    let p = vk::PhysicalDevice::from_raw(ptr::from_ref(&physical).expose_provenance() as u64);
+    let bits = physical.clock().map_or(0, |clock| clock.valid_bits);
+    // SAFETY: the physical device remains live through all submissions.
+    readback_indices("hardware", 1, bits, |info| unsafe {
+        let mut handle = vk::Device::null();
+        assert_eq!(open(p, info, ptr::null(), &mut handle), vk::Result::SUCCESS);
+        ash::Device::load_with(
+            |name| proc_addr(handle, name.as_ptr()).map_or(ptr::null(), |f| f as *const c_void),
+            handle,
+        )
+    });
+}
+
+fn readback_indices(
+    label: &str,
+    coherent: u32,
+    bits: u32,
+    open: impl Fn(&vk::DeviceCreateInfo<'_>) -> ash::Device,
+) {
+    let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.])];
+    for promoted in [false, true] {
+        let mut single =
+            vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+        let mut aggregate =
+            vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .dynamic_rendering(true);
+        let base = vk::PhysicalDeviceFeatures::default().robust_buffer_access(promoted);
+        let info = vk::DeviceCreateInfo::default()
+            .enabled_features(&base)
+            .queue_create_infos(&queues)
+            .push_next(&mut v12)
+            .push_next(&mut v13);
+        let info = if promoted {
+            info.push_next(&mut aggregate)
+        } else {
+            info.push_next(&mut single)
+        };
+        let d = open(&info);
+        for dynamic in [false, true] {
+            for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
+                for wide in [false, true] {
+                    for copy in [false, true] {
+                        exercise(
+                            &d,
+                            coherent,
+                            Some(bits),
+                            Case {
+                                format,
+                                dynamic,
+                                wide,
+                                copy,
+                            },
+                        );
+                        let width = if wide { 32 } else { 16 };
+                        eprintln!(
+                            "{label} indexed draw promoted={promoted} dynamic={dynamic} format={} index={width} copy={copy} timestamp_bits={bits} modules=8 submissions=24 pixels=3072 A/B/A signed offsets, timeline and guards verified",
+                            format.as_raw()
+                        );
                     }
                 }
             }
+        }
+        unsafe {
             d.destroy_device(None);
         }
-    })
+    }
 }

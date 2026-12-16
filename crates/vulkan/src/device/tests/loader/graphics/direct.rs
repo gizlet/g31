@@ -1,6 +1,7 @@
 //! Compile with the real core. Observe the final draw arguments and the
 //! vertex stream selected on every replay without synthesizing any pixels.
 use super::*;
+pub(super) mod indexed;
 use crate::device::tests::draw::direct as scene;
 use g31_abi::{DrawValues, GraphicsSampling};
 
@@ -77,7 +78,7 @@ pub(super) unsafe extern "C" fn submit(
         || info.vertices == info.target
         || !matches!(
             (info.vertex_stride, info.vertex_count),
-            (12, 6 | 3066 | 3) | (8, 3)
+            (12 | 8, 6 | 3066 | 3)
         )
         || !PROGRAMS.lock().unwrap().contains(&Some(program.addr()))
     {
@@ -142,6 +143,9 @@ pub(in crate::device::tests::loader) unsafe fn capture(
     pattern: u32,
     data: *const u8,
 ) -> Option<Token> {
+    if let Some(result) = unsafe { indexed::copy(src, start, dst, offset, bytes, data) } {
+        return Some(result);
+    }
     let mut trace = TAIL.lock().unwrap();
     let trace = trace.as_mut()?;
     // The caller has validated the destination and holds the inline
@@ -326,6 +330,7 @@ pub(in crate::device::tests::loader) unsafe fn exercise(
             scene::exercise(&d, 1, format, dynamic, false);
             let batches = std::mem::take(&mut *BATCHES.lock().unwrap());
             verify(batches, format == vk::Format::B8G8R8A8_UNORM);
+            indexed::exercise(&d, format, dynamic, promoted);
             assert!(LOGGED.lock().unwrap().is_empty());
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
             assert_eq!(COMPILES.load(Ordering::SeqCst) - before, 8);

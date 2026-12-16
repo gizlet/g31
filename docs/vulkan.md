@@ -97,7 +97,7 @@ pipeline cache import. The original graphics table remains 80 bytes.
 The extended table adds separate compile and submit callbacks. The shader
 program can outlive its input bytecode and is shared across draws.
 
-For `vkCmdDraw` the [command stream](../crates/vulkan/src/device/graphics.rs)
+For `vkCmdDraw` the [command stream](../crates/vulkan/src/device/graphics/draw.rs)
 captures [BaseVertex](https://docs.vulkan.org/refpages/latest/refpages/source/BaseVertex.html)
 from firstVertex and [BaseInstance](https://docs.vulkan.org/refpages/latest/refpages/source/BaseInstance.html)
 from firstInstance. [DrawIndex](https://docs.vulkan.org/refpages/latest/refpages/source/DrawIndex.html)
@@ -113,9 +113,39 @@ VS push locations. The [draw workload](../crates/vulkan/src/device/tests/draw/di
 spans a 3,072-vertex draw, several instances, empty draws and a short
 vertex buffer. The [loader recorder](../crates/vulkan/src/device/tests/loader/graphics/direct.rs)
 checks the actual callback arguments. Lavapipe checks pixels independently
-in classic and dynamic rendering, with both color formats. Indexed and
-indirect graphics commands, instance-rate vertex streams and complete
-JM-15 hardware validation remain open.
+in classic and dynamic rendering, with both color formats.
+
+## Indexed triangle lists
+
+`vkCmdBindIndexBuffer` and `vkCmdDrawIndexed` accept unsigned 16-bit and
+32-bit indices on the same RG32F triangle path. The maximum advertised
+index is 0x00ffffff. Primitive restart, instance-rate vertex input,
+indirect graphics commands and `fullDrawIndexUint32` remain disabled.
+A signed vertexOffset supplies BaseVertex. The byte offset of the index
+binding, firstIndex in elements and batch position each apply once.
+
+The ICD negotiates `G31_GRAPHICS_INDEXED` before accessing the 104-byte
+graphics table. Its first 96 bytes retain the draw-parameter ABI.
+Each submission resolves both source bindings again. The current alias
+check rejects a color target overlapping any part of the vertex binding,
+even if the actual indices would use a disjoint subset. Copies and their
+INDEX_INPUT dependencies retire before [GPU gathering](../crates/bifrost/src/gather.rs).
+The JS1 program loads fresh indices, checks a signed address window and
+writes tightly packed XY bits to a 40 KiB private buffer. In robust mode
+a missing XY pair reads as zero. An ordinary out-of-bounds lane fails the
+submission. [Linux](../crates/linux/src/gather.rs) checks job completion,
+guards and per-lane status before passing the stream to the vertex shader.
+The CPU never needs to read back either input or the expanded positions.
+The queue reuses the stream only after its draw retires.
+
+[Reference replays](../crates/vulkan/src/device/tests/draw/direct/indexed.rs)
+change index contents after recording and split a visible quad across a
+batch boundary. Each software vector width covers 32 combinations of
+features, rendering modes, color formats, index widths and direct or
+staged uploads. The loader fixture observes the calls and simulates the
+two buffer operations. Only the isolated software ICD checks those pixels
+in CI. Real JS1 execution, cache visibility and JM-15 validation still
+require the selected board.
 
 ## Robust buffer access
 
@@ -849,7 +879,10 @@ unsafe ordinary writes also suppress execution and leave a failure marker.
 Robust programs retain all lanes of the last required workgroup. The
 [Linux submit path](../crates/linux/src/records/indirect.rs) checks the
 complete graph before upload. Two-phase visibility dispatches share a
-GPU snapshot of the argument words. Workgroup memory is sized for the
+GPU snapshot of the argument words. A single phase also uses a snapshot
+when the descriptor covers the argument span of the same BO. An ordinary
+range shorter than a workgroup gets a protected placeholder. Only an
+empty dispatch can succeed with that binding. Workgroup memory is sized for the
 largest admitted execution. After a successful kernel fence the driver
 checks the two private job images before publishing a successful result.
 
@@ -870,7 +903,7 @@ written after recording and late failures. The separate
 guard words under the Khronos validation layer. Neither test establishes
 that a G31 executed these instructions.
 
-The explicitly ignored `hardware_direct_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
+The explicitly ignored `hardware_direct_readback`, `hardware_indexed_readback`, `hardware_timestamp_readback`, `hardware_workgroup_readback`,
 `hardware_robust_reference`, `hardware_vertex_reference`,
 `hardware_arithmetic_reference`, `hardware_ballot_reference`, `hardware_subgroup_reference`, `hardware_visibility_reference`, `hardware_address_reference`, `hardware_spirv_readback`, `hardware_uniform_readback`,
 `hardware_transfer_compute_readback`,

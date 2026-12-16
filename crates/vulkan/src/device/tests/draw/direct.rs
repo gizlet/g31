@@ -4,7 +4,7 @@ use super::*;
 use crate::device::tests::storage::{GUARD, Storage};
 use msaa::{Image, Mode, Pixels};
 
-mod indexed;
+pub(in crate::device::tests) mod indexed;
 
 const TEST: &str = "device::tests::draw::direct::software_direct_reference";
 pub(in crate::device::tests) const FRAGMENT: &[u8] =

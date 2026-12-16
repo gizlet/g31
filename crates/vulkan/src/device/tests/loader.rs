@@ -349,6 +349,7 @@ fn loader_vk04_submit() {
         assert_eq!(props.limits.max_compute_work_group_size, [64, 1, 1]);
         assert_eq!(props.limits.max_compute_work_group_invocations, 64);
         assert_eq!(props.limits.max_compute_shared_memory_size, 256);
+        assert_eq!(props.limits.max_draw_indexed_index_value, 0x00ff_ffff);
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(0)
             .queue_priorities(&[1.0])];
@@ -973,11 +974,14 @@ fn loader_vk04_submit() {
             let mut flags = vk::PhysicalDeviceVulkan13Features::default()
                 .synchronization2(true)
                 .dynamic_rendering(true);
+            let mut timeline =
+                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let base =
                 vk::PhysicalDeviceFeatures::default().robust_buffer_access(enabled == Some(true));
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_features(&base)
+                .push_next(&mut timeline)
                 .push_next(&mut flags);
             let request = match enabled {
                 Some(true) => info.push_next(&mut aggregate),

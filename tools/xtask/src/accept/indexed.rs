@@ -43,6 +43,50 @@ pub(super) fn reference(log: &str, bits: &str) -> Result<()> {
     Ok(())
 }
 
+const CAPTURE: &str =
+    "modules=8 submissions=24 gathers=192 signed offsets, input replay and fences verified";
+
+pub(super) fn loader(log: &str) -> Result<()> {
+    let mut missing = cases();
+    for rest in log
+        .lines()
+        .filter_map(|line| line.strip_prefix("loader indexed draw "))
+    {
+        let (case, result) = rest
+            .split_once(" modules=")
+            .context("indexed loader capture")?;
+        ensure!(
+            CAPTURE.strip_prefix("modules=") == Some(result) && missing.remove(case),
+            "unexpected indexed capture {rest}"
+        );
+    }
+    ensure!(
+        missing.is_empty(),
+        "missing indexed loader cases {missing:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn require_all_replays_at_the_loader_boundary() {
+    let log = cases()
+        .into_iter()
+        .map(|case| format!("loader indexed draw {case} {CAPTURE}\n"))
+        .collect::<String>();
+    loader(&log).unwrap();
+    for change in [
+        "gathers=192",
+        "signed offsets",
+        "promoted=false",
+        "format=44",
+        "index=32",
+        "copy=true",
+    ] {
+        assert!(loader(&log.replacen(change, "", 1)).is_err());
+    }
+    assert!(loader(&log.repeat(2)).is_err());
+}
+
 #[test]
 fn require_both_index_widths_and_sources_in_every_mode() {
     let log = cases().into_iter().map(|case| {
