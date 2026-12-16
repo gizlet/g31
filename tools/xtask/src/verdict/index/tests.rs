@@ -1,6 +1,7 @@
 //! Synthetic inputs exercise only the decision logic. They never enter
 //! the application's evidence directory or qualify a real candidate.
 use super::*;
+mod dispatch;
 
 struct Fixture {
     root: std::path::PathBuf,

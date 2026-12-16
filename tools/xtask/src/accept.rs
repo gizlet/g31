@@ -884,13 +884,17 @@ fn outcome(failed: bool, missing: bool) -> (u8, &'static str) {
         (0, "pass")
     }
 }
-pub fn assess(command: &str) -> Result<Value> {
+pub fn assess(command: &str, options: &[String]) -> Result<Value> {
     ensure!(
         matches!(command, "accept" | "bench" | "test"),
         "unexpected action"
     );
     let mut steps = Vec::new();
     let profile = preflight::inspect("all")?;
+    let runs = Path::new("runs");
+    let selected = verdict::dispatch::Mode::parse(options)?;
+    let _coordinator = verdict::dispatch::lock(runs)?;
+    let session = verdict::dispatch::Session::begin(command, selected, runs, &_coordinator)?;
     let mut failed = false;
     if command != "bench" {
         failed |= !step(&mut steps, "host", verify);
@@ -910,13 +914,14 @@ pub fn assess(command: &str) -> Result<Value> {
     } else {
         manifest.is_file()
     };
-    let current = if built {
-        let doc: Value =
-            serde_json::from_slice(&fs::read(manifest).context("reading staged manifest")?)?;
-        doc["source_sha256"] == package::source_id()?
+    let pinned = if built {
+        let bytes = fs::read(manifest).context("reading staged manifest")?;
+        let doc: Value = serde_json::from_slice(&bytes)?;
+        (doc["source_sha256"] == package::source_id()?).then(|| build::digest(&bytes))
     } else {
-        false
+        None
     };
+    let current = pinned.is_some();
     let mut incomplete = !current;
     if current && command != "bench" {
         if build::native() {
@@ -945,7 +950,34 @@ pub fn assess(command: &str) -> Result<Value> {
         }
     }
     // On a failed rebuild never score an earlier package left under dist/.
-    let evidence = if current {
+    let mut submitted = false;
+    let mut dispatch = Value::Null;
+    let mut simulation = false;
+    let mut issue = None;
+    if let (Some(session), Some(pin)) = (session, pinned.as_deref()) {
+        match session.execute(manifest, pin) {
+            Ok(report) => {
+                submitted = report.submitted;
+                simulation = report.simulation;
+                failed |= report.failed;
+                if !report.errors.is_empty() && !submitted {
+                    issue = Some("no new campaign was completed");
+                }
+                incomplete |= simulation || !report.errors.is_empty();
+                dispatch = serde_json::to_value(report)?;
+            }
+            Err(e) => {
+                incomplete = true;
+                issue = Some("could not complete current dispatch");
+                dispatch = json!({"error":format!("{e:#}")});
+            }
+        }
+    }
+    let evidence = if let Some(reason) = issue {
+        json!({"status":"incomplete","passed":0,"reason":reason})
+    } else if simulation {
+        json!({"status":"incomplete","passed":0,"reason":"simulation produces no device evidence"})
+    } else if current {
         let (status, evidence) = verdict::evaluate(manifest, Path::new("runs"));
         failed |= status == 1;
         incomplete |= status != 0;
@@ -956,7 +988,7 @@ pub fn assess(command: &str) -> Result<Value> {
     let (code, status) = outcome(failed, incomplete);
     Ok(
         json!({"command":command,"exit":code,"status":status,"steps":steps,
-        "preflight":profile,"qualification":evidence,"submitted":false,"published":false}),
+        "preflight":profile,"qualification":evidence,"submitted":submitted,"dispatch":dispatch,"published":false}),
     )
 }
 #[cfg(test)]

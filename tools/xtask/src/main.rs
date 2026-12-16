@@ -111,6 +111,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "registry" => registry::check(false),
         [cmd] if cmd == "probe-egl" => package::probe_egl(),
         [cmd] if cmd == "probe-sdk" => package::sdk::probe(),
+        [cmd] if cmd == "probe-dispatch" => verdict::dispatch::probe(),
         [cmd] if cmd == "probe-vk-reference" => accept::reference(),
         [cmd] if cmd == "probe-vk-commands" => accept::vk_commands(),
         [cmd] if cmd == "probe-gles-reference" => package::gles_reference(),
@@ -151,16 +152,18 @@ fn main() -> ExitCode {
         [cmd, opt, profile] if cmd == "probe" && opt == "--profile" => {
             Some(preflight::inspect(profile))
         }
-        [cmd, opt, plan] if cmd == "accept" && opt == "--plan" && plan == "profiles/p0.toml" => {
-            Some(accept::assess(cmd))
+        [cmd, opt, plan, options @ ..]
+            if cmd == "accept" && opt == "--plan" && plan == "profiles/p0.toml" =>
+        {
+            Some(accept::assess(cmd, options))
         }
-        [cmd, opt, profile, kind, what]
+        [cmd, opt, profile, kind, what, options @ ..]
             if opt == "--profile"
                 && profile == "all"
                 && ((cmd == "test" && kind == "--suite" && what == "required")
                     || (cmd == "bench" && kind == "--plan" && what == "profiles/bench.toml")) =>
         {
-            Some(accept::assess(cmd))
+            Some(accept::assess(cmd, options))
         }
         _ => None,
     };

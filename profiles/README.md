@@ -15,6 +15,99 @@ pins and the unset H700 panel mode are unresolved requirements. Obtain the
 hardware identity and freeze the authorized workloads, CTS revision, benchmark
 inputs and analysis policy before collecting release evidence.
 
+## Host coordination and resumption
+
+The default commands keep device execution disabled. With a package in
+`dist/`, `cargo xtask probe-dispatch` checks the snapshot and exercises
+all three task selections. It injects a failed first attempt, an interruption
+and a subsequent change of conditions on one board. The checks can pass
+on a workstation with no connected device. The check returns no qualification.
+
+The following forms rehearse one scope after the usual host checks.
+
+```console
+cargo xtask accept --plan profiles/p0.toml --simulate
+cargo xtask test --profile all --suite required --simulate
+cargo xtask bench --profile all --plan profiles/bench.toml --simulate
+```
+
+The scopes contain 210, 201 and 9 work items respectively. Acceptance builds
+the package twice. The other scopes require an existing package from the same
+source tree. Rehearsals write below `runs/simulation/`, keep `submitted` false
+and cannot grant a successful verdict. Expect exit 2 unless a host check fails.
+
+### Explicit adapter contract
+
+Only a caller who passes `--runner /absolute/path/to/adapter` opts into
+dispatch. This flag replaces `--simulate` on one of the three commands.
+The adapter is an operator-supplied program that connects to the configured
+test hosts and runs the cases. The repository does not supply board access,
+deployment addresses or authorized content. No command is taken from a run
+directory or from a package.
+
+The [coordinator](../tools/xtask/src/verdict/dispatch.rs) runs one program
+per request, without a shell. Its working directory is a fresh absolute
+attempt directory. Its only argument names the UTF-8 JSON file
+`request.json` in that directory. Standard input is closed for reading.
+The coordinator keeps `stdout.log` and `stderr.log`. Exit codes are 0 for
+success, 1 for a measured failure and 2 for an incomplete attempt. An exit
+code alone cannot establish a case result. Abnormal termination, timeout
+or a missing receipt leaves the requested case incomplete. The adapter must
+finish the request synchronously and release its workers. The coordinator
+reaps its direct child and stops remaining processes in that group.
+
+Each request contains `schema` 1, `phase`, a fresh campaign `run_id`,
+`board` and `plan_sha256`. All digests use lowercase hexadecimal SHA-256.
+See [the protocol types](../tools/xtask/src/verdict/dispatch/protocol.rs)
+for exact response fields. Reject unknown identities before running code.
+
+| Phase | Additional request fields | Adapter obligations | Limit |
+| --- | --- | --- | --- |
+| `check` | `host`, `soc`, `native`, `runtime` | Check availability, inputs, authorization and exclusive access before building. Return 0 only if ready. | 120 s |
+| `stage` | `host`, `manifest_sha256`, `package`, `runtime` | Transfer the complete six-file snapshot, verify its contents on the selected host and sample its loaded driver and current conditions. Return `probe.json` and `deployment.json`. | 30 min |
+| `run` | `case`, `mode`, `manifest_sha256`, `probe_sha256`, `conditions_sha256`, `task_sha256` | Verify the selected device, candidate and conditions still match. Run that one case and return `capture.json` plus `receipt.json`. Keep case-specific artifacts in this directory. | 24 h |
+
+The probe and capture use the hardware evidence types below. A deployment
+receipt contains `run_id`, `manifest_sha256`, `plan_sha256`,
+`probe_sha256` and a `conditions` object. Pin the runtime dependencies
+excluding the tested driver, build configuration, tools, workloads and
+power plan with `dependencies_sha256`, `configuration_sha256`,
+`tools_sha256`, `workloads_sha256` and `power_sha256`. Also supply stable
+nonempty strings for `thread_policy`, `queue_policy`, `cache_policy` and
+`device_mode`. The coordinator hashes the validated fields in their declared
+order. Use the returned `conditions_sha256` and `task_sha256` in the case
+receipt along with `run_id` and the digest of the capture bytes in
+`capture_sha256`. The adapter is responsible for making fresh observations.
+Changing only a timestamp cannot substitute for checking actual conditions.
+
+For CTS cases put the list and QPA files under `cts/<case>/` next to the
+capture. Keep frame traces, metrics, comparison images and replay inputs
+with the original attempt. The coordinator retains the request as
+`manifest.json` and only imports typed evidence into the strict index.
+A device check or case failure does not stop independent work.
+The coordinator never changes a performance baseline or requests publication.
+
+### Checkpoints and verdicts
+
+Attempts live under `runs/<manifest-sha256>/<board>/<case>/<run-id>/`.
+Each build has its own `current.json` and `campaigns/<run-id>/` snapshots.
+A completed campaign has a regular evidence index and raw files. To audit
+a particular snapshot, pass its campaign directory as `--runs`. With
+`--runs runs`, the verifier selects the managed campaign for that build
+when present. With no managed pointer it retains the imported
+`runs/evidence/` convention described below. A malformed or interrupted
+managed selection blocks qualification.
+
+Every retry checks the entire relevant prior index, the original deployment
+receipt and the current device probe. Only a verified pass with matching
+candidate, plan, board, case, mode, probe bytes and conditions is reusable.
+An unavailable board supplies no current evidence. Its last checkpoint
+is kept for review when it reconnects. A measured failure remains in the
+checkpoint during a retry. Completed replacement captures have one row
+per case. Earlier attempts remain available separately. The advisory lock
+covers selection, execution and evaluation, and the adapter inherits a
+reference to it so a coordinator restart cannot overlap its running child.
+
 ## Requirement coverage
 
 [requirements.json](requirements.json) is generated by `cargo xtask generate`

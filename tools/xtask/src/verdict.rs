@@ -2,7 +2,7 @@
 //! line option can change the matrix, omit a board or grant a waiver.
 use crate::{build, package};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,7 +11,9 @@ use std::{
     path::{Component, Path},
 };
 
+pub(crate) mod dispatch;
 mod index;
+mod plan;
 mod recovery;
 mod strict;
 
@@ -315,7 +317,7 @@ impl Candidate {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
     schema: u32,
@@ -324,13 +326,13 @@ struct Index {
     probes: Vec<ProbeRef>,
     records: Vec<Record>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeRef {
     board: String,
     sha256: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     board: String,
@@ -339,7 +341,7 @@ struct Record {
     result: Outcome,
     sha256: String,
 }
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Outcome {
     Pass,
@@ -813,7 +815,9 @@ pub fn evaluate(manifest: &Path, runs: &Path) -> (u8, Value) {
         report
             .incomplete
             .push("evidence: symlinked runs directory".into());
-    } else if let Err(e) = report.evidence(&runs.join("evidence"), &candidate, &matrix) {
+    } else if let Err(e) = dispatch::evidence(runs, &candidate, &matrix)
+        .and_then(|root| report.evidence(&root, &candidate, &matrix))
+    {
         report.incomplete.push(format!("evidence: {e:#}"));
     }
     report.finish(&matrix, Some(&candidate))

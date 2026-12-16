@@ -209,9 +209,13 @@ cargo xtask accept --plan profiles/p0.toml
 The first command inspects local prerequisites without opening a render
 node. The second runs the available host checks, benchmarks, deterministic
 builds and Linux loader checks and evaluates existing board evidence.
-Device dispatch, CTS and game automation are still incomplete. Missing
-inputs or evidence yield exit 2. An assertion failure yields exit 1.
-Neither command deploys a build, updates a baseline or publishes a release.
+Run `cargo xtask probe-dispatch` after packaging to rehearse interruption
+and resumption across the three profiles. The acceptance, test and benchmark
+commands also accept `--simulate` or an [explicit test adapter](profiles/README.md#explicit-adapter-contract).
+The default commands never contact a board. Real dispatch requires a
+configured operator adapter. Board collectors, CTS and game automation
+remain incomplete. Missing inputs or evidence yield exit 2. An assertion
+failure yields exit 1. No mode updates a baseline or publishes a release.
 
 Use `cargo xtask cts-inventory` to inspect the pinned suite revisions and
 [check an existing QPA log](profiles/README.md#cts-case-lists-and-logs)
