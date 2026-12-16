@@ -295,6 +295,16 @@ pub(super) unsafe extern "C" fn submit_sampled(
     draw: *const GraphicsDraw,
     source: *const GraphicsSampling,
 ) -> Handle {
+    unsafe { draw_sampled(device, pipeline, draw, source, None) }
+}
+
+pub(super) unsafe fn draw_sampled(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    source: *const GraphicsSampling,
+    parameters: Option<super::DrawParameters>,
+) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
         || pipeline.is_null()
@@ -342,6 +352,7 @@ pub(super) unsafe extern "C" fn submit_sampled(
         return null_mut();
     }
     let vertices = VertexBatch {
+        draw: parameters,
         program: p,
         buffer: vbo,
         offset: draw.vertex_offset,

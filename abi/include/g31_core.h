@@ -38,6 +38,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_ROBUST (UINT64_C(1) << 32)
 #define G31_COMPUTE_WORKGROUP (UINT64_C(1) << 33)
 #define G31_COMPUTE_TIMESTAMP (UINT64_C(1) << 34)
+#define G31_GRAPHICS_PARAMETERS (UINT64_C(1) << 35)
 #define G31_WORKGROUP_STRIDE UINT64_C(8)
 enum { G31_DOT_STRIDE = 32 };
 enum {
@@ -340,6 +341,22 @@ struct g31_graphics {
     /* Requires G31_GRAPHICS_REVISION. The handle is borrowed for this
      * call. Returns the raw kernel GPU revision or zero for NULL. */
     uint32_t (*gpu_revision)(void *device);
+};
+/* Keep original draw values across split batches. An indexed base vertex
+ * uses the bit pattern of its signed offset. The sampling pointer is NULL
+ * for programs without a sampled image. Tokens use base.destroy. */
+struct g31_draw_values {
+    uint32_t base_vertex, base_instance, draw_index;
+    uint32_t samples, sample_mask, alpha_to_coverage;
+};
+struct g31_graphics_parameters {
+    struct g31_graphics base;
+    void *(*compile_draw)(const uint32_t *vs, size_t vwords, const char *ventry,
+                          const uint32_t *fs, size_t fwords, const char *fentry);
+    void *(*submit_draw)(void *device, void *pipeline,
+                         const struct g31_graphics_draw *draw,
+                         const struct g31_draw_values *values,
+                         const struct g31_graphics_sampling *source);
 };
 struct g31_api_v1 {
     struct g31_header header;

@@ -1,7 +1,9 @@
 //! Diagnostic Vulkan graphics. Compiled programs stay in this DSO. Only
 //! immutable command fields and live buffer tokens cross the private ABI.
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle, allocate, release};
-use g31_compiler::graphics::{Program, link_spirv};
+use g31_compiler::graphics::{
+    DrawParameters, Program, link_spirv, link_spirv_with_draw_parameters,
+};
 use g31_linux::{Buffer, ColorAttachment, Device, ResolveRegion, VertexBatch};
 use std::{
     ffi::{CStr, c_char},
@@ -9,8 +11,8 @@ use std::{
 };
 mod sampling;
 
-static TABLE: Graphics = Graphics {
-    compile,
+const TABLE: Graphics = Graphics {
+    compile: compile_program::<false>,
     destroy,
     submit,
     submit4,
@@ -21,8 +23,13 @@ static TABLE: Graphics = Graphics {
     blit_sampled: sampling::blit_sampled,
     gpu_revision,
 };
+static PARAMETERS: g31_abi::GraphicsParameters = g31_abi::GraphicsParameters {
+    base: TABLE,
+    compile_draw: compile_program::<true>,
+    submit_draw,
+};
 pub extern "C" fn table() -> *const Graphics {
-    &TABLE
+    std::ptr::from_ref(&PARAMETERS).cast()
 }
 
 unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {
@@ -34,7 +41,7 @@ unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {
     unsafe { (&*device.cast::<Device>()).info().gpu_revision }
 }
 
-unsafe extern "C" fn compile(
+unsafe extern "C" fn compile_program<const DRAW: bool>(
     vs: *const u32,
     vwords: usize,
     ventry: *const c_char,
@@ -65,7 +72,12 @@ unsafe extern "C" fn compile(
     };
     let vs = unsafe { std::slice::from_raw_parts(vs, vwords) };
     let fs = unsafe { std::slice::from_raw_parts(fs, fwords) };
-    match link_spirv(vs, vertex, fs, fragment) {
+    let link = if DRAW {
+        link_spirv_with_draw_parameters
+    } else {
+        link_spirv
+    };
+    match link(vs, vertex, fs, fragment) {
         Ok(program) => allocate(program).cast(),
         Err(_) => null_mut(),
     }
@@ -147,7 +159,7 @@ fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
 
 unsafe extern "C" fn submit(device: Handle, pipeline: Handle, draw: *const GraphicsDraw) -> Handle {
     // SAFETY: forward the borrowed record and tokens unchanged.
-    unsafe { draw_pass(device, pipeline, draw, None) }
+    unsafe { draw_pass(device, pipeline, draw, None, None) }
 }
 
 unsafe extern "C" fn submit4(
@@ -167,7 +179,43 @@ unsafe extern "C" fn submit4(
             pipeline,
             draw,
             Some(((sample_mask & 15) as u16, alpha_to_coverage != 0)),
+            None,
         )
+    }
+}
+
+unsafe extern "C" fn submit_draw(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    values: *const g31_abi::DrawValues,
+    source: *const g31_abi::GraphicsSampling,
+) -> Handle {
+    if values.is_null() || !values.is_aligned() || pipeline.is_null() || !source.is_aligned() {
+        return null_mut();
+    }
+    // SAFETY: the caller retains the two immutable descriptors throughout
+    // the callback. Only scalar values enter the Linux vertex batch.
+    let v = unsafe { *values };
+    let coverage = match (v.samples, v.sample_mask, v.alpha_to_coverage) {
+        (1, 1, 0) => None,
+        (4, mask @ 1..=15, alpha @ 0..=1) => Some((mask as u16, alpha != 0)),
+        _ => return null_mut(),
+    };
+    let parameters = Some(DrawParameters {
+        base_vertex: v.base_vertex,
+        base_instance: v.base_instance,
+        draw_index: v.draw_index,
+    });
+    if let Some(s) = unsafe { source.as_ref() } {
+        if (s.samples, s.sample_mask, s.alpha_to_coverage)
+            != (v.samples, v.sample_mask, v.alpha_to_coverage)
+        {
+            return null_mut();
+        }
+        unsafe { sampling::draw_sampled(device, pipeline, draw, source, parameters) }
+    } else {
+        unsafe { draw_pass(device, pipeline, draw, coverage, parameters) }
     }
 }
 
@@ -176,6 +224,7 @@ unsafe fn draw_pass(
     pipeline: Handle,
     draw: *const GraphicsDraw,
     coverage: Option<(u16, bool)>,
+    parameters: Option<DrawParameters>,
 ) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
@@ -208,6 +257,7 @@ unsafe fn draw_pass(
         None
     } else {
         Some(VertexBatch {
+            draw: parameters,
             program: unsafe { &*pipeline.cast::<Program>() },
             buffer: unsafe { &*draw.vertices.cast::<Buffer>() },
             offset: draw.vertex_offset,
@@ -333,6 +383,85 @@ unsafe fn resolve(
 mod tests {
     use super::*;
     use std::ptr;
+
+    #[test]
+    fn parameterized_vertex_link_requires_the_entire_negotiated_tail() {
+        use g31_abi as abi;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn short() -> *const Graphics {
+            CALLED.store(true, Ordering::Relaxed);
+            ptr::null()
+        }
+        // SAFETY: the complete process-resident graphics table is used only
+        // after negotiation. No fake device or buffer goes to a driver.
+        unsafe {
+            let root =
+                abi::resolve(crate::g31_get_api_v1, abi::GRAPHICS_PARAMETERS_FEATURES).unwrap();
+            let table = root.graphics_parameters().unwrap();
+            assert!(ptr::eq(&table.base, (root.graphics)()));
+            let mut prefix = abi::Api { ..*root };
+            prefix.graphics = short;
+            let mut required = abi::GRAPHICS_PARAMETERS_FEATURES;
+            while required != 0 {
+                prefix.header.features =
+                    root.header.features & !(1_u64 << required.trailing_zeros());
+                assert!(prefix.graphics_parameters().is_none());
+                required &= required - 1;
+            }
+            assert!(!CALLED.load(Ordering::Relaxed));
+            let words = |b: &[u8]| {
+                b.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let mut vs = words(include_bytes!(
+                "../../compiler/tests/shaders/draw/params-vulkan1.0-raw.spv"
+            ));
+            let mut fs = words(include_bytes!(
+                "../../compiler/tests/shaders/vulkan.frag.spv"
+            ));
+            let compile = |extended: bool, n, entry: &CStr| {
+                let f = if extended {
+                    table.compile_draw
+                } else {
+                    table.base.compile
+                };
+                f(
+                    vs.as_ptr(),
+                    n,
+                    entry.as_ptr(),
+                    fs.as_ptr(),
+                    fs.len(),
+                    c"main".as_ptr(),
+                )
+            };
+            assert!(compile(false, vs.len(), c"main").is_null());
+            assert!(compile(true, vs.len() - 1, c"main").is_null());
+            assert!(compile(true, vs.len(), c"absent").is_null());
+            let token = compile(true, vs.len(), c"main");
+            assert!(!token.is_null());
+            vs.fill(0);
+            fs.fill(0);
+            let program = &*token.cast::<Program>();
+            assert_eq!(program.draw_slots(), [Some(6), Some(7), Some(8)]);
+            for base_instance in [0, 31, 0x8000_0000, u32::MAX] {
+                let draw = DrawParameters {
+                    base_vertex: (-15_i32) as u32,
+                    base_instance,
+                    draw_index: 17,
+                };
+                assert_eq!(
+                    &program.push_for_draw([16, 8], draw).unwrap()[6..9],
+                    &[draw.base_vertex, base_instance, 17]
+                );
+            }
+            (table.base.destroy)(token);
+        }
+    }
 
     #[test]
     fn typed_spirv_callbacks_pin_program_but_borrow_module_bytes_only_for_compile() {

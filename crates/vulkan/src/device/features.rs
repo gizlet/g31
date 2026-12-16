@@ -51,6 +51,7 @@ pub(super) struct Enabled {
     pub(super) synchronization2: bool,
     pub(super) dynamic_rendering: bool,
     pub(super) imageless: bool,
+    pub(super) draw_parameters: bool,
     pub(super) zero_workgroup: bool,
     pub(super) host_query_reset: bool,
 }
@@ -81,6 +82,7 @@ impl Enabled {
             "synchronization2" => Some(&mut self.synchronization2),
             "hostQueryReset" => Some(&mut self.host_query_reset),
             "shaderZeroInitializeWorkgroupMemory" => Some(&mut self.zero_workgroup),
+            "shaderDrawParameters" => Some(&mut self.draw_parameters),
             "imagelessFramebuffer" => Some(&mut self.imageless),
             "dynamicRendering" => Some(&mut self.dynamic_rendering),
             _ => None,
@@ -97,7 +99,13 @@ unsafe fn fields<T>(p: *const T) -> *const u32 {
 
 /// SAFETY: the queried chain must contain writable records of the type
 /// specified in each header. The boolean output slots may be uninitialized.
-pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool, graphics: bool, workgroup: bool) {
+pub(crate) unsafe fn report(
+    mut p: *mut c_void,
+    supported: bool,
+    graphics: bool,
+    workgroup: bool,
+    draw_parameters: bool,
+) {
     let mut available = Enabled::default();
     for _ in 0..256 {
         let header = p.cast::<vk::BaseOutStructure>();
@@ -110,6 +118,7 @@ pub(crate) unsafe fn report(mut p: *mut c_void, supported: bool, graphics: bool,
             for (i, name) in block.fields.iter().enumerate() {
                 let present = supported
                     && available.bit(name).is_some()
+                    && (*name != "shaderDrawParameters" || graphics && draw_parameters)
                     && (*name != "shaderZeroInitializeWorkgroupMemory" || workgroup)
                     && (!matches!(
                         *name,
@@ -253,14 +262,14 @@ mod tests {
             // SAFETY: both records are live throughout every query. The
             // feature storage is large enough for every generated block.
             unsafe {
-                report(raw, true, true, true);
+                report(raw, true, true, true, true);
                 let n = block.fields.len();
                 assert!(data.header.s_type == block.kind);
                 assert_eq!(data.header.p_next, ptr::from_mut(&mut unknown));
                 assert_eq!(unknown.s_type.as_raw(), 1_999_999_991);
                 assert!(data.payload[n..].iter().all(|v| *v == 0xcacacaca));
                 let answers = data.payload;
-                report(raw, false, false, false);
+                report(raw, false, false, false, false);
                 assert!(data.payload[..n].iter().all(|v| *v == 0));
                 assert_eq!(requested(&info).unwrap(), Enabled::default());
                 for (i, field) in block.fields.iter().enumerate() {
@@ -291,6 +300,7 @@ mod tests {
                         "synchronization2" => expected.synchronization2 = true,
                         "hostQueryReset" => expected.host_query_reset = true,
                         "shaderZeroInitializeWorkgroupMemory" => expected.zero_workgroup = true,
+                        "shaderDrawParameters" => expected.draw_parameters = true,
                         "imagelessFramebuffer" => expected.imageless = true,
                         "dynamicRendering" => expected.dynamic_rendering = true,
                         "timelineSemaphore" => expected.timeline = true,
@@ -323,11 +333,49 @@ mod tests {
             let info = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut a)
                 .push_next(&mut b);
-            unsafe { report(info.p_next, supported, false, wls) };
+            unsafe { report(info.p_next, supported, false, wls, false) };
             let expected = u32::from(supported && wls);
             assert_eq!(a.shader_zero_initialize_workgroup_memory, expected);
             assert_eq!(b.shader_zero_initialize_workgroup_memory, expected);
             assert_eq!(b.dynamic_rendering, 0);
+        }
+    }
+
+    #[test]
+    fn draw_parameters_require_the_new_table_in_both_vulkan_11_forms() {
+        for (graphics, draw) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut a = vk::PhysicalDeviceVulkan11Features::default();
+            let mut b = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+            let out = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut a)
+                .push_next(&mut b);
+            unsafe {
+                report(out.p_next, true, graphics, false, draw);
+            }
+            let bit = u32::from(graphics && draw);
+            assert_eq!(
+                (a.shader_draw_parameters, b.shader_draw_parameters),
+                (bit, bit)
+            );
+        }
+        let mut a = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+        let mut b =
+            vk::PhysicalDeviceShaderDrawParametersFeatures::default().shader_draw_parameters(true);
+        unsafe {
+            for info in [
+                vk::DeviceCreateInfo::default().push_next(&mut a),
+                vk::DeviceCreateInfo::default().push_next(&mut b),
+            ] {
+                assert!(requested(&info).unwrap().draw_parameters);
+            }
+            assert_eq!(
+                requested(
+                    &vk::DeviceCreateInfo::default()
+                        .push_next(&mut a)
+                        .push_next(&mut b)
+                ),
+                Err(INVALID)
+            );
         }
     }
 
@@ -339,7 +387,7 @@ mod tests {
             let list = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut standalone)
                 .push_next(&mut promoted);
-            unsafe { report(list.p_next, supported, graphics, false) };
+            unsafe { report(list.p_next, supported, graphics, false, false) };
             let expected = u32::from(supported && graphics);
             assert_eq!(standalone.imageless_framebuffer, expected);
             assert_eq!(promoted.imageless_framebuffer, expected);

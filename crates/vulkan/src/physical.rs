@@ -30,6 +30,10 @@ impl Physical {
         (ok && info.reserved == 0 && info.frequency_hz != 0 && (36..=64).contains(&info.valid_bits))
             .then_some(info)
     }
+    pub(super) fn draw_parameters(&self) -> bool {
+        // SAFETY: the render file pins the core's complete negotiated table.
+        unsafe { self.render.api.graphics_parameters().is_some() }
+    }
     pub(super) fn workgroup(&self) -> bool {
         // SAFETY: the optional table and open device share the lifetime of Render.
         unsafe {
@@ -84,7 +88,8 @@ pub(super) fn discover() -> Option<Physical> {
             gpu_id: 0,
             revision: 0,
             application: [0; 32],
-            heap_size: 4096,
+            // Space for strided vertices spanning multiple JS1 batches.
+            heap_size: 1 << 20,
         });
     }
     if cfg!(test) {
@@ -231,6 +236,7 @@ unsafe extern "system" fn features2(
             physical.is_some(),
             physical.is_some_and(Physical::graphics),
             physical.is_some_and(Physical::workgroup),
+            physical.is_some_and(Physical::draw_parameters),
         )
     };
 }

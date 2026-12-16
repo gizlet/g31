@@ -132,7 +132,9 @@ impl Kernel {
                     cache::Profile::Standard | cache::Profile::CompactUniform => 4,
                     cache::Profile::Dot(_) => g31_abi::DOT_STRIDE,
                     cache::Profile::Workgroup(_) => g31_abi::WORKGROUP_STRIDE,
-                    cache::Profile::Address(_) => return Err(Error::InvalidRange),
+                    cache::Profile::DrawParameters | cache::Profile::Address(_) => {
+                        return Err(Error::InvalidRange);
+                    }
                 };
                 Ok(u64::from(x) * u64::from(self.local_x) * stride)
             }
@@ -290,7 +292,9 @@ impl Invocation {
                     cache::Profile::Ballot(_) => robust.ballot,
                     cache::Profile::Dot(_) => robust.dot,
                     cache::Profile::Visibility(_) => robust.visibility,
-                    cache::Profile::Address(_) | cache::Profile::Workgroup(_) => {
+                    cache::Profile::DrawParameters
+                    | cache::Profile::Address(_)
+                    | cache::Profile::Workgroup(_) => {
                         return Err(Error::InvalidRange);
                     }
                 };

@@ -9,12 +9,16 @@ use crate::{
     BatchDraw, ColorAttachment, ColorLoad, MAX_BATCH_DRAWS, RasterDraw, RasterState, RenderOp,
     SampledImage, submit::RenderWrite,
 };
+use g31_compiler::graphics::DrawParameters;
 use std::{io, sync::Arc};
 mod blit;
 
 #[derive(Clone, Copy)]
 pub struct VertexBatch<'a> {
     pub program: &'a Program,
+    /// Original command values, independent of the physical vertex offset or
+    /// a split into multiple submissions. Only live shader inputs need these.
+    pub draw: Option<DrawParameters>,
     pub buffer: &'a Buffer,
     pub offset: u64,
     pub stride: u32,
@@ -48,6 +52,7 @@ pub(super) struct Stream {
     offset: u64,
     stride: u32,
     first: usize,
+    pub draw: Option<DrawParameters>,
     triangles: usize,
 }
 
@@ -146,6 +151,7 @@ impl Stream {
             offset,
             stride,
             first,
+            draw: None,
             triangles: count as usize / 3,
         })
     }
@@ -170,6 +176,10 @@ impl Stream {
 
     pub fn covers(self, records: usize) -> bool {
         self.first + self.triangles == records
+    }
+
+    pub fn first_application_draw(self) -> usize {
+        self.first
     }
 }
 
@@ -341,6 +351,7 @@ impl Device {
         let input = if let Some(v) = vertices {
             validate_shader(v.program)?;
             if !v.buffer.transfer_data()
+                || (v.draw.is_none() && v.program.draw_slots() != [None; 3])
                 || v.program.sampler().is_some() != texture.is_some()
                 || (v.buffer.shares_image(dst.buffer) && v.buffer.mapping() != dst.buffer.mapping())
             {
@@ -352,7 +363,7 @@ impl Device {
                 Some(image) => self.validate_source(dst, offset, image, mode)?,
                 None => output_span(dst, offset, mode)?,
             };
-            let stream = Stream::checked(
+            let mut stream = Stream::checked(
                 v.buffer.mapping(),
                 dst.buffer.mapping(),
                 v.offset,
@@ -362,6 +373,7 @@ impl Device {
                 mode,
                 Some(output),
             )?;
+            stream.draw = v.draw;
             draws
                 .try_reserve_exact(stream.triangles)
                 .map_err(io::Error::other)?;

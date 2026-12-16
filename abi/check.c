@@ -8,6 +8,16 @@ _Static_assert(offsetof(struct g31_graphics,submit4)==24,"graphics prefix");
 _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
 _Static_assert(sizeof(struct g31_graphics)==80,"graphics callbacks");
+_Static_assert(sizeof(struct g31_graphics_parameters)==96,"draw callback table");
+_Static_assert(offsetof(struct g31_graphics_parameters,base)==0,"graphics prefix");
+_Static_assert(offsetof(struct g31_graphics_parameters,compile_draw)==80,"draw compiler");
+_Static_assert(offsetof(struct g31_graphics_parameters,submit_draw)==88,"draw submission");
+_Static_assert(sizeof(struct g31_draw_values)==24,"draw state");
+_Static_assert(offsetof(struct g31_draw_values,base_instance)==4,"base instance");
+_Static_assert(offsetof(struct g31_draw_values,draw_index)==8,"draw index");
+_Static_assert(offsetof(struct g31_draw_values,samples)==12,"samples");
+_Static_assert(offsetof(struct g31_draw_values,sample_mask)==16,"sample mask");
+_Static_assert(offsetof(struct g31_draw_values,alpha_to_coverage)==20,"alpha to coverage");
 _Static_assert(offsetof(struct g31_graphics,gpu_revision)==72,"graphics revision tail");
 _Static_assert(G31_GRAPHICS_REVISION==(1u<<24),"graphics revision bit");
 _Static_assert(offsetof(struct g31_graphics,sampled_binding)==48,"sample reflection");
@@ -900,7 +910,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -915,6 +925,10 @@ int main(void) {
         || graphics->blit_sampled(NULL,NULL,NULL,NULL)
         || !graphics->gpu_revision || graphics->gpu_revision(NULL) != 0) return 13;
     graphics->destroy(NULL);
+    const struct g31_graphics_parameters *params=(const void *)graphics;
+    if (!params->compile_draw || !params->submit_draw ||
+        params->compile_draw(NULL,0,"main",NULL,0,"main") ||
+        params->submit_draw(NULL,NULL,NULL,NULL,NULL)) return 23;
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();

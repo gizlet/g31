@@ -1,6 +1,7 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
 use super::*;
+pub(super) mod direct;
 pub(super) mod imageless;
 pub(super) mod robust;
 mod sampled;
@@ -170,26 +171,34 @@ unsafe extern "C" fn resolve_region4(
 }
 
 pub(super) extern "C" fn table() -> *const Graphics {
-    static GRAPHICS: OnceLock<Graphics> = OnceLock::new();
+    static GRAPHICS: OnceLock<g31_abi::GraphicsParameters> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
-        g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_TABLE_FEATURES)
-            .and_then(|root| (root.graphics)().as_ref())
+        g31_abi::resolve(
+            g31_core::g31_get_api_v1,
+            g31_abi::GRAPHICS_PARAMETERS_FEATURES,
+        )
+        .and_then(|root| root.graphics_parameters())
     }) else {
         return ptr::null();
     };
-    GRAPHICS.get_or_init(|| Graphics {
-        compile: api.compile,
-        destroy: api.destroy,
-        submit,
-        submit4,
-        resolve4,
-        resolve_region4,
-        sampled_binding: api.sampled_binding,
-        submit_sampled: sampled::submit,
-        blit_sampled: sampled::blit,
-        gpu_revision: crate::device::graphics::fixture_gpu_revision,
-    })
+    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsParameters {
+        compile_draw: direct::compile,
+        submit_draw: direct::submit,
+        base: Graphics {
+            compile: api.base.compile,
+            destroy: direct::destroy,
+            submit,
+            submit4,
+            resolve4,
+            resolve_region4,
+            sampled_binding: api.base.sampled_binding,
+            submit_sampled: sampled::submit,
+            blit_sampled: sampled::blit,
+            gpu_revision: crate::device::graphics::fixture_gpu_revision,
+        },
+    }))
+    .cast()
 }
 
 fn expected(bgra: bool, token: usize, offset: u64) -> Image {

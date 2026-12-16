@@ -234,6 +234,7 @@ struct Logical {
     synchronization2: bool,
     dynamic_rendering: bool,
     imageless: bool,
+    draw_parameters: bool,
     zero_workgroup: bool,
     host_query_reset: bool,
     timestamp_bits: u32,
@@ -346,6 +347,7 @@ impl Logical {
             synchronization2: false,
             dynamic_rendering: false,
             imageless: false,
+            draw_parameters: false,
             zero_workgroup: false,
             host_query_reset: false,
             timestamp_bits: 0,
@@ -412,6 +414,9 @@ pub(super) unsafe extern "system" fn open(
             return Err(INVALID);
         }
         let enabled = features::requested(info)?;
+        if enabled.draw_parameters && !physical.draw_parameters() {
+            return Err(UNSUPPORTED);
+        }
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
@@ -474,6 +479,7 @@ pub(super) unsafe extern "system" fn open(
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;
+        logical.draw_parameters = enabled.draw_parameters;
         logical.zero_workgroup = enabled.zero_workgroup;
         logical.host_query_reset = enabled.host_query_reset;
         logical.timestamp_bits = physical.clock().map_or(0, |info| info.valid_bits);

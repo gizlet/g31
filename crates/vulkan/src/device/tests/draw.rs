@@ -1,6 +1,8 @@
 //! One workload for the loader recorder, independent software reference
 //! and explicitly selected board. The recorder never produces pixels.
 #[cfg(target_os = "linux")]
+pub(super) mod direct;
+#[cfg(target_os = "linux")]
 pub(super) mod imageless;
 pub(super) mod msaa;
 #[cfg(target_os = "linux")]
@@ -101,14 +103,32 @@ unsafe fn build_pipeline(
     fragment: &[u8],
     create: impl FnOnce(&vk::GraphicsPipelineCreateInfo<'_>) -> vk::Pipeline,
 ) -> (vk::PipelineLayout, vk::Pipeline) {
+    unsafe {
+        build_modules(
+            d,
+            pass,
+            format,
+            coverage,
+            include_bytes!("../../../../compiler/tests/shaders/vulkan.vert.spv"),
+            fragment,
+            create,
+        )
+    }
+}
+
+unsafe fn build_modules(
+    d: &ash::Device,
+    pass: vk::RenderPass,
+    format: vk::Format,
+    coverage: Option<(u32, bool)>,
+    vertex: &[u8],
+    fragment: &[u8],
+    create: impl FnOnce(&vk::GraphicsPipelineCreateInfo<'_>) -> vk::Pipeline,
+) -> (vk::PipelineLayout, vk::Pipeline) {
     // SAFETY: all host descriptor arrays and SPIR-V words stay live through
     // their creation call. The shader module handles are then released.
     unsafe {
-        let modules = [
-            include_bytes!("../../../../compiler/tests/shaders/vulkan.vert.spv").as_slice(),
-            fragment,
-        ]
-        .map(|src| {
+        let modules = [vertex, fragment].map(|src| {
             let code: Vec<_> = src
                 .as_chunks::<4>()
                 .0

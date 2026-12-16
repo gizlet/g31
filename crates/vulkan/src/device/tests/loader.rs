@@ -374,6 +374,20 @@ fn loader_vk04_submit() {
             ),
             (1, 1, 0)
         );
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+        get_features2(
+            physical,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut v11),
+        );
+        get_features2(
+            physical,
+            &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut draw),
+        );
+        assert_eq!(
+            (v11.shader_draw_parameters, draw.shader_draw_parameters),
+            (1, 1)
+        );
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -461,7 +475,7 @@ fn loader_vk04_submit() {
         )(physical, &mut p);
         assert_eq!(p.properties.api_version, 0);
         assert_eq!(v12.max_timeline_semaphore_value_difference, u64::MAX);
-        assert_eq!(v13.max_buffer_size, 4096);
+        assert_eq!(v13.max_buffer_size, 1 << 20);
         assert_eq!(v13.max_inline_uniform_block_size, 256);
         assert_eq!(v13.max_inline_uniform_total_size, 1024);
         assert_eq!(v13.max_descriptor_set_inline_uniform_blocks, 4);
@@ -643,7 +657,8 @@ fn loader_vk04_submit() {
             assert_eq!(
                 out.image_format_properties.max_mip_levels,
                 if tiling == vk::ImageTiling::OPTIMAL {
-                    11
+                    // The recorder heap now accommodates a 16,384-wide level.
+                    15
                 } else {
                     1
                 }
@@ -951,6 +966,42 @@ fn loader_vk04_submit() {
                 handle,
             );
             api.destroy_device(None);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        }
+        for enabled in [None, Some(false), Some(true)] {
+            let mut single = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+                .shader_draw_parameters(true);
+            let mut aggregate =
+                vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
+            let mut flags = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .dynamic_rendering(true);
+            let base =
+                vk::PhysicalDeviceFeatures::default().robust_buffer_access(enabled == Some(true));
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_features(&base)
+                .push_next(&mut flags);
+            let request = match enabled {
+                Some(true) => info.push_next(&mut aggregate),
+                Some(false) => info.push_next(&mut single),
+                None => info,
+            };
+            let mut handle = vk::Device::null();
+            assert_eq!(
+                open(physical, &request, ptr::null(), &mut handle),
+                vk::Result::SUCCESS
+            );
+            match enabled {
+                Some(promoted) => graphics::direct::exercise(handle, gpa, promoted),
+                None => graphics::direct::disabled(handle, gpa),
+            }
+            let api = ash::Device::load_with(
+                |name| gpa(handle, name.as_ptr()).map_or(ptr::null(), |p| p as *const c_void),
+                handle,
+            );
+            api.destroy_device(None);
+            graphics::direct::released();
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
         for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([

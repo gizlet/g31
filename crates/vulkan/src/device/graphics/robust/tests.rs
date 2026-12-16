@@ -172,6 +172,7 @@ fn host(log: Log, enabled: bool) -> ash::Device {
         close,
         transfer_buffer: transfer,
         graphics: graphics_table,
+        header: g31_abi::Header::new(original().header.features & !g31_abi::GRAPHICS_PARAMETERS),
         fence_status: poll,
         fence_destroy: drop_fence,
         ..unsafe { ptr::read(original()) }

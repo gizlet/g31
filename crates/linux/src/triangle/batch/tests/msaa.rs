@@ -11,6 +11,8 @@ use crate::{
 };
 use g31_bifrost::texture::Format;
 
+mod draw;
+
 const OFFSET: u32 = 192;
 const LAYER: u64 = 256 * 64;
 const SRC_OFFSET: u32 = 128;

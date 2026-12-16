@@ -52,6 +52,8 @@ pub const ROBUST_FEATURES: u64 = DOT_FEATURES | COMPUTE_ROBUST;
 pub const COMPUTE_WORKGROUP: u64 = 1 << 33;
 pub const WORKGROUP_FEATURES: u64 = ROBUST_FEATURES | COMPUTE_WORKGROUP;
 pub const COMPUTE_TIMESTAMP: u64 = 1 << 34;
+pub const GRAPHICS_PARAMETERS: u64 = 1 << 35;
+pub const GRAPHICS_PARAMETERS_FEATURES: u64 = GRAPHICS_TABLE_FEATURES | GRAPHICS_PARAMETERS;
 pub const TIMESTAMP_FEATURES: u64 = WORKGROUP_FEATURES | COMPUTE_TIMESTAMP;
 pub const WORKGROUP_STRIDE: u64 = 8;
 pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
@@ -190,6 +192,58 @@ pub struct Graphics {
     ) -> Handle,
     /// A borrowed device handle. Returns the raw kernel revision, or 0 for NULL.
     pub gpu_revision: unsafe extern "C" fn(Handle) -> u32,
+}
+
+/// Per-draw bit patterns. A batch's vertex_offset is a byte address and
+/// must never be used to reconstruct the original BaseVertex value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DrawValues {
+    pub base_vertex: u32,
+    pub base_instance: u32,
+    pub draw_index: u32,
+    pub samples: u32,
+    pub sample_mask: u32,
+    pub alpha_to_coverage: u32,
+}
+
+#[repr(C)]
+pub struct GraphicsParameters {
+    pub base: Graphics,
+    pub compile_draw: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+    ) -> Handle,
+    pub submit_draw: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const GraphicsDraw,
+        *const DrawValues,
+        *const GraphicsSampling,
+    ) -> Handle,
+}
+
+impl Api {
+    /// # Safety
+    /// The graphics table selected by this header must be immutable and
+    /// live throughout the borrow, including the negotiated tail.
+    pub unsafe fn graphics_parameters(&self) -> Option<&GraphicsParameters> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_PARAMETERS_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.graphics)().cast::<GraphicsParameters>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
 }
 
 /// Absolute suballocation offset and row pitch in bytes, both multiples
@@ -855,6 +909,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
         assert_eq!(std::mem::offset_of!(Graphics, gpu_revision), 72);
         assert_eq!(size_of::<Graphics>(), 80);
+        assert_eq!(size_of::<GraphicsParameters>(), 96);
+        assert_eq!(std::mem::offset_of!(GraphicsParameters, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsParameters, compile_draw), 80);
+        assert_eq!(std::mem::offset_of!(GraphicsParameters, submit_draw), 88);
+        assert_eq!(size_of::<DrawValues>(), 24);
+        assert_eq!(std::mem::offset_of!(DrawValues, base_vertex), 0);
+        assert_eq!(std::mem::offset_of!(DrawValues, base_instance), 4);
+        assert_eq!(std::mem::offset_of!(DrawValues, draw_index), 8);
+        assert_eq!(std::mem::offset_of!(DrawValues, samples), 12);
+        assert_eq!(std::mem::offset_of!(DrawValues, sample_mask), 16);
+        assert_eq!(std::mem::offset_of!(DrawValues, alpha_to_coverage), 20);
         assert_eq!(GRAPHICS_REVISION, 1 << 24);
         let prior = Header::new(GRAPHICS_TABLE_FEATURES & !GRAPHICS_REVISION);
         assert!(!prior.supports(MAJOR, MINOR, API_BYTES, GRAPHICS_TABLE_FEATURES));

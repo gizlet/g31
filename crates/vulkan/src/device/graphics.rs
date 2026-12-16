@@ -109,6 +109,7 @@ struct Input {
 }
 struct Vertices<M, P> {
     fetch: Fetch,
+    parameters: Option<g31_abi::DrawValues>,
     buffer: M,
     pipeline: P,
     offset: u64,
@@ -298,6 +299,7 @@ impl Recorded {
                 }
                 Some(Vertices {
                     fetch: v.fetch,
+                    parameters: v.parameters,
                     buffer: binding.memory.clone(),
                     pipeline,
                     offset: v.offset,
@@ -543,7 +545,29 @@ impl Invocation {
         // SAFETY: handles and immutable program stay live through retirement.
         // The optional clear array is borrowed only for this call.
         let fence = unsafe {
-            if let Some(source) = &self.sample {
+            if let Some(values) = self.vertices.as_ref().and_then(|v| v.parameters.as_ref()) {
+                let draw_ops = device.api.graphics_parameters().ok_or(Error::DeviceLost)?;
+                let mut levels = [g31_abi::GraphicsMip::default(); 15];
+                let sampling = self
+                    .sample
+                    .as_ref()
+                    .map(|s| {
+                        s.descriptor(
+                            &mut levels,
+                            values.samples,
+                            values.sample_mask,
+                            values.alpha_to_coverage,
+                        )
+                    })
+                    .transpose()?;
+                (draw_ops.submit_draw)(
+                    device.device,
+                    program,
+                    &info,
+                    values,
+                    sampling.as_ref().map_or(ptr::null(), ptr::from_ref),
+                )
+            } else if let Some(source) = &self.sample {
                 let mut levels = [g31_abi::GraphicsMip::default(); 15];
                 let (mask, alpha) = self.vertices.as_ref().map_or((1, 0), |v| {
                     (v.pipeline.mask, u32::from(v.pipeline.alpha_to_coverage))
@@ -672,9 +696,6 @@ unsafe extern "system" fn draw(
             if instances == 0 || count < 3 {
                 return Ok(());
             }
-            if instances != 1 || first_instance != 0 {
-                return Err(UNSUPPORTED);
-            }
             let bound = p
                 .sampled
                 .map(|idx| {
@@ -690,8 +711,8 @@ unsafe extern "system" fn draw(
             let input = state.input.as_ref().ok_or(INVALID)?;
             let count = count / 3 * 3;
             let stride = u64::from(p.stride);
-            let mut at = input.offset + u64::from(p.offset) + u64::from(first) * stride;
-            let (count, tail) = robust::split(at, input.end, p.stride, count, p.layout.robust)?;
+            let start = input.offset + u64::from(p.offset) + u64::from(first) * stride;
+            let (count, tail) = robust::split(start, input.end, p.stride, count, p.layout.robust)?;
             // The simple vertex shader has no side effects. If no sample is
             // writable the load clear still belongs to the scope's next draw.
             if p.mask == 0 {
@@ -699,12 +720,26 @@ unsafe extern "system" fn draw(
             }
             // Each preserved sample needs two internal restore triangles.
             let per_batch = 3 * (1024 - 2 * p.samples.as_raw());
-            if count.div_ceil(per_batch) as usize > queue::MAX_OPS {
+            let batches = count.div_ceil(per_batch) + u32::from(tail.is_some());
+            if u64::from(batches) * u64::from(instances) > queue::MAX_OPS as u64 {
                 return Err(OOM);
             }
+            // Capture the logical command once, before splitting it into
+            // physical batches or replacing an incomplete final triangle.
+            let parameters = matches!(p.program.profile, cache::Profile::DrawParameters).then_some(
+                g31_abi::DrawValues {
+                    base_vertex: first,
+                    base_instance: first_instance,
+                    draw_index: 0,
+                    samples: p.samples.as_raw(),
+                    sample_mask: p.mask,
+                    alpha_to_coverage: p.alpha_to_coverage.into(),
+                },
+            );
             let mut emit = |at, n, fetch| {
                 let vertices = Vertices {
                     fetch,
+                    parameters,
                     buffer: input.binding.clone(),
                     pipeline: state.pipeline.clone(),
                     offset: at,
@@ -722,15 +757,20 @@ unsafe extern "system" fn draw(
                     })
                     .map_err(error)
             };
-            let mut left = count;
-            while left > 0 {
-                let n = left.min(per_batch);
-                emit(at, n, Fetch::Direct)?;
-                at += u64::from(n) * stride;
-                left -= n;
-            }
-            if let Some(n) = tail {
-                emit(at, 3, Fetch::Boundary(n))?;
+            // The current pipeline has per-vertex input only. Each
+            // instance replays the same geometry and original BaseInstance.
+            for _ in 0..instances {
+                let mut at = start;
+                let mut left = count;
+                while left > 0 {
+                    let n = left.min(per_batch);
+                    emit(at, n, Fetch::Direct)?;
+                    at += u64::from(n) * stride;
+                    left -= n;
+                }
+                if let Some(n) = tail {
+                    emit(at, 3, Fetch::Boundary(n))?;
+                }
             }
             Ok(())
         })

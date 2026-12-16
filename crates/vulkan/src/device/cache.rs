@@ -50,6 +50,7 @@ pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
 pub(super) enum Profile {
     Standard,
     CompactUniform,
+    DrawParameters,
     Dot(g31_abi::DotInfo),
     Workgroup(g31_abi::WorkgroupInfo),
     Address(g31_abi::AddressInfo),
@@ -82,6 +83,7 @@ struct Compiler {
     workgroup: Option<&'static g31_abi::ComputeWorkgroup>,
     arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
+    draw: Option<&'static g31_abi::GraphicsParameters>,
     address: Option<&'static g31_abi::ComputeAddress>,
     ballots: Option<&'static g31_abi::ComputeBallot>,
     ballot_mask: u32,
@@ -93,6 +95,7 @@ struct Compiler {
 impl Compiler {
     fn check(self, profile: Profile) -> Result {
         match profile {
+            Profile::DrawParameters if self.draw.is_none() => Err(UNSUPPORTED),
             Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
             Profile::Workgroup(info) => {
                 if self.workgroup.is_none() || info.maintenance4 != 0 && !self.maintenance4 {
@@ -150,6 +153,13 @@ impl Compiler {
             memory_model: d.memory_model,
             device_scope: d.device_scope,
             address: d.addresses.as_ref().map(|a| a.ops),
+            draw: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .filter(|_| d.draw_parameters)
+                .and_then(|r| unsafe { r.api.graphics_parameters() }),
             graphics: d
                 .queue
                 .backend
@@ -193,6 +203,7 @@ impl Stage {
 struct Requirements {
     dot: bool,
     workgroup: bool,
+    draw: bool,
     byte_vectors: bool,
     short_vectors: bool,
     physical: bool,
@@ -219,6 +230,7 @@ impl Requirements {
                 // OpVariable in Workgroup storage. Route even an unused
                 // declaration through the compiler that checks its initializer.
                 (59, [_, _, 4, ..]) => req.workgroup = true,
+                (17, [4427]) => req.draw = true, // OpCapability DrawParameters
                 (17, [6016..=6019]) => req.dot = true,
                 (17, [39]) => req.byte_vectors = true,
                 (17, [22]) => req.short_vectors = true,
@@ -302,9 +314,11 @@ impl Key {
     }
     fn supported(&self, device: Compiler) -> bool {
         match &*self.0 {
-            Input::Compute(s, _) => s.requirements.supported(device),
+            Input::Compute(s, _) => !s.requirements.draw && s.requirements.supported(device),
             Input::Graphics(v, f) => {
-                !v.requirements.workgroup
+                (!v.requirements.draw || device.draw.is_some())
+                    && !f.requirements.draw
+                    && !v.requirements.workgroup
                     && !f.requirements.workgroup
                     && !v.requirements.dot
                     && !f.requirements.dot
@@ -476,9 +490,17 @@ impl Key {
                 }
                 Input::Graphics(v, f) => {
                     let ops = device.graphics.ok_or(UNSUPPORTED)?;
+                    let (profile, compile) = if v.requirements.draw {
+                        (
+                            Profile::DrawParameters,
+                            device.draw.ok_or(UNSUPPORTED)?.compile_draw,
+                        )
+                    } else {
+                        (Profile::Standard, ops.compile)
+                    };
                     Executable {
-                        profile: Profile::Standard,
-                        raw: (ops.compile)(
+                        profile,
+                        raw: compile(
                             v.words.as_ptr(),
                             v.words.len(),
                             v.name.as_ptr(),

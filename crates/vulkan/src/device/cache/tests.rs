@@ -58,6 +58,63 @@ fn hit(
 }
 
 #[test]
+fn draw_parameters_are_checked_even_on_a_warm_cache_and_filtered_on_import() {
+    let fixture = |enabled| {
+        pipeline::creation::tests::fixture(true, true, |d, _| d.draw_parameters = enabled)
+    };
+    let fs = words(include_bytes!(
+        "../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let normal = words(include_bytes!(
+        "../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let vs = words(include_bytes!(
+        "../../../../compiler/tests/shaders/draw/params-vulkan1.3-opt.spv"
+    ));
+    let plain = Key::graphics(&normal, c"main", &fs, c"main").unwrap();
+    let draw = Key::graphics(&vs, c"main", &fs, c"main").unwrap();
+    let enabled = fixture(true);
+    let cache = open(&enabled, &[]);
+    let (program, cached) = hit(&enabled, cache, draw.clone(), false).unwrap();
+    assert!(!cached && matches!(program.profile, Profile::DrawParameters));
+    let (same, cached) = hit(&enabled, cache, draw.clone(), true).unwrap();
+    assert!(cached && Arc::ptr_eq(&program, &same));
+    let (basic, _) = hit(&enabled, cache, plain.clone(), false).unwrap();
+    assert!(matches!(basic.profile, Profile::Standard));
+    // Neither the fragment stage nor compute accepts DrawParameters.
+    for bad in [
+        Key::graphics(&normal, c"main", &vs, c"main").unwrap(),
+        Key::compute(&vs, c"main", &[]).unwrap(),
+    ] {
+        assert!(matches!(hit(&enabled, cache, bad, false), Err(UNSUPPORTED)));
+    }
+    // SAFETY: use independent logical devices with real compiler tables
+    // and the same hardware identity. No device is submitted to here.
+    unsafe {
+        let data = enabled.get_pipeline_cache_data(cache).unwrap();
+        enabled.destroy_pipeline_cache(cache, None);
+        enabled.destroy_device(None);
+        for allow in [false, true] {
+            let target = fixture(allow);
+            let imported = open(&target, &data);
+            assert!(hit(&target, imported, plain.clone(), true).unwrap().1);
+            let found = hit(&target, imported, draw.clone(), true);
+            if allow {
+                let (program, cached) = found.unwrap();
+                assert!(cached && matches!(program.profile, Profile::DrawParameters));
+            } else {
+                assert!(matches!(found, Err(UNSUPPORTED)));
+                let retained = target.get_pipeline_cache_data(imported).unwrap();
+                let keys = blob::parse(0, 0, &retained).unwrap();
+                assert!(keys.len() == 1 && keys[0] == plain);
+            }
+            target.destroy_pipeline_cache(imported, None);
+            target.destroy_device(None);
+        }
+    }
+}
+
+#[test]
 fn complete_partial_and_corrupt_cache_data_are_bounded_and_revalidated() {
     let d = host(true);
     unsafe {
@@ -270,6 +327,7 @@ fn memory_model_is_checked_for_each_stage_and_survives_cache_round_trips() {
             workgroup: None,
             arithmetic: arithmetic::Enabled::default(),
             graphics: Some(&*(api.graphics)()),
+            draw: None,
             address: api.compute_address(),
             ballots: api.compute_ballot(),
             ballot_mask: g31_abi::BALLOT_MAINTENANCE4,

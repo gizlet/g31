@@ -32,6 +32,11 @@ pub(super) unsafe extern "C" fn capture(
     if bytes == 0 || !fits(dst, offset) {
         return ptr::null_mut();
     }
+    if let Some(fence) =
+        unsafe { super::graphics::direct::capture(src, start, dst, offset, bytes, pattern, data) }
+    {
+        return fence;
+    }
     if let Some(fence) = unsafe { super::timestamp::capture(src, dst, offset, bytes, data) } {
         return fence;
     }

@@ -179,6 +179,41 @@ impl<'a> Plan<'a> {
         })
     }
 
+    // An external VertexBatch represents one application draw. Its initial
+    // attachment restores use separate programs and must keep their own
+    // uniforms. All remaining triangles can reuse the same CPU-side values.
+    // encode_linked copies them into a separate VS bank in every record.
+    fn stream_push(&self) -> io::Result<Option<(usize, Vec<u32>)>> {
+        let Some(stream) = self.stream else {
+            return Ok(None);
+        };
+        if !stream.covers(self.draws.len()) {
+            return Err(invalid(
+                "direct vertex count does not cover all draw records",
+            ));
+        }
+        let start = stream.first_application_draw();
+        let draws = &self.draws[start..];
+        let first = draws.first().ok_or(invalid("empty vertex stream"))?;
+        if draws
+            .iter()
+            .any(|draw| !std::ptr::eq(draw.program, first.program))
+        {
+            return Err(invalid("multiple programs in one external vertex stream"));
+        }
+        if first.program.draw_slots() == [None; 3] {
+            return Ok(None);
+        }
+        let values = stream
+            .draw
+            .ok_or(invalid("missing vertex draw parameters"))?;
+        let words = first
+            .program
+            .push_for_draw(first.triangle.size, values)
+            .map_err(io::Error::other)?;
+        Ok(Some((start, words)))
+    }
+
     fn encode(&self, addresses: Addresses, features: u64) -> io::Result<Packet> {
         if let Some(mrt) = self.mrt
             && (self.stream.is_some()
@@ -188,11 +223,7 @@ impl<'a> Plan<'a> {
         {
             return Err(invalid("invalid MRT geometry contract"));
         }
-        if self.stream.is_some_and(|s| !s.covers(self.draws.len())) {
-            return Err(invalid(
-                "direct vertex count does not cover all draw records",
-            ));
-        }
+        let direct = self.stream_push()?;
         let addresses = Addresses {
             target: addresses
                 .target
@@ -224,6 +255,14 @@ impl<'a> Plan<'a> {
                     )
                     .map_err(io::Error::other)
             };
+            let per_primitive;
+            let vertex_push = match &direct {
+                Some((start, words)) if i >= *start => words,
+                _ => {
+                    per_primitive = push(ShaderStage::Vertex)?;
+                    &per_primitive
+                }
+            };
             let code = addresses
                 .code
                 .checked_add(self.offsets[i])
@@ -244,7 +283,7 @@ impl<'a> Plan<'a> {
                     triangle::Stages {
                         code: item.program.code(),
                         fragment_entry: item.program.fragment_entry(),
-                        vertex_push: &push(ShaderStage::Vertex)?,
+                        vertex_push,
                         fragment_push: &push(ShaderStage::Fragment)?,
                         varying: program.interpolator_count() == 1
                             && program.clip_distance_mask() == 0,
@@ -378,11 +417,28 @@ impl<'a> Plan<'a> {
             return Err(invalid("incomplete draw image"));
         }
         self.verify_code(mappings[2])?;
+        let direct = self.stream_push()?;
         let mut records = Vec::new();
         records
             .try_reserve_exact(self.draws.len())
             .map_err(io::Error::other)?;
         for (i, geometry) in image.draws.iter().enumerate() {
+            if let Some((start, words)) = &direct
+                && i >= *start
+            {
+                // The raster state owns the first six viewport/depth words.
+                // Check every subsequent word and the exact FAU pair count.
+                // batch_graph separately verifies the bank's owning VA.
+                let pairs = (super::ptr(geometry, 496) >> 15) & 127;
+                if pairs * 2 != words.len() as u64
+                    || words.iter().enumerate().skip(6).any(|(slot, value)| {
+                        let at = triangle::VS_PUSH + 4 * slot;
+                        geometry[at..at + 4] != value.to_le_bytes()
+                    })
+                {
+                    return Err(invalid("stale vertex draw parameters or preload count"));
+                }
+            }
             let (links, blends) = self.links(i, mappings[2].gpu_va)?;
             let program = self.draws[i].program;
             let indirect = image.indirect.as_ref().and_then(|bank| bank.lookup(i));
