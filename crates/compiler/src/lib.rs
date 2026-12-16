@@ -85,6 +85,11 @@ pub enum Expr {
     FAdd(usize, usize),
     FSub(usize, usize),
     FMul(usize, usize),
+    Reciprocal(usize),
+    ReciprocalSqrt(usize),
+    Floor(usize),
+    FMin(usize, usize),
+    FMax(usize, usize),
     Fma(usize, usize, usize),
 }
 
@@ -98,7 +103,8 @@ impl Expr {
                 Type::U32
             }
             IntegerToFloat { .. } => Type::F32,
-            FAdd(..) | FSub(..) | FMul(..) | Fma(..) => Type::F32,
+            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | Reciprocal(_) | ReciprocalSqrt(_)
+            | Floor(_) | FMin(..) | FMax(..) => Type::F32,
         }
     }
 
@@ -107,7 +113,12 @@ impl Expr {
         let mut src = [0; 3];
         let n = match self {
             GlobalInvocationX | Input(..) | Literal(..) => 0,
-            ToSigned(input) | ToUnsigned(input) | IntegerToFloat { input, .. } => {
+            ToSigned(input)
+            | ToUnsigned(input)
+            | IntegerToFloat { input, .. }
+            | Reciprocal(input)
+            | ReciprocalSqrt(input)
+            | Floor(input) => {
                 src[0] = input;
                 1
             }
@@ -120,6 +131,8 @@ impl Expr {
             | IMul(a, b)
             | FAdd(a, b)
             | FSub(a, b)
+            | FMin(a, b)
+            | FMax(a, b)
             | FMul(a, b) => {
                 src[..2].copy_from_slice(&[a, b]);
                 2
@@ -152,6 +165,11 @@ impl Expr {
             FAdd(a, b) => FAdd(map[a], map[b]),
             FSub(a, b) => FSub(map[a], map[b]),
             FMul(a, b) => FMul(map[a], map[b]),
+            Reciprocal(a) => Reciprocal(map[a]),
+            ReciprocalSqrt(a) => ReciprocalSqrt(map[a]),
+            Floor(a) => Floor(map[a]),
+            FMin(a, b) => FMin(map[a], map[b]),
+            FMax(a, b) => FMax(map[a], map[b]),
             Fma(a, b, c) => Fma(map[a], map[b], map[c]),
         }
     }
@@ -496,6 +514,11 @@ fn emit(
             Expr::FAdd(a, b) => Alu::FAdd(r(a), r(b)),
             Expr::FSub(a, b) => Alu::FSub(r(a), r(b)),
             Expr::FMul(a, b) => Alu::FMul(r(a), r(b)),
+            Expr::Reciprocal(a) => Alu::Reciprocal(r(a)),
+            Expr::ReciprocalSqrt(a) => Alu::ReciprocalSqrt(r(a)),
+            Expr::Floor(a) => Alu::Floor(r(a)),
+            Expr::FMin(a, b) => Alu::FMin(r(a), r(b)),
+            Expr::FMax(a, b) => Alu::FMax(r(a), r(b)),
             Expr::Fma(a, b, c) => Alu::Fma(r(a), r(b), r(c)),
         };
         code.extend_from_slice(&isa::alu(dst, op, i == output && !indexed)?);

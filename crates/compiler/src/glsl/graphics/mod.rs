@@ -8,6 +8,7 @@ mod discard;
 mod emit;
 mod integer;
 mod keywords;
+mod math;
 mod size;
 use g31_bifrost::texel::Class;
 mod spirv;
@@ -23,6 +24,8 @@ use targets::{Builtin, Outputs};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
 use crate::{Expr, Type};
+
+const MAX_NAMES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -476,7 +479,7 @@ impl<'a> Reader<'a> {
     }
 
     fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
-        if self.names.len() >= 256 {
+        if self.names.len() >= MAX_NAMES {
             return Err(error(d.line, "too many declarations"));
         }
         self.names.push((d.name, value));
@@ -525,8 +528,19 @@ impl<'a> Reader<'a> {
             width(ty.text).ok_or(error(line, "expected float, vector or mat4"))?
         };
         let name = self.language.identifier(&mut self.p)?;
-        if self.names.len() + self.sizes.names.len() >= 256
-            || self.sizes.names.contains(&name)
+        if self.names.len() + self.sizes.names.len() >= MAX_NAMES || self.declares(name) {
+            return Err(error(line, "duplicate or excessive declarations"));
+        }
+        Ok(Decl {
+            name,
+            width,
+            line,
+            interpolation: Interpolation::Implicit,
+        })
+    }
+
+    fn declares(&self, name: &str) -> bool {
+        self.sizes.names.contains(&name)
             || self.names.iter().any(|(s, _)| *s == name)
             || [
                 self.input,
@@ -545,15 +559,6 @@ impl<'a> Reader<'a> {
             || name == "texelFetch"
             || (self.profile == Profile::Compatibility && name == "ftransform")
             || (self.profile == Profile::Sampled && matches!(name, "texture" | "texture2D"))
-        {
-            return Err(error(line, "duplicate or excessive declarations"));
-        }
-        Ok(Decl {
-            name,
-            width,
-            line,
-            interpolation: Interpolation::Implicit,
-        })
     }
 
     fn buffer_fetch(&mut self, line: usize) -> Result<Value> {
@@ -653,6 +658,17 @@ impl<'a> Reader<'a> {
                 !self.names.iter().any(|(s, _)| *s == root)
             })? {
             self.block_value(selection, index, t.line)?
+        } else if math::builtin(t.text)
+            && self
+                .p
+                .tokens
+                .get(self.p.at + 1)
+                .is_some_and(|t| t.text == "(")
+        {
+            // Parse nested calls without retaining a primary expression
+            // frame per argument at the expression depth limit.
+            self.p.take()?;
+            self.math_call(t.text, depth, t.line)?
         } else {
             self.primary(depth)?
         };
@@ -683,7 +699,7 @@ impl<'a> Reader<'a> {
                 "&" => 3,
                 "<<" | ">>" => 4,
                 "+" | "-" => 5,
-                "*" => 6,
+                "*" | "/" => 6,
                 _ => break,
             };
             if precedence < minimum {
@@ -719,6 +735,7 @@ impl<'a> Reader<'a> {
                 let n = match op.text {
                     "+" => Expr::FAdd(a, b),
                     "-" => Expr::FSub(a, b),
+                    "/" => Expr::FMul(a, self.p.push(Expr::Reciprocal(b), op.line)?),
                     _ => Expr::FMul(a, b),
                 };
                 lhs.idx[i] = self.p.push(n, op.line)?;
@@ -1107,13 +1124,25 @@ impl<'a> Reader<'a> {
         let mut varying = None;
         let mut discards = Vec::new();
         let mut forwarded = [false; 2];
+        // Only explicitly declared, initialized locals can be reassigned.
+        // Builtins and shader inputs share names[] but remain read-only.
+        let mut locals = [false; MAX_NAMES];
         while !self.p.eat("}") {
             let t = self.p.current();
             if matches!(t.text, "if" | "discard") {
                 self.discard_statement(&mut discards)?;
                 continue;
             }
-            if self.texel_local()? || self.size_local()? || self.fragment_local()? {
+            if self.texel_local()? || self.size_local()? {
+                self.p.expect(";")?;
+                continue;
+            }
+            if self.fragment_local()? {
+                locals[self.names.len() - 1] = true;
+                self.p.expect(";")?;
+                continue;
+            }
+            if self.assign_local(&locals)? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1170,6 +1199,7 @@ impl<'a> Reader<'a> {
                 }
                 let value = self.float_operand(value, t.line)?;
                 self.define(d, value)?;
+                locals[self.names.len() - 1] = true;
             } else if self.stage == Stage::Fragment {
                 let target = self.p.take()?;
                 let builtin = match target.text {
@@ -1433,7 +1463,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         stage,
         language,
         default_precision,
-        names: reserve(256).map_err(|_| error(1, "out of memory"))?,
+        names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         blocks: blocks::Declarations::new(stage, language, 72),
         block_nodes: Vec::new(),

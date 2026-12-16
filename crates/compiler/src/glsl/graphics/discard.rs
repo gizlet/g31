@@ -1,7 +1,7 @@
 //! Pure scalar tests and local aliases used by fragment coverage.
 use super::*;
 impl Reader<'_> {
-    // Bind a single-assignment local to existing SSA nodes. In particular,
+    // Bind the initial local value to existing SSA nodes. In particular,
     // testing a sampled alpha and exporting that texel share one lookup.
     pub(super) fn fragment_local(&mut self) -> Result<bool> {
         if self.stage != Stage::Fragment {

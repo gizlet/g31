@@ -142,6 +142,11 @@ impl Recipe {
                     | Op::Arithmetic {
                         op: Alu::Fma(..)
                             | Alu::FMul(..)
+                            | Alu::FMin(..)
+                            | Alu::FMax(..)
+                            | Alu::Floor(_)
+                            | Alu::Reciprocal(_)
+                            | Alu::ReciprocalSqrt(_)
                             | Alu::FAdd(..)
                             | Alu::FSub(..)
                             | Alu::Sub(..),

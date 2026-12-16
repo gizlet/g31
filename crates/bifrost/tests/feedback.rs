@@ -46,6 +46,62 @@ fn program(ops: &[GraphicsOp]) -> Vec<u8> {
 }
 
 #[test]
+fn feedback_fp32_add_port_requires_live_sources_and_canonical_encoding() {
+    let mut ops = [
+        AttributeAt(0),
+        Arithmetic {
+            dst: 0,
+            op: Alu::Floor(8),
+        },
+        Arithmetic {
+            dst: 1,
+            op: Alu::ReciprocalSqrt(9),
+        },
+        Arithmetic {
+            dst: 2,
+            op: Alu::Reciprocal(1),
+        },
+        Arithmetic {
+            dst: 3,
+            op: Alu::FMin(0, 2),
+        },
+        Arithmetic {
+            dst: 3,
+            op: Alu::FMax(3, 11),
+        },
+        VaryingAddress(0),
+        StoreVaryingN(4),
+    ];
+    let code = program(&ops);
+    let job = Job {
+        code_bytes: code.len() as u64,
+        ..JOB
+    };
+    job.validate_shader(&code).unwrap();
+    for i in 1..=5 {
+        let mut bad = code.clone();
+        bad[16 * i + 8] |= 7 << 2; // reserved ADD source selector
+        assert!(job.validate_shader(&bad).is_err());
+        let mut bad = code.clone();
+        bad[16 * i + 1] ^= 1; // no FAU source
+        assert!(job.validate_shader(&bad).is_err());
+    }
+    for op in [
+        Alu::Floor(0),
+        Alu::Reciprocal(1),
+        Alu::ReciprocalSqrt(7),
+        Alu::FMax(8, 3),
+        Alu::FMin(4, 11),
+    ] {
+        ops[1] = Arithmetic { dst: 0, op };
+        assert_eq!(
+            job.validate_shader(&program(&ops)),
+            Err(Error::InvalidRegister)
+        );
+    }
+}
+
+#[test]
 fn a_vertex_job_captures_raw_clip_and_packed_varyings_in_four_buffers() {
     let streams: [_; 4] = std::array::from_fn(|i| {
         let stride = 4 * (i + 1) as u32;

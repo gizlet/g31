@@ -229,6 +229,11 @@ fn indexed_template_allows_only_canonical_alu_and_one_verified_store() {
         (6, FAdd(1, 2)),
         (7, FSub(2, 1)),
         (8, FMul(6, 7)),
+        (9, Reciprocal(8)),
+        (10, Floor(9)),
+        (11, ReciprocalSqrt(10)),
+        (9, FMin(11, 10)),
+        (7, FMax(8, 9)),
         (12, Fma(7, 8, 0)),
     ];
     for robust in [false, true] {

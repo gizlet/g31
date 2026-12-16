@@ -55,6 +55,29 @@ fn parameters(p: &Program, assign: impl Fn(&str) -> Vec<f32>) -> Vec<f32> {
 }
 
 #[test]
+fn capture_preserves_vertex_math_and_exports_unmodified_inputs() {
+    let program = pair(
+        "#version 330 core
+        in vec2 v;out vec2 uv;
+        void main(){
+            vec2 z=floor(v);
+            z/=sqrt(4.0);
+            uv=v;
+            gl_Position=vec4(clamp(z,-1.0,1.0),0.0,1.0);
+        }",
+        "#version 330 core
+        in vec2 uv;out vec4 color;void main(){color=vec4(uv,0.0,1.0);}",
+    );
+    let pair = program.polygon().unwrap();
+    verify_raw(pair, &[], 1);
+    let capture = pair.capture();
+    let values = capture.feedback().unwrap().push(&[]).unwrap();
+    let raw = model_outputs(capture.code(), &values, [[-0.75, 4.5, 0., 1.]; 3]).0;
+    assert_eq!(raw[0], Some([-0.5, 1., 0., 1.]));
+    assert_eq!(raw[1].unwrap()[..2], [-0.75, 4.5]);
+}
+
+#[test]
 fn clip_records_and_raw_point_sizes_are_private_and_relink_no_user_feedback() {
     let vertex = compile_shader(
         Stage::Vertex,

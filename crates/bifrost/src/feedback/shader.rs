@@ -1,5 +1,5 @@
 use super::{Error, Job, MAX_VARYINGS, PREFETCH_PADDING};
-use crate::isa::{Alu, GraphicsOp};
+use crate::isa::{self, Alu, GraphicsOp};
 
 // Decode only the straight-line VS instruction subset used by the feedback
 // compiler. Re-encoding each clause below verifies all control and port
@@ -18,12 +18,13 @@ fn decode(tuple: &[u8; 16]) -> Result<GraphicsOp, Error> {
     }
     let dst = ((v >> 16) & 63) as u8;
     let fma = ((v >> 43) & 0x7f_ffff) as u32;
-    let src = |n: u32| match (fma >> (3 * n)) & 7 {
+    let port = |selector: u32| match selector & 7 {
         0 => Ok(((v >> 28) & 31) as u8),
         1 => Ok(((v >> 33) & 63) as u8),
         2 => Ok(((v >> 22) & 63) as u8),
         _ => Err(Error::InvalidRegister),
     };
+    let src = |n: u32| port(fma >> (3 * n));
     if fma & !1 == 0x70196c {
         let pair = ((v >> 8) as u8)
             .checked_sub(0x80)
@@ -35,6 +36,7 @@ fn decode(tuple: &[u8; 16]) -> Result<GraphicsOp, Error> {
         });
     }
     let op = match fma & !63 {
+        _ if fma == isa::FMA_NOP => isa::decode_float_add(add as u32, port)?,
         0x701940 if fma & !7 == 0x701968 => return Ok(Move { dst, src: src(0)? }),
         0x2c0000 => Alu::FAdd(src(0)?, src(1)?),
         0x2c0100 => Alu::FSub(src(0)?, src(1)?),
@@ -94,16 +96,23 @@ impl Job<'_> {
                     live |= 1 << dst;
                 }
                 Arithmetic { dst, op } => {
-                    let (a, b) = match op {
-                        Alu::FAdd(a, b) | Alu::FSub(a, b) | Alu::FMul(a, b) => (a, b),
+                    match op {
+                        Alu::Floor(a) | Alu::Reciprocal(a) | Alu::ReciprocalSqrt(a) => read(a)?,
+                        Alu::FAdd(a, b)
+                        | Alu::FSub(a, b)
+                        | Alu::FMul(a, b)
+                        | Alu::FMin(a, b)
+                        | Alu::FMax(a, b) => {
+                            read(a)?;
+                            read(b)?;
+                        }
                         Alu::Fma(a, b, c) => {
+                            read(a)?;
+                            read(b)?;
                             read(c)?;
-                            (a, b)
                         }
                         _ => return Err(Error::InvalidJob),
-                    };
-                    read(a)?;
-                    read(b)?;
+                    }
                     live |= 1 << dst;
                 }
                 VaryingAddress(slot) => {

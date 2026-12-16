@@ -106,14 +106,11 @@ fn prefix(words: &[[u8; 16]], uniforms: usize, result: u8, plan: Plan) -> Result
                 }
                 Uniform(slot as u8)
             }
-            isa::FMA_NOP => {
-                let (a, b) = (read(add)?, read(add >> 3)?);
-                match add & !63 {
-                    0xbc600 => Add(a, b),
-                    0xbd600 => Sub(a, b),
-                    _ => return Err(Error::InvalidJob),
-                }
-            }
+            isa::FMA_NOP => match add & !63 {
+                0xbc600 => Add(read(add)?, read(add >> 3)?),
+                0xbd600 => Sub(read(add)?, read(add >> 3)?),
+                _ => isa::decode_float_add(add, read)?,
+            },
             _ => {
                 let (a, b) = (read(fma)?, read(fma >> 3)?);
                 match fma & !63 {

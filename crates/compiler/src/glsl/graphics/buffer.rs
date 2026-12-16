@@ -145,7 +145,7 @@ impl Reader<'_> {
 
         self.p.at = i + 1;
         let name = self.language.identifier(&mut self.p)?;
-        if self.names.len() + self.sizes.names.len() >= 256
+        if self.names.len() + self.sizes.names.len() >= super::MAX_NAMES
             || self.lookup(name).is_some()
             || matches!(name, "texelFetch" | "texture" | "textureSize")
         {

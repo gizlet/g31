@@ -720,6 +720,26 @@ impl Emitter<'_> {
                     dst,
                     op: Alu::FMul(r(x), r(y)),
                 },
+                Expr::Reciprocal(x) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Reciprocal(r(x)),
+                },
+                Expr::ReciprocalSqrt(x) => Op::Arithmetic {
+                    dst,
+                    op: Alu::ReciprocalSqrt(r(x)),
+                },
+                Expr::Floor(x) => Op::Arithmetic {
+                    dst,
+                    op: Alu::Floor(r(x)),
+                },
+                Expr::FMin(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::FMin(r(x), r(y)),
+                },
+                Expr::FMax(x, y) => Op::Arithmetic {
+                    dst,
+                    op: Alu::FMax(r(x), r(y)),
+                },
                 Expr::Fma(x, y, z) => Op::Arithmetic {
                     dst,
                     op: Alu::Fma(r(x), r(y), r(z)),

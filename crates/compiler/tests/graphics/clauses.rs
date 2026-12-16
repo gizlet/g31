@@ -134,12 +134,19 @@ pub(super) fn model_sample<const N: usize>(
                 // to catch an export relying on stale interpolation or ALU.
                 r.fill(f32::NAN);
             }
-            opcode if opcode & !7 == 0x66000 || matches!(opcode & !63, 0 | 0x10000) => {
+            opcode
+                if matches!(opcode & !7, 0x66000 | 0x66100 | 0x3ec28)
+                    || matches!(opcode & !63, 0 | 0x10000) =>
+            {
                 assert_eq!(fma, 0x701963);
                 let ports = [(a >> 28) | (b & 1) << 4, (b >> 1) & 63, (a >> 22) & 63];
                 let x = r[ports[(opcode & 7) as usize] as usize];
                 let value = if opcode & !7 == 0x66000 {
                     x.recip()
+                } else if opcode & !7 == 0x66100 {
+                    x.sqrt().recip()
+                } else if opcode & !7 == 0x3ec28 {
+                    x.floor()
                 } else {
                     let y = r[ports[((opcode >> 3) & 7) as usize] as usize];
                     if opcode & 0x10000 == 0 {

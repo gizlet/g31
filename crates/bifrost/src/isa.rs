@@ -52,6 +52,8 @@ pub enum Alu {
     FMul(u8, u8),
     Fma(u8, u8, u8),
     Reciprocal(u8),
+    ReciprocalSqrt(u8),
+    Floor(u8),
     FMin(u8, u8),
     FMax(u8, u8),
 }
@@ -59,6 +61,23 @@ pub enum Alu {
 pub(crate) const FMA_NOP: u32 = 0x701963;
 pub(crate) const ADD_NOP: u32 = 0x3d964;
 const STORE: u128 = 6;
+
+// ADD-side FP32 arithmetic shared by the scalar and feedback validators.
+// The caller checks FMA_NOP, register liveness and a full re-encoding.
+pub(crate) fn decode_float_add(
+    add: u32,
+    read: impl Fn(u32) -> Result<u8, Error>,
+) -> Result<Alu, Error> {
+    use Alu::*;
+    Ok(match add & !7 {
+        0x66000 => Reciprocal(read(add)?),
+        0x66100 => ReciprocalSqrt(read(add)?),
+        0x3ec28 => Floor(read(add)?),
+        _ if add & !63 == 0 => FMax(read(add)?, read(add >> 3)?),
+        _ if add & !63 == 0x10000 => FMin(read(add)?, read(add >> 3)?),
+        _ => return Err(Error::InvalidJob),
+    })
+}
 
 // Bits 75..77 of the tuple live in the sync byte. The header occupies the
 // high 45 bits of this format. Use no embedded constants or passthrough.
@@ -190,9 +209,17 @@ fn encode_alu(
             let op = if signed { 0x3cbc0 } else { 0x3cbc8 };
             (regs, FMA_NOP, op | port)
         }
-        Reciprocal(x) => {
+        Reciprocal(x) | ReciprocalSqrt(x) | Floor(x) => {
             let (regs, src) = ports(dst, &[x], true)?;
-            (regs, FMA_NOP, 0x66000 | src)
+            // V7 supports the FP32 forms directly. FROUND.rtn keeps
+            // the original width and rounds toward negative infinity.
+            let base = match op {
+                Reciprocal(_) => 0x66000,
+                ReciprocalSqrt(_) => 0x66100,
+                Floor(_) => 0x3ec28,
+                _ => unreachable!(),
+            };
+            (regs, FMA_NOP, base | src)
         }
         FMin(x, y) | FMax(x, y) => {
             let (regs, src) = ports(dst, &[x, y], true)?;
