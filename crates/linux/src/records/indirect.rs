@@ -55,7 +55,10 @@ impl Bindings {
             range,
         })
     }
-    fn addresses(self, grid: Dispatch1D) -> io::Result<(u64, u64)> {
+    // A binding can cover the command without the actual dispatch ever
+    // writing it. Classify this only after validating both complete spans.
+    // None requires a GPU snapshot before arming the consumer.
+    fn direct_addresses(self, grid: Dispatch1D) -> io::Result<Option<(u64, u64)>> {
         let output = Output {
             grid,
             target: self.dest,
@@ -76,11 +79,39 @@ impl Bindings {
             || (self.args.handle == self.dest.handle
                 || self.args.reservation == self.dest.reservation)
                 && self.args != self.dest
-            || input < output + self.range && output < input + ARGUMENT_BYTES
         {
-            return Err(invalid("overlapping or foreign indirect arguments"));
+            return Err(invalid("foreign or stale indirect arguments"));
         }
-        Ok((input, output))
+        if input < output + self.range && output < input + ARGUMENT_BYTES {
+            if self.args != self.dest {
+                return Err(invalid("overlapping indirect allocations"));
+            }
+            return Ok(None);
+        }
+        Ok(Some((input, output)))
+    }
+
+    fn addresses(self, grid: Dispatch1D) -> io::Result<(u64, u64)> {
+        self.direct_addresses(grid)?
+            .ok_or_else(|| invalid("indirect arguments require a private snapshot"))
+    }
+
+    fn with_snapshot(self, snapshot: Mapping) -> io::Result<Self> {
+        if snapshot.bda
+            || snapshot.file != self.dest.file
+            || snapshot.size < ARGUMENT_BYTES
+            || snapshot.generation == 0
+            || [self.args, self.dest]
+                .iter()
+                .any(|m| snapshot.handle == m.handle || snapshot.reservation == m.reservation)
+        {
+            return Err(invalid("invalid indirect argument snapshot"));
+        }
+        Ok(Self {
+            args: snapshot,
+            arg_offset: 0,
+            ..self
+        })
     }
 }
 
@@ -410,12 +441,12 @@ impl Device {
         first: Consumer<'_>,
         last: Option<Kernel<'_>>,
         plan: Plan,
-        mut bindings: Bindings,
+        bindings: Bindings,
         dest: &Buffer,
         args: &Buffer,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
-        bindings.addresses(plan.grid())?;
+        let direct = bindings.direct_addresses(plan.grid())?.is_some();
         let alias = dest.shares_image(args);
         if alias != (bindings.args == bindings.dest) {
             return Err(invalid("ambiguous indirect storage alias"));
@@ -423,25 +454,31 @@ impl Device {
         if !deps.is_empty() {
             submit::dependencies(self.id(), deps)?;
         }
-        if let Some(last) = last {
-            // Snapshot the three input words once for both visibility phases.
-            // Hold one exclusive output reservation across the whole sequence.
+        if direct && last.is_none() {
+            let job = Dispatch::prepare(self, bindings, plan, first)?;
+            let usage = ImageUse::Transfer(dest, (!alias).then_some(args));
+            return job.submit(self, dest, args, deps, usage, None);
+        }
+
+        // Both visibility phases must consume the same triplet. A single
+        // phase needs the same protection only when the output binding
+        // overlaps the command. Reserve every consumer before the copy.
+        let (prefix, tail) = if let Some(next) = last {
             let [head, tail] = self.reserve_visibility()?;
-            let writer = RenderWrite::resolve(args, dest, alias)?;
-            let at = u32::try_from(bindings.arg_offset)
-                .map_err(|_| invalid("indirect argument offset overflow"))?;
-            let (snapshot, ready) = self.snapshot_writeback(
-                args,
-                at,
-                ARGUMENT_BYTES as u32,
-                deps,
-                Some(writer.clone()),
-            )?;
-            bindings.args = snapshot.mapping();
-            bindings.arg_offset = 0;
-            let first = Dispatch::prepare(self, bindings, plan, first)?;
-            let last = Dispatch::prepare(self, bindings, plan, Consumer::Standard(last))?;
-            let first = first.submit(
+            (Some((next, head)), tail)
+        } else {
+            (None, self.reserve_indirect_consumer()?)
+        };
+        let writer = RenderWrite::resolve(args, dest, alias)?;
+        let at = u32::try_from(bindings.arg_offset)
+            .map_err(|_| invalid("indirect argument offset overflow"))?;
+        let (snapshot, ready) =
+            self.snapshot_writeback(args, at, ARGUMENT_BYTES as u32, deps, Some(writer.clone()))?;
+        let bindings = bindings.with_snapshot(snapshot.mapping())?;
+        let first = Dispatch::prepare(self, bindings, plan, first)?;
+        let (job, predecessor) = if let Some((next, head)) = prefix {
+            let last = Dispatch::prepare(self, bindings, plan, Consumer::Standard(next))?;
+            let done = first.submit(
                 self,
                 dest,
                 &snapshot,
@@ -449,18 +486,20 @@ impl Device {
                 ImageUse::Visibility(writer.clone(), visibility::Phase::First),
                 Some(head),
             )?;
-            last.submit(
-                self,
-                dest,
-                &snapshot,
-                &[&first],
-                ImageUse::Visibility(writer, visibility::Phase::Final),
-                Some(tail),
-            )
+            (last, done)
         } else {
-            let job = Dispatch::prepare(self, bindings, plan, first)?;
-            let usage = ImageUse::Transfer(dest, (!alias).then_some(args));
-            job.submit(self, dest, args, deps, usage, None)
-        }
+            (first, ready)
+        };
+        // Only an accepted consumer can invalidate the user's destination.
+        // On earlier failure the accepted copy retains the exclusive lease
+        // until it stops, then returns the original contents unchanged.
+        job.submit(
+            self,
+            dest,
+            &snapshot,
+            &[&predecessor],
+            ImageUse::Visibility(writer, visibility::Phase::Final),
+            Some(tail),
+        )
     }
 }

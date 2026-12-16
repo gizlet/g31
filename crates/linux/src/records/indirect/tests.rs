@@ -121,7 +121,7 @@ fn all_closed_profiles_validate_their_exact_graph_and_replay_changed_inputs() {
                     assert_eq!(checked_chain.jc(), p.helper.gpu_va);
                     assert_eq!(
                         checked_chain.handles(),
-                        if robust {
+                        if robust || range < 7 * stride {
                             &[1, 2, 3, 4, 5, 6, 7][..]
                         } else {
                             &[1, 2, 3, 4, 5, 6]
@@ -167,7 +167,7 @@ fn all_closed_profiles_validate_their_exact_graph_and_replay_changed_inputs() {
 }
 
 #[test]
-fn the_argument_range_is_exact_and_may_share_only_disjoint_output_storage() {
+fn the_armed_argument_range_is_exact_and_disjoint_from_output_storage() {
     let plan = Plan::new(4, 32, 160, true).unwrap();
     let k = Kernel::Record(Program::Subgroup);
     let p = private(plan);
@@ -233,6 +233,127 @@ fn the_argument_range_is_exact_and_may_share_only_disjoint_output_storage() {
         },
     ] {
         assert!(build(bad, p, plan, k).is_err());
+    }
+}
+
+#[test]
+fn same_bo_snapshot_accepts_replayed_zero_and_short_dispatches() {
+    let bo = Mapping {
+        size: 4096,
+        ..mapping(2)
+    };
+    let at_end = Bindings {
+        args: bo,
+        arg_offset: 4084,
+        dest: bo,
+        offset: 0,
+        range: 4096,
+    };
+    let snapshot = Mapping {
+        size: 12,
+        ..mapping(8)
+    };
+    for source in [
+        include_str!("../../../../compiler/tests/shaders/indexed-es.comp"),
+        include_str!("../../../../compiler/tests/shaders/indexed-local-es.comp"),
+        include_str!("../../../../compiler/tests/shaders/indexed-fma-es.comp"),
+    ] {
+        let m = g31_compiler::glsl::compile_compute(source).unwrap();
+        let x = m.local_size[0];
+        let params = vec![0x80123456; usize::from(m.kernel.stats().input_words)];
+        let k = Kernel::Word(&m.kernel, &params);
+        for robust in [false, true] {
+            for range in [4084, 4085, 4096] {
+                let b = Bindings { range, ..at_end };
+                let plan = Plan::new(x, 4, range, robust).unwrap();
+                let p = private(plan);
+                let direct = b.direct_addresses(plan.grid()).unwrap();
+                assert_eq!(direct.is_some(), range == 4084);
+                if direct.is_some() {
+                    build(b, p, plan, k).unwrap();
+                    continue;
+                }
+                // The live command must never be attached to a consumer
+                // whose declared output range can overwrite it.
+                assert!(build(b, p, plan, k).is_err());
+                let isolated = b.with_snapshot(snapshot).unwrap();
+                let prepared = build(isolated, p, plan, k).unwrap();
+                assert_eq!(load(prepared.helper(), 328), snapshot.gpu_va);
+                assert_eq!(load(prepared.consumer(), 320), bo.gpu_va);
+                let (mut space, chain) = p
+                    .graph(isolated, plan, Consumer::Standard(k), &prepared)
+                    .unwrap();
+                let checked = space.check(&chain).unwrap();
+                assert!(checked.handles().contains(&8));
+                assert_eq!(checked.handles().iter().filter(|&&h| h == 2).count(), 1);
+                for groups in [1, 0, 3, 0, 65536] {
+                    let jobs = run(&prepared, [groups, 1, 1]);
+                    let got = prepared.completed(&jobs[0], &jobs[1]);
+                    match groups {
+                        0 => assert_eq!(got, Ok(Completion::Zero)),
+                        65536 => assert!(got.is_err()),
+                        _ => assert_eq!(
+                            got,
+                            Ok(Completion::Executed(Dispatch1D::new(groups, x).unwrap()))
+                        ),
+                    }
+                }
+                space.remove(snapshot.bo()).unwrap();
+                assert!(space.check(&chain).is_err());
+            }
+        }
+    }
+    let grid = Dispatch1D::new(3, 7).unwrap();
+    for (offset, range, copy) in [(0, 4084, false), (4084, 12, true), (4092, 4, true)] {
+        let b = Bindings {
+            offset,
+            range,
+            ..at_end
+        };
+        assert_eq!(b.direct_addresses(grid).unwrap().is_none(), copy);
+    }
+    for bad in [
+        Bindings {
+            arg_offset: 4088,
+            ..at_end
+        },
+        Bindings {
+            args: Mapping {
+                generation: 99,
+                ..bo
+            },
+            ..at_end
+        },
+        Bindings {
+            args: Mapping {
+                gpu_va: bo.gpu_va,
+                ..mapping(9)
+            },
+            ..at_end
+        },
+    ] {
+        assert!(bad.direct_addresses(grid).is_err());
+    }
+    for bad in [
+        bo,
+        Mapping {
+            size: 11,
+            ..snapshot
+        },
+        Mapping {
+            file: 19,
+            ..snapshot
+        },
+        Mapping {
+            generation: 0,
+            ..snapshot
+        },
+        Mapping {
+            reservation: bo.reservation,
+            ..snapshot
+        },
+    ] {
+        assert!(at_end.with_snapshot(bad).is_err());
     }
 }
 
@@ -398,10 +519,7 @@ fn scalar_accepts_only_empty_or_single_invocation_and_robust_word_tails() {
                 let prepared = build(b, p, plan, k).unwrap();
                 let (space, chain) = p.graph(b, plan, Consumer::Standard(k), &prepared).unwrap();
                 let handles = space.check(&chain).unwrap();
-                assert_eq!(
-                    handles.handles().len(),
-                    6 + usize::from(robust && range < 4)
-                );
+                assert_eq!(handles.handles().len(), 6 + usize::from(range < 4));
                 for xyz in [
                     [0, 1, 1],
                     [1, 1, 1],
@@ -459,7 +577,10 @@ fn wls_uses_the_grid_upper_bound_and_keeps_the_complete_last_group() {
                 assert_eq!(load(prepared.consumer(), 328) as u32, 0xfff0_f012);
                 let (mut space, chain) = p.graph(b, plan, kind, &prepared).unwrap();
                 let handles = space.check(&chain).unwrap();
-                assert_eq!(handles.handles().len(), 7 + usize::from(robust));
+                assert_eq!(
+                    handles.handles().len(),
+                    7 + usize::from(robust || range < step)
+                );
                 assert!(handles.handles().contains(&8));
                 let actual = plan.grid().dimensions().0;
                 let resident = 128u32.div_ceil(local) * 4;

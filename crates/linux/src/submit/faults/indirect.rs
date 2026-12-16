@@ -4,6 +4,82 @@ use super::*;
 use crate::visibility::Phase;
 
 #[test]
+fn rejected_single_consumer_keeps_its_source_pinned_until_the_snapshot_stops() {
+    for accepted_by_lease in [false, true] {
+        let d = fixture();
+        let shared = Buffer::retirement_fixture_at(&d, 1);
+        let snapshot = Buffer::retirement_fixture_at(&d, 2);
+        let writer = RenderWrite::resolve(&shared, &shared, true).unwrap();
+        let mut copy = pending(&d, vec![]);
+        copy.buffers = vec![shared.clone(), snapshot.clone()];
+        copy.leases = ImageUse::Snapshot(&snapshot, Some(writer.clone()))
+            .reserve()
+            .unwrap();
+        copy.leases.accepted();
+        if accepted_by_lease {
+            // Consumer ioctl rejection before Leases::accepted.
+            ImageUse::Visibility(writer, Phase::Final)
+                .reserve()
+                .unwrap()
+                .release(true);
+        } else {
+            // Failure while preparing a private descriptor.
+            drop(writer);
+        }
+        assert!(!copy.advance_with(export, |_| Ok(Status::Unknown), |_| false));
+        assert!(shared.image_read().is_err());
+        assert!(copy.advance_with(export, |_| unreachable!(), ready));
+        assert!(snapshot.image_failed());
+        assert!(shared.image_read().is_ok());
+        shared.begin_image_write(None).unwrap().complete();
+    }
+}
+
+#[test]
+fn a_single_aliased_consumer_waits_for_its_private_command_and_its_own_writeback() {
+    for outcome in [
+        Status::Success,
+        Status::Failed(libc::ECANCELED),
+        Status::Unknown,
+    ] {
+        let d = fixture();
+        let shared = Buffer::retirement_fixture_at(&d, 1);
+        let private = Buffer::retirement_fixture_at(&d, 2);
+        let writer = RenderWrite::resolve(&shared, &shared, true).unwrap();
+        let mut copy = pending(&d, vec![]);
+        copy.buffers = vec![shared.clone(), private.clone()];
+        copy.leases = ImageUse::Snapshot(&private, Some(writer.clone()))
+            .reserve()
+            .unwrap();
+        copy.leases.accepted();
+        let mut job = pending(&d, vec![copy.fence.clone()]);
+        job.buffers = vec![shared.clone(), private.clone()];
+        let pin = Arc::downgrade(&private.0);
+        drop(private);
+        job.leases = ImageUse::Visibility(writer, Phase::Final)
+            .reserve()
+            .unwrap();
+        job.leases.check = Some(Box::new(move || {
+            assert_eq!(outcome, Status::Success);
+            Ok(())
+        }));
+        job.leases.accepted();
+        assert!(!job.advance_with(export, |_| Ok(Status::Success), ready));
+        if outcome == Status::Unknown {
+            assert!(!copy.advance_with(export, |_| Ok(Status::Unknown), |_| false));
+            assert!(shared.image_read().is_err());
+        }
+        assert!(copy.advance_with(export, |_| Ok(outcome), ready));
+        assert_eq!(pin.strong_count(), 1);
+        assert!(shared.image_read().is_err());
+        assert!(job.advance_with(export, |_| unreachable!(), ready));
+        assert_eq!(job.fence.status(), outcome);
+        assert_eq!(pin.strong_count(), 0);
+        assert_eq!(shared.image_failed(), outcome != Status::Success);
+    }
+}
+
+#[test]
 fn a_successful_sync_file_cannot_release_the_output_before_both_job_headers_pass() {
     for valid in [true, false] {
         let d = fixture();

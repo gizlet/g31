@@ -849,6 +849,10 @@ impl Device {
         })
     }
 
+    pub(super) fn reserve_indirect_consumer(&self) -> io::Result<Reservation> {
+        Reservation::one(self, Permit::take(&self.progress()?.count)?)
+    }
+
     pub(super) fn submit_reserved(
         &self,
         chain: &CheckedChain<'_>,
