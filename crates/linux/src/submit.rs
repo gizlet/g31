@@ -397,6 +397,10 @@ pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
     Feedback(&'a [&'a Buffer]),
+    ImageWords {
+        readers: &'a [&'a Buffer],
+        writers: &'a [&'a Buffer],
+    },
     Address(&'a [&'a Buffer]),
     AddressWithReader(&'a [&'a Buffer], &'a Buffer),
     IndirectImage {
@@ -479,6 +483,14 @@ impl ImageUse<'_> {
                 }
                 leases._read = src.map(Buffer::image_read).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::ImageWords { readers, writers } => {
+                let samples = SampleReads::acquire(readers)?;
+                // An unbound discard can legitimately have no data BO.
+                if !writers.is_empty() {
+                    leases = Self::Feedback(writers).reserve()?;
+                }
+                leases._samples = samples;
             }
             Self::IndirectImage {
                 outputs,
@@ -1006,7 +1018,9 @@ impl Device {
         }
         if matches!(
             usage,
-            ImageUse::PrepareDraw(..) | ImageUse::IndirectImage { .. }
+            ImageUse::PrepareDraw(..)
+                | ImageUse::IndirectImage { .. }
+                | ImageUse::ImageWords { .. }
         ) && check.is_none()
         {
             return Err(invalid("indirect helper requires a completion audit"));

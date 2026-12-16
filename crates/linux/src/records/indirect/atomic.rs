@@ -66,9 +66,9 @@ fn graph(
 
 // The JM status is the only mutable field of a direct atomic job.
 // Never inspect or reapply the user's atomic result.
-fn check_direct(expected: &Job, actual: &Job) -> io::Result<()> {
+pub(super) fn check_direct(expected: &Job, actual: &Job) -> io::Result<()> {
     if actual[0] != 1 || actual[1..] != expected[1..] {
-        return Err(invalid("incomplete or corrupted atomic job"));
+        return Err(invalid("incomplete or corrupted compute job"));
     }
     Ok(())
 }

@@ -49,7 +49,7 @@ fn build(b: Bindings, p: Private, plan: Plan, k: Kernel<'_>) -> io::Result<v7::P
     k.arm(plan, a, &code)
 }
 
-fn run(job: &v7::Prepared, xyz: [u32; 3]) -> [Job; 2] {
+pub(super) fn run(job: &v7::Prepared, xyz: [u32; 3]) -> [Job; 2] {
     let mut result = [*job.helper(), *job.consumer()];
     let params: [f32; 22] = std::array::from_fn(|i| {
         let at = 336 + 4 * i;

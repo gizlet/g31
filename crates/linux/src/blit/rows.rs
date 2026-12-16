@@ -1,7 +1,7 @@
 //! A rectangular RGBA8 transfer is one checked JS1 chain, even with
 //! padding on both sides. Nothing reads or rewrites destination guards.
 use super::*;
-use crate::{ColorAttachment, ResolveRegion, Stage, submit::ImageUse};
+use crate::{ColorAttachment, ImageStoreSource, ResolveRegion, Stage, submit::ImageUse};
 
 struct Runs(Vec<Plan>);
 impl Runs {
@@ -113,6 +113,10 @@ impl<'a> Rows<'a> {
             ),
             region.extent,
         )?;
+        Self::build(device, src.buffer, dst.buffer, runs)
+    }
+
+    fn build(device: &Device, src: &'a Buffer, dst: &'a Buffer, runs: Runs) -> io::Result<Self> {
         let bytes = u32::try_from(runs.count() * COMPUTE_BYTES).map_err(io::Error::other)?;
         let job = device.allocate(bytes, MemoryKind::Data)?;
         let code = device.allocate(CODE_BYTES as u32, MemoryKind::Code)?;
@@ -123,8 +127,8 @@ impl<'a> Rows<'a> {
         Ok(Self {
             job,
             code,
-            src: src.buffer,
-            dst: dst.buffer,
+            src,
+            dst,
             space,
             chain,
         })
@@ -143,6 +147,39 @@ impl<'a> Rows<'a> {
             &[&ready],
             Stage::VertexTiler,
             ImageUse::Target(&mut Some(target)),
+        )
+    }
+}
+
+impl Device {
+    /// Copy raw 32-bit texels without colour conversion or sampling.
+    /// The two plane offsets and pitches are independent. No row padding
+    /// is read or overwritten. The fence owns both image leases.
+    pub fn copy_image_words(
+        &self,
+        src: ImageStoreSource<'_>,
+        dst: ImageStoreSource<'_>,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        src.validate(self)?;
+        dst.validate(self)?;
+        if src.size != dst.size || src.buffer.shares_image(dst.buffer) {
+            return Err(invalid("expected distinct equal-size image planes"));
+        }
+        let runs = Runs::new(
+            (src.buffer.mapping(), src.offset, src.stride),
+            (dst.buffer.mapping(), dst.offset, dst.stride),
+            src.size,
+        )?;
+        let rows = Rows::build(self, src.buffer, dst.buffer, runs)?;
+        let checked = rows.space.check(&rows.chain).map_err(io::Error::other)?;
+        self.submit_transfer(
+            &checked,
+            &rows.job,
+            &rows.code,
+            rows.dst,
+            Some(rows.src),
+            deps,
         )
     }
 }
@@ -269,5 +306,31 @@ mod tests {
         }
         assert!(Runs::new((src, 0, 64), (src, 1024, 64), [16, 16]).is_err());
         assert!(Runs::new((src, 0, 64), (Mapping { file: 8, ..dst }, 0, 64), [16, 16]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod words {
+    use super::*;
+    use crate::submit::faults::fixture;
+
+    #[test]
+    fn seed_reads_visible_words_only_even_with_a_nonzero_mip_offset() {
+        let d = fixture();
+        let m = |h| Buffer::retirement_fixture_at(&d, h).mapping();
+        let (source, dest) = (m(1), m(2));
+        for (sp, dp, n) in [(24, 24, 1), (64, 128, 3), (24, 64, 3)] {
+            let runs = Runs::new((source, 128, sp), (dest, 192, dp), [6, 3]).unwrap();
+            let jobs = runs.encode(m(3), m(4)).unwrap();
+            assert_eq!(jobs.len(), n);
+            let (space, chain) = Plan::chain(&runs.0, m(3), m(4), &jobs).unwrap();
+            assert_eq!(space.check(&chain).unwrap().handles(), [1, 2, 3, 4]);
+            for (i, job) in jobs.iter().enumerate() {
+                let va = |at| u64::from_le_bytes(job[at..at + 8].try_into().unwrap());
+                assert_eq!(va(328), source.gpu_va + 128 + i as u64 * u64::from(sp));
+                assert_eq!(va(320), dest.gpu_va + 192 + i as u64 * u64::from(dp));
+                check_dispatch(job, 4, if n == 1 { 72 } else { 24 }).unwrap();
+            }
+        }
     }
 }

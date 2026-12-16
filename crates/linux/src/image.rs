@@ -15,14 +15,31 @@ pub(super) mod indirect;
 #[cfg(test)]
 mod tests;
 
-/// A readonly linear RGBA8 view. The first byte and row pitch are byte
-/// counts independent of those of the destination.
+/// One linear four-byte-per-pixel view. The first byte and row pitch
+/// are byte counts. Each command chooses shared read or exclusive write
+/// access according to the role of the view.
 #[derive(Clone, Copy)]
 pub struct ImageStoreSource<'a> {
     pub buffer: &'a Buffer,
     pub offset: u64,
     pub size: [u32; 2],
     pub stride: u32,
+}
+
+impl ImageStoreSource<'_> {
+    pub(crate) fn validate(self, device: &Device) -> io::Result<()> {
+        if self.buffer.file_id() != device.id() || !self.buffer.transfer_data() {
+            return Err(invalid("invalid image storage"));
+        }
+        Plane {
+            bo: self.buffer.mapping(),
+            offset: self.offset,
+            size: self.size,
+            stride: self.stride,
+        }
+        .target()
+        .map(|_| ())
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -15,6 +15,7 @@ use g31_bifrost::indirect::{
 
 mod atomic;
 mod graph;
+mod word;
 use graph::Private;
 pub(crate) use graph::{HelperGraph, helper_chain};
 
@@ -350,15 +351,21 @@ pub(crate) fn completion(
 
 fn check_jobs(
     prepared: &v7::Prepared,
-    mut read: impl FnMut(usize, &mut Job) -> io::Result<()>,
+    read: impl FnMut(usize, &mut Job) -> io::Result<()>,
 ) -> io::Result<()> {
+    observe_jobs(prepared, read).map(|_| ())
+}
+
+fn observe_jobs(
+    prepared: &v7::Prepared,
+    mut read: impl FnMut(usize, &mut Job) -> io::Result<()>,
+) -> io::Result<v7::Completion> {
     let mut helper = [0; COMPUTE_BYTES];
     let mut consumer = [0; COMPUTE_BYTES];
     read(0, &mut helper)?;
     read(1, &mut consumer)?;
     prepared
         .completed(&helper, &consumer)
-        .map(|_| ())
         .map_err(io::Error::other)
 }
 

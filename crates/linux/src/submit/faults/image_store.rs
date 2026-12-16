@@ -3,6 +3,7 @@
 use super::*;
 mod indirect;
 mod read;
+mod word;
 
 #[test]
 fn image_store_releases_both_output_leases_only_after_confirmed_success() {
