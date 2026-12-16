@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[features]
+# Instrumented host microbenchmarks only. The default xtask has no allocation hook.
+bench-alloc = []
+
 [dependencies]
 g31-linux = { path = "../../crates/linux" }
 g31-blocks = { path = "../../crates/blocks" }

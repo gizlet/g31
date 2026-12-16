@@ -4,6 +4,8 @@
 pub(super) mod blends;
 mod draw;
 pub use draw::IndirectBatch;
+mod host;
+pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
 pub use packed::{
