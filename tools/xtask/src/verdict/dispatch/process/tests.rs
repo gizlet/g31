@@ -116,6 +116,10 @@ fn fixture(role: &str) -> ! {
             }
             unreachable!()
         }
+        "check-inheritance" => {
+            check_inheritance(&env::current_dir().unwrap());
+            std::process::exit(0)
+        }
         "coordinator" => {
             let guard = File::open(".").unwrap();
             guard.try_lock().unwrap();
@@ -256,21 +260,30 @@ fn campaign_lock_survives_coordinator_death_until_adapter_exit() {
 #[test]
 fn campaign_lock_is_not_exported_to_unrelated_commands() {
     let root = Dir::new("normal");
-    let guard = File::open(&root.0).unwrap();
+    // A concurrent test can fork while this test holds the descriptor.
+    // CLOEXEC closes it at exec, leaving a transient extra owner in the
+    // fork-to-exec interval. Open the lock in an isolated coordinator so
+    // only the intended child can affect the immediate release assertion.
+    let status = probe(&root.0, "check-inheritance")
+        .stderr(Stdio::inherit())
+        .status()
+        .unwrap();
+    assert!(status.success(), "lock inheritance probe: {status}");
+}
+
+fn check_inheritance(root: &Path) {
+    let attempt = root.join("attempt");
+    fs::create_dir(&attempt).unwrap();
+    let guard = File::open(root).unwrap();
     guard.try_lock().unwrap();
     let runner = Runner::new(Path::new("/bin/cat"))
         .unwrap()
         .with_lock(&guard)
         .unwrap();
-    assert_eq!(
-        runner
-            .invoke(&Value::Null, &root.sub("attempt"), LIMIT)
-            .unwrap(),
-        0
-    );
-    let mut unrelated = probe(&root.0, "adapter").spawn().unwrap();
-    wait_for(&root.0.join("active"));
-    let contender = File::open(&root.0).unwrap();
+    assert_eq!(runner.invoke(&Value::Null, &attempt, LIMIT).unwrap(), 0);
+    let mut unrelated = probe(root, "adapter").spawn().unwrap();
+    wait_for(&root.join("active"));
+    let contender = File::open(root).unwrap();
     drop(guard);
     assert!(matches!(
         contender.try_lock(),
@@ -278,7 +291,7 @@ fn campaign_lock_is_not_exported_to_unrelated_commands() {
     ));
     drop(runner);
     let released = contender.try_lock();
-    fs::write(root.0.join("finish"), b"").unwrap();
+    fs::write(root.join("finish"), b"").unwrap();
     assert!(unrelated.wait().unwrap().success());
     released.unwrap();
 }
