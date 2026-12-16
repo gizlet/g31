@@ -32,7 +32,9 @@ use std::{
 pub(in crate::gl) use storage::uniform::{
     UniformRead, gather_uniforms, points as uniform_binding_limit,
 };
-pub(super) use storage::{dispatch, dispatch_indirect, finish, indirect};
+pub(super) use storage::{
+    dispatch, dispatch_image, dispatch_indirect, finish, indirect, retire_images,
+};
 pub(super) use vao::IntegerAttribute;
 
 const INVALID_ENUM: u32 = 0x500;

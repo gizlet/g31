@@ -3,6 +3,7 @@
 //! unique CPU store, but never an in-flight or externally owned generation.
 mod blocks;
 mod buffer;
+pub(super) mod image;
 pub(super) use buffer::{TexelCache, capture_texels, texel_extent};
 pub(super) mod copy;
 pub(super) fn compressed_formats(client: Client) -> impl Iterator<Item = u32> {
@@ -830,6 +831,7 @@ impl Rows {
 
 #[derive(Default)]
 pub(super) struct Units {
+    images: [image::Unit; image::LIMIT as usize],
     active: usize,
     ids: [u32; UNITS],
     samplers: [Option<Arc<sampler::Object>>; UNITS],
@@ -915,6 +917,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
                 c.frames.forget_texture(&tex);
+                c.textures.forget_image(&tex);
                 for slot in &mut c.textures.buffers {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -1244,6 +1247,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glIsTexture" => is_texture as _,
         b"glActiveTexture" | b"glActiveTextureARB" => active as _,
         b"glBindTexture" => bind as _,
+        b"glBindImageTexture" => image::bind as _,
         b"glTexBuffer" => buffer::attach as _,
         b"glTexBufferRange" => buffer::range as _,
         b"glPixelStorei" => pixel_store as _,

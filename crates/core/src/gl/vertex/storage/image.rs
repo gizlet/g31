@@ -1,0 +1,248 @@
+//! A GL image store publishes a private immutable plane only after its
+//! real JS1 fence succeeds. No texture lock crosses submission or waiting.
+use super::*;
+use crate::gl::{framebuffer::Plane, texture::image::StorePlan};
+use g31_linux::{ImageStoreGrid, ImageStoreKernel};
+
+struct Pending {
+    target: StorePlan,
+    output: Plane,
+    fence: Fence,
+}
+
+#[derive(Default)]
+pub(super) struct Queue(VecDeque<Pending>);
+
+pub(super) fn observes_writes(mask: u32) -> bool {
+    // Texture fetch, image access, texture update or framebuffer use.
+    mask & (0x8 | 0x20 | 0x100 | 0x400) != 0
+}
+
+// Retain unrelated writes even if an older submission to a different
+// texture is still in flight. The queue never holds two writes to the
+// same slot and level. Each drain has one deadline, not one per image.
+fn retire<T>(
+    writes: &mut VecDeque<T>,
+    mut select: impl FnMut(&T) -> bool,
+    mut complete: impl FnMut(T, Duration) -> Result<()>,
+) -> Result<usize> {
+    let start = Instant::now();
+    let mut index = 0;
+    let mut count = 0;
+    let mut first_error = None;
+    while index < writes.len() {
+        if !select(&writes[index]) {
+            index += 1;
+            continue;
+        }
+        let job = writes.remove(index).ok_or(INVALID_OPERATION)?;
+        match complete(job, TIMEOUT.saturating_sub(start.elapsed())) {
+            Ok(()) => count += 1,
+            Err(CONTEXT_LOST) => return Err(CONTEXT_LOST),
+            // A stale level cannot replace its successor. Other valid
+            // writes still need to publish, including during final Drop.
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    first_error.map_or(Ok(count), Err)
+}
+
+impl Pending {
+    fn complete(self, timeout: Duration) -> Result<()> {
+        self.fence.wait(timeout).map_err(|_| CONTEXT_LOST)?;
+        self.output.initialized.store(true, Ordering::Release);
+        self.target.publish(self.output)
+    }
+}
+
+impl Queue {
+    pub(in crate::gl) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn poll(&mut self, all: bool) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        retire(
+            &mut self.0,
+            |p| all || p.fence.status() != Status::Active,
+            Pending::complete,
+        )
+        .map(|_| ())
+    }
+
+    fn before_write(&mut self, plan: &StorePlan) -> Result<bool> {
+        let changed = retire(
+            &mut self.0,
+            |p| plan.same_target(&p.target),
+            Pending::complete,
+        )?;
+        // Back pressure applies to the next image dispatch, never to a
+        // query, a buffer dispatch or an unrelated memory barrier.
+        if self.0.len() >= MAX_PENDING {
+            self.0
+                .pop_front()
+                .ok_or(INVALID_OPERATION)?
+                .complete(TIMEOUT)?;
+        }
+        self.0.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
+        Ok(changed != 0)
+    }
+}
+fn observe<T>(c: &mut Binding, result: Result<T>) -> Result<T> {
+    if matches!(result, Err(CONTEXT_LOST)) {
+        c.inputs.submission_failed = true;
+    }
+    result
+}
+pub(super) fn drain(c: &mut Binding) -> Result<()> {
+    if c.inputs.submission_failed || c.frames.device.as_ref().is_some_and(Device::is_lost) {
+        c.inputs.submission_failed = true;
+        return Err(CONTEXT_LOST);
+    }
+    let r = c.inputs.storage.images.poll(true);
+    observe(c, r)
+}
+
+pub(in crate::gl) fn dispatch_image(
+    c: &mut Binding,
+    unit: u32,
+    kernel: &ImageStoreKernel,
+    grid: ImageStoreGrid,
+    words: &[u32],
+) -> Result<()> {
+    progress(c, false)?;
+    let Some(mut plan) = StorePlan::new(c, unit)? else {
+        return Ok(());
+    };
+    let device = c.frames.device.clone().ok_or(INVALID_OPERATION)?;
+    let changed = c.inputs.storage.images.before_write(&plan);
+    if observe(c, changed)? {
+        // A partial write must see the completed previous version when
+        // initializing its untouched texels. Look up the new Level again.
+        drop(plan);
+        let Some(current) = StorePlan::new(c, unit)? else {
+            return Ok(());
+        };
+        plan = current;
+    }
+    let size = plan.size();
+    if grid.scratch_bytes(size).map_err(|_| OUT_OF_MEMORY)? > crate::gl::texture::MAX_STORAGE as u64
+    {
+        return Err(OUT_OF_MEMORY);
+    }
+
+    let plane = plan.prepare(&device, grid.written(size) == size)?;
+    let fence = device
+        .dispatch_image(
+            kernel,
+            grid,
+            words,
+            &plane.buffer,
+            u64::from(plane.offset),
+            size,
+            plane.stride,
+            &[],
+        )
+        .map_err(|e| {
+            let err = classify(&device, e);
+            c.inputs.submission_failed |= err == CONTEXT_LOST;
+            err
+        })?;
+    c.inputs.storage.images.0.push_back(Pending {
+        target: plan,
+        output: plane,
+        fence,
+    });
+    Ok(())
+}
+
+#[test]
+fn only_image_consumers_wait_for_a_visible_view() {
+    for bit in 0..32 {
+        let flag = 1u32 << bit;
+        assert_eq!(
+            observes_writes(flag),
+            matches!(flag, 0x8 | 0x20 | 0x100 | 0x400)
+        );
+    }
+    assert!(observes_writes(u32::MAX));
+    assert!(!observes_writes(0));
+}
+
+#[test]
+fn writing_the_same_mip_retires_only_its_owner_and_barriers_share_one_deadline() {
+    let mut writes = VecDeque::from([(12, 1), (1, 0), (1, 1), (2, 1)]);
+    let mut done = Vec::new();
+    assert_eq!(
+        retire(
+            &mut writes,
+            |t| *t == (1, 1),
+            |job, _| {
+                done.push(job);
+                Ok(())
+            }
+        ),
+        Ok(1)
+    );
+    assert_eq!(done, [(1, 1)]);
+    assert_eq!(writes, [(12, 1), (1, 0), (2, 1)]);
+    let mut last = TIMEOUT;
+    assert_eq!(
+        retire(
+            &mut writes,
+            |_| true,
+            |job, time| {
+                assert!(time <= last);
+                last = time;
+                done.push(job);
+                Ok(())
+            }
+        ),
+        Ok(3)
+    );
+    assert!(writes.is_empty());
+    assert_eq!(done, [(1, 1), (12, 1), (1, 0), (2, 1)]);
+}
+#[test]
+fn a_failed_writer_never_publishes_and_keeps_later_work_owned() {
+    let mut writes = VecDeque::from([1, 2, 3]);
+    let mut done = Vec::new();
+    let r = retire(
+        &mut writes,
+        |_| true,
+        |job, _| {
+            if job == 2 {
+                return Err(CONTEXT_LOST);
+            }
+            done.push(job);
+            Ok(())
+        },
+    );
+    assert_eq!(r, Err(CONTEXT_LOST));
+    assert_eq!(done, [1]);
+    assert_eq!(writes, [3]);
+}
+
+#[test]
+fn stale_level_does_not_discard_other_completed_targets() {
+    let mut writes = VecDeque::from([1, 2, 3, 4]);
+    let mut done = Vec::new();
+    let r = retire(
+        &mut writes,
+        |_| true,
+        |job, _| match job {
+            1 => Err(INVALID_OPERATION),
+            3 => Err(OUT_OF_MEMORY),
+            _ => {
+                done.push(job);
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(r, Err(INVALID_OPERATION));
+    assert_eq!(done, [2, 4]);
+    assert!(writes.is_empty());
+}

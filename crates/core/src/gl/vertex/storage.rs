@@ -4,6 +4,8 @@
 use super::*;
 mod draw;
 mod geometry;
+mod image;
+pub(in crate::gl) use image::dispatch_image;
 mod indirect;
 mod texels;
 pub(super) mod uniform;
@@ -59,6 +61,7 @@ pub(super) struct Bindings {
     pub draw: Option<Store>,
     slots: [Option<Indexed>; MAX_BINDINGS],
     pending: VecDeque<Arc<Write>>,
+    images: image::Queue,
     // A discarded raster packet and an unobserved output have no Write
     // to retain their submission. Track each final JS1 fence separately.
     generated: VecDeque<Fence>,
@@ -267,7 +270,17 @@ pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
         c.inputs.submission_failed = true;
         return Err(CONTEXT_LOST);
     }
-    Ok(())
+    c.inputs.storage.images.poll(all).inspect_err(|err| {
+        c.inputs.submission_failed |= *err == CONTEXT_LOST;
+    })
+}
+
+// A private image remains invisible to a surviving share group until
+// published. No external GL owner remains to receive a retirement error.
+pub(in crate::gl) fn retire_images(c: &mut Binding) {
+    if !c.inputs.storage.images.is_empty() {
+        let _ = image::drain(c);
+    }
 }
 
 pub(in crate::gl) extern "C" fn finish() -> u32 {
@@ -345,8 +358,13 @@ fn indexed(c: &Binding, name: u32, index: u32) -> Result<i64> {
     }
     let i = index as usize;
     match name {
+        0x8f3a..=0x8f3e | 0x906e => crate::gl::texture::image::indexed(c, name, index),
         0x91be | 0x91bf => {
-            let dims = if name == 0x91be { COUNTS } else { LOCAL };
+            let dims = if name == 0x91be {
+                crate::gl::compute::MAX_GROUPS
+            } else {
+                crate::gl::compute::MAX_LOCAL
+            };
             Ok(i64::from(*dims.get(i).ok_or(INVALID_VALUE)?))
         }
         BINDING | START | SIZE => {
@@ -376,7 +394,7 @@ unsafe extern "C" fn query(name: u32, index: u32, out: *mut i32) {
             return Ok(());
         }
         let v = indexed(c, name, index)?;
-        let value = if matches!(name, BINDING | uniform::BINDING) {
+        let value = if matches!(name, BINDING | uniform::BINDING | 0x8f3a) {
             v as i32
         } else {
             i32::try_from(v).unwrap_or(i32::MAX)
@@ -496,6 +514,9 @@ fn order(mask: u32, valid: u32) {
         }
         if mask != u32::MAX && mask & !valid != 0 {
             return Err(INVALID_VALUE);
+        }
+        if image::observes_writes(mask) {
+            image::drain(c)?;
         }
         // Submission already occurred. All supported consumers take the
         // store lock and acquire its exact fence before reading. Poll only
@@ -1002,7 +1023,10 @@ mod tests {
             index(START, 6, limited.as_mut_ptr());
             assert_eq!(limited, [i32::MAX, -1]);
             assert_eq!(get(0x91be, 0), 65535);
-            assert_eq!([get(0x91bf, 0), get(0x91bf, 1), get(0x91bf, 2)], [64, 1, 1]);
+            assert_eq!(
+                [get(0x91bf, 0), get(0x91bf, 1), get(0x91bf, 2)],
+                [64, 64, 1]
+            );
             assert_eq!(get(0x91be, 3), -1);
             assert_eq!(error(), INVALID_VALUE);
             bind(SHADER, 2, 0, -1, -1);

@@ -74,6 +74,7 @@ impl<'a> Interface<'a> {
                 index: usize::from(slot),
             });
         let storage = compute
+            .and_then(|p| p.storage())
             .map(|p| (&p.block, &p.member, gl_type(p.member_type)))
             .or_else(|| {
                 self.counter()
@@ -161,7 +162,7 @@ impl<'a> Interface<'a> {
     fn property(&self, var: &Variable<'_>, key: u32) -> Result<i32> {
         let kind = self.kind;
         let compute = self.link.compute();
-        let array = kind == MEMBER && compute.is_some_and(|p| p.indexed);
+        let array = kind == MEMBER && compute.and_then(|p| p.storage()).is_some_and(|p| p.indexed);
         let value = match key {
             0x92f9 => var.name.len() as i32 + 1,
             0x92fa if !matches!(kind, BLOCK | UNIFORM_BLOCK) => var.ty as i32,

@@ -14,11 +14,14 @@ mod tests;
 
 pub(super) const SHADER: u32 = 0x91b9;
 pub(super) const WORK_GROUP_SIZE: u32 = 0x8267;
-const MAX_GROUPS: [u32; 3] = [65535, 1, 1];
+pub(super) const MAX_GROUPS: [u32; 3] = [65535, 65535, 1];
+pub(super) const MAX_LOCAL: [u32; 3] = [64, 64, 1];
+const IMAGE_2D: u32 = 0x904d;
+
 pub(super) struct Uniform {
     pub name: String,
     pub location: u8,
-    pub ty: Type,
+    pub ty: u32,
 }
 pub(super) fn gl_type(ty: Type) -> u32 {
     match ty {
@@ -27,53 +30,92 @@ pub(super) fn gl_type(ty: Type) -> u32 {
     }
 }
 
-pub(super) struct ComputeProgram {
-    pub kernel: ScalarKernel,
-    pub uniforms: Vec<Uniform>,
+pub(super) struct Storage {
+    kernel: ScalarKernel,
     pub block: String,
     pub member: String,
     pub member_type: Type,
-    pub local: [u32; 3],
     pub indexed: bool,
+}
+
+enum Output {
+    Buffer(Box<Storage>),
+    Image(g31_linux::ImageStoreKernel),
+}
+
+pub(super) struct ComputeProgram {
+    output: Output,
+    pub uniforms: Vec<Uniform>,
+    pub local: [u32; 3],
     pub slot: u32,
     words: Mutex<[u32; 62]>,
 }
 impl ComputeProgram {
+    pub fn storage(&self) -> Option<&Storage> {
+        match &self.output {
+            Output::Buffer(b) => Some(b),
+            Output::Image(_) => None,
+        }
+    }
+
     pub(super) fn link(source: &str) -> std::result::Result<Self, String> {
-        let module = glsl::compile_compute(source).map_err(|e| e.to_string())?;
-        if module.binding >= 8 {
-            return Err("storage block binding exceeds the device limit".into());
-        }
-        if module.kernel.stats().input_words > 62
-            || module.uniforms.iter().any(|v| v.location >= 62)
-        {
-            return Err("compute uniform layout exceeds the push-word budget".into());
-        }
-        let mut member = if module.instance.is_some() {
-            format!("{}.{}", module.block, module.member)
-        } else {
-            module.member.to_owned()
+        let module = glsl::compile_compute_stage(source).map_err(|e| e.to_string())?;
+        let scalar = |v: glsl::Uniform<'_>| Uniform {
+            name: v.name.to_owned(),
+            location: v.location,
+            ty: gl_type(v.ty),
         };
-        if module.indexed {
-            member.push_str("[0]")
-        }
+        let (slot, local, uniforms, output) = match module {
+            glsl::ComputeStage::Storage(m) => {
+                if m.binding >= 8 {
+                    return Err("storage block binding exceeds the device limit".into());
+                }
+                if m.kernel.stats().input_words > 62 || m.uniforms.iter().any(|v| v.location >= 62)
+                {
+                    return Err("compute uniform layout exceeds the push-word budget".into());
+                }
+                let mut member = if m.instance.is_some() {
+                    format!("{}.{}", m.block, m.member)
+                } else {
+                    m.member.to_owned()
+                };
+                if m.indexed {
+                    member.push_str("[0]");
+                }
+                let storage = Storage {
+                    kernel: m.kernel,
+                    block: m.block.to_owned(),
+                    member,
+                    member_type: m.member_type,
+                    indexed: m.indexed,
+                };
+                (
+                    m.binding,
+                    m.local_size,
+                    m.uniforms.into_iter().map(scalar).collect(),
+                    Output::Buffer(Box::new(storage)),
+                )
+            }
+            glsl::ComputeStage::Image(m) => {
+                if m.binding >= super::texture::image::LIMIT
+                    || m.uniforms.len() != m.kernel.input_words()
+                {
+                    return Err("invalid image unit or color inputs".into());
+                }
+                let mut uniforms = m.uniforms.into_iter().map(scalar).collect::<Vec<_>>();
+                uniforms.push(Uniform {
+                    name: m.name.to_owned(),
+                    location: m.location,
+                    ty: IMAGE_2D,
+                });
+                (m.binding, m.local_size, uniforms, Output::Image(m.kernel))
+            }
+        };
         Ok(Self {
-            kernel: module.kernel,
-            uniforms: module
-                .uniforms
-                .into_iter()
-                .map(|v| Uniform {
-                    name: v.name.to_owned(),
-                    location: v.location,
-                    ty: v.ty,
-                })
-                .collect(),
-            block: module.block.to_owned(),
-            member,
-            member_type: module.member_type,
-            local: module.local_size,
-            indexed: module.indexed,
-            slot: module.binding,
+            output,
+            uniforms,
+            slot,
+            local,
             words: Mutex::new([0; 62]),
         })
     }
@@ -81,7 +123,7 @@ impl ComputeProgram {
         self.uniforms
             .iter()
             .find(|v| v.name.as_bytes() == name)
-            .map(|v| v.location as i32)
+            .map(|v| i32::from(v.location))
     }
     fn uniform(&self, location: i32) -> Result<&Uniform> {
         self.uniforms
@@ -94,7 +136,7 @@ impl ComputeProgram {
             return Ok(());
         }
         let u = self.uniform(location)?;
-        if ty != u.ty {
+        if gl_type(ty) != u.ty {
             return Err(INVALID_OPERATION);
         }
         lock(&self.words)[usize::from(u.location)] = word;
@@ -104,14 +146,17 @@ impl ComputeProgram {
         let u = self.uniform(location)?;
         let word = lock(&self.words)[usize::from(u.location)];
         match u.ty {
-            Type::U32 => Ok(UniformValue::Uint(word)),
-            Type::F32 => {
+            IMAGE_2D => Ok(UniformValue::Sampler(self.slot as i32)),
+            0x1405 => Ok(UniformValue::Uint(word)),
+            0x1406 => {
                 let mut data = [0.; 16];
                 data[0] = f32::from_bits(word);
                 Ok(UniformValue::Numeric(data, 1))
             }
+            _ => Err(INVALID_OPERATION),
         }
     }
+
     fn dispatch(&self, c: &mut Binding, groups: [u32; 3]) -> Result<()> {
         if groups.iter().zip(MAX_GROUPS).any(|(&n, max)| n > max) {
             return Err(INVALID_VALUE);
@@ -119,19 +164,35 @@ impl ComputeProgram {
         if groups.contains(&0) {
             return Ok(());
         }
-        if !self.indexed && groups != [1, 1, 1] {
-            return Err(INVALID_OPERATION);
-        }
         let words = *lock(&self.words);
-        vertex::dispatch(
-            c,
-            self.slot,
-            &self.kernel,
-            &words[..usize::from(self.kernel.stats().input_words)],
-            self.local,
-            groups,
-            self.indexed,
-        )
+        match &self.output {
+            Output::Buffer(b) => {
+                if groups[1] != 1 || !b.indexed && groups != [1; 3] {
+                    return Err(INVALID_OPERATION);
+                }
+                vertex::dispatch(
+                    c,
+                    self.slot,
+                    &b.kernel,
+                    &words[..usize::from(b.kernel.stats().input_words)],
+                    self.local,
+                    groups,
+                    b.indexed,
+                )
+            }
+            Output::Image(kernel) => {
+                let grid = g31_linux::ImageStoreGrid::new(
+                    [groups[0], groups[1]],
+                    [self.local[0], self.local[1]],
+                )
+                .map_err(|_| INVALID_OPERATION)?;
+                let mut inputs = [0u32; 62];
+                for (dst, src) in inputs.iter_mut().zip(&self.uniforms) {
+                    *dst = words[usize::from(src.location)];
+                }
+                vertex::dispatch_image(c, self.slot, kernel, grid, &inputs[..kernel.input_words()])
+            }
+        }
     }
 }
 
@@ -157,12 +218,13 @@ extern "C" fn indirect(offset: isize) {
             let groups = vertex::indirect(c, offset)?;
             return program.dispatch(c, groups);
         }
+        let storage = program.storage().ok_or(INVALID_OPERATION)?;
         let words = *lock(&program.words);
         vertex::dispatch_indirect(
             c,
             program.slot,
-            &program.kernel,
-            &words[..usize::from(program.kernel.stats().input_words)],
+            &storage.kernel,
+            &words[..usize::from(storage.kernel.stats().input_words)],
             program.local,
             offset,
         )

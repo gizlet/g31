@@ -1,5 +1,7 @@
 //! API-facing shader and program operations shared by EGL and GLX.
 mod arb;
+#[cfg(test)]
+mod teardown;
 use super::{compute, interface, objects::*};
 use g31_abi::{GlApi, Handle, allocate, release};
 use g31_compiler::graphics::Stage;
@@ -15,6 +17,18 @@ const INVALID_ENUM: u32 = 0x500;
 struct Session {
     owner: Mutex<Option<ThreadId>>,
     state: Mutex<State>,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Only the last Arc reaches here, after both the vendor handle
+        // and any TLS binding are gone. A normal switch must not wait.
+        // Drop can run from TLS teardown or after an earlier unwind.
+        let state = match self.state.get_mut() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        super::vertex::retire_images(&mut state.binding);
+    }
 }
 struct State {
     binding: Binding,
@@ -843,7 +857,13 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x90d7 | 0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
         0x8263 | 0x8266 if c.client == Client::Es => 62,
-        0x8262 | 0x8264 | 0x8265 | 0x91bb..=0x91bd if c.client == Client::Es => 0,
+        0x8262 | 0x8264 | 0x8265 | 0x91bb | 0x91bc if c.client == Client::Es => 0,
+        // Binding points are independent of the number of image uniforms
+        // currently accepted by a single executable.
+        0x8f38 if c.client == Client::Es => super::texture::image::LIMIT as i32,
+        0x8f39 if c.client == Client::Es => 8,
+        0x90ca | 0x90ce if c.client == Client::Es => 0,
+        0x90cf | 0x91bd if c.client == Client::Es => 1,
         0x0b44..=0x0b46 => c.raster.integer(name)?,
         0x8ca6 | 0x8caa | 0x8ca7 => c.frames.query(name)?,
         _ => super::vertex::integer(c, name).or_else(|e| {

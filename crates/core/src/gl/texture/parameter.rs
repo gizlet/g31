@@ -141,6 +141,7 @@ fn query<const OBJECT: bool>(c: &Binding, name: u32, p: u32) -> Result<Value> {
         MAX_LEVEL => texture.params.max_level,
         0x912f => i32::from(texture.immutable),
         0x82df => texture.immutable_levels() as i32,
+        0x90c7 if c.client == Client::Es => 0x90c8,
         _ => return texture.params.sampling.get(c.client, p),
     }))
 }

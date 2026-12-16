@@ -176,7 +176,7 @@ pub(super) fn linked_uniforms(link: &Link) -> impl Iterator<Item = Variable<'_>>
                 .flat_map(|p| p.uniforms.iter())
                 .map(|u| Variable {
                     name: &u.name,
-                    ty: super::compute::gl_type(u.ty),
+                    ty: u.ty,
                     index: usize::from(u.location),
                 }),
         )

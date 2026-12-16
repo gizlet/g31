@@ -318,7 +318,7 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
     (gl.direct)(0, 1, 1);
     gl.expect(INVALID_OPERATION);
     gl.install(INDEXED);
-    for (name, expected) in [(0x91be, [65535, 1, 1]), (0x91bf, [64, 1, 1])] {
+    for (name, expected) in [(0x91be, [65535, 65535, 1]), (0x91bf, [64, 64, 1])] {
         let mut out = -1;
         for index in 0..=3 {
             // SAFETY: one indexed integer is writable for every call.
@@ -342,11 +342,11 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
         gl.expect(0);
         assert_eq!(invocations, 62);
     }
-    for [x, y, z] in [[0, 1, 1], [65535, 0, 1], [1, 1, 0], [0; 3]] {
+    for [x, y, z] in [[0, 1, 1], [65535, 0, 1], [0, 2, 1], [1, 1, 0], [0; 3]] {
         (gl.direct)(x, y, z);
         gl.expect(0);
     }
-    for [x, y, z] in [[65536, 0, 1], [0, 2, 1], [0, 1, 2], [u32::MAX, 1, 1]] {
+    for [x, y, z] in [[65536, 0, 1], [0, 65536, 1], [0, 1, 2], [u32::MAX, 1, 1]] {
         (gl.direct)(x, y, z);
         gl.expect(INVALID_VALUE);
     }
@@ -508,4 +508,61 @@ fn desktop_context_rejects_es_compute() {
     gl.expect(INVALID_ENUM);
     (gl.direct)(0, 1, 1);
     gl.expect(INVALID_OPERATION);
+}
+
+#[test]
+fn image_and_numeric_uniforms_keep_distinct_locations_and_relink_lifetimes() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let source = "#version 320 es
+        layout(local_size_y=2)in;
+        layout(binding=6,location=7,rgba8) writeonly uniform highp image2D dst;
+        layout(location=37)uniform float gain;
+        uniform float unused;
+        void main(){imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(gain));}";
+    let (p, shader) = gl.install(source);
+    assert_eq!(gl.parameter(p, 0x8b86), 2);
+    let mut local = [-1; 5];
+    // SAFETY: fixed NUL-terminated names and three writable workgroup slots.
+    unsafe {
+        assert_eq!((gl.location)(p, c"dst".as_ptr()), 7);
+        assert_eq!((gl.location)(p, c"gain".as_ptr()), 37);
+        assert_eq!((gl.location)(p, c"unused".as_ptr()), -1);
+        (gl.program_iv)(p, LOCAL, local.as_mut_ptr().add(1));
+    }
+    assert_eq!(local, [-1, 1, 2, 1, -1]);
+    assert_eq!(gl.uint(p, 7), 6);
+    for set in [0, 1, 2] {
+        match set {
+            0 => (gl.ui)(7, 1),
+            1 => (gl.i)(7, 1),
+            _ => (gl.f)(7, 0.25),
+        }
+        gl.expect(INVALID_OPERATION);
+        assert_eq!(gl.uint(p, 7), 6);
+    }
+    (gl.f)(37, 0.25);
+    gl.expect(0);
+    let mut values = [-1f32; 3];
+    // SAFETY: gain is a scalar float with a writable destination.
+    unsafe { (gl.get_f)(p, 37, values.as_mut_ptr().add(1).cast()) };
+    assert_eq!(values, [-1., 0.25, -1.]);
+    // Missing image access is discarded. A zero axis suppresses all stores.
+    for grid in [[4, 2, 1], [0, 65535, 1], [1, 2, 0]] {
+        (gl.direct)(grid[0], grid[1], grid[2]);
+        gl.expect(0);
+    }
+    (gl.direct)(0, 65536, 1);
+    gl.expect(INVALID_VALUE);
+    gl.recompile(shader, &source.replace("binding=6", "binding=8"));
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 0);
+    (gl.f)(37, 0.5);
+    (gl.direct)(2, 3, 1);
+    gl.expect(0);
+    gl.recompile(shader, &source.replace("binding=6", "binding=0"));
+    (gl.link)(p);
+    assert_eq!(gl.parameter(p, 0x8b82), 1);
+    assert_eq!(gl.uint(p, 7), 0);
+    gl.expect(0);
 }

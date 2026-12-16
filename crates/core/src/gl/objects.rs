@@ -118,7 +118,7 @@ impl Shader {
                 self.log.push_str("compute requires a GLES context");
                 return;
             }
-            match g31_compiler::glsl::compile_compute(&self.source) {
+            match g31_compiler::glsl::compile_compute_stage(&self.source) {
                 Ok(_) => self.compiled = Some(self.source.clone()),
                 Err(e) => self.log = e.to_string(),
             }
