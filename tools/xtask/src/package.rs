@@ -203,6 +203,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/images.c", "egl-images.c"),
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/discard.c", "egl-discard.c"),
+        ("crates/egl/tests/occlusion.c", "egl-occlusion.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
         ("crates/egl/tests/mrt.c", "egl-mrt.c"),
@@ -392,6 +393,7 @@ pub fn gles_reference() -> Result<()> {
         "images",
         "sampler",
         "discard",
+        "occlusion",
         "blocks",
         "msaa",
         "mrt",
@@ -427,7 +429,7 @@ pub fn gles_reference() -> Result<()> {
         run_gles_reference(fixture, &app, &inputs, false)?;
         if matches!(
             fixture,
-            "compute" | "uniforms" | "texels" | "flat" | "integers" | "images"
+            "compute" | "uniforms" | "texels" | "flat" | "integers" | "images" | "occlusion"
         ) {
             // Mesa version overrides are process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
@@ -554,7 +556,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
             "LP_NUM_THREADS",
             if matches!(
                 fixture,
-                "uniforms" | "texels" | "flat" | "integers" | "images" | "discard"
+                "uniforms" | "texels" | "flat" | "integers" | "images" | "discard" | "occlusion"
             ) {
                 "1"
             } else {
@@ -577,6 +579,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
         "compute"
             | "feedback"
             | "discard"
+            | "occlusion"
             | "indirect"
             | "copy"
             | "uniforms"
@@ -600,6 +603,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
                 "compute" => compute::reference(&log, bits, alternate)?,
                 "feedback" => verify_feedback(&log, bits)?,
                 "discard" => discard::reference(&log, bits)?,
+                "occlusion" => discard::occlusion(&log, bits, alternate)?,
                 "indirect" => verify_indirect(&log, bits)?,
                 "copy" => verify_copy(&log, bits)?,
                 "uniforms" => verify_uniforms(&log, bits, alternate)?,

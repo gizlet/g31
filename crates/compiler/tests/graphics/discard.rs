@@ -556,3 +556,35 @@ fn coverage_only_sampler_and_cutoff_survive_with_an_unwritten_declared_output() 
         }
     }
 }
+#[test]
+fn occlusion_fixture_links_the_same_coverage_inputs_in_every_profile() {
+    let fixture = include_str!("../../../egl/tests/occlusion.c");
+    let source = |stage: &str| {
+        let (_, body) = fixture
+            .split_once(&format!("const char *{stage}[] = {{version,"))
+            .unwrap();
+        body.split_once("\"};")
+            .unwrap()
+            .0
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect::<String>()
+    };
+    for version in ["140", "320 es", "330 core"] {
+        let precision = if version == "320 es" {
+            "precision highp float;"
+        } else {
+            ""
+        };
+        let prefix = format!("#version {version}\n{precision}");
+        let p = pair(
+            &format!("{prefix}{}", source("vs")),
+            &format!("{prefix}{}", source("fs")),
+        );
+        assert!(p.may_discard());
+        assert_eq!(p.interpolator_count(), 1);
+        assert_eq!(p.uniform_words(), 5);
+        assert_eq!(instructions(&p, 0xc8c80, 0xfffc0), 1);
+    }
+}
