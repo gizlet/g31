@@ -40,6 +40,9 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_TIMESTAMP (UINT64_C(1) << 34)
 #define G31_GRAPHICS_PARAMETERS (UINT64_C(1) << 35)
 #define G31_COMPUTE_INDIRECT (UINT64_C(1) << 36)
+#define G31_GRAPHICS_INDEXED (UINT64_C(1) << 37)
+#define G31_GATHER_BYTES UINT64_C(40960)
+#define G31_GATHER_OFFSET UINT64_C(64)
 #define G31_WORKGROUP_STRIDE UINT64_C(8)
 enum { G31_DOT_STRIDE = 32 };
 enum {
@@ -376,6 +379,21 @@ struct g31_graphics_parameters {
                          const struct g31_graphics_draw *draw,
                          const struct g31_draw_values *values,
                          const struct g31_graphics_sampling *source);
+};
+/* index_offset includes firstIndex and preceding batches. width is 2 or
+ * 4 bytes. vertex_offset and vertex_bytes describe the original binding.
+ * gather returns a regular fence. The scratch BO holds an RG32F stream
+ * with stride 8 at G31_GATHER_OFFSET once that fence succeeds. */
+struct g31_vertex_gather {
+    uint64_t index_offset, vertex_offset, vertex_bytes;
+    uint32_t width, count;
+    int32_t base;
+    uint32_t attribute, stride, robust;
+};
+struct g31_graphics_indexed {
+    struct g31_graphics_parameters base;
+    void *(*gather)(void *device, void *indices, void *vertices, void *scratch,
+                    const struct g31_vertex_gather *request);
 };
 struct g31_api_v1 {
     struct g31_header header;

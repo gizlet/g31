@@ -9,6 +9,7 @@ use std::{
     ffi::{CStr, c_char},
     ptr::null_mut,
 };
+mod indexed;
 mod sampling;
 
 const TABLE: Graphics = Graphics {
@@ -23,13 +24,16 @@ const TABLE: Graphics = Graphics {
     blit_sampled: sampling::blit_sampled,
     gpu_revision,
 };
-static PARAMETERS: g31_abi::GraphicsParameters = g31_abi::GraphicsParameters {
-    base: TABLE,
-    compile_draw: compile_program::<true>,
-    submit_draw,
+static INDEXED: g31_abi::GraphicsIndexed = g31_abi::GraphicsIndexed {
+    base: g31_abi::GraphicsParameters {
+        base: TABLE,
+        compile_draw: compile_program::<true>,
+        submit_draw,
+    },
+    gather: indexed::gather,
 };
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&PARAMETERS).cast()
+    std::ptr::from_ref(&INDEXED).cast()
 }
 
 unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {

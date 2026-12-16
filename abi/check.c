@@ -9,6 +9,21 @@ _Static_assert(offsetof(struct g31_graphics,resolve4)==32,"resolve callback");
 _Static_assert(offsetof(struct g31_graphics,resolve_region4)==40,"region callback");
 _Static_assert(sizeof(struct g31_graphics)==80,"graphics callbacks");
 _Static_assert(sizeof(struct g31_graphics_parameters)==96,"draw callback table");
+_Static_assert(G31_GRAPHICS_INDEXED==(UINT64_C(1)<<37),"indexed graphics feature");
+_Static_assert(G31_GATHER_BYTES==40960 && G31_GATHER_OFFSET==64,"vertex scratch layout");
+_Static_assert(sizeof(struct g31_graphics_indexed)==104,"gather callback table");
+_Static_assert(offsetof(struct g31_graphics_indexed,base)==0,"draw parameters prefix");
+_Static_assert(offsetof(struct g31_graphics_indexed,gather)==96,"gather callback");
+_Static_assert(sizeof(struct g31_vertex_gather)==48,"vertex gather request");
+_Static_assert(offsetof(struct g31_vertex_gather,index_offset)==0,"gather index offset");
+_Static_assert(offsetof(struct g31_vertex_gather,vertex_offset)==8,"gather vertex offset");
+_Static_assert(offsetof(struct g31_vertex_gather,vertex_bytes)==16,"gather vertex range");
+_Static_assert(offsetof(struct g31_vertex_gather,width)==24,"gather index width");
+_Static_assert(offsetof(struct g31_vertex_gather,count)==28,"gather index count");
+_Static_assert(offsetof(struct g31_vertex_gather,base)==32,"gather signed base");
+_Static_assert(offsetof(struct g31_vertex_gather,attribute)==36,"gather attribute");
+_Static_assert(offsetof(struct g31_vertex_gather,stride)==40,"gather stride");
+_Static_assert(offsetof(struct g31_vertex_gather,robust)==44,"gather robustness");
 _Static_assert(offsetof(struct g31_graphics_parameters,base)==0,"graphics prefix");
 _Static_assert(offsetof(struct g31_graphics_parameters,compile_draw)==80,"draw compiler");
 _Static_assert(offsetof(struct g31_graphics_parameters,submit_draw)==88,"draw submission");
@@ -923,7 +938,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP|G31_COMPUTE_TIMESTAMP|G31_GRAPHICS_PARAMETERS|G31_COMPUTE_INDIRECT|G31_GRAPHICS_INDEXED);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -942,6 +957,11 @@ int main(void) {
     if (!params->compile_draw || !params->submit_draw ||
         params->compile_draw(NULL,0,"main",NULL,0,"main") ||
         params->submit_draw(NULL,NULL,NULL,NULL,NULL)) return 23;
+    const struct g31_graphics_indexed *indexed=(const void *)graphics;
+    const struct g31_vertex_gather gather={.index_offset=2,.vertex_offset=4,
+        .vertex_bytes=24,.width=2,.count=3,.base=-7,.stride=8,.robust=1};
+    if (!indexed->gather || indexed->gather(NULL,NULL,NULL,NULL,NULL) ||
+        indexed->gather(NULL,NULL,NULL,NULL,&gather)) return 25;
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();

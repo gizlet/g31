@@ -54,8 +54,12 @@ pub const WORKGROUP_FEATURES: u64 = ROBUST_FEATURES | COMPUTE_WORKGROUP;
 pub const COMPUTE_TIMESTAMP: u64 = 1 << 34;
 pub const GRAPHICS_PARAMETERS: u64 = 1 << 35;
 pub const COMPUTE_INDIRECT: u64 = 1 << 36;
+pub const GRAPHICS_INDEXED: u64 = 1 << 37;
 pub const INDIRECT_FEATURES: u64 = TIMESTAMP_FEATURES | COMPUTE_INDIRECT;
 pub const GRAPHICS_PARAMETERS_FEATURES: u64 = GRAPHICS_TABLE_FEATURES | GRAPHICS_PARAMETERS;
+pub const GRAPHICS_INDEXED_FEATURES: u64 = GRAPHICS_PARAMETERS_FEATURES | GRAPHICS_INDEXED;
+pub const GATHER_BYTES: u64 = 40_960;
+pub const GATHER_OFFSET: u64 = 64;
 pub const TIMESTAMP_FEATURES: u64 = WORKGROUP_FEATURES | COMPUTE_TIMESTAMP;
 pub const WORKGROUP_STRIDE: u64 = 8;
 pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
@@ -229,7 +233,47 @@ pub struct GraphicsParameters {
     ) -> Handle,
 }
 
+/// All offsets and lengths are bytes. The index offset already includes
+/// firstIndex and any preceding batches. Keep the signed base independent
+/// from the original vertex binding and attribute offsets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct VertexGather {
+    pub index_offset: u64,
+    pub vertex_offset: u64,
+    pub vertex_bytes: u64,
+    pub width: u32,
+    pub count: u32,
+    pub base: i32,
+    pub attribute: u32,
+    pub stride: u32,
+    pub robust: u32,
+}
+
+#[repr(C)]
+pub struct GraphicsIndexed {
+    pub base: GraphicsParameters,
+    pub gather: unsafe extern "C" fn(Handle, Handle, Handle, Handle, *const VertexGather) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated provider owns an immutable table for the whole
+    /// borrow. Never inspect the new tail through a prefix-only provider.
+    pub unsafe fn graphics_indexed(&self) -> Option<&GraphicsIndexed> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_INDEXED_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.graphics)().cast::<GraphicsIndexed>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The graphics table selected by this header must be immutable and
     /// live throughout the borrow, including the negotiated tail.
@@ -972,6 +1016,19 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Graphics, blit_sampled), 64);
         assert_eq!(std::mem::offset_of!(Graphics, gpu_revision), 72);
         assert_eq!(size_of::<Graphics>(), 80);
+        assert_eq!(size_of::<GraphicsIndexed>(), 104);
+        assert_eq!(std::mem::offset_of!(GraphicsIndexed, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsIndexed, gather), 96);
+        assert_eq!(size_of::<VertexGather>(), 48);
+        assert_eq!(std::mem::offset_of!(VertexGather, index_offset), 0);
+        assert_eq!(std::mem::offset_of!(VertexGather, vertex_offset), 8);
+        assert_eq!(std::mem::offset_of!(VertexGather, vertex_bytes), 16);
+        assert_eq!(std::mem::offset_of!(VertexGather, width), 24);
+        assert_eq!(std::mem::offset_of!(VertexGather, count), 28);
+        assert_eq!(std::mem::offset_of!(VertexGather, base), 32);
+        assert_eq!(std::mem::offset_of!(VertexGather, attribute), 36);
+        assert_eq!(std::mem::offset_of!(VertexGather, stride), 40);
+        assert_eq!(std::mem::offset_of!(VertexGather, robust), 44);
         assert_eq!(size_of::<GraphicsParameters>(), 96);
         assert_eq!(std::mem::offset_of!(GraphicsParameters, base), 0);
         assert_eq!(std::mem::offset_of!(GraphicsParameters, compile_draw), 80);
