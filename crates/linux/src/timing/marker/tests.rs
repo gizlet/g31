@@ -334,3 +334,47 @@ fn readback_keeps_system_ticks_across_the_vulkan_wrap_and_replays_the_slot() {
         assert!(read(after + 1).is_err());
     }
 }
+
+#[test]
+fn completed_write_value_accepts_only_bounded_device_writeback() {
+    let gpu = 0x2000018;
+    let mut job = descriptor(gpu, true);
+    for (start, raw, writeback, observed) in [
+        (
+            555_232_032_797u64,
+            555_232_060_608u64,
+            555_232_060_622u64,
+            555_232_231_681u64,
+        ),
+        (
+            555_378_618_681,
+            555_378_642_509,
+            555_378_642_516,
+            555_378_793_716,
+        ),
+        (10, 11, 11, 12),
+        (u64::MAX - 6, u64::MAX - 2, 1, 4),
+    ] {
+        let bytes = stamp(start, raw);
+        job[8..16].copy_from_slice(&writeback.to_le_bytes());
+        assert_eq!(
+            ticks(start, observed, gpu, &job, &bytes).unwrap(),
+            raw & DOMAIN_MASK
+        );
+        for bad in [
+            raw.wrapping_sub(1),
+            observed.wrapping_add(1),
+            writeback ^ (1 << 63),
+        ] {
+            job[8..16].copy_from_slice(&bad.to_le_bytes());
+            assert!(ticks(start, observed, gpu, &job, &bytes).is_err());
+        }
+        job[8..16].copy_from_slice(&writeback.to_le_bytes());
+        for i in (0..8).chain(16..64) {
+            let mut changed = job;
+            changed[i] ^= 1;
+            assert!(ticks(start, observed, gpu, &changed, &bytes).is_err());
+        }
+        assert!(ticks(start, observed, gpu, &job, &initial(start)).is_err());
+    }
+}

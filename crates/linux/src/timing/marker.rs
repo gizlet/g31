@@ -93,7 +93,6 @@ fn ticks(start: u64, end: u64, gpu: u64, job: &Bytes, bytes: &Bytes) -> io::Resu
     let guards = initial(start);
     if op.header.exception_status != 1
         || op.header.first_incomplete_task != 0
-        || op.header.fault_pointer != 0
         || op.value != WriteValue::SystemTimestamp
         || op.destination != gpu
         || bytes[..OFFSET] != guards[..OFFSET]
@@ -105,6 +104,16 @@ fn ticks(start: u64, end: u64, gpu: u64, job: &Bytes, bytes: &Bytes) -> io::Resu
     let span = elapsed(start, end);
     if span >= HALF_DOMAIN || elapsed(start, raw) > span {
         return Err(invalid("timestamp outside the observed GPU clock domain"));
+    }
+    // The first 16 bytes of a JM header are device-owned after submission.
+    // On G31 we observed COMPLETE WRITE_VALUE jobs with a nonzero word at
+    // +8 falling just after the sampled tick. Do not treat it as a timestamp
+    // source. Only accept zero or a full-width value inside the remaining
+    // observation interval. Reject impossible high bits even if the low
+    // timestamp bits would alias a valid sample.
+    let writeback = op.header.fault_pointer;
+    if writeback != 0 && writeback.wrapping_sub(raw) > elapsed(raw, end) {
+        return Err(invalid("unexpected completed timestamp header writeback"));
     }
     Ok(raw & DOMAIN_MASK)
 }
