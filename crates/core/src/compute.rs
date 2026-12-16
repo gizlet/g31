@@ -16,51 +16,59 @@ mod dot;
 mod robust;
 mod subgroup;
 mod visibility;
-static TABLE: g31_abi::ComputeRobust = g31_abi::ComputeRobust {
-    standard: robust::STANDARD,
-    visibility: robust::VISIBILITY,
-    subgroup: robust::SUBGROUP,
-    ballot: robust::BALLOT,
-    dot: robust::DOT,
-    uniform_block,
-    base: g31_abi::ComputeDot {
-        compile_dot: dot::compile,
-        destroy_dot: dot::destroy,
-        submit_dot: dot::submit,
-        base: g31_abi::ComputeLayout {
-            compile_layout,
-            base: g31_abi::ComputeBallot {
-                compile_ballot: ballot::compile,
-                destroy_ballot: ballot::destroy,
-                submit_ballot: ballot::submit,
-                base: g31_abi::ComputeSubgroup {
-                    compile_subgroup: subgroup::compile,
-                    destroy_subgroup: subgroup::destroy,
-                    submit_subgroup: subgroup::submit,
-                    base: g31_abi::ComputeVisibility {
-                        compile_visibility: visibility::compile,
-                        destroy_visibility: visibility::destroy,
-                        submit_visibility: visibility::submit,
-                        base: g31_abi::ComputeAddress {
-                            buffer_address: address::buffer_address,
-                            compile_address: address::compile,
-                            destroy_address: address::destroy,
-                            submit_address: address::submit,
-                            base: ComputeUniforms {
-                                base: Compute {
-                                    compile,
-                                    reflect,
-                                    destroy,
-                                    submit,
-                                    map,
-                                    unmap,
-                                    gpu_id,
-                                    grid,
-                                    submit_1d,
-                                    read_dispatch,
+mod workgroup;
+
+static TABLE: g31_abi::ComputeWorkgroup = g31_abi::ComputeWorkgroup {
+    workgroup_limit: workgroup::limit,
+    compile_workgroup: workgroup::compile,
+    destroy_workgroup: workgroup::destroy,
+    submit_workgroup: workgroup::submit,
+    base: g31_abi::ComputeRobust {
+        standard: robust::STANDARD,
+        visibility: robust::VISIBILITY,
+        subgroup: robust::SUBGROUP,
+        ballot: robust::BALLOT,
+        dot: robust::DOT,
+        uniform_block,
+        base: g31_abi::ComputeDot {
+            compile_dot: dot::compile,
+            destroy_dot: dot::destroy,
+            submit_dot: dot::submit,
+            base: g31_abi::ComputeLayout {
+                compile_layout,
+                base: g31_abi::ComputeBallot {
+                    compile_ballot: ballot::compile,
+                    destroy_ballot: ballot::destroy,
+                    submit_ballot: ballot::submit,
+                    base: g31_abi::ComputeSubgroup {
+                        compile_subgroup: subgroup::compile,
+                        destroy_subgroup: subgroup::destroy,
+                        submit_subgroup: subgroup::submit,
+                        base: g31_abi::ComputeVisibility {
+                            compile_visibility: visibility::compile,
+                            destroy_visibility: visibility::destroy,
+                            submit_visibility: visibility::submit,
+                            base: g31_abi::ComputeAddress {
+                                buffer_address: address::buffer_address,
+                                compile_address: address::compile,
+                                destroy_address: address::destroy,
+                                submit_address: address::submit,
+                                base: ComputeUniforms {
+                                    base: Compute {
+                                        compile,
+                                        reflect,
+                                        destroy,
+                                        submit,
+                                        map,
+                                        unmap,
+                                        gpu_id,
+                                        grid,
+                                        submit_1d,
+                                        read_dispatch,
+                                    },
+                                    uniforms,
+                                    read_uniform,
                                 },
-                                uniforms,
-                                read_uniform,
                             },
                         },
                     },
@@ -74,6 +82,40 @@ pub extern "C" fn table() -> *const Compute {
     // zero, and negotiated clients may recover the enclosing extension.
     std::ptr::from_ref(&TABLE).cast()
 }
+/// SAFETY: input arrays and the NUL-terminated entry name are borrowed
+/// through this call only. The reflection result must own its data.
+unsafe fn reflect_inputs<T, E>(
+    code: *const u32,
+    words: usize,
+    entry: *const c_char,
+    specs: *const u32,
+    count: usize,
+    compiler: impl FnOnce(&[u32], &str, &[[u32; 2]]) -> Result<T, E>,
+) -> Option<T> {
+    if code.is_null()
+        || !code.is_aligned()
+        || !(5..=32768).contains(&words)
+        || entry.is_null()
+        || count > 62
+        || count != 0 && (specs.is_null() || !specs.is_aligned())
+    {
+        return None;
+    }
+    unsafe {
+        let pairs = if count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(specs.cast::<[u32; 2]>(), count)
+        };
+        compiler(
+            std::slice::from_raw_parts(code, words),
+            CStr::from_ptr(entry).to_str().ok()?,
+            pairs,
+        )
+        .ok()
+    }
+}
+
 unsafe extern "C" fn compile(
     code: *const u32,
     words: usize,

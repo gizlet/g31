@@ -49,6 +49,9 @@ pub const COMPUTE_LAYOUT: u64 = 1 << 30;
 pub const COMPUTE_DOT: u64 = 1 << 31;
 pub const COMPUTE_ROBUST: u64 = 1 << 32;
 pub const ROBUST_FEATURES: u64 = DOT_FEATURES | COMPUTE_ROBUST;
+pub const COMPUTE_WORKGROUP: u64 = 1 << 33;
+pub const WORKGROUP_FEATURES: u64 = ROBUST_FEATURES | COMPUTE_WORKGROUP;
+pub const WORKGROUP_STRIDE: u64 = 8;
 pub const LAYOUT_FEATURES: u64 = BALLOT_FEATURES | COMPUTE_LAYOUT;
 pub const DOT_FEATURES: u64 = LAYOUT_FEATURES | COMPUTE_DOT;
 pub const DOT_STRIDE: u64 = 32;
@@ -505,7 +508,48 @@ pub struct ComputeRobust {
     pub uniform_block: unsafe extern "C" fn(Handle, u32, *mut UniformBlock) -> i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct WorkgroupInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub local_x: u32,
+    pub maintenance4: u32,
+}
+
+#[repr(C)]
+pub struct ComputeWorkgroup {
+    pub base: ComputeRobust,
+    pub workgroup_limit: unsafe extern "C" fn(Handle) -> u32,
+    pub compile_workgroup: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut WorkgroupInfo,
+    ) -> Handle,
+    pub destroy_workgroup: unsafe extern "C" fn(Handle),
+    pub submit_workgroup: RobustSubmit,
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated compute table must be immutable and live for this borrow.
+    pub unsafe fn compute_workgroup(&self) -> Option<&ComputeWorkgroup> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, WORKGROUP_FEATURES)
+        {
+            return None;
+        }
+        let p = (self.compute)().cast::<ComputeWorkgroup>();
+        if !p.is_aligned() {
+            return None;
+        }
+        unsafe { p.as_ref() }
+    }
+
     /// # Safety
     /// The root and its feature-selected compute prefix must be immutable
     /// and live for this entire borrow. Never cast a short prefix.
@@ -797,6 +841,22 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ComputeLayout, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeLayout, compile_layout), 200);
         assert_eq!(size_of::<DotInfo>(), 28);
+        assert_eq!(size_of::<WorkgroupInfo>(), 16);
+        assert_eq!(size_of::<ComputeWorkgroup>(), 312);
+        assert_eq!(std::mem::offset_of!(ComputeWorkgroup, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeWorkgroup, workgroup_limit), 280);
+        assert_eq!(
+            std::mem::offset_of!(ComputeWorkgroup, compile_workgroup),
+            288
+        );
+        assert_eq!(
+            std::mem::offset_of!(ComputeWorkgroup, destroy_workgroup),
+            296
+        );
+        assert_eq!(
+            std::mem::offset_of!(ComputeWorkgroup, submit_workgroup),
+            304
+        );
         assert_eq!(size_of::<ComputeRobust>(), 280);
         assert_eq!(size_of::<UniformBlock>(), 12);
         assert_eq!(std::mem::offset_of!(ComputeRobust, uniform_block), 272);

@@ -43,6 +43,13 @@ _Static_assert(sizeof(struct g31_compute_layout)==208,"compute layout extension"
 _Static_assert(offsetof(struct g31_compute_layout,base)==0,"compute ballot prefix");
 _Static_assert(offsetof(struct g31_compute_layout,compile_layout)==200,"layout compile");
 _Static_assert(sizeof(struct g31_dot_info)==28,"dot metadata");
+_Static_assert(sizeof(struct g31_workgroup_info)==16,"workgroup metadata");
+_Static_assert(sizeof(struct g31_compute_workgroup)==312,"workgroup extension");
+_Static_assert(offsetof(struct g31_compute_workgroup,base)==0,"robust prefix");
+_Static_assert(offsetof(struct g31_compute_workgroup,workgroup_limit)==280,"workgroup limit");
+_Static_assert(offsetof(struct g31_compute_workgroup,compile_workgroup)==288,"workgroup compile");
+_Static_assert(offsetof(struct g31_compute_workgroup,destroy_workgroup)==296,"workgroup destroy");
+_Static_assert(offsetof(struct g31_compute_workgroup,submit_workgroup)==304,"workgroup submit");
 _Static_assert(sizeof(struct g31_compute_robust)==280,"robust extension");
 _Static_assert(sizeof(struct g31_uniform_block)==12,"block extent");
 _Static_assert(offsetof(struct g31_compute_robust,uniform_block)==272,"uniform declaration");
@@ -885,7 +892,7 @@ static int textured(const struct g31_gl_api *gl, uint32_t client,
 }
 
 int main(void) {
-    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST);
+    const struct g31_header *h=g31_get_api_v1(1,0,sizeof(struct g31_api_v1),G31_LINEAR|G31_PRIME|G31_BUFFER_TRANSFER|G31_GRAPHICS|G31_GL_COMPUTE|G31_COMPUTE_1D|G31_GL_PIXEL_TRANSFER|G31_GL_FRAME_BLIT|G31_GRAPHICS_MSAA4|G31_GRAPHICS_RESOLVE_REGIONS|G31_GRAPHICS_SAMPLED|G31_GRAPHICS_REVISION|G31_COMPUTE_UNIFORMS|G31_COMPUTE_ADDRESS|G31_COMPUTE_VISIBILITY|G31_COMPUTE_SUBGROUP|G31_COMPUTE_BALLOT|G31_COMPUTE_LAYOUT|G31_COMPUTE_DOT|G31_COMPUTE_ROBUST|G31_COMPUTE_WORKGROUP);
     if (!h || h->major != 1 || h->bytes != sizeof(struct g31_api_v1) ||
         g31_get_api_v1(2,0,16,0) || g31_get_api_v1(1,0,sizeof(struct g31_api_v1)+1,0)) return 1;
     const struct g31_api_v1 *api=(const struct g31_api_v1 *)h;
@@ -941,6 +948,14 @@ int main(void) {
         robust->subgroup,robust->ballot,robust->dot};
     for (size_t i=0;i<sizeof(slots)/sizeof(*slots);i++)
         if (!slots[i] || slots[i](NULL,NULL,NULL,0,NULL,0,1,1)) return 20;
+    const struct g31_compute_workgroup *wg=(const struct g31_compute_workgroup *)api->compute();
+    struct g31_workgroup_info info={1,2,3,4};
+    if (!wg || !wg->compile_workgroup || !wg->destroy_workgroup || !wg->submit_workgroup ||
+        !wg->workgroup_limit || wg->workgroup_limit(NULL) ||
+        wg->compile_workgroup(NULL,0,NULL,NULL,0,&info) ||
+        info.set || info.binding || info.local_x || info.maintenance4 ||
+        wg->submit_workgroup(NULL,NULL,NULL,0,NULL,0,1,G31_WORKGROUP_STRIDE)) return 21;
+    wg->destroy_workgroup(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

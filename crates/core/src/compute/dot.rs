@@ -1,7 +1,7 @@
 //! Dot tokens carry the specialization-resolved grid and native input shape.
 //! Packed words and true four-component byte vectors share machine code,
 //! with different feature requirements enforced by the calling ICD.
-use super::{Buffer, CStr, Device, Handle, allocate, c_char, null_mut, release};
+use super::{Buffer, Device, Handle, allocate, c_char, null_mut, release};
 use g31_abi::DotInfo;
 use g31_compiler::dot::{self, Module};
 use g31_linux::Dispatch1D;
@@ -20,30 +20,9 @@ pub(super) unsafe extern "C" fn compile(
     unsafe {
         out.write(DotInfo::default());
     }
-    if code.is_null()
-        || !code.is_aligned()
-        || !(5..=32768).contains(&words)
-        || entry.is_null()
-        || count > 62
-        || count != 0 && (specs.is_null() || !specs.is_aligned())
-    {
-        return null_mut();
-    }
-    // SAFETY: the caller owns the aligned input arrays and terminated
-    // entry name. The resulting program retains no input pointers.
-    let (code, name, values) = unsafe {
-        (
-            std::slice::from_raw_parts(code, words),
-            CStr::from_ptr(entry).to_str(),
-            if count == 0 {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(specs.cast::<[u32; 2]>(), count)
-            },
-        )
-    };
-    let Ok(name) = name else { return null_mut() };
-    let Ok(module) = dot::reflect(code, name, values) else {
+    let Some(module) =
+        (unsafe { super::reflect_inputs(code, words, entry, specs, count, dot::reflect) })
+    else {
         return null_mut();
     };
     let info = DotInfo {

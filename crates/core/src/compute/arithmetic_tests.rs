@@ -25,6 +25,127 @@ fn words(bytes: &[u8]) -> Vec<u32> {
 }
 
 #[test]
+fn workgroup_table_needs_the_full_negotiated_prefix() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn missing() -> *const Compute {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        ptr::null()
+    }
+    // SAFETY: copied table fields are immutable process-lifetime entries.
+    unsafe {
+        let root = abi::resolve(crate::g31_get_api_v1, abi::WORKGROUP_FEATURES).unwrap();
+        let ext = root.compute_workgroup().unwrap();
+        let mut api = abi::Api { ..*root };
+        api.header.features = abi::ROBUST_FEATURES;
+        assert!(ptr::eq(&ext.base, api.compute_robust().unwrap()));
+        assert!(api.compute_workgroup().is_none());
+        assert_eq!((ext.workgroup_limit)(null_mut()), 0);
+        api.compute = missing;
+        let mut bits = abi::WORKGROUP_FEATURES;
+        while bits != 0 {
+            api.header.features = root.header.features & !(1u64 << bits.trailing_zeros());
+            assert!(api.compute_workgroup().is_none());
+            bits &= bits - 1;
+        }
+        api.header = root.header;
+        api.header.bytes -= 1;
+        assert!(api.compute_workgroup().is_none());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+        api.header = root.header;
+        assert!(api.compute_workgroup().is_none());
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn workgroup_metadata_and_tokens_own_the_specialized_shape() {
+    // SAFETY: all borrowed argument buffers are aligned, live and readable
+    // through the call. No device is passed to a submit callback.
+    unsafe {
+        let api = root().compute_workgroup().unwrap();
+        for (src, maintenance4) in [
+            (spv!("workgroup/specialized-vulkan1.1-raw"), 0),
+            (spv!("workgroup/specialized-vulkan1.2-opt"), 0),
+            (spv!("workgroup/specialized-vulkan1.3-raw"), 1),
+        ] {
+            for n in [0, 1, 3, 7, 32, 33, 64, 65, u32::MAX] {
+                let mut code = words(src);
+                let mut spec = [5u32, n];
+                let mut info = abi::WorkgroupInfo {
+                    local_x: 99,
+                    ..Default::default()
+                };
+                let token = (api.compile_workgroup)(
+                    code.as_ptr(),
+                    code.len(),
+                    c"main".as_ptr(),
+                    spec.as_ptr(),
+                    1,
+                    &mut info,
+                );
+                code.fill(0);
+                spec.fill(0);
+                if !(1..=64).contains(&n) {
+                    assert!(token.is_null());
+                    assert_eq!(info, abi::WorkgroupInfo::default());
+                    continue;
+                }
+                assert!(!token.is_null());
+                assert_eq!(
+                    info,
+                    abi::WorkgroupInfo {
+                        set: 0,
+                        binding: 0,
+                        local_x: n,
+                        maintenance4
+                    }
+                );
+                let module = &*token.cast::<g31_compiler::workgroup::Module>();
+                assert_eq!(module.program.local(), n);
+                assert!(
+                    (api.submit_workgroup)(
+                        null_mut(),
+                        token,
+                        [1u8; 4].as_ptr(),
+                        4,
+                        null_mut(),
+                        0,
+                        1,
+                        1
+                    )
+                    .is_null()
+                );
+                (api.destroy_workgroup)(token);
+            }
+        }
+        let code = words(spv!("workgroup/wls-vulkan1.2-opt"));
+        let mut info = abi::WorkgroupInfo::default();
+        for (len, entry, count) in [
+            (code.len(), c"missing", 0),
+            (4, c"main", 0),
+            (code.len(), c"main", 1),
+            (code.len(), c"main", 63),
+            (code.len() - 1, c"main", 0),
+        ] {
+            info.local_x = 1;
+            assert!(
+                (api.compile_workgroup)(
+                    code.as_ptr(),
+                    len,
+                    entry.as_ptr(),
+                    ptr::null(),
+                    count,
+                    &mut info
+                )
+                .is_null()
+            );
+            assert_eq!(info, abi::WorkgroupInfo::default());
+        }
+        (api.destroy_workgroup)(null_mut());
+    }
+}
+
+#[test]
 fn negotiate_each_complete_prefix_before_reading_the_table() {
     static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
     extern "C" fn absent() -> *const Compute {

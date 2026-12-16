@@ -36,6 +36,8 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_LAYOUT (UINT64_C(1) << 30)
 #define G31_COMPUTE_DOT (UINT64_C(1) << 31)
 #define G31_COMPUTE_ROBUST (UINT64_C(1) << 32)
+#define G31_COMPUTE_WORKGROUP (UINT64_C(1) << 33)
+#define G31_WORKGROUP_STRIDE UINT64_C(8)
 enum { G31_DOT_STRIDE = 32 };
 enum {
     G31_BALLOT_DYNAMIC = 1, G31_BALLOT_EXTENDED = 2, G31_BALLOT_INT8 = 4,
@@ -199,6 +201,20 @@ struct g31_compute_robust {
     /* Query a standard compute token's complete declarations by index.
      * Returns 1 for a record, 0 at end and -1 for an invalid argument. */
     int32_t (*uniform_block)(void *program, uint32_t index, struct g31_uniform_block *out);
+};
+struct g31_workgroup_info {
+    uint32_t set, binding, local_x, maintenance4;
+};
+/* A zero limit disables workgroup-local memory on this device.
+ * Submit takes one 32-bit bias and the effective SSBO length in bytes.
+ * Output rows are two uints, the initial and published peer values. */
+struct g31_compute_workgroup {
+    struct g31_compute_robust base;
+    uint32_t (*workgroup_limit)(void *device);
+    void *(*compile_workgroup)(const uint32_t *spirv, size_t words, const char *entry,
+                               const uint32_t *specs, size_t pairs, struct g31_workgroup_info *info);
+    void (*destroy_workgroup)(void *program);
+    g31_robust_submit submit_workgroup;
 };
 struct g31_pixel_request {
     int32_t rect[4];

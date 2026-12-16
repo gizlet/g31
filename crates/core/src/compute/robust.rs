@@ -116,7 +116,7 @@ impl Program for ballot::Program {
     }
 }
 
-fn span(offset: u64, range: u64, capacity: u64) -> bool {
+pub(super) fn span(offset: u64, range: u64, capacity: u64) -> bool {
     offset.is_multiple_of(4)
         && range != 0
         && offset.checked_add(range).is_some_and(|end| end <= capacity)
