@@ -52,15 +52,31 @@ fn node_name(s: &str) -> bool {
 }
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let (node, submit) = match args.as_slice() {
-        [n] if node_name(n) => (n, false),
-        [n, s] if node_name(n) && s == "--submit" => (n, true),
+    let (node, submit, trig) = match args.as_slice() {
+        [n] if node_name(n) => (n, false, false),
+        [n, s] if node_name(n) && s == "--submit" => (n, true, false),
+        [n, s, t] if node_name(n) && s == "--submit" && t == "--trig" => (n, true, true),
         _ => {
-            eprintln!("usage: g31-probe /dev/dri/renderD128 [--submit]");
+            eprintln!("usage: g31-probe /dev/dri/renderD128 [--submit [--trig]]");
             return ExitCode::from(2);
         }
     };
-    match inspect(Path::new(node), submit) {
+    let result = if trig {
+        let path = Path::new(node);
+        Device::open(path).and_then(|device| {
+            let mut value = metadata(
+                path,
+                &fs::read_to_string("/proc/sys/kernel/osrelease")?,
+                device.info(),
+            );
+            value["trig_table_f32_bits"] =
+                json!(device.probe_trig_table(Duration::from_secs(5))?.as_slice());
+            Ok(value)
+        })
+    } else {
+        inspect(Path::new(node), submit)
+    };
+    match result {
         Ok(v) => {
             println!("{}", json!({"probe":v,"submitted":submit,"exit":0}));
             ExitCode::SUCCESS

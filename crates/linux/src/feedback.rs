@@ -2,6 +2,7 @@
 //! primitive order. The linked shader writes all captured varying values.
 #[cfg(test)]
 mod tests;
+mod trig;
 
 /// The GL front end expands up to 65,536 input triangles per draw.
 pub const MAX_FEEDBACK_VERTICES: usize = 196_608;
@@ -376,6 +377,19 @@ impl Device {
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
         let plan = Plan::new(program, uniforms, vertices.len())?;
+        self.submit_feedback(plan, vertices, targets, inputs)
+    }
+
+    fn submit_feedback(
+        &self,
+        plan: Plan<'_>,
+        vertices: &[Vertex],
+        targets: &[&Buffer],
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        if vertices.len() != plan.count as usize {
+            return Err(invalid("feedback vertex count mismatch"));
+        }
         if targets.len() != plan.strides.len() {
             return Err(invalid("missing feedback output BO"));
         }

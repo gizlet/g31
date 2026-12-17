@@ -184,6 +184,10 @@ ICD exposes platform extensions only in explicit diagnostic mode.
 - [tools/probe](tools/probe/src/main.rs) builds a standalone render-node
   probe. It submits jobs only when explicitly given `--submit`. No hardware
   probes are selected by the ordinary test suite.
+  On a dedicated G31 test board, `g31-probe /dev/dri/renderD128 --submit --trig`
+  runs only the periodic lookup probe. It returns 64 pairs of raw FP32
+  sine and cosine words in phase order after checking a second range of
+  inputs with the same low six bits.
 
 ```console
 cargo run --release --offline --locked -p xtask -- bench --profile host --plan profiles/bench.toml
