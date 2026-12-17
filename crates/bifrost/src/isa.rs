@@ -805,9 +805,16 @@ impl GraphicsOp {
                 if next != Some(TexelLoad) {
                     return Err(Error::InvalidJob);
                 }
-                // LEA_ATTR_IMM.auto at attribute zero. FAU zero supplies
-                // the instance argument, with only port 0 enabled.
-                clause((9 << 20) | (32 << 25), FMA_NOP, 0xc8020, header | (4 << 18))
+                // Fragment buffer textures live in the primary attribute
+                // table. DTSEL_IMM.attribute_1 reads the bounded index
+                // from r9 and forwards it via T to LEA_ATTR_IMM.auto.
+                // Attribute and instance are both zero.
+                clause(
+                    (9 << 20) | (32 << 25),
+                    0x70f3e0,
+                    0xc8023,
+                    header | (4 << 18),
+                )
             }
             TexelLoad => {
                 let regs = (6 << 8) | (6 << 14) | (4 << 20) | (5 << 25) | (12 << 31);

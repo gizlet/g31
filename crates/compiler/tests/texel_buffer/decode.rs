@@ -187,13 +187,16 @@ impl Memory<'_> {
                         read(fma >> 9)
                     };
                 }
-                0xc8020 => {
+                0xc8023 => {
                     let (attribute, stride, bytes, base) =
                         binding.expect("LEA_ATTR without a buffer view");
                     let fmt = attribute >> 22;
-                    assert_eq!((msg, sr, fma, (a >> 8) & 255), (2, 4, 0x701963, 0));
+                    // DTSEL_IMM.attribute_1 forwards r9 to LEA_ATTR's
+                    // same-tuple input. FAU zero supplies instance zero.
+                    assert_eq!((msg, sr, fma, (a >> 8) & 255), (2, 4, 0x70f3e0, 0));
+                    assert_eq!(regs[0], 9);
                     assert_ne!(d & (1 << 11), 0);
-                    let index = read(add) as usize;
+                    let index = read(fma) as usize;
                     assert!(index < bytes / stride, "out-of-bounds LEA_ATTR");
                     let ptr = base + stride * index;
                     assert!(ptr + stride <= memory.len());

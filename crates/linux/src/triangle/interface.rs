@@ -5,6 +5,8 @@ use super::{Program, invalid};
 use g31_bifrost::isa::{PREFETCH_PADDING, schedule::Schedule};
 use std::io;
 
+const BUFFER_FETCH: u8 = 8;
+
 fn instructions(code: &[u8]) -> io::Result<impl Iterator<Item = (u32, u32)> + '_> {
     if code.len() < 16 + PREFETCH_PADDING || !code.len().is_multiple_of(16) {
         return Err(invalid("truncated shader stage"));
@@ -81,7 +83,12 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
     } else {
         0
     };
-    if mask != expected {
+    // A size query may bind storage without issuing a load. A physical
+    // texel fetch always needs the count and the buffer descriptor.
+    if mask & BUFFER_FETCH != 0 && (!p.buffer_sampler() || p.texel_count_slot().is_none()) {
+        return Err(invalid("fragment fetch without a buffer view"));
+    }
+    if mask & !BUFFER_FETCH != expected {
         return Err(invalid("texture clauses differ from shader bindings"));
     }
     Ok(())
@@ -143,6 +150,7 @@ fn interpolation(
     let mut groups = 0;
     let mut announced = None;
     let mut tuples = 0;
+    let mut texel_load = false;
     for (index, (message, add)) in instructions(code)?.enumerate() {
         if skip != 0 {
             skip -= 1;
@@ -156,6 +164,29 @@ fn interpolation(
             return Err(invalid("fragment successor message mismatch"));
         }
         announced = Some(u32::from(code[at + 15] >> 3));
+        // Fragment attribute addressing has only one supported source:
+        // a bounded buffer fetch. Do not accept a vertex-style LEA_ATTR,
+        // a changed table, or an unattached LD_CVT. Check the encoded
+        // registers, forwarding selector, staging range and waits as well.
+        if texel_load || matches!(message, 2 | 5) {
+            use g31_bifrost::isa::GraphicsOp::{TexelAddress, TexelLoad, TexelMask};
+            let word = if texel_load {
+                texel_load = false;
+                TexelLoad.encode(Some(TexelMask { lane: 0, limit: 0 }))
+            } else {
+                if samples & BUFFER_FETCH != 0 {
+                    return Err(invalid("duplicate fragment buffer fetch"));
+                }
+                samples |= BUFFER_FETCH;
+                texel_load = true;
+                TexelAddress.encode(Some(TexelLoad))
+            }
+            .map_err(io::Error::other)?;
+            if code[at..at + 16] != word {
+                return Err(invalid("incorrect fragment texel addressing or conversion"));
+            }
+            continue;
+        }
         match code[at] & 0xf8 {
             0x48 if code[at + 1] & 0x40 == 0 => (),
             0x08 => {
@@ -235,7 +266,7 @@ fn interpolation(
     {
         return Err(invalid("fragment schedule differs from linked program"));
     }
-    if announced != Some(0) {
+    if texel_load || announced != Some(0) {
         return Err(invalid("terminal fragment clause announces a message"));
     }
     if has_discard != discard {
@@ -248,6 +279,51 @@ fn interpolation(
 mod tests {
     use super::*;
     use g31_compiler::graphics::{Stage, compile_shader, link_with_clip_distances};
+    #[test]
+    fn buffer_fetch_requires_primary_table_forwarding_and_its_conversion() {
+        use g31_bifrost::isa::GraphicsOp::*;
+        let ops = [
+            Push { dst: 8, word: 0 },
+            TexelIndex(1),
+            TexelAddress,
+            TexelLoad,
+            TexelMask { lane: 0, limit: 1 },
+            TexelMask { lane: 1, limit: 1 },
+            TexelMask { lane: 2, limit: 1 },
+            TexelMask { lane: 3, limit: 1 },
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = ops
+            .iter()
+            .enumerate()
+            .flat_map(|(i, op)| op.encode(ops.get(i + 1).copied()).unwrap())
+            .collect::<Vec<_>>();
+        code.extend([0; PREFETCH_PADDING]);
+        let check =
+            |bytes: &[u8]| interpolation(bytes, 0, 0, false, false, &Schedule::default(), 1);
+        assert_eq!(check(&code).unwrap(), (BUFFER_FETCH, ops.len()));
+        // Reference v7 tuple: DTSEL_IMM.attribute_1 t0,r9 paired with
+        // LEA_ATTR_IMM.auto t1,t,#0.x,attribute_index:0,@r4.
+        assert_eq!(
+            &code[32..48],
+            &[
+                0x4e, 0, 0, 0x90, 0x40, 0, 0x9f, 0x87, 0x8f, 0, 2, 0xc0, 0x88, 8, 0x80, 0x28,
+            ]
+        );
+        // Both single-tuple clauses are fixed, including their dependency
+        // masks. Corruptions are tested offline only.
+        for bit in 32 * 8..64 * 8 {
+            code[bit / 8] ^= 1 << (bit % 8);
+            assert!(check(&code).is_err(), "bit {bit}");
+            code[bit / 8] ^= 1 << (bit % 8);
+        }
+        // Previously accepted NOP + LEA_ATTR_IMM.auto r9. This issued an
+        // invalid fragment instruction on the G31.
+        code[37..41].copy_from_slice(&[0x18, 0xcb, 0x80, 0x83]);
+        assert!(check(&code).is_err());
+    }
+
     #[test]
     fn eight_tuple_schedule_requires_a_valid_liveness_record_and_successor() {
         use g31_bifrost::isa::{Alu::*, GraphicsOp::*, schedule};
