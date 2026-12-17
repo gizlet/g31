@@ -247,15 +247,21 @@ after an arithmetic tuple. The Linux interface verifier checks both
 quadwords and the successor message. It counts one execution tuple
 while the tile budget charges both quadwords.
 
-With embedded constants and dual issue enabled, `G31_GL_UNIFORM_ALU=1`
-allows an embedded-constant FMA to feed the adjacent ADD through the
+The next two switches require `G31_DIAGNOSTIC=1`, `G31_GL_CONST_FOLD=1`
+and `G31_GL_TRIG_FOLD=1`. The fragment shader must have a foldable
+expression using a measured table entry. A program containing only
+dynamic phases cannot enter this path.
+
+Adding `G31_GL_DUAL_ALU=1` and `G31_GL_UNIFORM_ALU=1` allows an
+embedded-constant FMA to feed the adjacent ADD through the
 tuple bypass. The compiler checks the last use of the temporary and
 the physical register ports. Each operation keeps its own FP32 rounding
-point. The immutable push layout and both constant quadwords are checked
-when validating the executable.
+point. Validation covers the immutable push layout, the arithmetic
+quadword and its constant quadword.
 
-The independent diagnostic `G31_GL_TRIG_SHARE=1` tries a second schedule
-for paired sine and cosine evaluations with the same reduced argument.
+If the embedded schedule already saves instruction words,
+`G31_GL_TRIG_SHARE=1` tries a second schedule for paired sine and cosine
+evaluations with the same reduced argument.
 The two odd polynomial terms have opposite signs. In the reduced interval
 the coefficient is nonzero, so reversing the product sign in the consuming
 FMA also preserves signed zero. The schedule keeps both dynamic table

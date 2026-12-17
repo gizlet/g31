@@ -299,7 +299,9 @@ set both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to the same absolute
 staged JSON path, and set `VK_LOADER_LAYERS_DISABLE=~implicit~`. Use the
 staged library directory and clear display, preload and layer overrides.
 Run the exact test `device::tests::board::packaged_producer` with
-`--ignored --exact --test-threads=1` before `packaged_indirect_draw`.
+`--ignored --exact --test-threads=1` before
+`device::tests::board::packaged_indirect_draw`. Require exactly one
+passing test per invocation to catch an empty filter.
 The first checks six command buffers with three changing phases each,
 including all 80 words and guards. The second also checks rendered pixels,
 timeline progress and both fixed and counted commands. The diagnostic
@@ -401,6 +403,13 @@ on these inputs. Pipeline creation rechecks resource layouts, reflected
 bindings and fixed state on every request. Cache hits produce independent
 pipeline handles. The reported creation feedback measures whole-pipeline
 time. Per-stage feedback stays invalid.
+
+The cache format records whether the accepted module needed the optional
+scatter compiler. A provider without that suffix can skip those entries
+and retain other inputs, even for an unbranched program with a single
+store. The tag can only exclude a record. The parser checks the digest,
+sizes and duplicate keys before filtering, and every retained input
+must compile again on the receiving device.
 
 Each cache holds up to 128 programs and 8 MiB of encoded inputs. A pending
 compilation uses its own synchronization cell. Other keys can proceed in

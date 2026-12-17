@@ -38,7 +38,7 @@ pub(crate) unsafe fn application(info: *const vk::ApplicationInfo<'_>) -> [u8; 3
 
 pub(crate) fn uuid(gpu: u32, revision: u32) -> [u8; 16] {
     let mut digest = Sha256::new();
-    digest.update(b"g31:v7:spirv-cache-v1:compute-v2:graphics-v2");
+    digest.update(b"g31:v7:spirv-cache-v2:compute-v3:graphics-v2");
     digest.update(gpu.to_le_bytes());
     digest.update(revision.to_le_bytes());
     digest.update(env!("G31_VK_COMPILER").as_bytes());
@@ -795,8 +795,8 @@ unsafe extern "system" fn create_cache(
                     info.p_initial_data.cast::<u8>(),
                     info.initial_data_size,
                 );
-                if let Some(keys) = blob::parse(d.gpu_id, d.revision, data) {
-                    let compiler = Compiler::from_device(d);
+                let compiler = Compiler::from_device(d);
+                if let Some(keys) = blob::for_device(d.gpu_id, d.revision, data, compiler) {
                     let table = entries.0.get_mut().unwrap();
                     for k in keys.into_iter().rev() {
                         if !k.supported(compiler) {

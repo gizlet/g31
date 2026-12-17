@@ -6,6 +6,9 @@ use super::*;
 pub(super) const HEADER: usize = 32;
 const DIGEST: usize = 32;
 const PREFIX: usize = HEADER + 4 + DIGEST;
+const COMPUTE: u8 = 1;
+const GRAPHICS: u8 = 2;
+const SCATTER: u8 = 3;
 pub(super) const MAX: usize = PREFIX + LIMIT;
 
 fn header(gpu: u32, revision: u32) -> [u8; HEADER] {
@@ -33,10 +36,16 @@ impl Stage {
     }
 }
 impl Key {
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>, profile: Profile) {
         match &*self.0 {
             Input::Compute(s, specs) => {
-                out.push(1);
+                // A single static store can require the optional backend.
+                // Remember the result of compilation, never a token.
+                out.push(if matches!(profile, Profile::Scatter(_)) {
+                    SCATTER
+                } else {
+                    COMPUTE
+                });
                 s.write(out);
                 out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
                 for w in specs.as_flattened() {
@@ -44,7 +53,7 @@ impl Key {
                 }
             }
             Input::Graphics(v, f) => {
-                out.push(2);
+                out.push(GRAPHICS);
                 v.write(out);
                 f.write(out);
             }
@@ -85,9 +94,10 @@ impl<'a> Reader<'a> {
             name,
         })
     }
-    fn key(&mut self) -> Option<Key> {
-        let program = match self.take(1)?[0] {
-            1 => {
+    fn key(&mut self) -> Option<(Key, bool)> {
+        let kind = self.take(1)?[0];
+        let program = match kind {
+            COMPUTE | SCATTER => {
                 let s = self.stage()?;
                 let n = self.word()? as usize;
                 if n > 62 {
@@ -104,14 +114,28 @@ impl<'a> Reader<'a> {
                 }
                 Input::Compute(s, specs)
             }
-            2 => Input::Graphics(self.stage()?, self.stage()?),
+            GRAPHICS => Input::Graphics(self.stage()?, self.stage()?),
             _ => return None,
         };
-        Some(Key(Arc::new(program)))
+        Some((Key(Arc::new(program)), kind == SCATTER))
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse(gpu: u32, revision: u32, input: &[u8]) -> Option<Vec<Key>> {
+    decode(gpu, revision, input, true)
+}
+
+pub(super) fn for_device(
+    gpu: u32,
+    revision: u32,
+    input: &[u8],
+    compiler: Compiler,
+) -> Option<Vec<Key>> {
+    decode(gpu, revision, input, compiler.scatter.is_some())
+}
+
+fn decode(gpu: u32, revision: u32, input: &[u8], scatter: bool) -> Option<Vec<Key>> {
     if input.len() > MAX || !input.starts_with(&header(gpu, revision)) {
         return None;
     }
@@ -129,14 +153,24 @@ pub(super) fn parse(gpu: u32, revision: u32, input: &[u8]) -> Option<Vec<Key>> {
     }
     let mut all = Vec::new();
     all.try_reserve_exact(n).ok()?;
-    for _ in 0..n {
-        let next = r.key()?;
+    // Tags can only exclude an input. Check structural validity and
+    // duplicate keys across the entire blob before applying the filter.
+    // Every retained module must still pass the actual compiler.
+    let mut keep = [false; CAPACITY];
+    for slot in &mut keep[..n] {
+        let (next, needs_scatter) = r.key()?;
         if all.contains(&next) {
             return None;
         }
         all.push(next);
+        *slot = scatter || !needs_scatter;
     }
-    r.0.is_empty().then_some(all)
+    if !r.0.is_empty() {
+        return None;
+    }
+    let mut keep = keep.into_iter();
+    all.retain(|_| keep.next() == Some(true));
+    Some(all)
 }
 
 impl Entries {
@@ -159,14 +193,14 @@ impl Entries {
         out.extend_from_slice(&header(gpu, revision));
         let mut space = capacity.saturating_sub(PREFIX);
         let mut count = 0u32;
-        for (key, _) in self.ready.iter().rev() {
+        for (key, program) in self.ready.iter().rev() {
             if key.bytes() > space {
                 continue;
             }
             if count == 0 {
                 out.extend_from_slice(&0u32.to_le_bytes());
             }
-            key.write(&mut out);
+            key.write(&mut out, program.profile);
             space -= key.bytes();
             count += 1;
         }

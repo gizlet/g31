@@ -41,7 +41,7 @@ impl Programs {
                 .name("g31-vk-warmup".into())
                 .spawn(move || {
                     let Some(data) = file.read() else { return };
-                    let Some(keys) = blob::parse(gpu, revision, &data) else {
+                    let Some(keys) = blob::for_device(gpu, revision, &data, compiler) else {
                         return;
                     };
                     // Prime the hottest entries first. Rebuild from checked
