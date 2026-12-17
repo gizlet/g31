@@ -20,7 +20,9 @@ const MAX_TRIANGLES: usize = 128;
 pub(in crate::gl::vertex) struct OpenBatches {
     slots: RefCell<Vec<Batch>>,
     failed: Cell<bool>,
-    history: Option<Box<Cell<History>>>,
+    // Bounded metadata only. Committing a successful capture must not
+    // allocate after transferring the owner's pending draws.
+    history: Cell<Option<History>>,
 }
 
 impl OpenBatches {
@@ -35,14 +37,14 @@ impl OpenBatches {
         // An internal split keeps the tentative history in append().
         // Leave nothing here if submitting the prefix fails, or if the
         // new draw has to fall back before acquiring its write leases.
-        let prior = self.history.as_ref().map(|cell| cell.take());
+        let prior = self.history.take();
         let mut queue = Queue::default();
         for (slot, batch) in self.slots.take().into_iter().enumerate() {
             queue.0[slot] = Some(batch.submit()?);
         }
-        if boundary && let (Some(cell), Some(mut history)) = (&self.history, prior) {
+        if boundary && let Some(mut history) = prior {
             history.seal();
-            cell.set(history);
+            self.history.set(Some(history));
         }
         Ok(queue)
     }
@@ -416,12 +418,9 @@ pub(super) fn append(
     // this update after successful capture and append. A split caused
     // solely by capacity must not terminate the observation window.
     let external = matches!(action, Action::Drain);
-    let mut history = c.adapt_budget.then(|| {
-        i.open_batches
-            .history
-            .as_ref()
-            .map_or_else(History::default, |cell| cell.get())
-    });
+    let mut history = c
+        .adapt_budget
+        .then(|| i.open_batches.history.get().unwrap_or_default());
     let clip_budget = if let Some(h) = history.as_mut() {
         if external {
             h.seal();
@@ -522,12 +521,7 @@ pub(super) fn append(
     let mut draws = std::mem::take(&mut slots[index].draws);
     draws.append(i, images, clear);
     i.open_batches.slots.get_mut()[index].draws = draws;
-    if let Some(history) = history {
-        i.open_batches
-            .history
-            .get_or_insert_with(Default::default)
-            .set(history);
-    }
+    *i.open_batches.history.get_mut() = history;
     Ok(true)
 }
 

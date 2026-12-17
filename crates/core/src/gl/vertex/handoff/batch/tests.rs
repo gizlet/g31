@@ -66,7 +66,7 @@ fn reuse_requires_the_complete_view_and_no_cross_plane_hazard() {
 
 #[test]
 fn only_a_successful_continuation_can_carry_history_across_a_capacity_split() {
-    let mut slots = OpenBatches::default();
+    let slots = OpenBatches::default();
     let a = target(13);
     let cost = Cost {
         ordinary: 140,
@@ -79,16 +79,16 @@ fn only_a_successful_continuation_can_carry_history_across_a_capacity_split() {
     for _ in 0..4 {
         assert!(history.observe(a, cost, 4, 5));
     }
-    let cell = slots.history.get_or_insert_with(Default::default);
-    cell.set(history);
+    assert!(slots.history.get().is_none());
+    slots.history.set(Some(history));
     // The original four-pass window fills either schedule equally.
     slots.submit(true).unwrap();
-    let mut observed = slots.history.as_ref().unwrap().get();
+    let mut observed = slots.history.get().unwrap();
     assert!(!observed.observe(a, cost, 4, 5));
     // Simulate an empty prefix after the target has been detached. If
     // the following reservation fails there is no replacement history.
     slots.submit(false).unwrap();
-    assert!(slots.history.as_ref().unwrap().get().observe(a, cost, 4, 5));
+    assert!(slots.history.get().is_none());
 }
 
 fn clear(red: u8) -> RectClear {
