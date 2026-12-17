@@ -132,6 +132,15 @@ The current alpha path handles normalized targets with primary color
 zero or a broadcast legacy color. Dual-source outputs and geometry
 shader variants remain outside this path.
 
+The [server attribute stack](../crates/core/src/gl/legacy/attrib.rs)
+holds up to 16 entries. `GL_ENABLE_BIT` restores supported enable flags,
+including the per-unit texture enables and the alpha test enable.
+`GL_CURRENT_BIT` restores current conventional and generic attributes.
+Client array bindings stay unchanged. A display list records the mask
+and reads the saved state from the context when the push executes.
+Other groups, including `GL_COLOR_BUFFER_BIT`, are rejected. Generic
+attribute zero inside a begin/end pair cannot yet emit a legacy vertex.
+
 Set `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=mesh` before creating the GL
 context to try [larger lists](../crates/linux/src/triangle/batch/packed.rs).
 A cleared, single-sample pass with four-input geometry can also contain

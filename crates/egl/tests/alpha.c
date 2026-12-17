@@ -163,8 +163,74 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     glDisable(GL_DITHER);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
-    GLuint id = gen(3);
+    GLuint id = gen(4);
     TEST(id);
+    /* Only ENABLE and CURRENT. Do not depend on the COLOR_BUFFER group
+     * or on glClearColor/glClear inside a display list. */
+    enum { STACK_DEPTH = 0xbb0, STACK_MAX = 0xd35, ENABLE = 0x2000, CURRENT = 1,
+           CURRENT_COLOR = 0xb00, CURRENT_TEX = 0xb03 };
+    enum_fn push = (enum_fn)eglGetProcAddress("glPushAttrib");
+    void (*pop)(void) = eglGetProcAddress("glPopAttrib");
+    typedef void (*coord_fn)(GLenum, GLfloat, GLfloat);
+    coord_fn coord = (coord_fn)eglGetProcAddress("glMultiTexCoord2f");
+    TEST(push && pop && coord && integer(STACK_DEPTH, 0));
+    GLint max_depth = 0;
+    glGetIntegerv(STACK_MAX, &max_depth);
+    TEST(max_depth >= 16 && max_depth <= 1024);
+    pop();
+    TEST(glGetError() == GL_STACK_UNDERFLOW && integer(STACK_DEPTH, 0));
+    for (GLint i = 0; i < max_depth; i++) push(CURRENT);
+    push(ENABLE);
+    TEST(glGetError() == GL_STACK_OVERFLOW && integer(STACK_DEPTH, max_depth));
+    for (GLint i = 0; i < max_depth; i++) pop();
+    TEST(integer(STACK_DEPTH, 0));
+    open(id + 3, COMPILE_LIST);
+    push(CURRENT | ENABLE);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(ALPHA_TEST);
+    glEnable(GL_BLEND);
+    alpha(GL_GREATER, 0.75f);
+    color(0,0,1,1);
+    glActiveTexture(GL_TEXTURE1);
+    glEnable(GL_TEXTURE_2D);
+    coord(GL_TEXTURE1,1,1);
+    close();
+    TEST(integer(STACK_DEPTH, 0) && glIsEnabled(GL_DEPTH_TEST));
+    TEST(!glIsEnabled(ALPHA_TEST) && !glIsEnabled(GL_BLEND));
+    TEST(integer(ALPHA_FUNC, GL_NOTEQUAL) && integer(GL_ACTIVE_TEXTURE, GL_TEXTURE0));
+    color(0,1,0,0.5f);
+    coord(GL_TEXTURE1,0.25f,0.75f);
+    call(id + 3);
+    TEST(integer(STACK_DEPTH, 1) && !glIsEnabled(GL_DEPTH_TEST));
+    TEST(glIsEnabled(ALPHA_TEST) && glIsEnabled(GL_BLEND));
+    TEST(integer(GL_ACTIVE_TEXTURE, GL_TEXTURE1) && glIsEnabled(GL_TEXTURE_2D));
+    /* Verify that the list set both attributes before saving them again.
+     * Keep the nested restoration checks independent of deferred updates. */
+    GLfloat got[4];
+    glGetFloatv(CURRENT_TEX, got);
+    TEST(got[0] == 1 && got[1] == 1 && got[2] == 0 && got[3] == 1);
+    glGetFloatv(CURRENT_COLOR, got);
+    TEST(got[0] == 0 && got[1] == 0 && got[2] == 1 && got[3] == 1);
+    push(CURRENT);
+    color(1,0,1,1);
+    pop();
+    glGetFloatv(CURRENT_COLOR, got);
+    TEST(got[0] == 0 && got[1] == 0 && got[2] == 1 && got[3] == 1);
+    pop();
+    TEST(integer(STACK_DEPTH, 0) && glIsEnabled(GL_DEPTH_TEST));
+    TEST(!glIsEnabled(ALPHA_TEST) && !glIsEnabled(GL_BLEND));
+    TEST(integer(GL_ACTIVE_TEXTURE, GL_TEXTURE1) && !glIsEnabled(GL_TEXTURE_2D));
+    glGetFloatv(CURRENT_TEX, got);
+    TEST(got[0] == 0.25f && got[1] == 0.75f && got[2] == 0 && got[3] == 1);
+    glGetFloatv(CURRENT_COLOR, got);
+    TEST(got[0] == 0 && got[1] == 1 && got[2] == 0 && got[3] == 0.5f);
+    TEST(integer(ALPHA_FUNC, GL_GREATER));
+    glGetFloatv(ALPHA_REF, &value);
+    TEST(value == 0.75f);
+    glActiveTexture(GL_TEXTURE0);
+    alpha(GL_NOTEQUAL, 0);
+    CHECK_GL();
+    printf("stack ENABLE+CURRENT depth=%d replay=1 nested=1 units=2 raised=overflow/underflow\n", max_depth);
     for (unsigned i = 0; i < 2; i++) {
         GLfloat z = i ? 0.5f : -0.5f;
         open(id + i, COMPILE_LIST);
@@ -229,7 +295,7 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     glDisable(GL_TEXTURE_2D);
     TEST(programmable(alpha));
     glDisable(ALPHA_TEST);
-    destroy(id, 3);
+    destroy(id, 4);
     glDeleteTextures(1, &tex);
     glDeleteQueries(1, &query);
     glDeleteRenderbuffers(2, rb);

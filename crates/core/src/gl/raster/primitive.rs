@@ -57,6 +57,12 @@ impl Default for Shape {
     }
 }
 impl Shape {
+    pub(super) fn restore_enable(&mut self, saved: Self) {
+        self.program = saved.program;
+        self.fill_offset = saved.fill_offset;
+        self.line_offset = saved.line_offset;
+        self.point_offset = saved.point_offset;
+    }
     fn flag(&mut self, client: Client, token: u32) -> Result<&mut bool> {
         match token {
             OFFSET_FILL => Ok(&mut self.fill_offset),

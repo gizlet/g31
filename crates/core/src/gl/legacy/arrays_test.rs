@@ -962,3 +962,4 @@ fn named_vaos_own_edge_binding_and_reject_reinterpreted_offsets() {
     }
 }
 mod alpha;
+mod attrib;

@@ -471,6 +471,8 @@ multi!(
 pub(crate) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glAlphaFunc" => alpha::alpha_func as _,
+        b"glPushAttrib" => attrib::push as _,
+        b"glPopAttrib" => attrib::pop as _,
         b"glMultiTexCoord1f" | b"glMultiTexCoord1fARB" => m1f as _,
         b"glMultiTexCoord1fv" | b"glMultiTexCoord1fvARB" => m1fv as _,
         b"glMultiTexCoord2f" | b"glMultiTexCoord2fARB" => m2f as _,

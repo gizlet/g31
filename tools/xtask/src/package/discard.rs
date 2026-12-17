@@ -123,6 +123,16 @@ pub(super) fn alpha(log: &str, bits: &str, compat: bool) -> Result<()> {
         )?;
     }
     if compat {
+        let raw = lines
+            .next()
+            .and_then(|s| s.strip_prefix("stack ENABLE+CURRENT depth="))
+            .and_then(|s| s.strip_suffix(" replay=1 nested=1 units=2 raised=overflow/underflow"))
+            .context("incomplete legacy attribute stack results")?;
+        let depth: u32 = raw.parse().context("invalid attribute stack depth")?;
+        ensure!(
+            depth.to_string() == raw && (16..=1024).contains(&depth),
+            "invalid stack depth {raw}"
+        );
         ensure!(
             lines.next()
                 == Some(
@@ -149,6 +159,7 @@ fn alpha_checks_both_context_modes_and_depth_results() {
         };
         let modern = renderer("GL core") + &renderer("GLES") + "legacy alpha verified profiles=2\n";
         let legacy = renderer("GL compat")
+            + "stack ENABLE+CURRENT depth=16 replay=1 nested=1 units=2 raised=overflow/underflow\n"
             + "legacy alpha comparisons=8 samples=0/256 depth=kept stencil=kept texture=2 glsl=2\nlegacy alpha verified profiles=1\n";
         for (text, compat) in [(&modern, false), (&legacy, true)] {
             alpha(text, bits, compat).unwrap();
@@ -156,7 +167,22 @@ fn alpha_checks_both_context_modes_and_depth_results() {
             assert!(alpha(&text.repeat(2), bits, compat).is_err());
             assert!(alpha(&text.replace("llvmpipe", "other"), bits, compat).is_err());
         }
+        for wrong in ["0", "15", "016", "1025", "16 ", "+16"] {
+            assert!(
+                alpha(
+                    &legacy.replace("depth=16", &format!("depth={wrong}")),
+                    bits,
+                    true
+                )
+                .is_err()
+            );
+        }
         for key in [
+            "ENABLE+CURRENT",
+            "replay=1",
+            "nested=1",
+            "units=2",
+            "overflow/underflow",
             "comparisons=8",
             "samples=0/256",
             "depth=kept",

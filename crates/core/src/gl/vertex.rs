@@ -39,7 +39,7 @@ pub(super) use storage::{
     dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_word, finish, indirect,
     retire_images,
 };
-pub(super) use vao::IntegerAttribute;
+pub(super) use vao::{CurrentAttribute, CurrentValues};
 
 const INVALID_ENUM: u32 = 0x500;
 const TRIANGLES: u32 = 4;

@@ -64,6 +64,17 @@ enum Value {
     Signed([i32; 4]),
     Unsigned([u32; 4]),
 }
+/// Copy only current register values. Array enables and backing stores
+/// are client state and must never be referenced by the server stack.
+pub(in crate::gl) struct CurrentValues([Value; MAX]);
+impl CurrentValues {
+    pub(in crate::gl) fn save(c: &Binding) -> Self {
+        Self(c.inputs.vaos.values)
+    }
+    pub(in crate::gl) fn restore(self, c: &mut Binding) {
+        c.inputs.vaos.values = self.0;
+    }
+}
 impl Value {
     fn floats(self) -> [f32; 4] {
         match self {
@@ -981,30 +992,32 @@ impl Attribute {
 // Store the validated index and actual values, never the application's
 // source pointer or the context that originally built the display list.
 #[derive(Clone, Copy)]
-pub(in crate::gl) struct IntegerAttribute {
+pub(in crate::gl) struct CurrentAttribute {
     index: usize,
     value: Value,
 }
-impl IntegerAttribute {
-    pub(in crate::gl) fn apply(self, c: &mut Binding) {
+impl CurrentAttribute {
+    pub(in crate::gl) fn apply(self, c: &mut Binding) -> Result<()> {
+        // Vertex zero can alias glVertex in a compatibility primitive.
+        // Never swallow a potential vertex as a current-value change.
+        if self.index == 0 && c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
         c.inputs.vaos.values[self.index] = self.value;
+        Ok(())
     }
 }
 
-fn set_integer(c: &mut Binding, index: usize, value: Value) -> Result<()> {
-    let attr = IntegerAttribute { index, value };
+fn set_current(c: &mut Binding, index: usize, value: Value) -> Result<()> {
+    let attr = CurrentAttribute { index, value };
     if c.compatibility {
-        crate::gl::legacy::integer_attribute(c, attr)
+        crate::gl::legacy::current_attribute(c, attr)
     } else {
-        attr.apply(c);
-        Ok(())
+        attr.apply(c)
     }
 }
 fn change(index: u32, value: Value) {
-    command(|c| {
-        c.inputs.vaos.values[location(index)?] = value;
-        Ok(())
-    })
+    current(|c| set_current(c, location(index)?, value))
 }
 
 extern "C" fn attrib1(index: u32, x: f32) {
@@ -1020,20 +1033,23 @@ extern "C" fn attrib4(index: u32, x: f32, y: f32, z: f32, w: f32) {
     change(index, Value::Float([x, y, z, w]))
 }
 extern "C" fn attrib_i(index: u32, x: i32, y: i32, z: i32, w: i32) {
-    current(|c| set_integer(c, location(index)?, Value::Signed([x, y, z, w])))
+    current(|c| set_current(c, location(index)?, Value::Signed([x, y, z, w])))
 }
 extern "C" fn attrib_u(index: u32, x: u32, y: u32, z: u32, w: u32) {
-    current(|c| set_integer(c, location(index)?, Value::Unsigned([x, y, z, w])))
+    current(|c| set_current(c, location(index)?, Value::Unsigned([x, y, z, w])))
 }
 
 unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
-    if src.is_null() {
-        return super::super::dispatch::record_error(INVALID_VALUE);
-    }
-    let mut values = [0., 0., 0., 1.];
-    // SAFETY: the caller supplies one to four readable floats.
-    unsafe { std::ptr::copy_nonoverlapping(src, values.as_mut_ptr(), N) }
-    change(index, Value::Float(values))
+    current(|c| {
+        let index = location(index)?;
+        if src.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        let mut values = [0., 0., 0., 1.];
+        // SAFETY: the caller supplies one to four readable floats.
+        values[..N].copy_from_slice(&unsafe { src.cast::<[f32; N]>().read_unaligned() });
+        set_current(c, index, Value::Float(values))
+    })
 }
 
 fn value(c: &Binding, index: u32, key: u32) -> Result<(Value, usize)> {

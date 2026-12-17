@@ -16,6 +16,7 @@ use std::{
 pub(super) mod alpha;
 #[cfg(test)]
 mod arrays_test;
+mod attrib;
 mod entry;
 mod matrix;
 pub(super) mod replay;
@@ -51,7 +52,7 @@ enum Op {
     End,
     Vertex([f32; 4]),
     Color([f32; 4]),
-    IntegerAttribute(super::vertex::IntegerAttribute),
+    CurrentAttribute(super::vertex::CurrentAttribute),
     Texcoord(u32, [f32; 4]),
     ActiveTexture(u32),
     TextureParameter(u32, u32, texture::Value),
@@ -63,6 +64,9 @@ enum Op {
     EnableTexture(bool),
     EnableAlpha(bool),
     AlphaFunc(u32, f32),
+    PushAttrib(u32),
+    PopAttrib,
+    EnableRaster(u32, bool),
     Discard(bool),
     Query(u32, Option<u32>),
     BindTexture(u32, u32),
@@ -163,6 +167,7 @@ struct Builder {
 
 pub(super) struct State {
     pub alpha: alpha::State,
+    attributes: Vec<attrib::Saved>,
     matrices: matrix::Stacks,
     current: Vertex,
     enabled: u32,
@@ -180,6 +185,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             alpha: alpha::State::default(),
+            attributes: Vec::new(),
             matrices: matrix::Stacks::default(),
             current: Vertex {
                 position: [0., 0., 0., 1.],
@@ -255,6 +261,8 @@ impl State {
             0x0b33 => Ok(self.compiler.as_ref().map_or(0, |list| list.name as i32)),
             0x0de1 => Ok(i32::from(self.texture_2d_enabled())),
             alpha::TEST => Ok(self.alpha.enabled.into()),
+            0x0bb0 => Ok(self.attributes.len() as i32),
+            0x0d35 => Ok(attrib::MAX as i32),
             0x0bc1 => Ok(self.alpha.func as i32),
             alpha::REFERENCE => {
                 Ok((f64::from(self.alpha.reference) * f64::from(i32::MAX)).round() as i32)
@@ -499,12 +507,8 @@ impl Execution {
                 }
                 _ => Err(INVALID_ENUM),
             },
-            // As with the other current attributes, integer values may
-            // change between Begin and End and belong to the replay context.
-            Op::IntegerAttribute(value) => {
-                value.apply(c);
-                Ok(())
-            }
+            // Current generic attributes belong to the replay context.
+            Op::CurrentAttribute(value) => value.apply(c),
             Op::Vertex(p) => c.legacy.append(*p),
             Op::End => {
                 let result = end(c, self.draw);
@@ -570,6 +574,9 @@ impl Execution {
             }
             Op::Matrix(op) => c.legacy.matrices.apply(**op),
             Op::AlphaFunc(func, reference) => c.legacy.alpha.set(*func, *reference),
+            Op::PushAttrib(mask) => attrib::save(c, *mask),
+            Op::PopAttrib => attrib::restore(c),
+            Op::EnableRaster(cap, on) => super::raster::set_flag(c, *cap, Some(*on)).map(|_| ()),
             Op::EnableAlpha(enable) => {
                 c.legacy.alpha.enabled = *enable;
                 Ok(())
@@ -772,11 +779,14 @@ pub(super) fn query(c: &mut Binding, target: u32, id: Option<u32>) -> Result<()>
 pub(super) fn texture_2d(c: &mut Binding, enabled: bool) -> Result<()> {
     issue(c, Op::EnableTexture(enabled), super::legacy_draw::submit)
 }
-pub(super) fn integer_attribute(
+pub(super) fn enable_raster(c: &mut Binding, cap: u32, on: bool) -> Result<()> {
+    issue(c, Op::EnableRaster(cap, on), super::legacy_draw::submit)
+}
+pub(super) fn current_attribute(
     c: &mut Binding,
-    value: super::vertex::IntegerAttribute,
+    value: super::vertex::CurrentAttribute,
 ) -> Result<()> {
-    issue(c, Op::IntegerAttribute(value), super::legacy_draw::submit)
+    issue(c, Op::CurrentAttribute(value), super::legacy_draw::submit)
 }
 pub(super) fn bind_texture(c: &mut Binding, target: u32, name: u32) -> Result<()> {
     issue(c, Op::BindTexture(target, name), super::legacy_draw::submit)

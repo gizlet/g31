@@ -30,6 +30,12 @@ impl Default for Coverage {
     }
 }
 impl Coverage {
+    pub(in crate::gl) fn restore_enable(&mut self, saved: Self) {
+        self.enabled = saved.enabled;
+        self.alpha = saved.alpha;
+        self.alpha_to_one = saved.alpha_to_one;
+        self.coverage = saved.coverage;
+    }
     pub(in crate::gl) fn flag(&mut self, client: Client, cap: u32) -> Result<&mut bool> {
         match cap {
             0x809d if client == Client::Desktop => Ok(&mut self.enabled),

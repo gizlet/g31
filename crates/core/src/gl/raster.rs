@@ -168,6 +168,19 @@ fn stencil_op(x: u32) -> Result<StencilOp> {
     })
 }
 impl State {
+    pub(super) fn restore_enable(&mut self, saved: Self) {
+        self.shape.restore_enable(saved.shape);
+        self.samples.restore_enable(saved.samples);
+        self.dither = saved.dither;
+        self.cull = saved.cull;
+        self.scissor = saved.scissor;
+        self.logic_enabled = saved.logic_enabled;
+        self.depth = saved.depth;
+        self.stencil = saved.stencil;
+        for (slot, old) in self.colors.iter_mut().zip(saved.colors) {
+            slot.blend = old.blend;
+        }
+    }
     pub(super) fn with_clear(mut self, depth: Option<f32>, stencil: Option<i32>) -> Self {
         if let Some(d) = depth {
             self.clear_depth = d.clamp(0., 1.);
@@ -386,18 +399,6 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
     if matches!(cap, super::legacy::RASTERIZER_DISCARD | 0x8f9d | 0x8d69) {
         return c.inputs.feedback_flag(c.client, cap, update);
     }
-    if (0x3000..0x3008).contains(&cap) {
-        if c.client != Client::Desktop {
-            return Err(INVALID_ENUM);
-        }
-        let mask = 1u8 << (cap - 0x3000);
-        match update {
-            Some(true) => c.clip_mask |= mask,
-            Some(false) => c.clip_mask &= !mask,
-            None => {}
-        }
-        return Ok(c.clip_mask & mask != 0);
-    }
     if cap == DITHER {
         if let Some(v) = update {
             ColorUpdate::Enable(DITHER, v).issue(c, None)?;
@@ -415,6 +416,29 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
             ColorUpdate::Enable(BLEND, v).issue(c, None)?;
         }
         return Ok(c.raster.colors[0].blend);
+    }
+    if c.compatibility
+        && c.legacy.compiling()
+        && let Some(on) = update
+    {
+        set_flag(c, cap, None)?;
+        super::legacy::enable_raster(c, cap, on)?;
+        return Ok(on);
+    }
+    set_flag(c, cap, update)
+}
+pub(super) fn set_flag(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
+    if (0x3000..0x3008).contains(&cap) {
+        if c.client != Client::Desktop {
+            return Err(INVALID_ENUM);
+        }
+        let mask = 1u8 << (cap - 0x3000);
+        match update {
+            Some(true) => c.clip_mask |= mask,
+            Some(false) => c.clip_mask &= !mask,
+            None => {}
+        }
+        return Ok(c.clip_mask & mask != 0);
     }
     let flag = if matches!(cap, 0x809d..=0x80a0 | 0x8e51) {
         c.raster.samples.flag(c.client, cap)?

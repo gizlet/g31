@@ -131,7 +131,7 @@ fn desktop(index: u32, value: Value) {
         if c.client == Client::Es {
             return Err(INVALID_OPERATION);
         }
-        set_integer(c, location(index)?, value)
+        set_current(c, location(index)?, value)
     })
 }
 extern "C" fn i1(i: u32, x: i32) {
@@ -170,7 +170,7 @@ unsafe extern "C" fn vector<const TY: u32, const N: usize>(index: u32, src: *con
         } else {
             Value::Unsigned(value)
         };
-        set_integer(c, i, value)
+        set_current(c, i, value)
     })
 }
 
