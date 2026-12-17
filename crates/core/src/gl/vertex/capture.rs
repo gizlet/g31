@@ -593,6 +593,46 @@ fn triangle_runs_preserve_draw_boundaries_and_refuse_partial_conversions() {
 }
 
 #[test]
+fn textured_columns_are_opt_in_and_keep_the_same_pass_guards() {
+    let (_ctx, error) = open([0, 1, 3]);
+    begin(0xff008800);
+    // SAFETY: disabled attributes use the bound context's constants.
+    unsafe {
+        arrays(TRIANGLES, 0, 96);
+        arrays(TRIANGLES, 0, 96);
+    }
+    assert_eq!(error(), 0);
+    current(|c| {
+        let i = &mut c.inputs;
+        let eligible = |i: &Inputs| i.prepare_arrays(64, false, false, true);
+        assert!(eligible(i));
+        assert!(!i.prepare_arrays(64, true, false, false));
+        assert!(!i.prepare_arrays(64, false, false, false));
+        assert!(i.prepare_arrays(64, true, true, false));
+        assert!(!i.prepare_arrays(65, true, false, true));
+        i.pending[1].occlusion = Some(query::Occlusion::default());
+        assert!(!eligible(i));
+        i.pending[1].occlusion = None;
+        let texture = i.pending[1].state.texture.take();
+        assert!(!eligible(i));
+        i.pending[1].state.texture = texture;
+        i.push_barrier()?;
+        assert!(!eligible(i));
+        assert_eq!(i.operation_count(), 64);
+        Ok(())
+    });
+    begin(0);
+    // SAFETY: same disabled attributes. Small draws stay on the row path.
+    unsafe { arrays(TRIANGLES, 0, 63 * 3) };
+    assert_eq!(error(), 0);
+    current(|c| {
+        assert!(!c.inputs.prepare_arrays(63, false, false, true));
+        assert!(c.inputs.prepare_arrays(63, true, true, false));
+        Ok(())
+    });
+}
+
+#[test]
 fn four_bound_arrays_capture_a_full_indexed_instance_draw() {
     for indexed in [false, true] {
         full_instanced_draw(indexed);

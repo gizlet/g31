@@ -151,6 +151,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     }
     let packed = std::env::var_os("G31_GL_PACKED");
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
+    binding.packed_arrays = binding.packed_triangles && enabled("G31_GL_PACK_ARRAYS");
     binding.indexed_lists =
         diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
     if enabled("G31_GL_BATCH_POOL") {
@@ -1170,6 +1171,10 @@ mod tests {
             assert!(bind(ctx));
             assert!(current(|c| {
                 assert_eq!(c.forward_pixels, diagnostic && enabled("G31_GL_FPK"));
+                assert_eq!(
+                    c.packed_arrays,
+                    c.packed_triangles && diagnostic && enabled("G31_GL_PACK_ARRAYS")
+                );
                 assert_eq!(
                     c.clear_work,
                     c.forward_pixels

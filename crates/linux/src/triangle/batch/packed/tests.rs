@@ -379,3 +379,101 @@ fn packed_forward_replacements_pin_both_textures_and_protect_the_blended_tail() 
         active.draws[i][byte] ^= 8;
     }
 }
+
+#[test]
+fn frozen_textured_arrays_match_row_jobs_in_both_layouts_and_reject_bad_tails() {
+    let texture = image(6);
+    let banks = [[1f32; 20], [0.25; 20]];
+    for color in [false, true] {
+        let p = shader(color);
+        let mut rows = Vec::new();
+        for (n, bank) in banks.iter().enumerate() {
+            let mut group = group(&p, &texture, bank, 32);
+            for row in &mut group {
+                // Match the GL recorder's unused fixed-shader color.
+                item(row).draw.triangle.color = [0; 4];
+                item(row).state.scissor = Some([32 * n as i32, 0, 32, 64]);
+            }
+            rows.extend(group);
+        }
+        let point = [INPUT.points; 32];
+        let z = [[0., 0.5, 0.75]; 32];
+        let uv = std::array::from_fn::<_, 32, _>(|i| [[0., 0.], [1., 0.], [i as f32, 1.]]);
+        let colors = std::array::from_fn::<_, 32, _>(|i| [[i as f32 / 64., 0., 1., 1.]; 3]);
+        let (heads, lists) = capture(
+            INPUT.size,
+            INPUT.stride,
+            INPUT.clear,
+            &rows,
+            &[32, 32],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let encode = |heads: &[RasterDraw<'_>], lists: &Lists| {
+            let cmds: Vec<_> = heads.iter().map(|h| h.draw).collect();
+            let mut plan = Plan::new(&cmds).unwrap();
+            plan.packed = Some(lists);
+            for (i, h) in heads.iter().enumerate() {
+                plan.states[i] = h.state;
+                plan.bind_texture(i, h.texture.unwrap()).unwrap();
+            }
+            plan.link_blends().unwrap();
+            let image = plan.encode(VA, 0x209).unwrap();
+            let n = lists.validate(2).unwrap();
+            let maps = [
+                mapping(1, n as u64),
+                mapping(2, 4096),
+                mapping(3, 65536),
+                mapping(4, 2 << 20),
+                mapping(5, 16384),
+            ];
+            assert_eq!(
+                check(&plan, &image, maps).unwrap(),
+                [vec![1, 3, 4, 6], vec![1, 2, 3, 4, 5, 6]]
+            );
+            let mut out = vec![0; n];
+            lists
+                .upload_ranges()
+                .unwrap()
+                .copy(&mut out, image.draws.as_flattened(), &lists.data);
+            (out, image.fragment, plan.code)
+        };
+        let prepare = |xy: &[[[f32; 2]; 3]], uv: &[[[f32; 2]; 3]], colors: &[[[f32; 4]; 3]]| {
+            let arrays = [0, 1].map(|n| {
+                ListDraw::Arrays(TriangleArrays {
+                    program: &p,
+                    uniforms: &banks[n][..p.uniform_words()],
+                    texture: Some(&texture),
+                    state: RasterState {
+                        scissor: Some([32 * n as i32, 0, 32, 64]),
+                        blend: BlendMode::SrcAlpha,
+                        ..Default::default()
+                    },
+                    per_instance: 32,
+                    points: xy,
+                    z: color.then_some(&z),
+                    uv: Some(uv),
+                    colors: color.then_some(colors),
+                    extra: None,
+                })
+            });
+            PreparedLists::prepare_draws(INPUT.size, INPUT.stride, INPUT.clear, &arrays, false)
+                .map(|v| v.map(|a| encode(&a.draws, &a.lists)))
+        };
+        let arrays = prepare(&point, &uv, &colors).unwrap().unwrap();
+        assert!(encode(&heads, &lists) == arrays);
+        assert!(prepare(&point, &uv[..31], &colors).is_err());
+        let mut bad = point;
+        bad[31][2][1] = f32::NAN;
+        assert!(prepare(&bad, &uv, &colors).is_err());
+        let mut bad = uv;
+        bad[31][2][1] = f32::INFINITY;
+        assert!(prepare(&point, &bad, &colors).is_err());
+        if color {
+            let mut bad = colors;
+            bad[31][2][3] = f32::NEG_INFINITY;
+            assert!(prepare(&point, &uv, &bad).is_err());
+        }
+    }
+}

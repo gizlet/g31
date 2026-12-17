@@ -1374,6 +1374,24 @@ impl Inputs {
             || !self.clears.is_empty()
     }
 
+    fn prepare_arrays(&self, ops: usize, mesh: bool, trace: bool, arrays: bool) -> bool {
+        // The original packet already has one program, uniform bank,
+        // texture binding and raster state for all its primitives.
+        let textured = || {
+            arrays
+                && (g31_linux::MAX_PACKED_TRIANGLES..=g31_linux::MAX_PACKED_PASS_TRIANGLES)
+                    .contains(&ops)
+                && self
+                    .pending
+                    .iter()
+                    .all(|p| p.state.texture.is_some() && p.state.program.uv_attribute().is_some())
+        };
+        (mesh && (trace || self.pending.iter().any(Packet::mesh)) || textured())
+            && self
+                .triangle_runs(ops, &mut [0; g31_linux::MAX_PACKED_DRAWS], mesh)
+                .is_some()
+    }
+
     // Preserve API draw boundaries. Two commands that look identical
     // can still name different generations of uniforms or texture data.
     // Only one ordinary triangle pass can use the list encoder.
@@ -1879,8 +1897,7 @@ fn submit_bound(
     let commands = if deferred {
         None
     } else {
-        let mut counts = [0; g31_linux::MAX_PACKED_DRAWS];
-        let lists = if c.mesh_lists
+        let lists = if (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
             && dst.samples == 0
@@ -1888,11 +1905,13 @@ fn submit_bound(
             && !needs_bands
             && !c.force_tile_rows
             && (ds.is_none() || i.reset_zs)
-            && (c.trace_lists || i.pending.iter().any(Packet::mesh))
             && let Some(color) = i.clear
-            && i.triangle_runs(layout.operations, &mut counts, true)
-                .is_some()
-        {
+            && i.prepare_arrays(
+                layout.operations,
+                c.mesh_lists,
+                c.trace_lists,
+                c.packed_arrays,
+            ) {
             layout.lists(
                 dst.size,
                 dst.stride,

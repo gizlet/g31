@@ -78,6 +78,14 @@ keep the original path. A failed submission is never replayed.
 Set `G31_GL_PACKED=0` before creating the context to compare with individual
 triangle jobs. The CPU still assembles the original triangle data.
 
+With packing enabled, `G31_DIAGNOSTIC=1 G31_GL_PACK_ARRAYS=1` lets
+eligible textured passes of at least 64 triangles supply the frozen
+attribute arrays directly to the list encoder. This avoids building a
+temporary draw record per triangle. Both paths retain the same draw
+boundaries, validate each vertex, charge the same tile and heap budgets
+and check both physical submission graphs. A decline before submission
+uses the original row path.
+
 ## Four vertex attributes and long fragment shaders
 
 The [four-input path](../crates/compiler/tests/four_attributes.rs)
