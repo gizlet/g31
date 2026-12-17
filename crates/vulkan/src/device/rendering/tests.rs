@@ -251,7 +251,7 @@ fn views_must_be_bound_single_layer_identity_color_targets_on_their_device() {
 }
 
 #[test]
-fn classic_and_dynamic_copy_the_same_logical_clear_and_reject_partial_areas() {
+fn classic_and_dynamic_copy_the_same_logical_clear_and_partial_area() {
     for format in [RGBA, BGRA] {
         let app = App::new(format, true);
         let d = app.api.handle();
@@ -264,7 +264,10 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_reject_partial_areas() {
             let classic = app.begin().clear_values(&words);
             let scope = pass::scope(d, &classic, vk::SubpassContents::INLINE).unwrap();
             assert!(
-                pass::scope(d, &classic.render_area(small), vk::SubpassContents::INLINE).is_err()
+                pass::scope(d, &classic.render_area(small), vk::SubpassContents::INLINE)
+                    .unwrap()
+                    .area
+                    == [0, 0, 16, SIZE.height]
             );
             assert!(pass::scope(d, &app.begin(), vk::SubpassContents::INLINE).is_err());
             words[0] = vk::ClearValue::default();
@@ -283,7 +286,35 @@ fn classic_and_dynamic_copy_the_same_logical_clear_and_reject_partial_areas() {
                 .is_ok()
             );
             assert!(dynamic_scope(app.cmd, &info.depth_attachment(&colors[0])).is_err());
-            assert!(dynamic_scope(app.cmd, &info.render_area(small)).is_err());
+            assert_eq!(
+                dynamic_scope(app.cmd, &info.render_area(small))
+                    .unwrap()
+                    .area,
+                [0, 0, 16, SIZE.height]
+            );
+            for bad in [
+                small.offset(vk::Offset2D { x: -1, y: 0 }),
+                small.offset(vk::Offset2D { x: 2, y: 0 }),
+                small.extent(vk::Extent2D {
+                    width: 0,
+                    height: 1,
+                }),
+                small.extent(vk::Extent2D {
+                    width: u32::MAX,
+                    height: 1,
+                }),
+            ] {
+                assert!(dynamic_scope(app.cmd, &info.render_area(bad)).is_err());
+                let values = [COLOR];
+                assert!(
+                    pass::scope(
+                        d,
+                        &app.begin().render_area(bad).clear_values(&values),
+                        vk::SubpassContents::INLINE
+                    )
+                    .is_err()
+                );
+            }
             assert!(dynamic_scope(app.cmd, &info.layer_count(2)).is_err());
             colors[0].clear_value = words[0];
             assert_eq!(clear_word(colors[0].clear_value), Ok(0));

@@ -41,12 +41,16 @@ const COUNT: g31_abi::GraphicsCount = g31_abi::GraphicsCount {
     base: INDIRECT,
     submit_count: indirect::submit_count,
 };
-static CLEAR: g31_abi::GraphicsClear = g31_abi::GraphicsClear {
+const CLEAR: g31_abi::GraphicsClear = g31_abi::GraphicsClear {
     base: COUNT,
     clear_attachment,
 };
+static SCISSOR: g31_abi::GraphicsScissor = g31_abi::GraphicsScissor {
+    base: CLEAR,
+    submit_scissored,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&CLEAR).cast()
+    std::ptr::from_ref(&SCISSOR).cast()
 }
 
 unsafe extern "C" fn clear_attachment(
@@ -208,7 +212,7 @@ fn valid(draw: &GraphicsDraw, pipeline: bool, layers: u32) -> bool {
 
 unsafe extern "C" fn submit(device: Handle, pipeline: Handle, draw: *const GraphicsDraw) -> Handle {
     // SAFETY: forward the borrowed record and tokens unchanged.
-    unsafe { draw_pass(device, pipeline, draw, None, None) }
+    unsafe { draw_pass(device, pipeline, draw, None, None, None) }
 }
 
 unsafe extern "C" fn submit4(
@@ -229,6 +233,7 @@ unsafe extern "C" fn submit4(
             draw,
             Some(((sample_mask & 15) as u16, alpha_to_coverage != 0)),
             None,
+            None,
         )
     }
 }
@@ -239,6 +244,45 @@ unsafe extern "C" fn submit_draw(
     draw: *const GraphicsDraw,
     values: *const g31_abi::DrawValues,
     source: *const g31_abi::GraphicsSampling,
+) -> Handle {
+    // SAFETY: the immutable descriptors are borrowed through return.
+    unsafe { submit_values(device, pipeline, draw, values, source, None) }
+}
+
+unsafe extern "C" fn submit_scissored(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    clip: *const g31_abi::ScissoredDraw,
+    source: *const g31_abi::GraphicsSampling,
+) -> Handle {
+    if draw.is_null() || !draw.is_aligned() || clip.is_null() || !clip.is_aligned() {
+        return null_mut();
+    }
+    // SAFETY: the ICD retains both immutable descriptors through return.
+    let (info, clip) = unsafe { (&*draw, &*clip) };
+    if !g31_abi::rect_fits(clip.rect, [info.width, info.height]) {
+        return null_mut();
+    }
+    unsafe {
+        submit_values(
+            device,
+            pipeline,
+            draw,
+            &clip.values,
+            source,
+            Some(clip.rect),
+        )
+    }
+}
+
+unsafe fn submit_values(
+    device: Handle,
+    pipeline: Handle,
+    draw: *const GraphicsDraw,
+    values: *const g31_abi::DrawValues,
+    source: *const g31_abi::GraphicsSampling,
+    rect: Option<[u32; 4]>,
 ) -> Handle {
     if values.is_null() || !values.is_aligned() || pipeline.is_null() || !source.is_aligned() {
         return null_mut();
@@ -262,9 +306,9 @@ unsafe extern "C" fn submit_draw(
         {
             return null_mut();
         }
-        unsafe { sampling::draw_sampled(device, pipeline, draw, source, parameters) }
+        unsafe { sampling::draw_sampled(device, pipeline, draw, source, parameters, rect) }
     } else {
-        unsafe { draw_pass(device, pipeline, draw, coverage, parameters) }
+        unsafe { draw_pass(device, pipeline, draw, coverage, parameters, rect) }
     }
 }
 
@@ -274,6 +318,7 @@ unsafe fn draw_pass(
     draw: *const GraphicsDraw,
     coverage: Option<(u16, bool)>,
     parameters: Option<DrawParameters>,
+    rect: Option<[u32; 4]>,
 ) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
@@ -316,6 +361,19 @@ unsafe fn draw_pass(
     };
     // SAFETY: clear is NULL or points at four borrowed color bytes.
     let color = unsafe { draw.clear.cast::<[u8; 4]>().as_ref() }.copied();
+    if let (Some(rect), Some(vertices)) = (rect, vertices) {
+        return crate::fence::issue(|| {
+            device.render_scissored_at(
+                dst,
+                draw.target_offset as u32,
+                color,
+                vertices,
+                None,
+                coverage,
+                rect,
+            )
+        });
+    }
     crate::fence::issue(|| match coverage {
         Some((mask, alpha)) => device.render_vertices_msaa4_at(
             dst,

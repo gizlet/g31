@@ -22,8 +22,21 @@ pub(super) unsafe extern "system" fn draw_indexed(
     unsafe { record(cmd, count, instances, first, Some(base), first_instance) }
 }
 
+// Intersect in framebuffer coordinates. Both sums were checked at
+// recording. Empty intersections leave the load clear pending.
+fn intersection(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let mut r = [0; 4];
+    for i in 0..2 {
+        r[i] = a[i].max(b[i]);
+        r[i + 2] = (a[i] + a[i + 2]).min(b[i] + b[i + 2]).saturating_sub(r[i]);
+    }
+    r
+}
 impl State {
-    pub(super) fn draw_state(&self, scope: &rendering::Scope) -> Result<(Arc<Pipeline>, u32)> {
+    pub(super) fn draw_state(
+        &self,
+        scope: &rendering::Scope,
+    ) -> Result<(Arc<Pipeline>, u32, [u32; 4])> {
         let p = self.pipeline.upgrade().ok_or(INVALID)?;
         if p.dynamic != scope.dynamic
             || p.format != scope.target.format
@@ -31,13 +44,17 @@ impl State {
         {
             return Err(INVALID);
         }
-        if p.viewport.or(self.viewport) != Some(scope.target.size)
-            || p.scissor.or(self.scissor) != Some(scope.target.size)
-        {
+        // VUID-vkCmdDraw-None-08608. Binding a pipeline with static
+        // state clears the corresponding setter. A later setter makes
+        // the draw invalid until that pipeline is bound again.
+        let viewport = p.viewport.xor(self.viewport).ok_or(INVALID)?;
+        let scissor = p.scissor.xor(self.scissor).ok_or(INVALID)?;
+        if viewport != scope.target.size {
             return Err(UNSUPPORTED);
         }
         let stride = self.stride(&p)?;
-        Ok((p, stride))
+        let rect = intersection(scissor, scope.area);
+        Ok((p, stride, rect))
     }
 }
 
@@ -52,7 +69,7 @@ unsafe fn record(
     unsafe {
         command::record_graphics(cmd, |stream, state, scope| {
             let scope = scope.ok_or(INVALID)?;
-            let (p, active_stride) = state.draw_state(scope)?;
+            let (p, active_stride, rect) = state.draw_state(scope)?;
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.
             let index = base
@@ -98,9 +115,25 @@ unsafe fn record(
             };
             // The simple vertex shader has no side effects. If no sample is
             // writable the load clear still belongs to the scope's next draw.
-            if p.mask == 0 {
+            if p.mask == 0 || rect[2] == 0 || rect[3] == 0 {
                 return Ok(());
             }
+            let size = scope.target.size;
+            let region = if rect == [0, 0, size[0], size[1]] {
+                None
+            } else {
+                let device = cmd.get()?.device.get()?;
+                if !device
+                    .queue
+                    .backend
+                    .render
+                    .as_ref()
+                    .is_some_and(|r| r.api.graphics_scissor().is_some())
+                {
+                    return Err(UNSUPPORTED);
+                }
+                Some(Region::Scissor(rect))
+            };
             // Each preserved sample needs two internal restore triangles.
             let per_batch = 3 * (1024 - 2 * p.samples.as_raw());
             let batches = count.div_ceil(per_batch) + u32::from(tail.is_some());
@@ -161,7 +194,7 @@ unsafe fn record(
                         target_mip: 0,
                         target: Reference::Attachment(scope.capture()),
                         resolve_src: None,
-                        region: None,
+                        region,
                         clear: scope.clear.take(),
                         vertices: Some(vertices),
                     })
@@ -191,4 +224,24 @@ unsafe fn record(
             Ok(())
         })
     }
+}
+
+#[test]
+fn nonnegative_scissors_clip_without_wrapping_and_may_have_empty_intersections() {
+    let checked = |x, y, width, height| {
+        scissor(&vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width, height },
+        })
+    };
+    assert!(checked(-1, 2, 3, 4).is_err());
+    assert!(checked(0, -1, 3, 4).is_err());
+    assert!(checked(i32::MAX, 0, 1, 1).is_err());
+    assert!(checked(0, 0, 1, u32::MAX).is_err());
+    let a = [2, 4, 7, 5];
+    assert_eq!(intersection(a, checked(0, 0, 16, 16).unwrap()), a);
+    assert_eq!(intersection(a, checked(6, 2, 40, 4).unwrap()), [6, 4, 3, 2]);
+    assert_eq!(intersection(a, checked(9, 4, 1, 1).unwrap())[2], 0);
+    assert_eq!(intersection(a, checked(2, 5, 7, 0).unwrap())[3], 0);
+    assert_eq!(intersection(a, checked(i32::MAX, 0, 0, 1).unwrap())[2], 0);
 }

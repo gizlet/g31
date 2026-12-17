@@ -29,25 +29,144 @@ unsafe fn paint(
     let _ = std::hint::black_box((args, rects));
 }
 
-fn verify_pixels(pixels: Pixels, bgra: bool, multi: bool, alternate: bool) {
+// Seed the source and resolve destination independently. A whole-image
+// resolve would copy the red perimeter over the blue one.
+struct Seed {
+    pass: vk::RenderPass,
+    framebuffer: vk::Framebuffer,
+    color: vk::ClearValue,
+}
+impl Seed {
+    unsafe fn new(d: &ash::Device, image: &Image, format: vk::Format, multi: bool) -> Self {
+        // SAFETY: one live image view with the matching format and sample count.
+        unsafe {
+            let samples = if multi {
+                Samples::TYPE_4
+            } else {
+                Samples::TYPE_1
+            };
+            let pass = pass(d, format, samples, false);
+            let framebuffer = d
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(pass)
+                        .attachments(&[image.view])
+                        .width(EXTENT.width)
+                        .height(EXTENT.height)
+                        .layers(1),
+                    None,
+                )
+                .unwrap();
+            let color = vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: if multi {
+                        [1., 0., 0., 1.]
+                    } else {
+                        [0., 0., 1., 1.]
+                    },
+                },
+            };
+            Self {
+                pass,
+                framebuffer,
+                color,
+            }
+        }
+    }
+    unsafe fn record(&self, d: &ash::Device, c: vk::CommandBuffer) {
+        unsafe {
+            d.cmd_begin_render_pass(
+                c,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(self.pass)
+                    .framebuffer(self.framebuffer)
+                    .render_area(AREA)
+                    .clear_values(&[self.color]),
+                vk::SubpassContents::INLINE,
+            );
+            d.cmd_end_render_pass(c);
+        }
+    }
+    unsafe fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_framebuffer(self.framebuffer, None);
+            d.destroy_render_pass(self.pass, None);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::device::tests) enum ClipCase {
+    Full,
+    Both,
+    Horizontal,
+    Vertical,
+}
+impl ClipCase {
+    fn rect(self, dynamic: bool, step: usize) -> vk::Rect2D {
+        let b = dynamic && step == 1;
+        match self {
+            Self::Full => AREA,
+            Self::Both if b => rect(7, 3, 5, 3).rect,
+            Self::Both => rect(6, 2, 4, 3).rect,
+            Self::Horizontal if b => rect(7, 1, 5, 6).rect,
+            Self::Horizontal => rect(6, 1, 4, 6).rect,
+            Self::Vertical if b => rect(2, 3, 12, 3).rect,
+            Self::Vertical => rect(2, 2, 12, 3).rect,
+        }
+    }
+}
+use ClipCase::*;
+fn verify_pixels(
+    pixels: Pixels,
+    bgra: bool,
+    multi: bool,
+    alternate: bool,
+    case: ClipCase,
+    dynamic: bool,
+) {
+    let partial = case != Full;
     for (i, pixel) in pixels.into_iter().enumerate() {
         let (x, y) = (i % 16, i / 16);
+        let cols = if case == Vertical { 2..14 } else { 3..13 };
+        if partial && !(cols.contains(&x) && (1..7).contains(&y)) {
+            assert_eq!(
+                pixel,
+                if bgra {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                },
+                "outside renderArea ({x},{y})"
+            );
+            continue;
+        }
         let mut base = if (4..10).contains(&x) && (1..6).contains(&y) {
             [255, 0, if alternate { 255 } else { 0 }, 255]
         } else {
             CLEAR
         };
-        let over = ((5..7).contains(&x) && (2..5).contains(&y)) || (x, y) == (15, 7);
+        let over = ((5..7).contains(&x) && (2..5).contains(&y))
+            || (x, y) == if partial { (12, 6) } else { (15, 7) };
         if over {
             base = [0, if alternate { 255 } else { 0 }, 255, 255];
         }
         if bgra {
             base.swap(0, 2);
         }
-        let n = if over {
+        let b = dynamic && alternate;
+        let horizontal = if b { 7..12 } else { 6..10 };
+        let vertical = if b { 3..6 } else { 2..5 };
+        let visible = match case {
+            Full => true,
+            Horizontal => horizontal.contains(&x),
+            Vertical => vertical.contains(&y),
+            Both => horizontal.contains(&x) && vertical.contains(&y),
+        };
+        let n = if over || !visible {
             0
         } else if multi {
-            coverage(x, y, 5)
+            coverage(x, y, if case == Vertical { 3 } else { 5 })
         } else {
             4 * u32::from(expected(x, y, bgra) != CLEAR)
         };
@@ -57,7 +176,7 @@ fn verify_pixels(pixels: Pixels, bgra: bool, multi: bool, alternate: bool) {
             let tolerance = u8::from(multi && n > 0 && n < 4);
             assert!(
                 pixel[lane].abs_diff(value as u8) <= tolerance,
-                "clear ({x},{y}) channel={lane} expected={value} got={pixel:?} bgra={bgra} multi={multi} alternate={alternate}"
+                "clear ({x},{y}) channel={lane} expected={value} got={pixel:?} bgra={bgra} multi={multi} alternate={alternate} case={case:?} dynamic={dynamic}"
             );
         }
     }
@@ -70,10 +189,12 @@ pub(in crate::device::tests) fn exercise_attachments(
     multi: bool,
     readback: bool,
     coherent: u32,
+    case: ClipCase,
 ) {
     // SAFETY: all handles outlive both immutable primaries and their
     // repeated submissions. Host reads follow a barrier and successful wait.
     unsafe {
+        let partial = case != Full;
         let mode = Mode::Attachment;
         let dst = Image::new(d, format, mode, false, coherent, readback);
         let extra = multi.then(|| Image::new(d, format, mode, true, coherent, false));
@@ -84,10 +205,22 @@ pub(in crate::device::tests) fn exercise_attachments(
         } else {
             Samples::TYPE_1
         };
+        let area = if case == Vertical {
+            rect(2, 1, 12, 6).rect
+        } else if partial {
+            rect(3, 1, 10, 6).rect
+        } else {
+            AREA
+        };
+        let seeds = [
+            partial.then(|| Seed::new(d, &dst, format, false)),
+            (partial && multi).then(|| Seed::new(d, src, format, true)),
+        ];
+        let initial = if partial { L::GENERAL } else { L::UNDEFINED };
         let (pass, fb) = if dynamic {
             (vk::RenderPass::null(), vk::Framebuffer::null())
         } else {
-            let rp = pass(d, format, samples, multi);
+            let rp = pass_from(d, format, samples, multi, initial);
             let fb = d
                 .create_framebuffer(
                     &vk::FramebufferCreateInfo::default()
@@ -101,8 +234,29 @@ pub(in crate::device::tests) fn exercise_attachments(
                 .unwrap();
             (rp, fb)
         };
-        let (layout, pipeline) =
-            load_pipeline(d, pass, format, multi.then_some((5, false)), |_| {});
+        let coverage = multi.then_some((if case == Vertical { 3 } else { 5 }, false));
+        let (layout, pipeline) = if partial && !dynamic {
+            build_pipeline(
+                d,
+                pass,
+                format,
+                coverage,
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../compiler/tests/shaders/vulkan.frag.spv"
+                )),
+                |p| {
+                    let rects = [case.rect(false, 0)];
+                    let view = (*p.p_viewport_state).scissors(&rects);
+                    let mut info = *p;
+                    info.p_viewport_state = &view;
+                    d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                        .unwrap()[0]
+                },
+            )
+        } else {
+            load_pipeline(d, pass, format, coverage, |_| {})
+        };
         let (vertices, memory) = vertex_buffer(d, coherent);
         let pool = d
             .create_command_pool(&vk::CommandPoolCreateInfo::default(), None)
@@ -118,21 +272,43 @@ pub(in crate::device::tests) fn exercise_attachments(
         for (step, &cmd) in commands.iter().enumerate() {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
                 .unwrap();
-            if dynamic {
+            for seed in seeds.iter().flatten() {
+                seed.record(d, cmd);
+            }
+            if partial {
+                let accesses = Access::COLOR_ATTACHMENT_WRITE | Access::COLOR_ATTACHMENT_READ;
                 let barriers = [src, &dst].map(|image| {
                     image.barrier(
-                        L::UNDEFINED,
-                        active,
-                        Stage::TOP_OF_PIPE,
+                        L::GENERAL,
+                        if dynamic { active } else { L::GENERAL },
                         Stage::COLOR_ATTACHMENT_OUTPUT,
-                        Access::empty(),
+                        Stage::COLOR_ATTACHMENT_OUTPUT,
                         Access::COLOR_ATTACHMENT_WRITE,
+                        accesses,
                     )
                 });
                 d.cmd_pipeline_barrier2(
                     cmd,
                     &vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]),
                 );
+            }
+            if dynamic {
+                if !partial {
+                    let barriers = [src, &dst].map(|image| {
+                        image.barrier(
+                            L::UNDEFINED,
+                            active,
+                            Stage::TOP_OF_PIPE,
+                            Stage::COLOR_ATTACHMENT_OUTPUT,
+                            Access::empty(),
+                            Access::COLOR_ATTACHMENT_WRITE,
+                        )
+                    });
+                    d.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().image_memory_barriers(&barriers[..count]),
+                    );
+                }
                 let mut a = vk::RenderingAttachmentInfo::default()
                     .image_view(src.view)
                     .image_layout(active)
@@ -148,7 +324,7 @@ pub(in crate::device::tests) fn exercise_attachments(
                 d.cmd_begin_rendering(
                     cmd,
                     &vk::RenderingInfo::default()
-                        .render_area(AREA)
+                        .render_area(area)
                         .layer_count(1)
                         .color_attachments(&[a]),
                 );
@@ -157,14 +333,17 @@ pub(in crate::device::tests) fn exercise_attachments(
                     0,
                     &[vk::Viewport::default().width(16.).height(8.).max_depth(1.)],
                 );
-                d.cmd_set_scissor(cmd, 0, &[AREA]);
+                let mut scissor = if partial { case.rect(true, step) } else { AREA };
+                d.cmd_set_scissor(cmd, 0, std::slice::from_ref(&scissor));
+                scissor = AREA;
+                let _ = std::hint::black_box(scissor);
             } else {
                 d.cmd_begin_render_pass(
                     cmd,
                     &vk::RenderPassBeginInfo::default()
                         .render_pass(pass)
                         .framebuffer(fb)
-                        .render_area(AREA)
+                        .render_area(area)
                         .clear_values(&[COLOR]),
                     vk::SubpassContents::INLINE,
                 );
@@ -179,7 +358,14 @@ pub(in crate::device::tests) fn exercise_attachments(
                 d,
                 cmd,
                 [0., step as f32, 1., 1.],
-                &mut [rect(5, 2, 2, 3), rect(15, 7, 1, 1)],
+                &mut [
+                    rect(5, 2, 2, 3),
+                    if partial {
+                        rect(12, 6, 1, 1)
+                    } else {
+                        rect(15, 7, 1, 1)
+                    },
+                ],
             );
             if dynamic {
                 d.cmd_end_rendering(cmd);
@@ -217,6 +403,8 @@ pub(in crate::device::tests) fn exercise_attachments(
                     format == vk::Format::B8G8R8A8_UNORM,
                     multi,
                     step == 1,
+                    case,
+                    dynamic,
                 );
             }
             d.destroy_fence(f, None);
@@ -229,6 +417,9 @@ pub(in crate::device::tests) fn exercise_attachments(
         if !dynamic {
             d.destroy_framebuffer(fb, None);
             d.destroy_render_pass(pass, None);
+        }
+        for seed in seeds.into_iter().flatten() {
+            seed.destroy(d);
         }
         if let Some(src) = extra {
             src.destroy(d);

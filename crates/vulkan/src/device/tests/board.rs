@@ -220,12 +220,42 @@ compute_test!(packaged_compute_direct_dynamic, true, Direct);
 compute_test!(packaged_compute_indirect, false, Indirect);
 compute_test!(packaged_compute_indirect_dynamic, true, Indirect);
 #[test]
+#[ignore = "checks partial loads, scissored draws, clears and resolves through the staged ICD"]
+fn packaged_partial_area() {
+    graphics(|d, dynamic, mask| {
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
+            for multi in [false, true] {
+                use draw::msaa::ClipCase::*;
+                draw::msaa::exercise_attachments(d, dynamic, format, multi, true, mask, Both);
+                if multi {
+                    for axis in [Horizontal, Vertical] {
+                        draw::msaa::exercise_attachments(
+                            d, dynamic, format, multi, true, mask, axis,
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "G31 Vulkan partial renderArea dynamic={dynamic} verified RGBA8/BGRA8 1x/4x replay and guards"
+        );
+    })
+}
+#[test]
 #[ignore = "submits in-pass rectangle clears and checks all pixels and guards through the staged ICD"]
 fn packaged_clear_attachments() {
     graphics(|d, dynamic, mask| {
         for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
             for multi in [false, true] {
-                draw::msaa::exercise_attachments(d, dynamic, format, multi, true, mask);
+                draw::msaa::exercise_attachments(
+                    d,
+                    dynamic,
+                    format,
+                    multi,
+                    true,
+                    mask,
+                    draw::msaa::ClipCase::Full,
+                );
             }
         }
         eprintln!(

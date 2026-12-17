@@ -50,6 +50,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GL_FRAME_HANDOFF (UINT64_C(1) << 44)
 #define G31_COMPUTE_SCATTER (UINT64_C(1) << 45)
 #define G31_GRAPHICS_CLEAR (UINT64_C(1) << 46)
+#define G31_GRAPHICS_SCISSOR (UINT64_C(1) << 47)
 #define G31_FRAME_DECLINED 1
 enum { G31_OCCLUSION_PENDING = 1, G31_OCCLUSION_RETRY = 2 };
 #define G31_INDIRECT_VERTICES 3072u
@@ -534,6 +535,20 @@ struct g31_graphics_clear {
     struct g31_graphics_count base;
     void *(*clear_attachment)(void *device, const struct g31_graphics_target *target,
                               const struct g31_attachment_clear *clear);
+};
+/* Optional G31_GRAPHICS_SCISSOR tail. Borrow descriptors until return.
+ * Rect is a nonempty [x,y,width,height] in framebuffer coordinates.
+ * A load clear still covers the entire target, independently of rect. */
+struct g31_scissored_draw {
+    struct g31_draw_values values;
+    uint32_t rect[4];
+};
+struct g31_graphics_scissor {
+    struct g31_graphics_clear base;
+    void *(*submit_scissored)(void *device, void *pipeline,
+                              const struct g31_graphics_draw *draw,
+                              const struct g31_scissored_draw *clip,
+                              const struct g31_graphics_sampling *source);
 };
 struct g31_api_v1 {
     struct g31_header header;

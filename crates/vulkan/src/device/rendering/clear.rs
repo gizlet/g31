@@ -1,4 +1,4 @@
-//! One UNORM color attachment, full render area, layer zero. Rectangles
+//! One UNORM color attachment, bounded render area, layer zero. Rectangles
 //! stay in framebuffer coordinates and ignore pipeline scissor/write masks.
 use super::*;
 use g31_abi::AttachmentClear;
@@ -6,7 +6,7 @@ use g31_abi::AttachmentClear;
 fn operation(
     a: &vk::ClearAttachment,
     r: &vk::ClearRect,
-    size: [u32; 2],
+    area: [u32; 4],
     samples: u32,
 ) -> Result<AttachmentClear> {
     if a.aspect_mask != vk::ImageAspectFlags::COLOR
@@ -27,7 +27,10 @@ fn operation(
             extent.height,
         ],
     };
-    op.fits(size).then_some(op).ok_or(INVALID)
+    if !(0..2).all(|i| op.rect[i] >= area[i]) || !op.fits([area[0] + area[2], area[1] + area[3]]) {
+        return Err(INVALID);
+    }
+    Ok(op)
 }
 
 pub(super) unsafe extern "system" fn record(
@@ -57,15 +60,15 @@ pub(super) unsafe extern "system" fn record(
             }
             let attachment = &items(attachments, count)?[0];
             let regions = items(rects, n)?;
-            let size = scope.target.size;
+            let area = scope.area;
             let samples = scope.target.samples.as_raw();
             // Validate the complete list before consuming the load clear.
             for rect in regions {
-                operation(attachment, rect, size, samples)?;
+                operation(attachment, rect, area, samples)?;
             }
             scope.flush_load(stream)?;
             for rect in regions {
-                let clear = operation(attachment, rect, size, samples)?;
+                let clear = operation(attachment, rect, area, samples)?;
                 stream
                     .graphics(graphics::Recorded::attachment_clear(scope, clear))
                     .map_err(error)?;

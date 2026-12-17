@@ -71,6 +71,7 @@ pub const GL_OCCLUSION: u64 = 1 << 43;
 pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
 pub const COMPUTE_SCATTER: u64 = 1 << 45;
 pub const GRAPHICS_CLEAR: u64 = 1 << 46;
+pub const GRAPHICS_SCISSOR: u64 = 1 << 47;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
@@ -81,6 +82,7 @@ pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
 pub const SCATTER_FEATURES: u64 = ATOMIC_FEATURES | COMPUTE_SCATTER;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 pub const GRAPHICS_CLEAR_FEATURES: u64 = GRAPHICS_COUNT_FEATURES | GRAPHICS_CLEAR;
+pub const GRAPHICS_SCISSOR_FEATURES: u64 = GRAPHICS_CLEAR_FEATURES | GRAPHICS_SCISSOR;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
 pub const INDIRECT_INSTANCES: u32 = 4;
@@ -356,15 +358,18 @@ pub struct AttachmentClear {
     pub samples: u32,
 }
 
+pub fn rect_fits(rect: [u32; 4], size: [u32; 2]) -> bool {
+    (0..2).all(|i| {
+        rect[i + 2] != 0
+            && rect[i]
+                .checked_add(rect[i + 2])
+                .is_some_and(|v| v <= size[i])
+    })
+}
+
 impl AttachmentClear {
     pub fn fits(self, size: [u32; 2]) -> bool {
-        matches!(self.samples, 1 | 4)
-            && (0..2).all(|i| {
-                self.rect[i + 2] != 0
-                    && self.rect[i]
-                        .checked_add(self.rect[i + 2])
-                        .is_some_and(|v| v <= size[i])
-            })
+        matches!(self.samples, 1 | 4) && rect_fits(self.rect, size)
     }
 }
 
@@ -375,7 +380,43 @@ pub struct GraphicsClear {
         unsafe extern "C" fn(Handle, *const GraphicsTarget, *const AttachmentClear) -> Handle,
 }
 
+/// Dynamic or static scissor in framebuffer coordinates, [x,y,width,height].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScissoredDraw {
+    pub values: DrawValues,
+    pub rect: [u32; 4],
+}
+
+#[repr(C)]
+pub struct GraphicsScissor {
+    pub base: GraphicsClear,
+    pub submit_scissored: unsafe extern "C" fn(
+        Handle,
+        Handle,
+        *const GraphicsDraw,
+        *const ScissoredDraw,
+        *const GraphicsSampling,
+    ) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_scissor(&self) -> Option<&GraphicsScissor> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_SCISSOR_FEATURES)
+        {
+            return None;
+        }
+        let t = (self.graphics)().cast::<GraphicsScissor>();
+        if !t.is_aligned() {
+            return None;
+        }
+        unsafe { t.as_ref() }
+    }
+
     /// # Safety
     /// Every advertised prefix and suffix must remain valid through the borrow.
     pub unsafe fn graphics_clear(&self) -> Option<&GraphicsClear> {
@@ -1429,6 +1470,12 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GraphicsCount, base), 0);
         assert_eq!(std::mem::offset_of!(GraphicsCount, submit_count), 112);
         assert_eq!(GRAPHICS_CLEAR, 1 << 46);
+        assert_eq!(GRAPHICS_SCISSOR, 1 << 47);
+        assert_eq!(size_of::<ScissoredDraw>(), 40);
+        assert_eq!(std::mem::offset_of!(ScissoredDraw, rect), 24);
+        assert_eq!(size_of::<GraphicsScissor>(), 136);
+        assert_eq!(std::mem::offset_of!(GraphicsScissor, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsScissor, submit_scissored), 128);
         assert_eq!(size_of::<AttachmentClear>(), 24);
         assert_eq!(std::mem::offset_of!(AttachmentClear, color), 16);
         assert_eq!(std::mem::offset_of!(AttachmentClear, samples), 20);

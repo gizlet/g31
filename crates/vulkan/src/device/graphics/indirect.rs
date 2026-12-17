@@ -237,8 +237,9 @@ unsafe fn schedule<const INDEXED: bool>(
                 return Err(UNSUPPORTED);
             }
             let scope = scope.ok_or(INVALID)?;
-            let (p, vertex_stride) = state.draw_state(scope)?;
-            if p.sampled.is_some() {
+            let (p, vertex_stride, rect) = state.draw_state(scope)?;
+            let [w, h] = scope.target.size;
+            if p.sampled.is_some() || rect != [0, 0, w, h] {
                 return Err(UNSUPPORTED);
             }
             let vertex = state.input.as_ref().ok_or(INVALID)?;

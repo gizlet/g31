@@ -711,8 +711,17 @@ fn clear_workload(log: &str, software: bool) -> Result<()> {
     } else {
         ("loader ", "A/B/A callbacks")
     };
+    const PARTIAL: &str = "partial renderArea dynamic=";
+    let partial: Vec<_> = log.lines().filter(|l| l.contains(PARTIAL)).collect();
+    ensure!(partial.len() == 4, "incomplete or duplicate scissor trace");
     for dynamic in [false, true] {
         for format in ["RGBA8", "BGRA8"] {
+            let clipped =
+                format!("{prefix}{PARTIAL}{dynamic}, format={format}, 1x and 4x {proof} verified");
+            ensure!(
+                partial.contains(&clipped.as_str()),
+                "missing scissor result for {format}, dynamic={dynamic}"
+            );
             let expected =
                 format!("{prefix}{LABEL}{dynamic}, format={format}, 1x and 4x {proof} verified");
             ensure!(
@@ -1174,11 +1183,13 @@ mod tests {
             for dynamic in [false, true] {
                 for fmt in ["RGBA8", "BGRA8"] {
                     log.push_str(&format!("{prefix}vkCmdClearAttachments dynamic={dynamic}, format={fmt}, 1x and 4x {evidence} verified\n"));
+                    log.push_str(&format!("{prefix}partial renderArea dynamic={dynamic}, format={fmt}, 1x and 4x {evidence} verified\n"));
                 }
             }
             clear_workload(&log, software).unwrap();
             assert!(clear_workload(&log, !software).is_err());
             for bad in [
+                log.replacen("partial renderArea", "missing", 1),
                 log.replacen("BGRA8", "RGBA8", 1),
                 log.replacen("1x and 4x", "4x", 1),
                 log.replacen('\n', " ", 1),

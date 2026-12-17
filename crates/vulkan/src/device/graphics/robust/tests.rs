@@ -216,13 +216,16 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> 
             graphics_table
         },
         header: if indirect.is_some() {
-            g31_abi::Header::new(original().header.features & !g31_abi::GRAPHICS_CLEAR)
+            g31_abi::Header::new(
+                original().header.features & !(g31_abi::GRAPHICS_CLEAR | g31_abi::GRAPHICS_SCISSOR),
+            )
         } else if indexed {
             g31_abi::Header::new(
                 original().header.features
                     & !(g31_abi::GRAPHICS_INDIRECT
                         | g31_abi::GRAPHICS_COUNT
-                        | g31_abi::GRAPHICS_CLEAR),
+                        | g31_abi::GRAPHICS_CLEAR
+                        | g31_abi::GRAPHICS_SCISSOR),
             )
         } else {
             g31_abi::Header::new(
@@ -231,7 +234,8 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> 
                         | g31_abi::GRAPHICS_INDEXED
                         | g31_abi::GRAPHICS_INDIRECT
                         | g31_abi::GRAPHICS_COUNT
-                        | g31_abi::GRAPHICS_CLEAR),
+                        | g31_abi::GRAPHICS_CLEAR
+                        | g31_abi::GRAPHICS_SCISSOR),
             )
         },
         fence_status: poll,
@@ -291,6 +295,17 @@ fn pipeline_states(
     samples: Samples,
     extra: &[vk::DynamicState],
 ) -> Result<vk::Pipeline> {
+    let mut states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    states.extend_from_slice(extra);
+    pipeline_with_dynamic(d, layout, stride, samples, &states)
+}
+fn pipeline_with_dynamic(
+    d: &ash::Device,
+    layout: vk::PipelineLayout,
+    stride: u32,
+    samples: Samples,
+    states: &[vk::DynamicState],
+) -> Result<vk::Pipeline> {
     // SAFETY: all stage, dynamic and attachment records remain alive until return.
     unsafe {
         let modules = [
@@ -317,12 +332,18 @@ fn pipeline_states(
             .vertex_attribute_descriptions(&attrs);
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let mut states = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        states.extend_from_slice(extra);
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        let view = vk::PipelineViewportStateCreateInfo::default()
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(states);
+        let viewport = [vk::Viewport::default().width(16.).height(8.).max_depth(1.)];
+        let scissors = [AREA];
+        let mut view = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
+        if !states.contains(&vk::DynamicState::VIEWPORT) {
+            view = view.viewports(&viewport);
+        }
+        if !states.contains(&vk::DynamicState::SCISSOR) {
+            view = view.scissors(&scissors);
+        }
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.);
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(samples)
@@ -841,4 +862,90 @@ fn shared_allocation_disjoint_prefix_and_boundary_keep_only_the_original_clear()
         assert_eq!(conflict.record(6, 1, 1), Err(INVALID));
         assert!(conflict.log.lock().unwrap().calls.is_empty());
     }
+}
+
+#[test]
+fn static_viewport_and_scissor_require_rebinding_after_their_setter() {
+    let c = Client::new(false, 128, 12, Samples::TYPE_1, None);
+    let pipe = pipeline_with_dynamic(&c.d, c.layout, 12, Samples::TYPE_1, &[]).unwrap();
+    for scissor in [true, false] {
+        for rebind in [false, true] {
+            // SAFETY: the previous recording was rejected or retired before reset.
+            unsafe {
+                c.d.reset_command_pool(c.pool, vk::CommandPoolResetFlags::empty())
+                    .unwrap();
+            }
+            let result = c.commands(|cmd| unsafe {
+                c.d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                // Even a setter using the identical rectangle invalidates
+                // the corresponding static state until the next bind.
+                if scissor {
+                    c.d.cmd_set_scissor(cmd, 0, &[AREA]);
+                } else {
+                    let viewport = vk::Viewport::default().width(16.).height(8.).max_depth(1.);
+                    c.d.cmd_set_viewport(cmd, 0, &[viewport]);
+                }
+                if rebind {
+                    c.d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                }
+                c.d.cmd_draw(cmd, 3, 1, 0, 0);
+            });
+            if rebind {
+                result.unwrap();
+                c.run().unwrap();
+            } else {
+                assert_eq!(result, Err(INVALID));
+            }
+        }
+    }
+    // SAFETY: the final draw has completed.
+    unsafe { c.d.destroy_pipeline(pipe, None) };
+}
+
+#[test]
+fn an_old_table_requires_full_scissors_but_empty_draws_retain_the_load_clear() {
+    let c = Client::new(true, 40, 12, Samples::TYPE_1, None);
+    let record = |x, width| {
+        // SAFETY: each earlier run is idle or was rejected before submission.
+        unsafe {
+            c.d.reset_command_pool(c.pool, vk::CommandPoolResetFlags::empty())?;
+        }
+        c.commands(|cmd| unsafe {
+            // SAFETY: the real command path reads the scissor during recording.
+            let clip = vk::Rect2D::default()
+                .offset(vk::Offset2D { x, y: 0 })
+                .extent(vk::Extent2D { width, height: 8 });
+            c.d.cmd_set_scissor(cmd, 0, &[clip]);
+            c.d.cmd_draw(cmd, 3, 1, 0, 0);
+        })
+    };
+    assert_eq!(record(-1, 4), Err(INVALID));
+    assert_eq!(record(3, 4), Err(UNSUPPORTED));
+    assert!(c.log.lock().unwrap().calls.is_empty());
+    for x in [0, 16] {
+        record(x, if x == 0 { 0 } else { 4 }).unwrap();
+        c.run().unwrap();
+        assert_eq!(
+            std::mem::take(&mut c.log.lock().unwrap().calls),
+            [Call::Draw {
+                source: 0,
+                start: 0,
+                stride: 0,
+                count: 0,
+                clear: Some(CLEAR),
+                mask: 1,
+                alpha: 0
+            }]
+        );
+    }
+    record(0, 24).unwrap();
+    c.run().unwrap();
+    assert!(matches!(
+        &*c.log.lock().unwrap().calls,
+        [Call::Draw {
+            count: 3,
+            clear: Some(CLEAR),
+            ..
+        }]
+    ));
 }

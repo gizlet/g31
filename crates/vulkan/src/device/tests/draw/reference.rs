@@ -175,7 +175,19 @@ fn software_region_resolve_reference() {
     )
 }
 
+#[test]
+#[ignore = "strict two-axis MSAA scissor comparison with an explicit software ICD"]
+fn software_msaa_scissor_edge() {
+    run_graphics(
+        "device::tests::draw::reference::software_msaa_scissor_edge",
+        Some(msaa::Mode::Attachment),
+        true,
+    )
+}
 fn graphics_reference(test: &str, mode: Option<msaa::Mode>) {
+    run_graphics(test, mode, false)
+}
+fn run_graphics(test: &str, mode: Option<msaa::Mode>, edge: bool) {
     reference(test, &[], |_, instance, p, name| unsafe {
         let heaps = instance.get_physical_device_memory_properties(p);
         let flags = vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_VISIBLE;
@@ -212,11 +224,27 @@ fn graphics_reference(test: &str, mode: Option<msaa::Mode>) {
                         )
                         .unwrap();
                     assert!(props.sample_counts.contains(vk::SampleCountFlags::TYPE_4));
+                    use msaa::ClipCase::*;
+                    if edge {
+                        msaa::exercise_attachments(&d, dynamic, format, true, true, coherent, Both);
+                        continue;
+                    }
                     msaa::exercise(&d, dynamic, format, mode, true, coherent);
                     if mode == msaa::Mode::Attachment {
-                        for multi in [false, true] {
-                            msaa::exercise_attachments(&d, dynamic, format, multi, true, coherent);
+                        for (multi, case) in [
+                            (false, Full),
+                            (true, Full),
+                            (false, Both),
+                            (true, Horizontal),
+                            (true, Vertical),
+                        ] {
+                            msaa::exercise_attachments(
+                                &d, dynamic, format, multi, true, coherent, case,
+                            );
                         }
+                        eprintln!(
+                            "software reference {name}, partial renderArea dynamic={dynamic}, format={label}, 1x and 4x replay and guards verified"
+                        );
                         eprintln!(
                             "software reference {name}, vkCmdClearAttachments dynamic={dynamic}, format={label}, 1x and 4x replay and guards verified"
                         );

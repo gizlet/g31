@@ -60,6 +60,18 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         let root = abi::resolve(crate::g31_get_api_v1, abi::GRAPHICS_INDIRECT_FEATURES).unwrap();
         let counted = root.graphics_count().unwrap();
         let clear = root.graphics_clear().unwrap();
+        let scissors = root.graphics_scissor().unwrap();
+        assert!(ptr::eq(&scissors.base, clear));
+        assert!(
+            (scissors.submit_scissored)(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null()
+            )
+            .is_null()
+        );
         assert!(ptr::eq(&clear.base, counted));
         assert!((clear.clear_attachment)(ptr::null_mut(), ptr::null(), ptr::null()).is_null());
         let full = root.graphics_indirect().unwrap();
@@ -80,7 +92,16 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         old.header.features = abi::GRAPHICS_COUNT_FEATURES;
         assert!(old.graphics_count().is_some());
         assert!(old.graphics_clear().is_none());
+        old.header.features = abi::GRAPHICS_CLEAR_FEATURES;
+        assert!(old.graphics_clear().is_some());
+        assert!(old.graphics_scissor().is_none());
         old.graphics = absent;
+        let mut clip_bits = abi::GRAPHICS_SCISSOR_FEATURES;
+        while clip_bits != 0 {
+            old.header.features = root.header.features & !(1u64 << clip_bits.trailing_zeros());
+            assert!(old.graphics_scissor().is_none());
+            clip_bits &= clip_bits - 1;
+        }
         let mut clear_bits = abi::GRAPHICS_CLEAR_FEATURES;
         while clear_bits != 0 {
             old.header.features = root.header.features & !(1u64 << clear_bits.trailing_zeros());
@@ -101,6 +122,7 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         }
         old.header = root.header;
         old.header.bytes -= 1;
+        assert!(old.graphics_scissor().is_none());
         assert!(old.graphics_clear().is_none());
         assert!(old.graphics_indirect().is_none());
         assert!(old.graphics_count().is_none());
@@ -111,6 +133,7 @@ fn table_requires_all_preceding_features_and_the_full_root() {
         assert!(old.graphics_count().is_none());
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
         old.graphics = shifted;
+        assert!(old.graphics_scissor().is_none());
         assert!(old.graphics_clear().is_none());
         assert!(old.graphics_count().is_none());
         assert!(

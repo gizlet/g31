@@ -168,3 +168,57 @@ fn malformed_rectangles_invalid_bindings_and_missing_backend_fail_at_recording()
         record(&app, || issue(&app)).unwrap();
     }
 }
+
+#[test]
+fn partial_clears_validate_every_rectangle_and_issue_the_load_only_once() {
+    let (a, r) = input();
+    let area = vk::Rect2D::default()
+        .offset(vk::Offset2D { x: 2, y: 1 })
+        .extent(vk::Extent2D {
+            width: 14,
+            height: 2,
+        });
+    let record_area = |app: &App, rects: &[vk::ClearRect]| {
+        // SAFETY: valid borrowed images and handle generations, no submit.
+        unsafe {
+            app.record(|| {
+                app.api.cmd_begin_render_pass(
+                    app.cmd,
+                    &app.begin().render_area(area).clear_values(&[COLOR]),
+                    vk::SubpassContents::INLINE,
+                );
+                if !rects.is_empty() {
+                    app.api.cmd_clear_attachments(app.cmd, &[a], rects);
+                }
+                app.api.cmd_end_render_pass(app.cmd);
+            })
+        }
+    };
+    let old = App::new(RGBA, true);
+    assert_eq!(record_area(&old, &[]), Err(UNSUPPORTED));
+    for format in [RGBA, BGRA] {
+        let app = host(format);
+        // SAFETY: the app holds the pool through the final inspection.
+        let stream = unsafe { app.cmd.get().unwrap().stream.clone() };
+        let good = r.rect(area);
+        for bad in [
+            r,
+            r.rect(area.offset(vk::Offset2D { x: 1, y: 1 })),
+            r.rect(area.offset(vk::Offset2D { x: 2, y: 0 })),
+        ] {
+            assert_eq!(record_area(&app, &[good, bad]), Err(INVALID));
+        }
+        for rects in [&[][..], &[good][..], &[good, good][..]] {
+            record_area(&app, rects).unwrap();
+            let recorded = queue::inspect_graphics(&stream).unwrap();
+            assert_eq!(recorded.len(), rects.len() + 1);
+            for item in recorded {
+                let (input, dst) = item.accesses();
+                assert!(input.is_none());
+                assert_eq!(dst.stage, Stage::ColorOutput);
+                assert_eq!(dst.mode, Mode::ReadWrite);
+                assert_eq!(dst.bytes, 64..448);
+            }
+        }
+    }
+}

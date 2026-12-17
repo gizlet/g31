@@ -421,7 +421,7 @@ pub(super) unsafe fn scope(
     let fb = unsafe { info.framebuffer.get()? };
     let views = unsafe { fb.select(info.p_next)? };
     let (target, destination) = pass.attachments(d, fb, &views)?;
-    full_area(info.render_area, &target)?;
+    let area = render_area(info.render_area, &target)?;
     let values = unsafe { items(info.p_clear_values, info.clear_value_count)? };
     let references = |a: &Attachment| Target {
         view: views[a.index].clone(),
@@ -432,7 +432,7 @@ pub(super) unsafe fn scope(
         values.get(color.index).copied().ok_or(INVALID)
     })?;
     let resolve = if let Some(r) = &pass.resolve {
-        // Resolve writes the entire destination. There is no earlier
+        // Resolve overwrites the render area. There is no earlier
         // consumer, but CLEAR still requires a slot at this attachment index.
         if r.description.load_op == Load::CLEAR && r.index >= values.len() {
             return Err(INVALID);
@@ -448,6 +448,7 @@ pub(super) unsafe fn scope(
         None
     };
     Ok(Scope {
+        area,
         target,
         clear,
         dynamic: false,

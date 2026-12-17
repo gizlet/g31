@@ -295,7 +295,7 @@ pub(super) unsafe extern "C" fn submit_sampled(
     draw: *const GraphicsDraw,
     source: *const GraphicsSampling,
 ) -> Handle {
-    unsafe { draw_sampled(device, pipeline, draw, source, None) }
+    unsafe { draw_sampled(device, pipeline, draw, source, None, None) }
 }
 
 pub(super) unsafe fn draw_sampled(
@@ -304,6 +304,7 @@ pub(super) unsafe fn draw_sampled(
     draw: *const GraphicsDraw,
     source: *const GraphicsSampling,
     parameters: Option<super::DrawParameters>,
+    rect: Option<[u32; 4]>,
 ) -> Handle {
     if device.is_null()
         || !device.cast::<Device>().is_aligned()
@@ -366,7 +367,12 @@ pub(super) unsafe fn draw_sampled(
     ));
     crate::fence::issue(|| {
         let image = view.sample(d, src, dst, at..at + len)?;
-        d.render_sampled_at(dst, at as u32, clear, vertices, &image, coverage)
+        match rect {
+            Some(r) => {
+                d.render_scissored_at(dst, at as u32, clear, vertices, Some(&image), coverage, r)
+            }
+            None => d.render_sampled_at(dst, at as u32, clear, vertices, &image, coverage),
+        }
     })
 }
 

@@ -52,7 +52,7 @@ static TABLE: Api = Api {
             | g31_abi::GL_FRAME_HANDOFF
             | g31_abi::GL_OCCLUSION
             | g31_abi::BUFFER_TRANSFER
-            | g31_abi::GRAPHICS_CLEAR_FEATURES,
+            | g31_abi::GRAPHICS_SCISSOR_FEATURES,
     ),
     open,
     close,

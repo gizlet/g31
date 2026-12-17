@@ -274,8 +274,9 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
             if state.scope.is_some() || !stream.primary() {
                 return Err(INVALID);
             }
-            let scope = scope?;
+            let mut scope = scope?;
             scope.begin(stream)?;
+            scope.begin_load(stream, cmd.get()?.device.get()?)?;
             state.scope = Some(scope);
             Ok(())
         })

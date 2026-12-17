@@ -3,7 +3,7 @@
 use super::*;
 mod clear;
 mod regions;
-pub(in crate::device::tests) use clear::exercise_attachments;
+pub(in crate::device::tests) use clear::{ClipCase, exercise_attachments};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in crate::device::tests) enum Mode {
@@ -215,10 +215,19 @@ unsafe fn pass(
     samples: vk::SampleCountFlags,
     resolve_color: bool,
 ) -> vk::RenderPass {
+    unsafe { pass_from(d, format, samples, resolve_color, L::UNDEFINED) }
+}
+unsafe fn pass_from(
+    d: &ash::Device,
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
+    resolve_color: bool,
+    initial: L,
+) -> vk::RenderPass {
     let attachment = vk::AttachmentDescription::default()
         .format(format)
         .store_op(vk::AttachmentStoreOp::STORE)
-        .initial_layout(L::UNDEFINED)
+        .initial_layout(initial)
         .final_layout(L::GENERAL);
     let views = [
         attachment

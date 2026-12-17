@@ -1,5 +1,6 @@
 //! Capture at the last private ABI call, after the real shader compiler has
 //! linked both SPIR-V stages. Never produce pixels or read mock BOs as DRM.
+use super::super::draw::msaa;
 use super::*;
 pub(super) mod direct;
 pub(super) mod imageless;
@@ -32,6 +33,7 @@ impl Image {
 enum Event {
     Clear(Image, [u8; 4]),
     Clear4(Image, [u8; 4]),
+    Scissor([u32; 4]),
     Rect(Image, g31_abi::AttachmentClear),
     Sample(sampled::Capture),
     Draw {
@@ -190,8 +192,36 @@ unsafe extern "C" fn clear_attachment(
     log(Event::Rect(Image::capture(target), *op))
 }
 
+unsafe extern "C" fn submit_scissored(
+    _: Token,
+    program: Token,
+    info: *const GraphicsDraw,
+    clip: *const g31_abi::ScissoredDraw,
+    source: *const g31_abi::GraphicsSampling,
+) -> Token {
+    // SAFETY: the queue owns the draw and clip through return.
+    let Some(clip) = (unsafe { clip.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let v = clip.values;
+    if !source.is_null()
+        || v.alpha_to_coverage != 0
+        || !matches!((v.samples, v.sample_mask), (1, 1) | (4, 5 | 3))
+    {
+        return ptr::null_mut();
+    }
+    LOGGED.lock().unwrap().push(Event::Scissor(clip.rect));
+    unsafe {
+        draw(
+            program,
+            info,
+            (v.samples == 4).then_some((v.sample_mask, 0)),
+        )
+    }
+}
+
 pub(super) extern "C" fn table() -> *const Graphics {
-    static GRAPHICS: OnceLock<g31_abi::GraphicsClear> = OnceLock::new();
+    static GRAPHICS: OnceLock<g31_abi::GraphicsScissor> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
         g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_COUNT_FEATURES)
@@ -200,28 +230,31 @@ pub(super) extern "C" fn table() -> *const Graphics {
         return ptr::null();
     };
     let api = &api.base.base.base;
-    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsClear {
-        clear_attachment,
-        base: g31_abi::GraphicsCount {
-            submit_count: indirect::submit_count,
-            base: g31_abi::GraphicsIndirect {
-                submit_indirect: indirect::submit,
-                base: g31_abi::GraphicsIndexed {
-                    gather: direct::indexed::gather,
-                    base: g31_abi::GraphicsParameters {
-                        compile_draw: direct::compile,
-                        submit_draw: direct::submit,
-                        base: Graphics {
-                            compile: api.base.compile,
-                            destroy: direct::destroy,
-                            submit,
-                            submit4,
-                            resolve4,
-                            resolve_region4,
-                            sampled_binding: api.base.sampled_binding,
-                            submit_sampled: sampled::submit,
-                            blit_sampled: sampled::blit,
-                            gpu_revision: crate::device::graphics::fixture_gpu_revision,
+    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsScissor {
+        submit_scissored,
+        base: g31_abi::GraphicsClear {
+            clear_attachment,
+            base: g31_abi::GraphicsCount {
+                submit_count: indirect::submit_count,
+                base: g31_abi::GraphicsIndirect {
+                    submit_indirect: indirect::submit,
+                    base: g31_abi::GraphicsIndexed {
+                        gather: direct::indexed::gather,
+                        base: g31_abi::GraphicsParameters {
+                            compile_draw: direct::compile,
+                            submit_draw: direct::submit,
+                            base: Graphics {
+                                compile: api.base.compile,
+                                destroy: direct::destroy,
+                                submit,
+                                submit4,
+                                resolve4,
+                                resolve_region4,
+                                sampled_binding: api.base.sampled_binding,
+                                submit_sampled: sampled::submit,
+                                blit_sampled: sampled::blit,
+                                gpu_revision: crate::device::graphics::fixture_gpu_revision,
+                            },
                         },
                     },
                 },
@@ -313,7 +346,6 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         panic!("single-sample calls {got:?}")
     };
     assert_eq!(got, [triangle(expected(dynamic, image.token, 64), None)]);
-    use super::super::draw::msaa;
     for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
         msaa::exercise(&api, dynamic, format, msaa::Mode::Attachment, false, 1);
         let bgra = format == vk::Format::B8G8R8A8_UNORM;
@@ -355,11 +387,22 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             )
         });
         assert_eq!(got, [triangle(source, Some(msaa::PASSES[0])), a, b]);
-        for multi in [false, true] {
-            msaa::exercise_attachments(&api, dynamic, format, multi, false, 1);
-            check_clear_replay(multi, bgra);
+        use msaa::ClipCase::*;
+        for (multi, case) in [
+            (false, Full),
+            (true, Full),
+            (false, Both),
+            (true, Both),
+            (true, Horizontal),
+            (true, Vertical),
+        ] {
+            msaa::exercise_attachments(&api, dynamic, format, multi, false, 1, case);
+            check_clear_replay(multi, bgra, case, dynamic);
         }
         let label = if bgra { "BGRA8" } else { "RGBA8" };
+        eprintln!(
+            "loader partial renderArea dynamic={dynamic}, format={label}, 1x and 4x A/B/A callbacks verified"
+        );
         eprintln!(
             "loader vkCmdClearAttachments dynamic={dynamic}, format={label}, 1x and 4x A/B/A callbacks verified"
         );
@@ -375,13 +418,28 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
     eprintln!("loader command={command}, 4x region callbacks verified");
 }
 
-fn check_clear_replay(multi: bool, bgra: bool) {
+fn check_clear_replay(multi: bool, bgra: bool, case: msaa::ClipCase, dynamic: bool) {
+    use msaa::ClipCase::*;
+    let partial = case != Full;
+    let area = if case == Vertical {
+        [2, 1, 12, 6]
+    } else {
+        [3, 1, 10, 6]
+    };
     let got = std::mem::take(&mut *LOGGED.lock().unwrap());
-    let Event::Rect(target, _) = got[1] else {
+    let Event::Rect(target, _) = got[1 + usize::from(multi && partial)] else {
         panic!("missing first rectangle")
     };
     let image = expected(bgra, target.token, if multi { 128 } else { 64 });
     let mut want = Vec::new();
+    let dst = if partial {
+        let Event::Clear(dst, _) = got[0] else {
+            panic!("missing seed")
+        };
+        expected(bgra, dst.token, 64)
+    } else {
+        image
+    };
     for value in [0, 255, 0] {
         let clear = if multi { Event::Clear4 } else { Event::Clear };
         let rect = |rect, color| {
@@ -394,19 +452,61 @@ fn check_clear_replay(multi: bool, bgra: bool) {
                 },
             )
         };
-        let mut draw = triangle(image, multi.then_some((5, false)));
+        let mut draw = triangle(
+            image,
+            multi.then_some((if case == Vertical { 3 } else { 5 }, false)),
+        );
         let Event::Draw { load, .. } = &mut draw else {
             unreachable!()
         };
         *load = None;
+        if partial {
+            want.push(Event::Clear(dst, [0, 0, 255, 255]));
+            if multi {
+                assert_ne!(dst.token, image.token);
+                want.push(Event::Clear4(image, [255, 0, 0, 255]));
+            } else {
+                assert_eq!(image, dst);
+            }
+            want.push(rect(area, [0, 255, 0, 255]));
+        } else {
+            want.push(clear(image, [0, 255, 0, 255]));
+        }
+        want.push(rect([4, 1, 6, 5], [255, 0, value, 255]));
+        if partial {
+            want.push(Event::Scissor(match (case, dynamic && value == 255) {
+                (Horizontal, true) => [7, 1, 5, 6],
+                (Horizontal, false) => [6, 1, 4, 6],
+                (Vertical, true) => [2, 3, 12, 3],
+                (Vertical, false) => [2, 2, 12, 3],
+                (Both, true) => [7, 3, 5, 3],
+                (Both, false) => [6, 2, 4, 3],
+                (Full, _) => unreachable!(),
+            }));
+        }
         want.extend([
-            clear(image, [0, 255, 0, 255]),
-            rect([4, 1, 6, 5], [255, 0, value, 255]),
             draw,
             rect([5, 2, 2, 3], [0, value, 255, 255]),
-            rect([15, 7, 1, 1], [0, value, 255, 255]),
+            rect(
+                if partial {
+                    [12, 6, 1, 1]
+                } else {
+                    [15, 7, 1, 1]
+                },
+                [0, value, 255, 255],
+            ),
         ]);
-        if multi {
+        if multi && partial {
+            want.push(Event::Region(
+                image,
+                dst,
+                GraphicsRegion {
+                    src: [area[0], area[1]],
+                    dst: [area[0], area[1]],
+                    extent: [area[2], area[3]],
+                },
+            ));
+        } else if multi {
             let Event::Resolve(_, dst) = got[5] else {
                 panic!("missing resolve")
             };

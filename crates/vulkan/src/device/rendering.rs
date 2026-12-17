@@ -1,4 +1,4 @@
-//! One full-size UNORM color target, optionally resolved from four samples.
+//! One UNORM color target, optionally resolved from four samples.
 //! Render-pass objects and dynamic rendering share the same layout and load
 //! contract. A recorded command pins its image only at queue admission.
 use super::*;
@@ -49,8 +49,8 @@ fn initial_color(
     match load {
         Load::LOAD => Ok(None),
         Load::CLEAR => Ok(Some(clear_word(value()?)?)),
-        // Full-surface passes may discard every old texel. A deterministic
-        // clear avoids reading uninitialized samples in a partial draw.
+        // Discard only the render area. A deterministic clear avoids
+        // reading uninitialized samples inside that rectangle.
         Load::DONT_CARE => Ok(Some(0)),
         _ => Err(UNSUPPORTED),
     }
@@ -76,14 +76,11 @@ fn clear_word(value: vk::ClearValue) -> Result<u32> {
     ))
 }
 
-fn full_area(area: vk::Rect2D, target: &image::Binding) -> Result {
-    if area.offset.x != 0
-        || area.offset.y != 0
-        || [area.extent.width, area.extent.height] != target.size
-    {
-        return Err(UNSUPPORTED);
-    }
-    Ok(())
+fn render_area(area: vk::Rect2D, target: &image::Binding) -> Result<[u32; 4]> {
+    let rect = graphics::scissor(&area)?;
+    g31_abi::rect_fits(rect, target.size)
+        .then_some(rect)
+        .ok_or(INVALID)
 }
 
 unsafe fn prepare<H: Handle>(device: vk::Device, out: *mut H) -> Result {
@@ -241,6 +238,7 @@ impl Target {
 }
 
 pub(super) struct Scope {
+    pub area: [u32; 4],
     pub target: Arc<image::Binding>,
     pub clear: Option<u32>,
     pub dynamic: bool,
@@ -260,6 +258,33 @@ struct Resolve {
 }
 
 impl Scope {
+    fn partial(&self) -> bool {
+        self.area != [0, 0, self.target.size[0], self.target.size[1]]
+    }
+    // In a partial pass the pending load must not be folded into a
+    // full-target draw. Emit it independently, including on empty passes.
+    pub(super) fn begin_load(&mut self, stream: &queue::Buffer, device: &super::Logical) -> Result {
+        if self.partial()
+            && let Some(word) = self.clear.take()
+        {
+            let Some(render) = device.queue.backend.render.as_ref() else {
+                return Err(UNSUPPORTED);
+            };
+            // SAFETY: the render connection retains the root ABI table.
+            if unsafe { render.api.graphics_clear() }.is_none() {
+                return Err(UNSUPPORTED);
+            }
+            let op = g31_abi::AttachmentClear {
+                rect: self.area,
+                color: word.to_le_bytes(),
+                samples: self.target.samples.as_raw(),
+            };
+            stream
+                .graphics(graphics::Recorded::attachment_clear(self, op))
+                .map_err(error)?;
+        }
+        Ok(())
+    }
     pub(super) fn flush_load(&mut self, stream: &queue::Buffer) -> Result {
         if self.clear.is_some() {
             stream
@@ -296,6 +321,7 @@ impl Scope {
                 .graphics(graphics::Recorded::resolve_color(
                     self.capture(),
                     r.references.clone(),
+                    self.partial().then_some(self.area),
                 ))
                 .map_err(error)?;
             stream
@@ -353,7 +379,7 @@ unsafe fn dynamic_scope(
     load_store(a.load_op, a.store_op)?;
     let view = unsafe { a.image_view.get()? };
     let target = view.binding(cmd.device)?;
-    full_area(info.render_area, &target)?;
+    let area = render_area(info.render_area, &target)?;
     if !matches!(target.samples, Samples::TYPE_1 | Samples::TYPE_4) {
         return Err(UNSUPPORTED);
     }
@@ -380,6 +406,7 @@ unsafe fn dynamic_scope(
     };
     let clear = initial_color(a.load_op, || Ok(a.clear_value))?;
     Ok(Scope {
+        area,
         target,
         clear,
         dynamic: true,

@@ -488,6 +488,50 @@ impl Device {
         )
     }
 
+    /// Keep the attachment load and sample restoration full size.
+    /// Only the application's primitives inherit this framebuffer scissor.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One color target and its bounded raster state"
+    )]
+    pub fn render_scissored_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        clear: Option<[u8; 4]>,
+        vertices: VertexBatch<'_>,
+        sample: Option<&SampledImage>,
+        coverage: Option<(u16, bool)>,
+        rect: [u32; 4],
+    ) -> io::Result<Fence> {
+        if !g31_abi::rect_fits(rect, dst.size) || rect.iter().any(|&v| v > i32::MAX as u32) {
+            return Err(invalid("invalid draw scissor"));
+        }
+        let mode = if coverage.is_some() {
+            SampleMode::Layered4
+        } else {
+            SampleMode::Single
+        };
+        let (mask, alpha) = coverage.unwrap_or((u16::MAX, false));
+        self.render_stream_at(
+            dst,
+            offset,
+            clear,
+            Some(vertices),
+            sample,
+            None,
+            &[],
+            mode,
+            RasterState {
+                scissor: Some(rect.map(|x| x as i32)),
+                sample_mask: mask,
+                alpha_to_coverage: alpha,
+                first_provoking: true,
+                ..Default::default()
+            },
+        )
+    }
+
     /// Draw from a shared vertex BO with one sampled image. The typed
     /// subresources may share a device-memory allocation but every read
     /// must stay outside the target's complete writeback footprint.

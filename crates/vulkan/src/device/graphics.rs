@@ -85,7 +85,7 @@ pub(super) struct Pipeline {
     dynamic_stride: bool,
     offset: u32,
     viewport: Option<[u32; 2]>,
-    scissor: Option<[u32; 2]>,
+    scissor: Option<[u32; 4]>,
 }
 
 #[derive(Default)]
@@ -96,7 +96,7 @@ pub(super) struct State {
     dynamic_stride: Option<u32>,
     index: Option<(Input, u32)>,
     viewport: Option<[u32; 2]>,
-    scissor: Option<[u32; 2]>,
+    scissor: Option<[u32; 4]>,
 }
 impl State {
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {
@@ -175,6 +175,9 @@ enum Texture {
 #[derive(Clone, Copy)]
 enum Region {
     Resolve(GraphicsRegion),
+    // Distinct usage and access scopes from vkCmdResolveImage.
+    AttachmentResolve(GraphicsRegion),
+    Scissor([u32; 4]),
     Clear(g31_abi::AttachmentClear),
 }
 
@@ -274,13 +277,23 @@ impl Recorded {
             vertices: None,
         }
     }
-    pub(super) fn resolve_color(source: rendering::Target, target: rendering::Target) -> Self {
+    pub(super) fn resolve_color(
+        source: rendering::Target,
+        target: rendering::Target,
+        area: Option<[u32; 4]>,
+    ) -> Self {
         Self {
             texture: None,
             target_mip: 0,
             target: Reference::Attachment(target),
             resolve_src: Some(Reference::Attachment(source)),
-            region: None,
+            region: area.map(|[x, y, w, h]| {
+                Region::AttachmentResolve(GraphicsRegion {
+                    src: [x, y],
+                    dst: [x, y],
+                    extent: [w, h],
+                })
+            }),
             clear: None,
             vertices: None,
         }
@@ -316,6 +329,16 @@ impl Recorded {
             let read = source.resolve()?;
             let region = match self.region {
                 Some(Region::Resolve(r)) => Some(r),
+                Some(Region::AttachmentResolve(r))
+                    if self.target_mip == 0
+                        && r.src == r.dst
+                        && g31_abi::rect_fits(
+                            [r.src[0], r.src[1], r.extent[0], r.extent[1]],
+                            level.size,
+                        ) =>
+                {
+                    None
+                }
                 None => None,
                 _ => return Err(Error::InvalidRange),
             };
@@ -335,6 +358,12 @@ impl Recorded {
         }
         if let Some(Region::Clear(op)) = self.region
             && (op.samples != target.samples.as_raw() || !op.fits(level.size))
+        {
+            return Err(Error::InvalidRange);
+        }
+        if let Some(Region::Scissor(rect)) = self.region
+            && (!g31_abi::rect_fits(rect, level.size)
+                || self.vertices.as_ref().is_none_or(|v| v.indirect.is_some()))
         {
             return Err(Error::InvalidRange);
         }
@@ -522,7 +551,7 @@ impl Invocation {
             });
         let b = &self.target.backing;
         let written = match self.region {
-            Some(Region::Resolve(r)) => {
+            Some(Region::Resolve(r) | Region::AttachmentResolve(r)) => {
                 let start = b.offset
                     + self.level.offset
                     + u64::from(r.dst[1]) * self.level.stride
@@ -594,10 +623,10 @@ impl Invocation {
             // through the final fence. The temporary records are copied now.
             let fence = unsafe {
                 match &self.region {
-                    Some(Region::Resolve(r)) => {
+                    Some(Region::Resolve(r) | Region::AttachmentResolve(r)) => {
                         (ops.resolve_region4)(device.device, &desc(source), &dst, r)
                     }
-                    Some(Region::Clear(_)) => return Err(Error::InvalidRange),
+                    Some(Region::Clear(_) | Region::Scissor(_)) => return Err(Error::InvalidRange),
                     None => (ops.resolve4)(device.device, &desc(source), &dst),
                 }
             };
@@ -655,6 +684,38 @@ impl Invocation {
                     let ops = device.api.graphics_indirect().ok_or(Error::DeviceLost)?;
                     (ops.submit_indirect)(device.device, program, &info, &cmd, ptr::null())
                 }
+            } else if let Some(Region::Scissor(rect)) = self.region {
+                let pipeline = &self.vertices.as_ref().ok_or(Error::InvalidRange)?.pipeline;
+                let ops = device.api.graphics_scissor().ok_or(Error::DeviceLost)?;
+                let values = self.vertices.as_ref().and_then(|v| v.parameters).unwrap_or(
+                    g31_abi::DrawValues {
+                        samples: image.samples.as_raw(),
+                        sample_mask: pipeline.mask,
+                        alpha_to_coverage: pipeline.alpha_to_coverage.into(),
+                        ..Default::default()
+                    },
+                );
+                let mut levels = [g31_abi::GraphicsMip::default(); 15];
+                let sampling = self
+                    .sample
+                    .as_ref()
+                    .map(|s| {
+                        s.descriptor(
+                            &mut levels,
+                            values.samples,
+                            values.sample_mask,
+                            values.alpha_to_coverage,
+                        )
+                    })
+                    .transpose()?;
+                let clip = g31_abi::ScissoredDraw { values, rect };
+                (ops.submit_scissored)(
+                    device.device,
+                    program,
+                    &info,
+                    &clip,
+                    sampling.as_ref().map_or(ptr::null(), ptr::from_ref),
+                )
             } else if let Some(values) = self.vertices.as_ref().and_then(|v| v.parameters.as_ref())
             {
                 let draw_ops = device.api.graphics_parameters().ok_or(Error::DeviceLost)?;
@@ -717,11 +778,17 @@ fn viewport(v: &vk::Viewport) -> Result<[u32; 2]> {
     }
     Ok([v.width as u32, v.height as u32])
 }
-fn scissor(r: &vk::Rect2D) -> Result<[u32; 2]> {
-    if r.offset.x != 0 || r.offset.y != 0 {
-        return Err(UNSUPPORTED);
+pub(super) fn scissor(r: &vk::Rect2D) -> Result<[u32; 4]> {
+    let rect = [
+        u32::try_from(r.offset.x).map_err(|_| INVALID)?,
+        u32::try_from(r.offset.y).map_err(|_| INVALID)?,
+        r.extent.width,
+        r.extent.height,
+    ];
+    if (0..2).any(|i| rect[i + 2] > i32::MAX as u32 - rect[i]) {
+        return Err(INVALID);
     }
-    Ok([r.extent.width, r.extent.height])
+    Ok(rect)
 }
 unsafe extern "system" fn set_viewport(
     cmd: vk::CommandBuffer,

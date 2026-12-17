@@ -613,3 +613,54 @@ fn dynamic_none_and_four_sample_storage_do_not_require_a_resolve() {
         api.destroy_render_pass(pass, None);
     }
 }
+
+#[test]
+fn partial_resolve_is_a_color_operation_with_independent_read_and_write_bounds() {
+    for format in [RGBA, BGRA] {
+        let app = clear::host(format);
+        let source = Extra::new(&app, format, FOUR, AFTER);
+        let area = vk::Rect2D::default()
+            .offset(vk::Offset2D { x: 3, y: 1 })
+            .extent(vk::Extent2D {
+                width: 13,
+                height: 2,
+            });
+        for load in [Load::LOAD, Load::CLEAR, Load::DONT_CARE] {
+            let color = [app
+                .dynamic()
+                .image_view(source.view)
+                .load_op(load)
+                .resolve_mode(ResolveMode::AVERAGE)
+                .resolve_image_view(app.view)
+                .resolve_image_layout(L::GENERAL)];
+            // SAFETY: both images are color-only attachments in disjoint ranges.
+            // The fixture validates admission without launching work.
+            unsafe {
+                app.record(|| {
+                    transition(&app, source.image, L::GENERAL);
+                    transition(&app, app.image, L::GENERAL);
+                    app.api
+                        .cmd_begin_rendering(app.cmd, &rendering(&color).render_area(area));
+                    app.api.cmd_end_rendering(app.cmd);
+                })
+                .unwrap();
+            }
+            let jobs = queue::inspect_graphics(&stream(&app)).unwrap();
+            assert_eq!(jobs.len(), if load == Load::LOAD { 1 } else { 2 });
+            if load != Load::LOAD {
+                let (_, clear) = jobs[0].accesses();
+                assert_eq!(clear.mode, Mode::ReadWrite);
+                assert_eq!(clear.bytes, AFTER..1984);
+            }
+            let (src, dst) = jobs.last().unwrap().accesses();
+            let src = src.unwrap();
+            assert_eq!(src.stage, g31_execution::Stage::ColorOutput);
+            assert_eq!(dst.stage, g31_execution::Stage::ColorOutput);
+            assert_eq!(src.mode, Mode::Read);
+            assert_eq!(dst.mode, Mode::Write);
+            assert_eq!(src.bytes, AFTER..1984);
+            // 64-byte binding offset, 128-byte pitch, x=3, two rows.
+            assert_eq!(dst.bytes, 204..384);
+        }
+    }
+}

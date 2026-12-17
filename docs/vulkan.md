@@ -93,7 +93,8 @@ reader still requires synchronization and completion.
   RGBA8 UINT and SINT are linear transfer formats. Queue admission
   tracks layouts per mip and assumes exclusive ownership.
 * **Graphics** accepts triangle lists with one strided RG32F vertex input,
-  full viewport and scissor, a single unblended color output and one or four samples.
+  a full viewport, one static or dynamic scissor, one unblended color output
+  and one or four samples. Indirect draws require a full-target scissor.
   The current SPIR-V subset supports a single basic block, an optional
   smooth color varying or one textured fragment. Both render-pass forms
   and dynamic rendering share the JS1 vertex fetch and JS0 color path.
@@ -106,7 +107,7 @@ The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)
 accepts `vkCmdClearAttachments` inside an inline render pass or dynamic
 rendering. The supported scope has one RGBA8 or BGRA8 UNORM attachment
 at color index zero and one layer. Each rectangle must lie within the
-full-image render area. Only one or four samples are supported. Depth,
+active render area. Only one or four samples are supported. Depth,
 stencil and additional layers remain outside this path.
 
 The optional `G31_GRAPHICS_CLEAR` feature (bit 46) appends a callback
@@ -124,6 +125,45 @@ including a single corner pixel, and tests a partial sample mask. The
 loader checks the ordered private callbacks. Lavapipe and the separate
 board test `device::tests::board::packaged_clear_attachments` compare all
 128 pixels and both allocation guards on each replay.
+
+## Partial render areas and scissors
+
+A nonempty render area can start at an offset inside a full-size
+framebuffer or dynamic rendering target. A partial CLEAR or DONT_CARE
+load records one GPU rectangle before any draw. LOAD preserves the old
+samples. Explicit clear rectangles must fit the render area and ignore
+the pipeline scissor. At pass end, the optional four-sample resolve
+copies only the matching destination rectangle. Both images retain
+color-attachment usage, even when their allocation lacks transfer usage.
+
+The optional `G31_GRAPHICS_SCISSOR` feature (bit 47) adds one callback
+after the [clear table](../abi/include/g31_core.h). The old prefix and
+full-target submission paths are unchanged. Direct and indexed draws
+capture the intersection of the scissor and render area in framebuffer
+coordinates. An empty intersection skips rasterization and preserves
+any pending load. A nonempty partial draw needs the new capability.
+Setting a viewport or scissor that the bound pipeline defines statically
+requires rebinding that pipeline before drawing, even for the same value
+([VUID-vkCmdDraw-None-08608](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDraw.html#VUID-vkCmdDraw-None-08608)).
+The [vertex batch](../crates/linux/src/triangle/vertices.rs) applies
+the bounded scissor to the application primitives. Attachment restores
+and load clears remain independent of that state.
+
+The [replay test](../crates/vulkan/src/device/tests/draw/msaa/workload/clear.rs)
+seeds the four-sample source red and the single-sample destination blue.
+A full-image resolve would overwrite the blue border. Static and dynamic
+scissors, both UNORM orders, two independently masked four-sample axes
+and a single-sample window run through the loader and software reference.
+Each replay compares 128 pixels with a geometric oracle and checks both
+allocation guards. The loader recorder checks callbacks only.
+
+The staged ICD test `device::tests::board::packaged_partial_area` also
+checks simultaneous X and Y clipping with sample mask 5. Its separate
+software counterpart is
+`device::tests::draw::reference::software_msaa_scissor_edge`. One
+Lavapipe configuration included a sample on row 1 above the scissor
+starting at y=2. The extra reference keeps the strict geometric check.
+A successful pair of axis tests does not establish that result.
 
 ## Image event dependencies
 
@@ -537,7 +577,7 @@ load, store or layout choices. The accepted scope is one full-size, single
 layer RGBA8 or BGRA8 UNORM target with one or four samples and an optional
 single-sample resolve. Images have immutable formats. An explicit nonempty
 image format list must contain exactly the image format. Empty attachment
-metadata, mutable images, partial areas and additional layers are unsupported.
+metadata, mutable images and additional layers are unsupported.
 
 The [rotation test](../crates/vulkan/src/device/tests/draw/imageless.rs)
 creates the framebuffer first, records the last pass first and submits A,
