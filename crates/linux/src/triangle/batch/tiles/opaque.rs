@@ -2,8 +2,10 @@
 //! The upper bound is on covered fragment tiles, not measured GPU ticks.
 //! Charge every triangle including both jobs in every explicit clear.
 use super::*;
+mod bands;
 mod corners;
 use crate::triangle::{pass, sampled};
+pub use bands::OpaqueBands;
 use g31_bifrost::{ClearPass, Color, Depth, Layout, Surface, Target, raster::ForwardPixels};
 
 /// Let T be the window-space triangle, in units of 16x16 tiles. If all
@@ -247,7 +249,7 @@ fn fixed_fields(g: &[u8; GEOMETRY_BYTES]) -> bool {
 impl Plan<'_> {
     // Pin the complete single-sample FBD and JS0 extent to the target
     // used for admission. No pre/post shaders, reduced tile, or enable map.
-    fn verify_frame(&self, image: &Packet, maps: [Mapping; 5]) -> io::Result<()> {
+    fn frame_at(&self, maps: [Mapping; 5], gpu: u64) -> io::Result<[u8; CLEAR_BYTES + 64]> {
         let draw = self.draws[0].triangle;
         let mut expected = [0; CLEAR_BYTES + 64];
         let color = Target {
@@ -279,7 +281,7 @@ impl Plan<'_> {
             depth,
         }
         .encode_for_tiler(
-            maps[1].gpu_va,
+            gpu,
             maps[0]
                 .gpu_va
                 .checked_add(triangle::CONTEXT as u64)
@@ -287,21 +289,27 @@ impl Plan<'_> {
             &mut expected,
         )
         .map_err(io::Error::other)?;
-        if n != self.fragment_bytes() || expected[..n] != image.fragment[..n] {
+        if n != self.fragment_bytes() {
             return Err(invalid("unexpected opaque framebuffer or fragment grid"));
         }
-        Ok(())
+        Ok(expected)
     }
 
     pub(in crate::triangle::batch) fn verify_opaque(
         &self,
         image: &Packet,
         maps: [Mapping; 5],
+        offset: u32,
+        fragment: &[u8],
     ) -> io::Result<()> {
-        if !self.forward.bound_work {
-            return Ok(());
-        }
         let error = || invalid("unproven opaque pass coverage");
+        if !self.forward.bound_work {
+            return if self.forward.bands.is_none() {
+                Ok(())
+            } else {
+                Err(error())
+            };
+        }
         if self.draws.is_empty()
             || self.draws.len() > 128
             || self.states.len() != self.draws.len()
@@ -317,7 +325,13 @@ impl Plan<'_> {
         {
             return Err(error());
         }
-        self.verify_frame(image, maps)?;
+        let expected = self.frame_at(maps, maps[1].gpu_va)?;
+        let full = &expected[..self.fragment_bytes()];
+        if image.fragment[..full.len()] != *full
+            || self.forward.bands.is_none() && (offset != 0 || fragment != full)
+        {
+            return Err(error());
+        }
         let size = self.draws[0].triangle.size;
         let clears = (0..self.draws.len())
             .filter(|&i| self.forward.clear(i))
@@ -331,15 +345,29 @@ impl Plan<'_> {
                 .iter()
                 .enumerate()
                 .all(|(i, s)| !self.forward.clear(i) || s.viewport.is_none());
-        let mut budget = if corners {
-            OpaqueBudget::with_corner_tiles(size, clears / 2)
+        // A banded pass can exceed the original whole-job budget even
+        // for clears alone. Recompute its complete proof independently.
+        enum Budget {
+            Single(OpaqueBudget),
+            Banded(OpaqueBands),
+        }
+        let mut budget = if self.forward.bands.is_some() {
+            if !corners || !clears.is_multiple_of(2) {
+                return Err(error());
+            }
+            Budget::Banded(OpaqueBands::new(size, clears / 2).ok_or_else(error)?)
         } else {
-            OpaqueBudget::new(size, clears / 2)
-        }
-        .ok_or_else(error)?;
-        if self.forward.clip_budget {
-            budget.clip_to_framebuffer();
-        }
+            let mut one = if corners {
+                OpaqueBudget::with_corner_tiles(size, clears / 2)
+            } else {
+                OpaqueBudget::new(size, clears / 2)
+            }
+            .ok_or_else(error)?;
+            if self.forward.clip_budget {
+                one.clip_to_framebuffer();
+            }
+            Budget::Single(one)
+        };
         let clear = pass::clear_shader()?;
         let corners = sampled::quad(clear);
         let mut second = false;
@@ -354,10 +382,18 @@ impl Plan<'_> {
                     && points == &corners[n].triangle.points
                     && s.position_z.is_none()
                     && s.position_w.is_none()
+                    && (self.forward.bands.is_none() || !s.flip_y)
             } else {
                 !second
                     && self.forward_pixels(i) == ForwardPixels::Replace
-                    && budget.include(draw.program, s, std::slice::from_ref(points))
+                    && match &mut budget {
+                        Budget::Single(b) => {
+                            b.include(draw.program, s, std::slice::from_ref(points))
+                        }
+                        Budget::Banded(b) => {
+                            b.include(draw.program, s, std::slice::from_ref(points))
+                        }
+                    }
             };
             // Even an unmodified clip position can load the Z/W literals
             // from the push bank. Recheck the full preload and all such
@@ -392,6 +428,12 @@ impl Plan<'_> {
             {
                 return Err(error());
             }
+            if self.forward.bands.is_some() {
+                bands::inputs(draw, s, g)?;
+            }
+        }
+        if let Budget::Banded(proof) = budget {
+            self.verify_band(proof, maps, offset, fragment)?;
         }
         Ok(())
     }

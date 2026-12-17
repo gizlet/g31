@@ -34,6 +34,7 @@ pub(in crate::triangle) struct Policy {
     pub(in crate::triangle) bound_work: bool,
     pub(in crate::triangle) clip_budget: bool,
     pub(in crate::triangle) corner_budget: bool,
+    pub(in crate::triangle) bands: Option<OpaqueBands>,
     clears: [u64; input::MAX_BATCH_DRAWS.div_ceil(64)],
 }
 impl Policy {

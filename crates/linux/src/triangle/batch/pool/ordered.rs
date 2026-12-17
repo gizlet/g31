@@ -2,7 +2,48 @@
 //! All operation expansion, address proofs and submission still go
 //! through the same single-sample render_pass_at path.
 use super::*;
+use crate::triangle::pass::Work;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
+use std::num::NonZeroU32;
+
+// Only complete passes made of host snapshots are eligible. There can
+// be no hidden GPU input dependency or attachment load between bands.
+fn band_budget(
+    ops: &[RenderOp<'_>],
+    size: [u32; 2],
+    has_depth: bool,
+    segments: usize,
+    row_limit: NonZeroU32,
+) -> Option<OpaqueBands> {
+    if !(2..=32).contains(&segments) || !candidate(ops, size, has_depth, true) {
+        return None;
+    }
+    let clears = ops
+        .iter()
+        .filter(|op| matches!(op, RenderOp::Clear(_)))
+        .count();
+    if clears + 1 < segments {
+        return None;
+    }
+    let mut proof = OpaqueBands::new(size, clears)?;
+    for op in ops {
+        if let RenderOp::Draw(d) = op
+            && !proof.include(
+                d.draw.program,
+                &d.state,
+                std::slice::from_ref(&d.draw.triangle.points),
+            )
+        {
+            return None;
+        }
+    }
+    let rows = proof.rows()?;
+    // Never grow the number of submissions to save a target writeback.
+    // A stricter caller limit must not be silently overridden.
+    (rows.limited(row_limit) == rows
+        && (rows.jobs() as usize) < (2 * segments).min(crate::submit::SINGLE))
+    .then_some(proof)
+}
 
 fn candidate(ops: &[RenderOp<'_>], size: [u32; 2], has_depth: bool, bound_work: bool) -> bool {
     if ops.len() > 128
@@ -115,8 +156,62 @@ impl Device {
             &[],
             None,
             SampleMode::Single,
-            true,
+            Work::Opaque,
         )
+    }
+
+    /// Try to share a tiler list among successive local full-clear passes.
+    /// None is an ordinary decline before any work. Errors cannot be
+    /// retried because the submission may already have reached the kernel.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "A checked ordered pass plus the recording and row limits"
+    )]
+    pub fn try_render_banded_batch_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        initial: [u8; 4],
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        cache: bool,
+        segments: usize,
+        row_limit: NonZeroU32,
+    ) -> io::Result<Option<Fence>> {
+        if !self.1.forward_pixels
+            || !self.1.corner_budget
+            || !self.1.clip_budget
+            || dst.bgra
+            || dst.buffer.is_imported()
+            || dst.buffer.file_id() != self.id()
+            || depth.is_some_and(|z| {
+                z.buffer.is_imported()
+                    || z.buffer.file_id() != self.id()
+                    || z.buffer.shares_image(dst.buffer)
+            })
+        {
+            return Ok(None);
+        }
+        let Some(proof) = band_budget(ops, dst.size, depth.is_some(), segments, row_limit) else {
+            return Ok(None);
+        };
+        let view = if cache {
+            self.for_clear_batch(dst, ops, depth, true)
+        } else {
+            self.clone()
+        };
+        view.issue_pass(
+            dst,
+            offset,
+            ColorLoad::Clear(initial),
+            ops,
+            depth,
+            &[],
+            None,
+            SampleMode::Single,
+            Work::Bands(proof),
+        )
+        .map(Some)
     }
 
     fn for_clear_batch(

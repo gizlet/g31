@@ -364,21 +364,30 @@ pub(super) fn acquire<'a>(
     checkout(device, sizes, &plan.code, eligible, allocate)
 }
 
+pub(super) fn ordered_plan(plan: &Plan<'_>) -> bool {
+    eligible(plan, false, &[], true)
+}
+
 // Tile bands always have at least two private fragment records. Their
 // exact combined length distinguishes them from a single packed job.
 pub(super) fn acquire_tiled<'a>(
     device: &'a Device,
     plan: &Plan<'_>,
     bands: u32,
+    ordered: bool,
 ) -> io::Result<Scratch<'a>> {
+    // The ordinary tiled path may always use its pool. Ordered passes
+    // must have the explicit clear-batch view even on a banded checkout.
+    let cacheable =
+        !ordered || (ordered_plan(plan) && device.1.pool.as_ref().is_some_and(|pool| pool.ordered));
     let sizes = Lengths {
         geometry: (plan.draws.len() * GEOMETRY_BYTES) as u32,
         fragment: plan.fragment_bytes() as u32 * bands,
         heap: plan.heap_bytes()?,
-        ordered: false,
+        ordered,
         separate_heap: false,
     };
-    checkout(device, sizes, &plan.code, true, |n, kind| {
+    checkout(device, sizes, &plan.code, cacheable, |n, kind| {
         device.allocate(n, kind)
     })
 }

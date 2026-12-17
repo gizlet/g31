@@ -22,6 +22,7 @@ mod credits;
 mod staged;
 mod streams;
 pub(super) use staged::{Continuation, resume_graphics};
+pub(crate) use streams::SINGLE;
 pub use streams::StreamPermit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -899,7 +900,7 @@ impl Buffer {
     }
 }
 
-fn validate(chain: &CheckedChain<'_>, file: u64, buffers: &[Mapping]) -> io::Result<()> {
+pub(crate) fn validate(chain: &CheckedChain<'_>, file: u64, buffers: &[Mapping]) -> io::Result<()> {
     if chain.file() != file || buffers.is_empty() || buffers.len() != chain.handles().len() {
         return Err(invalid("incomplete or foreign G31 chain"));
     }

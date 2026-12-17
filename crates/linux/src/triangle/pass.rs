@@ -17,6 +17,14 @@ use g31_bifrost::triangle::SampleMode;
 use std::{io, sync::OnceLock};
 pub use stream::StreamCursor;
 
+/// The ordered GL path supplies a distinct proof when the work must
+/// fit per row band instead of in a single fragment job.
+pub(super) enum Work {
+    Ordinary,
+    Opaque,
+    Bands(super::batch::OpaqueBands),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ColorAttachment<'a> {
     pub buffer: &'a Buffer,
@@ -373,7 +381,17 @@ impl Device {
         external: Option<super::vertices::External<'_>>,
         mode: SampleMode,
     ) -> io::Result<Fence> {
-        self.issue_pass(dst, offset, load, ops, depth, inputs, external, mode, false)
+        self.issue_pass(
+            dst,
+            offset,
+            load,
+            ops,
+            depth,
+            inputs,
+            external,
+            mode,
+            Work::Ordinary,
+        )
     }
 
     #[allow(
@@ -390,7 +408,7 @@ impl Device {
         inputs: &[&Fence],
         external: Option<super::vertices::External<'_>>,
         mode: SampleMode,
-        bound_work: bool,
+        work: Work,
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if let Some(d) = depth
@@ -506,8 +524,11 @@ impl Device {
         let mut forward = super::batch::forward::Policy::new(
             self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
         );
-        forward.bound_work = bound_work;
-        forward.clip_budget = bound_work && self.1.clip_budget;
+        forward.bound_work = !matches!(work, Work::Ordinary);
+        if let Work::Bands(budget) = work {
+            forward.bands = Some(budget);
+        }
+        forward.clip_budget = forward.bound_work && self.1.clip_budget;
         forward.corner_budget = forward.clip_budget && self.1.corner_budget;
         for (op, color) in ops.iter().zip(&colors) {
             match op {

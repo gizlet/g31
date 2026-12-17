@@ -443,3 +443,54 @@ fn a_warm_submission_rebuilds_both_address_graphs_and_rewinds_the_tiler() {
 
 mod mixed;
 mod transient;
+
+#[test]
+fn ordered_tile_hits_require_the_exact_job_count_and_no_interrupted_checkout() {
+    use crate::triangle::{INPUT, gradient};
+    let pool = BatchPool {
+        ordered: true,
+        ..BatchPool::new()
+    };
+    let device = fixture().with_batch_pool(&pool);
+    let p = gradient().unwrap();
+    let draws = [BatchDraw {
+        program: &p,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }; 4];
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.link_blends().unwrap();
+    let stride = plan.fragment_bytes() as u32;
+    let sizes = Lengths {
+        ordered: true,
+        geometry: (4 * GEOMETRY_BYTES) as u32,
+        fragment: 3 * stride,
+        ..NORMAL
+    };
+    let old = reserve(&device, 12, sizes, &plan.code);
+    let expected = ids(&old);
+    retired(&device, old);
+    for other in [
+        Lengths {
+            fragment: 2 * stride,
+            ..sizes
+        },
+        Lengths {
+            ordered: false,
+            ..sizes
+        },
+    ] {
+        assert!(pool.take(&device, other, &plan.code).is_none());
+    }
+    for accepted in [true, false] {
+        let hot = acquire_tiled(&device, &plan, 3, true).unwrap();
+        assert!(hot.cache.hit());
+        assert_eq!(ids(&hot), expected);
+        if accepted {
+            retired(&device, hot);
+        }
+        // A rejected JS0 drops this warm checkout without publication.
+    }
+    assert!(pool.take(&device, sizes, &plan.code).is_none());
+    assert!(device.0.buffers.lock().unwrap().is_empty());
+}

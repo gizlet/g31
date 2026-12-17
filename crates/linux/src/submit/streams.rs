@@ -4,7 +4,7 @@ use super::*;
 
 // Single-sample Keep and Z/S restore each use a full VS+FS snapshot
 // pair before the final VS+FS. Layered snapshots take one job per plane set.
-const SINGLE: usize = 6;
+pub(crate) const SINGLE: usize = 6;
 // Indirect groups use one linear Keep copy plus helper, VS and FS.
 const INDIRECT: usize = 4;
 // Eight colors, packed Z/S, indirect GS patchers and both graphics slots.

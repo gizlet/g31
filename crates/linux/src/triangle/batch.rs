@@ -16,6 +16,7 @@ pub use packed::{
 mod pool;
 pub use pool::BatchPool;
 mod tiles;
+pub(super) use tiles::OpaqueBands;
 pub use tiles::OpaqueBudget;
 mod verify;
 use super::mrt;
@@ -641,7 +642,7 @@ impl<'a> Plan<'a> {
             return Err(invalid("invalid initial tiler context or heap"));
         }
         self.verify_code(mappings[2])?;
-        self.verify_opaque(image, mappings)?;
+        self.verify_opaque(image, mappings, offset, fragment)?;
         let direct = self.stream_push()?;
         let mut records = Vec::new();
         records
@@ -948,6 +949,27 @@ impl Device {
                 .retain(|source| !source.shares_image(dst));
         }
         plan.link_blends()?;
+        if let Some(budget) = plan.forward.bands {
+            if !inputs.is_empty()
+                || external.is_some()
+                || plan.suballocated
+                || plan.stream.is_some()
+                || !plan.sampled_planes.is_empty()
+                || !plan.extra.is_empty()
+                || plan.mrt.is_some()
+                || plan.mode != SampleMode::Single
+                || plan.order != StoreOrder::Rgba
+                || !plan.forward.bound_work
+                || !plan.forward.corner_budget
+                || draws.iter().any(|r| r.occlusion.is_some())
+            {
+                return Err(invalid("incompatible retained row pass"));
+            }
+            let rows = budget
+                .rows()
+                .ok_or(invalid("invalid retained row budget"))?;
+            return self.submit_bands(&plan, rows, dst, &textures, depth.map(|v| v.buffer));
+        }
         self.execute(
             &plan,
             dst,

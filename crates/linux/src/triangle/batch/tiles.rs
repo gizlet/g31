@@ -3,6 +3,7 @@
 use super::*;
 mod opaque;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
+pub(in crate::triangle) use opaque::OpaqueBands;
 pub use opaque::OpaqueBudget;
 
 // An embedded constant consumes instruction storage even though it does
@@ -23,9 +24,9 @@ fn fragment_cost(p: &Program) -> usize {
 }
 
 impl Device {
-    /// A merged pass cannot be split into tile rows. Charge every primitive
-    /// for the whole target, including the two triangles per intervening
-    /// clear. This is an admission test, never permission to elide draws.
+    /// A single fragment job must fit the entire merged pass. Charge
+    /// every primitive, including the two triangles per intervening clear.
+    /// The retained row path proves its complete schedule separately.
     pub fn fits_clear_batch<'a>(
         size: [u32; 2],
         draws: impl Iterator<Item = (&'a Program, usize)>,
@@ -313,6 +314,49 @@ fn partition(
     })
 }
 
+impl Partition {
+    // Fail before JS1 if any later root would consume a different BO,
+    // generation, address, extent or synchronization domain. The submit
+    // path independently repeats the same check at each ioctl boundary.
+    fn verify_pins(&self, file: u64, pins: &[&Buffer], vertex_end: usize) -> io::Result<()> {
+        let mut maps = Vec::new();
+        maps.try_reserve_exact(pins.len())
+            .map_err(io::Error::other)?;
+        maps.extend(pins.iter().map(|bo| bo.mapping()));
+        maps[..vertex_end].sort_unstable_by_key(|m| m.handle);
+        crate::submit::validate(&self.vertex, file, &maps[..vertex_end])?;
+        maps.sort_unstable_by_key(|m| m.handle);
+        for job in &self.jobs {
+            crate::submit::validate(job, file, &maps)?;
+        }
+        Ok(())
+    }
+
+    // Reserve the full chain before uploading or issuing anything. After
+    // JS1 acceptance a failed prefix is never retried or published.
+    fn issue<T, F>(
+        &self,
+        mut reserve: impl FnMut() -> io::Result<T>,
+        upload: impl FnOnce() -> io::Result<()>,
+        mut submit: impl FnMut(&CheckedChain<'_>, T, Option<&F>) -> io::Result<F>,
+    ) -> io::Result<F> {
+        let vt = reserve()?;
+        let mut tickets = Vec::new();
+        tickets
+            .try_reserve_exact(self.jobs.len())
+            .map_err(io::Error::other)?;
+        for _ in &self.jobs {
+            tickets.push(reserve()?);
+        }
+        upload()?;
+        let mut ready = submit(&self.vertex, vt, None)?;
+        for (job, ticket) in self.jobs.iter().zip(tickets) {
+            ready = submit(job, ticket, Some(&ready))?;
+        }
+        Ok(ready)
+    }
+}
+
 impl Device {
     fn submit_tiled(
         &self,
@@ -324,43 +368,98 @@ impl Device {
         if !(2..=MAX_JOBS).contains(&bands.jobs()) {
             return Err(invalid("invalid partition count"));
         }
+        self.issue_partition(plan, bands, dst, None, depth)
+            .map(|job| job.finish)
+    }
+
+    // Only the caller of this internal entry can establish that there are
+    // no external commands or input fences. The final graph validates the
+    // clear pairs, every bound and each relocated framebuffer independently.
+    pub(super) fn submit_bands(
+        &self,
+        plan: &Plan<'_>,
+        rows: Rows,
+        dst: &Buffer,
+        textures: &[&Buffer],
+        depth: Option<&Buffer>,
+    ) -> io::Result<super::super::Submitted> {
+        self.check_bands(plan, rows, dst, textures, depth)?;
+        self.issue_partition(plan, rows, dst, Some(textures), depth)
+    }
+
+    fn check_bands(
+        &self,
+        plan: &Plan<'_>,
+        rows: Rows,
+        dst: &Buffer,
+        textures: &[&Buffer],
+        depth: Option<&Buffer>,
+    ) -> io::Result<()> {
+        let local =
+            |bo: &Buffer| bo.file_id() == self.id() && bo.transfer_data() && !bo.is_imported();
+        if !(2..crate::submit::SINGLE).contains(&(rows.jobs() as usize))
+            || !plan.forward.bound_work
+            || plan.forward.bands.and_then(|budget| budget.rows()) != Some(rows)
+            || !pool::ordered_plan(plan)
+            || !plan.extra.is_empty()
+            || !plan.sampled_planes.is_empty()
+            || !local(dst)
+            || !plan.output_offset.is_multiple_of(64)
+            || u64::from(plan.output_offset)
+                .checked_add(plan.output_bytes)
+                .is_none_or(|end| end > dst.size())
+            || plan.depth.map(|z| z.mapping) != depth.map(Buffer::mapping)
+        {
+            return Err(invalid("invalid ordered tile pass"));
+        }
+        if let (Some(z), Some(bo)) = (plan.depth, depth)
+            && (!local(bo)
+                || bo.shares_image(dst)
+                || !(0.0..=1.0).contains(&z.depth)
+                || bo.size()
+                    < u64::from(crate::triangle::pass::footprint(
+                        plan.draws[0].triangle.size,
+                        z.stride,
+                    )?))
+        {
+            return Err(invalid("invalid ordered tile depth"));
+        }
+        if textures.iter().any(|bo| {
+            !local(bo) || bo.shares_image(dst) || depth.is_some_and(|z| bo.shares_image(z))
+        }) || plan
+            .textures
+            .iter()
+            .flatten()
+            .chain(plan.secondary.iter().flatten().copied())
+            .any(|t| t.plane().is_some() || t.external(0).is_some() || t.texels().is_some())
+        {
+            return Err(invalid("expected private ordered tile textures"));
+        }
+        Ok(())
+    }
+
+    fn issue_partition(
+        &self,
+        plan: &Plan<'_>,
+        bands: Rows,
+        dst: &Buffer,
+        ordered: Option<&[&Buffer]>,
+        depth: Option<&Buffer>,
+    ) -> io::Result<super::super::Submitted> {
         let pool::Scratch {
             geometry,
             fragment,
             code,
             heap,
             cache,
-        } = pool::acquire_tiled(self, plan, bands.jobs())?;
+        } = pool::acquire_tiled(self, plan, bands.jobs(), ordered.is_some())?;
         let sealed = partition(
             plan,
             bands,
             [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping),
             self.info().tiler_features,
         )?;
-        // Reserve the full chain before its first ioctl. Any failure,
-        // including a partially accepted prefix, drops the checkout.
-        let vt_ticket = self.reserve_job()?;
-        let mut tickets = Vec::new();
-        tickets
-            .try_reserve_exact(sealed.jobs.len())
-            .map_err(io::Error::other)?;
-        for _ in &sealed.jobs {
-            tickets.push(self.reserve_job()?);
-        }
-        geometry.write(0, sealed.draws.as_flattened())?;
-        fragment.write(0, &sealed.fragments)?;
-        if !cache.hit() {
-            code.write(0, &plan.code)?;
-        }
-        let mut ready = self.submit_reserved(
-            &sealed.vertex,
-            &[&geometry, &code, &heap],
-            &[],
-            Stage::VertexTiler,
-            ImageUse::None,
-            Some(vt_ticket),
-        )?;
-        let buffers = [
+        let fixed = [
             &geometry,
             &code,
             &heap,
@@ -368,22 +467,62 @@ impl Device {
             dst,
             depth.unwrap_or(dst),
         ];
-        let pins = &buffers[..5 + usize::from(depth.is_some())];
-        for (proof, ticket) in sealed.jobs.iter().zip(tickets) {
-            ready = self.submit_reserved(
-                proof,
-                pins,
-                &[&ready],
-                Stage::Fragment,
-                ImageUse::Fragment {
-                    samples: SampleReads::default(),
-                    writer: None,
-                },
-                Some(ticket),
-            )?;
+        let fixed = &fixed[..5 + usize::from(depth.is_some())];
+        let mut sampled = Vec::new();
+        let textures = ordered.unwrap_or_default();
+        let vertex_end = 3 + textures.len();
+        let pins = if textures.is_empty() {
+            fixed
+        } else {
+            sampled
+                .try_reserve_exact(fixed.len() + textures.len())
+                .map_err(io::Error::other)?;
+            sampled.extend_from_slice(&fixed[..3]);
+            sampled.extend_from_slice(textures);
+            sampled.extend_from_slice(&fixed[3..]);
+            &sampled
+        };
+        if ordered.is_some() {
+            sealed.verify_pins(self.id(), pins, vertex_end)?;
         }
-        cache.publish(&geometry, &fragment, code, heap, &ready);
-        Ok(ready)
+        let finish = sealed.issue(
+            || self.reserve_job(),
+            || {
+                geometry.write(0, sealed.draws.as_flattened())?;
+                fragment.write(0, &sealed.fragments)?;
+                if !cache.hit() {
+                    code.write(0, &plan.code)?;
+                }
+                Ok(())
+            },
+            |proof, ticket, prior| match prior {
+                None => self.submit_reserved(
+                    proof,
+                    &pins[..vertex_end],
+                    &[],
+                    Stage::VertexTiler,
+                    ImageUse::None,
+                    Some(ticket),
+                ),
+                Some(ready) => self.submit_reserved(
+                    proof,
+                    pins,
+                    &[ready],
+                    Stage::Fragment,
+                    ImageUse::Fragment {
+                        samples: SampleReads::default(),
+                        writer: None,
+                    },
+                    Some(ticket),
+                ),
+            },
+        )?;
+        cache.publish(&geometry, &fragment, code, heap, &finish);
+        Ok(super::super::Submitted {
+            geometry,
+            fragment,
+            finish,
+        })
     }
 }
 

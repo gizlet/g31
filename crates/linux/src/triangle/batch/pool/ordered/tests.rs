@@ -51,6 +51,57 @@ fn clear(n: u8) -> RectClear {
 }
 
 #[test]
+fn joining_respects_the_existing_row_limit_and_declines_before_submission() {
+    let d = fixture().with_forward_pixel_kill().with_corner_budget();
+    let color = Buffer::batch_fixture(&d, 8, MemoryKind::Data, 2560 * 480);
+    let z = Buffer::batch_fixture(&d, 9, MemoryKind::Data, 2560 * 480);
+    let dst = attachment(&color);
+    let p = program();
+    let image = d.sample_pair(&texture(&d, 12), &texture(&d, 13)).unwrap();
+    let pair = pass::quad(
+        dst,
+        [0; 4],
+        &p,
+        &[1.; 4],
+        Some(&image),
+        RasterState::default(),
+    );
+    let mut ops = Vec::new();
+    let mut chosen = None;
+    for i in 0..32 {
+        if i != 0 {
+            ops.push(RenderOp::Clear(clear(i)));
+        }
+        ops.extend(pair.map(RenderOp::Draw));
+        if let Some(budget) = band_budget(&ops, dst.size, true, 2, NonZeroU32::MAX) {
+            chosen = budget.rows();
+            break;
+        }
+    }
+    let rows = chosen.expect("a joined two-segment workload");
+    assert!((2..=3).contains(&rows.jobs()));
+    let limit = NonZeroU32::new(2).unwrap();
+    assert_ne!(rows.limited(limit), rows);
+    assert!(
+        d.try_render_banded_batch_at(dst, 0, [0; 4], &ops, Some(depth(&z)), true, 2, limit)
+            .unwrap()
+            .is_none()
+    );
+    assert!(band_budget(&ops, dst.size, true, 1, NonZeroU32::MAX).is_none());
+    let RenderOp::Clear(c) = &mut ops[2] else {
+        panic!()
+    };
+    c.color_mask = 7;
+    assert!(band_budget(&ops, dst.size, true, 2, NonZeroU32::MAX).is_none());
+    ops[2] = RenderOp::Clear(clear(1));
+    let RenderOp::Draw(r) = ops.last_mut().unwrap() else {
+        panic!()
+    };
+    r.draw.triangle.points[0][0] = 0.5;
+    assert!(band_budget(&ops, dst.size, true, 2, NonZeroU32::MAX).is_none());
+}
+
+#[test]
 fn scoped_view_rejects_nonlocal_inputs_and_incomplete_clear_boundaries() {
     let base = fixture().with_batch_pool(&BatchPool::new());
     let buffer = Buffer::batch_fixture(&base, 8, MemoryKind::Data, 2560 * 480);

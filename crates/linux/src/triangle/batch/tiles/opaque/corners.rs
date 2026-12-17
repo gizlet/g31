@@ -11,7 +11,7 @@ pub(super) struct Corners {
     work: u64,
 }
 
-fn count([width, height]: [u32; 2]) -> Option<u64> {
+pub(super) fn count([width, height]: [u32; 2]) -> Option<u64> {
     if ![width, height]
         .into_iter()
         .all(|v| (48..=16384).contains(&v) && v.is_multiple_of(16))
@@ -39,15 +39,20 @@ fn count([width, height]: [u32; 2]) -> Option<u64> {
 }
 
 fn exact(points: &[[f32; 2]; 3]) -> bool {
+    side(points).is_some()
+}
+
+// Missing lower corner means the upper rows carry more work.
+pub(super) fn side(points: &[[f32; 2]; 3]) -> Option<usize> {
     let mut mask = 0u8;
     for &[x, y] in points {
         if x.abs() != 1. || y.abs() != 1. {
-            return false;
+            return None;
         }
         let corner = u8::from(x > 0.) + 2 * u8::from(y > 0.);
         mask |= 1 << corner;
     }
-    mask.count_ones() == 3
+    (mask.count_ones() == 3).then(|| usize::from(mask & 3 != 3))
 }
 impl Corners {
     pub(super) fn new(size: [u32; 2], clear: &Program, clears: usize) -> Option<Self> {

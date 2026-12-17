@@ -501,3 +501,5 @@ fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
         assert!(partition(&plan, rows, maps, 0x809).is_err());
     }
 }
+
+mod bands;

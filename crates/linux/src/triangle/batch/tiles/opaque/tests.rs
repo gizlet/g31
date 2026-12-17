@@ -403,6 +403,7 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
     }
 }
 
+mod banded;
 mod edges;
 
 // One ULP at a quantized support boundary changes the decision for the

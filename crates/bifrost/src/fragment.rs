@@ -2,7 +2,7 @@
 //! changes the pixel-space framebuffer or the shared tiler context.
 use crate::{CLEAR_BYTES, Error, JobType, double, end, single, word};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rows {
     size: [u32; 2],
     rows: u32,
