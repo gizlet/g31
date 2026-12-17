@@ -347,6 +347,7 @@ fn disabled_or_segmented_paths_do_not_consume_or_refill_the_pool() {
     assert!(!eligible(&plan, false, &[], false));
     let lists = |trace| packed::Lists {
         trace,
+        scissored: false,
         blocks: vec![],
         data: vec![],
         shared: None,

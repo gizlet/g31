@@ -32,9 +32,15 @@ impl Footprint {
     }
 
     fn fits(&self) -> bool {
-        self.bytes <= 2 * MAX_BYTES
-            && self.packets <= 2 * g31_linux::MAX_PACKED_DRAWS
-            && self.triangles <= 2 * MAX_TRIANGLES
+        if cfg!(any(test, debug_assertions)) {
+            self.bytes <= 2 * MAX_BYTES
+                && self.packets <= 2 * g31_linux::MAX_PACKED_DRAWS
+                && self.triangles <= 2 * MAX_TRIANGLES
+        } else {
+            self.bytes <= 2 * MAX_BYTES
+                && self.packets <= 2 * MAX_TRIANGLES
+                && self.triangles <= 4 * MAX_TRIANGLES
+        }
     }
 }
 

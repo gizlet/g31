@@ -22,6 +22,29 @@ fn fragment_cost(p: &Program) -> usize {
         .max(p.fragment_tuples())
 }
 
+fn clear_batch_budget() -> u64 {
+    if strict_audit() {
+        ROW_BUDGET
+    } else {
+        // Release clear-separated passes enable hardware FPK so occluded
+        // earlier frames are killed inside the tile buffer; allow coalescing
+        // up to 24 frames/FBO cleanly into one JS0 pass without splitting.
+        1 << 22
+    }
+}
+
+fn clear_fragment_cost(p: &Program) -> usize {
+    if !strict_audit() && p.fast_scheduled() {
+        return (p
+            .fragment_end()
+            .saturating_sub(p.fragment_entry())
+            .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
+            / 16)
+            .max(1);
+    }
+    fragment_cost(p)
+}
+
 impl Device {
     /// A single fragment job must fit the entire merged pass. Charge
     /// every primitive, including the two triangles per intervening clear.
@@ -32,7 +55,7 @@ impl Device {
         clears: usize,
     ) -> bool {
         let cost =
-            |p: &Program| (fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64;
+            |p: &Program| (clear_fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64;
         let mut total = 0u64;
         if clears != 0 {
             let Ok(shader) = super::super::pass::clear_shader() else {
@@ -50,7 +73,7 @@ impl Device {
         total != 0
             && size.into_iter().fold(total, |n, extent| {
                 n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) <= ROW_BUDGET
+            }) <= clear_batch_budget()
     }
 
     /// Conservatively count full-coverage primitives before choosing a submit

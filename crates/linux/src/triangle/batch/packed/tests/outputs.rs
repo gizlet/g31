@@ -52,6 +52,7 @@ fn small_lists_and_tightly_spaced_instance_holes_keep_the_bulk_clear() {
         let layout = triangle::native::Layout::new(vertices, 6, 4).unwrap();
         let lists = Lists {
             trace: false,
+            scissored: false,
             blocks: vec![Block {
                 start: GEOMETRY_BYTES,
                 source: 0,

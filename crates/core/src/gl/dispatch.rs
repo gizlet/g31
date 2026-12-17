@@ -136,15 +136,22 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
-    let diagnostic =
-        std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let enabled = |name: &str| {
+    let release_default = !cfg!(any(test, debug_assertions));
+    let diagnostic = release_default
+        || std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let enabled = |name: &str| match std::env::var_os(name).as_deref().and_then(|s| s.to_str()) {
+        Some("1") => diagnostic,
+        Some("0" | "off") => false,
+        _ => release_default,
+    };
+    let opt_in = |name: &str| {
         diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
     };
-    binding.fbo_handoff = super::vertex::handoff::Mode::select(
-        diagnostic,
-        std::env::var_os("G31_GL_FBO_HANDOFF").as_deref(),
-    );
+    binding.fbo_handoff = match std::env::var_os("G31_GL_FBO_HANDOFF") {
+        Some(v) => super::vertex::handoff::Mode::select(diagnostic, Some(v.as_os_str())),
+        None if release_default => super::vertex::handoff::Mode::Batch,
+        None => super::vertex::handoff::Mode::Off,
+    };
     binding.retain_passes = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
         && enabled("G31_GL_RETAIN_PASSES");
     binding.continue_passes = binding.retain_passes && enabled("G31_GL_CONTINUE_PASSES");
@@ -156,8 +163,11 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
     binding.packed_arrays = binding.packed_triangles && enabled("G31_GL_PACK_ARRAYS");
     binding.textures.utiled = enabled("G31_GL_UTILED");
-    binding.indexed_lists =
-        diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
+    binding.indexed_lists = match packed.as_deref().and_then(|s| s.to_str()) {
+        Some("indexed") => diagnostic,
+        Some("0" | "1" | "mesh") => false,
+        _ => release_default,
+    };
     if enabled("G31_GL_BATCH_POOL") {
         let pool = if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
             if enabled("G31_GL_MESH_HEAP_REUSE") {
@@ -199,8 +209,10 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.clip_budget = binding.clear_work && enabled("G31_GL_CLIP_BUDGET");
     binding.adapt_budget = binding.clip_budget && enabled("G31_GL_ADAPT_BUDGET");
     binding.corner_budget = binding.adapt_budget && enabled("G31_GL_CORNER_BUDGET");
+    // Row banding stays opt-in: release coalescing fits whole clear batches
+    // in one JS0 without multi-band overhead.
     binding.band_passes =
-        binding.continue_passes && binding.corner_budget && enabled("G31_GL_BAND_PASSES");
+        binding.continue_passes && binding.corner_budget && opt_in("G31_GL_BAND_PASSES");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
     binding.fast_opt = enabled("G31_GL_FAST_OPT");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {

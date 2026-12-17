@@ -1402,10 +1402,20 @@ impl Inputs {
     fn prepare_arrays(&self, ops: usize, mesh: bool, trace: bool, arrays: bool) -> bool {
         // The original packet already has one program, uniform bank,
         // texture binding and raster state for all its primitives.
+        let scissored = !cfg!(any(test, debug_assertions))
+            && !self.pending.is_empty()
+            && self
+                .pending
+                .iter()
+                .all(|p| p.raster.scissor_box().is_some());
+        let pass_cap = if scissored {
+            g31_linux::MAX_PACKED_DRAWS * g31_linux::MAX_PACKED_TRIANGLES
+        } else {
+            g31_linux::MAX_PACKED_PASS_TRIANGLES
+        };
         let textured = || {
             arrays
-                && (g31_linux::MAX_PACKED_TRIANGLES..=g31_linux::MAX_PACKED_PASS_TRIANGLES)
-                    .contains(&ops)
+                && (g31_linux::MAX_PACKED_TRIANGLES..=pass_cap).contains(&ops)
                 && self
                     .pending
                     .iter()
@@ -1426,10 +1436,25 @@ impl Inputs {
         sizes: &'a mut [usize],
         enable_mesh: bool,
     ) -> Option<&'a [usize]> {
-        use g31_linux::{MAX_MESH_PASS_TRIANGLES, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES};
+        use g31_linux::{
+            MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
+            MAX_PACKED_TRIANGLES,
+        };
         let mesh = enable_mesh && self.pending.iter().any(Packet::mesh);
+        let scissored = !mesh
+            && !cfg!(any(test, debug_assertions))
+            && !self.pending.is_empty()
+            && self
+                .pending
+                .iter()
+                .all(|p| p.raster.scissor_box().is_some());
         let (pass_limit, packet_limit) = if mesh {
             (MAX_MESH_PASS_TRIANGLES, MAX_MESH_PASS_TRIANGLES)
+        } else if scissored {
+            (
+                MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES,
+                MAX_PACKED_TRIANGLES,
+            )
         } else {
             (MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES)
         };

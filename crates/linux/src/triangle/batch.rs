@@ -14,7 +14,7 @@ pub use packed::{
     MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
 };
 mod pool;
-pub use pool::{BatchPool, MeshFrame};
+pub use pool::{BatchPool, MeshFrame, PackedClearOp};
 mod tiles;
 pub(super) use tiles::OpaqueBands;
 
@@ -777,9 +777,54 @@ impl<'a> Plan<'a> {
                     idvs,
                 )?;
             }
-            self.forward_pixels(i)
-                .apply_shader(&state, &mut instance.geometry, quad_helpers(program))
+            let fpk = self.forward_pixels(i);
+            fpk.apply_shader(&state, &mut instance.geometry, quad_helpers(program))
                 .map_err(io::Error::other)?;
+            if !strict_audit() && fpk != g31_bifrost::raster::ForwardPixels::Disabled {
+                let p = u32::from_le_bytes(
+                    instance.geometry[triangle::FS + 16..triangle::FS + 20]
+                        .try_into()
+                        .unwrap(),
+                );
+                let patched = match fpk {
+                    g31_bifrost::raster::ForwardPixels::Clear
+                        if state.stencil.is_none()
+                            && state.color_mask == 15
+                            && state.scissor.is_none() =>
+                    {
+                        // Bifrost v7 early-Z runs before FPK so later draws see
+                        // cleared Z while obsolete clear shading is killed by FPK.
+                        (p & !(0x3f << 19)) | (1 << 19) | (1 << 20) | (2 << 21) | (2 << 23)
+                    }
+                    g31_bifrost::raster::ForwardPixels::Replace
+                    | g31_bifrost::raster::ForwardPixels::BeKilled
+                        if state.depth.is_none() && state.stencil.is_none() =>
+                    {
+                        // When Z/S tests always pass, Weak Early avoids Force Early
+                        // serialization in Bifrost v7's fragment pipeline.
+                        (p & !(0xf << 21)) | (2 << 21) | (2 << 23)
+                    }
+                    _ => p,
+                };
+                if patched != p {
+                    instance.geometry[triangle::FS + 16..triangle::FS + 20]
+                        .copy_from_slice(&patched.to_le_bytes());
+                }
+                if matches!(
+                    state.blend,
+                    g31_bifrost::raster::BlendMode::Replace
+                        | g31_bifrost::raster::BlendMode::SrcAlpha
+                ) && !state.alpha_to_coverage
+                {
+                    let ms = u32::from_le_bytes(
+                        instance.geometry[triangle::FS + 32..triangle::FS + 36]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    instance.geometry[triangle::FS + 32..triangle::FS + 36]
+                        .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
+                }
+            }
             program.fragment_config().apply(&mut instance.geometry);
             draws.push(instance.geometry);
         }

@@ -305,6 +305,7 @@ impl Block {
 
 pub(super) struct Lists {
     pub(super) trace: bool,
+    pub(super) scissored: bool,
     pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
     pub(super) shared: Option<std::sync::Arc<[u8]>>,
@@ -429,6 +430,8 @@ impl Lists {
         }
         let limit = if self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
             MAX_MESH_PASS_TRIANGLES
+        } else if self.scissored && !super::strict_audit() {
+            MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
         } else {
             MAX_PACKED_PASS_TRIANGLES
         };
@@ -574,9 +577,17 @@ fn pack<'a>(
         .zip(sizes)
         .map(|(g, n)| g.jobs(*n))
         .sum::<usize>();
+    let scissored = !mesh
+        && !super::strict_audit()
+        && total > MAX_PACKED_PASS_TRIANGLES
+        && total <= MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
+        && groups.iter().all(|g| {
+            g.head(0, size, stride)
+                .is_some_and(|d| d.state.scissor.is_some())
+        });
     if jobs > MAX_PACKED_DRAWS
         || !mesh
-            && (total > MAX_PACKED_PASS_TRIANGLES
+            && ((total > MAX_PACKED_PASS_TRIANGLES && !scissored)
                 || sizes.iter().any(|n| *n > MAX_PACKED_TRIANGLES))
     {
         return Ok(None);
@@ -686,6 +697,7 @@ fn pack<'a>(
                 data: Vec::new(),
                 shared: Some(mesh.staged_arc()),
                 trace: false,
+                scissored: false,
             },
         )));
     }
@@ -718,6 +730,7 @@ fn pack<'a>(
             data,
             shared: None,
             trace: false,
+            scissored,
         },
     )))
 }

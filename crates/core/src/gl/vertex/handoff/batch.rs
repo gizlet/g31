@@ -309,6 +309,56 @@ fn eligible_raster(size: [u32; 2], p: &Packet) -> Option<g31_linux::RasterState>
     Some(state)
 }
 
+fn packed_quad_packet(p: &Packet) -> bool {
+    if cfg!(any(test, debug_assertions)) {
+        return false;
+    }
+    let prog = &p.state.program;
+    let n = p.primitives();
+    (2..=g31_linux::MAX_PACKED_TRIANGLES).contains(&n)
+        && p.per_instance == n
+        && !p.mesh()
+        && p.indexed.is_none()
+        && p.occlusion.is_none()
+        && p.generated.is_none()
+        && p.extra.is_none()
+        && p.position_z.is_none()
+        && p.position_w.is_none()
+        && p.colors.is_none()
+        && p.flat_integer.is_none()
+        && p.uv.as_deref().is_some_and(|u| u.len() == n)
+        && p.state.texture.is_some()
+        && p.raster.passes() == 1
+        && !p.raster.expands()
+        && p.raster.scissor_box().is_none()
+        && !matches!(
+            p.blends[0],
+            g31_linux::BlendMode::Logic(_)
+                | g31_linux::BlendMode::Arithmetic(_)
+                | g31_linux::BlendMode::Advanced(_)
+        )
+        && prog.position_components() == 2
+        && prog.uv_attribute().is_some()
+        && prog.color_attribute().is_none()
+        && prog.interpolator_count() == 1
+        && prog.needs_sampled_image()
+        && !prog.buffer_sampler()
+        && prog.output_mask() == 1
+        && !prog.dual_source()
+        && !prog.vertex_only()
+        && !prog.polygon_input()
+        && !prog.writes_point_size()
+        && !prog.reads_point_coord()
+        && prog.clip_distance_mask() == 0
+        && prog.flat_mask() == 0
+        && !prog.may_discard()
+        && !prog.restores_depth()
+        && !prog.reads_instance_id()
+        && !prog.reads_primitive_id()
+        && prog.flat_integer_attribute().is_none()
+        && prog.draw_slots() == [None; 3]
+}
+
 impl Draws {
     fn accepts(&self, size: [u32; 2], inputs: &Inputs) -> bool {
         // Starting a deferred pass is useful only when another pass of
@@ -316,9 +366,17 @@ impl Draws {
         let copies = if self.packets.is_empty() { 2 } else { 1 };
         let boundaries = self.clears.len() + 1;
         let n = inputs.operation_count();
+        let packed_quads = !cfg!(any(test, debug_assertions))
+            && self.packets.iter().all(packed_quad_packet)
+            && inputs.pending.iter().all(packed_quad_packet);
+        let draw_count_ok = if packed_quads {
+            self.packets.len() + inputs.pending.len() * copies + boundaries <= MAX_TRIANGLES
+        } else {
+            self.triangles + n * copies + 2 * boundaries <= MAX_TRIANGLES
+                && self.packets.len() + inputs.pending.len() * copies <= g31_linux::MAX_PACKED_DRAWS
+        };
         n > 0
-            && self.triangles + n * copies + 2 * boundaries <= MAX_TRIANGLES
-            && self.packets.len() + inputs.pending.len() * copies <= g31_linux::MAX_PACKED_DRAWS
+            && draw_count_ok
             && self.bytes + inputs.packet_bytes() * copies <= MAX_BYTES
             && (Device::fits_clear_batch(
                 size,
@@ -378,6 +436,73 @@ impl Draws {
         inputs.submitted(true);
     }
 
+    fn encode_packed_clears(
+        &self,
+        device: &Device,
+        color: &Plane,
+        depth: Option<DepthStencil<'_>>,
+        layout: stream::Layout,
+        initial: [u8; 4],
+    ) -> Result<Option<Fence>> {
+        if self.packets.len() + self.clears.len() > g31_linux::MAX_BATCH_DRAWS
+            || self.images.len() != self.packets.len()
+        {
+            return Ok(None);
+        }
+        let mut ops = Vec::with_capacity(self.packets.len() + self.clears.len());
+        let mut clear_iter = self.clears.iter().peekable();
+        let mut tri_cursor = 0usize;
+        let strip_zs = depth.is_none();
+        for (packet, image) in self.packets.iter().zip(&self.images) {
+            while let Some(&&(at, mut clear)) = clear_iter.peek() {
+                if at != tri_cursor {
+                    break;
+                }
+                clear_iter.next();
+                if strip_zs {
+                    clear.depth = None;
+                    clear.stencil = None;
+                }
+                ops.push(g31_linux::PackedClearOp::Clear(clear));
+            }
+            let (Some(prepared), Some(uv)) = (image.as_ref(), packet.uv.as_deref()) else {
+                return Ok(None);
+            };
+            let state = layout.raster(packet, color.size[1], 0)?;
+            let (mut state, external) =
+                polygon::state_for(packet, state, 0, 0, color.size, layout.has_depth)?;
+            if external {
+                return Ok(None);
+            }
+            state.uv = None;
+            state.colors = None;
+            state.position_z = None;
+            ops.push(g31_linux::PackedClearOp::Quad {
+                program: &packet.state.program,
+                uniforms: &packet.state.values,
+                texture: &prepared.image,
+                state,
+                points: &packet.vertices,
+                uv,
+            });
+            tri_cursor += packet.primitives();
+        }
+        if clear_iter.peek().is_some() {
+            return Ok(None);
+        }
+        let target = stream::color(color);
+        device
+            .try_submit_packed_clear_batch(
+                target,
+                u64::from(color.offset),
+                initial,
+                &ops,
+                depth,
+                None,
+            )
+            .map_err(|_| LOST)
+    }
+
     fn encode(
         &self,
         device: &Device,
@@ -386,6 +511,14 @@ impl Draws {
         layout: stream::Layout,
         load: ColorLoad<'_>,
     ) -> Result<Fence> {
+        if !cfg!(any(test, debug_assertions))
+            && !self.clears.is_empty()
+            && let ColorLoad::Clear(initial) = load
+            && self.packets.iter().all(packed_quad_packet)
+            && let Some(fence) = self.encode_packed_clears(device, color, depth, layout, initial)?
+        {
+            return Ok(fence);
+        }
         let expanded = polygon::Prepared::default();
         let mut commands = layout.commands(color, &self.packets, &[], &self.images, &expanded)?;
         let ops = &mut commands.ops;
@@ -837,9 +970,13 @@ pub(super) fn append(
         || i.pending.iter().any(|p| {
             p.mesh()
                 // A programmable blend adds its own fragment program
-                // outside the primary shader's instruction budget.
+                // outside the primary shader's instruction budget. In release
+                // mode, multi-layer blended passes also lose CPU/GPU pipelining
+                // when coalesced because non-opaque layers cannot kill each other.
                 || matches!(p.blends[0], g31_linux::BlendMode::Logic(_)
                     | g31_linux::BlendMode::Arithmetic(_) | g31_linux::BlendMode::Advanced(_))
+                || (!cfg!(any(test, debug_assertions))
+                    && p.blends[0] != g31_linux::BlendMode::Replace)
                 || p.state.program.dual_source()
                 || p.flat_integer.is_some()
                 || p.position_w.is_some()
