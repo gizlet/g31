@@ -1712,6 +1712,39 @@ guard words. The final value is −16,777,217. Each signed image case
 also checks 1,792 framebuffer pixels. The host tests cannot
 establish actual cache visibility, prefetch or physical contention.
 
+## Offscreen submission timeline
+
+The [render-node probe](../tools/probe/src/timeline.rs) accepts
+`--submit --timeline FRAMES DEPTH` and `--submit --untraced FRAMES DEPTH`
+after the render node. The workload uses 1–4096 measured frames, one or
+two in flight, four warmup frames, and two alternating 640 × 480 RGBA8
+targets. A frame changes both the background and triangle color. Each
+returned frame ID maps to one draw batch. The caller drains the FIFO
+inside the measured interval and checks the latest image and trailing
+guard of both targets afterward. This short diagnostic does not meet the
+full qualification sampling protocol.
+
+The [recorder](../crates/linux/src/trace.rs) belongs to the selected
+device view. Labels follow the view through worker handoffs. Every
+attempt to enter SUBMIT gets the ID of its own fence. The input IDs,
+allocation generations, byte capacities and process-local reservation
+identities come from the checked pins. A repeated reservation is evidence
+of sharing. Determining why the kernel ordered two jobs requires additional
+evidence. No virtual address, raw handle or descriptor is exported.
+The recorder is bounded to 8192 submissions and 256 allocation and
+dependency references per submission. Truncation invalidates the capture
+without changing ioctl results.
+
+The two chains in a successful frame must contain the original three JS1
+and five JS0 objects, the JS1 dependency and the correct output image.
+All wall times use CLOCK_MONOTONIC in nanoseconds. Thread CPU deltas around
+the ioctl use CLOCK_THREAD_CPUTIME_ID. The first terminal sync_file read
+can precede dependency resolution or postflight checks. `published_ns`
+marks the start of publishing the resulting status. `fence_seen_ns` follows
+the caller's successful wait. The recorder adds no GPU markers or waits.
+GPU execution intervals stay null. Neither these host windows nor a gain
+in drained throughput establishes simultaneous hardware execution.
+
 ## GLES indirect draws
 
 The diagnostic ES path accepts `glDrawArraysIndirect` and

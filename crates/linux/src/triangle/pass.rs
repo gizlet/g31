@@ -485,7 +485,7 @@ impl Device {
             }
         };
         let mut forward = super::batch::forward::Policy::new(
-            self.3 && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
+            self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
         );
         for (op, color) in ops.iter().zip(&colors) {
             match op {

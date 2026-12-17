@@ -214,6 +214,7 @@ name = "g31-probe"
 version = "0.1.0"
 dependencies = [
  "g31-linux",
+ "libc",
  "serde_json",
 ]
 

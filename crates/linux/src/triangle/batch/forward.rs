@@ -7,7 +7,9 @@ impl Device {
     /// Enable forward pixel kill on this device view's eligible GL passes.
     /// No state is changed on the render file or any sibling device view.
     pub fn with_forward_pixel_kill(&self) -> Self {
-        Self(self.0.clone(), self.1.clone(), self.2.clone(), true)
+        let mut view = self.clone();
+        view.1.forward_pixels = true;
+        view
     }
 }
 

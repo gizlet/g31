@@ -93,7 +93,7 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
     ) -> Self {
         let mut once = self.clone();
-        if let Some(pool) = once.2.as_mut() {
+        if let Some(pool) = once.1.pool.as_mut() {
             pool.ordered = !dst.bgra
                 && dst.buffer.file_id() == self.id()
                 && !dst.buffer.is_imported()

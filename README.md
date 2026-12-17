@@ -188,6 +188,10 @@ ICD exposes platform extensions only in explicit diagnostic mode.
   runs only the periodic lookup probe. It returns 64 pairs of raw FP32
   sine and cosine words in phase order after checking a second range of
   inputs with the same low six bits.
+  Use `g31-probe /dev/dri/renderD128 --submit --timeline 128 2` to
+  [correlate physical submissions](docs/architecture.md#offscreen-submission-timeline)
+  for 128 frames with at most two frames in flight. Replace `--timeline`
+  with `--untraced` to measure the same work without recording the chains.
 
 ```console
 cargo run --release --offline --locked -p xtask -- bench --profile host --plan profiles/bench.toml

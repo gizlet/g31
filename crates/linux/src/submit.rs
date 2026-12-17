@@ -301,6 +301,7 @@ impl Reservation {
     fn pending(self, deps: Vec<Fence>, buffers: Vec<Buffer>) -> (Pending, OwnedFd) {
         let pending = Pending {
             _permit: self.permit,
+            trace: None,
             fence: self.fence,
             deps,
             buffers,
@@ -618,6 +619,7 @@ impl Leases {
 
 struct Pending {
     _permit: Permit,
+    trace: Option<crate::trace::Ticket>,
     fence: Fence,
     deps: Vec<Fence>,
     buffers: Vec<Buffer>,
@@ -655,7 +657,14 @@ impl Pending {
                 self.export_attempts += 1;
             }
             self.observed = match self.file.as_ref().map(observe) {
-                Some(Ok(status)) if status != Status::Unknown => status,
+                Some(Ok(status)) if status != Status::Unknown => {
+                    if status != Status::Active
+                        && let Some(trace) = &self.trace
+                    {
+                        trace.observe(status);
+                    }
+                    status
+                }
                 Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => return false,
                 None if self.export_attempts < 3 => return false,
                 _ => {
@@ -715,7 +724,7 @@ impl Pending {
         // following draw may immediately need the same texture budget.
         // Other active jobs retain their own Arc for any shared storage.
         self.buffers.clear();
-        self.fence.finish(result);
+        self.publish(result);
         if let Some(draw) = draw {
             draw.advance(&self.fence);
         }
@@ -948,6 +957,7 @@ impl Device {
         drm::SYNC_IMPORT.call(&self.0.fd, &mut arg)?;
         progress.enqueue(Pending {
             _permit: permit,
+            trace: None,
             fence: fence.clone(),
             deps: vec![],
             buffers: vec![],
@@ -1080,6 +1090,15 @@ impl Device {
         let (mut pending, spare) = reservation.pending(deps, buffers);
         let fence = pending.fence.clone();
         let mut req = request(chain, stage, &in_syncs, fence.0.handle)?;
+        let trace = self.1.trace.as_ref().and_then(|scope| {
+            scope.prepare(
+                &fence,
+                stage,
+                req.requirements,
+                &pending.deps,
+                &pending.buffers,
+            )
+        });
         // Hold map locks in handle order so a CPU transfer cannot start
         // between its WAIT_BO check and the job entering the reservation.
         let locks = pending
@@ -1093,7 +1112,15 @@ impl Device {
         pending.leases = usage.reserve()?;
         pending.leases.check = check;
         memory::memory_barrier();
-        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+        let mut submit = || drm::SUBMIT.call(&self.0.fd, &mut req);
+        let result = if let Some(trace) = trace {
+            let (result, ticket) = trace.issue(submit);
+            pending.trace = ticket;
+            result
+        } else {
+            submit()
+        };
+        if let Err(error) = result {
             // Cancel only this ioctl's reservations. A visibility write
             // accepted by an earlier job retains its unpublished state.
             std::mem::take(&mut pending.leases).release(true);
@@ -1302,6 +1329,7 @@ pub(crate) mod faults {
     mod streams;
     mod tiles;
     mod timestamp;
+    mod trace;
     mod visibility_pair;
     mod workgroup;
 
@@ -1337,7 +1365,7 @@ pub(crate) mod faults {
                 timestamp_frequency: None,
             },
         });
-        Device(render, None, None, false)
+        Device(render, Default::default())
     }
     fn pending(device: &Device, deps: Vec<Fence>) -> Pending {
         let id = next_id().unwrap();
@@ -1351,6 +1379,7 @@ pub(crate) mod faults {
         }));
         Pending {
             _permit: Permit::take(&Arc::new(AtomicUsize::new(0))).unwrap(),
+            trace: None,
             fence,
             deps,
             buffers: vec![Buffer::retirement_fixture(device)],

@@ -1,5 +1,7 @@
 //! Opt-in hardware probe. Never fall back to software devices.
 mod formats;
+mod scene;
+mod timeline;
 
 use g31_linux::{Device, DeviceInfo, MemoryKind};
 use serde_json::{Value, json};
@@ -52,16 +54,31 @@ fn node_name(s: &str) -> bool {
 }
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let (node, submit, trig) = match args.as_slice() {
-        [n] if node_name(n) => (n, false, false),
-        [n, s] if node_name(n) && s == "--submit" => (n, true, false),
-        [n, s, t] if node_name(n) && s == "--submit" && t == "--trig" => (n, true, true),
+    let (node, submit, trig, run) = match args.as_slice() {
+        [n] if node_name(n) => (n, false, false, None),
+        [n, s] if node_name(n) && s == "--submit" => (n, true, false, None),
+        [n, s, t] if node_name(n) && s == "--submit" && t == "--trig" => (n, true, true, None),
+        [n, s, t, f, d]
+            if node_name(n)
+                && s == "--submit"
+                && matches!(t.as_str(), "--timeline" | "--untraced") =>
+        {
+            let Some(config) = timeline::Config::parse(t, f, d) else {
+                eprintln!("expected 1..=4096 frames and depth 1 or 2");
+                return ExitCode::from(2);
+            };
+            (n, true, false, Some(config))
+        }
         _ => {
-            eprintln!("usage: g31-probe /dev/dri/renderD128 [--submit [--trig]]");
+            eprintln!(
+                "usage: g31-probe /dev/dri/renderD128 [--submit [--trig | --timeline FRAMES DEPTH | --untraced FRAMES DEPTH]]"
+            );
             return ExitCode::from(2);
         }
     };
-    let result = if trig {
+    let result = if let Some(config) = run {
+        timeline::run(Path::new(node), config)
+    } else if trig {
         let path = Path::new(node);
         Device::open(path).and_then(|device| {
             let mut value = metadata(

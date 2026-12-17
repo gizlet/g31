@@ -152,9 +152,9 @@ fn view_selection_is_local_and_preserved_by_both_device_decorators() {
             .with_forward_pixel_kill(),
     ] {
         assert_eq!(copy.id(), d.id());
-        assert!(copy.3 && copy.1.is_some() && copy.2.is_some());
+        assert!(copy.1.forward_pixels && copy.1.encoder.is_some() && copy.1.pool.is_some());
     }
-    assert!(!d.3);
+    assert!(!d.1.forward_pixels);
 }
 
 #[test]

@@ -60,7 +60,9 @@ impl Device {
     /// Select this cache only for the returned view. Clones of the original
     /// device and clients of other render files do not inherit the policy.
     pub fn with_batch_pool(&self, pool: &BatchPool) -> Self {
-        Self(self.0.clone(), self.1.clone(), Some(pool.clone()), self.3)
+        let mut view = self.clone();
+        view.1.pool = Some(pool.clone());
+        view
     }
 }
 
@@ -343,7 +345,7 @@ pub(super) fn acquire<'a>(
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
     let heap = plan.heap_bytes()?;
-    let ordered = device.2.as_ref().is_some_and(|pool| pool.ordered);
+    let ordered = device.1.pool.as_ref().is_some_and(|pool| pool.ordered);
     let eligible = eligible(plan, external, inputs, ordered);
     let sizes = Lengths {
         geometry,
@@ -353,7 +355,8 @@ pub(super) fn acquire<'a>(
         separate_heap: eligible
             && u64::from(heap) >= LIMIT
             && device
-                .2
+                .1
+                .pool
                 .as_ref()
                 .is_some_and(|pool| pool.mesh != MeshMode::Off)
             && plan.packed.is_some_and(packed::Lists::has_indexed),
@@ -368,7 +371,7 @@ fn checkout<'a>(
     eligible: bool,
     mut allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
-    let pool = device.2.as_ref().filter(|_| eligible);
+    let pool = device.1.pool.as_ref().filter(|_| eligible);
     if let Some(pool) = pool
         && device.is_lost()
     {

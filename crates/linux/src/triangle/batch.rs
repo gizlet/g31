@@ -993,7 +993,7 @@ impl Device {
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
         let graph = plan.graph(&image, mappings)?;
         let assembled = verify::dispatch(
-            self.1.as_ref(),
+            self.1.encoder.as_ref(),
             plan,
             external.is_some() || patches.is_some(),
             graph,

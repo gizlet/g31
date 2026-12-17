@@ -109,10 +109,17 @@ impl Drop for Continuation {
 }
 
 impl Pending {
+    pub(super) fn publish(&self, status: Status) {
+        if let Some(trace) = &self.trace {
+            trace.publish(status);
+        }
+        self.fence.finish(status);
+    }
+
     pub(super) fn fail(&self, status: Status) {
         // A quarantined helper can retain storage indefinitely. Immediately
         // inform its client even if actual retirement is still unobservable.
-        self.fence.finish(status);
+        self.publish(status);
         if let Some(draw) = &self.leases.draw {
             draw.output.finish(status);
         }

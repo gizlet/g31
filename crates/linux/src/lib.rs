@@ -13,6 +13,7 @@ mod records;
 mod submit;
 mod tiled;
 mod timing;
+pub mod trace;
 mod triangle;
 mod uapi;
 mod visibility;
@@ -106,7 +107,17 @@ pub struct DeviceInfo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Device(Arc<Render>, Option<BatchEncoder>, Option<BatchPool>, bool);
+pub struct Device(Arc<Render>, View);
+
+/// Per-caller policies travel with the view, including through queued
+/// continuations. The underlying render file remains shared.
+#[derive(Clone, Debug, Default)]
+struct View {
+    encoder: Option<BatchEncoder>,
+    pool: Option<BatchPool>,
+    forward_pixels: bool,
+    trace: Option<Arc<trace::Scope>>,
+}
 
 pub use g31_execution::BatchEncoder;
 
@@ -177,18 +188,15 @@ impl Device {
                     })
                 },
             )
-            .map(|render| Self(render, None, None, false))
+            .map(|render| Self(render, View::default()))
     }
 
     /// Select an encoder only for the caller's GL pass. Other clients of
     /// the same DRM file, in particular Vulkan queues, keep their own mode.
     pub fn with_batch_encoder(&self, encoder: &BatchEncoder) -> Self {
-        Self(
-            self.0.clone(),
-            Some(encoder.clone()),
-            self.2.clone(),
-            self.3,
-        )
+        let mut view = self.clone();
+        view.1.encoder = Some(encoder.clone());
+        view
     }
 
     pub fn id(&self) -> u64 {

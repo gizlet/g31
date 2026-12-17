@@ -44,7 +44,7 @@ fn reuse_requires_exact_executable_bytes_sizes_device_and_context() {
     assert!(!cold.cache.hit());
     let expected = ids(&cold);
     retired(&d, cold);
-    assert!(original.2.is_none());
+    assert!(original.1.pool.is_none());
     assert!(BatchPool::new().take(&d, NORMAL, PROGRAM).is_none());
     assert!(p.take(&fixture(), NORMAL, PROGRAM).is_none());
     let mut changed = PROGRAM.to_vec();

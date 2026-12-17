@@ -89,7 +89,7 @@ impl Device {
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         commands.extend(draws.iter().map(|d| d.draw));
         let mut plan = Plan::new(&commands)?;
-        plan.forward = forward::Policy::new(self.3);
+        plan.forward = forward::Policy::new(self.1.forward_pixels);
         plan.packed = Some(&lists);
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
