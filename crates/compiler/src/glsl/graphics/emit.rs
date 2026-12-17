@@ -1554,6 +1554,12 @@ fn build(
         }
     }
     emitter.stage(varying, clip, colors)?;
+    if shader.mesh_alu
+        && clip == 0
+        && let Some(value) = varying.value
+    {
+        emitter.compact_mesh(value);
+    }
     Ok(StageCode {
         returns: encode_ops(&emitter.instructions, code)?,
         cuts: emitter.cuts,

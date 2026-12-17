@@ -139,6 +139,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
     let diagnostic =
         std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let enabled = |name: &str| {
+        diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
+    };
     binding.fbo_handoff = super::vertex::handoff::Mode::select(
         diagnostic,
         std::env::var_os("G31_GL_FBO_HANDOFF").as_deref(),
@@ -147,21 +150,21 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         && std::env::var_os("G31_GL_TILE_ROWS").as_deref() == Some(std::ffi::OsStr::new("force"));
     let packed = std::env::var_os("G31_GL_PACKED");
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
-    if diagnostic
-        && std::env::var_os("G31_GL_BATCH_POOL").as_deref() == Some(std::ffi::OsStr::new("1"))
-    {
-        binding.batch_pool = Some(g31_linux::BatchPool::new());
-    }
     binding.indexed_lists =
         diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
+    if enabled("G31_GL_BATCH_POOL") {
+        binding.batch_pool = Some(if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
+            g31_linux::BatchPool::with_transient_heaps()
+        } else {
+            g31_linux::BatchPool::new()
+        });
+    }
     binding.mesh_lists = binding.indexed_lists
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
     binding.trace_lists = binding.mesh_lists
         && std::env::var_os("G31_GL_LIST_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let enabled = |name: &str| {
-        diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
-    };
     binding.forward_pixels = enabled("G31_GL_FPK");
+    binding.mesh_alu = enabled("G31_GL_MESH_ALU");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
@@ -1062,6 +1065,36 @@ mod tests {
     }
     const VS: &str = include_str!("../../../compiler/tests/shaders/gradient.vert");
     const FS: &str = include_str!("../../../compiler/tests/shaders/gradient.frag");
+    #[test]
+    fn mesh_schedule_is_selected_at_link_only_in_a_diagnostic_context() {
+        let enabled = |key: &str| std::env::var_os(key).is_some_and(|v| v == "1");
+        let mesh = enabled("G31_DIAGNOSTIC") && enabled("G31_GL_MESH_ALU");
+        let v = include_str!("../../../compiler/tests/shaders/four.vert");
+        let f = include_str!("../../../compiler/tests/shaders/four.frag");
+        let mut vs = g31_compiler::graphics::compile_shader(Stage::Vertex, v).unwrap();
+        let fs = g31_compiler::graphics::compile_shader(Stage::Fragment, f).unwrap();
+        if mesh {
+            vs.enable_mesh_alu();
+        }
+        let expected = g31_compiler::graphics::link(&vs, &fs).unwrap();
+        // SAFETY: The context retains both shaders and the executable.
+        unsafe {
+            let ctx = create(0x30a0, null_mut());
+            assert!(bind(ctx));
+            let p = attached(v, f);
+            link(p);
+            use_program(p);
+            assert_eq!(get_error(), 0);
+            let packet = current(|c| c.record().map(Some)).unwrap();
+            let linked = &packet.program;
+            assert_eq!(
+                &linked.code()[..linked.fragment_entry()],
+                &expected.code()[..expected.fragment_entry()]
+            );
+            assert!(unbind(ctx));
+            destroy(ctx);
+        }
+    }
     #[test]
     fn fragment_alu_options_require_diagnostics_and_are_independent() {
         let enabled = |key: &str| std::env::var_os(key).is_some_and(|v| v == "1");

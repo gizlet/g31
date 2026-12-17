@@ -186,6 +186,7 @@ struct Executable {
     needs_compatibility: bool,
     staged_discard: bool,
     staged_tint: bool,
+    mesh_alu: bool,
     fragment_alu: graphics::FragmentAlu,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
@@ -221,8 +222,11 @@ impl Executable {
         if let Some((_, program)) = v.iter().find(|(m, _)| *m == key) {
             return Ok(program.clone());
         }
-        let vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
+        let mut vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
+        if self.mesh_alu {
+            vs.enable_mesh_alu();
+        }
         let mut fs = compile_stage(Stage::Fragment, &self.sources[1], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
         if self.staged_discard {
@@ -641,6 +645,7 @@ impl Objects {
         staged_discard: bool,
         staged_tint: bool,
         fragment_alu: graphics::FragmentAlu,
+        mesh_alu: bool,
     ) -> std::result::Result<Stages, String> {
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
@@ -684,6 +689,9 @@ impl Objects {
                         s.require_staged_tint();
                     }
                     s.set_fragment_alu(fragment_alu);
+                    if mesh_alu {
+                        s.enable_mesh_alu();
+                    }
                     (s, source.clone())
                 })
                 .map_err(|d| d.to_string())
@@ -773,6 +781,7 @@ pub struct Binding {
     pub(super) general_ubo_gather: bool,
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
+    pub(super) mesh_alu: bool,
     pub(super) fragment_alu: graphics::FragmentAlu,
     pub(super) packed_triangles: bool,
     pub(super) mesh_lists: bool,
@@ -812,6 +821,7 @@ impl Binding {
             general_ubo_gather: false,
             staged_discard: false,
             staged_tint: false,
+            mesh_alu: false,
             fragment_alu: graphics::FragmentAlu::default(),
             packed_triangles: true,
             mesh_lists: false,
@@ -915,6 +925,7 @@ impl Binding {
                 self.staged_discard,
                 self.staged_tint,
                 self.fragment_alu,
+                self.mesh_alu,
             )
             .and_then(|stages| {
                 let program = &stages.program;
@@ -980,6 +991,7 @@ impl Binding {
                     needs_compatibility,
                     staged_discard: self.staged_discard,
                     staged_tint: self.staged_tint,
+                    mesh_alu: self.mesh_alu,
                     fragment_alu: self.fragment_alu,
                     program: Arc::new(program),
                     locations,

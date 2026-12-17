@@ -109,7 +109,13 @@ fn representatives(nodes: &[Expr]) -> Option<Vec<usize>> {
 }
 
 impl Emitter<'_> {
-    fn ensure(&mut self, id: usize, regs: &mut [u8], free: &mut u16) -> Result<()> {
+    fn ensure(
+        &mut self,
+        id: usize,
+        regs: &mut [u8],
+        free: &mut u16,
+        resident: &mut Option<u8>,
+    ) -> Result<()> {
         if regs[id] != u8::MAX {
             return Ok(());
         }
@@ -124,6 +130,17 @@ impl Emitter<'_> {
                 dst,
                 word: self.uniform_map[usize::from(slot - 4)],
             })?,
+            Expr::Input(_, slot @ 80..=95) if resident.is_some() => {
+                // Only LD_ATTR writes r8..11 while computing mesh outputs.
+                let index = (slot - super::super::ATTRIBUTE_BASE) / 4;
+                if resident.replace(index) != Some(index) {
+                    self.emit(Op::AttributeAt(index))?;
+                }
+                self.emit(Op::Move {
+                    dst,
+                    src: 8 + slot % 4,
+                })?;
+            }
             Expr::Input(_, _) if self.shader.stage == Stage::Vertex => {
                 // Attribute loads may replace r8..11. They cannot touch
                 // this schedule's live temporaries outside that bank.
@@ -133,6 +150,38 @@ impl Emitter<'_> {
         }
         regs[id] = dst;
         Ok(())
+    }
+
+    /// Reuse the validated push image and the exact projection tail.
+    /// Input slots for block loads and dynamic tables are not unique IDs.
+    pub(super) fn compact_mesh(&mut self, mut value: Value) {
+        let s = self.shader;
+        if s.point_size.is_some()
+            || value.len != 4
+            || s.main.len != 4
+            || s.nodes
+                .iter()
+                .any(|e| matches!(e, Expr::Input(_, i) if !matches!(i, 4..=59 | 80..=95)))
+        {
+            return;
+        }
+        let Ok(ops) = reserve(4096) else { return };
+        let old = std::mem::replace(&mut self.instructions, ops);
+        let words = self.slots.len();
+        let raw = self.cuts.position_raw;
+        value.idx[4..8].copy_from_slice(&s.main.idx[..4]);
+        value.len = 8;
+        let map = representatives(&s.nodes);
+        if self.schedule(value, map.as_deref(), None).is_err()
+            || self.instructions.len() >= raw
+            || self.slots.len() != words
+        {
+            self.instructions = old;
+            self.slots.truncate(words);
+            return;
+        }
+        self.cuts.position_raw = self.instructions.len();
+        self.instructions.extend_from_slice(&old[raw..]);
     }
 
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
@@ -196,7 +245,9 @@ impl Emitter<'_> {
             .iter()
             .map(|&node| map.map_or(node, |m| node.remap(m)));
         let vertex = source.stage == Stage::Vertex;
-        if roots.is_empty() || roots.len() > 4 {
+        let mesh = source.mesh_alu && roots.len() == 8;
+        let mut resident = mesh.then_some(u8::MAX);
+        if roots.is_empty() || (roots.len() > 4 && !mesh) {
             return Err(error(1, "expected a pure arithmetic vector"));
         }
         let mut free = if vertex { 0xf0ffu16 } else { u16::MAX };
@@ -260,7 +311,7 @@ impl Emitter<'_> {
                 && previous.is_some_and(|id| uses[id] == 1 && node.sources().any(|s| s == id));
             let start = self.instructions.len();
             for s in node.sources() {
-                self.ensure(s, &mut regs, &mut free)?;
+                self.ensure(s, &mut regs, &mut free, &mut resident)?;
             }
             let line = source.lines[i];
             let op = arithmetic(node, |s| regs[s], line)?;
@@ -269,7 +320,8 @@ impl Emitter<'_> {
             for s in node.sources() {
                 uses[s] -= 1;
                 let r = regs[s];
-                if r != u8::MAX && (uses[s] == 0 || reload(source.nodes[s])) {
+                let keep = mesh && matches!(source.nodes[s], Expr::Input(_, 80..=95));
+                if r != u8::MAX && (uses[s] == 0 || !keep && reload(source.nodes[s])) {
                     if !vertex || !(8..12).contains(&r) {
                         free |= 1 << r;
                     }
@@ -279,12 +331,12 @@ impl Emitter<'_> {
             let dst = allocate(&mut free, line)?;
             // A rematerialized scalar never survives this node. Read a
             // matching FAU pair or fold just the last push as before.
-            if source.fragment_alu.fau_pairs
+            if (source.fragment_alu.fau_pairs || mesh)
                 && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
             {
                 self.instructions.truncate(start);
                 self.emit(pair)?;
-            } else if !vertex
+            } else if (!vertex || mesh)
                 && matches!(
                     op,
                     Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
@@ -312,11 +364,32 @@ impl Emitter<'_> {
             }
             regs[i] = dst;
         }
+        let roots = if mesh {
+            // Finish every load before reusing the attribute bank. LEA
+            // writes r4..6 and ST_CVT reads the varying from r0..3.
+            for &id in roots {
+                self.ensure(id, &mut regs, &mut free, &mut resident)?;
+            }
+            let (varying, position) = roots.split_at(4);
+            for (i, &id) in position.iter().enumerate() {
+                let src = regs[id];
+                self.emit(Op::Move {
+                    dst: 8 + i as u8,
+                    src,
+                })?;
+                if !varying.contains(&id) {
+                    free |= 1 << src;
+                }
+            }
+            varying
+        } else {
+            roots
+        };
         // Parallel copy. Evacuate results in the output bank before any
         // destination overwrites another live lane or a repeated swizzle.
         free &= !15;
         for &root in roots {
-            self.ensure(root, &mut regs, &mut free)?;
+            self.ensure(root, &mut regs, &mut free, &mut resident)?;
             let src = regs[root];
             if src < 4 {
                 let dst = allocate(&mut free, source.lines[root])?;
@@ -327,6 +400,13 @@ impl Emitter<'_> {
         for dst in 0..4 {
             let src = regs[*roots.get(usize::from(dst)).unwrap_or(&roots[0])];
             self.emit(Op::Move { dst, src })?;
+        }
+        if mesh {
+            self.emit(Op::VaryingAddress(1))?;
+            self.emit(Op::StoreVarying)?;
+            for dst in 0..4 {
+                self.emit(Op::Move { dst, src: 8 + dst })?;
+            }
         }
         Ok(())
     }

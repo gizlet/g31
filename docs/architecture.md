@@ -153,6 +153,18 @@ The [reference graph](../crates/linux/src/triangle/batch/packed/addresses/native
 checks the two input tables, index bounds, divisor fields, launch and
 both output ranges. The host copies job headers and the input spans
 into private storage. Vertex shader output ranges stay GPU writable.
+For native indexed draws the host staging vector stops after the
+immutable input prefix. The separately checked GPU arena still includes
+both complete output arrays. Reusing a private allocation clears its
+previous outputs before execution.
+
+In a diagnostic context, `G31_GL_MESH_ALU=1` tries a joint vertex
+schedule for the four-attribute path. It keeps the position and varying
+roots live together, reuses a resident attribute and can share identical
+ordered computations. All input reads must finish before the attribute
+bank is reused. The candidate must keep the original push words and
+projection tail, fit the original register bank and reduce the instruction
+count. Unsupported inputs or a failed allocation retain the old program.
 
 For a separate diagnostic run, add `G31_GL_LIST_TRACE=1` to either
 list setting. Eligible passes emit `G31_LIST_TRACE` records on stderr.
@@ -319,6 +331,13 @@ The pool only applies to direct single-sample, single-target packed
 lists with no external vertex stream, query report, timing markers or
 incoming dependency. Large mesh heaps retain their full allocation and
 stay outside the pool when a set exceeds the limit.
+
+With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
+large indexed pass to retain only the private geometry, fragment and
+executable buffers. A heap of 8 MiB or more is allocated at its full size
+on every use and retired after the fragment fence. The retained resources
+still share the original two slots and 8 MiB budget. A heap allocation
+under memory pressure can evict the idle cache before a single retry.
 
 Reuse requires a successful terminal fence, the original render file,
 an exact size and code match and exclusive ownership of every buffer.
