@@ -126,6 +126,7 @@ fn interpolation(
     let mut has_discard = false;
     let mut samples = 0u8;
     let mut constant = false;
+    let mut announced = None;
     let mut tuples = 0;
     for (index, (message, add)) in instructions(code)?.enumerate() {
         if constant {
@@ -134,6 +135,12 @@ fn interpolation(
         }
         tuples += 1;
         let at = index * 16;
+        // Bits 123..127 announce the next clause's message. Skip EC0
+        // payloads above, so only a real successor can satisfy this.
+        if announced.is_some_and(|expected| expected != message) {
+            return Err(invalid("fragment successor message mismatch"));
+        }
+        announced = Some(u32::from(code[at + 15] >> 3));
         match code[at] & 0xf8 {
             0x48 if code[at + 1] & 0x40 == 0 => (),
             0x08 => {
@@ -194,6 +201,9 @@ fn interpolation(
             ));
         }
     }
+    if announced != Some(0) {
+        return Err(invalid("terminal fragment clause announces a message"));
+    }
     if has_discard != discard {
         return Err(invalid("fragment discard disagrees with linked coverage"));
     }
@@ -204,6 +214,33 @@ fn interpolation(
 mod tests {
     use super::*;
     use g31_compiler::graphics::{Stage, compile_shader, link_with_clip_distances};
+    #[test]
+    fn fragment_successors_must_match_the_next_header_or_end() {
+        use g31_bifrost::isa::GraphicsOp::*;
+        let mov = Move { dst: 3, src: 1 };
+        let literal = Literal {
+            dst: 1,
+            bits: 0xff80_000f,
+        };
+        let mut code = mov.encode(Some(literal)).unwrap().to_vec();
+        code.extend(literal.encode_extended(Some(mov)).unwrap());
+        code.extend(mov.encode(Some(AlphaTest)).unwrap());
+        code.extend(AlphaTest.encode(Some(Blend)).unwrap());
+        code.extend(Blend.encode(None).unwrap());
+        code.extend([0; PREFETCH_PADDING]);
+        let audit = |code: &[u8]| interpolation(code, 0, 0, false, false);
+        assert_eq!(audit(&code).unwrap(), (0, 5));
+        // MOV before ATEST, MOV before EC0, ATEST and the terminal BLEND.
+        // The payload between EC0 and MOV is never a clause header.
+        for at in [63, 15, 79, 95] {
+            for mask in [0x40, 0x80, 0x20, 0x10, 0x08] {
+                code[at] ^= mask;
+                assert!(audit(&code).is_err(), "byte {at}, mask {mask:#x}");
+                code[at] ^= mask;
+            }
+        }
+    }
+
     #[test]
     fn point_coordinates_are_not_clip_or_flat_descriptor_loads() {
         let src = include_str!("../../../compiler/tests/shaders/clip.vert")
@@ -235,11 +272,13 @@ mod tests {
 
     #[test]
     fn texture_pair_requires_the_matching_f32_slots_and_waits() {
-        use g31_bifrost::isa::GraphicsOp::{AlphaTest, Sample2DAt};
-        let mut fs = vec![0; 32 + PREFETCH_PADDING];
+        use g31_bifrost::isa::GraphicsOp::{AlphaTest, Blend, Sample2DAt};
+        let mut fs = vec![0; 64 + PREFETCH_PADDING];
         fs[..16].copy_from_slice(&Sample2DAt(0).encode(Some(Sample2DAt(1))).unwrap());
         fs[16..32].copy_from_slice(&Sample2DAt(1).encode(Some(AlphaTest)).unwrap());
-        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), (3, 2));
+        fs[32..48].copy_from_slice(&AlphaTest.encode(Some(Blend)).unwrap());
+        fs[48..64].copy_from_slice(&Blend.encode(None).unwrap());
+        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), (3, 4));
         // Change only the texture or sampler, LOD mode, staging base,
         // dependency mask, scoreboard slot or message type.
         for bit in [66 + 6, 66 + 10, 66 + 13, 101, 107, 115, 118] {
