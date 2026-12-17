@@ -4,6 +4,7 @@
 
 use crate::Error;
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// A handle is scoped to one open DRM file and may be recycled after close.
@@ -186,40 +187,53 @@ impl AddressSpace {
             .try_reserve_exact(chain.edges.len())
             .map_err(|_| Error::OutOfMemory)?;
         reached.resize(chain.edges.len(), false);
-        let mut todo = vec![chain.root];
+        // Queue only descriptors with outgoing edges. Resolving the final
+        // bytes and recording the handle happen at the incoming edge, even
+        // if its target is a leaf or a previously visited descriptor.
+        objects.insert(chain.root.bo.handle);
+        let mut todo = Vec::new();
+        if let Some(root) = chain.edges.get(&chain.root) {
+            todo.push(root);
+        }
         if chain.uses_bda {
             // Also follow the references of descriptors that may themselves
             // be reached through a dynamically produced address.
-            for &src in chain.edges.keys() {
-                if self.lookup(src.bo)?.bda {
-                    todo.push(src);
+            for (&src, node) in chain.edges.iter() {
+                let mapping = self.lookup(src.bo)?;
+                if mapping.bda {
+                    mapping.resolve(src.offset, src.bytes)?;
+                    todo.push(node);
                 }
             }
         }
-        while let Some(addr) = todo.pop() {
-            let source = chain.edges.get(&addr);
-            if let Some(node) = source {
-                let visited = reached.get_mut(node.index).ok_or(Error::InvalidRange)?;
-                if *visited {
+        while let Some(node) = todo.pop() {
+            let visited = reached.get_mut(node.index).ok_or(Error::InvalidRange)?;
+            if *visited {
+                continue;
+            }
+            *visited = true;
+            let mut cursor = node.head;
+            while let Some(index) = cursor {
+                let edge = chain
+                    .edges
+                    .links
+                    .get(index.get() - 1)
+                    .ok_or(Error::InvalidRange)?;
+                cursor = edge.next;
+                let (target, encoded) = (edge.target, edge.encoded);
+                let mapping = self.lookup(target.bo)?;
+                let va = mapping.resolve(target.offset, target.bytes)?;
+                if encoded.is_some_and(|observed| observed != va) {
+                    return Err(Error::UncoveredAddress);
+                }
+                if chain.uses_bda && mapping.bda {
+                    // BDA objects are retained below, and all their
+                    // outgoing descriptors were queued as roots.
                     continue;
                 }
-                *visited = true;
-            }
-            self.resolve(addr)?;
-            objects.insert(addr.bo.handle);
-            if let Some(node) = source {
-                for &(target, encoded) in &node.edges {
-                    let mapping = self.lookup(target.bo)?;
-                    let va = mapping.resolve(target.offset, target.bytes)?;
-                    if encoded.is_some_and(|observed| observed != va) {
-                        return Err(Error::UncoveredAddress);
-                    }
-                    // Every BDA descriptor with outgoing references has
-                    // already been scheduled as a root. Its range and
-                    // generation must still be validated on every edge.
-                    if !chain.uses_bda || !mapping.bda {
-                        todo.push(target);
-                    }
+                objects.insert(target.bo.handle);
+                if let Some(next) = chain.edges.get(&target) {
+                    todo.push(next);
                 }
             }
         }
@@ -266,13 +280,24 @@ impl AddressSpace {
 #[derive(Debug)]
 struct Source {
     index: usize,
-    edges: Vec<(Address, Option<u64>)>,
+    head: Option<NonZeroUsize>,
+    tail: Option<NonZeroUsize>,
 }
+
+#[derive(Debug)]
+struct Edge {
+    target: Address,
+    encoded: Option<u64>,
+    next: Option<NonZeroUsize>,
+}
+
+mod sources;
+use sources::Sources;
 
 #[derive(Debug)]
 pub struct Chain {
     root: Address,
-    edges: BTreeMap<Address, Source>,
+    edges: Box<Sources>,
     pub uses_bda: bool,
     pub writes_timestamp: bool,
     pub cycle_count: bool,
@@ -282,25 +307,48 @@ impl Chain {
     pub fn new(root: Address) -> Self {
         Self {
             root,
-            edges: BTreeMap::new(),
+            edges: Box::default(),
             uses_bda: false,
             writes_timestamp: false,
             cycle_count: false,
         }
     }
 
+    /// Size a new graph for a contiguous run of descriptors in one BO.
+    /// Neither the region nor the size hints restrict legal addresses.
+    pub fn with_descriptors(
+        root: Address,
+        region: Address,
+        sources: usize,
+        links: usize,
+    ) -> Result<Self, Error> {
+        let mut chain = Self::new(root);
+        *chain.edges = Sources::with_region(region, sources)?;
+        chain
+            .edges
+            .links
+            .try_reserve_exact(links)
+            .map_err(|_| Error::OutOfMemory)?;
+        Ok(chain)
+    }
+
     fn add(&mut self, source: Address, target: Address, encoded: Option<u64>) {
         // Source addresses are never removed or coalesced. Assign once,
         // including when a range first appears as an indirect source.
-        let index = self.edges.len();
-        self.edges
-            .entry(source)
-            .or_insert_with(|| Source {
-                index,
-                edges: Vec::new(),
-            })
-            .edges
-            .push((target, encoded));
+        // One-based arena offsets preserve edge order without a separate
+        // allocation per source. Earlier edges never move logically.
+        let index = NonZeroUsize::new(self.edges.links.len() + 1).unwrap();
+        let node = self.edges.source(source);
+        if let Some(prev) = node.tail.replace(index) {
+            self.edges.links[prev.get() - 1].next = Some(index);
+        } else {
+            node.head = Some(index);
+        }
+        self.edges.links.push(Edge {
+            target,
+            encoded,
+            next: None,
+        });
     }
 
     /// Pass the untagged address read back from the final encoded bytes.
@@ -650,7 +698,7 @@ mod tests {
             (2, Error::InvalidRange),
             (usize::MAX, Error::InvalidRange),
         ] {
-            chain.edges.get_mut(&last).unwrap().index = slot;
+            chain.edges.source(last).index = slot;
             assert_eq!(space.check(&chain).unwrap_err(), error);
         }
     }

@@ -205,10 +205,22 @@ fn batch_graph(
     let arena = Address::new(d, 0, u64::from(heap_bytes));
     let context = Address::new(a, 1088, 192);
     let cursor = Address::new(a, 1280, 32);
-    let mut first = Chain::new(Address::new(a, 0, 192));
+    let vertex = Address::new(a, 0, 192);
     let fragment = pixel(0, 64);
     let fb = pixel(64, 192 + extra as u64);
-    let mut second = Chain::new(fragment);
+    // Vertex, tiler, shader and stream descriptors repeat at each
+    // record. Use conservative capacity hints for the two independent
+    // graphs. Textures or blend calls can add more sources.
+    let n = records.len();
+    let (mut first, mut second) = if n >= 16 {
+        let region = Address::new(a, 0, (n * GEOMETRY_BYTES) as u64);
+        (
+            Chain::with_descriptors(vertex, region, 7 * n, 26 * n).map_err(io::Error::other)?,
+            Chain::with_descriptors(fragment, region, 3 * n, 8 * n).map_err(io::Error::other)?,
+        )
+    } else {
+        (Chain::new(vertex), Chain::new(fragment))
+    };
     let tag = 1 | (u64::from(depth.is_some()) << 1) | (((count - 1) as u64) << 2);
     if ptr(f, 40) & 63 != tag {
         return Err(invalid("invalid FBD tag"));

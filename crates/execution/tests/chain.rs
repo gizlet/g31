@@ -13,6 +13,76 @@ fn mapping(handle: u32) -> Mapping {
 }
 
 #[test]
+fn descriptor_index_preserves_collisions_cycles_implicit_roots_and_error_order() {
+    let mut space = AddressSpace::new(4);
+    let a = space.insert(mapping(1)).unwrap();
+    let b = space
+        .insert(Mapping {
+            bda: true,
+            ..mapping(2)
+        })
+        .unwrap();
+    let c = space.insert(mapping(3)).unwrap();
+    let root = Address::new(a, 0, 64);
+    let narrow = Address::new(a, 0, 32);
+    let inside = Address::new(a, 4, 4);
+    let outside = Address::new(a, 4092, 4);
+    let dynamic = Address::new(b, 64, 64);
+    let leaf = Address::new(c, 8, 8);
+    let stale = Address::new(
+        g31_execution::Bo {
+            generation: a.generation + 1,
+            ..a
+        },
+        0,
+        64,
+    );
+    for region in [
+        None,
+        Some(root),
+        Some(Address::new(b, 1, 127)),
+        Some(Address::new(a, 8, 0)),
+    ] {
+        let new = || match region {
+            None => Chain::new(root),
+            Some(r) => Chain::with_descriptors(root, r, 1, 1).unwrap(),
+        };
+        let mut chain = new();
+        chain.indirect(root, narrow);
+        chain.indirect(narrow, inside);
+        chain.indirect(inside, root);
+        chain.indirect(root, outside);
+        chain.indirect(dynamic, leaf);
+        assert_eq!(space.check(&chain).unwrap_err(), Error::UnreachableAddress);
+        chain.uses_bda = true;
+        assert_eq!(space.check(&chain).unwrap().handles(), [1, 2, 3]);
+        chain.reference(inside, leaf, space.resolve(leaf).unwrap() + 1);
+        assert_eq!(space.check(&chain).unwrap_err(), Error::UncoveredAddress);
+        let mut two_errors = new();
+        two_errors.reference(root, narrow, 0);
+        two_errors.indirect(root, stale);
+        assert_eq!(
+            space.check(&two_errors).unwrap_err(),
+            Error::UncoveredAddress
+        );
+        let mut stale_root = new();
+        stale_root.indirect(root, stale);
+        assert_eq!(space.check(&stale_root).unwrap_err(), Error::StaleObject);
+        let mut implicit = new();
+        implicit.uses_bda = true;
+        implicit.indirect(Address::new(b, 4094, 4), leaf);
+        assert_eq!(space.check(&implicit).unwrap_err(), Error::InvalidRange);
+        let mut not_a_synonym = new();
+        not_a_synonym.indirect(root, inside);
+        not_a_synonym.indirect(narrow, leaf);
+        assert_eq!(
+            space.check(&not_a_synonym).unwrap_err(),
+            Error::UnreachableAddress
+        );
+    }
+}
+
+#[test]
 fn shared_proofs_only_pin_the_original_mapping_set_through_retirement() {
     use std::sync::Arc;
     let mut space = AddressSpace::new(4);
