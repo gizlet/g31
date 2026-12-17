@@ -338,7 +338,7 @@ impl Dispatch {
         if let Some(b) = &self.wls {
             bos.push(b);
         }
-        let check = completion(self.prepared, &self.helper, &self.consumer);
+        let check = completion(device, self.prepared, &self.helper, &self.consumer);
         device.submit_checked(
             &chain,
             &bos,
@@ -355,12 +355,14 @@ impl Dispatch {
 /// image write lease. Buffer::read checks WAIT_BO and CPU coherency after
 /// fence success. Neither dispatch input nor destination is CPU-mapped.
 pub(crate) fn completion(
+    device: &Device,
     prepared: v7::Prepared,
     helper: &Buffer,
     consumer: &Buffer,
 ) -> submit::CompletionCheck {
     let jobs = [helper.clone(), consumer.clone()];
-    Box::new(move || check_jobs(&prepared, |i, out| jobs[i].read(0, out)))
+    let mut read = crate::timing::job_reader(device);
+    Box::new(move || check_jobs(&prepared, |i, out| read(&jobs[i], out)))
 }
 
 fn check_jobs(

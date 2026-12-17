@@ -173,9 +173,10 @@ impl Device {
                 let graph = launch.graph(maps, &image, &code, None)?;
                 job.write(0, &image)?;
                 let record = job.clone();
+                let mut read = crate::timing::job_reader(self);
                 let check = Box::new(move || {
                     let mut actual = [0; COMPUTE_BYTES];
-                    record.read(0, &mut actual)?;
+                    read(&record, &mut actual)?;
                     atomic::check_direct(&image, &actual)
                 });
                 (graph, check)
@@ -205,8 +206,9 @@ impl Device {
                 patch.write(0, bytes)?;
                 let jobs = [helper.clone(), job.clone()];
                 prefix = Some((helper, patch, args));
+                let mut read = crate::timing::job_reader(self);
                 let check = Box::new(move || {
-                    let completion = observe_jobs(&prepared, |i, out| jobs[i].read(0, out))?;
+                    let completion = observe_jobs(&prepared, |i, out| read(&jobs[i], out))?;
                     state
                         .set(matches!(completion, v7::Completion::Executed(_)))
                         .map_err(|_| invalid("repeated image word audit"))

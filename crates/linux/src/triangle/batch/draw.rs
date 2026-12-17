@@ -210,11 +210,12 @@ impl IndirectBatch<'_> {
         code.write(0, prepared.code())?;
         let pin = writer.clone();
         let output = scratch.clone();
+        let mut read = crate::timing::job_reader(d);
         let check = Box::new(move || {
             verify(
                 &prepared,
                 &mut arena,
-                |bytes| job.read(0, bytes),
+                |bytes| read(&job, bytes),
                 |at, bytes| output.read_with(at, bytes, Some(pin.guard()?)),
             )
         });

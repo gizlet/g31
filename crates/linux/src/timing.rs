@@ -9,8 +9,10 @@ use g31_execution::{Address, AddressSpace, Chain, Mapping};
 use std::{io, time::Duration};
 
 mod marker;
+mod writeback;
 pub(crate) use marker::clock;
 pub use marker::{SYSTEM_TIMESTAMP_BITS, Timestamp};
+pub(crate) use writeback::job_reader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockReport {

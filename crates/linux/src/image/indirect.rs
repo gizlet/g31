@@ -124,7 +124,7 @@ impl Device {
             source,
         };
         let executed = Arc::new(OnceLock::new());
-        let check = completion(prepared, &helper, &job, executed.clone());
+        let check = completion(self, prepared, &helper, &job, executed.clone());
         let fence = self.submit_checked(
             &checked,
             &bos[..n],
@@ -231,13 +231,15 @@ impl Pair {
 // The observer retains both reader leases and every writer until this
 // callback returns. A late failure overrides any provisional result.
 fn completion(
+    device: &Device,
     prepared: v7::Prepared,
     helper: &Buffer,
     consumer: &Buffer,
     executed: Arc<OnceLock<bool>>,
 ) -> submit::CompletionCheck {
     let jobs = [helper.clone(), consumer.clone()];
-    Box::new(move || audit(&prepared, &executed, |i, out| jobs[i].read(0, out)))
+    let mut read = crate::timing::job_reader(device);
+    Box::new(move || audit(&prepared, &executed, |i, out| read(&jobs[i], out)))
 }
 
 fn audit(

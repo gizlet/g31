@@ -220,11 +220,12 @@ impl Device {
         let verify_job = job.clone();
         let verify_scratch = scratch.clone();
         let pin = writer.clone();
+        let mut read = crate::timing::job_reader(self);
         let check = Box::new(move || {
             verify(
                 &prepared,
                 &mut arena,
-                |header| verify_job.read(0, header),
+                |header| read(&verify_job, header),
                 |at, out| verify_scratch.read_with(at, out, Some(pin.guard()?)),
             )
         });

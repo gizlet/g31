@@ -202,7 +202,7 @@ impl Device {
         consumer.write(0, prepared.consumer())?;
         patch.write(0, helper_code)?;
         shader.write(0, &program)?;
-        let check = completion(prepared, &helper, &consumer);
+        let check = completion(self, prepared, &helper, &consumer);
         self.submit_checked(
             &checked,
             &bos,

@@ -117,7 +117,7 @@ fn graph_sink(
     Ok((space, chain))
 }
 
-// The JM status is the only mutable field of a direct atomic job.
+// After the Linux header audit, only the JM status can differ.
 // Never inspect or reapply the user's atomic result.
 pub(super) fn check_direct(expected: &Job, actual: &Job) -> io::Result<()> {
     if actual[0] != 1 || actual[1..] != expected[1..] {
@@ -240,9 +240,10 @@ impl Device {
         job.write(0, &image)?;
         shader.write(0, &code)?;
         let audit = job.clone();
+        let mut read = crate::timing::job_reader(self);
         let check = Box::new(move || {
             let mut actual = [0; COMPUTE_BYTES];
-            audit.read(0, &mut actual)?;
+            read(&audit, &mut actual)?;
             check_direct(&image, &actual)
         });
         let buffers = [&job, &shader, dest, sink.as_ref().unwrap_or(dest)];
