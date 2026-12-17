@@ -65,6 +65,36 @@ fn clip_proof_uses_one_corner_per_triangle_and_keeps_the_clear_cost() {
 }
 
 #[test]
+fn repeated_work_limit_accounts_for_the_first_load_and_rejects_unknown_boundaries() {
+    let p = link_xy(DIRECT);
+    let s = RasterState::default();
+    for size in [SIZE, [320, 240], [641, 481], [16, 16], [1, 1]] {
+        for clipped in [false, true] {
+            let mut budget = OpaqueBudget::new(size, 1).unwrap();
+            assert!(budget.repeat_estimate().is_none());
+            if clipped {
+                budget.clip_to_framebuffer();
+            }
+            assert!(budget.include(&p, &s, &TRI));
+            let (unit, limit) = budget.repeat_estimate().unwrap();
+            assert!(unit > 0 && limit >= 2);
+            for n in 2..=64 {
+                let fits = OpaqueBudget::new(size, n - 1).is_some_and(|mut actual| {
+                    if clipped {
+                        actual.clip_to_framebuffer();
+                    }
+                    if n > 2 {
+                        assert!(actual.repeat_estimate().is_none())
+                    }
+                    (0..n).all(|_| actual.include(&p, &s, &TRI))
+                });
+                assert_eq!(fits, n <= limit, "{size:?} clip={clipped} n={n}");
+            }
+        }
+    }
+}
+
+#[test]
 fn direct_in_clip_only_and_all_actual_clear_words_are_charged() {
     let p = link_xy(DIRECT);
     let mut state = RasterState::default();

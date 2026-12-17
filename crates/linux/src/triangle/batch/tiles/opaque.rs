@@ -63,6 +63,7 @@ pub struct OpaqueBudget {
     tiles: u64,
     work: u64,
     clipped: bool,
+    boundary: u64,
 }
 
 fn shader(p: &Program) -> bool {
@@ -94,9 +95,31 @@ impl OpaqueBudget {
             tiles: tile_bound(size)?,
             work: 0,
             clipped: false,
+            boundary: 0,
         };
         let clear = pass::clear_shader().ok()?;
-        (shader(clear) && budget.charge(clear, budget.tiles * clears as u64 * 2)).then_some(budget)
+        if !shader(clear) || !budget.charge(clear, budget.tiles * clears as u64 * 2) {
+            return None;
+        }
+        if clears == 1 {
+            budget.boundary = budget.work;
+        }
+        Some(budget)
+    }
+
+    /// Cost and work-limited capacity for repetitions of a single
+    /// complete pass. Only valid for a budget initialized with one
+    /// separating clear. The first repetition uses the initial load.
+    /// Prediction cannot authorize a draw. The actual sequence is
+    /// checked both during recording and on its final hardware packets.
+    pub fn repeat_estimate(&self) -> Option<(u64, usize)> {
+        if self.boundary == 0 || self.work <= self.boundary || self.work > ROW_BUDGET {
+            return None;
+        }
+        Some((
+            self.work,
+            ((ROW_BUDGET + self.boundary) / self.work) as usize,
+        ))
     }
 
     /// Refine application geometry only. All explicit clears retain the

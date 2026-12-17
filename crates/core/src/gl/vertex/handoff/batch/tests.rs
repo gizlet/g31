@@ -64,6 +64,33 @@ fn reuse_requires_the_complete_view_and_no_cross_plane_hazard() {
     }
 }
 
+#[test]
+fn only_a_successful_continuation_can_carry_history_across_a_capacity_split() {
+    let mut slots = OpenBatches::default();
+    let a = target(13);
+    let cost = Cost {
+        ordinary: 140,
+        clipped: 110,
+        triangles: 2,
+        packets: 1,
+        bytes: 64,
+    };
+    let mut history = History::default();
+    for _ in 0..4 {
+        assert!(history.observe(a, cost, 4, 5));
+    }
+    let cell = slots.history.get_or_insert_with(Default::default);
+    cell.set(history);
+    // The original four-pass window fills either schedule equally.
+    slots.submit(true).unwrap();
+    let mut observed = slots.history.as_ref().unwrap().get();
+    assert!(!observed.observe(a, cost, 4, 5));
+    // Simulate an empty prefix after the target has been detached. If
+    // the following reservation fails there is no replacement history.
+    slots.submit(false).unwrap();
+    assert!(slots.history.as_ref().unwrap().get().observe(a, cost, 4, 5));
+}
+
 fn clear(red: u8) -> RectClear {
     RectClear {
         color: [red, 0, 0, 255],
@@ -173,6 +200,10 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
         assert_eq!(error(), 0);
         current(|c| {
             let i = &mut c.inputs;
+            let (cost, normal, clipped) = Cost::estimate(size, i).unwrap();
+            assert_eq!((normal, clipped), (4, 5));
+            assert_eq!((cost.triangles, cost.packets), (2, 1));
+            assert!(cost.ordinary > cost.clipped);
             draws.clip_budget = false;
             draws.clear_work = false;
             assert_eq!(draws.accepts(size, i), n <= 3);
@@ -184,6 +215,7 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
                 let save = i.pending[0].vertices[1][2][1];
                 i.pending[0].vertices[1][2][1] = 1.001;
                 assert!(!draws.accepts(size, i));
+                assert!(Cost::estimate(size, i).is_none());
                 i.pending[0].vertices[1][2][1] = save;
                 let prior = draws.packets[0].vertices[0][0][0];
                 draws.packets[0].vertices[0][0][0] = -2.;

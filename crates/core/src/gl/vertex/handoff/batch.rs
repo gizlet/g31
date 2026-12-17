@@ -5,6 +5,9 @@ use super::*;
 use crate::gl::{framebuffer::acquire_writes, texture::Prepared};
 use g31_linux::{ColorLoad, DepthStencil, Fence, ImageWrite, RectClear, RenderOp, StreamPermit};
 use std::cell::{Cell, RefCell};
+mod burst;
+
+type History = burst::Burst<Cost>;
 
 const LOST: u32 = 0x507;
 const MAX_BYTES: usize = 2 << 20;
@@ -17,6 +20,7 @@ const MAX_TRIANGLES: usize = 128;
 pub(in crate::gl::vertex) struct OpenBatches {
     slots: RefCell<Vec<Batch>>,
     failed: Cell<bool>,
+    history: Option<Box<Cell<History>>>,
 }
 
 impl OpenBatches {
@@ -24,19 +28,27 @@ impl OpenBatches {
         self.failed.get() || !self.slots.borrow().is_empty()
     }
 
-    pub(super) fn submit(&self) -> Result<Queue> {
+    pub(super) fn submit(&self, boundary: bool) -> Result<Queue> {
         if self.failed.get() {
             return Err(LOST);
         }
+        // An internal split keeps the tentative history in append().
+        // Leave nothing here if submitting the prefix fails, or if the
+        // new draw has to fall back before acquiring its write leases.
+        let prior = self.history.as_ref().map(|cell| cell.take());
         let mut queue = Queue::default();
         for (slot, batch) in self.slots.take().into_iter().enumerate() {
             queue.0[slot] = Some(batch.submit()?);
+        }
+        if boundary && let (Some(cell), Some(mut history)) = (&self.history, prior) {
+            history.seal();
+            cell.set(history);
         }
         Ok(queue)
     }
 
     pub(super) fn finish(&self) -> Result<()> {
-        self.submit()
+        self.submit(true)
             .and_then(|q| q.wait(2).map_err(|_| LOST))
             .inspect_err(|_| self.failed.set(true))
     }
@@ -90,6 +102,60 @@ struct Draws {
     bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cost {
+    ordinary: u64,
+    clipped: u64,
+    triangles: usize,
+    packets: usize,
+    bytes: usize,
+}
+
+impl Cost {
+    fn estimate(size: [u32; 2], inputs: &Inputs) -> Option<(Self, usize, usize)> {
+        let mut ordinary = g31_linux::OpaqueBudget::new(size, 1)?;
+        let mut clipped = g31_linux::OpaqueBudget::new(size, 1)?;
+        clipped.clip_to_framebuffer();
+        for p in &inputs.pending {
+            let state = eligible_raster(size, p)?;
+            if !ordinary.include(&p.state.program, &state, &p.vertices)
+                || !clipped.include(&p.state.program, &state, &p.vertices)
+            {
+                return None;
+            }
+        }
+        let (normal_work, normal_capacity) = ordinary.repeat_estimate()?;
+        let (clipped_work, clip_capacity) = clipped.repeat_estimate()?;
+        let cost = Self {
+            ordinary: normal_work,
+            clipped: clipped_work,
+            triangles: inputs.operation_count(),
+            packets: inputs.pending.len(),
+            bytes: inputs.packet_bytes(),
+        };
+        let cap = ((MAX_TRIANGLES + 2) / cost.triangles.checked_add(2)?)
+            .min(g31_linux::MAX_PACKED_DRAWS.checked_div(cost.packets)?)
+            .min(MAX_BYTES.checked_div(cost.bytes)?);
+        Some((cost, normal_capacity.min(cap), clip_capacity.min(cap)))
+    }
+}
+
+fn eligible_raster(size: [u32; 2], p: &Packet) -> Option<g31_linux::RasterState> {
+    if p.mesh()
+        || p.generated.is_some()
+        || p.occlusion.is_some()
+        || p.raster.expands()
+        || p.position_z.is_some()
+        || p.position_w.is_some()
+        || p.blends[0] != g31_linux::BlendMode::Replace
+    {
+        return None;
+    }
+    let mut state = p.raster.resolve(size[1], false, true).ok()?;
+    p.raster.samples.apply(&mut state, 0);
+    Some(state)
+}
+
 impl Draws {
     fn accepts(&self, size: [u32; 2], inputs: &Inputs) -> bool {
         // Starting a deferred pass is useful only when another pass of
@@ -128,21 +194,8 @@ impl Draws {
             budget.clip_to_framebuffer();
         }
         self.packets.iter().chain(&inputs.pending).all(|p| {
-            if p.mesh()
-                || p.generated.is_some()
-                || p.occlusion.is_some()
-                || p.raster.expands()
-                || p.position_z.is_some()
-                || p.position_w.is_some()
-                || p.blends[0] != g31_linux::BlendMode::Replace
-            {
-                return false;
-            }
-            let Ok(mut state) = p.raster.resolve(size[1], false, true) else {
-                return false;
-            };
-            p.raster.samples.apply(&mut state, 0);
-            budget.include(&p.state.program, &state, &p.vertices)
+            eligible_raster(size, p)
+                .is_some_and(|s| budget.include(&p.state.program, &s, &p.vertices))
         })
     }
 
@@ -359,10 +412,33 @@ pub(super) fn append(
         i.open_batches.slots.borrow().iter().map(|b| b.target),
         target,
     );
+    // Simulate both choices before touching the stream. Only publish
+    // this update after successful capture and append. A split caused
+    // solely by capacity must not terminate the observation window.
+    let external = matches!(action, Action::Drain);
+    let mut history = c.adapt_budget.then(|| {
+        i.open_batches
+            .history
+            .as_ref()
+            .map_or_else(History::default, |cell| cell.get())
+    });
+    let clip_budget = if let Some(h) = history.as_mut() {
+        if external {
+            h.seal();
+        }
+        if let Some((cost, normal, clipped)) = Cost::estimate(target.size, i) {
+            h.observe(target, cost, normal, clipped)
+        } else {
+            h.invalidate();
+            false
+        }
+    } else {
+        c.clip_budget
+    };
     let mut fresh = Draws {
         clear_pool: c.clear_pool,
         clear_work: c.clear_work,
-        clip_budget: c.clip_budget,
+        clip_budget,
         ..Default::default()
     };
     let n = i.pending.len();
@@ -379,7 +455,7 @@ pub(super) fn append(
         return Ok(false);
     }
     if matches!(action, Action::Drain) {
-        dispatch_batches(c)?;
+        dispatch_open(c, external)?;
         action = Action::Begin;
     }
     // No detached producer can own the new output. Other open batches
@@ -446,6 +522,12 @@ pub(super) fn append(
     let mut draws = std::mem::take(&mut slots[index].draws);
     draws.append(i, images, clear);
     i.open_batches.slots.get_mut()[index].draws = draws;
+    if let Some(history) = history {
+        i.open_batches
+            .history
+            .get_or_insert_with(Default::default)
+            .set(history);
+    }
     Ok(true)
 }
 

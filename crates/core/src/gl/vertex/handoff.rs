@@ -286,12 +286,20 @@ pub(in crate::gl) fn prior(c: &mut Binding) -> Result<()> {
 }
 
 pub(in crate::gl) fn dispatch_batches(c: &mut Binding) -> Result<()> {
+    dispatch_open(c, true)
+}
+
+fn dispatch_open(c: &mut Binding, boundary: bool) -> Result<()> {
     if c.inputs.open_batches.pending() {
         if lost(c) || c.inputs.detached.0.iter().any(Option::is_some) {
             lose(c);
             return Err(0x507);
         }
-        c.inputs.detached = c.inputs.open_batches.submit().inspect_err(|_| lose(c))?;
+        c.inputs.detached = c
+            .inputs
+            .open_batches
+            .submit(boundary)
+            .inspect_err(|_| lose(c))?;
     }
     Ok(())
 }

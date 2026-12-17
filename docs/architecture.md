@@ -437,6 +437,24 @@ For example, at 640 × 480 a triangle along the full diagonal is charged
 896-tile triangles. The [boundary tests](../crates/linux/src/triangle/batch/tiles/opaque/tests.rs)
 exercise a one-ULP change that crosses the original work ceiling.
 
+With this coverage option enabled, `G31_GL_ADAPT_BUDGET=1` compares
+two possible batch capacities using the previous complete window of
+similar passes. It [simulates both partitions](../crates/core/src/gl/vertex/handoff/batch/burst.rs)
+with the same two target slots. When either fills, both nonempty slots
+contribute to the predicted submission count. The first draw uses the
+attachment load. Additional passes each pay for their separating clear.
+The packet, memory and primitive limits apply to both estimates.
+
+A cold window may try the larger capacity. On a matching window the
+larger capacity is selected only if it would have submitted fewer pairs.
+An external drain seals the observation. A capacity split continues it
+only after the following append succeeds. Changes of cost, attachment
+generation, aliases or a third target can discard the prediction. The
+state holds two target identities and two sets of counters, with no
+command, BO or texture references. It cannot postpone a flush or skip
+the real admission and hardware-packet checks. The previous window
+does not predict a workload change or guarantee a shorter frame.
+
 With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
 large indexed pass to retain only the private geometry, fragment and
 executable buffers. A heap of 8 MiB or more is allocated at its full size
