@@ -36,10 +36,14 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     if p.vertex_only() {
         return Err(invalid("expected a complete raster program"));
     }
-    let (vertex, fragment) = p
+    let fs_end = p.fragment_end();
+    let (vertex, rest) = p
         .code()
         .split_at_checked(p.fragment_entry())
         .ok_or(invalid("invalid fragment entry"))?;
+    let fragment = rest
+        .get(..fs_end.saturating_sub(p.fragment_entry()))
+        .ok_or(invalid("invalid fragment end"))?;
     let inputs = if p.four_attributes().is_some() {
         4
     } else if p.polygon_input() {
@@ -60,6 +64,18 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     if p.fast_scheduled() {
         let _ = instructions(vertex)?;
         let _ = instructions(fragment)?;
+        if let Some((pos, var)) = p.idvs_entries() {
+            let pos_code = p
+                .code()
+                .get(pos..var)
+                .ok_or(invalid("invalid IDVS position range"))?;
+            let var_code = p
+                .code()
+                .get(var..)
+                .ok_or(invalid("invalid IDVS varying range"))?;
+            let _ = instructions(pos_code)?;
+            let _ = instructions(var_code)?;
+        }
         return Ok(());
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;

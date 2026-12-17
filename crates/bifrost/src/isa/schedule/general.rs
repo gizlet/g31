@@ -119,6 +119,11 @@ struct AluInst {
     nsrcs: u8,
 }
 
+#[inline]
+const fn is_work_reg(r: u8) -> bool {
+    r < 16 || (r >= 48 && r <= 60)
+}
+
 impl AluInst {
     fn srcs(&self) -> &[Src] {
         &self.srcs[..usize::from(self.nsrcs)]
@@ -128,13 +133,13 @@ impl AluInst {
         &mut self.srcs[..usize::from(self.nsrcs)]
     }
 
-    fn reg_mask(&self) -> u16 {
-        let mut m = 0u16;
+    fn reg_mask(&self) -> u64 {
+        let mut m = 0u64;
         for &s in self.srcs() {
             if let Src::Reg(r) = s
-                && r < 16
+                && r < 64
             {
-                m |= 1 << r;
+                m |= 1u64 << r;
             }
         }
         m
@@ -144,8 +149,13 @@ impl AluInst {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MsgKind {
     Attribute(u8),
+    AttributeInto {
+        index: u8,
+        dst_base: u8,
+    },
     VaryingAddress(u8),
     StoreVarying(u8),
+    StoreIdvsPosition,
     Interpolate,
     InterpolateClip(u8),
     InterpolateFlat(u8),
@@ -171,10 +181,10 @@ impl MsgKind {
     fn message_type(self) -> u64 {
         use MsgKind::*;
         match self {
-            Attribute(_) | VaryingAddress(_) => 2,
+            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) => 2,
             Interpolate | InterpolateClip(_) | InterpolateFlat(_) | PointCoord => 1,
             Sample2D(_) | Sample2DF16 { .. } | SampleDepth => 3,
-            StoreVarying(_) => 6,
+            StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
             Blend(_) | BlendF16(_) => 9,
         }
@@ -184,47 +194,51 @@ impl MsgKind {
         use MsgKind::*;
         match self {
             Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) | PointCoord => 8,
+            AttributeInto { dst_base, .. } => u64::from(dst_base),
             VaryingAddress(_) | SampleDepth => 4,
-            Sample2D(_) | StoreVarying(_) | Blend(_) | BlendF16(_) => 0,
+            Sample2D(_) | StoreVarying(_) | StoreIdvsPosition | Blend(_) | BlendF16(_) => 0,
             Sample2DF16 { dst_pair, .. } => u64::from(dst_pair),
             AlphaTest | AlphaTestF16 { .. } => 60,
         }
     }
 
-    /// Low work registers (`r0..r15`) read synchronously or via staging.
-    fn read_mask(self) -> u16 {
+    /// Work registers (`r0..r15`, `r48..r60`) read synchronously or via staging.
+    fn read_mask(self) -> u64 {
         use MsgKind::*;
         match self {
-            Sample2D(_) | SampleDepth => (1 << 8) | (1 << 9),
-            Sample2DF16 { uv, .. } => (1 << uv[0]) | (1 << uv[1]),
-            StoreVarying(n) => ((1u16 << n) - 1) | (1 << 4) | (1 << 5) | (1 << 6),
-            AlphaTest => 1 << 3,
-            AlphaTestF16 { src, .. } => 1 << src,
+            Sample2D(_) | SampleDepth => (1u64 << 8) | (1u64 << 9),
+            Sample2DF16 { uv, .. } => (1u64 << uv[0]) | (1u64 << uv[1]),
+            StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
+            StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
+            AlphaTest => 1u64 << 3,
+            AlphaTestF16 { src, .. } => 1u64 << src,
             Blend(_) => 0x000f,
             BlendF16(_) => 0x0003,
             _ => 0,
         }
     }
 
-    /// Low work registers (`r0..r15`) written asynchronously via staging.
-    fn async_write_mask(self) -> u16 {
+    /// Work registers (`r0..r15`, `r48..r60`) written asynchronously via staging.
+    fn async_write_mask(self) -> u64 {
         use MsgKind::*;
         match self {
             Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) => 0x0f00,
+            AttributeInto { dst_base, .. } => 0xfu64 << dst_base,
             PointCoord => 0x0300,
             VaryingAddress(_) => 0x0070,
             Sample2D(_) => 0x000f,
-            Sample2DF16 { dst_pair, .. } => 3u16 << dst_pair,
+            Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
             SampleDepth => 0x00f0,
             _ => 0,
         }
     }
 
-    /// Low work registers (`r0..r15`) read asynchronously via staging.
-    fn async_read_mask(self) -> u16 {
+    /// Work registers (`r0..r15`, `r48..r60`) read asynchronously via staging.
+    fn async_read_mask(self) -> u64 {
         use MsgKind::*;
         match self {
-            StoreVarying(n) => (1u16 << n) - 1,
+            StoreVarying(n) => (1u64 << n) - 1,
+            StoreIdvsPosition => 0x000f,
             Blend(_) => 0x000f,
             BlendF16(_) => 0x0003,
             _ => 0,
@@ -244,7 +258,10 @@ impl MsgKind {
     fn standalone(self) -> bool {
         matches!(
             self,
-            MsgKind::StoreVarying(_) | MsgKind::Blend(_) | MsgKind::BlendF16(_)
+            MsgKind::StoreVarying(_)
+                | MsgKind::StoreIdvsPosition
+                | MsgKind::Blend(_)
+                | MsgKind::BlendF16(_)
         )
     }
 
@@ -262,11 +279,11 @@ enum Lowered {
 }
 
 fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
-    if dst >= 16 {
+    if !is_work_reg(dst) {
         return None;
     }
     let map = |r: u8| -> Option<Src> {
-        if r >= 16 {
+        if !is_work_reg(r) {
             return None;
         }
         if let Some((from, to)) = replace
@@ -320,19 +337,19 @@ fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
 fn lower_op(op: GraphicsOp) -> Option<Lowered> {
     use GraphicsOp::*;
     Some(match op {
-        Move { dst, src } if dst < 16 && src < 16 => Lowered::Alu(AluInst {
+        Move { dst, src } if is_work_reg(dst) && is_work_reg(src) => Lowered::Alu(AluInst {
             dst,
             kind: AluKind::Move,
             srcs: [Src::Reg(src), Src::Reg(0), Src::Reg(0)],
             nsrcs: 1,
         }),
-        Push { dst, word } if dst < 16 && word < 64 => Lowered::Alu(AluInst {
+        Push { dst, word } if is_work_reg(dst) && word < 64 => Lowered::Alu(AluInst {
             dst,
             kind: AluKind::Move,
             srcs: [Src::Push(word), Src::Reg(0), Src::Reg(0)],
             nsrcs: 1,
         }),
-        Literal { dst, bits } if dst < 16 => Lowered::Alu(AluInst {
+        Literal { dst, bits } if is_work_reg(dst) => Lowered::Alu(AluInst {
             dst,
             kind: AluKind::Move,
             srcs: [Src::Lit(bits), Src::Reg(0), Src::Reg(0)],
@@ -350,19 +367,25 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             srcs: [Src::Reg(axis), Src::Push(2 * axis), Src::Push(2 * axis + 1)],
             nsrcs: 3,
         }),
-        FmaPair { dst, src, pair } if dst < 16 && src < 16 && pair < 32 => Lowered::Alu(AluInst {
-            dst,
-            kind: AluKind::Fma,
-            srcs: [Src::Reg(src), Src::Push(2 * pair), Src::Push(2 * pair + 1)],
-            nsrcs: 3,
-        }),
-        FmaLiterals { dst, src, mul, add } if dst < 16 && src < 16 => Lowered::Alu(AluInst {
-            dst,
-            kind: AluKind::Fma,
-            srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add)],
-            nsrcs: 3,
-        }),
-        NegativeProduct { dst, inputs } if dst < 16 && inputs.iter().all(|&r| r < 16) => {
+        FmaPair { dst, src, pair } if is_work_reg(dst) && is_work_reg(src) && pair < 32 => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::Fma,
+                srcs: [Src::Reg(src), Src::Push(2 * pair), Src::Push(2 * pair + 1)],
+                nsrcs: 3,
+            })
+        }
+        FmaLiterals { dst, src, mul, add } if is_work_reg(dst) && is_work_reg(src) => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::Fma,
+                srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add)],
+                nsrcs: 3,
+            })
+        }
+        NegativeProduct { dst, inputs }
+            if is_work_reg(dst) && inputs.iter().all(|&r| is_work_reg(r)) =>
+        {
             Lowered::Alu(AluInst {
                 dst,
                 kind: AluKind::FNma,
@@ -383,9 +406,15 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         Attribute => Lowered::Msg(MsgKind::Attribute(0)),
         AttributeAt(i) if i < 16 => Lowered::Msg(MsgKind::Attribute(i)),
+        AttributeInto { index, dst_base }
+            if index < 16 && (dst_base <= 12 || (48..=56).contains(&dst_base)) =>
+        {
+            Lowered::Msg(MsgKind::AttributeInto { index, dst_base })
+        }
         VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
         StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
+        StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
         Interpolate => Lowered::Msg(MsgKind::Interpolate),
         InterpolateClip(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateClip(s)),
         InterpolateFlat(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
@@ -449,7 +478,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
 struct Block {
     alu: Vec<AluInst>,
     tail: Option<MsgKind>,
-    live_out: u16,
+    live_out: u64,
 }
 
 fn can_fold_src_into(inst: &AluInst, replacement: Src) -> bool {
@@ -493,7 +522,7 @@ fn can_fold_src_into(inst: &AluInst, replacement: Src) -> bool {
 
 /// Peephole-optimize a single basic block of ALU instructions without altering
 /// any live-out register values.
-fn peephole_block(ops: &mut Vec<AluInst>, live_out: u16) {
+fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
     // 1. Remove trivial self-moves.
     ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
 
@@ -547,7 +576,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u16) {
             break;
         }
         // Compute live_after[idx] backwards.
-        let mut live_after = vec![0u16; n];
+        let mut live_after = vec![0u64; n];
         let mut live = live_out;
         for idx in (0..n).rev() {
             live_after[idx] = live;
@@ -942,8 +971,10 @@ fn pack_tuple_bits(
                 ref srcs, nsrcs, ..
             } => &srcs[..usize::from(nsrcs)],
             SlotOp::Msg(msg, ref srcs) => match msg {
-                MsgKind::Attribute(_) | MsgKind::VaryingAddress(_) => &srcs[..2],
-                MsgKind::StoreVarying(_) => &srcs[..3],
+                MsgKind::Attribute(_)
+                | MsgKind::AttributeInto { .. }
+                | MsgKind::VaryingAddress(_) => &srcs[..2],
+                MsgKind::StoreVarying(_) | MsgKind::StoreIdvsPosition => &srcs[..3],
                 MsgKind::Sample2D(_)
                 | MsgKind::Sample2DF16 { .. }
                 | MsgKind::SampleDepth
@@ -1130,7 +1161,7 @@ fn pack_tuple_bits(
             }
         }
         Some(SlotOp::Msg(msg, srcs)) => match msg {
-            MsgKind::Attribute(idx) => {
+            MsgKind::Attribute(idx) | MsgKind::AttributeInto { index: idx, .. } => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 0x43800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
@@ -1145,6 +1176,12 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]);
                 let s2 = sel_of(srcs[2]);
                 0xc9800 | s0 | (s1 << 3) | (s2 << 6) | (u32::from(n - 1) << 9)
+            }
+            MsgKind::StoreIdvsPosition => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xc9800 | s0 | (s1 << 3) | (s2 << 6) | (3 << 9)
             }
             MsgKind::Interpolate => 0x50304,
             MsgKind::InterpolateClip(slot) => 0x50304 | (u32::from(slot) << 3),
@@ -1490,10 +1527,10 @@ struct Clause {
     tuples: Vec<ScheduledTuple>,
     consts: ConstPool,
     msg: Option<MsgKind>,
-    /// Low registers (`r0..r15`) read synchronously by any tuple in this clause.
-    sync_reads: u16,
-    /// Low registers (`r0..r15`) written synchronously by any tuple in this clause.
-    sync_writes: u16,
+    /// Work registers (`r0..r15`, `r48..r60`) read synchronously by any tuple in this clause.
+    sync_reads: u64,
+    /// Work registers (`r0..r15`, `r48..r60`) written synchronously by any tuple in this clause.
+    sync_writes: u64,
 }
 
 impl Clause {
@@ -1510,7 +1547,7 @@ impl Clause {
 
 fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<ScheduledTuple> {
     let (mut srcs, fau) = match msg {
-        MsgKind::Attribute(_) | MsgKind::VaryingAddress(_) => (
+        MsgKind::Attribute(_) | MsgKind::AttributeInto { .. } | MsgKind::VaryingAddress(_) => (
             [
                 ResolvedSrc::Reg(61),
                 ResolvedSrc::Reg(62),
@@ -1523,6 +1560,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
                 ResolvedSrc::Reg(4),
                 ResolvedSrc::Reg(5),
                 ResolvedSrc::Reg(6),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::StoreIdvsPosition => (
+            [
+                ResolvedSrc::Reg(58),
+                ResolvedSrc::Reg(59),
+                ResolvedSrc::Reg(4),
             ],
             FauUse::None,
         ),
@@ -1616,8 +1661,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     let mut has_waw_succ = vec![false; m];
     let mut in_deg = vec![0u32; m];
 
-    let mut last_write = [None::<usize>; 16];
-    let mut readers_since_write: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
+    let mut last_write = [None::<usize>; 64];
+    let mut readers_since_write: [Vec<usize>; 64] = std::array::from_fn(|_| Vec::new());
 
     let mut add_edge = |u: usize, v: usize, is_raw: bool| {
         if is_raw && !raw_succs[u].contains(&v) {
@@ -1631,8 +1676,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
 
     for (i, inst) in ops.iter().enumerate() {
         let rmask = inst.reg_mask();
-        for r in 0..16usize {
-            if rmask & (1 << r) != 0 {
+        for r in 0..64usize {
+            if rmask & (1u64 << r) != 0 {
                 if let Some(w) = last_write[r] {
                     add_edge(w, i, true);
                 }
@@ -2278,7 +2323,7 @@ pub fn encode(
                     let tmask = tail.read_mask();
                     for k in 0..comps {
                         let bit = 1u8 << k;
-                        if (active & bit) != 0 && (tmask & (1u16 << (8 + k))) != 0 {
+                        if (active & bit) != 0 && (tmask & (1u64 << (8 + k))) != 0 {
                             ok = false;
                             break 'check;
                         }
@@ -2317,8 +2362,8 @@ pub fn encode(
         }
     }
 
-    // 2. Exact backward inter-block liveness for `r0..r15`.
-    let mut live_in_next = 0u16;
+    // 2. Exact backward inter-block liveness across Bifrost 32-per-thread banks (`r0..15`, `r48..60`).
+    let mut live_in_next = 0u64;
     for b in blocks.iter_mut().rev() {
         let mut live = live_in_next;
         if let Some(msg) = b.tail {
@@ -2358,8 +2403,8 @@ pub fn encode(
 
     let mut slot_of = vec![0u64; n_clauses];
     let mut wait_before = vec![0u8; n_clauses];
-    let mut pending_w = [0u16; 6];
-    let mut pending_r = [0u16; 6];
+    let mut pending_w = [0u64; 6];
+    let mut pending_r = [0u64; 6];
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
@@ -2384,7 +2429,7 @@ pub fn encode(
                     }
                     wmask |= 1 << 6;
                     slot_of[ci] = 0;
-                    pending_w[0] = 0xffff; // force BLEND (or next op) to wait on ATEST slot 0
+                    pending_w[0] = u64::MAX; // force BLEND (or next op) to wait on ATEST slot 0
                 }
                 MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
                     // BLEND waits on all pending slots plus ZS (6) & Color (7).
@@ -2439,7 +2484,12 @@ pub fn encode(
             header |= (3 << 11) | (1 << 16) | (dep_wait << 24) | (next_msg_ty << 40);
             if matches!(
                 c.msg,
-                Some(MsgKind::StoreVarying(_) | MsgKind::Blend(_) | MsgKind::BlendF16(_))
+                Some(
+                    MsgKind::StoreVarying(_)
+                        | MsgKind::StoreIdvsPosition
+                        | MsgKind::Blend(_)
+                        | MsgKind::BlendF16(_)
+                )
             ) {
                 header |= 1 << 17; // staging_barrier
             }

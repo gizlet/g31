@@ -133,24 +133,77 @@ fn read_sync_file(fd: &OwnedFd) -> io::Result<Status> {
     Ok(result)
 }
 
-#[derive(Debug)]
+const SYNCOBJ_POOL_LIMIT: usize = 64;
+
+fn acquire_syncobj(device: &Device) -> io::Result<u32> {
+    if let Ok(mut pool) = device.0.syncobj_pool.lock()
+        && let Some(handle) = pool.pop()
+    {
+        return Ok(handle);
+    }
+    let mut arg = drm::Handle {
+        handle: 0,
+        flags: 0,
+    };
+    drm::SYNC_CREATE.call(&device.0.fd, &mut arg)?;
+    if arg.handle == 0 {
+        return Err(io::Error::other("invalid DRM syncobj"));
+    }
+    Ok(arg.handle)
+}
+
+fn release_syncobj(render: &Render, handle: u32, recycle: bool) {
+    if handle == 0 {
+        return;
+    }
+    if recycle
+        && !render.lost.load(Ordering::Acquire)
+        && let Ok(mut pool) = render.syncobj_pool.lock()
+        && pool.len() < SYNCOBJ_POOL_LIMIT
+    {
+        pool.push(handle);
+        return;
+    }
+    let _ = drm::SYNC_DESTROY.call(&render.fd, &mut drm::Handle { handle, flags: 0 });
+}
+
+type CompleteCb = Box<dyn FnOnce(bool) + Send>;
+
+struct SignalState {
+    status: Status,
+    on_complete: Option<CompleteCb>,
+}
+
 struct Signal {
     id: u64,
     render: Arc<Render>,
     handle: u32,
     deferred: AtomicBool,
-    status: Mutex<Status>,
+    state: Mutex<SignalState>,
     wake: Condvar,
+}
+
+impl std::fmt::Debug for Signal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Signal")
+            .field("id", &self.id)
+            .field("handle", &self.handle)
+            .finish()
+    }
 }
 
 impl Drop for Signal {
     fn drop(&mut self) {
-        let _ = drm::SYNC_DESTROY.call(
-            &self.render.fd,
-            &mut drm::Handle {
-                handle: self.handle,
-                flags: 0,
-            },
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let cb = state.on_complete.take();
+        let ok = state.status == Status::Success;
+        if let Some(cb) = cb {
+            cb(ok);
+        }
+        release_syncobj(
+            &self.render,
+            self.handle,
+            ok && !self.deferred.load(Ordering::Acquire),
         );
     }
 }
@@ -161,23 +214,31 @@ pub struct Fence(Arc<Signal>);
 impl Fence {
     fn create(device: &Device, signaled: bool) -> io::Result<Self> {
         let id = next_id()?;
-        let mut arg = drm::Handle {
-            handle: 0,
-            flags: u32::from(signaled),
+        let handle = if signaled {
+            let mut arg = drm::Handle {
+                handle: 0,
+                flags: 1,
+            };
+            drm::SYNC_CREATE.call(&device.0.fd, &mut arg)?;
+            if arg.handle == 0 {
+                return Err(io::Error::other("invalid DRM syncobj"));
+            }
+            arg.handle
+        } else {
+            acquire_syncobj(device)?
         };
-        drm::SYNC_CREATE.call(&device.0.fd, &mut arg)?;
-        if arg.handle == 0 {
-            return Err(io::Error::other("invalid DRM syncobj"));
-        }
         Ok(Self(Arc::new(Signal {
             id,
             render: device.0.clone(),
-            handle: arg.handle,
+            handle,
             deferred: AtomicBool::new(false),
-            status: Mutex::new(if signaled {
-                Status::Success
-            } else {
-                Status::Active
+            state: Mutex::new(SignalState {
+                status: if signaled {
+                    Status::Success
+                } else {
+                    Status::Active
+                },
+                on_complete: None,
             }),
             wake: Condvar::new(),
         })))
@@ -191,34 +252,71 @@ impl Fence {
         Arc::ptr_eq(&self.0.render, &device.0)
     }
     pub fn status(&self) -> Status {
-        *self.0.status.lock().unwrap_or_else(|e| e.into_inner())
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+    }
+
+    /// Run `cb(ok)` exactly once when this fence reaches a terminal state,
+    /// without allocating a separate logical stream or waking the retirement thread.
+    pub fn on_complete(&self, cb: impl FnOnce(bool) + Send + 'static) {
+        let immediate = {
+            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.status != Status::Active {
+                Some((cb, guard.status == Status::Success))
+            } else {
+                let next: CompleteCb = match guard.on_complete.take() {
+                    Some(prev) => Box::new(move |ok| {
+                        prev(ok);
+                        cb(ok);
+                    }),
+                    None => Box::new(cb),
+                };
+                guard.on_complete = Some(next);
+                None
+            }
+        };
+        if let Some((cb, ok)) = immediate {
+            cb(ok);
+        }
     }
 
     fn finish(&self, status: Status) {
-        let mut guard = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == Status::Active {
-            *guard = status;
-            self.0.wake.notify_all();
+        let cb = {
+            let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.status == Status::Active {
+                guard.status = status;
+                let cb = guard.on_complete.take();
+                self.0.wake.notify_all();
+                cb
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = cb {
+            cb(status == Status::Success);
         }
     }
 
     /// A timeout never consumes the fence or changes its state.
     pub fn wait(&self, timeout: Duration) -> io::Result<()> {
         let start = Instant::now();
-        let mut status = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
-        while *status == Status::Active {
+        let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.status == Status::Active {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            status = self
+            guard = self
                 .0
                 .wake
-                .wait_timeout(status, remaining)
+                .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        status.result()
+        guard.status.result()
     }
 
     /// Export this exact submission's binary fence. Its own hardware status
@@ -308,6 +406,7 @@ impl Reservation {
             buffers,
             leases: Leases::default(),
             file: None,
+            vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
         };
@@ -618,6 +717,26 @@ impl Leases {
     }
 }
 
+struct RecycledSync {
+    render: Arc<Render>,
+    handle: u32,
+}
+
+impl RecycledSync {
+    fn release(mut self, ok: bool) {
+        let handle = std::mem::take(&mut self.handle);
+        release_syncobj(&self.render, handle, ok);
+    }
+}
+
+impl Drop for RecycledSync {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            release_syncobj(&self.render, self.handle, false);
+        }
+    }
+}
+
 struct Pending {
     _permit: Permit,
     trace: Option<crate::trace::Ticket>,
@@ -626,6 +745,7 @@ struct Pending {
     buffers: Vec<Buffer>,
     leases: Leases,
     file: Option<OwnedFd>,
+    vt_sync: Option<RecycledSync>,
     observed: Status,
     export_attempts: u8,
 }
@@ -725,6 +845,9 @@ impl Pending {
         // following draw may immediately need the same texture budget.
         // Other active jobs retain their own Arc for any shared storage.
         self.buffers.clear();
+        if let Some(vt) = self.vt_sync.take() {
+            vt.release(result == Status::Success);
+        }
         self.publish(result);
         if let Some(draw) = draw {
             draw.advance(&self.fence);
@@ -786,6 +909,7 @@ impl Drop for Accepted {
 #[derive(Debug)]
 pub(super) struct Progress {
     wake: UnixStream,
+    in_poll: Arc<AtomicBool>,
     sender: mpsc::Sender<Accepted>,
     logical: Arc<AtomicUsize>,
     credits: credits::Credits,
@@ -798,14 +922,17 @@ impl Progress {
         let (wake, reader) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         reader.set_nonblocking(true)?;
+        let in_poll = Arc::new(AtomicBool::new(false));
+        let poll_flag = in_poll.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("g31-retire".into())
-            .spawn(move || retire(reader, receiver))?
+            .spawn(move || retire(reader, receiver, poll_flag))?
             .thread()
             .id();
         Ok(Self {
             wake,
+            in_poll,
             sender,
             logical: Arc::new(AtomicUsize::new(0)),
             credits: credits::Credits::new(worker),
@@ -826,14 +953,16 @@ impl Progress {
         self.sender
             .send(accepted)
             .map_err(|_| io::Error::other("GPU completion service stopped"))?;
-        // A full wake socket already guarantees a notification. A bounded
-        // poll interval handles interruption without duplicating a submission.
-        let _ = (&self.wake).write(&[1]);
+        // Only issue a wake syscall when the observer is parked in poll().
+        // SeqCst pairs with retire's store(true)+try_recv to prevent lost wakes.
+        if self.in_poll.swap(false, Ordering::SeqCst) {
+            let _ = (&self.wake).write(&[1]);
+        }
         Ok(())
     }
 }
 
-fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>) {
+fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
     let mut jobs: Vec<Accepted> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     loop {
@@ -879,8 +1008,20 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>) {
             .iter()
             .filter_map(|job| job.stream.as_deref())
             .fold(ms, |limit, stream| stream.poll_ms(limit));
+        in_poll.store(true, Ordering::SeqCst);
+        let mut arrived = false;
+        while let Ok(job) = receiver.try_recv() {
+            jobs.push(job);
+            arrived = true;
+        }
+        if arrived {
+            in_poll.store(false, Ordering::Release);
+            continue;
+        }
         // SAFETY: poll receives a contiguous array of live, borrowed fds.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) } > 0 && fds[0].revents != 0 {
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
+        in_poll.store(false, Ordering::Release);
+        if ready > 0 && fds[0].revents != 0 {
             let _ = wake.read(&mut [0; MAX_PENDING]);
         }
     }
@@ -964,6 +1105,7 @@ impl Device {
             buffers: vec![],
             leases: Leases::default(),
             file: Some(fd.try_clone_to_owned()?),
+            vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
         })?;
@@ -1002,6 +1144,177 @@ impl Device {
             Stage::VertexTiler,
             ImageUse::Transfer(dst, src),
         )
+    }
+
+    /// Fast paired JS1 (Vertex/Tiler) + JS0 (Fragment) graphics submission:
+    /// submits JS1 and JS0 under one BO lock pass, uses a pooled internal
+    /// syncobj for JS1 -> JS0 handoff, and retires both with a single sync_file
+    /// export and one completion wakeup on JS0. An optional `fs_wait` fence
+    /// serializes only JS0 (fragment writeback) after an earlier pass on the
+    /// same target while allowing JS1 (vertex/tiler) to run immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_graphics_pair(
+        &self,
+        vt_jc: u64,
+        vt_handles: &[u32],
+        fs_jc: u64,
+        fs_handles: &[u32],
+        buffers: Vec<Buffer>,
+        samples: SampleReads,
+        fs_wait: Option<&Fence>,
+    ) -> io::Result<Fence> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let mut fs_in_syncs = [0u32; 2];
+        let mut fs_in_count = 1u32;
+        let mut deps = Vec::new();
+        if let Some(prev) = fs_wait {
+            if prev.0.render.id != self.id() {
+                return Err(invalid("foreign syncobj"));
+            }
+            prev.require_attached()?;
+            let status = prev.status();
+            if status != Status::Active {
+                status.result()?;
+            } else {
+                fs_in_syncs[1] = prev.0.handle;
+                fs_in_count = 2;
+                deps.push(prev.clone());
+            }
+        }
+        let progress = self.progress()?;
+        let permit = progress.take()?;
+        let vt_sync = acquire_syncobj(self)?;
+        fs_in_syncs[0] = vt_sync;
+        let fence = match Fence::create(self, false) {
+            Ok(f) => f,
+            Err(e) => {
+                release_syncobj(&self.0, vt_sync, true);
+                return Err(e);
+            }
+        };
+        let mut vt_req = drm::Submit {
+            jc: vt_jc,
+            in_syncs: 0,
+            in_sync_count: 0,
+            out_sync: vt_sync,
+            bo_handles: vt_handles.as_ptr() as u64,
+            bo_handle_count: vt_handles.len() as u32,
+            requirements: 0,
+            ..Default::default()
+        };
+        let mut fs_req = drm::Submit {
+            jc: fs_jc,
+            in_syncs: fs_in_syncs.as_ptr() as u64,
+            in_sync_count: fs_in_count,
+            out_sync: fence.0.handle,
+            bo_handles: fs_handles.as_ptr() as u64,
+            bo_handle_count: fs_handles.len() as u32,
+            requirements: 1,
+            ..Default::default()
+        };
+        let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
+        let mut heap_locks = Vec::new();
+        if buffers.len() <= stack_locks.len() {
+            for (slot, bo) in stack_locks.iter_mut().zip(&buffers) {
+                match bo.lock() {
+                    Ok(g) => *slot = Some(g),
+                    Err(e) => {
+                        drop(stack_locks);
+                        release_syncobj(&self.0, vt_sync, true);
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            heap_locks
+                .try_reserve_exact(buffers.len())
+                .map_err(io::Error::other)?;
+            for bo in &buffers {
+                match bo.lock() {
+                    Ok(g) => heap_locks.push(g),
+                    Err(e) => {
+                        drop(heap_locks);
+                        release_syncobj(&self.0, vt_sync, true);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if self.is_lost() {
+            drop((stack_locks, heap_locks));
+            release_syncobj(&self.0, vt_sync, true);
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        for bo in &buffers {
+            bo.mark_submitted();
+        }
+        memory::memory_barrier();
+        if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut vt_req) {
+            drop((stack_locks, heap_locks));
+            release_syncobj(&self.0, vt_sync, true);
+            return Err(e);
+        }
+        if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut fs_req) {
+            drop((stack_locks, heap_locks));
+            // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
+            if let Ok(id) = next_id() {
+                let vt_fence = Fence(Arc::new(Signal {
+                    id,
+                    render: self.0.clone(),
+                    handle: vt_sync,
+                    deferred: AtomicBool::new(false),
+                    state: Mutex::new(SignalState {
+                        status: Status::Active,
+                        on_complete: None,
+                    }),
+                    wake: Condvar::new(),
+                }));
+                let _ = progress.enqueue(Pending {
+                    _permit: permit,
+                    trace: None,
+                    fence: vt_fence,
+                    deps: Vec::new(),
+                    buffers,
+                    leases: Leases {
+                        _samples: samples,
+                        ..Leases::default()
+                    },
+                    file: None,
+                    vt_sync: None,
+                    observed: Status::Active,
+                    export_attempts: 0,
+                });
+            } else {
+                release_syncobj(&self.0, vt_sync, false);
+            }
+            return Err(e);
+        }
+        drop((stack_locks, heap_locks));
+        // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
+        // g31-retire background thread; Pending::advance() exports it before polling.
+        let file = None;
+        let pending = Pending {
+            _permit: permit,
+            trace: None,
+            fence: fence.clone(),
+            deps,
+            buffers,
+            leases: Leases {
+                _samples: samples,
+                ..Leases::default()
+            },
+            file,
+            vt_sync: Some(RecycledSync {
+                render: self.0.clone(),
+                handle: vt_sync,
+            }),
+            observed: Status::Active,
+            export_attempts: 0,
+        };
+        progress.enqueue(pending)?;
+        Ok(fence)
     }
 
     pub(super) fn submit_inner(
@@ -1347,6 +1660,7 @@ pub(crate) mod faults {
             buffers: Default::default(),
             image_scratch: Default::default(),
             progress: Default::default(),
+            syncobj_pool: Default::default(),
             lost: Default::default(),
             workgroup: None,
             timestamp: None,
@@ -1378,7 +1692,10 @@ pub(crate) mod faults {
             render: device.0.clone(),
             handle: id as u32,
             deferred: AtomicBool::new(false),
-            status: Mutex::new(Status::Active),
+            state: Mutex::new(SignalState {
+                status: Status::Active,
+                on_complete: None,
+            }),
             wake: Condvar::new(),
         }));
         Pending {
@@ -1389,6 +1706,7 @@ pub(crate) mod faults {
             buffers: vec![Buffer::retirement_fixture(device)],
             leases: Leases::default(),
             file: None,
+            vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
         }
@@ -1444,6 +1762,7 @@ pub(crate) mod faults {
         let (sender, receiver) = mpsc::channel();
         let service = Arc::new(Progress {
             wake: UnixStream::pair().unwrap().0,
+            in_poll: Arc::new(AtomicBool::new(false)),
             sender,
             logical: Arc::new(AtomicUsize::new(0)),
             credits: credits::Credits::new(std::thread::current().id()),

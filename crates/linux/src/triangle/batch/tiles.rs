@@ -11,8 +11,7 @@ pub use opaque::OpaqueBudget;
 // subdivision so a smaller tuple count cannot disable long-job protection.
 fn fragment_cost(p: &Program) -> usize {
     let words = p
-        .code()
-        .len()
+        .fragment_end()
         .saturating_sub(p.fragment_entry())
         .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
         / 16;

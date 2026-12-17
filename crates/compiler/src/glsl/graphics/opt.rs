@@ -978,9 +978,9 @@ void main() {
             let p1 = link(&vs1, &fs1).unwrap();
 
             let vs0_bytes = p0.fragment_entry();
-            let fs0_bytes = p0.code().len() - p0.fragment_entry();
+            let fs0_bytes = p0.fragment_end() - p0.fragment_entry();
             let vs1_bytes = p1.fragment_entry();
-            let fs1_bytes = p1.code().len() - p1.fragment_entry();
+            let fs1_bytes = p1.fragment_end() - p1.fragment_entry();
             let s0 = p0.fragment_schedule();
             let s1 = p1.fragment_schedule();
             eprintln!(
@@ -998,8 +998,18 @@ void main() {
                 );
                 let _ = std::fs::write(
                     format!("{dir}/{name}.fs.bin"),
-                    &p1.code()[p1.fragment_entry()..p1.code().len() - 112],
+                    &p1.code()[p1.fragment_entry()..p1.fragment_end() - 112],
                 );
+                if let Some((pos, var)) = p1.idvs_entries() {
+                    let _ = std::fs::write(
+                        format!("{dir}/{name}.idvs_pos.bin"),
+                        &p1.code()[pos..var - 112],
+                    );
+                    let _ = std::fs::write(
+                        format!("{dir}/{name}.idvs_var.bin"),
+                        &p1.code()[var..p1.code().len() - 112],
+                    );
+                }
             }
             assert!(
                 fs1_bytes <= fs0_bytes,

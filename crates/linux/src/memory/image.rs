@@ -1,7 +1,7 @@
 //! Image validity follows a live BO, including PRIME aliases in other
 //! render files in this process. This is separate from kernel fences and
 //! acquire/release. Readers never block on a GL writer while holding locks.
-use super::Buffer;
+use super::{Buffer, Device, MemoryKind};
 use std::{
     collections::HashMap,
     fs::File,
@@ -32,6 +32,27 @@ struct Pin {
     _file: Arc<File>,
 }
 
+#[derive(Debug)]
+struct CrcSlot {
+    device_id: u64,
+    extent: [u32; 2],
+    stride: u32,
+    row_stride: u32,
+    bo: Buffer,
+}
+
+#[derive(Debug, Default)]
+struct CrcState {
+    slot: Option<CrcSlot>,
+    /// Last depth attachment identity + `(clear_depth.to_bits(), clear_stencil)`
+    /// recorded by a CRC pass, so changing depth target or clear value forces
+    /// a fresh writeback pass (`read = false`).
+    depth_key: Option<(u64, u32, u8)>,
+    valid: bool,
+    pending_prev: bool,
+    epoch: u64,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Access {
     // Identified PRIME aliases share this domain across render files.
@@ -40,6 +61,7 @@ pub(super) struct Access {
     reservation: OnceLock<u64>,
     pin: OnceLock<Pin>,
     state: AtomicUsize,
+    crc: Mutex<CrcState>,
 }
 impl Drop for Access {
     fn drop(&mut self) {
@@ -73,6 +95,7 @@ impl Access {
         self.pin
             .set(Pin { key, _file: file })
             .map_err(|_| io::Error::other("inconsistent PRIME object identity"))?;
+        self.invalidate_crc();
         table.insert(key, Arc::downgrade(self));
         Ok(self.clone())
     }
@@ -131,8 +154,17 @@ impl Access {
         self.acquire(false)?;
         Ok(ImageRead(self.clone()))
     }
+    fn invalidate_crc(&self) {
+        let mut s = self.crc.lock().unwrap_or_else(|e| e.into_inner());
+        s.valid = false;
+        s.pending_prev = false;
+        s.depth_key = None;
+        s.epoch = s.epoch.wrapping_add(1);
+    }
+
     pub(super) fn host_write(self: &Arc<Self>) -> io::Result<ImageWrite> {
         self.acquire(true)?;
+        self.invalidate_crc();
         // The old contents are still valid if range checks, WAIT_BO,
         // mapping or the initial cache acquisition fail before copying.
         Ok(ImageWrite {
@@ -148,6 +180,15 @@ impl Access {
         {
             self.state.store(0, Ordering::Release);
             return Err(e);
+        }
+        {
+            let mut s = self.crc.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending_prev = s.valid;
+            s.valid = false;
+            s.epoch = s.epoch.wrapping_add(1);
+        }
+        if let Some(other) = depth {
+            other.invalidate_crc();
         }
         Ok(ImageWrite {
             color: self.clone(),
@@ -222,6 +263,83 @@ impl Buffer {
     }
     pub fn begin_image_write(&self, depth: Option<&Self>) -> io::Result<ImageWrite> {
         self.0.image.write(depth.map(|buffer| &buffer.0.image))
+    }
+
+    /// True if this color BO is strictly process-private (neither imported nor
+    /// exported via PRIME) and thus eligible for hardware CRC tracking.
+    pub(crate) fn crc_eligible(&self) -> bool {
+        !self.is_imported() && self.0.image.pin.get().is_none()
+    }
+
+    /// Drop any cached CRC validity so the next CRC pass performs a full
+    /// writeback and repopulates its CRC buffer.
+    pub(crate) fn invalidate_crc(&self) {
+        self.0.image.invalidate_crc();
+    }
+
+    /// Lazily allocate (or reuse) the private CRC BO attached to this color
+    /// image and return `(crc_bo, row_stride, read_enable)`.
+    pub(crate) fn acquire_crc(
+        &self,
+        device: &Device,
+        extent: [u32; 2],
+        stride: u32,
+        depth_key: Option<(u64, u32, u8)>,
+    ) -> io::Result<(Buffer, u32, bool)> {
+        let (row_stride, size) = g31_bifrost::crc_layout(extent).map_err(io::Error::other)?;
+        {
+            let mut s = self.0.image.crc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = &s.slot
+                && slot.device_id == device.id()
+                && slot.extent == extent
+                && slot.stride == stride
+            {
+                let read = (s.valid || s.pending_prev) && s.depth_key == depth_key;
+                let bo = slot.bo.clone();
+                let rs = slot.row_stride;
+                if !read {
+                    s.valid = false;
+                    s.pending_prev = false;
+                }
+                return Ok((bo, rs, read));
+            }
+        }
+        let bo = device.allocate(size, MemoryKind::Data)?;
+        let mut s = self.0.image.crc.lock().unwrap_or_else(|e| e.into_inner());
+        s.slot = Some(CrcSlot {
+            device_id: device.id(),
+            extent,
+            stride,
+            row_stride,
+            bo: bo.clone(),
+        });
+        s.depth_key = None;
+        s.valid = false;
+        s.pending_prev = false;
+        s.epoch = s.epoch.wrapping_add(1);
+        Ok((bo, row_stride, false))
+    }
+
+    /// Record that a full-frame CRC write pass for `depth_key` was accepted by
+    /// Panfrost. Invalidates CRC if the fence finishes with an error.
+    pub(crate) fn mark_crc_submitted(
+        &self,
+        depth_key: Option<(u64, u32, u8)>,
+        finish: &crate::Fence,
+    ) {
+        let access = self.0.image.clone();
+        {
+            let mut s = access.crc.lock().unwrap_or_else(|e| e.into_inner());
+            s.valid = true;
+            s.pending_prev = true;
+            s.depth_key = depth_key;
+            s.epoch = s.epoch.wrapping_add(1);
+        }
+        finish.on_complete(move |ok| {
+            if !ok {
+                access.invalidate_crc();
+            }
+        });
     }
 }
 

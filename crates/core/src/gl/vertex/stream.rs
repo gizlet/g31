@@ -160,7 +160,12 @@ pub(super) struct Commands<'a> {
     pub mrt: Vec<MrtOp<'a>>,
 }
 impl Layout {
-    fn raster(&self, packet: &Packet, height: u32, samples: u32) -> Result<g31_linux::RasterState> {
+    pub(super) fn raster(
+        &self,
+        packet: &Packet,
+        height: u32,
+        samples: u32,
+    ) -> Result<g31_linux::RasterState> {
         let mut state = packet.raster.resolve(height, self.flip_y, self.attached)?;
         packet.raster.samples.apply(&mut state, samples);
         if !self.has_depth {

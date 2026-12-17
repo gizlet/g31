@@ -60,6 +60,7 @@ fn small_lists_and_tightly_spaced_instance_holes_keep_the_bulk_clear() {
                 native: Some(layout),
             }],
             data: vec![0; layout.input_bytes()],
+            shared: None,
         };
         let bytes = lists.validate(1).unwrap();
         assert_eq!(lists.prefer_sparse_upload(bytes - GEOMETRY_BYTES), sparse);

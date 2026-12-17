@@ -305,7 +305,12 @@ impl Lane {
                 },
             )
             .map_err(|_| LOST)?;
-        Ok(Pass { token, outputs })
+        Ok(Pass {
+            token,
+            outputs,
+            fence: None,
+            write_slot: None,
+        })
     }
 }
 

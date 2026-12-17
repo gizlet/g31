@@ -88,7 +88,7 @@ pub const HEAP_BYTES: u32 = 2 << 20;
 /// A batch can reserve at most 32 granules in the 32-bit GPU VA space.
 pub const MAX_HEAP_BYTES: u32 = 32 * HEAP_BYTES;
 pub(crate) const VS: usize = 448;
-pub(crate) const FS: usize = 512;
+pub const FS: usize = 512;
 pub(crate) const TLS: usize = 640;
 /// Linked programs move all pushes into VS_PUSH and FS_PUSH, freeing
 /// the old fixed-color slot for an aligned TLS descriptor on MRT draws.
@@ -610,12 +610,15 @@ pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<()
     {
         return Err(Error::InvalidSamples);
     }
+    let is_idvs =
+        |b: &[u8; GEOMETRY_BYTES]| -> bool { ((b[16] >> 1) & 127) == JobType::IndexedVertex as u8 };
     let context = base + CONTEXT as u64;
     // Reject stale relocations and incompatible render areas before
     // replacing any job header or discarding the later private contexts.
     for (i, b) in records.iter().enumerate() {
         let own = context + (i * GEOMETRY_BYTES) as u64;
-        if b[TILER_JOB + 72..TILER_JOB + 80] != own.to_le_bytes()
+        let tiler_ptr = if is_idvs(b) { 72 } else { TILER_JOB + 72 };
+        if b[tiler_ptr..tiler_ptr + 8] != own.to_le_bytes()
             || b[CONTEXT + 24..CONTEXT + 32] != (own + 192).to_le_bytes()
         {
             return Err(Error::InvalidAddress);
@@ -624,26 +627,41 @@ pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<()
             return Err(Error::InvalidExtent);
         }
     }
+    let mut job_index = 0u32;
+    let mut prev_tiler = 0u32;
     for (i, b) in records.iter_mut().enumerate() {
-        let previous = (i as u32) * 2;
-        word(
-            b,
-            16,
-            ((previous + 1) << 16) | ((JobType::Vertex as u32) << 1) | 1,
-        );
-        word(
-            b,
-            TILER_JOB + 16,
-            ((previous + 2) << 16) | ((JobType::Tiler as u32) << 1) | 1,
-        );
-        word(b, TILER_JOB + 20, (previous << 16) | (previous + 1));
         let next = if i + 1 == count {
             0
         } else {
             base + ((i + 1) * GEOMETRY_BYTES) as u64
         };
-        double(b, TILER_JOB + 24, next);
-        double(b, TILER_JOB + 72, context);
+        if is_idvs(b) {
+            job_index += 1;
+            let idx = job_index;
+            word(
+                b,
+                16,
+                (idx << 16) | ((JobType::IndexedVertex as u32) << 1) | 1,
+            );
+            word(b, 20, prev_tiler);
+            double(b, 24, next);
+            double(b, 72, context);
+            prev_tiler = idx;
+        } else {
+            let v_idx = job_index + 1;
+            let t_idx = job_index + 2;
+            job_index = t_idx;
+            word(b, 16, (v_idx << 16) | ((JobType::Vertex as u32) << 1) | 1);
+            word(
+                b,
+                TILER_JOB + 16,
+                (t_idx << 16) | ((JobType::Tiler as u32) << 1) | 1,
+            );
+            word(b, TILER_JOB + 20, (prev_tiler << 16) | v_idx);
+            double(b, TILER_JOB + 24, next);
+            double(b, TILER_JOB + 72, context);
+            prev_tiler = t_idx;
+        }
         if i > 0 {
             // Only the first record owns this pass's mutable context.
             b[CONTEXT..VS_PUSH].fill(0);
@@ -671,6 +689,30 @@ pub fn clone_packed_scissor(
     double(&mut b, CONTEXT + 24, dst_gpu + CONTEXT as u64 + 192);
     state.patch_scissor(&mut b, size);
     b
+}
+
+/// Patch VS and FS push uniform banks on a cloned geometry record when only
+/// uniforms (and optionally scissor/arena) differ from the previous draw.
+pub fn patch_packed_pushes(
+    b: &mut [u8; GEOMETRY_BYTES],
+    dst_gpu: u64,
+    vs_push: &[u32],
+    fs_push: &[u32],
+) {
+    if !vs_push.is_empty() {
+        double(b, 112, dst_gpu + VS_PUSH as u64);
+        b[VS_PUSH..VS_PUSH + 256].fill(0);
+        for (i, &w) in vs_push.iter().take(64).enumerate() {
+            word(b, VS_PUSH + 4 * i, w);
+        }
+    }
+    if !fs_push.is_empty() {
+        double(b, 368, dst_gpu + FS_PUSH as u64);
+        b[FS_PUSH..FS_PUSH + 256].fill(0);
+        for (i, &w) in fs_push.iter().take(64).enumerate() {
+            word(b, FS_PUSH + 4 * i, w);
+        }
+    }
 }
 
 /// Four dense F32 streams occupy a private 64-byte stride per vertex.

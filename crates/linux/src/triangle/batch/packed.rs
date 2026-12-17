@@ -63,6 +63,21 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.submit_lists_after(batch, dst, offset, depth, inputs, None)
+    }
+
+    /// Submit one prepared clear pass, optionally serializing only its fragment
+    /// stage (`JS0`) behind an earlier fence on the same target while letting
+    /// vertex/tiler (`JS1`) run immediately.
+    pub fn submit_lists_after(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_wait: Option<&Fence>,
+    ) -> io::Result<Fence> {
         if dst.bgra
             || dst.size != batch.size
             || dst.stride != batch.stride
@@ -91,6 +106,7 @@ impl Device {
         let mut plan = Plan::new(&commands)?;
         plan.forward = forward::Policy::new(self.1.forward_pixels);
         plan.packed = Some(&lists);
+        plan.fs_wait = fs_wait;
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
@@ -230,10 +246,17 @@ impl Block {
         geometry: u64,
         base: u64,
         lists: &Lists,
+        idvs: Option<(u64, u64)>,
     ) -> io::Result<()> {
         if let Some(layout) = self.native {
             if !super::strict_audit() {
-                layout.bind_staged_fast(b, geometry, self.arena(base)?);
+                if let Some((pos_va, var_va)) = idvs
+                    && layout.idvs_aligned()
+                {
+                    layout.bind_idvs_fast(b, geometry, self.arena(base)?, pos_va, var_va);
+                } else {
+                    layout.bind_staged_fast(b, geometry, self.arena(base)?);
+                }
                 return Ok(());
             }
             return layout
@@ -284,6 +307,7 @@ pub(super) struct Lists {
     pub(super) trace: bool,
     pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
+    pub(super) shared: Option<std::sync::Arc<[u8]>>,
 }
 
 pub(super) struct UploadRanges {
@@ -327,6 +351,17 @@ impl UploadRanges {
 }
 
 impl Lists {
+    pub(super) fn single_indexed_layout(
+        &self,
+    ) -> Option<(&std::sync::Arc<[u8]>, triangle::native::Layout)> {
+        if self.blocks.len() == 1
+            && let Some(shared) = &self.shared
+            && let Some(layout) = self.blocks[0].native
+        {
+            return Some((shared, layout));
+        }
+        None
+    }
     // Favor a contiguous clear for small records and for short padded
     // rows which otherwise require a tiny memset for every instance.
     pub(super) fn prefer_sparse_upload(&self, payload: usize) -> bool {
@@ -360,9 +395,12 @@ impl Lists {
         }
         Ok(ranges)
     }
+    pub(super) fn staged_bytes(&self) -> &[u8] {
+        self.shared.as_deref().unwrap_or(&self.data)
+    }
     fn payload(&self, block: Block) -> io::Result<&[u8]> {
         let bytes = block.staged_bytes()?;
-        self.data
+        self.staged_bytes()
             .get(block.source..)
             .and_then(|tail| tail.get(..bytes))
             .ok_or_else(|| invalid("truncated private mesh"))
@@ -394,7 +432,7 @@ impl Lists {
         } else {
             MAX_PACKED_PASS_TRIANGLES
         };
-        if total > limit || next > LIMIT || self.data.len() != staged {
+        if total > limit || next > LIMIT || self.staged_bytes().len() != staged {
             return Err(invalid("truncated packed vertex data"));
         }
         Ok(next)
@@ -449,7 +487,7 @@ fn compatible(p: &Program) -> bool {
 
 // Only these vertex attributes vary between consecutive triangle records.
 // Primitive IDs have been proven inactive for both shader stages.
-fn fixed(state: RasterState) -> RasterState {
+pub(super) fn fixed(state: RasterState) -> RasterState {
     RasterState {
         uv: None,
         colors: None,
@@ -636,6 +674,21 @@ fn pack<'a>(
             offset += count;
         }
     }
+    if !super::strict_audit()
+        && groups.len() == 1
+        && blocks.len() == 1
+        && let Some(mesh) = groups[0].indexed()
+    {
+        return Ok(Some((
+            reps,
+            Lists {
+                blocks,
+                data: Vec::new(),
+                shared: Some(mesh.staged_arc()),
+                trace: false,
+            },
+        )));
+    }
     let mut data = Vec::new();
     data.try_reserve_exact(staged)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
@@ -663,6 +716,7 @@ fn pack<'a>(
         Lists {
             blocks,
             data,
+            shared: None,
             trace: false,
         },
     )))

@@ -4,10 +4,14 @@
 use super::super::framebuffer::{Colors, Plane};
 use super::*;
 use g31_linux::Device;
+use std::collections::VecDeque;
 use std::time::Duration;
 mod batch;
 pub(super) use batch::OpenBatches;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_INFLIGHT: usize = 3;
+
+type WriteSlot = Arc<Mutex<Option<Vec<g31_linux::ImageWrite>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gl) enum Mode {
@@ -49,53 +53,101 @@ struct Pass {
     token: gpu_draw::Running,
     // None denotes a pass whose reads or writes need full serialization.
     outputs: Option<Outputs>,
+    fence: Option<g31_linux::Fence>,
+    write_slot: Option<WriteSlot>,
 }
 #[derive(Default)]
-pub(super) struct Queue([Option<Pass>; 2]);
+pub(super) struct Queue(VecDeque<Pass>);
 
 impl Queue {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push(&mut self, pass: Pass) {
+        self.0.push_back(pass);
+    }
+
+    fn append(&mut self, mut other: Queue) {
+        self.0.append(&mut other.0);
+    }
+
     // Consume the shortest prefix that leaves a free slot and no conflict.
-    // With two active passes even an independent third waits for the oldest.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prefix(&self, next: Option<Outputs>) -> usize {
-        self.0
+        self.prefix_capped(next, 2)
+    }
+
+    fn prefix_capped(&self, next: Option<Outputs>, cap: usize) -> usize {
+        let conflict = self
+            .0
             .iter()
-            .rposition(|slot| {
-                slot.as_ref()
-                    .is_some_and(|p| !p.outputs.zip(next).is_some_and(|(a, b)| a.independent(b)))
-            })
-            .map_or(usize::from(self.0[1].is_some()), |i| i + 1)
+            .rposition(|p| !p.outputs.zip(next).is_some_and(|(a, b)| a.independent(b)));
+        let full = self.0.len().saturating_sub(cap.saturating_sub(1));
+        conflict.map_or(full, |i| (i + 1).max(full))
+    }
+
+    /// True if every in-flight pass either is independent of `next` or writes
+    /// the exact same local color/depth reservation with a chainable lease.
+    fn can_chain_same_fbo(&self, next: Outputs) -> bool {
+        self.0.iter().all(|p| match p.outputs {
+            Some(o) if o.independent(next) => true,
+            Some(o) if o == next => p.fence.is_some() && p.write_slot.is_some(),
+            _ => false,
+        })
+    }
+
+    fn steal_chain(&self, next: Outputs) -> Option<ChainedWrite> {
+        let prev = self.0.iter().rev().find(|p| p.outputs == Some(next))?;
+        let fence = prev.fence.as_ref()?.clone();
+        let slot = prev.write_slot.as_ref()?;
+        let leases = slot.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(ChainedWrite::new(leases, fence))
     }
 
     fn wait(&self, count: usize) -> std::io::Result<()> {
         let start = std::time::Instant::now();
-        for pass in self.0[..count].iter().flatten() {
+        for pass in self.0.iter().take(count) {
             pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
         }
         Ok(())
     }
 
+    fn wait_all(&self) -> std::io::Result<()> {
+        self.wait(self.0.len())
+    }
+
     fn advance(&mut self, count: usize) -> std::io::Result<()> {
         self.wait(count)?;
-        // Check the second result even when the first is not ready. A
+        self.0.drain(..count);
+        // Check every remaining pass even when the oldest is still active. A
         // late failure cannot hide behind an unrelated outstanding pass.
-        for (i, slot) in self.0.iter_mut().enumerate() {
-            if let Some(pass) = slot
-                && (i < count || pass.token.poll()?)
-            {
-                *slot = None;
+        let mut first_err = None;
+        self.0.retain(|pass| match pass.token.poll() {
+            Ok(true) => false,
+            Ok(false) => true,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                true
             }
+        });
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-        if self.0[0].is_none() {
-            self.0.swap(0, 1);
-        }
-        Ok(())
     }
 }
 
 /// These passes have left their framebuffers. They do not belong to the
 /// current attachment's dirty mask or participate in its discard logic.
 pub(in crate::gl) fn pending(c: &Binding) -> bool {
-    c.inputs.open_batches.pending() || c.inputs.detached.0.iter().any(Option::is_some)
+    c.inputs.open_batches.pending() || !c.inputs.detached.is_empty()
 }
 
 fn advance(c: &mut Binding, count: usize) -> Result<()> {
@@ -111,7 +163,8 @@ pub(in crate::gl) fn ready(c: &mut Binding, wait: bool) -> Result<bool> {
         dispatch_batches(c)?;
     }
     if pending(c) {
-        advance(c, if wait { 2 } else { 0 })?;
+        let count = if wait { c.inputs.detached.len() } else { 0 };
+        advance(c, count)?;
     }
     Ok(!pending(c))
 }
@@ -127,7 +180,7 @@ pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
             return Err(0x507);
         }
         c.inputs.open_batches.finish()?;
-        c.inputs.detached.wait(2).map_err(|_| 0x507u32)?;
+        c.inputs.detached.wait_all().map_err(|_| 0x507u32)?;
     }
     Ok(())
 }
@@ -214,20 +267,39 @@ pub(in crate::gl) fn submit(
     if dispatch_batches(c).is_err() {
         return -1;
     }
-    let prefix = c.inputs.detached.prefix(outputs);
-    if advance(c, prefix).is_err() {
+    // Reap already-finished passes without stalling.
+    if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return -1;
     }
-    let slot = usize::from(pending(c));
-    let permit = match device.reserve_stream() {
-        Ok(permit) => permit,
-        Err(_) if device.is_lost() => {
-            lose(c);
+    let cap = if c.fbo_handoff == Mode::Batch {
+        MAX_INFLIGHT
+    } else {
+        2
+    };
+    let mut chained = None;
+    if c.fbo_handoff == Mode::Batch
+        && let Some(out) = outputs
+        && c.inputs.clear.is_some()
+        && (depth.is_none() || c.inputs.reset_zs)
+        && c.inputs.detached.can_chain_same_fbo(out)
+    {
+        if c.inputs.detached.len() >= cap && advance(c, 1).is_err() {
             return -1;
         }
-        Err(_) => return g31_abi::FRAME_DECLINED,
-    };
-    let job = match submit_bound(c, device, colors, depth, false, false) {
+        chained = c.inputs.detached.steal_chain(out);
+    }
+    if chained.is_none() {
+        let prefix = c.inputs.detached.prefix_capped(outputs, cap);
+        if advance(c, prefix).is_err() {
+            return -1;
+        }
+    }
+    if device.is_lost() {
+        drop(chained);
+        lose(c);
+        return -1;
+    }
+    let job = match submit_bound_with(c, device, colors, depth, false, false, chained) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
         Err(0x507) => {
@@ -246,38 +318,34 @@ pub(in crate::gl) fn submit(
         return job.wait(depth, || lose(c));
     };
     let (token, done) = gpu_draw::Running::pair();
-    let publish = publish_writes(depth, depth_publish, write);
-    let registration = permit.observe(fence, TIMEOUT, move |ok| {
-        publish(ok);
-        drop(_reads);
-        done(ok);
-    });
-    if registration.is_err() {
-        lose(c);
-        return -1;
-    }
-    c.inputs.detached.0[slot] = Some(Pass { token, outputs });
-    0
-}
-
-fn publish_writes(
-    depth: Option<&Plane>,
-    depth_publish: super::super::framebuffer::DepthPublish,
-    write: Vec<g31_linux::ImageWrite>,
-) -> impl FnOnce(bool) + Send + 'static {
+    let write_slot: WriteSlot = Arc::new(Mutex::new(Some(write)));
+    let slot_cb = write_slot.clone();
     let initialized = depth.map(|p| p.initialized.clone());
-    move |ok| {
+    let pass_fence = fence.clone();
+    fence.on_complete(move |ok| {
+        let leases = slot_cb.lock().unwrap_or_else(|e| e.into_inner()).take();
         if ok {
             if let Some(z) = initialized {
                 z.publish(depth_publish);
             }
-            for lease in write {
-                lease.complete();
+            if let Some(leases) = leases {
+                for lease in leases {
+                    lease.complete();
+                }
             }
         } else {
-            drop(write);
+            drop(leases);
         }
-    }
+        drop(_reads);
+        done(ok);
+    });
+    c.inputs.detached.push(Pass {
+        token,
+        outputs,
+        fence: Some(pass_fence),
+        write_slot: Some(write_slot),
+    });
+    0
 }
 
 pub(in crate::gl) fn prior(c: &mut Binding) -> Result<()> {
@@ -293,15 +361,17 @@ pub(in crate::gl) fn dispatch_batches(c: &mut Binding) -> Result<()> {
 
 fn dispatch_open(c: &mut Binding, boundary: bool) -> Result<()> {
     if c.inputs.open_batches.pending() {
-        if lost(c) || c.inputs.detached.0.iter().any(Option::is_some) {
+        let has_slots = c.inputs.open_batches.has_slots();
+        if lost(c) || (has_slots && !c.inputs.detached.is_empty()) {
             lose(c);
             return Err(0x507);
         }
-        c.inputs.detached = c
+        let queued = c
             .inputs
             .open_batches
             .submit(boundary)
             .inspect_err(|_| lose(c))?;
+        c.inputs.detached.append(queued);
     }
     Ok(())
 }

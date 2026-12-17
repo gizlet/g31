@@ -114,15 +114,34 @@ pub struct Program {
     polygon_input: bool,
     fast_scheduled: bool,
     fragment_config: g31_bifrost::raster::FragmentConfig,
+    /// Optional Bifrost v7 IDVS `(position_entry, varying_entry)` byte offsets
+    /// appended after the fragment stage inside `code`.
+    idvs_entries: Option<(usize, usize)>,
     raster_validated: std::sync::atomic::AtomicBool,
+    id: u64,
+}
+
+pub(super) fn next_program_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Program {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
     }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
+    }
+    pub fn idvs_entries(&self) -> Option<(usize, usize)> {
+        self.idvs_entries
+    }
+    /// Exclusive end byte offset of the fragment stage (including its prefetch tail).
+    pub fn fragment_end(&self) -> usize {
+        self.idvs_entries.map_or(self.code.len(), |(pos, _)| pos)
     }
     pub fn raster_validated(&self) -> bool {
         self.raster_validated
@@ -609,6 +628,55 @@ impl Program {
             data.push(0);
         }
         Ok(data)
+    }
+
+    /// Zero-allocation uniform push resolution into a caller-supplied 64-word
+    /// stack buffer for ordinary raster passes without per-primitive/draw IDs.
+    pub fn push_into(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        if self.vertex_only() || values.len() != self.words {
+            return Err(error(1, "uniform data size mismatch"));
+        }
+        if viewport.iter().any(|n| !(1..=65536).contains(n)) {
+            return Err(error(1, "invalid viewport"));
+        }
+        let slots = match stage {
+            Stage::Vertex => &self.vertex_push,
+            Stage::Fragment => &self.fragment_push,
+        };
+        let padded = slots.len().next_multiple_of(2);
+        if padded > out.len() {
+            return Err(error(1, "push bank overflow"));
+        }
+        for (dst, s) in out[..slots.len()].iter_mut().zip(slots) {
+            *dst = match *s {
+                Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
+                Push::Literal(bits) => bits,
+                Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
+                Push::Depth => 0.5f32.to_bits(),
+                Push::AlphaReference
+                | Push::Block(_)
+                | Push::PrimitiveId
+                | Push::InstanceId
+                | Push::TexelCount
+                | Push::TexelExtent
+                | Push::FlatInteger
+                | Push::FlatInstance(_)
+                | Push::Draw(_) => return Err(error(1, "unsupported fast push slot")),
+            };
+        }
+        if padded > slots.len() {
+            out[slots.len()] = 0;
+        }
+        Ok(padded)
     }
 }
 
@@ -1749,6 +1817,7 @@ struct StageCode {
     returns: [usize; 8],
     scheduled_tuples: Option<usize>,
     fragment_config: g31_bifrost::raster::FragmentConfig,
+    idvs: Option<(Vec<u8>, usize)>,
 }
 
 fn build(
@@ -1778,11 +1847,29 @@ fn build(
     if let Some(test) = shader.alpha_test {
         emitter.alpha_test(test, colors)?;
     }
+    let mut idvs = None;
     if (shader.mesh_alu || (shader.fast_opt && shader.stage == Stage::Vertex))
         && clip == 0
         && let Some(value) = varying.value
     {
         emitter.compact_mesh(value);
+        if let Some((pos_ops, var_ops)) = emitter.idvs_split(value) {
+            let mut idvs_code = Vec::new();
+            let pos_ok =
+                g31_bifrost::isa::schedule::general::encode(&pos_ops, false, &mut idvs_code)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            let var_rel = idvs_code.len();
+            let var_ok = pos_ok
+                && g31_bifrost::isa::schedule::general::encode(&var_ops, false, &mut idvs_code)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if var_ok {
+                idvs = Some((idvs_code, var_rel));
+            }
+        }
     }
     if shader.stage == Stage::Vertex
         && !shader.fast_opt
@@ -1858,6 +1945,7 @@ fn build(
         returns,
         scheduled_tuples,
         fragment_config,
+        idvs,
         cuts: emitter.cuts,
         ops: emitter.instructions,
         push: emitter.slots,
@@ -2178,6 +2266,14 @@ fn link_bound(
         code.truncate(end - 16 * fragment_schedule.saved_words());
         code.resize(code.len() + PREFETCH_PADDING, 0);
     }
+    let idvs_entries = if let Some((idvs_bytes, var_rel)) = vs.idvs {
+        let pos_entry = code.len();
+        let var_entry = pos_entry + var_rel;
+        code.extend_from_slice(&idvs_bytes);
+        Some((pos_entry, var_entry))
+    } else {
+        None
+    };
     Ok(Program {
         code,
         depth_restore: false,
@@ -2188,7 +2284,9 @@ fn link_bound(
         polygon_input: false,
         fast_scheduled,
         fragment_config: fs.fragment_config,
+        idvs_entries,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
+        id: next_program_id(),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
         flat_mask: u8::from(
@@ -2258,6 +2356,7 @@ pub fn depth_restore() -> Result<Program> {
     let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
+    program.idvs_entries = None;
     let instructions = [
         Op::Interpolate,
         Op::Sample2D,

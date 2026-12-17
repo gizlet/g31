@@ -48,8 +48,8 @@ pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
     BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, OpaqueBudget, PreparedLists,
-    TriangleArrays,
+    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget,
+    PreparedLists, TriangleArrays,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -137,6 +137,7 @@ struct Render {
     // counter across every Device clone of the same render file.
     image_scratch: Arc<std::sync::atomic::AtomicUsize>,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
+    syncobj_pool: std::sync::Mutex<Vec<u32>>,
     lost: std::sync::atomic::AtomicBool,
 }
 
@@ -188,6 +189,7 @@ impl Device {
                         buffers: Default::default(),
                         image_scratch: Default::default(),
                         progress: Default::default(),
+                        syncobj_pool: Default::default(),
                         lost: Default::default(),
                     })
                 },

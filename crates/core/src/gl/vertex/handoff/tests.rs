@@ -11,9 +11,11 @@ fn attach() -> impl FnOnce(bool) + Send + 'static {
     let (token, notify) = gpu_draw::Running::mock();
     current(|c| {
         assert!(!pending(c));
-        c.inputs.detached.0[0] = Some(Pass {
+        c.inputs.detached.push(Pass {
             token,
             outputs: None,
+            fence: None,
+            write_slot: None,
         });
         Ok(())
     });
@@ -187,9 +189,17 @@ const B: Outputs = Outputs {
     depth: Some(14),
 };
 
-fn in_flight(outputs: Option<Outputs>) -> (Option<Pass>, impl FnOnce(bool)) {
+fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
     let (token, done) = gpu_draw::Running::mock();
-    (Some(Pass { token, outputs }), done)
+    (
+        Pass {
+            token,
+            outputs,
+            fence: None,
+            write_slot: None,
+        },
+        done,
+    )
 }
 
 #[test]
@@ -211,7 +221,8 @@ fn two_pass_mode_requires_an_explicit_diagnostic_choice() {
 #[test]
 fn color_depth_and_cross_plane_aliases_require_completion() {
     let (a, done) = in_flight(Some(A));
-    let mut q = Queue([a, None]);
+    let mut q = Queue::default();
+    q.push(a);
     for conflict in [
         None,
         Some(A),
@@ -237,7 +248,7 @@ fn color_depth_and_cross_plane_aliases_require_completion() {
     }
     assert_eq!(q.prefix(Some(B)), 0);
     assert!(Outputs { depth: None, ..A }.independent(Outputs { depth: None, ..B }));
-    q.0[0].as_mut().unwrap().outputs = None;
+    q.0[0].outputs = None;
     assert_eq!(q.prefix(Some(B)), 1);
     done(true);
     q.advance(1).unwrap();
@@ -250,13 +261,14 @@ fn two_independent_submissions_wait_only_at_the_reuse_boundary() {
     let (b, done_b) = in_flight(Some(B));
     current(|c| {
         c.fbo_handoff = Mode::Pair;
-        c.inputs.detached = Queue([a, None]);
+        c.inputs.detached = Queue::default();
+        c.inputs.detached.push(a);
         prior(c)?;
         assert!(pending(c));
         let n = c.inputs.detached.prefix(Some(B));
         assert_eq!(n, 0);
         advance(c, n)?;
-        c.inputs.detached.0[1] = b;
+        c.inputs.detached.push(b);
         assert!(!ready(c, false)?);
         assert_eq!(c.inputs.detached.prefix(Some(A)), 1);
         assert_eq!(c.inputs.detached.prefix(Some(B)), 2);
@@ -293,7 +305,9 @@ fn early_second_completion_never_hides_a_failed_predecessor() {
     let (a, done_a) = in_flight(Some(A));
     let (b, done_b) = in_flight(Some(B));
     current(|c| {
-        c.inputs.detached = Queue([a, b]);
+        c.inputs.detached = Queue::default();
+        c.inputs.detached.push(a);
+        c.inputs.detached.push(b);
         Ok(())
     });
     done_b(true);
@@ -310,7 +324,9 @@ fn a_failed_successor_is_detected_while_the_first_return_is_pending() {
     let (a, done_a) = in_flight(Some(A));
     let (b, done_b) = in_flight(Some(B));
     current(|c| {
-        c.inputs.detached = Queue([a, b]);
+        c.inputs.detached = Queue::default();
+        c.inputs.detached.push(a);
+        c.inputs.detached.push(b);
         Ok(())
     });
     done_b(false);

@@ -229,6 +229,100 @@ impl Emitter<'_> {
         self.instructions.extend_from_slice(&old[raw..]);
     }
 
+    /// Split a four-attribute mesh vertex shader into separate Bifrost v7 IDVS
+    /// Position VS (writes `gl_Position` via preloaded `r58..r59` `ST_CVT`) and
+    /// Varying VS (secondary shader, writes `varying 1` only for visible verts).
+    /// Both share `self.slots` so primary and secondary RSD FAU preloads match.
+    pub(super) fn idvs_split(&mut self, varying: Value) -> Option<(Vec<Op>, Vec<Op>)> {
+        let s = self.shader;
+        if !s.fast_opt
+            || s.stage != Stage::Vertex
+            || s.language == Language::Spirv
+            || s.attributes.is_empty()
+            || s.point_size.is_some()
+            || varying.len != 4
+            || s.main.len != 4
+            || s.nodes
+                .iter()
+                .any(|e| matches!(e, Expr::Input(_, i) if !matches!(i, 4..=59 | 80..=95)))
+        {
+            return None;
+        }
+        let saved_ops = std::mem::take(&mut self.instructions);
+        let saved_slots = self.slots.len();
+        let map = representatives(&s.nodes);
+
+        // Position VS: compute only gl_Position; never touch r56..r59 (r58..r59 hold pos addr).
+        let pos_ok = self
+            .schedule_inner(s.main, map.as_deref(), None, true, &[], Some(&[48, 52, 8]))
+            .is_ok();
+        let mut pos_ops = std::mem::take(&mut self.instructions);
+        if !pos_ok {
+            self.instructions = saved_ops;
+            self.slots.truncate(saved_slots);
+            return None;
+        }
+        let perspective = s.nodes[s.main.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
+        if perspective {
+            pos_ops.push(Op::Arithmetic {
+                dst: 3,
+                op: Alu::Reciprocal(3),
+            });
+            for (bound, op) in [(-32768f32, Alu::FMax(3, 4)), (32768f32, Alu::FMin(3, 4))] {
+                let bits = bound.to_bits();
+                let word =
+                    if let Some(idx) = self.slots.iter().position(|p| *p == Push::Literal(bits)) {
+                        idx as u8
+                    } else {
+                        if self.slots.len() >= 64 {
+                            self.instructions = saved_ops;
+                            self.slots.truncate(saved_slots);
+                            return None;
+                        }
+                        let idx = self.slots.len() as u8;
+                        self.slots.push(Push::Literal(bits));
+                        idx
+                    };
+                pos_ops.extend([Op::Push { dst: 4, word }, Op::Arithmetic { dst: 3, op }]);
+            }
+            for axis in 0..3 {
+                pos_ops.push(Op::Arithmetic {
+                    dst: axis,
+                    op: Alu::FMul(axis, 3),
+                });
+            }
+        }
+        for axis in 0..3 {
+            pos_ops.push(Op::Viewport(axis));
+        }
+        // SNAP4 + RegisterFormat::F32 conversion descriptor for IDVS position store.
+        pos_ops.push(Op::Literal {
+            dst: 4,
+            bits: 0x0105_e000,
+        });
+        pos_ops.push(Op::StoreIdvsPosition);
+
+        // Varying VS (secondary shader): compute only varying 1; r58..r59 are free here.
+        let var_ok = self
+            .schedule_inner(
+                varying,
+                map.as_deref(),
+                None,
+                true,
+                &[],
+                Some(&[48, 52, 56, 8]),
+            )
+            .is_ok();
+        let mut var_ops = std::mem::take(&mut self.instructions);
+        self.instructions = saved_ops;
+        if !var_ok || self.slots.len() > 64 {
+            self.slots.truncate(saved_slots);
+            return None;
+        }
+        var_ops.extend([Op::VaryingAddress(1), Op::StoreVarying]);
+        Some((pos_ops, var_ops))
+    }
+
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
         let s = self.shader;
         if s.fast_opt {
@@ -359,11 +453,23 @@ impl Emitter<'_> {
 
     fn schedule_with_aliases(
         &mut self,
+        value: Value,
+        map: Option<&[usize]>,
+        cuts: Option<&[Option<u32>]>,
+        embedded: bool,
+        aliases: &[Option<usize>],
+    ) -> Result<()> {
+        self.schedule_inner(value, map, cuts, embedded, aliases, None)
+    }
+
+    fn schedule_inner(
+        &mut self,
         mut value: Value,
         map: Option<&[usize]>,
         cuts: Option<&[Option<u32>]>,
         embedded: bool,
         aliases: &[Option<usize>],
+        idvs_attr_bases: Option<&[u8]>,
     ) -> Result<()> {
         let constants = if embedded { cuts } else { None };
         let source = self.shader;
@@ -516,6 +622,75 @@ impl Emitter<'_> {
                 );
             }
         }
+        // Preload each used mesh vertex attribute once into the Bifrost v7
+        // 32-per-thread split register banks (`r48..r59` + `r8..r11`) in
+        // first-use order so the DAG scheduler pipelines all LD_ATTR_IMM
+        // loads across distinct scoreboard slots with zero reloads.
+        // (`r16..r47` do not exist in `32 Per Thread` mode; `r61..r62` hold IDs.)
+        const ATTR_BASE: [u8; 4] = [48, 52, 56, 8];
+        let preloaded_attrs = idvs_attr_bases.is_some()
+            || (mesh
+                && source.fast_opt
+                && !roots
+                    .iter()
+                    .any(|&r| matches!(source.nodes[r], Expr::Input(_, 92..=95))));
+        if preloaded_attrs {
+            let mut attr_order = [u8::MAX; 4];
+            let mut n_attrs = 0usize;
+            let mut record_attr = |slot: u8| {
+                let idx = (slot - super::super::ATTRIBUTE_BASE) / 4;
+                if !attr_order[..n_attrs].contains(&idx) {
+                    attr_order[n_attrs] = idx;
+                    n_attrs += 1;
+                }
+            };
+            for (i, node) in ordered.clone().enumerate() {
+                if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
+                    continue;
+                }
+                for s in node.sources() {
+                    if let Expr::Input(_, slot @ 80..=95) = source.nodes[s] {
+                        record_attr(slot);
+                    }
+                }
+            }
+            for (i, node) in ordered.clone().enumerate() {
+                if uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::Input(_, slot @ 80..=95) = node {
+                    record_attr(slot);
+                }
+            }
+            let mut base_for_attr = ATTR_BASE;
+            if let Some(bases) = idvs_attr_bases {
+                if n_attrs > bases.len() {
+                    return Err(error(
+                        1,
+                        "IDVS attribute preload exceeds safe register banks",
+                    ));
+                }
+                for (pos, &idx) in attr_order[..n_attrs].iter().enumerate() {
+                    base_for_attr[usize::from(idx)] = bases[pos];
+                }
+            }
+            for (i, node) in ordered.clone().enumerate() {
+                if uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::Input(_, slot @ 80..=95) = node {
+                    let idx = (slot - super::super::ATTRIBUTE_BASE) / 4;
+                    let lane = (slot - super::super::ATTRIBUTE_BASE) % 4;
+                    regs[i] = base_for_attr[usize::from(idx)] + lane;
+                }
+            }
+            for &idx in &attr_order[..n_attrs] {
+                self.emit(Op::AttributeInto {
+                    index: idx,
+                    dst_base: base_for_attr[usize::from(idx)],
+                })?;
+            }
+        }
         // EC0 competes with the one FAU pair per tuple. Reuse at most
         // one uniform across the repeated expressions, without moving
         // work to the CPU or extending the uniform bank.
@@ -570,9 +745,11 @@ impl Emitter<'_> {
             for s in node.sources() {
                 uses[s] -= 1;
                 let r = regs[s];
-                let keep =
-                    saved == Some(s) || mesh && matches!(source.nodes[s], Expr::Input(_, 80..=95));
-                if r != u8::MAX
+                let keep = saved == Some(s)
+                    || (mesh || preloaded_attrs)
+                        && matches!(source.nodes[s], Expr::Input(_, 80..=95));
+                if r < 16
+                    && !(preloaded_attrs && (8..12).contains(&r))
                     && (uses[s] == 0
                         || !keep && reload(source.nodes[s])
                         || constants.is_some_and(|v| v[s].is_some()))
@@ -613,12 +790,12 @@ impl Emitter<'_> {
                 {
                     self.instructions.pop();
                     self.emit(Op::ArithmeticLiteral { dst, op, src, bits })?;
-                } else if (fau_pairs || mesh)
+                } else if (fau_pairs || mesh || preloaded_attrs)
                     && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
                 {
                     self.instructions.truncate(start);
                     self.emit(pair)?;
-                } else if (!vertex || mesh)
+                } else if (!vertex || mesh || preloaded_attrs)
                     && matches!(
                         op,
                         Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
@@ -668,7 +845,7 @@ impl Emitter<'_> {
                     dst: 8 + i as u8,
                     src,
                 })?;
-                if !varying.contains(&id) {
+                if src < 16 && !varying.contains(&id) {
                     free |= 1 << src;
                 }
             }

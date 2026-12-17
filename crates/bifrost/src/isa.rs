@@ -477,6 +477,12 @@ pub enum GraphicsOp {
     Attribute,
     /// Fetch four f32 lanes from a vertex attribute into r8..11.
     AttributeAt(u8),
+    /// Fetch four f32 lanes from a vertex attribute into `r{dst_base}..r{dst_base+3}`
+    /// (`dst_base <= 12` or `48..=56`, staying inside Bifrost 32-per-thread banks).
+    AttributeInto {
+        index: u8,
+        dst_base: u8,
+    },
     Interpolate,
     /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
     PointCoord,
@@ -590,6 +596,10 @@ pub enum GraphicsOp {
     /// ST_CVT of one to four f32 components from r0 onwards. The
     /// paired LEA_ATTR_IMM returns its address and conversion in r4..6.
     StoreVaryingN(u8),
+    /// IDVS Position VS store: ST_CVT.v4 r0..3 to preloaded position address
+    /// (r58, r59) with SNAP4 conversion descriptor in r4 (`0x0105_e000`).
+    /// Only encoded by `general::encode`.
+    StoreIdvsPosition,
     AlphaTest,
     /// Stage RGBA in r0..3 for attachment 0..7. Preserve coverage in
     /// r60, but assume r0..15 and the blend link register r48 are dead
@@ -635,7 +645,10 @@ pub enum GraphicsOp {
 impl GraphicsOp {
     fn message(self) -> u128 {
         match self {
-            Self::Attribute | Self::AttributeAt(_) | Self::VaryingAddress(_) => 2,
+            Self::Attribute
+            | Self::AttributeAt(_)
+            | Self::AttributeInto { .. }
+            | Self::VaryingAddress(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad => 5,
             Self::Interpolate
@@ -644,7 +657,7 @@ impl GraphicsOp {
             | Self::PointCoord => 1,
             Self::Sample2D | Self::Sample2DAt(_) | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
-            Self::StoreVarying | Self::StoreVaryingN(_) => 6,
+            Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
             Self::AlphaTest => 13,
             Self::Blend | Self::BlendTarget(_) => 9,
             _ => 0,
@@ -697,7 +710,10 @@ impl GraphicsOp {
             if self.message() != 0 {
                 header |= 1 << 24;
             }
-            if matches!(self, StoreVarying | StoreVaryingN(_) | BlendTarget(_)) {
+            if matches!(
+                self,
+                StoreVarying | StoreVaryingN(_) | StoreIdvsPosition | BlendTarget(_)
+            ) {
                 header |= 1 << 17;
             }
             match n {
@@ -707,7 +723,13 @@ impl GraphicsOp {
             }
         } else if !matches!(
             self,
-            StoreVarying | StoreVaryingN(_) | Blend | BlendTarget(_) | AlphaTest | EmitDepthStencil
+            StoreVarying
+                | StoreVaryingN(_)
+                | StoreIdvsPosition
+                | Blend
+                | BlendTarget(_)
+                | AlphaTest
+                | EmitDepthStencil
         ) {
             return Err(Error::InvalidJob);
         }
@@ -717,6 +739,7 @@ impl GraphicsOp {
             | ArithmeticLiteral { .. }
             | FmaLiterals { .. }
             | ForwardLiteral { .. }
+            | AttributeInto { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
             | FAddV2F16 { .. }
@@ -1029,6 +1052,7 @@ impl GraphicsOp {
                     header | (60 << 18),
                 )
             }
+            StoreIdvsPosition => return Err(Error::InvalidJob),
         })
     }
 }

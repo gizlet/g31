@@ -1774,6 +1774,37 @@ pub(super) fn flush_bound(
     }
 }
 
+pub(super) struct ChainedWrite {
+    leases: Option<Vec<g31_linux::ImageWrite>>,
+    pub(super) fs_wait: g31_linux::Fence,
+}
+impl ChainedWrite {
+    pub(super) fn new(leases: Vec<g31_linux::ImageWrite>, fs_wait: g31_linux::Fence) -> Self {
+        Self {
+            leases: Some(leases),
+            fs_wait,
+        }
+    }
+    fn take_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
+        self.leases.take().unwrap_or_default()
+    }
+}
+impl Drop for ChainedWrite {
+    fn drop(&mut self) {
+        if let Some(leases) = self.leases.take() {
+            self.fs_wait.on_complete(move |ok| {
+                if ok {
+                    for lease in leases {
+                        lease.complete();
+                    }
+                } else {
+                    drop(leases);
+                }
+            });
+        }
+    }
+}
+
 fn submit_bound(
     c: &mut Binding,
     device: &g31_linux::Device,
@@ -1781,6 +1812,18 @@ fn submit_bound(
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
     deferred: bool,
+) -> Result<Flush> {
+    submit_bound_with(c, device, colors, depth, flip_y, deferred, None)
+}
+
+fn submit_bound_with(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    colors: &super::framebuffer::Colors,
+    depth: Option<&super::framebuffer::Plane>,
+    flip_y: bool,
+    deferred: bool,
+    mut chained: Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
@@ -1952,6 +1995,96 @@ fn submit_bound(
         Lists(g31_linux::PreparedLists<'a>),
         Ordered(stream::Commands<'a>),
     }
+    // Ultra-fast baked single-draw IndexedMesh path: bypasses PreparedLists,
+    // Plan, and full descriptor re-encoding whenever a retired baked slot
+    // already holds the static hardware descriptors and staged mesh inputs.
+    if !deferred
+        && !multi
+        && dst.samples == 0
+        && !dst.bgra()
+        && !needs_bands
+        && !c.force_tile_rows
+        && !c.trace_lists
+        && c.mesh_lists
+        && c.packed_triangles
+        && c.batch_pool.is_some()
+        && c.batch_encoder.is_none()
+        && !i.observed()
+        && (ds.is_none() || effective_reset_zs)
+        && let Some(clear_color) = i.clear
+        && i.pending.len() == 1
+        && images[0].is_none()
+        && i.pending[0].raster.passes() == 1
+        && let Some(indexed) = &i.pending[0].indexed
+    {
+        let packet = &i.pending[0];
+        let state = layout.raster(packet, dst.size[1], 0)?;
+        let (mut state, external) =
+            polygon::state_for(packet, state, 0, 0, dst.size, layout.has_depth)?;
+        if !external {
+            state.uv = None;
+            state.colors = None;
+            state.position_z = None;
+            let write = if chained.is_some() {
+                Vec::new()
+            } else {
+                let buffers = colors
+                    .iter()
+                    .flatten()
+                    .map(|p| &p.buffer)
+                    .chain(plane.map(|z| &z.buffer));
+                match super::framebuffer::acquire_writes(buffers) {
+                    Ok(write) => write,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        return Ok(Flush::Rejected(g31_abi::BUSY));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
+                    }
+                    Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
+                }
+            };
+            let forward = c.forward_pixels.then(|| device.with_forward_pixel_kill());
+            let dev = forward.as_ref().unwrap_or(device);
+            let pooled = c.batch_pool.as_ref().map(|pool| dev.with_batch_pool(pool));
+            let packed_device = pooled.as_ref().unwrap_or(dev);
+            match packed_device.try_submit_indexed_fast(
+                &indexed.mesh,
+                &packet.state.program,
+                &packet.state.values,
+                state,
+                target,
+                u64::from(dst.offset),
+                clear_color.to_le_bytes(),
+                ds,
+                chained.as_ref().map(|prev| &prev.fs_wait),
+            ) {
+                Ok(Some(fence)) => {
+                    drop(expanded);
+                    i.submitted(true);
+                    let write = chained.as_mut().map_or(write, ChainedWrite::take_leases);
+                    return Ok(Flush::Active {
+                        fence,
+                        write,
+                        depth_publish,
+                        _reads: images,
+                    });
+                }
+                Ok(None) => {
+                    // Cold slot miss before any GPU submission: restore the
+                    // untouched leases so the standard path can acquire cleanly.
+                    for lease in write {
+                        lease.complete();
+                    }
+                }
+                Err(_) => {
+                    drop(expanded);
+                    i.submitted(false);
+                    return Ok(Flush::Rejected(-1));
+                }
+            }
+        }
+    }
     let commands = if deferred {
         None
     } else {
@@ -1992,20 +2125,39 @@ fn submit_bound(
         .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
     // Acquire only after preparing the sampled inputs. A busy alias
     // fails without waiting under the context lock or changing storage.
-    let buffers = colors
-        .iter()
-        .flatten()
-        .map(|p| &p.buffer)
-        .chain(plane.map(|z| &z.buffer));
-    let write = match super::framebuffer::acquire_writes(buffers) {
-        Ok(write) => write,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            return Ok(Flush::Rejected(g31_abi::BUSY));
+    // When chaining on the same local FBO via Direct::Lists, reuse the
+    // predecessor's active write leases and chain JS0 on its fence instead.
+    let use_chained = chained.is_some() && matches!(commands, Some(Direct::Lists(_)));
+    if !use_chained && let Some(prev) = chained.take() {
+        if prev
+            .fs_wait
+            .wait(std::time::Duration::from_secs(5))
+            .is_err()
+        {
+            drop(prev);
+            i.submission_failed = true;
+            return Err(0x507);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-            return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
+        drop(prev);
+    }
+    let write = if use_chained {
+        Vec::new()
+    } else {
+        let buffers = colors
+            .iter()
+            .flatten()
+            .map(|p| &p.buffer)
+            .chain(plane.map(|z| &z.buffer));
+        match super::framebuffer::acquire_writes(buffers) {
+            Ok(write) => write,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return Ok(Flush::Rejected(g31_abi::BUSY));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
+            }
+            Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
         }
-        Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
     };
     let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
     // Use a local view. Context ownership serializes successive passes,
@@ -2049,7 +2201,14 @@ fn submit_bound(
             if c.trace_lists {
                 batch.trace_timestamps();
             }
-            packed_device.submit_lists(batch, target, u64::from(dst.offset), ds, &[])
+            packed_device.submit_lists_after(
+                batch,
+                target,
+                u64::from(dst.offset),
+                ds,
+                &[],
+                chained.as_ref().map(|prev| &prev.fs_wait),
+            )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             if multi {
@@ -2136,6 +2295,11 @@ fn submit_bound(
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.
     i.submitted(submitted.is_ok());
+    let write = if submitted.is_ok() {
+        chained.as_mut().map_or(write, ChainedWrite::take_leases)
+    } else {
+        write
+    };
     Ok(match submitted {
         Ok(fence) => Flush::Active {
             fence,

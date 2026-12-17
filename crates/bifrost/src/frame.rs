@@ -379,3 +379,162 @@ impl MrtPass<'_> {
         Ok(len)
     }
 }
+
+/// Bifrost v7 Transaction Elimination (CRC) + Empty Tile Elimination binding
+/// for RT0 inside a single-RT depth framebuffer descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crc {
+    pub gpu: u64,
+    pub row_stride: u32,
+    pub bytes: u64,
+    /// When true, compare computed/empty tile CRCs against the previous pass's
+    /// CRC buffer and elide DRAM writeback for matching tiles.
+    pub read: bool,
+}
+
+/// Compute `(row_stride, total_bytes)` for a Bifrost v7 16x16-tile CRC buffer
+/// aligned to 32x32 meta-tiles (8 bytes per 16x16 tile).
+pub fn crc_layout(extent: [u32; 2]) -> Result<(u32, u32), Error> {
+    let [width, height] = extent;
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+        return Err(Error::InvalidExtent);
+    }
+    let tx = width
+        .div_ceil(32)
+        .checked_mul(2)
+        .ok_or(Error::InvalidExtent)?;
+    let ty = height
+        .div_ceil(32)
+        .checked_mul(2)
+        .ok_or(Error::InvalidExtent)?;
+    let row_stride = tx.checked_mul(8).ok_or(Error::InvalidStride)?;
+    let size = row_stride.checked_mul(ty).ok_or(Error::InvalidStride)?;
+    Ok((row_stride, size))
+}
+
+/// Bifrost v7 Empty Tile Elimination sentinel CRC hash for a single cleared
+/// render target (RT0). Bit 63 is 0 (hardware sets bit 63 for non-empty tiles)
+/// and bit 62 is 1 so zero-initialized CRC buffers never match.
+pub fn crc_clear_color(clear: Color) -> u64 {
+    const PRIMES: [u64; 4] = [16381, 16369, 16363, 16361];
+    let (_, _, _, lanes) = clear.fields();
+    let mut hash = 0u64;
+    for (prime, lane) in PRIMES.into_iter().zip(lanes) {
+        hash ^= prime * u64::from(lane);
+    }
+    (1u64 << 62) | ((hash & ((1u64 << 46) - 1)) << 16)
+}
+
+/// Patch an encoded single-RT depth FBD (`length >= 576`, `Has ZS CRC Extension`
+/// set) to enable v7 CRC Transaction Elimination and Empty Tile Elimination.
+pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> Result<(), Error> {
+    let (row_stride, size) = crc_layout(extent)?;
+    if crc.row_stride != row_stride || crc.bytes < u64::from(size) {
+        return Err(Error::InvalidStride);
+    }
+    end(crc.gpu, u64::from(size), 64)?;
+    if frame.len() < 576 {
+        return Err(Error::Truncated);
+    }
+    let zs_flags = u32::from_le_bytes(frame[112..116].try_into().unwrap());
+    if zs_flags & (1 << 21) == 0 {
+        return Err(Error::InvalidTarget);
+    }
+    let mut flags = (zs_flags & !(0xf << 28)) | (1 << 31) | (1 << 29);
+    if crc.read {
+        flags |= (1 << 30) | (1 << 28);
+    }
+    word(frame, 112, flags);
+    const BASE: usize = 192;
+    double(frame, BASE, crc.gpu);
+    word(frame, BASE + 8, crc.row_stride);
+    let w3 = u32::from_le_bytes(frame[BASE + 12..BASE + 16].try_into().unwrap());
+    word(frame, BASE + 12, w3 & !(7 << 11));
+    double(frame, BASE + 48, crc_clear_color(clear));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc_layout_aligns_to_32x32_metatiles() {
+        assert_eq!(crc_layout([640, 480]).unwrap(), (320, 9600));
+        assert_eq!(crc_layout([1, 1]).unwrap(), (16, 32));
+        assert_eq!(crc_layout([33, 33]).unwrap(), (32, 128));
+    }
+
+    #[test]
+    fn crc_clear_color_sets_bit62_clears_bit63_and_differs_by_color() {
+        let a = crc_clear_color(Color::Rgba8([0, 0, 0, 0]));
+        let b = crc_clear_color(Color::Rgba8([104, 138, 170, 255]));
+        assert_eq!(a >> 62, 1);
+        assert_eq!(b >> 62, 1);
+        assert_eq!(a & 0xffff, 0);
+        assert_eq!(b & 0xffff, 0);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn apply_crc_patches_v7_fbd_without_clobbering_zs_words() {
+        let extent = [640, 480];
+        let color = Target {
+            surface: Surface {
+                gpu: 64 << 20,
+                bytes: 640 * 4 * 480,
+                layout: Layout::Linear { pitch: 640 * 4 },
+            },
+            clear: Color::Rgba8([104, 138, 170, 255]),
+            resolve: false,
+        };
+        let depth = (
+            Surface {
+                gpu: 68 << 20,
+                bytes: 640 * 4 * 480,
+                layout: Layout::Linear { pitch: 640 * 4 },
+            },
+            Depth::D24S8(1.0, 0),
+        );
+        let mut buf = [0u8; 576];
+        ClearPass {
+            extent,
+            samples: Samples::One,
+            colors: &[color],
+            depth: Some(depth),
+        }
+        .encode_for_tiler(40 << 20, 44 << 20, &mut buf)
+        .unwrap();
+        let zs_before = buf[204..224].to_vec();
+        let (row_stride, bytes) = crc_layout(extent).unwrap();
+        apply_crc(
+            &mut buf,
+            extent,
+            color.clear,
+            Crc {
+                gpu: 72 << 20,
+                row_stride,
+                bytes: u64::from(bytes),
+                read: true,
+            },
+        )
+        .unwrap();
+        let flags = u32::from_le_bytes(buf[112..116].try_into().unwrap());
+        assert_eq!(flags >> 28, 0xf);
+        assert_ne!(flags & (1 << 21), 0);
+        assert_ne!(flags & (1 << 18), 0);
+        assert_eq!(
+            u64::from_le_bytes(buf[192..200].try_into().unwrap()),
+            72 << 20
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[200..204].try_into().unwrap()),
+            row_stride
+        );
+        assert_eq!(&buf[204..224], &zs_before[..]);
+        assert_eq!(
+            u64::from_le_bytes(buf[240..248].try_into().unwrap()),
+            crc_clear_color(color.clear)
+        );
+    }
+}

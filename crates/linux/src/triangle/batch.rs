@@ -14,7 +14,7 @@ pub use packed::{
     MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
 };
 mod pool;
-pub use pool::BatchPool;
+pub use pool::{BatchPool, MeshFrame};
 mod tiles;
 pub(super) use tiles::OpaqueBands;
 
@@ -64,6 +64,43 @@ pub(crate) fn strict_audit() -> bool {
     })
 }
 
+pub(super) fn use_idvs(program: &Program) -> bool {
+    let Some((pos, _)) = program.idvs_entries() else {
+        return false;
+    };
+    static MODE: OnceLock<i8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        if std::env::var_os("G31_NO_IDVS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            -1
+        } else if std::env::var_os("G31_FORCE_IDVS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            1
+        } else {
+            0
+        }
+    });
+    if mode < 0 {
+        return false;
+    }
+    if mode > 0 {
+        return true;
+    }
+    // Prefer split IDVS only when position+varying shaders do not duplicate
+    // heavy transform/trig work beyond the unified VS.
+    let unified = program.fragment_entry();
+    let split = program.code().len().saturating_sub(pos);
+    split <= unified.saturating_add(128)
+}
+
+pub(super) fn crc_enabled() -> bool {
+    if strict_audit() {
+        return false;
+    }
+    static CRC: OnceLock<bool> = OnceLock::new();
+    *CRC.get_or_init(|| {
+        std::env::var_os("G31_NO_CRC").as_deref() != Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 pub(super) fn unique_bos(bos: &mut Vec<&Buffer>) {
     bos.sort_unstable_by_key(|b| b.handle());
     bos.dedup_by_key(|b| b.handle());
@@ -79,6 +116,7 @@ pub struct BatchDraw<'a> {
 struct Plan<'a> {
     forward: forward::Policy,
     packed: Option<&'a packed::Lists>,
+    fs_wait: Option<&'a Fence>,
     queries: super::occlusion::Batch<'a>,
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
@@ -265,6 +303,7 @@ impl<'a> Plan<'a> {
         Ok(Self {
             forward: Default::default(),
             packed: None,
+            fs_wait: None,
             queries: Default::default(),
             draws,
             output_bytes,
@@ -320,6 +359,17 @@ impl<'a> Plan<'a> {
             .push_for_draw(first.triangle.size, values)
             .map_err(io::Error::other)?;
         Ok(Some((start, words)))
+    }
+
+    fn single_program_id(&self) -> Option<u64> {
+        if !self.blends.is_empty() || self.draws.is_empty() {
+            return None;
+        }
+        let first = self.draws[0].program;
+        self.draws[1..]
+            .iter()
+            .all(|d| std::ptr::eq(d.program, first))
+            .then_some(first.id())
     }
 
     fn list(&self, i: usize) -> io::Result<Option<packed::Block>> {
@@ -386,7 +436,8 @@ impl<'a> Plan<'a> {
                 && self.extra.get(i).copied().flatten().is_none()
                 && self.extra.get(i - 1).copied().flatten().is_none()
                 && std::ptr::eq(item.program, self.draws[i - 1].program)
-                && item.uniforms == self.draws[i - 1].uniforms
+                && !use_idvs(item.program)
+                && !item.program.reads_instance_id()
                 && item.triangle.size == self.draws[i - 1].triangle.size
                 && match (self.textures[i], self.textures[i - 1]) {
                     (None, None) => true,
@@ -436,9 +487,30 @@ impl<'a> Plan<'a> {
                     &state,
                     item.triangle.size,
                 );
+                if item.uniforms != self.draws[i - 1].uniforms {
+                    let vs_push = item
+                        .program
+                        .push_for_primitive(
+                            ShaderStage::Vertex,
+                            item.triangle.size,
+                            item.uniforms,
+                            state.primitive_id,
+                        )
+                        .map_err(io::Error::other)?;
+                    let fs_push = item
+                        .program
+                        .push_for_primitive(
+                            ShaderStage::Fragment,
+                            item.triangle.size,
+                            item.uniforms,
+                            state.primitive_id,
+                        )
+                        .map_err(io::Error::other)?;
+                    triangle::patch_packed_pushes(&mut cloned, geometry, &vs_push, &fs_push);
+                }
                 lists
                     .block(i)?
-                    .bind(&mut cloned, geometry, addresses.geometry, lists)?;
+                    .bind(&mut cloned, geometry, addresses.geometry, lists, None)?;
                 draws.push(cloned);
                 continue;
             }
@@ -690,11 +762,19 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             }
             if let Some(lists) = self.packed {
+                let idvs = if use_idvs(program) {
+                    program
+                        .idvs_entries()
+                        .map(|(p, v)| (code + p as u64, code + v as u64))
+                } else {
+                    None
+                };
                 lists.block(i)?.bind(
                     &mut instance.geometry,
                     geometry,
                     addresses.geometry,
                     lists,
+                    idvs,
                 )?;
             }
             self.forward_pixels(i)
@@ -1080,6 +1160,7 @@ impl Device {
             let rows = budget
                 .rows()
                 .ok_or(invalid("invalid retained row budget"))?;
+            dst.invalidate_crc();
             return self.submit_bands(&plan, rows, dst, &textures, depth.map(|v| v.buffer));
         }
         self.execute(
@@ -1147,6 +1228,37 @@ impl Device {
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
         let fast_path = !strict_audit() && external.is_none() && patches.is_none();
         if fast_path {
+            let crc_key = depth.and_then(|z| {
+                let d = plan.depth?;
+                (crc_enabled()
+                    && plan.order == StoreOrder::Rgba
+                    && plan.mode == SampleMode::Single
+                    && plan.output_offset == 0
+                    && plan.mrt.is_none()
+                    && dst.crc_eligible())
+                .then_some((z.reservation_id(), d.depth.to_bits(), d.stencil))
+            });
+            let crc_binding = if let Some(depth_key) = crc_key {
+                let head = plan.draws[0].triangle;
+                let (bo, row_stride, read) =
+                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
+                g31_bifrost::apply_crc(
+                    &mut image.fragment[..plan.fragment_bytes()],
+                    head.size,
+                    g31_bifrost::Color::Rgba8(head.clear),
+                    g31_bifrost::Crc {
+                        gpu: bo.gpu_va(),
+                        row_stride,
+                        bytes: bo.size(),
+                        read,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                Some((bo, depth_key))
+            } else {
+                dst.invalidate_crc();
+                None
+            };
             fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
             if !cache.code_hit() {
                 code.write(0, &plan.code)?;
@@ -1175,6 +1287,146 @@ impl Device {
                 .transpose()?;
             let dependency = markers.as_ref().map(|t| [t.start.fence()]);
             let inputs = dependency.as_ref().map_or(inputs, |f| &f[..]);
+
+            // Fast paired JS1 + JS0 path: when there are no external input
+            // fences, timestamp markers, occlusion queries, MRT, or trace
+            // scopes, submit JS1 -> JS0 under one BO lock pass and retire
+            // both on a single JS0 sync_file completion.
+            if markers.is_none()
+                && inputs.is_empty()
+                && plan.queries.buffers().len() == 0
+                && plan.mrt.is_none()
+                && self.1.trace.is_none()
+            {
+                let mut vt_handles = [geometry.handle(), code.handle(), heap.handle()];
+                vt_handles.sort_unstable();
+                let mut vt_len = 1usize;
+                for idx in 1..3 {
+                    if vt_handles[idx] != vt_handles[vt_len - 1] {
+                        vt_handles[vt_len] = vt_handles[idx];
+                        vt_len += 1;
+                    }
+                }
+                let mut fs_buffers: Vec<Buffer> = Vec::with_capacity(7 + textures.len());
+                fs_buffers.push(geometry.clone());
+                fs_buffers.push(fragment.clone());
+                fs_buffers.push(code.clone());
+                fs_buffers.push(heap.clone());
+                fs_buffers.push(dst.clone());
+                if let Some(z) = depth {
+                    fs_buffers.push(z.clone());
+                }
+                if let Some((crc_bo, _)) = &crc_binding {
+                    fs_buffers.push(crc_bo.clone());
+                }
+                for &t in textures {
+                    fs_buffers.push(t.clone());
+                }
+                fs_buffers.sort_unstable_by_key(Buffer::handle);
+                fs_buffers.dedup_by_key(|b| b.handle());
+                let mut fs_stack = [0u32; 16];
+                let fs_vec;
+                let fs_handles: &[u32] = if fs_buffers.len() <= fs_stack.len() {
+                    for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
+                        *slot = bo.handle();
+                    }
+                    &fs_stack[..fs_buffers.len()]
+                } else {
+                    fs_vec = fs_buffers.iter().map(Buffer::handle).collect::<Vec<_>>();
+                    &fs_vec
+                };
+                let finish = self.submit_graphics_pair(
+                    geometry.gpu_va(),
+                    &vt_handles[..vt_len],
+                    fragment.gpu_va(),
+                    fs_handles,
+                    fs_buffers,
+                    samples,
+                    plan.fs_wait,
+                )?;
+                if let Some((_, depth_key)) = &crc_binding {
+                    dst.mark_crc_submitted(Some(*depth_key), &finish);
+                }
+                let baked = if cache.has_fast()
+                    && plan.draws.len() == 1
+                    && plan.blends.is_empty()
+                    && plan.textures[0].is_none()
+                    && plan.secondary.is_empty()
+                    && plan.order == StoreOrder::Rgba
+                    && plan.mode == SampleMode::Single
+                    && let Some((shared, layout)) =
+                        plan.packed.and_then(packed::Lists::single_indexed_layout)
+                {
+                    let draw = &plan.draws[0];
+                    let mut vs_buf = [0u32; 64];
+                    let mut fs_buf = [0u32; 64];
+                    if let (Ok(vs_len), Ok(fs_len)) = (
+                        draw.program.push_into(
+                            ShaderStage::Vertex,
+                            draw.triangle.size,
+                            draw.uniforms,
+                            &mut vs_buf,
+                        ),
+                        draw.program.push_into(
+                            ShaderStage::Fragment,
+                            draw.triangle.size,
+                            draw.uniforms,
+                            &mut fs_buf,
+                        ),
+                    ) {
+                        let idvs = use_idvs(draw.program) && layout.idvs_aligned();
+                        let rec = &image.draws[0];
+                        Some(pool::BakedSnapshot {
+                            key: pool::BakedKey {
+                                program_id: draw.program.id(),
+                                mesh_ptr: std::sync::Arc::as_ptr(shared) as *const u8 as usize,
+                                mesh_len: shared.len(),
+                                size: draw.triangle.size,
+                                stride: draw.triangle.stride,
+                                has_depth: plan.depth.is_some(),
+                                fpk: self.1.forward_pixels,
+                                idvs,
+                                state: packed::fixed(plan.states[0]),
+                            },
+                            mesh_keep: std::sync::Arc::downgrade(shared),
+                            clean_hdr0: rec[0..32].try_into().unwrap(),
+                            clean_hdr1: rec[triangle::TILER_JOB..triangle::TILER_JOB + 32]
+                                .try_into()
+                                .unwrap(),
+                            clean_ctx: rec[triangle::CONTEXT..triangle::CONTEXT + 256]
+                                .try_into()
+                                .unwrap(),
+                            vs_push_words: vs_len,
+                            fs_push_words: fs_len,
+                            fragment_bytes: plan.fragment_bytes(),
+                            geometry_min: size,
+                            vt_handles,
+                            vt_len,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(snap) = baked {
+                    cache.publish_baked(
+                        geometry.clone(),
+                        fragment.clone(),
+                        code,
+                        heap,
+                        &finish,
+                        snap,
+                    );
+                } else {
+                    cache.publish(&geometry, &fragment, code, heap, &finish);
+                }
+                return Ok(super::Submitted {
+                    geometry,
+                    fragment,
+                    finish,
+                });
+            }
 
             // JS1 (Vertex/Tiler): never include fragment-only textures so
             // Panfrost kernel implicit DMA_RESV_USAGE_WRITE fences on shared
@@ -1205,9 +1457,9 @@ impl Device {
                 self.submit_inner(&vt, &vt_bos, vt_inputs, Stage::VertexTiler, ImageUse::None)?;
 
             // JS0 (Fragment): pins descriptors, fragment FBD, code, heap, target,
-            // depth, fragment textures, queries, and any MRT attachments.
+            // depth, optional CRC buffer, fragment textures, queries, and MRT.
             let mut fs_bos: Vec<&Buffer> = Vec::with_capacity(
-                6 + textures.len()
+                7 + textures.len()
                     + plan.queries.buffers().len()
                     + plan.mrt.map_or(0, |m| m.extra.len()),
             );
@@ -1218,6 +1470,9 @@ impl Device {
             fs_bos.push(dst);
             if let Some(z) = depth {
                 fs_bos.push(z);
+            }
+            if let Some((crc_bo, _)) = &crc_binding {
+                fs_bos.push(crc_bo);
             }
             fs_bos.extend_from_slice(textures);
             fs_bos.extend(plan.queries.buffers());
@@ -1232,20 +1487,27 @@ impl Device {
                 .as_ref()
                 .map(|_| self.write_timestamp(&[&ready]))
                 .transpose()?;
-            let fragment_inputs = [
-                &ready,
-                split.as_ref().map_or(&ready, crate::Timestamp::fence),
-            ];
+            let mut fragment_inputs: Vec<&Fence> = Vec::with_capacity(3);
+            fragment_inputs.push(&ready);
+            if let Some(m) = split.as_ref() {
+                fragment_inputs.push(m.fence());
+            }
+            if let Some(prev) = plan.fs_wait {
+                fragment_inputs.push(prev);
+            }
             let finish = self.submit_inner(
                 &fs,
                 &fs_bos,
-                &fragment_inputs[..1 + usize::from(split.is_some())],
+                &fragment_inputs,
                 Stage::Fragment,
                 ImageUse::Fragment {
                     samples,
                     writer: None,
                 },
             )?;
+            if let Some((_, depth_key)) = &crc_binding {
+                dst.mark_crc_submitted(Some(*depth_key), &finish);
+            }
             claims.publish(&finish);
             if let (Some(trace), Some(middle)) = (markers, split) {
                 trace.finish(self, &ready, middle, &finish)?;
@@ -1257,6 +1519,7 @@ impl Device {
                 finish,
             });
         }
+        dst.invalidate_crc();
         let graph = plan.graph(&image, mappings)?;
         let assembled = verify::dispatch(
             self.1.encoder.as_ref(),
@@ -1412,17 +1675,15 @@ impl Device {
             .as_ref()
             .map(|_| self.write_timestamp(&[&ready]))
             .transpose()?;
-        let fragment_inputs = [
-            &ready,
-            split.as_ref().map_or(&ready, crate::Timestamp::fence),
-        ];
-        let finish = self.submit_inner(
-            &fs,
-            &all,
-            &fragment_inputs[..1 + usize::from(split.is_some())],
-            Stage::Fragment,
-            usage,
-        )?;
+        let mut fragment_inputs: Vec<&Fence> = Vec::with_capacity(3);
+        fragment_inputs.push(&ready);
+        if let Some(m) = split.as_ref() {
+            fragment_inputs.push(m.fence());
+        }
+        if let Some(prev) = plan.fs_wait {
+            fragment_inputs.push(prev);
+        }
+        let finish = self.submit_inner(&fs, &all, &fragment_inputs, Stage::Fragment, usage)?;
         claims.publish(&finish);
         if let (Some(trace), Some(middle)) = (markers, split) {
             trace.finish(self, &ready, middle, &finish)?;

@@ -1,6 +1,7 @@
 //! Frozen dense geometry. Each submitted draw owns an immutable snapshot.
 //! A new VBO generation or VAO change cannot redirect a pending draw.
 use super::*;
+use std::sync::Arc;
 use triangle::native::Layout as Native;
 
 type Row = [[f32; 4]; 2];
@@ -13,7 +14,7 @@ pub struct IndexedMesh {
     vertices: Vec<Row>,
     instances: Vec<Row>,
     indices: Vec<u16>,
-    staged: Vec<u8>,
+    staged: Arc<[u8]>,
     layout: Native,
     // Template bindings use the first original triangle. The encoded
     // attribute tables are redirected to the private arrays before submit.
@@ -67,7 +68,7 @@ impl IndexedMesh {
             vertices,
             instances,
             indices,
-            staged,
+            staged: Arc::from(staged),
             layout,
             first,
         })
@@ -84,12 +85,29 @@ impl IndexedMesh {
     pub fn triangles(&self) -> usize {
         self.indices.len() / 3 * self.instances.len()
     }
+    /// GPU output bytes `(positions + varyings)` required per draw invocation.
+    pub fn output_bytes(&self) -> usize {
+        self.layout.output_bytes()
+    }
     /// Unpadded input bytes. Excludes writable results and job headers.
     pub fn bytes(&self) -> usize {
         size_of_val(self.vertices()) + size_of_val(self.instances()) + size_of_val(self.indices())
     }
-    pub(super) fn layout(&self) -> Native {
+    pub(in crate::triangle::batch) fn layout(&self) -> Native {
         self.layout
+    }
+    pub(in crate::triangle::batch) fn first_extra(&self) -> &[[[f32; 4]; 3]; 3] {
+        &self.first
+    }
+    pub(in crate::triangle::batch) fn first_points(&self) -> ([[f32; 2]; 3], [f32; 3]) {
+        let v: [_; 3] = std::array::from_fn(|i| self.vertices[usize::from(self.indices[i])][0]);
+        (v.map(|p| [p[0], p[1]]), v.map(|p| p[2]))
+    }
+    pub(super) fn staged_arc(&self) -> Arc<[u8]> {
+        self.staged.clone()
+    }
+    pub(in crate::triangle::batch) fn staged_ref(&self) -> &Arc<[u8]> {
+        &self.staged
     }
     pub(super) fn write(&self, dst: &mut [u8]) -> io::Result<()> {
         if dst.len() < self.staged.len() {

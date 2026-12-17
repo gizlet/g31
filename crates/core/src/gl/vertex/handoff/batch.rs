@@ -24,6 +24,8 @@ const MAX_TRIANGLES: usize = 128;
 #[derive(Default)]
 pub(in crate::gl::vertex) struct OpenBatches {
     slots: RefCell<Vec<Lane>>,
+    meshes: RefCell<Vec<MeshLane>>,
+    mesh_stream_skip: Cell<u8>,
     band_limit: Cell<Option<NonZeroU32>>,
     failed: Cell<bool>,
     // Move the bounded prediction state between captures. Allocating
@@ -31,14 +33,134 @@ pub(in crate::gl::vertex) struct OpenBatches {
     history: Cell<Option<History>>,
 }
 
+struct MeshLane {
+    target: Target,
+    device: Device,
+    color: Plane,
+    depth: Option<Plane>,
+    mesh: Arc<g31_linux::IndexedMesh>,
+    program: Arc<g31_compiler::graphics::Program>,
+    state: g31_linux::RasterState,
+    max_frames: usize,
+    frames: Vec<(RectClear, Vec<f32>)>,
+    write: Vec<ImageWrite>,
+    fs_wait: Option<Fence>,
+}
+
+impl MeshLane {
+    fn submit(self) -> Result<Pass> {
+        let target = stream::color(&self.color);
+        let first = self.frames[0].0;
+        let ds = self.depth.as_ref().map(|p| DepthStencil {
+            buffer: &p.buffer,
+            stride: p.stride,
+            clear_depth: first.depth.unwrap_or(1.0),
+            clear_stencil: first.stencil.map_or(0, |(v, _)| v),
+        });
+        let fs_wait = self.fs_wait.as_ref();
+        let fence = if self.frames.len() == 1 {
+            match self
+                .device
+                .try_submit_indexed_fast(
+                    &self.mesh,
+                    &self.program,
+                    &self.frames[0].1,
+                    self.state,
+                    target,
+                    0,
+                    first.color,
+                    ds,
+                    fs_wait,
+                )
+                .map_err(|_| LOST)?
+            {
+                Some(fence) => fence,
+                None => {
+                    let one = [g31_linux::MeshFrame {
+                        clear: first,
+                        uniforms: &self.frames[0].1,
+                    }];
+                    self.device
+                        .submit_indexed_coalesced(
+                            &self.mesh,
+                            &self.program,
+                            self.state,
+                            target,
+                            0,
+                            ds,
+                            &one,
+                            fs_wait,
+                        )
+                        .map_err(|_| LOST)?
+                }
+            }
+        } else {
+            let refs: Vec<g31_linux::MeshFrame<'_>> = self
+                .frames
+                .iter()
+                .map(|(clear, uniforms)| g31_linux::MeshFrame {
+                    clear: *clear,
+                    uniforms,
+                })
+                .collect();
+            self.device
+                .submit_indexed_coalesced(
+                    &self.mesh,
+                    &self.program,
+                    self.state,
+                    target,
+                    0,
+                    ds,
+                    &refs,
+                    fs_wait,
+                )
+                .map_err(|_| LOST)?
+        };
+        let (token, done) = gpu_draw::Running::pair();
+        let write_slot: WriteSlot = Arc::new(Mutex::new(Some(self.write)));
+        let slot_cb = write_slot.clone();
+        let initialized = self.depth.as_ref().map(|p| p.initialized.clone());
+        let pass_fence = fence.clone();
+        fence.on_complete(move |ok| {
+            let leases = slot_cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if ok {
+                if let Some(z) = initialized {
+                    z.publish(crate::gl::framebuffer::DepthPublish::Materialized);
+                }
+                if let Some(leases) = leases {
+                    for lease in leases {
+                        lease.complete();
+                    }
+                }
+            } else {
+                drop(leases);
+            }
+            done(ok);
+        });
+        Ok(Pass {
+            token,
+            outputs: Some(self.target.outputs),
+            fence: Some(pass_fence),
+            write_slot: Some(write_slot),
+        })
+    }
+}
+
 impl OpenBatches {
+    pub(super) fn has_slots(&self) -> bool {
+        !self.slots.borrow().is_empty()
+    }
+
     pub(super) fn pending(&self) -> bool {
-        self.failed.get() || !self.slots.borrow().is_empty()
+        self.failed.get() || !self.slots.borrow().is_empty() || !self.meshes.borrow().is_empty()
     }
 
     pub(super) fn submit(&self, boundary: bool) -> Result<Queue> {
         if self.failed.get() {
             return Err(LOST);
+        }
+        if boundary {
+            self.mesh_stream_skip.set(0);
         }
         // An internal split keeps the tentative history in append().
         // Leave nothing here if submitting the prefix fails, or if the
@@ -46,12 +168,16 @@ impl OpenBatches {
         let prior = self.history.take();
         let mut queue = Queue::default();
         let slots = self.slots.take();
+        let meshes = self.meshes.take();
         let limit = self
             .band_limit
             .take()
             .filter(|_| lane::room_for_clears(&slots));
-        for (slot, batch) in slots.into_iter().enumerate() {
-            queue.0[slot] = Some(batch.submit(limit)?);
+        for batch in slots {
+            queue.push(batch.submit(limit)?);
+        }
+        for mesh in meshes {
+            queue.push(mesh.submit()?);
         }
         if boundary && let Some(mut history) = prior {
             history.seal();
@@ -62,7 +188,7 @@ impl OpenBatches {
 
     pub(super) fn finish(&self) -> Result<()> {
         self.submit(true)
-            .and_then(|q| q.wait(2).map_err(|_| LOST))
+            .and_then(|q| q.wait_all().map_err(|_| LOST))
             .inspect_err(|_| self.failed.set(true))
     }
 }
@@ -448,6 +574,246 @@ fn choose<'a>(
     Ok((action, false))
 }
 
+fn try_append_mesh(
+    c: &mut Binding,
+    device: &Device,
+    outputs: Outputs,
+    color: &Plane,
+    depth: Option<&Plane>,
+) -> Result<bool> {
+    if !c.packed_triangles
+        || !c.indexed_lists
+        || c.trace_lists
+        || c.force_tile_rows
+        || c.batch_encoder.is_some()
+        || color.offset != 0
+        || color.bgra()
+        || color.samples != 0
+        || c.inputs.pending.len() != 1
+    {
+        return Ok(false);
+    }
+    let skip = c.inputs.open_batches.mesh_stream_skip.get();
+    if skip > 0 {
+        c.inputs.open_batches.mesh_stream_skip.set(skip - 1);
+        return Ok(false);
+    }
+    let p = &c.inputs.pending[0];
+    let Some(indexed) = &p.indexed else {
+        return Ok(false);
+    };
+    let prog = &p.state.program;
+    if p.occlusion.is_some()
+        || p.generated.is_some()
+        || p.extra.is_some()
+        || p.state.texture.is_some()
+        || p.state.second_texture.is_some()
+        || p.blends[0] != g31_linux::BlendMode::Replace
+        || p.flat_integer.is_some()
+        || p.position_w.is_some()
+        || p.raster.passes() != 1
+        || prog.four_attributes().is_none()
+        || prog.output_mask() != 1
+        || prog.needs_sampled_image()
+        || prog.may_discard()
+        || prog.reads_instance_id()
+        || prog.reads_primitive_id()
+        || prog.clip_distance_mask() != 0
+        || prog.writes_point_size()
+        || prog.interpolator_count() != 1
+        || p.state.values.len() != prog.uniform_words()
+    {
+        return Ok(false);
+    }
+    // Chunk size of 6 frames per FBO balances JS1/JS0 pipeline overlap
+    // (eliminating the end-of-batch tail bubble) against coalesced DRAM writeback.
+    const MESH_CHUNK_FRAMES: usize = 6;
+    let mesh = indexed.mesh.clone();
+    let per_out = mesh.output_bytes().max(64);
+    let max_by_mem = (16usize << 20) / per_out;
+    let max_by_tris = 600_000usize / mesh.triangles().max(1);
+    let max_frames = max_by_mem.min(max_by_tris).min(MESH_CHUNK_FRAMES);
+    if max_frames < 2 {
+        return Ok(false);
+    }
+    let aspects = c.frames.aspects();
+    let layout = stream::Layout {
+        multi: false,
+        flip_y: false,
+        attached: depth.is_some(),
+        has_depth: depth.is_some() && aspects.0,
+        has_stencil: depth.is_some() && aspects.1,
+        operations: 1,
+    };
+    let Ok(base_state) = layout.raster(p, color.size[1], 0) else {
+        return Ok(false);
+    };
+    let Ok((mut state, external)) =
+        polygon::state_for(p, base_state, 0, 0, color.size, layout.has_depth)
+    else {
+        return Ok(false);
+    };
+    if external {
+        return Ok(false);
+    }
+    state.uv = None;
+    state.colors = None;
+    state.position_z = None;
+    let program = prog.clone();
+    let target = Target {
+        outputs,
+        generation: color.buffer.generation(),
+        depth_generation: depth.map(|d| d.buffer.generation()),
+        size: color.size,
+        offset: color.offset,
+        stride: color.stride,
+        aspects,
+    };
+    let clear = RectClear {
+        color: c.inputs.clear.ok_or(INVALID_OPERATION)?.to_le_bytes(),
+        color_mask: 15,
+        scissor: None,
+        depth: (depth.is_some() && aspects.0).then_some(c.inputs.depth),
+        stencil: (depth.is_some() && aspects.1).then_some((c.inputs.stencil, 255)),
+    };
+    if !c.inputs.open_batches.slots.borrow().is_empty() {
+        dispatch_open(c, true)?;
+    }
+
+    enum MeshAction {
+        Append(usize),
+        Begin,
+        StreamSkip,
+        Drain,
+    }
+    let action = {
+        let lanes = c.inputs.open_batches.meshes.borrow();
+        let mut found = None;
+        let mut conflict = false;
+        for (idx, lane) in lanes.iter().enumerate() {
+            if lane.target == target {
+                if Arc::ptr_eq(&lane.mesh, &mesh)
+                    && Arc::ptr_eq(&lane.program, &program)
+                    && lane.state == state
+                    && lane.frames.len() < lane.max_frames
+                {
+                    found = Some(idx);
+                } else {
+                    conflict = true;
+                }
+            } else if !lane.target.outputs.independent(target.outputs) {
+                conflict = true;
+            }
+        }
+        if let Some(idx) = found {
+            MeshAction::Append(idx)
+        } else if conflict {
+            MeshAction::Drain
+        } else if lanes.len() < 2 {
+            MeshAction::Begin
+        } else if lanes.iter().all(|l| l.frames.len() == 1) {
+            MeshAction::StreamSkip
+        } else {
+            MeshAction::Drain
+        }
+    };
+
+    match action {
+        MeshAction::StreamSkip => {
+            // >2 distinct FBOs at 1 frame each (e.g. max2-many): flush the 2
+            // buffered single-frame lanes asynchronously without stalling and
+            // stream directly via the pipelined fast path.
+            dispatch_open(c, false)?;
+            c.inputs.open_batches.mesh_stream_skip.set(32);
+            return Ok(false);
+        }
+        MeshAction::Drain => {
+            dispatch_open(c, false)?;
+        }
+        MeshAction::Append(_) | MeshAction::Begin => {}
+    }
+
+    if let MeshAction::Append(idx) = action {
+        let values = std::mem::take(&mut c.inputs.pending[0].state.values);
+        let full = {
+            let lanes = c.inputs.open_batches.meshes.get_mut();
+            lanes[idx].frames.push((clear, values));
+            lanes[idx].frames.len() >= lanes[idx].max_frames
+        };
+        c.inputs.submitted(true);
+        if full {
+            // Submit this full chunk asynchronously right now so JS1 starts
+            // executing on Mali-G31 while CPU continues recording later frames.
+            let lane = c.inputs.open_batches.meshes.get_mut().remove(idx);
+            let pass = lane.submit().inspect_err(|_| {
+                c.inputs.open_batches.failed.set(true);
+                lose(c);
+            })?;
+            c.inputs.detached.push(pass);
+            // Reap finished passes without stalling; cap in-flight chunks at 4.
+            if c.inputs.detached.len() > 4 {
+                advance(c, c.inputs.detached.len() - 4)?;
+            } else {
+                advance(c, 0)?;
+            }
+        }
+        return Ok(true);
+    }
+
+    // Starting a new MeshLane: chain behind any in-flight chunk on the same
+    // FBO via ChainedWrite + fs_wait so JS1 runs immediately with zero stall.
+    if !c.inputs.detached.is_empty() {
+        advance(c, 0)?;
+    }
+    if c.inputs.detached.len() >= 4 {
+        advance(c, 1)?;
+    }
+    let (write, fs_wait) = if c.inputs.detached.can_chain_same_fbo(outputs)
+        && let Some(mut chained) = c.inputs.detached.steal_chain(outputs)
+    {
+        let leases = chained.take_leases();
+        (leases, Some(chained.fs_wait.clone()))
+    } else {
+        let prefix = c.inputs.detached.prefix_capped(Some(outputs), 4);
+        if prefix > 0 {
+            advance(c, prefix)?;
+        }
+        let Ok(write) =
+            acquire_writes(std::iter::once(&color.buffer).chain(depth.iter().map(|z| &z.buffer)))
+        else {
+            return Ok(false);
+        };
+        (write, None)
+    };
+    let dev = c
+        .batch_pool
+        .as_ref()
+        .map_or_else(|| device.clone(), |pool| device.with_batch_pool(pool));
+    let dev = if c.forward_pixels {
+        dev.with_forward_pixel_kill()
+    } else {
+        dev
+    };
+    let values = std::mem::take(&mut c.inputs.pending[0].state.values);
+    let mut frames = Vec::with_capacity(max_frames);
+    frames.push((clear, values));
+    c.inputs.open_batches.meshes.get_mut().push(MeshLane {
+        target,
+        device: dev,
+        color: color.clone(),
+        depth: depth.cloned(),
+        mesh,
+        program,
+        state,
+        max_frames,
+        frames,
+        write,
+        fs_wait,
+    });
+    c.inputs.submitted(true);
+    Ok(true)
+}
+
 pub(super) fn append(
     c: &mut Binding,
     device: &Device,
@@ -455,6 +821,15 @@ pub(super) fn append(
     color: &Plane,
     depth: Option<&Plane>,
 ) -> Result<bool> {
+    if c.inputs.pending.len() == 1 && c.inputs.pending[0].indexed.is_some() {
+        if try_append_mesh(c, device, outputs, color, depth)? {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if !c.inputs.open_batches.meshes.borrow().is_empty() {
+        dispatch_open(c, true)?;
+    }
     let i = &c.inputs;
     if !c.packed_triangles
         || c.force_tile_rows
@@ -550,8 +925,8 @@ pub(super) fn append(
     }
     // No detached producer can own the new output. Other open batches
     // either share this exact attachment pair or are disjoint.
-    if c.inputs.detached.0[0].is_some() {
-        advance(c, 2)?;
+    if !c.inputs.detached.is_empty() {
+        advance(c, c.inputs.detached.len())?;
     }
     let i = &mut c.inputs;
     let mut images = Vec::new();

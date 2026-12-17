@@ -71,6 +71,11 @@ pub(in crate::triangle) type Calls = [Option<Binary>; 8];
 pub(super) struct Library {
     kernels: HashMap<Key, Binary>,
 }
+impl Library {
+    pub(super) fn is_empty(&self) -> bool {
+        self.kernels.is_empty()
+    }
+}
 
 pub(in crate::triangle) fn single(state: &RasterState) -> [Option<ColorState>; 8] {
     let mut out = [None; 8];
