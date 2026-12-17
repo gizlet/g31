@@ -372,3 +372,63 @@ fn push_identity_includes_which_source_reads_it_in_each_tuple() {
         }
     }
 }
+
+#[test]
+fn same_cycle_sum_binds_the_position_of_t_and_subtraction() {
+    for producer in [
+        product(3, 2),
+        ArithmeticPush {
+            dst: 3,
+            op: FMul(2, 6),
+            src: 6,
+            word: 63,
+        },
+        ArithmeticLiteral {
+            dst: 3,
+            op: FMul(2, 6),
+            src: 6,
+            bits: 0x8000_0001,
+        },
+    ] {
+        let encode = |op| {
+            let mut ops = vec![producer, Arithmetic { dst: 5, op }];
+            ops.extend([product(0, 0); 7]);
+            ops.push(END);
+            let (words, plan) = scheduled(&ops, 32);
+            assert_eq!(plan.saved_tuples, 1);
+            (words, plan)
+        };
+        let (words, plan) = encode(FSub(5, 3));
+        // Every mutant is a valid instruction stream with its own
+        // metadata. The low-register set and destinations never change.
+        for op in [FSub(3, 5), FAdd(5, 3), FAdd(3, 5)] {
+            let (changed, other) = encode(op);
+            assert_ne!(words, changed);
+            assert!(!plan.valid(&changed, 32), "{producer:?} {op:?}");
+            assert!(!other.valid(&words, 32));
+        }
+    }
+}
+
+#[test]
+fn same_cycle_round_binds_t_even_if_the_fma_reads_the_other_register() {
+    let encode = |src| {
+        let mut ops = vec![
+            product(3, 2),
+            Arithmetic {
+                dst: 5,
+                op: RoundEven(src),
+            },
+        ];
+        ops.extend([product(0, 0); 7]);
+        ops.push(END);
+        scheduled(&ops, 0)
+    };
+    let (words, plan) = encode(3);
+    let (changed, other) = encode(2);
+    assert_eq!(plan.saved_tuples, 1);
+    assert_eq!(other.saved_tuples, 1);
+    assert_ne!(words, changed);
+    assert!(!plan.valid(&changed, 0));
+    assert!(!other.valid(&words, 0));
+}
