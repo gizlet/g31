@@ -584,6 +584,7 @@ impl<'a> Module<'a> {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: super::FragmentAlu::default(),
+            alpha_test: None,
             trig: None,
             varying: if vertex { self.output } else { None },
             sampler: self.sampled_binding.map(|_| "combined_image"),

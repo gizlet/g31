@@ -465,6 +465,12 @@ unsafe extern "C" fn integer64(name: u32, out: *mut i64) {
         if out.is_null() {
             return Err(INVALID_VALUE);
         }
+        if name == crate::gl::legacy::alpha::REFERENCE && c.compatibility {
+            let value = (f64::from(c.legacy.alpha.reference) * i64::MAX as f64).round() as i64;
+            // SAFETY: GL_ALPHA_TEST_REF returns a single normalized number.
+            unsafe { out.write_unaligned(value) }
+            return Ok(());
+        }
         if name == query::TIMESTAMP {
             let value = query::server_time(c)?;
             // SAFETY: GL_TIMESTAMP returns a single integer.
@@ -520,7 +526,10 @@ fn boolean(name: u32, index: Option<u32>, out: *mut u8) {
         {
             return Ok(());
         }
-        if name == 0x8005 && index.is_none() {
+        if name == crate::gl::legacy::alpha::REFERENCE && c.compatibility && index.is_none() {
+            // SAFETY: GL_ALPHA_TEST_REF returns a single boolean.
+            unsafe { out.write(u8::from(c.legacy.alpha.reference != 0.)) }
+        } else if name == 0x8005 && index.is_none() {
             let value = c.raster.blend_color.map(|v| u8::from(v != 0.));
             // SAFETY: four GLboolean components in the application array.
             unsafe { out.cast::<[u8; 4]>().write_unaligned(value) }

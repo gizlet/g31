@@ -110,6 +110,28 @@ must have more than two triangles, unit position W, unit texture Q,
 one draw target and no polygon expansion. Display lists still resolve
 the current matrices, colors and texture at execution.
 
+The [legacy alpha test](../crates/core/src/gl/legacy/alpha.rs) defaults
+to disabled, ALWAYS and a zero reference. The eight comparison functions
+operate on the alpha of color zero after shading. The
+[fragment emitter](../crates/compiler/src/glsl/graphics/emit/alpha.rs)
+inserts the comparison before coverage publication and blending.
+Discarded fragments preserve color, depth, stencil and occlusion results.
+Display lists replay the state change in the calling context. A recorded
+draw keeps its own reference, including when a later call changes the
+reference without changing the comparison. The private input follows
+the public uniform values, including capture-only values, and precedes
+uniform block data. It does not change uniform reflection.
+
+On a diagnostic board the [profile probe](../crates/egl/tests/gl-probe.h)
+uses default desktop EGL attributes for compatibility and verifies a
+matrix push and pop. The [alpha fixture](../crates/egl/tests/alpha.c)
+also requests 3.1 explicitly and checks that this path rejects the legacy
+state, as do Core and ES. The profile selection checks exercise behavior
+only. No API version or compatibility extension is qualified by them.
+The current alpha path handles normalized targets with primary color
+zero or a broadcast legacy color. Dual-source outputs and geometry
+shader variants remain outside this path.
+
 Set `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=mesh` before creating the GL
 context to try [larger lists](../crates/linux/src/triangle/batch/packed.rs).
 A cleared, single-sample pass with four-input geometry can also contain

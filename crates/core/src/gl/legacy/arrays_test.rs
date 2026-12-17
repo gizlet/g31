@@ -396,7 +396,7 @@ fn compiled_elements_copy_client_attributes_but_pointer_state_is_immediate() {
     assert!(!enabled(VERTEX) && !enabled(COLOR));
 }
 
-fn install_ftransform() {
+pub(super) fn install_ftransform() {
     let create = gl!(c"glCreateProgram", extern "C" fn() -> u32);
     let shader = gl!(c"glCreateShader", extern "C" fn(u32) -> u32);
     let source = gl!(
@@ -961,3 +961,4 @@ fn named_vaos_own_edge_binding_and_reject_reinterpreted_offsets() {
         assert_eq!(edges(), [5, 2]);
     }
 }
+mod alpha;

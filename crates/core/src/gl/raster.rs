@@ -350,6 +350,12 @@ impl State {
     }
 }
 fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
+    if cap == super::legacy::alpha::TEST && c.compatibility {
+        if update.is_none() && c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        return super::legacy::alpha::capability(c, update);
+    }
     if c.compatibility && update.is_none() && matches!(cap, 0x8074..=0x8076 | 0x8078 | 0x8079) {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);

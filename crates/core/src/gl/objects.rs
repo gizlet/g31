@@ -201,15 +201,24 @@ struct Executable {
 struct VariantKey {
     clip: u8,
     broadcast: u8,
+    alpha: Option<graphics::AlphaTest>,
 }
 impl Executable {
     fn variant(&self, mask: u8, enabled: u8) -> Result<Arc<Program>> {
+        self.variant_with_alpha(mask, enabled, None)
+    }
+    fn variant_with_alpha(
+        &self,
+        mask: u8,
+        enabled: u8,
+        alpha: Option<graphics::AlphaTest>,
+    ) -> Result<Arc<Program>> {
         let broadcast = if self.program.broadcast_color() {
             enabled.max(1)
         } else {
             1
         };
-        if self.program.vertex_only() || (mask == 0 && broadcast == 1) {
+        if self.program.vertex_only() || (mask == 0 && broadcast == 1 && alpha.is_none()) {
             return Ok(self.program.clone());
         }
         if self.geometry.is_some() {
@@ -218,6 +227,7 @@ impl Executable {
         let key = VariantKey {
             clip: mask,
             broadcast,
+            alpha,
         };
         let mut v = lock(&self.variants);
         if let Some((_, program)) = v.iter().find(|(m, _)| *m == key) {
@@ -237,6 +247,7 @@ impl Executable {
             fs.require_staged_tint();
         }
         fs.set_fragment_alu(self.fragment_alu);
+        fs.set_alpha_test(alpha);
         fs.set_trig_table(self.trig.clone());
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
@@ -272,7 +283,8 @@ impl Executable {
             || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
             || compiled.flat_integer_location() != self.program.flat_integer_location()
             || compiled.four_attributes() != self.program.four_attributes()
-            || compiled.uniform_words() != self.program.uniform_words()
+            || compiled.uniform_words()
+                != self.program.uniform_words() + usize::from(alpha.is_some())
             || !compiled
                 .indexed_targets()
                 .eq(self.program.indexed_targets())
@@ -1119,8 +1131,15 @@ impl Binding {
     fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
+        let alpha = if self.compatibility && !discard && !bin.program.vertex_only() {
+            self.legacy.alpha.select()
+        } else {
+            None
+        };
         let program = if discard {
             bin.program.clone()
+        } else if alpha.is_some() {
+            bin.variant_with_alpha(self.clip_mask, self.frames.draw_slots(), alpha)?
         } else {
             bin.variant(self.clip_mask, self.frames.draw_slots())?
         };
@@ -1131,6 +1150,9 @@ impl Binding {
         let ([sampler, other], bindings) = {
             let src = lock(&bin.values);
             values.extend_from_slice(&src.numeric);
+            if alpha.is_some() {
+                values.push(self.legacy.alpha.reference);
+            }
             (src.samplers, (!bin.gather.is_empty()).then(|| src.bindings))
         };
         // Never wait on an SSBO producer or texture while holding a

@@ -6,6 +6,8 @@ use super::{
 use super::{Builtin, Interpolation, Language, blocks, targets::Slots};
 use crate::Expr;
 use std::sync::Arc;
+mod alpha;
+pub use alpha::AlphaTest;
 mod feedback;
 mod geometry;
 mod inputs;
@@ -34,6 +36,8 @@ enum Push {
     // Stage-local word until both raster and capture have allocated
     // ordinary uniforms. The final link replaces every such entry.
     Block(usize),
+    // Filled after raster and feedback-only uniforms, before block words.
+    AlphaReference,
     PrimitiveId,
     InstanceId,
     TexelCount,
@@ -541,6 +545,7 @@ impl Program {
         for s in slots {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::AlphaReference => return Err(error(1, "unresolved alpha reference")),
                 Push::Block(_) => return Err(error(1, "unresolved block word")),
                 Push::PrimitiveId => {
                     (stage_id.ok_or(error(1, "missing primitive number"))? as f32).to_bits()
@@ -1591,6 +1596,9 @@ fn build(
         }
     }
     emitter.stage(varying, clip, colors)?;
+    if let Some(test) = shader.alpha_test {
+        emitter.alpha_test(test, colors)?;
+    }
     if shader.mesh_alu
         && clip == 0
         && let Some(value) = varying.value
@@ -1911,6 +1919,7 @@ fn link_bound(
         ]);
     let mut fragment_schedule = Default::default();
     if fragment.fragment_alu.port_schedule
+        && fragment.alpha_test.is_none()
         && fragment.language != Language::Spirv
         && fragment.discards.is_empty()
         && fragment.sampler.is_none()
@@ -1932,7 +1941,7 @@ fn link_bound(
     Ok(Program {
         code,
         depth_restore: false,
-        user_discard: !fragment.discards.is_empty(),
+        user_discard: fragment.alpha_test.is_some() || !fragment.discards.is_empty(),
         capture: None,
         polygon: (vertex.language != Language::Spirv && attributes.is_empty())
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),

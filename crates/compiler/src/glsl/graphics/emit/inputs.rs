@@ -123,6 +123,21 @@ impl Program {
         fragment: Option<&Shader<'_>>,
         before_expansion: &mut [Push],
     ) -> Result<Self> {
+        // The feedback pass can discover additional vertex uniforms.
+        // Reserve the private reference after those, without moving any
+        // externally visible location or changing the block tail order.
+        if fragment.is_some_and(|f| f.alpha_test.is_some()) {
+            let reference = self
+                .fragment_push
+                .iter_mut()
+                .find(|v| **v == Push::AlphaReference)
+                .ok_or(error(1, "missing alpha reference"))?;
+            if self.words >= 112 {
+                return Err(error(1, "linked uniform limit"));
+            }
+            *reference = Push::Uniform(self.words as u8);
+            self.words += 1;
+        }
         if !vertex.blocks.has_blocks() && fragment.is_none_or(|f| !f.blocks.has_blocks()) {
             if let Some(f) = self.capture.as_mut() {
                 f.words = self.words;

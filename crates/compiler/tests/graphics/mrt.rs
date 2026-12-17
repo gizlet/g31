@@ -171,6 +171,36 @@ fn sampled_mrt_exports_survive_clobbers_and_preserve_color_interpolation() {
 }
 
 #[test]
+fn compatibility_alpha_test_precedes_the_first_active_broadcast() {
+    use g31_compiler::graphics::AlphaTest;
+    let vs = compile_shader(
+        Stage::Vertex,
+        "#version 120\nattribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}",
+    )
+    .unwrap();
+    let src = "#version 120\nuniform vec4 c;void main(){gl_FragColor=c;}";
+    let mut fs = compile_compat_fragment(src).unwrap();
+    fs.set_alpha_test(Some(AlphaTest::Greater));
+    for enabled in [2, 0x80, 0x82, 0xff] {
+        let p = link_with_broadcast(&vs, &fs, 0, &[], enabled).unwrap();
+        assert_eq!(p.output_mask(), enabled);
+        assert!(p.may_discard());
+        for a in [0.5f32.next_down(), 0.5, 0.5f32.next_up()] {
+            let (colors, coverage) = run(&p, &[1., 0., 1., a, 0.5], UNDEFINED);
+            assert_eq!(coverage, (a > 0.5).then_some(a));
+            for (i, color) in colors.into_iter().enumerate() {
+                let pass = a > 0.5 && enabled & (1 << i) != 0;
+                assert_eq!(color, pass.then_some([1., 0., 1., a]));
+            }
+        }
+    }
+    let other = src.replace("gl_FragColor", "gl_FragData[1]");
+    let mut fs = compile_compat_fragment(&other).unwrap();
+    fs.set_alpha_test(Some(AlphaTest::Greater));
+    assert!(link_with_broadcast(&vs, &fs, 0, &[], 2).is_err());
+}
+
+#[test]
 fn compatibility_frag_data_is_indexed_and_only_desktop_frag_color_broadcasts() {
     for version in [100, 110, 120, 130, 140] {
         let storage = if version >= 130 { "in" } else { "attribute" };

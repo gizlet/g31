@@ -11,6 +11,57 @@ void main(){
 }";
 
 #[test]
+fn alpha_reference_follows_capture_only_uniforms_and_precedes_block_data() {
+    use g31_compiler::graphics::AlphaTest;
+    let vs = compile_shader(
+        Stage::Vertex,
+        "#version 330 core
+        in vec4 position;
+        uniform float capture_only;
+        layout(std140) uniform Values {float scale;};
+        out float raw;
+        void main(){raw=position.x*capture_only*scale; gl_Position=position;}",
+    )
+    .unwrap();
+    let mut fs = compile_shader(
+        Stage::Fragment,
+        "#version 330 core
+        uniform vec4 tint;
+        layout(std140) uniform Values {float scale;};
+        out vec4 result;
+        void main(){if(tint.x<0.0)discard; result=tint*scale;}",
+    )
+    .unwrap();
+    let build = |f: &g31_compiler::graphics::Shader<'_>| {
+        link_with_feedback(&vs, Some(f), 0, &[], 1, &["raw"], true).unwrap()
+    };
+    let off = build(&fs);
+    fs.set_alpha_test(Some(AlphaTest::Greater));
+    let on = build(&fs);
+    assert_eq!(off.uniforms(), on.uniforms());
+    assert_eq!(off.blocks(), on.blocks());
+    assert_eq!(on.uniforms()[0].name, "tint");
+    assert_eq!(on.uniforms()[1].name, "capture_only");
+    assert_eq!(on.uniform_words(), 7);
+    let off_feedback = off.feedback().unwrap();
+    let feedback = on.feedback().unwrap();
+    assert_eq!(feedback.code(), off_feedback.code());
+    let input = [8., 2., 0., 1.];
+    for (red, r, pass) in [(1., 0.25, true), (1., 0.5, false), (-1., 0., false)] {
+        let data = [red, 1., 0., 1., 3., r, 0.5];
+        let push = feedback.push(&data).unwrap();
+        assert_eq!(
+            off_feedback.push(&[red, 1., 0., 1., 3., 0.5]).unwrap(),
+            push
+        );
+        assert_eq!(model(feedback.code(), &push, input)[0].unwrap()[0], 12.);
+        let fs = on.push(Stage::Fragment, [16, 16], &data).unwrap();
+        let out = model(&on.code()[on.fragment_entry()..], &fs, input);
+        assert_eq!(out[0], pass.then_some([0.5, 0.5, 0., 0.5]));
+    }
+}
+
+#[test]
 fn raw_vertex_exports_use_real_store_widths_and_caller_order() {
     for header in [
         "#version 330 core\n",

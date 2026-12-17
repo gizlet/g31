@@ -16,10 +16,10 @@ use g31_bifrost::texel::Class;
 mod spirv;
 mod targets;
 pub use emit::{
-    DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram, Program,
-    Uniform, clear_target, copy_target, depth_restore, link, link_evaluation, link_geometry,
-    link_with_broadcast, link_with_clip_distances, link_with_feedback, link_with_indexed_targets,
-    link_with_targets,
+    AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
+    Program, Uniform, clear_target, copy_target, depth_restore, link, link_evaluation,
+    link_geometry, link_with_broadcast, link_with_clip_distances, link_with_feedback,
+    link_with_indexed_targets, link_with_targets,
 };
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 use targets::{Builtin, Outputs};
@@ -173,6 +173,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fragment_alu: FragmentAlu,
+    alpha_test: Option<AlphaTest>,
     trig: Option<TrigTable>,
     point_size: Option<usize>,
     sample_point: bool,
@@ -193,6 +194,12 @@ pub struct Shader<'a> {
 }
 
 impl Shader<'_> {
+    /// Select the normalized-target compatibility test for a desktop FS.
+    pub fn set_alpha_test(&mut self, test: Option<AlphaTest>) {
+        if self.stage == Stage::Fragment && matches!(self.language, Language::Desktop(_)) {
+            self.alpha_test = test;
+        }
+    }
     pub fn set_trig_table(&mut self, table: Option<TrigTable>) {
         if self.stage == Stage::Fragment && self.language != Language::Spirv {
             self.trig = table;
@@ -1384,6 +1391,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: FragmentAlu::default(),
+            alpha_test: None,
             trig: None,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,

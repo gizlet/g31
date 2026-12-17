@@ -97,6 +97,7 @@ impl FeedbackProgram {
                     return Err(error(1, "texel buffer only valid in fragment shader"));
                 }
                 Push::Uniform(i) => values[i as usize].to_bits(),
+                Push::AlphaReference => return Err(error(1, "fragment alpha in vertex feedback")),
                 Push::Block(_) => return Err(error(1, "unresolved feedback block word")),
                 // The first three register pairs remain reserved but no
                 // transform-feedback code reads the viewport or depth range.

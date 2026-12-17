@@ -116,6 +116,28 @@ fn framebuffer() -> u32 {
 }
 
 #[test]
+fn legacy_color_uses_its_own_alpha_when_draw_buffer_zero_is_disabled() {
+    let _ctx = Context::open(None);
+    framebuffer();
+    super::arrays_test::install_ftransform();
+    gl!(c"glEnable", Set)(alpha::TEST);
+    gl!(c"glAlphaFunc", extern "C" fn(u32, f32))(0x204, 0.75);
+    for slot in [1, 7] {
+        let mut modes = [0; 8];
+        modes[slot] = COLOR + 1;
+        multiple(&modes[..=slot]);
+        assert!(current(|c| {
+            let captured = c.record()?;
+            assert_eq!(captured.program.output_mask(), 1 << slot);
+            assert!(captured.program.may_discard());
+            assert_eq!(captured.values.last(), Some(&0.75));
+            Ok(true)
+        }));
+        error(0);
+    }
+}
+
+#[test]
 fn compiled_draw_buffers_copy_selectors_and_resolve_the_callers_framebuffer() {
     let first = Context::open(None);
     // The COLOR_ATTACHMENT selectors are invalid on the compiling default

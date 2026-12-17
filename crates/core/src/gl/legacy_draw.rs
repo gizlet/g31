@@ -3,7 +3,7 @@
 //! applies the current column-major transform and interpolates the color.
 //! Replay changes the push words without rebuilding the machine code.
 use super::{legacy::Vertex, objects::*, vertex};
-use g31_compiler::graphics::{self, Program, Stage};
+use g31_compiler::graphics::{self, AlphaTest, Program, Stage};
 use std::sync::{Arc, OnceLock};
 
 const SOLID_VS: &str = r#"#version 330 core
@@ -77,44 +77,58 @@ fn fragment_source(textured: bool, multi: bool) -> String {
 fn compile(
     textured: bool,
     multi: bool,
+    alpha: Option<AlphaTest>,
 ) -> std::result::Result<Program, g31_compiler::glsl::Diagnostic> {
-    let fs = fragment_source(textured, multi);
-    if textured {
-        graphics::link(
-            &graphics::compile_uv_vertex(TEXTURE_VS)?,
-            &graphics::compile_sampled_fragment(&fs)?,
+    let source = fragment_source(textured, multi);
+    let (vs, mut fs) = if textured {
+        (
+            graphics::compile_uv_vertex(TEXTURE_VS)?,
+            graphics::compile_sampled_fragment(&source)?,
         )
     } else {
-        graphics::link(
-            &graphics::compile_shader(Stage::Vertex, SOLID_VS)?,
-            &graphics::compile_shader(Stage::Fragment, &fs)?,
+        (
+            graphics::compile_shader(Stage::Vertex, SOLID_VS)?,
+            graphics::compile_shader(Stage::Fragment, &source)?,
         )
-    }
+    };
+    fs.set_alpha_test(alpha);
+    graphics::link(&vs, &fs)
 }
 
-fn stream_program() -> Result<Arc<Program>> {
-    static PROGRAM: OnceLock<Arc<Program>> = OnceLock::new();
-    if let Some(program) = PROGRAM.get() {
+const TESTS: usize = AlphaTest::NotAtLeast as usize + 2;
+fn variant(alpha: Option<AlphaTest>) -> usize {
+    alpha.map_or(0, |test| 1 + test as usize)
+}
+fn stream_program(alpha: Option<AlphaTest>) -> Result<Arc<Program>> {
+    static PROGRAM: [OnceLock<Arc<Program>>; TESTS] = [const { OnceLock::new() }; TESTS];
+    let slot = &PROGRAM[variant(alpha)];
+    if let Some(program) = slot.get() {
         return Ok(program.clone());
     }
     let fs = fragment_source(true, false);
     let vertex = graphics::compile_uv_vertex(STREAM_VS).map_err(|_| INVALID_OPERATION)?;
-    let fragment = graphics::compile_sampled_fragment(&fs).map_err(|_| INVALID_OPERATION)?;
+    let mut fragment = graphics::compile_sampled_fragment(&fs).map_err(|_| INVALID_OPERATION)?;
+    fragment.set_alpha_test(alpha);
     let program = graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
-    Ok(PROGRAM.get_or_init(|| Arc::new(program)).clone())
+    Ok(slot.get_or_init(|| Arc::new(program)).clone())
 }
 
-fn program(textured: bool, multi: bool) -> Result<Arc<Program>> {
-    static FIXED: [OnceLock<Arc<Program>>; 4] = [const { OnceLock::new() }; 4];
-    let slot = &FIXED[textured as usize + 2 * multi as usize];
+fn program(textured: bool, multi: bool, alpha: Option<AlphaTest>) -> Result<Arc<Program>> {
+    static FIXED: [OnceLock<Arc<Program>>; 4 * TESTS] = [const { OnceLock::new() }; 4 * TESTS];
+    let slot = &FIXED[textured as usize + 2 * multi as usize + 4 * variant(alpha)];
     if let Some(p) = slot.get() {
         return Ok(p.clone());
     }
-    let p = Arc::new(compile(textured, multi).map_err(|_| INVALID_OPERATION)?);
+    let p = Arc::new(compile(textured, multi, alpha).map_err(|_| INVALID_OPERATION)?);
     Ok(slot.get_or_init(|| p).clone())
 }
 
-fn arguments(binary: &Program, vertices: &[Vertex; 3], mvp: &[f32; 16]) -> Result<Vec<f32>> {
+fn arguments(
+    binary: &Program,
+    vertices: &[Vertex; 3],
+    mvp: &[f32; 16],
+    reference: Option<f32>,
+) -> Result<Vec<f32>> {
     let mut words = Vec::new();
     words
         .try_reserve_exact(binary.uniform_words())
@@ -139,6 +153,9 @@ fn arguments(binary: &Program, vertices: &[Vertex; 3], mvp: &[f32; 16]) -> Resul
             .get_mut(from..from + values.len())
             .ok_or(INVALID_OPERATION)?
             .copy_from_slice(values);
+    }
+    if let Some(value) = reference {
+        *words.last_mut().ok_or(INVALID_OPERATION)? = value;
     }
     Ok(words)
 }
@@ -180,6 +197,8 @@ pub(super) fn submit(
         return Err(OUT_OF_MEMORY);
     }
     let stage = c.legacy.texture_stage()?;
+    let alpha = c.legacy.alpha.select();
+    let reference = alpha.map(|_| c.legacy.alpha.reference);
     let sample = stage
         .map(|unit| {
             super::vertex::handoff::before_sample(c, unit as i32)?;
@@ -198,11 +217,12 @@ pub(super) fn submit(
             v.position[3] == 1. && v.texcoord[3] == 1. && v.position.iter().all(|x| x.is_finite())
         })
     {
-        let program = stream_program()?;
+        let program = stream_program(alpha)?;
         let values = arguments(
             &program,
             vertices.first_chunk().ok_or(INVALID_OPERATION)?,
             &mvp,
+            reference,
         )?;
         let state = Recorded {
             program,
@@ -216,7 +236,7 @@ pub(super) fn submit(
         c.inputs.record_generated(count);
         return Ok(());
     }
-    let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0)?;
+    let binary = program(sample.is_some(), c.frames.draw_slots() & !1 != 0, alpha)?;
     let mut packets = Vec::new();
     packets
         .try_reserve_exact(count)
@@ -225,7 +245,7 @@ pub(super) fn submit(
         // The fixed-function shader uses one set of three basis vectors.
         // Unused positions are never invoked or counted by the tiler.
         let triangle = std::array::from_fn(|i| primitive[i.min(width - 1)]);
-        let values = arguments(&binary, &triangle, &mvp)?;
+        let values = arguments(&binary, &triangle, &mvp, reference)?;
         let (texture, uv) = if let Some(sample) = &sample {
             if triangle.iter().any(|v| v.texcoord[3] != 1.) {
                 return Err(INVALID_OPERATION);
@@ -274,11 +294,11 @@ mod tests {
     #[test]
     fn generated_pairs_have_real_programs_and_push_records() {
         for (textured, multi) in [(false, false), (false, true), (true, false), (true, true)] {
-            let generated = compile(textured, multi).unwrap();
-            let p = program(textured, multi).unwrap();
+            let generated = compile(textured, multi, None).unwrap();
+            let p = program(textured, multi, None).unwrap();
             assert_eq!(generated.code(), p.code());
             assert_eq!(p.output_mask(), if multi { 255 } else { 1 });
-            assert!(Arc::ptr_eq(&p, &program(textured, multi).unwrap()));
+            assert!(Arc::ptr_eq(&p, &program(textured, multi, None).unwrap()));
             assert_eq!(p.uv_attribute().is_some(), textured);
             assert_eq!(p.sampler().is_some(), textured);
             assert_eq!(p.color_attribute().is_some(), textured);
@@ -290,9 +310,9 @@ mod tests {
             mvp[5] = 1.;
             mvp[10] = 1.;
             mvp[15] = 1.;
-            let first = arguments(&p, &triangle, &mvp).unwrap();
+            let first = arguments(&p, &triangle, &mvp, None).unwrap();
             mvp[12] = 32.;
-            let second = arguments(&p, &triangle, &mvp).unwrap();
+            let second = arguments(&p, &triangle, &mvp, None).unwrap();
             assert_ne!(first, second);
             assert!(first.contains(&9.));
             assert!(!first.contains(&32.));

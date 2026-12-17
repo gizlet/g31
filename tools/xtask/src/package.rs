@@ -204,6 +204,7 @@ fn payload(staged: &Path, root: &Path) -> Result<()> {
         ("crates/egl/tests/sampler.c", "egl-sampler.c"),
         ("crates/egl/tests/discard.c", "egl-discard.c"),
         ("crates/egl/tests/occlusion.c", "egl-occlusion.c"),
+        ("crates/egl/tests/alpha.c", "egl-alpha.c"),
         ("crates/egl/tests/blocks.c", "egl-blocks.c"),
         ("crates/egl/tests/msaa.c", "egl-msaa.c"),
         ("crates/egl/tests/mrt.c", "egl-mrt.c"),
@@ -394,6 +395,7 @@ pub fn gles_reference() -> Result<()> {
         "sampler",
         "discard",
         "occlusion",
+        "alpha",
         "blocks",
         "msaa",
         "mrt",
@@ -429,7 +431,14 @@ pub fn gles_reference() -> Result<()> {
         run_gles_reference(fixture, &app, &inputs, false)?;
         if matches!(
             fixture,
-            "compute" | "uniforms" | "texels" | "flat" | "integers" | "images" | "occlusion"
+            "compute"
+                | "uniforms"
+                | "texels"
+                | "flat"
+                | "integers"
+                | "images"
+                | "occlusion"
+                | "alpha"
         ) {
             // Mesa version overrides are process-wide.
             run_gles_reference(fixture, &app, &inputs, true)?;
@@ -556,7 +565,14 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
             "LP_NUM_THREADS",
             if matches!(
                 fixture,
-                "uniforms" | "texels" | "flat" | "integers" | "images" | "discard" | "occlusion"
+                "uniforms"
+                    | "texels"
+                    | "flat"
+                    | "integers"
+                    | "images"
+                    | "discard"
+                    | "occlusion"
+                    | "alpha"
             ) {
                 "1"
             } else {
@@ -580,6 +596,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
             | "feedback"
             | "discard"
             | "occlusion"
+            | "alpha"
             | "indirect"
             | "copy"
             | "uniforms"
@@ -604,6 +621,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
                 "feedback" => verify_feedback(&log, bits)?,
                 "discard" => discard::reference(&log, bits)?,
                 "occlusion" => discard::occlusion(&log, bits, alternate)?,
+                "alpha" => discard::alpha(&log, bits, alternate)?,
                 "indirect" => verify_indirect(&log, bits)?,
                 "copy" => verify_copy(&log, bits)?,
                 "uniforms" => verify_uniforms(&log, bits, alternate)?,

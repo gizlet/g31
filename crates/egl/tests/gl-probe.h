@@ -265,6 +265,9 @@ static int render_node(const char *path)
 static int run(EGLDisplay display, bool reference, unsigned profile)
 {
     const bool es = profile == ES || profile == ES31;
+    /* G31 selects legacy entry points for a default desktop request.
+     * An explicit 3.1 request there selects the modern interface. */
+    const bool legacy = !reference && profile == COMPAT;
     int result = 2;
     EGLenum api = es ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
     EGLContext ctx = EGL_NO_CONTEXT;
@@ -288,11 +291,13 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         !eglChooseConfig(display, attrs, &config, 1, &n) || n != 1)
         goto done;
     surface = eglCreatePbufferSurface(display, config, size);
-    ctx = eglCreateContext(display, config, EGL_NO_CONTEXT, es ? gles : profile == COMPAT ? compat : core);
+    const EGLint *request = legacy ? NULL : es ? gles : profile == COMPAT ? compat : core;
+    ctx = eglCreateContext(display, config, EGL_NO_CONTEXT, request);
     if (ctx == EGL_NO_CONTEXT || surface == EGL_NO_SURFACE ||
         !eglMakeCurrent(display, surface, surface, ctx) ||
         !eglQueryContext(display, ctx, EGL_CONTEXT_CLIENT_TYPE, &client) || client != (EGLint)api ||
-        !eglQueryContext(display, ctx, EGL_CONTEXT_CLIENT_VERSION, &major) || major < 3)
+        !eglQueryContext(display, ctx, EGL_CONTEXT_CLIENT_VERSION, &major) ||
+        (legacy ? major != 1 : major < 3))
         goto done;
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     const char *vendor = (const char *)glGetString(GL_VENDOR);
@@ -309,6 +314,19 @@ static int run(EGLDisplay display, bool reference, unsigned profile)
         goto done;
     if (reference && profile == CORE && !integer(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_CORE_PROFILE_BIT))
         goto done;
+    if (legacy) {
+        enum { MODELVIEW_STACK_DEPTH = 0x0ba3 };
+        void (*push)(void) = eglGetProcAddress("glPushMatrix");
+        void (*pop)(void) = eglGetProcAddress("glPopMatrix");
+        if (!push || !pop || !integer(MODELVIEW_STACK_DEPTH, 1))
+            goto done;
+        push();
+        if (!integer(MODELVIEW_STACK_DEPTH, 2))
+            goto done;
+        pop();
+        if (!integer(MODELVIEW_STACK_DEPTH, 1))
+            goto done;
+    }
     printf("%s %s vendor=%s renderer=%s\n", reference ? "CPU reference" : "G31 diagnostic",
            label[profile], vendor, renderer);
     result = 1;

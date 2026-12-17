@@ -155,6 +155,7 @@ fn query(name: u32, double: bool, mut write: impl FnMut(usize, f64)) {
         }
         let state = &c.legacy;
         match name {
+            alpha::REFERENCE if c.compatibility => write(0, f64::from(state.alpha.reference)),
             0x8005 => {
                 for (i, v) in c.raster.blend_color.into_iter().enumerate() {
                     write(i, f64::from(v))
@@ -469,6 +470,7 @@ multi!(
 
 pub(crate) fn lookup(name: &[u8]) -> *const c_void {
     match name {
+        b"glAlphaFunc" => alpha::alpha_func as _,
         b"glMultiTexCoord1f" | b"glMultiTexCoord1fARB" => m1f as _,
         b"glMultiTexCoord1fv" | b"glMultiTexCoord1fvARB" => m1fv as _,
         b"glMultiTexCoord2f" | b"glMultiTexCoord2fARB" => m2f as _,

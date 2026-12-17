@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+pub(super) mod alpha;
 #[cfg(test)]
 mod arrays_test;
 mod entry;
@@ -60,6 +61,8 @@ enum Op {
     Edge(bool),
     Matrix(Arc<matrix::Op>),
     EnableTexture(bool),
+    EnableAlpha(bool),
+    AlphaFunc(u32, f32),
     Discard(bool),
     Query(u32, Option<u32>),
     BindTexture(u32, u32),
@@ -159,6 +162,7 @@ struct Builder {
 }
 
 pub(super) struct State {
+    pub alpha: alpha::State,
     matrices: matrix::Stacks,
     current: Vertex,
     enabled: u32,
@@ -175,6 +179,7 @@ pub(super) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            alpha: alpha::State::default(),
             matrices: matrix::Stacks::default(),
             current: Vertex {
                 position: [0., 0., 0., 1.],
@@ -249,6 +254,11 @@ impl State {
             0x0b32 => Ok(self.base as i32),
             0x0b33 => Ok(self.compiler.as_ref().map_or(0, |list| list.name as i32)),
             0x0de1 => Ok(i32::from(self.texture_2d_enabled())),
+            alpha::TEST => Ok(self.alpha.enabled.into()),
+            0x0bc1 => Ok(self.alpha.func as i32),
+            alpha::REFERENCE => {
+                Ok((f64::from(self.alpha.reference) * f64::from(i32::MAX)).round() as i32)
+            }
             0x84e0 => Ok((UNIT0 + self.matrices.unit as u32) as i32),
             0x8069 => Ok(self.bindings[self.matrices.unit] as i32),
             _ => self.matrices.integer(name),
@@ -559,6 +569,11 @@ impl Execution {
                 Ok(())
             }
             Op::Matrix(op) => c.legacy.matrices.apply(**op),
+            Op::AlphaFunc(func, reference) => c.legacy.alpha.set(*func, *reference),
+            Op::EnableAlpha(enable) => {
+                c.legacy.alpha.enabled = *enable;
+                Ok(())
+            }
             Op::Discard(enabled) => c
                 .inputs
                 .feedback_flag(c.client, RASTERIZER_DISCARD, Some(*enabled))
