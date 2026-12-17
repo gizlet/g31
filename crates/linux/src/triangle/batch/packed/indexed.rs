@@ -13,6 +13,7 @@ pub struct IndexedMesh {
     vertices: Vec<Row>,
     instances: Vec<Row>,
     indices: Vec<u16>,
+    staged: Vec<u8>,
     layout: Native,
     // Template bindings use the first original triangle. The encoded
     // attribute tables are redirected to the private arrays before submit.
@@ -54,10 +55,19 @@ impl IndexedMesh {
             [instances[0][0]; 3],
             [instances[0][1]; 3],
         ];
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(layout.input_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        staged.resize(layout.input_bytes(), 0);
+        layout
+            .write_inputs(&mut staged, &vertices, &instances, &indices)
+            .map_err(io::Error::other)?;
         Ok(Self {
             vertices,
             instances,
             indices,
+            staged,
             layout,
             first,
         })
@@ -82,9 +92,11 @@ impl IndexedMesh {
         self.layout
     }
     pub(super) fn write(&self, dst: &mut [u8]) -> io::Result<()> {
-        self.layout
-            .write_inputs(dst, &self.vertices, &self.instances, &self.indices)
-            .map_err(io::Error::other)
+        if dst.len() < self.staged.len() {
+            return Err(invalid("truncated staged mesh destination"));
+        }
+        dst[..self.staged.len()].copy_from_slice(&self.staged);
+        Ok(())
     }
 }
 

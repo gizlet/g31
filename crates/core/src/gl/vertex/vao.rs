@@ -55,6 +55,7 @@ pub(super) struct Array {
     pub element: Option<Store>,
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
+    mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
 }
 
 #[derive(Clone, Copy)]
@@ -240,6 +241,106 @@ impl Arrays {
         };
         if attr.enabled && attr.integer {
             return Err(INVALID_OPERATION);
+        }
+        // Fast typed paths for common VBO float2/3/4 and RGBA8 normalized attributes.
+        if attr.enabled
+            && attr.divisor == 0
+            && order.width == 3
+            && order.instances == 1
+            && let Some(store) = &attr.buffer
+            && (attr.ty == FLOAT && matches!(attr.size, 2..=4)
+                || attr.ty == 0x1401 && attr.size == 4 && attr.normalized)
+        {
+            let draws = order.indices.len() / 3;
+            let mut out = Vec::new();
+            out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
+            let bytes = storage::readable(store)?;
+            if draws == 0 {
+                return Ok(out);
+            }
+            let data = bytes.data.as_slice();
+            let elem_bytes = if attr.ty == FLOAT {
+                attr.size as usize * 4
+            } else {
+                4
+            };
+            let stride = if attr.stride == 0 {
+                elem_bytes
+            } else {
+                attr.stride
+            };
+            let max_idx = order.indices.iter().copied().max().unwrap_or(0);
+            let end = attr
+                .offset
+                .checked_add(max_idx.checked_mul(stride).ok_or(INVALID_OPERATION)?)
+                .and_then(|v| v.checked_add(elem_bytes))
+                .ok_or(INVALID_OPERATION)?;
+            if end > data.len() {
+                return Err(INVALID_OPERATION);
+            }
+            let base = &data[attr.offset..end];
+            if attr.ty == FLOAT {
+                let mut convert = convert;
+                match attr.size {
+                    2 => {
+                        for tri in order.indices.as_chunks::<3>().0 {
+                            let v = tri.map(|idx| {
+                                let o = idx * stride;
+                                [
+                                    f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
+                                    0.,
+                                    1.,
+                                ]
+                            });
+                            out.push(convert(v));
+                        }
+                    }
+                    3 => {
+                        for tri in order.indices.as_chunks::<3>().0 {
+                            let v = tri.map(|idx| {
+                                let o = idx * stride;
+                                [
+                                    f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 8..o + 12].try_into().unwrap()),
+                                    1.,
+                                ]
+                            });
+                            out.push(convert(v));
+                        }
+                    }
+                    _ => {
+                        for tri in order.indices.as_chunks::<3>().0 {
+                            let v = tri.map(|idx| {
+                                let o = idx * stride;
+                                [
+                                    f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 8..o + 12].try_into().unwrap()),
+                                    f32::from_le_bytes(base[o + 12..o + 16].try_into().unwrap()),
+                                ]
+                            });
+                            out.push(convert(v));
+                        }
+                    }
+                }
+            } else {
+                let mut convert = convert;
+                for tri in order.indices.as_chunks::<3>().0 {
+                    let v = tri.map(|idx| {
+                        let o = idx * stride;
+                        [
+                            U8_NORM[base[o] as usize],
+                            U8_NORM[base[o + 1] as usize],
+                            U8_NORM[base[o + 2] as usize],
+                            U8_NORM[base[o + 3] as usize],
+                        ]
+                    });
+                    out.push(convert(v));
+                }
+            }
+            return Ok(out);
         }
         // SAFETY: gather_rows borrows exactly the source authorized above.
         self.gather_rows(
@@ -886,9 +987,22 @@ fn signed(n: i32, bits: u32, normalized: bool) -> f32 {
     }
     ((n as f64) / ((1u64 << (bits - 1)) - 1) as f64).max(-1.) as f32
 }
+const U8_NORM: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as f64 / 255.0) as f32;
+        i += 1;
+    }
+    t
+};
+
 fn unsigned(n: u32, bits: u32, normalized: bool) -> f32 {
     if !normalized {
         return n as f32;
+    }
+    if bits == 8 && n < 256 {
+        return U8_NORM[n as usize];
     }
     ((n as f64) / ((1u64 << bits) - 1) as f64) as f32
 }

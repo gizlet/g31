@@ -371,6 +371,77 @@ impl<'a> Plan<'a> {
         let mut fragment = [0; g31_bifrost::MAX_CLEAR_BYTES];
         for (i, item) in self.draws.iter().enumerate() {
             let state = self.states[i];
+            let geometry = addresses
+                .geometry
+                .checked_add((i * GEOMETRY_BYTES) as u64)
+                .ok_or(invalid("job address overflow"))?;
+            if i > 0
+                && !strict_audit()
+                && let Some(lists) = self.packed
+                && self.mrt.is_none()
+                && self.stream.is_none()
+                && self.queries.buffers().len() == 0
+                && self.secondary.get(i).copied().flatten().is_none()
+                && self.secondary.get(i - 1).copied().flatten().is_none()
+                && self.extra.get(i).copied().flatten().is_none()
+                && self.extra.get(i - 1).copied().flatten().is_none()
+                && std::ptr::eq(item.program, self.draws[i - 1].program)
+                && item.uniforms == self.draws[i - 1].uniforms
+                && item.triangle.size == self.draws[i - 1].triangle.size
+                && match (self.textures[i], self.textures[i - 1]) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        a.mapping.gpu_va == b.mapping.gpu_va
+                            && a.mapping.handle == b.mapping.handle
+                            && a.mapping.generation == b.mapping.generation
+                            && a.texels().is_none()
+                            && b.texels().is_none()
+                            && !a.plane().is_some_and(|p| p.depth_pair)
+                            && !b.plane().is_some_and(|p| p.depth_pair)
+                    }
+                    _ => false,
+                }
+                && self.forward_pixels(i) == self.forward_pixels(i - 1)
+                && {
+                    let a = &self.states[i - 1];
+                    let b = &state;
+                    a.primitive == g31_bifrost::raster::Primitive::Triangles
+                        && b.primitive == g31_bifrost::raster::Primitive::Triangles
+                        && a.primitive_id == b.primitive_id
+                        && a.instance_id == b.instance_id
+                        && a.viewport == b.viewport
+                        && a.flip_y == b.flip_y
+                        && a.front_ccw == b.front_ccw
+                        && a.cull_front == b.cull_front
+                        && a.cull_back == b.cull_back
+                        && a.depth_range == b.depth_range
+                        && a.blend == b.blend
+                        && a.color_mask == b.color_mask
+                        && a.sample_mask == b.sample_mask
+                        && a.alpha_to_coverage == b.alpha_to_coverage
+                        && a.alpha_to_one == b.alpha_to_one
+                        && a.multisample == b.multisample
+                        && a.depth == b.depth
+                        && a.stencil == b.stencil
+                        && a.depth_bias == b.depth_bias
+                        && a.flat_integer == b.flat_integer
+                        && a.texel_extent == b.texel_extent
+                        && !a.programmable_point_size
+                        && !b.programmable_point_size
+                }
+            {
+                let mut cloned = triangle::clone_packed_scissor(
+                    &draws[i - 1],
+                    geometry,
+                    &state,
+                    item.triangle.size,
+                );
+                lists
+                    .block(i)?
+                    .bind(&mut cloned, geometry, addresses.geometry, lists)?;
+                draws.push(cloned);
+                continue;
+            }
             let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
             let secondary = self.secondary.get(i).copied().flatten();
@@ -452,10 +523,6 @@ impl<'a> Plan<'a> {
                 .code
                 .checked_add(self.offsets[i])
                 .ok_or(invalid("code address overflow"))?;
-            let geometry = addresses
-                .geometry
-                .checked_add((i * GEOMETRY_BYTES) as u64)
-                .ok_or(invalid("job address overflow"))?;
             let mut instance = item
                 .triangle
                 .encode_linked_with_heap(

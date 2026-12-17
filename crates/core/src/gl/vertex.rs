@@ -69,10 +69,15 @@ struct Bytes {
     gpu_budget: Arc<AtomicUsize>,
     name: u32,
     usage: u32,
+    version: u64,
     data: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
 impl Bytes {
+    #[inline]
+    fn bump(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
     fn resize(&mut self, n: usize) -> Result<()> {
         let old = self.data.len();
         let growing = n.saturating_sub(old);
@@ -198,6 +203,7 @@ impl Names {
                     gpu_budget: self.gpu_budget.clone(),
                     name: k,
                     usage: 0x88e4,
+                    version: 0,
                     data: Vec::new(),
                     budget: self.budget.clone(),
                 }))
@@ -404,6 +410,7 @@ pub(super) fn with_pack<T>(
         return f(None);
     };
     let mut bytes = storage::readable(store)?;
+    bytes.bump();
     f(Some(&mut bytes.data))
 }
 
@@ -514,6 +521,7 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
         }
         b.mapping = None;
+        b.bump();
         Ok(())
     })
 }
@@ -542,6 +550,7 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
             let dst = &mut b.data[from..end];
             // SAFETY: both ranges have n bytes and no mapped pointers are exposed.
             unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
+            b.bump();
         }
         Ok(())
     })
@@ -975,6 +984,21 @@ impl Draw {
         if !discard && !restart && mode != PATCHES {
             c.inputs.check_draw(&state, maximum, scratch)?
         }
+        if dense
+            && mode == TRIANGLES
+            && !discard
+            && !restart
+            && geometry.is_none()
+            && !c.inputs.feedback_running()
+            && c.indexed_lists
+            && let Some(idx_spec) = index
+            && instances >= 2
+            && let Some(capture) =
+                indexed::try_cached(c, &state, idx_spec, count, instances, base, maximum)?
+        {
+            capture.enqueue(c, state)?;
+            return Ok(());
+        }
         let arrays = &c.inputs.vaos;
         // SAFETY: the GL client retains the indices and arrays through draw.
         let mut order = unsafe {
@@ -1010,7 +1034,8 @@ impl Draw {
             && index.is_some()
             && !restart
             && c.indexed_lists
-            && let Some(capture) = indexed::capture(c, &state, &order, n)?
+            && let Some(capture) =
+                indexed::capture(c, &state, &order, index.unwrap(), count, base, n)?
         {
             let old = c.inputs.budget;
             capture.enqueue(c, state)?;

@@ -140,6 +140,38 @@ impl Layout {
         Ok(index * 3 * self.stride())
     }
 
+    /// Fast triangle writer for already finiteness-validated GL arrays.
+    pub fn write_triangle_fast(
+        self,
+        out: &mut [u8],
+        index: usize,
+        vertices: [Vertex; 3],
+    ) -> Result<(), Error> {
+        let first = self.triangle_offset(out, index)?;
+        for (i, v) in vertices.into_iter().enumerate() {
+            let at = first + i * self.stride();
+            let [x, y, z, _] = v.position;
+            let [u, t] = v.uv;
+            match self.inputs {
+                Inputs::Xy => vec4(out, at, [x, y, 0.5, 1.]),
+                Inputs::XyUv => vec4(out, at, [x, y, u, t]),
+                Inputs::Xyz | Inputs::XyzUv => {
+                    vec4(out, at, [x, y, z, 1.]);
+                    if self.inputs == Inputs::XyzUv {
+                        vec4(out, at + 16, [u, t, 0., 1.]);
+                    }
+                }
+                Inputs::PositionUvColor => {
+                    vec4(out, at, v.position);
+                    vec4(out, at + 16, [u, t, 0., 1.]);
+                    vec4(out, at + 32, v.color);
+                }
+                Inputs::Four => return Err(Error::InvalidTarget),
+            }
+        }
+        Ok(())
+    }
+
     /// The slice begins at the arena, never at the containing BO's base.
     /// Validate the entire triangle before modifying any vertex.
     pub fn write_triangle(
@@ -389,6 +421,11 @@ impl Layout {
         self.check_template(b, geometry, arena, self.bytes())?;
         self.relocate(b, geometry, Some(arena));
         Ok(())
+    }
+
+    /// Fast release bind for trusted records constructed by Plan::encode.
+    pub fn bind_fast(self, b: &mut Record, geometry: u64, arena: u64) {
+        self.relocate(b, geometry, Some(arena));
     }
 
     /// Also accepts a chained record. Rebuild the original single-triangle

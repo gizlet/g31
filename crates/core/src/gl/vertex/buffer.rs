@@ -95,7 +95,8 @@ impl Bytes {
     pub(super) fn unmap(&mut self) -> Result<()> {
         let map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
-            map.publish(&mut self.data, 0..map.len)
+            map.publish(&mut self.data, 0..map.len);
+            self.bump();
         }
         Ok(())
     }
@@ -156,13 +157,19 @@ extern "C" fn flush_range(target: u32, offset: isize, len: isize) {
     command(|c| {
         let store = bound(c, target)?;
         let mut b = lock(&store);
-        let Bytes { mapping, data, .. } = &mut *b;
+        let Bytes {
+            mapping,
+            data,
+            version,
+            ..
+        } = &mut *b;
         let m = mapping
             .as_ref()
             .filter(|m| m.access & EXPLICIT != 0)
             .ok_or(INVALID_OPERATION)?;
         let r = range(offset, len, m.len)?;
         m.publish(data, r);
+        *version = version.wrapping_add(1);
         Ok(())
     })
 }
@@ -254,6 +261,7 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             b.sync_range(from.clone())?;
             b.sync_range(to.clone())?;
             b.data.copy_within(from, to.start);
+            b.bump();
         } else {
             // Other sharing contexts can perform the reverse copy. Lock
             // in one stable allocation order independent of the two names.
@@ -269,6 +277,7 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             a.sync_range(from.clone())?;
             b.sync_range(to.clone())?;
             b.data[to].copy_from_slice(&a.data[from]);
+            b.bump();
         }
         Ok(())
     })

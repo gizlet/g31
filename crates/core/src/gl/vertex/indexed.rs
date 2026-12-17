@@ -5,36 +5,78 @@ use g31_linux::IndexedMesh;
 use std::sync::OnceLock;
 
 pub(super) struct Capture {
-    pub mesh: IndexedMesh,
+    pub mesh: Arc<IndexedMesh>,
     fallback: OnceLock<ExtraStreams>,
+}
+
+fn eligible_program(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+    let p = &state.program;
+    (2..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
+        && !p.reads_primitive_id()
+        && !p.reads_instance_id()
+        && p.clip_distance_mask() == 0
+        && p.flat_mask() == 0
+        && p.flat_integer_attribute().is_none()
+        && p.draw_slots() == [None; 3]
+        && !p.may_discard()
+        && !p.writes_point_size()
+        && !p.reads_point_coord()
+        && p.feedback().is_none()
+        && !p.dual_source()
+        && p.output_mask() == 1
+        && p.sampler().is_none()
+        && c.inputs.queries.can_detach()
+}
+
+pub(super) fn try_cached(
+    c: &Binding,
+    state: &Recorded,
+    index: (usize, usize),
+    count: usize,
+    instances: usize,
+    base_vertex: i32,
+    triangles: usize,
+) -> Result<Option<Capture>> {
+    if !eligible_program(c, state, triangles) {
+        return Ok(None);
+    }
+    let Some(mesh) = c.inputs.vaos.cached_indexed_mesh(
+        state.locations,
+        index,
+        count,
+        instances,
+        base_vertex,
+    )?
+    else {
+        return Ok(None);
+    };
+    if mesh.triangles() != triangles {
+        return Ok(None);
+    }
+    let capture = Capture {
+        mesh,
+        fallback: OnceLock::new(),
+    };
+    Ok(c.inputs.indexed_fits(state, &capture).then_some(capture))
 }
 
 pub(super) fn capture(
     c: &Binding,
     state: &Recorded,
     order: &vao::VertexOrder,
+    index: (usize, usize),
+    count: usize,
+    base_vertex: i32,
     triangles: usize,
 ) -> Result<Option<Capture>> {
-    let p = &state.program;
-    if !(2..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
-        || p.reads_primitive_id()
-        || p.reads_instance_id()
-        || p.clip_distance_mask() != 0
-        || p.flat_mask() != 0
-        || p.flat_integer_attribute().is_some()
-        || p.draw_slots() != [None; 3]
-        || p.may_discard()
-        || p.writes_point_size()
-        || p.reads_point_coord()
-        || p.feedback().is_some()
-        || p.dual_source()
-        || p.output_mask() != 1
-        || p.sampler().is_some()
-        || !c.inputs.queries.can_detach()
-    {
+    if !eligible_program(c, state, triangles) {
         return Ok(None);
     }
-    let Some(mesh) = c.inputs.vaos.indexed_mesh(state.locations, order)? else {
+    let Some(mesh) =
+        c.inputs
+            .vaos
+            .indexed_mesh(state.locations, order, index, count, base_vertex)?
+    else {
         return Ok(None);
     };
     if mesh.triangles() != triangles {

@@ -243,6 +243,7 @@ impl Bytes {
                 return Err(CONTEXT_LOST);
             }
             self.writes.pop_front();
+            self.bump();
         }
         Ok(())
     }

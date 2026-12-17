@@ -232,11 +232,19 @@ impl Block {
         lists: &Lists,
     ) -> io::Result<()> {
         if let Some(layout) = self.native {
+            if !super::strict_audit() {
+                layout.bind_staged_fast(b, geometry, self.arena(base)?);
+                return Ok(());
+            }
             return layout
                 .bind_staged(b, geometry, self.arena(base)?, lists.staged(self)?)
                 .map_err(io::Error::other);
         }
         let layout = self.layout()?;
+        if !super::strict_audit() {
+            layout.bind_fast(b, geometry, self.arena(base)?);
+            return Ok(());
+        }
         layout
             .bind(b, geometry, self.arena(base)?, layout.bytes())
             .map_err(io::Error::other)

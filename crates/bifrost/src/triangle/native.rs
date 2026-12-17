@@ -335,6 +335,11 @@ impl Layout {
         Ok(())
     }
 
+    /// Fast release bind for pre-validated IndexedMesh records.
+    pub fn bind_staged_fast(self, b: &mut Record, gpu: u64, arena: u64) {
+        self.patch(b, gpu, arena);
+    }
+
     pub fn validate(
         self,
         state: &RasterState,

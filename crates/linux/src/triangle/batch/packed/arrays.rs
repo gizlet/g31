@@ -185,7 +185,11 @@ impl<'a> Group<'_, 'a> {
                 uv: uv.map_or([0.; 2], |v| v[j]),
                 color: colors.map_or([1.; 4], |v| v[j]),
             });
-            layout.write_triangle(dst, slot, vertices)
+            if matches!(self, Self::Arrays(_)) && !super::super::strict_audit() {
+                layout.write_triangle_fast(dst, slot, vertices)
+            } else {
+                layout.write_triangle(dst, slot, vertices)
+            }
         }
         .map_err(io::Error::other)
     }

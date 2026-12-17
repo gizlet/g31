@@ -652,6 +652,27 @@ pub fn chain_draws(base: u64, records: &mut [[u8; GEOMETRY_BYTES]]) -> Result<()
     Ok(())
 }
 
+/// Fast release clone of a packed Triangles draw differing only in scissor
+/// and vertex arena. Shares draw 0's immutable VS/FS RSD, push banks, TLS,
+/// and attribute format tables for Mali-G31 descriptor cache locality.
+pub fn clone_packed_scissor(
+    src: &[u8; GEOMETRY_BYTES],
+    dst_gpu: u64,
+    state: &crate::raster::RasterState,
+    size: [u32; 2],
+) -> [u8; GEOMETRY_BYTES] {
+    let mut b = *src;
+    double(&mut b, 24, dst_gpu + TILER_JOB as u64);
+    double(&mut b, 128, dst_gpu + INPUT_BUFFER as u64);
+    double(&mut b, 144, dst_gpu + VARYING_BUFFERS as u64);
+    double(&mut b, 400, dst_gpu + VARYING_BUFFERS as u64);
+    double(&mut b, 416, dst_gpu + VIEWPORT as u64);
+    double(&mut b, TILER_JOB + 72, dst_gpu + CONTEXT as u64);
+    double(&mut b, CONTEXT + 24, dst_gpu + CONTEXT as u64 + 192);
+    state.patch_scissor(&mut b, size);
+    b
+}
+
 /// Four dense F32 streams occupy a private 64-byte stride per vertex.
 /// No expanded, clip-plane or point-size table may alias this range.
 pub const FOUR_VERTICES: usize = EXTENDED_VERTICES - 64;
