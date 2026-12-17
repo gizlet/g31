@@ -1,5 +1,7 @@
 use super::*;
 
+mod continuation;
+
 fn target(n: u64) -> Target {
     Target {
         outputs: Outputs {
@@ -322,8 +324,13 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
                 assert_eq!(error(), 0);
                 current(|c| {
                     let i = &mut c.inputs;
-                    let (action, _) =
-                        choose(pending.iter().map(|(t, d, _)| (*t, d)), i, next, retain)?;
+                    let (action, _) = choose(
+                        pending.iter().map(|(t, d, _)| (*t, d)),
+                        i,
+                        next,
+                        retain,
+                        false,
+                    )?;
                     let index = if let Action::Append(index) = action {
                         index
                     } else {
@@ -397,8 +404,15 @@ fn additional_targets_cannot_alias_a_tail_or_exceed_the_original_total_budgets()
         let i = &c.inputs;
         let mut full = Draws::default();
         let next = target(99);
-        let decide =
-            |d: &Draws| choose([(target(1), d), (target(5), d)].into_iter(), i, next, true);
+        let decide = |d: &Draws| {
+            choose(
+                [(target(1), d), (target(5), d)].into_iter(),
+                i,
+                next,
+                true,
+                false,
+            )
+        };
         assert!(matches!(decide(&full)?, (Action::Begin, _)));
         full.bytes = MAX_BYTES - i.packet_bytes();
         assert!(matches!(decide(&full)?, (Action::Drain, _)));
@@ -445,7 +459,8 @@ fn a_full_target_still_causes_an_internal_split_at_the_global_storage_limit() {
             assert_eq!(limits, [4, 5, 6]);
             assert_eq!((cost.triangles, cost.packets), (3, 1));
             assert_eq!(lane::forecast_limit(cost, limits[2]), 9);
-            let (action, external) = choose(pending.iter().map(|(t, d)| (*t, d)), i, next, true)?;
+            let (action, external) =
+                choose(pending.iter().map(|(t, d)| (*t, d)), i, next, true, false)?;
             if frame == 54 {
                 // 9 * (6*3 + 5*2) = 252 resident triangles. Appending a
                 // further pass would need 257. A global drain would also
@@ -469,7 +484,7 @@ fn a_full_target_still_causes_an_internal_split_at_the_global_storage_limit() {
                     pending.len() - 1
                 }
                 Action::Append(index) => index,
-                Action::Drain => panic!("early drain at {frame}"),
+                Action::Drain | Action::Continue(_) => panic!("early split at {frame}"),
             };
             let draws = &mut pending[at].1;
             draws.reserve(1)?;

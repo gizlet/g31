@@ -46,13 +46,18 @@ impl Schedule {
             .checked_add(u64::from(self.occupied.count_ones()))
     }
 
-    fn push(&mut self, slot: usize, limit: usize) -> Option<()> {
+    fn push(&mut self, slot: usize, limit: usize, segmented: bool) -> Option<()> {
         if usize::from(self.open[slot]) == limit {
-            // A capacity drain submits every open target. Independent
-            // per-target ceil divisions would miss partly filled peers.
-            self.emitted = self.total()?;
-            self.open.fill(0);
-            self.occupied = 0;
+            if segmented {
+                // At a per-target split the other partially filled
+                // targets remain open. Global pressure seals the window.
+                self.emitted = self.emitted.checked_add(1)?;
+                self.open[slot] = 0;
+            } else {
+                self.emitted = self.total()?;
+                self.open.fill(0);
+                self.occupied = 0;
+            }
         }
         self.open[slot] = self.open[slot].checked_add(1)?;
         self.occupied |= 1 << slot;
@@ -111,6 +116,7 @@ impl<C: Copy + Eq> Run<C> {
         cost: C,
         limits: [usize; 3],
         max_targets: usize,
+        segmented: bool,
     ) -> Option<Bound> {
         let same = self.cost == cost && self.limits == limits;
         let mut slot = self.targets().position(|t| t == next);
@@ -147,7 +153,7 @@ impl<C: Copy + Eq> Run<C> {
         };
         self.seen |= 1 << slot;
         for (plan, limit) in self.plans.iter_mut().zip(limits) {
-            plan.push(slot, limit)?;
+            plan.push(slot, limit, segmented)?;
         }
         Some(self.bound)
     }
@@ -157,6 +163,7 @@ impl<C: Copy + Eq> Run<C> {
 pub(super) struct Burst<C> {
     run: Option<Run<C>>,
     invalid: bool,
+    segmented: bool,
 }
 
 impl<C> Default for Burst<C> {
@@ -164,11 +171,19 @@ impl<C> Default for Burst<C> {
         Self {
             run: None,
             invalid: false,
+            segmented: false,
         }
     }
 }
 
 impl<C: Copy + Eq> Burst<C> {
+    pub(super) fn new(segmented: bool) -> Self {
+        Self {
+            segmented,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn observe(&mut self, target: Target, cost: C, limits: [usize; 3]) -> Bound {
         self.observe_up_to(target, cost, limits, 2)
@@ -190,7 +205,7 @@ impl<C: Copy + Eq> Burst<C> {
             let run = self
                 .run
                 .get_or_insert_with(|| Run::new(target, cost, limits));
-            if let Some(bound) = run.record(target, cost, limits, max_targets) {
+            if let Some(bound) = run.record(target, cost, limits, max_targets, self.segmented) {
                 return bound;
             }
         }
@@ -378,6 +393,27 @@ mod tests {
             assert!(b.invalid && b.run.is_none());
             b.seal();
             assert_eq!(b.observe_up_to(next, 1, [4, 5, 6], limit), Bound::Clipped);
+        }
+    }
+
+    #[test]
+    fn a_full_segment_does_not_charge_partially_filled_neighbours_twice() {
+        let [a, b] = [target(1), target(3)];
+        let sequence = [a, a, a, a, a, b, a, a, a, b, a];
+        for (segmented, totals, next) in [
+            (false, [4, 4, 4], Bound::Ordinary),
+            (true, [4, 3, 3], Bound::Clipped),
+        ] {
+            let mut history = Burst::new(segmented);
+            for t in sequence {
+                history.observe(t, 1, [4, 5, 6]);
+            }
+            assert_eq!(
+                history.run.as_ref().unwrap().plans.map(Schedule::total),
+                totals.map(Some)
+            );
+            history.seal();
+            assert_eq!(history.observe(a, 1, [4, 5, 6]), next);
         }
     }
 

@@ -147,6 +147,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     );
     binding.retain_passes = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
         && enabled("G31_GL_RETAIN_PASSES");
+    binding.continue_passes = binding.retain_passes && enabled("G31_GL_CONTINUE_PASSES");
     if diagnostic && let Ok(rows) = std::env::var("G31_GL_TILE_ROWS") {
         binding.force_tile_rows = rows == "force";
         binding.tile_row_limit = rows.parse().ok();
@@ -1190,6 +1191,10 @@ mod tests {
                     diagnostic
                         && std::env::var_os("G31_GL_FBO_HANDOFF").is_some_and(|s| s == "batch")
                         && enabled("G31_GL_RETAIN_PASSES")
+                );
+                assert_eq!(
+                    c.continue_passes,
+                    c.retain_passes && enabled("G31_GL_CONTINUE_PASSES")
                 );
                 assert_eq!(c.clip_budget, c.clear_work && enabled("G31_GL_CLIP_BUDGET"));
                 assert_eq!(

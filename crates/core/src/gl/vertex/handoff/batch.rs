@@ -73,21 +73,26 @@ struct Target {
 enum Action {
     Begin,
     Append(usize),
+    Continue(usize),
     Drain,
 }
 
 fn select(targets: impl Iterator<Item = Target>, next: Target, retain: bool) -> Action {
     let mut count = 0;
+    let mut latest = None;
     for (i, previous) in targets.enumerate() {
         if previous == next {
-            return Action::Append(i);
-        }
-        if !previous.outputs.independent(next.outputs) {
+            // Older segments are sealed, even when they have room for
+            // this particular draw. Each target belongs to just one lane.
+            latest = Some(i);
+        } else if !previous.outputs.independent(next.outputs) {
             return Action::Drain;
         }
         count += 1;
     }
-    if count < 2 || retain && count < lane::MAX_TARGETS {
+    if let Some(i) = latest {
+        Action::Append(i)
+    } else if count < 2 || retain && count < lane::MAX_TARGETS {
         Action::Begin
     } else {
         Action::Drain
@@ -362,14 +367,14 @@ fn choose<'a>(
     i: &Inputs,
     target: Target,
     retain: bool,
+    continue_passes: bool,
 ) -> Result<(Action, bool)> {
     let action = select(batches.clone().map(|(t, _)| t), target, retain);
     if matches!(action, Action::Drain) {
         return Ok((Action::Drain, true));
     }
-    // A full target already forces an internal split. The incoming
-    // packet belongs to the next group, so it cannot turn that split
-    // into an external storage boundary for the predictor.
+    // Only a per-target split may reuse an existing writer. Charge the
+    // new segment separately, with a load clear instead of a clear draw.
     if let Action::Append(index) = action
         && !batches
             .clone()
@@ -378,11 +383,21 @@ fn choose<'a>(
             .1
             .accepts(target.size, i)
     {
+        if retain && continue_passes {
+            if batches.clone().count() < lane::MAX_TARGETS
+                && lane::fits(batches.map(|(_, d)| d), i, false)
+            {
+                return Ok((Action::Continue(index), false));
+            }
+            // The recording as a whole ran out of space. New segments
+            // can no longer be predicted independently past this point.
+            return Ok((Action::Drain, true));
+        }
         return Ok((Action::Drain, false));
     }
     let append = matches!(action, Action::Append(_));
     if retain
-        && batches.clone().count() + usize::from(!append) > 2
+        && (continue_passes || batches.clone().count() + usize::from(!append) > 2)
         && !lane::fits(batches.map(|(_, d)| d), i, append)
     {
         return Ok((Action::Drain, true));
@@ -444,13 +459,17 @@ pub(super) fn append(
         i,
         target,
         c.retain_passes,
+        c.continue_passes,
     )?;
     // Simulate all eligible bounds before touching the stream. Only publish
     // this update after successful capture and append. A split caused
     // solely by capacity must not terminate the observation window.
-    let mut history = c
-        .adapt_budget
-        .then(|| i.open_batches.history.take().unwrap_or_default());
+    let mut history = c.adapt_budget.then(|| {
+        i.open_batches
+            .history
+            .take()
+            .unwrap_or_else(|| History::new(c.continue_passes))
+    });
     let bound = if let Some(h) = history.as_mut() {
         if external {
             h.seal();
@@ -507,7 +526,11 @@ pub(super) fn append(
         }
     }
     let slots = i.open_batches.slots.get_mut();
-    if !matches!(action, Action::Append(_)) {
+    let position = if let Action::Append(index) = action {
+        let at = lane::Position::locate(slots, index)?;
+        at.draws(slots, target)?.reserve(n)?;
+        at
+    } else {
         fresh.reserve(n)?;
         let device = c
             .batch_pool
@@ -525,39 +548,29 @@ pub(super) fn append(
         } else {
             device
         };
-        if !Lane::push(
-            slots,
-            Batch {
-                target,
-                device,
-                color: color.clone(),
-                depth: depth.cloned(),
-                first: clear,
-                draws: fresh,
-            },
-        )? {
+        let batch = Batch {
+            target,
+            device,
+            color: color.clone(),
+            depth: depth.cloned(),
+            first: clear,
+            draws: fresh,
+        };
+        let inserted = if let Action::Continue(index) = action {
+            Lane::extend(slots, index, batch)?
+        } else {
+            Lane::push(slots, batch)?
+        };
+        let Some(at) = inserted else {
             return Ok(false);
-        }
-    }
-    let position = |b: &&mut Batch| b.target == target;
-    let batch = slots
-        .iter_mut()
-        .flat_map(Lane::batches_mut)
-        .find(position)
-        .ok_or(LOST)?;
-    if matches!(action, Action::Append(_)) {
-        batch.draws.reserve(n)?;
-    }
-    let mut draws = std::mem::take(&mut batch.draws);
+        };
+        at
+    };
+    // Keep the exact location across submitted(), which also borrows
+    // Inputs. Looking up by target alone could reopen an older segment.
+    let mut draws = std::mem::take(position.draws(slots, target)?);
     draws.append(i, images, clear);
-    i.open_batches
-        .slots
-        .get_mut()
-        .iter_mut()
-        .flat_map(Lane::batches_mut)
-        .find(position)
-        .ok_or(LOST)?
-        .draws = draws;
+    *position.draws(i.open_batches.slots.get_mut(), target)? = draws;
     *i.open_batches.history.get_mut() = history;
     Ok(true)
 }

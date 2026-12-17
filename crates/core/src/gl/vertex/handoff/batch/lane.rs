@@ -96,18 +96,92 @@ pub(super) struct Lane {
     depth: Vec<Arc<AtomicBool>>,
 }
 
+// A flat index from choose() is valid only until a lane grows. Keep the
+// lane number and local position separately while committing the capture.
+#[derive(Clone, Copy)]
+pub(super) struct Position {
+    lane: usize,
+    segment: usize,
+}
+
+impl Position {
+    pub(super) fn locate(slots: &[Lane], index: usize) -> Result<Self> {
+        Self::from_lengths(slots.iter().map(|s| 1 + s.rest.len()), index)
+    }
+
+    fn from_lengths(lengths: impl Iterator<Item = usize>, mut index: usize) -> Result<Self> {
+        for (lane, len) in lengths.enumerate() {
+            if index < len {
+                return Ok(Self {
+                    lane,
+                    segment: index,
+                });
+            }
+            index -= len;
+        }
+        Err(LOST)
+    }
+
+    pub(super) fn draws(self, slots: &mut [Lane], target: Target) -> Result<&mut Draws> {
+        let lane = slots.get_mut(self.lane).ok_or(LOST)?;
+        let batch = match self.segment {
+            0 => &mut lane.first,
+            n => lane.rest.get_mut(n - 1).ok_or(LOST)?,
+        };
+        if batch.target != target {
+            return Err(LOST);
+        }
+        Ok(&mut batch.draws)
+    }
+}
+
 impl Lane {
     pub(super) fn batches(&self) -> impl Iterator<Item = &Batch> + Clone {
         std::iter::once(&self.first).chain(&self.rest)
     }
 
-    pub(super) fn batches_mut(&mut self) -> impl Iterator<Item = &mut Batch> {
-        std::iter::once(&mut self.first).chain(&mut self.rest)
+    // A fresh segment owns its own commands and load operation. Its
+    // predecessor already holds the permit, depth publication and every
+    // destination lease. Reacquiring a lease here would conflict with it.
+    pub(super) fn extend(
+        slots: &mut [Self],
+        index: usize,
+        batch: Batch,
+    ) -> Result<Option<Position>> {
+        let at = Position::locate(slots, index)?;
+        let lane = &mut slots[at.lane];
+        let old = lane.batches().nth(at.segment).ok_or(LOST)?;
+        if old.target != batch.target {
+            return Err(LOST);
+        }
+        // Never publish the completion of another depth view, even if
+        // two view descriptions refer to the same backing storage.
+        let same_depth = match (&old.depth, &batch.depth) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(&a.initialized, &b.initialized)
+                    && a.offset == b.offset
+                    && a.stride == b.stride
+                    && a.format == b.format
+                    && a.samples == b.samples
+                    && a.size == b.size
+            }
+            _ => false,
+        };
+        if !same_depth {
+            return Ok(None);
+        }
+        lane.rest.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
+        lane.rest.push(batch);
+        Ok(Some(Position {
+            lane: at.lane,
+            segment: lane.rest.len(),
+        }))
     }
 
     // Acquire all resources before committing any packet. A failed
     // reservation leaves the existing streams ready for ordinary drain.
-    pub(super) fn push(slots: &mut Vec<Self>, batch: Batch) -> Result<bool> {
+    pub(super) fn push(slots: &mut Vec<Self>, batch: Batch) -> Result<Option<Position>> {
         let acquire = || {
             acquire_writes(
                 std::iter::once(&batch.color.buffer).chain(batch.depth.iter().map(|z| &z.buffer)),
@@ -116,10 +190,10 @@ impl Lane {
         if slots.len() < 2 {
             slots.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
             let Ok(permit) = batch.device.reserve_stream() else {
-                return Ok(false);
+                return Ok(None);
             };
             let Ok(write) = acquire() else {
-                return Ok(false);
+                return Ok(None);
             };
             slots.push(Self {
                 first: batch,
@@ -128,6 +202,10 @@ impl Lane {
                 write,
                 depth: Vec::new(),
             });
+            Ok(Some(Position {
+                lane: slots.len() - 1,
+                segment: 0,
+            }))
         } else {
             let slot = usize::from(slots[0].rest.len() > slots[1].rest.len());
             let lane = &mut slots[slot];
@@ -139,15 +217,18 @@ impl Lane {
                 .try_reserve_exact(usize::from(batch.depth.is_some()))
                 .map_err(|_| OUT_OF_MEMORY)?;
             let Ok(mut write) = acquire() else {
-                return Ok(false);
+                return Ok(None);
             };
             lane.write.append(&mut write);
             if let Some(z) = &batch.depth {
                 lane.depth.push(z.initialized.clone());
             }
             lane.rest.push(batch);
+            Ok(Some(Position {
+                lane: slot,
+                segment: lane.rest.len(),
+            }))
         }
-        Ok(true)
     }
 
     pub(super) fn submit(self) -> Result<Pass> {
@@ -204,6 +285,47 @@ fn steps<T, F>(
         cursor = Some(i + 1);
         Ok(Some(fence))
     }
+}
+
+#[test]
+fn growing_the_first_lane_shifts_the_flat_index_of_every_later_segment() {
+    for counts in [[1, 1], [2, 1], [2, 2], [5, 3], [3, 8], [1, 31]] {
+        let mut flat = 0;
+        for (lane, n) in counts.into_iter().enumerate() {
+            for segment in 0..n {
+                let at = Position::from_lengths(counts.into_iter(), flat).unwrap();
+                assert_eq!((at.lane, at.segment), (lane, segment));
+                flat += 1;
+            }
+        }
+        assert!(matches!(
+            Position::from_lengths(counts.into_iter(), flat),
+            Err(LOST)
+        ));
+    }
+}
+
+#[test]
+fn a_new_segment_gets_a_load_clear_but_an_append_must_pay_for_both_triangles() {
+    let mut f = Footprint::default();
+    f.add(
+        0,
+        2 * g31_linux::MAX_PACKED_DRAWS - 1,
+        2 * MAX_TRIANGLES - 2,
+        0,
+    );
+    f.add(0, 1, 2, 0);
+    assert!(f.fits());
+    f.packets += 1;
+    assert!(!f.fits());
+    f.packets -= 1;
+    f.triangles += 2;
+    assert!(!f.fits());
+    f.triangles -= 2;
+    f.bytes = 2 * MAX_BYTES;
+    assert!(f.fits());
+    f.bytes += 1;
+    assert!(!f.fits());
 }
 
 #[test]
