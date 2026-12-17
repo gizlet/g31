@@ -73,9 +73,20 @@ fn opaque_pairs_and_interleaved_clear_keep_all_jobs_and_depth_updates() {
             .unwrap();
             plan.states[2..4].fill(state);
             plan.link_blends().unwrap();
-            let before = plan.encode(BASE, 0x209).unwrap();
+            let mut before = plan.encode(BASE, 0x209).unwrap();
             let pins = verify(&plan, &before).unwrap();
             assert_eq!(pins, [vec![1, 3, 4, 6, 7], vec![1, 2, 3, 4, 5, 6, 7, 8]]);
+            // Clear provenance survives even with FPK off. Both triangles
+            // must retain the exact stencil state for both face directions.
+            plan.forward.clear_pair(2).unwrap();
+            assert_eq!(verify(&plan, &before).unwrap(), pins);
+            for at in [2, 3] {
+                for byte in [548, 549, 550, 552, 556] {
+                    before.draws[at][byte] ^= 1;
+                    assert!(verify(&plan, &before).is_err(), "slot={at} byte={byte}");
+                    before.draws[at][byte] ^= 1;
+                }
+            }
             plan.forward = Policy::new(true);
             if depth.is_some() || stencil.is_some() {
                 // A user draw with identical fixed depth state is not an internal clear.

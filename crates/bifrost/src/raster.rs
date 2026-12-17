@@ -481,9 +481,17 @@ impl RasterState {
             get(addr) & (1 << 9) != 0 && get(addr + 8) & 3 == 0
         });
         let per_sample = shader && self.multisample && mode != SampleMode::Single;
+        // The two write masks, stencil enable and both face descriptors
+        // belong to the frozen draw, independently of forward pixel kill.
+        let writes = self
+            .stencil
+            .map_or(0, |s| (1 << 16) | (u32::from(s.write_mask) * 0x101));
+        let stencil = self.stencil.map_or(0, StencilTest::descriptor);
         if get(544) & 0x7ffff != mask | (u32::from(per_sample) << 18)
             || get(560) & (1 << 13) != u32::from(per_sample) << 13
-            || get(548) & (3 << 17) != u32::from(alpha) << 17
+            || get(548) & 0x7ffff != writes | (u32::from(alpha) << 17)
+            || get(552) != stencil
+            || get(556) != stencil
             || alpha && (get(528) & (0x3f << 19)) != (0xf << 21)
             || single && get(BLENDS) & (1 << 8) != u32::from(alpha_one) << 8
         {
