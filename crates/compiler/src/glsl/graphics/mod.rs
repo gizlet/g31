@@ -144,6 +144,7 @@ pub struct FragmentAlu {
     pub trig_share: bool,
     pub reuse_literals: bool,
     pub port_schedule: bool,
+    pub port_constants: bool,
 }
 
 /// Raw [sin, cos] FP32 bits, in low-six-bit phase order, measured on

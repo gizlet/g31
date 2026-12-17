@@ -70,7 +70,8 @@ pub(super) fn model_samples<const N: usize>(
             let (_, d) = quads.next().unwrap();
             let (_, e) = quads.next().unwrap();
             let (_, f) = quads.next().unwrap();
-            run_schedule([*clause, *b, *c, *d, *e, *f], &mut r, push);
+            let extra = (f[0] & 64 == 0).then(|| *quads.next().unwrap().1);
+            run_schedule([*clause, *b, *c, *d, *e, *f], extra, &mut r, push);
             next = Some(0);
             continue;
         }

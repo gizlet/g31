@@ -1,12 +1,12 @@
 // Independent v7 physical decoder. Read operand registers before
 // updating either destination. The following register block names the
 // two writers, while T0/T1 come from the previous instruction in order.
-fn run_schedule(words: [[u8; 16]; 6], r: &mut [f32; 16], push: &[u32]) {
+fn run_schedule(words: [[u8; 16]; 6], extra:Option<[u8;16]>,r: &mut [f32; 16], push: &[u32]) {
     let [a, b, d, e, g, h] = words.map(u128::from_le_bytes);
     assert_eq!(a >> 83, 0x11800);
     assert_eq!(
         [a & 248, b & 248, d & 255, e & 248, g & 192, h & 248],
-        [0x28, 0x20, 0x01, 0x60, 0xc0, 0x58]
+        [0x28, 0x20, 0x01, 0x60, 0xc0, if extra.is_some(){0x18}else{0x58}]
     );
     assert_eq!(d >> 113 & 511, 0);
     // Independent bit-by-bit extraction, including both split tuples.
@@ -14,6 +14,15 @@ fn run_schedule(words: [[u8; 16]; 6], r: &mut [f32; 16], push: &[u32]) {
     let normal = |q: u128, hi: usize| bits(q, 8, 75) | bits(q, hi, 3) << 75;
     let split = |l, u, hi| bits(l, 83, 45) | bits(u, 83, 30) << 45 | bits(u, hi, 3) << 75;
     let ec = (bits(g, 113, 15) << 4 | bits(h, 83, 45) << 19) as u64;
+    let mut banks=[ec,0,0];
+    if let Some(payload)=extra{
+        assert_eq!(payload[0],0x79);
+        let packed=u128::from_le_bytes(payload);
+        banks[1]=((packed>>8)as u64)<<4;
+        banks[2]=((packed>>68)as u64)<<4;
+        let m1=(banks[1]>>60).wrapping_sub(banks[2]>>60)&15;
+        assert!(m1==0||m1>=8);
+    }
     let tuples = [
         normal(a, 0),
         normal(b, 0),
@@ -32,8 +41,10 @@ fn run_schedule(words: [[u8; 16]; 6], r: &mut [f32; 16], push: &[u32]) {
             0 => r[(q >> 20 & 31) as usize],
             1 => r[(q >> 25 & 63) as usize],
             2 => r[(q >> 14 & 63) as usize],
-            4 | 5 if q & 0xf0 == 0x40 => {
-                let pair = ec | (q & 15) as u64;
+            4 | 5 if (0x40..0x70).contains(&(q&255)) => {
+                let selector=((q>>4)&15)as usize-4;
+                assert!(selector==0||extra.is_some());
+                let pair = banks[selector] | (q & 15) as u64;
                 f32::from_bits((pair >> (32 * (s & 1))) as u32)
             }
             3 => t.unwrap(),

@@ -4,6 +4,8 @@
 use super::{ADD_NOP, FMA_NOP, GraphicsOp};
 use std::sync::Arc;
 mod audit;
+mod constants;
+use constants::{Banks, Literals};
 mod pack;
 mod tuple;
 use tuple::{EMPTY, Tuple, Writes, mask, writers};
@@ -17,7 +19,7 @@ const LOW75: u128 = (1 << 75) - 1;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Origin {
     pc: usize,
-    ec: u64,
+    ec: Banks,
     targets: [u16; 8],
     reads: [u16; 8],
 }
@@ -28,6 +30,7 @@ impl Origin {
             a | (b << 5)
                 | (u16::from(window.issued[i][0].is_some()) << 10)
                 | (u16::from(window.issued[i][1].is_some()) << 11)
+                | (u16::from(window.ops[i].literal_key()) << 12)
         });
         Self {
             pc,
@@ -41,7 +44,7 @@ impl Origin {
         [x & 31, x >> 5 & 31].map(|r| (r < 16).then_some(r as u8))
     }
     fn issued(&self, i: usize) -> Writes {
-        let bits = self.targets[i] >> 10;
+        let bits = self.targets[i] >> 10 & 3;
         let logical = self.logical(i);
         std::array::from_fn(|pipe| {
             if bits & (1 << pipe) != 0 {
@@ -59,6 +62,7 @@ pub struct Schedule {
     pub saved_tuples: usize,
     pub saved_writes: usize,
     pub embedded: usize,
+    pub payloads: usize,
     origins: Option<Arc<Vec<Origin>>>,
 }
 impl Schedule {
@@ -69,6 +73,7 @@ impl Schedule {
             .saturating_mul(2)
             .saturating_add(self.saved_tuples)
             .saturating_add(self.embedded)
+            .saturating_sub(self.payloads)
     }
 }
 
@@ -154,13 +159,13 @@ struct Plan {
 struct Window {
     ops: [Tuple; 8],
     issued: [Writes; 8],
-    literals: u64,
+    literals: Banks,
     score: Score,
 }
 impl Window {
-    fn choose(src: &[Input], merge: u8) -> Option<Self> {
+    fn choose(src: &[Input], merge: u8, extended: bool) -> Option<Self> {
         let mut ops = [Tuple::EMPTY; 8];
-        let (mut lo, mut hi) = (None, None);
+        let mut constants = Literals::default();
         let mut cursor = 0;
         for (i, t) in ops.iter_mut().enumerate() {
             let first = src.get(cursor)?;
@@ -174,11 +179,7 @@ impl Window {
                 cursor += 1 + usize::from(second.value.is_some());
             }
             if let Some(x) = value {
-                let low = *lo.get_or_insert(x);
-                if x != low && *hi.get_or_insert(x) != x {
-                    return None;
-                }
-                op.select(low, x != low);
+                constants.add(i, x, extended)?;
             }
             *t = op;
         }
@@ -186,6 +187,7 @@ impl Window {
         if !next.ordinary_successor {
             return None;
         }
+        let literals = constants.assign(&mut ops);
         let mut live = next.live;
         let mut issued = ops.map(|t| t.wr);
         let mut writes = 0;
@@ -205,9 +207,8 @@ impl Window {
         let score = Score {
             tuples: merge.count_ones() as usize,
             writes,
-            words: cursor - 6,
+            words: cursor - literals.size(),
         };
-        let literals = u64::from(lo.unwrap_or(0)) | u64::from(hi.unwrap_or(0)) << 32;
         Some(Self {
             ops,
             issued,
@@ -221,13 +222,19 @@ impl Window {
             let prev = (j + 7) % 8;
             *q = self.ops[j].encode(self.issued[prev], self.ops[prev].wr, j == 0)?;
         }
-        Some(pack::encode(raw, self.literals))
+        Some(pack::encode(raw, self.literals.data[0]))
     }
 }
 
 /// Only the body may be passed, without prefetch padding or externally
 /// held return addresses. Keep the original encoding on allocation failure.
 pub fn compact(words: &mut [Word], pairs: u32) -> Schedule {
+    compact_with_constants(words, pairs, false)
+}
+
+/// When enabled, fit up to two further constant pairs in a terminal
+/// format-12 word. Retain all original work in the admission cost.
+pub fn compact_with_constants(words: &mut [Word], pairs: u32, extended: bool) -> Schedule {
     let mut out = Schedule::default();
     if pairs > 32 || words.len() < 9 {
         return out;
@@ -249,11 +256,11 @@ pub fn compact(words: &mut [Word], pairs: u32) -> Schedule {
             continue;
         }
         for m in 0..128 {
-            let Some(w) = Window::choose(&src[i..], m) else {
+            let Some(w) = Window::choose(&src[i..], m, extended) else {
                 continue;
             };
             let mut score = w.score;
-            let remaining = plans[i + 6 + score.words].score;
+            let remaining = plans[i + w.literals.size() + score.words].score;
             score.tuples += remaining.tuples;
             score.writes += remaining.writes;
             score.words += remaining.words;
@@ -268,17 +275,22 @@ pub fn compact(words: &mut [Word], pairs: u32) -> Schedule {
     let (mut i, mut j) = (0, 0);
     while i < words.len() {
         if let Some(m) = plans[i].merge
-            && let Some(w) = Window::choose(&src[i..], m)
+            && let Some(w) = Window::choose(&src[i..], m, extended)
             && let Some(packed) = w.pack()
         {
             words[j..j + 6].copy_from_slice(&packed);
+            if let Some(payload) = w.literals.payload() {
+                words[j + 5][0] &= !64;
+                words[j + 6] = payload;
+                out.payloads += 1;
+            }
             out.groups += 1;
             out.saved_tuples += w.score.tuples;
             out.saved_writes += w.score.writes;
-            out.embedded += w.score.words - 2 - w.score.tuples;
+            out.embedded += w.score.words + w.literals.size() - 8 - w.score.tuples;
             origins.push(Origin::new(j, &w));
-            i += 6 + w.score.words;
-            j += 6;
+            i += w.literals.size() + w.score.words;
+            j += w.literals.size();
         } else {
             words[j] = words[i];
             i += 1;

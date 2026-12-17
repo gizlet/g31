@@ -225,3 +225,94 @@ fn malformed_or_control_bearing_groups_never_compact() {
     ops[8] = AlphaTest;
     assert_eq!(scheduled(&ops, 0).1, Schedule::default());
 }
+
+#[test]
+fn six_literals_use_one_format_12_word_without_changing_either_half() {
+    use g31_bifrost::isa::schedule::compact_with_constants;
+    for top in 0u32..16 {
+        for other in 0u32..16 {
+            let values = [
+                0x8000_0000u32,
+                0xff80_0000,
+                0x0000_000b,
+                (top << 28) | 0x0abc_3210,
+                0xc001_330f,
+                (other << 28) | 1,
+            ];
+            let mut ops = values
+                .map(|bits| ArithmeticLiteral {
+                    dst: 0,
+                    op: FMul(0, 1),
+                    src: 1,
+                    bits,
+                })
+                .to_vec();
+            ops.extend([product(0, 0), product(0, 0), END]);
+            let mut words = raw(&ops);
+            let count = words.len();
+            let s = compact_with_constants(&mut words, 0, true);
+            assert_eq!(
+                (
+                    s.groups,
+                    s.saved_writes,
+                    s.embedded,
+                    s.payloads,
+                    s.saved_words()
+                ),
+                (1, 7, 6, 1, 7)
+            );
+            words.truncate(count - s.saved_words());
+            assert!(s.valid(&words, 0));
+            assert_eq!(words[5][0] & 248, 0x18);
+            let ec12 = u128::from_le_bytes(words[6]);
+            assert_eq!(ec12 & 255, 0x79);
+            let mut pairs = [(ec12 >> 8) as u64 & ((1 << 60) - 1), (ec12 >> 68) as u64];
+            let high = (pairs[0] >> 56).wrapping_sub(pairs[1] >> 56) & 15;
+            assert!(high == 0 || high >= 8);
+            if (1..8).contains(&(top.wrapping_sub(other) & 15)) {
+                pairs.swap(0, 1);
+            }
+            for (k, pair) in pairs.into_iter().enumerate() {
+                assert_eq!(
+                    pair,
+                    (u64::from(values[2 * k + 2]) | u64::from(values[2 * k + 3]) << 32) >> 4
+                );
+            }
+            for byte in 0..16 {
+                let mut bad = words.clone();
+                bad[6][byte] ^= 0x80;
+                assert!(!s.valid(&bad, 0));
+            }
+            let mut hidden = words.clone();
+            hidden[5][0] |= 64;
+            assert!(!s.valid(&hidden, 0));
+            assert!(!s.valid(&words[..6], 0));
+            assert!(!s.valid(&words[..7], 0));
+        }
+    }
+}
+#[test]
+fn constants_in_excess_of_capacity_and_disabled_modes_do_not_overflow_the_window() {
+    use g31_bifrost::isa::schedule::compact_with_constants;
+    for n in 0..=8 {
+        let mut ops = vec![product(0, 0); 8];
+        for (k, x) in ops[..n].iter_mut().enumerate() {
+            *x = ArithmeticLiteral {
+                dst: 0,
+                op: FMul(0, 1),
+                src: 1,
+                bits: 0x3f80_0000 + k as u32,
+            };
+        }
+        ops.push(END);
+        for extended in [false, true] {
+            let mut words = raw(&ops);
+            let s = compact_with_constants(&mut words, 0, extended);
+            let scheduled = n <= if extended { 6 } else { 2 };
+            assert_eq!(s.groups, usize::from(scheduled));
+            assert_eq!(s.payloads, usize::from(scheduled && n > 2));
+            words.truncate(words.len() - s.saved_words());
+            assert!(s.valid(&words, 0));
+        }
+    }
+}

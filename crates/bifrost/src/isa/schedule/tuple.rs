@@ -67,12 +67,19 @@ impl Tuple {
             .fold(0, |x, i| x | 1 << i)
     }
     pub(super) fn embedded(self) -> bool {
-        self.fau & 0xf0 == 0x40
+        (0x40..0x70).contains(&self.fau)
+    }
+    pub(super) fn literal_key(self) -> u8 {
+        if self.embedded() {
+            ((self.fau >> 4) - 4) * 2 + self.literal_lanes()
+        } else {
+            0
+        }
     }
     // Embedded literals use the same 64-bit pair. Each reference to a
     // given scalar keeps the low nibble of EC0.lo, including EC0.hi.
-    pub(super) fn select(&mut self, lo: u32, high: bool) {
-        self.fau = 0x40 | (lo & 15) as u8;
+    pub(super) fn select(&mut self, index: usize, lo: u32, high: bool) {
+        self.fau = 0x40 | ((index as u8) << 4) | (lo & 15) as u8;
         let n = if matches!(self.f.raw & !63, 0x400c0 | 0x2c0000 | 0x2c0100) {
             2
         } else {
@@ -137,7 +144,9 @@ impl Tuple {
                     }
                     4 | 5 if !add => {
                         fau = t as u8;
-                        if fau & 0xf0 != 0x40 && !(0x80..0x80 + pairs).contains(&u32::from(fau)) {
+                        if !(0x40..0x70).contains(&fau)
+                            && !(0x80..0x80 + pairs).contains(&u32::from(fau))
+                        {
                             return None;
                         }
                         continue;

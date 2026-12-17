@@ -19,11 +19,12 @@ fn scheduled_trig_preserves_every_word_of_the_unrolled_program() {
         let a = i as f64 * std::f64::consts::PI / 32.;
         [a.sin() as f32, a.cos() as f32].map(f32::to_bits)
     }));
-    for mode in 0..16 {
+    for mode in 0..32 {
         fs.set_trig_table((mode & 4 != 0).then(|| table.clone()));
         let mut compile = |port_schedule| {
             fs.set_fragment_alu(FragmentAlu {
                 port_schedule,
+                port_constants: mode & 16 != 0,
                 reuse_literals: mode & 8 != 0,
                 dual_alu: mode & 1 != 0,
                 fau_pairs: mode & 2 != 0,

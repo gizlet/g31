@@ -169,7 +169,11 @@ fn interpolation(
             0x28 if groups < expected.groups => {
                 groups += 1;
                 tuples += 7;
-                skip = 5;
+                skip = match code.get(at + 80).map(|x| x & 248) {
+                    Some(0x58) => 5,
+                    Some(0x18) if code.get(at + 96) == Some(&0x79) => 6,
+                    _ => return Err(invalid("malformed fragment constant continuation")),
+                };
                 continue;
             }
             _ => return Err(invalid("unexpected fragment clause format")),

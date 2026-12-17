@@ -195,6 +195,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         trig_share: enabled("G31_GL_TRIG_SHARE"),
         reuse_literals: enabled("G31_GL_REUSE_LITERALS"),
         port_schedule: enabled("G31_GL_PORT_SCHEDULE"),
+        port_constants: enabled("G31_GL_PORT_CONSTANTS"),
     };
     binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
     binding.staged_tint =
@@ -1203,6 +1204,10 @@ mod tests {
                 assert_eq!(
                     c.fragment_alu.port_schedule,
                     diagnostic && enabled("G31_GL_PORT_SCHEDULE")
+                );
+                assert_eq!(
+                    c.fragment_alu.port_constants,
+                    diagnostic && enabled("G31_GL_PORT_CONSTANTS")
                 );
                 assert_eq!(
                     c.fragment_alu.reuse_literals,

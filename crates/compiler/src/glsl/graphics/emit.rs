@@ -1921,9 +1921,10 @@ fn link_bound(
         && fs.returns == [0; 8]
     {
         let end = code.len() - PREFETCH_PADDING;
-        fragment_schedule = g31_bifrost::isa::schedule::compact(
+        fragment_schedule = g31_bifrost::isa::schedule::compact_with_constants(
             code[fragment_entry..end].as_chunks_mut::<16>().0,
             fs.push.len().div_ceil(2) as u32,
+            fragment.fragment_alu.port_constants,
         );
         code.truncate(end - 16 * fragment_schedule.saved_words());
         code.resize(code.len() + PREFETCH_PADDING, 0);

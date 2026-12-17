@@ -297,6 +297,15 @@ real write restores it. Saved constant and instruction words are added
 back into the work estimate, including when literal reuse is enabled.
 Changes to either option affect newly linked programs only.
 
+With port scheduling enabled, `G31_GL_PORT_CONSTANTS=1` can place up
+to two more literal pairs in a single format-12 continuation. The
+[constant packer](../crates/bifrost/src/isa/schedule/constants.rs)
+keeps the low bits in the FAU selectors and adjusts the pair order
+when necessary to avoid a hardware constant modifier. The decoder
+checks the exact continuation position, selectors, referenced words
+and unused lanes. Admission still charges the original uncompressed
+work. This setting alone cannot activate scheduling.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

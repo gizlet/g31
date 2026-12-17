@@ -8,26 +8,40 @@ struct Audit {
     groups: usize,
     extra: usize,
     embedded: usize,
+    payloads: usize,
     writes: usize,
 }
 impl Audit {
-    fn group(&mut self, words: &[Word; 6], origin: &Origin, pairs: u32) -> Option<()> {
-        let raw = pack::decode(words, origin.ec)?;
+    fn group(&mut self, body: &[Word], origin: &Origin, pairs: u32) -> Option<()> {
+        let mut words = *body.first_chunk::<6>()?;
+        if let Some(payload) = origin.ec.payload() {
+            let m1 = (16 + (origin.ec.data[1] >> 60) - (origin.ec.data[2] >> 60)) & 15;
+            if (1..8).contains(&m1) || words[5][0] & 64 != 0 || *body.get(6)? != payload {
+                return None;
+            }
+            words[5][0] |= 64;
+            self.payloads += 1;
+        }
+        let raw = pack::decode(&words, origin.ec.data[0])?;
         let mut prev = EMPTY;
         let mut pending = 0;
-        let mut lanes = 0;
+        let mut lanes = [0u8; 3];
         for (i, &t) in raw.iter().enumerate() {
             let logical = origin.logical(i);
             let op = Tuple::decode(t, i == 0, prev, logical, pairs)?;
+            if u16::from(op.literal_key()) != origin.targets[i] >> 12 {
+                return None;
+            }
             if op.embedded() {
-                if op.fau & 15 != origin.ec as u8 & 15 {
+                let bank = usize::from((op.fau >> 4) - 4);
+                if bank != 0 && !origin.ec.extra || op.fau & 15 != origin.ec.data[bank] as u8 & 15 {
                     return None;
                 }
                 let lane = op.literal_lanes();
-                if !matches!(lane, 1 | 2) || lane == 2 && lanes == 0 {
+                if !matches!(lane, 1 | 2) || lane == 2 && lanes[bank] == 0 {
                     return None;
                 }
-                lanes |= lane;
+                lanes[bank] |= lane;
                 self.embedded += 1;
             }
             let actual = writers(raw[(i + 1) % 8], i == 7)?;
@@ -43,7 +57,11 @@ impl Audit {
             self.extra += usize::from(logical.iter().all(Option::is_some));
             prev = logical;
         }
-        if pending != 0 || lanes == 0 && origin.ec != 0 || lanes == 1 && origin.ec >> 32 != 0 {
+        if pending != 0
+            || lanes[0] == 0 && origin.ec.data[0] != 0
+            || lanes[0] == 1 && origin.ec.data[0] >> 32 != 0
+            || origin.ec.extra && (lanes[0] != 3 || lanes[1] == 0)
+        {
             return None;
         }
         self.groups += 1;
@@ -66,11 +84,13 @@ impl Schedule {
             match w[0] & 248 {
                 0x28 => {
                     let origin = self.origins.as_ref()?.get(a.groups)?;
-                    if origin.pc != i || u128::from_le_bytes(*words.get(i + 6)?) >> 118 & 31 != 0 {
+                    let size = origin.ec.size();
+                    if origin.pc != i || u128::from_le_bytes(*words.get(i + size)?) >> 118 & 31 != 0
+                    {
                         return None;
                     }
-                    a.group(words[i..].first_chunk()?, origin, pairs)?;
-                    i += 6;
+                    a.group(&words[i..], origin, pairs)?;
+                    i += size;
                 }
                 tag @ (0x48 | 0x08) => {
                     if a.invalid != 0 {
@@ -91,6 +111,7 @@ impl Schedule {
             && self.groups == self.origins.as_ref().map_or(0, |s| s.len())
             && self.saved_tuples == a.extra
             && self.embedded == a.embedded
+            && self.payloads == a.payloads
             && self.saved_writes == a.writes)
             .then_some(())
     }

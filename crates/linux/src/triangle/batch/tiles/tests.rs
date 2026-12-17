@@ -284,7 +284,7 @@ void main() {
         let x = i as f32 / 64.;
         [x, 1. - x].map(f32::to_bits)
     }))));
-    let mut program = |port_schedule, reuse_literals| {
+    let mut program = |port_schedule, reuse_literals, port_constants| {
         fragment.set_fragment_alu(FragmentAlu {
             dual_alu: true,
             uniform_alu: true,
@@ -292,14 +292,17 @@ void main() {
             fau_pairs: true,
             port_schedule,
             reuse_literals,
+            port_constants,
             ..Default::default()
         });
         link(&vertex, &fragment).unwrap()
     };
-    let before = program(false, false);
-    let after = program(true, false);
-    let reused = program(false, true);
-    let both = program(true, true);
+    let before = program(false, false, false);
+    let after = program(true, false, false);
+    let reused = program(false, true, false);
+    let both = program(true, true, false);
+    let extended = program(true, true, true);
+    let unchanged = program(false, true, true);
     let size = [640, 480];
     let physical = |p: &Program| {
         (p.code().len() - p.fragment_entry() - g31_bifrost::isa::PREFETCH_PADDING) / 16
@@ -327,7 +330,9 @@ void main() {
     assert!(reused.reused_literals() > 0);
     assert_eq!(reused.reused_literals(), both.reused_literals());
     assert!(both.fragment_schedule().saved_writes > 0);
-    for program in [&reused, &both] {
+    assert_eq!(unchanged.code(), reused.code());
+    assert!(extended.fragment_schedule().payloads > 0);
+    for program in [&reused, &both, &extended] {
         assert_eq!(
             physical(program)
                 + program.reused_literals()
