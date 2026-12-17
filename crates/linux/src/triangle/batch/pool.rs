@@ -117,7 +117,12 @@ impl FastCache {
         None
     }
 
-    fn take_code(cache: &Mutex<Self>, d: &Device, source: &[u8], hash: u64) -> Option<(Buffer, bool)> {
+    fn take_code(
+        cache: &Mutex<Self>,
+        d: &Device,
+        source: &[u8],
+        hash: u64,
+    ) -> Option<(Buffer, bool)> {
         let needed = u32::try_from(source.len()).ok()?;
         let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
         let mut guard = cache.try_lock().ok()?;
@@ -140,9 +145,7 @@ impl FastCache {
         drop(guard);
         if item.finish.belongs_to(d)
             && !d.is_lost()
-            && item
-                .bo
-                .private_batch_storage(d, needed, MemoryKind::Code)
+            && item.bo.private_batch_storage(d, needed, MemoryKind::Code)
         {
             item.bo.mark_retired();
             return Some((item.bo, is_exact));
@@ -150,7 +153,14 @@ impl FastCache {
         None
     }
 
-    fn push_data(list: &mut Vec<RetiredBo>, bo: Buffer, finish: Fence, max_slots: usize, budget: u64, dropped: &mut Vec<Buffer>) {
+    fn push_data(
+        list: &mut Vec<RetiredBo>,
+        bo: Buffer,
+        finish: Fence,
+        max_slots: usize,
+        budget: u64,
+        dropped: &mut Vec<Buffer>,
+    ) {
         if bo.size() > budget {
             return;
         }
@@ -163,6 +173,7 @@ impl FastCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(
         cache: &Mutex<Self>,
         geometry: Buffer,
@@ -179,12 +190,39 @@ impl FastCache {
                 return;
             };
             // Drop failed/unknown entries opportunistically.
-            guard.data.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
-            guard.heaps.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
-            guard.code.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
-            Self::push_data(&mut guard.data, geometry, finish.clone(), FAST_DATA_SLOTS, FAST_DATA_BUDGET, &mut dropped);
-            Self::push_data(&mut guard.data, fragment, finish.clone(), FAST_DATA_SLOTS, FAST_DATA_BUDGET, &mut dropped);
-            Self::push_data(&mut guard.heaps, heap, finish.clone(), FAST_HEAP_SLOTS, FAST_HEAP_BUDGET, &mut dropped);
+            guard
+                .data
+                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            guard
+                .heaps
+                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            guard
+                .code
+                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            Self::push_data(
+                &mut guard.data,
+                geometry,
+                finish.clone(),
+                FAST_DATA_SLOTS,
+                FAST_DATA_BUDGET,
+                &mut dropped,
+            );
+            Self::push_data(
+                &mut guard.data,
+                fragment,
+                finish.clone(),
+                FAST_DATA_SLOTS,
+                FAST_DATA_BUDGET,
+                &mut dropped,
+            );
+            Self::push_data(
+                &mut guard.heaps,
+                heap,
+                finish.clone(),
+                FAST_HEAP_SLOTS,
+                FAST_HEAP_BUDGET,
+                &mut dropped,
+            );
             if code.size() <= FAST_CODE_BUDGET {
                 guard.code.push(RetiredCode {
                     bo: code,
@@ -398,6 +436,7 @@ impl BatchPool {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert(&self, mut entry: Entry) {
         let bytes = entry.bytes();
         let extra = entry.heap_charge();
@@ -595,7 +634,11 @@ pub(super) fn acquire<'a>(
 ) -> io::Result<Scratch<'a>> {
     let heap = plan.heap_bytes()?;
     let ordered = device.1.pool.as_ref().is_some_and(|pool| pool.ordered);
-    let fast = device.1.pool.as_ref().is_some_and(|pool| pool.fast.is_some());
+    let fast = device
+        .1
+        .pool
+        .as_ref()
+        .is_some_and(|pool| pool.fast.is_some());
     let eligible = if fast {
         eligible_fast(plan, external, inputs)
     } else {
@@ -632,7 +675,11 @@ pub(super) fn acquire_tiled<'a>(
 ) -> io::Result<Scratch<'a>> {
     // The ordinary tiled path may always use its pool. Ordered passes
     // must have the explicit clear-batch view even on a banded checkout.
-    let fast = device.1.pool.as_ref().is_some_and(|pool| pool.fast.is_some());
+    let fast = device
+        .1
+        .pool
+        .as_ref()
+        .is_some_and(|pool| pool.fast.is_some());
     let cacheable = fast
         || !ordered
         || (ordered_plan(plan) && device.1.pool.as_ref().is_some_and(|pool| pool.ordered));

@@ -64,7 +64,7 @@ pub(crate) fn strict_audit() -> bool {
     })
 }
 
-pub(super) fn unique_bos<'a>(bos: &mut Vec<&'a Buffer>) {
+pub(super) fn unique_bos(bos: &mut Vec<&Buffer>) {
     bos.sort_unstable_by_key(|b| b.handle());
     bos.dedup_by_key(|b| b.handle());
 }
@@ -700,6 +700,7 @@ impl<'a> Plan<'a> {
             self.forward_pixels(i)
                 .apply_shader(&state, &mut instance.geometry, quad_helpers(program))
                 .map_err(io::Error::other)?;
+            program.fragment_config().apply(&mut instance.geometry);
             draws.push(instance.geometry);
         }
         triangle::chain_draws(addresses.geometry, &mut draws).map_err(io::Error::other)?;
@@ -810,20 +811,21 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             } else {
                 self.states[i]
-                    .validate_linked(geometry, &links)
+                    .validate_linked_with_config(geometry, &links, program.fragment_config())
                     .map_err(io::Error::other)?;
             }
             self.states[i]
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
             self.forward_pixels(i)
-                .validate_shader(
+                .validate_shader_with_config(
                     &self.states[i],
                     geometry,
                     self.mode,
                     program.may_discard(),
                     program.restores_depth(),
                     quad_helpers(program),
+                    program.fragment_config(),
                 )
                 .map_err(io::Error::other)?;
             let packed = self.list(i)?;
@@ -1178,8 +1180,7 @@ impl Device {
             // Panfrost kernel implicit DMA_RESV_USAGE_WRITE fences on shared
             // textures do not serialize FBO1 JS1 behind FBO0 JS0.
             let mut vt_bos: Vec<&Buffer> = Vec::with_capacity(
-                3 + plan.queries.buffers().len()
-                    + plan.mrt.map_or(0, |m| m.polygons.sources.len()),
+                3 + plan.queries.buffers().len() + plan.mrt.map_or(0, |m| m.polygons.sources.len()),
             );
             vt_bos.push(&geometry);
             vt_bos.push(&code);
@@ -1200,7 +1201,8 @@ impl Device {
             let vt_maps: Vec<Mapping> = vt_bos.iter().map(|b| b.mapping()).collect();
             let vt = CheckedChain::from_mappings(self.id(), geometry.gpu_va(), false, &vt_maps)
                 .map_err(io::Error::other)?;
-            let ready = self.submit_inner(&vt, &vt_bos, vt_inputs, Stage::VertexTiler, ImageUse::None)?;
+            let ready =
+                self.submit_inner(&vt, &vt_bos, vt_inputs, Stage::VertexTiler, ImageUse::None)?;
 
             // JS0 (Fragment): pins descriptors, fragment FBD, code, heap, target,
             // depth, fragment textures, queries, and any MRT attachments.

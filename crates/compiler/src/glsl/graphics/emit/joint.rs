@@ -215,11 +215,7 @@ impl Emitter<'_> {
         value.len = 8;
         let map = representatives(&s.nodes);
         let slots_ok = |len: usize| {
-            if s.fast_opt {
-                len <= 64
-            } else {
-                len == words
-            }
+            if s.fast_opt { len <= 64 } else { len == words }
         };
         if self.schedule(value, map.as_deref(), None, false).is_err()
             || self.instructions.len() >= raw
@@ -457,10 +453,8 @@ impl Emitter<'_> {
                     continue;
                 }
                 if let Expr::Fma(_, y, z) = node
-                    && let (
-                        Expr::Literal(crate::Type::F32, a),
-                        Expr::Literal(crate::Type::F32, b),
-                    ) = (source.nodes[y], source.nodes[z])
+                    && let (Expr::Literal(crate::Type::F32, a), Expr::Literal(crate::Type::F32, b)) =
+                        (source.nodes[y], source.nodes[z])
                     && a != b
                 {
                     if let Some((_, c)) = pair_counts.iter_mut().find(|(p, _)| *p == (a, b)) {
@@ -476,8 +470,8 @@ impl Emitter<'_> {
                     }
                 }
             }
-            pair_counts.sort_by(|a, b| b.1.cmp(&a.1));
-            single_counts.sort_by(|a, b| b.1.cmp(&a.1));
+            pair_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
+            single_counts.sort_by_key(|a| std::cmp::Reverse(a.1));
             // Reserve hot pairs (count >= 2) first, aligning an odd FAU count with a hot single literal.
             for &((a, b), count) in &pair_counts {
                 if count < 2 {
@@ -487,12 +481,13 @@ impl Emitter<'_> {
                 {
                     continue;
                 }
-                if !self.slots.len().is_multiple_of(2) && self.slots.len() + 3 <= 64 {
-                    if let Some(&(sbits, _)) = single_counts.iter().find(|&&(bits, _)| {
+                if !self.slots.len().is_multiple_of(2)
+                    && self.slots.len() + 3 <= 64
+                    && let Some(&(sbits, _)) = single_counts.iter().find(|&&(bits, _)| {
                         bits != a && bits != b && !self.slots.contains(&Push::Literal(bits))
-                    }) {
-                        self.slots.push(Push::Literal(sbits));
-                    }
+                    })
+                {
+                    self.slots.push(Push::Literal(sbits));
                 }
                 reserve_pair(
                     &mut self.slots,
@@ -604,7 +599,8 @@ impl Emitter<'_> {
             } else {
                 let op = op.unwrap();
                 if embedded
-                    && let Some(pair) = literal_pair(dst, op, &self.instructions[start..], &self.slots)
+                    && let Some(pair) =
+                        literal_pair(dst, op, &self.instructions[start..], &self.slots)
                 {
                     self.instructions.truncate(start);
                     self.emit(pair)?;

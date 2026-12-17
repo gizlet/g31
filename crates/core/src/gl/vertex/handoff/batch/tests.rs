@@ -141,7 +141,7 @@ fn each_intermediate_clear_precedes_its_draws_and_keeps_depth_and_stencil() {
     assert_eq!(draws.triangles, 11);
     // Per-triangle sentinels exercise exactly the same splice as real draws.
     let mut ops: Vec<_> = (0..11).map(|n| RenderOp::Clear(clear(n))).collect();
-    draws.insert_clears(&mut ops).unwrap();
+    draws.insert_clears(&mut ops, false).unwrap();
     let sequence: Vec<_> = ops
         .iter()
         .map(|o| {
@@ -155,7 +155,10 @@ fn each_intermediate_clear_precedes_its_draws_and_keeps_depth_and_stencil() {
         })
         .collect();
     assert_eq!(sequence, [0, 1, 102, 2, 3, 4, 5, 6, 7, 103, 8, 9, 10]);
-    assert_eq!(draws.insert_clears(&mut ops[..8].to_vec()), Err(LOST));
+    assert_eq!(
+        draws.insert_clears(&mut ops[..8].to_vec(), false),
+        Err(LOST)
+    );
 }
 
 #[test]

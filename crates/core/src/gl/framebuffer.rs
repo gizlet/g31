@@ -74,6 +74,52 @@ pub(super) extern "C" fn table() -> *const FrameApi {
     std::ptr::addr_of!(API).cast()
 }
 
+/// Tracks whether a depth/stencil attachment's backing BO is uninitialized,
+/// holds materialized pixel data, or logically holds a uniform clear value
+/// whose DRAM writeback was elided because no draw touched depth or stencil.
+#[derive(Default)]
+pub(super) struct DepthState(std::sync::atomic::AtomicU64);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DepthPublish {
+    Materialized,
+    UniformClear(f32, u8),
+}
+
+impl DepthState {
+    const MATERIALIZED: u64 = 1;
+    const UNIFORM_TAG: u64 = 2;
+
+    pub(super) fn new(materialized: bool) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(u64::from(materialized)))
+    }
+    pub(super) fn is_materialized(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::MATERIALIZED
+    }
+    pub(super) fn uniform_clear(&self) -> Option<(f32, u8)> {
+        let v = self.0.load(std::sync::atomic::Ordering::Acquire);
+        if (v & 0xff) == Self::UNIFORM_TAG {
+            Some((f32::from_bits((v >> 32) as u32), ((v >> 8) & 0xff) as u8))
+        } else {
+            None
+        }
+    }
+    pub(super) fn set_materialized(&self) {
+        self.0
+            .store(Self::MATERIALIZED, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn set_uniform_clear(&self, depth: f32, stencil: u8) {
+        let v = Self::UNIFORM_TAG | (u64::from(stencil) << 8) | (u64::from(depth.to_bits()) << 32);
+        self.0.store(v, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn publish(&self, state: DepthPublish) {
+        match state {
+            DepthPublish::Materialized => self.set_materialized(),
+            DepthPublish::UniformClear(d, s) => self.set_uniform_clear(d, s),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Plane {
     pub samples: u32,
@@ -82,7 +128,7 @@ pub(super) struct Plane {
     pub stride: u32,
     pub size: [u32; 2],
     pub format: u32,
-    pub initialized: Arc<std::sync::atomic::AtomicBool>,
+    pub initialized: Arc<DepthState>,
 }
 impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {

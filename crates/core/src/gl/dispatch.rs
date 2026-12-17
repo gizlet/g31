@@ -180,11 +180,13 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         } else {
             pool
         };
-        binding.batch_pool = Some(if std::env::var_os("G31_LEGACY_POOL").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            pool
-        } else {
-            pool.with_fast_cache()
-        });
+        binding.batch_pool = Some(
+            if std::env::var_os("G31_LEGACY_POOL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                pool
+            } else {
+                pool.with_fast_cache()
+            },
+        );
     }
     binding.mesh_lists = binding.indexed_lists
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));

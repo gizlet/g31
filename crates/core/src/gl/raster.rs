@@ -334,6 +334,9 @@ impl State {
     pub(super) fn ds_clear(self) -> (f32, u8) {
         (self.clear_depth, self.clear_stencil)
     }
+    pub(super) fn uses_zs(self) -> bool {
+        self.depth || self.stencil
+    }
     pub(super) fn rect_clear(
         self,
         height: u32,

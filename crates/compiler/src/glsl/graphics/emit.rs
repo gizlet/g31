@@ -33,6 +33,8 @@ pub struct Uniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Push {
     Uniform(u8),
+    /// Two FP32 uniform components packed into one `v2f16` push word (lo, hi).
+    UniformF16Pair(u8, u8),
     // Stage-local word until both raster and capture have allocated
     // ordinary uniforms. The final link replaces every such entry.
     Block(usize),
@@ -111,12 +113,16 @@ pub struct Program {
     polygon: Option<Box<polygon::Recipe>>,
     polygon_input: bool,
     fast_scheduled: bool,
+    fragment_config: g31_bifrost::raster::FragmentConfig,
     raster_validated: std::sync::atomic::AtomicBool,
 }
 
 impl Program {
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
+    }
+    pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
+        self.fragment_config
     }
     pub fn raster_validated(&self) -> bool {
         self.raster_validated
@@ -194,7 +200,11 @@ impl Program {
                     .into_iter()
                     .flat_map(|f| f.push.iter()),
             )
-            .any(|slot| matches!(slot,Push::Uniform(i) if words.contains(i)))
+            .any(|slot| match *slot {
+                Push::Uniform(i) => words.contains(&i),
+                Push::UniformF16Pair(a, b) => words.contains(&a) || words.contains(&b),
+                _ => false,
+            })
     }
     pub fn uniform_words(&self) -> usize {
         self.words
@@ -564,6 +574,9 @@ impl Program {
         for s in slots {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
                 Push::AlphaReference => return Err(error(1, "unresolved alpha reference")),
                 Push::Block(_) => return Err(error(1, "unresolved block word")),
                 Push::PrimitiveId => {
@@ -599,6 +612,49 @@ impl Program {
     }
 }
 
+pub(super) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if mant != 0 {
+                0x0200 | ((mant >> 13) as u16)
+            } else {
+                0
+            };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let m = (mant | 0x800000) >> (1 - exp16);
+        let rounded = (m + 0x0fff + ((m >> 13) & 1)) >> 13;
+        return sign | (rounded as u16);
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    if rounded >= 0x800000 {
+        let e = exp16 + 1;
+        if e >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((e as u16) << 10)
+        }
+    } else {
+        sign | ((exp16 as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+pub(super) fn pack_v2f16(lo: f32, hi: f32) -> u32 {
+    u32::from(f32_to_f16(lo)) | (u32::from(f32_to_f16(hi)) << 16)
+}
+
 fn owned(name: &str) -> Result<String> {
     let mut s = String::new();
     s.try_reserve_exact(name.len())
@@ -618,6 +674,8 @@ struct Emitter<'a> {
     primitive_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
     point_coord: bool,
+    preload_override: Option<u16>,
+    fp16_blend: bool,
 }
 
 impl Emitter<'_> {
@@ -1079,6 +1137,66 @@ impl Emitter<'_> {
             };
             *word = self.uniform_map[usize::from(slot - 4)];
         }
+        if self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.color_varying.is_none()
+            && self.shader.alpha_test.is_none()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat)
+        {
+            let mut uwords = [0u8; 4];
+            let mut all_uniform = true;
+            for (dst, &slot) in uwords.iter_mut().zip(&words) {
+                match self.slots.get(usize::from(slot)) {
+                    Some(&Push::Uniform(u)) => *dst = u,
+                    _ => {
+                        all_uniform = false;
+                        break;
+                    }
+                }
+            }
+            if all_uniform {
+                let base = if self.slots.len() == 4 && words == [0, 1, 2, 3] {
+                    self.slots.clear();
+                    self.slots.push(Push::UniformF16Pair(uwords[0], uwords[1]));
+                    self.slots.push(Push::UniformF16Pair(uwords[2], uwords[3]));
+                    0u8
+                } else if self.slots.len() + (self.slots.len() % 2) + 2 <= 64 {
+                    if !self.slots.len().is_multiple_of(2) {
+                        self.slots.push(Push::Literal(0));
+                    }
+                    let b = self.slots.len() as u8;
+                    self.slots.push(Push::UniformF16Pair(uwords[0], uwords[1]));
+                    self.slots.push(Push::UniformF16Pair(uwords[2], uwords[3]));
+                    b
+                } else {
+                    all_uniform = false;
+                    0
+                };
+                if all_uniform {
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.fp16_blend = true;
+                    self.emit(Op::FMulV2F16Push {
+                        dst: 0,
+                        src: 0,
+                        word: base,
+                    })?;
+                    self.emit(Op::FMulV2F16Push {
+                        dst: 1,
+                        src: 1,
+                        word: base + 1,
+                    })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                    return Ok(true);
+                }
+            }
+        }
         self.fragment_inputs(15, true)?;
         for (i, word) in words.into_iter().enumerate() {
             self.emit(Op::Tint {
@@ -1510,6 +1628,8 @@ fn prepare<'a>(
         draw_slots,
         cuts: Default::default(),
         point_coord,
+        preload_override: None,
+        fp16_blend: false,
         slots,
         uniform_map,
         instructions: reserve(4096).map_err(oom)?,
@@ -1628,6 +1748,7 @@ struct StageCode {
     push: Vec<Push>,
     returns: [usize; 8],
     scheduled_tuples: Option<usize>,
+    fragment_config: g31_bifrost::raster::FragmentConfig,
 }
 
 fn build(
@@ -1700,6 +1821,12 @@ fn build(
         0
     };
     let mut scheduled_tuples = None;
+    let mut fragment_config = g31_bifrost::raster::FragmentConfig {
+        message_preload: emitter.preload_override.unwrap_or(0),
+        wait_6: false,
+        wait_7: false,
+        fp16_blend: emitter.fp16_blend,
+    };
     let returns = if shader.fast_opt
         && shader.language != Language::Spirv
         && let Ok(Some(enc)) = g31_bifrost::isa::schedule::general::encode(
@@ -1708,11 +1835,19 @@ fn build(
             code,
         ) {
         scheduled_tuples = Some(enc.tuples);
+        if shader.stage == Stage::Fragment {
+            fragment_config.wait_6 = enc.wait_6;
+            fragment_config.wait_7 = enc.wait_7;
+            if fragment_config.message_preload == 0
+                && let Some(comps) = enc.ld_var_preload
+            {
+                fragment_config.message_preload =
+                    g31_bifrost::raster::FragmentConfig::ld_var(0, false, comps);
+            }
+        }
         enc.returns
     } else {
-        if shader.stage == Stage::Vertex
-            && emitter.instructions.iter().any(|op| op.is_extended())
-        {
+        if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
             return Err(error(1, "embedded literals require a fragment stage"));
         }
         encode_ops(&emitter.instructions, code)?
@@ -1722,6 +1857,7 @@ fn build(
         reused_literals,
         returns,
         scheduled_tuples,
+        fragment_config,
         cuts: emitter.cuts,
         ops: emitter.instructions,
         push: emitter.slots,
@@ -2051,6 +2187,7 @@ fn link_bound(
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
         polygon_input: false,
         fast_scheduled,
+        fragment_config: fs.fragment_config,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),

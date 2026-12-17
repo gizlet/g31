@@ -239,13 +239,14 @@ pub(in crate::gl) fn submit(
     let Flush::Active {
         fence,
         write,
+        depth_publish,
         _reads,
     } = job
     else {
         return job.wait(depth, || lose(c));
     };
     let (token, done) = gpu_draw::Running::pair();
-    let publish = publish_writes(depth, write);
+    let publish = publish_writes(depth, depth_publish, write);
     let registration = permit.observe(fence, TIMEOUT, move |ok| {
         publish(ok);
         drop(_reads);
@@ -261,13 +262,14 @@ pub(in crate::gl) fn submit(
 
 fn publish_writes(
     depth: Option<&Plane>,
+    depth_publish: super::super::framebuffer::DepthPublish,
     write: Vec<g31_linux::ImageWrite>,
 ) -> impl FnOnce(bool) + Send + 'static {
     let initialized = depth.map(|p| p.initialized.clone());
     move |ok| {
         if ok {
             if let Some(z) = initialized {
-                z.store(true, Ordering::Release);
+                z.publish(depth_publish);
             }
             for lease in write {
                 lease.complete();

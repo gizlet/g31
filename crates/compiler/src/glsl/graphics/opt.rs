@@ -554,7 +554,11 @@ fn count_uses(nodes: &[Expr], roots: &[usize]) -> Vec<u32> {
     uses
 }
 
-fn run_pass(nodes: &[Expr], lines: &[usize], roots: &mut [usize]) -> Option<(Vec<Expr>, Vec<usize>)> {
+fn run_pass(
+    nodes: &[Expr],
+    lines: &[usize],
+    roots: &mut [usize],
+) -> Option<(Vec<Expr>, Vec<usize>)> {
     let mut b = Builder::new(nodes.len().min(super::MAX_NODES))?;
     let mut map = vec![0usize; nodes.len()];
     let old_uses = count_uses(nodes, roots);
@@ -679,10 +683,8 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     if let Some(ps) = &mut shader.point_size {
         *ps = next();
     }
-    for c in &mut shader.clip {
-        if let Some(slot) = c {
-            *slot = next();
-        }
+    for slot in shader.clip.iter_mut().flatten() {
+        *slot = next();
     }
     debug_assert_eq!(at, roots.len());
 }
@@ -760,6 +762,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         staged_tint: shader.staged_tint,
         mesh_alu: shader.mesh_alu,
         fast_opt: shader.fast_opt,
+        disable_fp16_blend: shader.disable_fp16_blend,
         fragment_alu: shader.fragment_alu,
         sample_alu: shader.sample_alu,
         alpha_test: shader.alpha_test,

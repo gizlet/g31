@@ -1632,7 +1632,7 @@ unsafe fn surface(
             offset: 0,
             size: [width, height],
             format: 0x88f0,
-            initialized: Arc::new(std::sync::atomic::AtomicBool::new(preserve)),
+            initialized: Arc::new(super::framebuffer::DepthState::new(preserve)),
         });
     let mut colors: super::framebuffer::Colors = Default::default();
     colors[0] = Some(target);
@@ -1645,6 +1645,7 @@ enum Flush {
     Active {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
+        depth_publish: super::framebuffer::DepthPublish,
         _reads: Vec<Option<super::texture::Prepared>>,
     },
 }
@@ -1674,6 +1675,7 @@ impl Flush {
             Self::Active {
                 fence,
                 write,
+                depth_publish,
                 _reads,
             } => {
                 if fence.wait(std::time::Duration::from_secs(5)).is_err() {
@@ -1681,7 +1683,7 @@ impl Flush {
                     return -1;
                 }
                 if let Some(zs) = depth {
-                    zs.initialized.store(true, Ordering::Release)
+                    zs.initialized.publish(depth_publish)
                 }
                 for lease in write {
                     lease.complete()
@@ -1839,12 +1841,43 @@ fn submit_bound(
     } else {
         None
     };
-    let ds = plane.map(|p| g31_linux::DepthStencil {
-        buffer: &p.buffer,
-        stride: p.stride,
-        clear_depth: i.depth,
-        clear_stencil: i.stencil,
-    });
+    let (effective_reset_zs, clear_depth, clear_stencil, prior_materialized) = if i.reset_zs {
+        (true, i.depth, i.stencil, false)
+    } else if !flip_y && let Some(p) = depth {
+        if let Some((d, s)) = p.initialized.uniform_clear() {
+            (true, d, s, false)
+        } else {
+            (false, i.depth, i.stencil, p.initialized.is_materialized())
+        }
+    } else {
+        (
+            false,
+            i.depth,
+            i.stencil,
+            depth.is_some_and(|p| p.initialized.is_materialized()),
+        )
+    };
+    let elide_zs = !flip_y
+        && dst.samples == 0
+        && effective_reset_zs
+        && i.clears.is_empty()
+        && depth.is_some_and(|p| !p.buffer.is_imported())
+        && i.pending.iter().all(|p| !p.raster.uses_zs());
+    let ds = if elide_zs {
+        None
+    } else {
+        plane.map(|p| g31_linux::DepthStencil {
+            buffer: &p.buffer,
+            stride: p.stride,
+            clear_depth,
+            clear_stencil,
+        })
+    };
+    let depth_publish = if elide_zs {
+        super::framebuffer::DepthPublish::UniformClear(clear_depth, clear_stencil)
+    } else {
+        super::framebuffer::DepthPublish::Materialized
+    };
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
             && let Err(code) = generation.report(device)
@@ -1910,9 +1943,9 @@ fn submit_bound(
     let layout = stream::Layout {
         multi,
         flip_y,
-        attached,
-        has_depth,
-        has_stencil,
+        attached: attached && !elide_zs,
+        has_depth: has_depth && !elide_zs,
+        has_stencil: has_stencil && !elide_zs,
         operations: i.operation_count(),
     };
     enum Direct<'a> {
@@ -1929,7 +1962,7 @@ fn submit_bound(
             && !dst.bgra()
             && !needs_bands
             && !c.force_tile_rows
-            && (ds.is_none() || i.reset_zs)
+            && (ds.is_none() || effective_reset_zs)
             && let Some(color) = i.clear
             && i.prepare_arrays(
                 layout.operations,
@@ -1963,7 +1996,7 @@ fn submit_bound(
         .iter()
         .flatten()
         .map(|p| &p.buffer)
-        .chain(ds.map(|z| z.buffer));
+        .chain(plane.map(|z| &z.buffer));
     let write = match super::framebuffer::acquire_writes(buffers) {
         Ok(write) => write,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1974,8 +2007,7 @@ fn submit_bound(
         }
         Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
     };
-    let restore =
-        ds.is_some() && !i.reset_zs && depth.is_some_and(|p| p.initialized.load(Ordering::Acquire));
+    let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
     // Use a local view. Context ownership serializes successive passes,
     // and submissions through other views of the same file stay independent.
     let threaded = c
@@ -1991,7 +2023,9 @@ fn submit_bound(
             expanded,
             write,
             colors: colors.clone(),
-            depth: plane.cloned(),
+            depth: if elide_zs { None } else { plane.cloned() },
+            depth_state: plane.map(|p| (p.initialized.clone(), depth_publish)),
+            zs: (clear_depth, clear_stencil),
             count,
             layout,
             restore,
@@ -2106,6 +2140,7 @@ fn submit_bound(
         Ok(fence) => Flush::Active {
             fence,
             write,
+            depth_publish,
             _reads: images,
         },
         Err(_) => Flush::Rejected(-1),

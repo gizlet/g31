@@ -146,7 +146,7 @@ impl Plan {
             }
             Source::External(_) | Source::Blocks(_) => return Err(INVALID_OPERATION),
         }
-        dst.initialized.store(true, Ordering::Release);
+        dst.initialized.set_materialized();
         Ok(Source::Rendered(dst))
     }
 }

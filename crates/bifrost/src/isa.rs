@@ -595,6 +595,40 @@ pub enum GraphicsOp {
     /// r60, but assume r0..15 and the blend link register r48 are dead
     /// after the message. Rebuild each subsequent output independently.
     BlendTarget(u8),
+    /// Sample unit 0 or 1 into a 2-register FP16 pair `r[dst_pair..dst_pair+2]`
+    /// using normalized FP32 coordinates from `uv`. Only encoded by `general::encode`.
+    Sample2DF16 {
+        unit: u8,
+        dst_pair: u8,
+        uv: [u8; 2],
+        skip: bool,
+    },
+    /// Packed `FMA.v2f16(src, FAU[word], -0.0)`.
+    FMulV2F16Push {
+        dst: u8,
+        src: u8,
+        word: u8,
+    },
+    /// Packed `FADD.v2f16(a, b)`.
+    FAddV2F16 {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
+    /// Packed `FMA.v2f16(src, mul_v2f16, add_v2f16)`. If `add == 0x8000_8000`, uses `#0.neg`.
+    FmaV2F16Literals {
+        dst: u8,
+        src: u8,
+        mul: u32,
+        add: u32,
+    },
+    /// `ATEST` reading an FP16 alpha lane (`h0` or `h1`) from `src`.
+    AlphaTestF16 {
+        src: u8,
+        hi: bool,
+    },
+    /// `BLEND` reading packed FP16 RGBA from `r0:r1` for attachment 0..7.
+    BlendTargetF16(u8),
     Blend,
 }
 
@@ -682,7 +716,13 @@ impl GraphicsOp {
             Literal { .. }
             | ArithmeticLiteral { .. }
             | FmaLiterals { .. }
-            | ForwardLiteral { .. } => {
+            | ForwardLiteral { .. }
+            | Sample2DF16 { .. }
+            | FMulV2F16Push { .. }
+            | FAddV2F16 { .. }
+            | FmaV2F16Literals { .. }
+            | AlphaTestF16 { .. }
+            | BlendTargetF16(_) => {
                 return Err(Error::InvalidJob);
             }
             Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),

@@ -39,6 +39,65 @@ pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
     );
 }
 
+/// Bifrost v7 fragment RSD message preload, clause-0 scoreboard waits, and FP16 blend format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FragmentConfig {
+    /// Raw 16-bit `Message Preload 1` word at `FS + 60..62` (0 = disabled).
+    pub message_preload: u16,
+    /// Set `FS + 16` bit 30 (`Shader wait dependency 6`) when clause 0 runs `ATEST`/`BLEND`.
+    pub wait_6: bool,
+    /// Set `FS + 16` bit 31 (`Shader wait dependency 7`) when clause 0 runs `BLEND`.
+    pub wait_7: bool,
+    /// Clear `Internal Conversion.Register Format` (`F32 -> F16`) in fixed-function Blend 0.
+    pub fp16_blend: bool,
+}
+
+impl FragmentConfig {
+    pub const fn ld_var(varying_index: u8, fp16: bool, num_components: u8) -> u16 {
+        1 | ((varying_index as u16 & 0x1f) << 4)
+            | (if fp16 { 1 << 9 } else { 0 })
+            | (((num_components.saturating_sub(1) as u16) & 3) << 11)
+    }
+
+    pub const fn var_tex(
+        varying_index: u8,
+        texture_index: u8,
+        fp16: bool,
+        skip: bool,
+        zero_lod: bool,
+    ) -> u16 {
+        2 | ((varying_index as u16 & 0x7) << 4)
+            | ((texture_index as u16 & 0x3) << 7)
+            | (if fp16 { 1 << 9 } else { 0 })
+            | (if skip { 1 << 14 } else { 0 })
+            | (if zero_lod { 1 << 15 } else { 0 })
+    }
+
+    pub const fn is_default(self) -> bool {
+        self.message_preload == 0 && !self.wait_6 && !self.wait_7 && !self.fp16_blend
+    }
+
+    /// Apply fragment RSD configuration after `apply_linked` and `forward_pixels.apply_shader`.
+    pub fn apply(self, b: &mut [u8; GEOMETRY_BYTES]) {
+        if self.message_preload != 0 {
+            b[FS + 60..FS + 62].copy_from_slice(&self.message_preload.to_le_bytes());
+        }
+        let waits = (u32::from(self.wait_6) << 30) | (u32::from(self.wait_7) << 31);
+        if waits != 0 {
+            let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
+            word(b, FS + 16, p | waits);
+        }
+        if self.fp16_blend {
+            let internal0 = u32::from_le_bytes(b[BLENDS + 8..BLENDS + 12].try_into().unwrap());
+            let mode = internal0 & 3;
+            if mode == 1 || mode == 2 {
+                let internal1 = u32::from_le_bytes(b[BLENDS + 12..BLENDS + 16].try_into().unwrap());
+                word(b, BLENDS + 12, internal1 & !(7 << 24));
+            }
+        }
+    }
+}
+
 pub const MAX_POINT_SIZE: f32 = 4094.;
 pub const MAX_LINE_WIDTH: f32 = 4095.;
 
@@ -512,7 +571,14 @@ impl RasterState {
         discard: bool,
         depth_restore: bool,
     ) -> Result<(), Error> {
-        self.validate_properties(b, mode, discard, depth_restore, false)
+        self.validate_properties(
+            b,
+            mode,
+            discard,
+            depth_restore,
+            false,
+            FragmentConfig::default(),
+        )
     }
 
     fn validate_properties(
@@ -522,6 +588,7 @@ impl RasterState {
         discard: bool,
         depth_restore: bool,
         helpers: bool,
+        cfg: FragmentConfig,
     ) -> Result<(), Error> {
         let (_, alpha) = self.coverage(mode != SampleMode::Single);
         let expected = match (depth_restore, discard, alpha) {
@@ -533,7 +600,9 @@ impl RasterState {
         };
         let expected = expected
             | (u32::from(self.point_origin_max_y()) << 27)
-            | if helpers { QUAD_HELPERS } else { 0 };
+            | if helpers { QUAD_HELPERS } else { 0 }
+            | (u32::from(cfg.wait_6) << 30)
+            | (u32::from(cfg.wait_7) << 31);
         if b[FS + 16..FS + 20] != expected.to_le_bytes() {
             return Err(Error::InvalidJob);
         }
@@ -659,7 +728,18 @@ impl RasterState {
         Ok(())
     }
     pub fn validate_linked(self, b: &[u8; GEOMETRY_BYTES], links: &Links) -> Result<(), Error> {
-        let expected = self.single(b, b[546] & 1 != 0, links)?;
+        self.validate_linked_with_config(b, links, FragmentConfig::default())
+    }
+    pub fn validate_linked_with_config(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        links: &Links,
+        cfg: FragmentConfig,
+    ) -> Result<(), Error> {
+        let mut expected = self.single(b, b[546] & 1 != 0, links)?;
+        if cfg.fp16_blend && matches!(expected[2] & 3, 1 | 2) {
+            expected[3] &= !(7 << 24);
+        }
         for (i, v) in expected.into_iter().enumerate() {
             let addr = BLENDS + 4 * i;
             if b[addr..addr + 4] != v.to_le_bytes() {

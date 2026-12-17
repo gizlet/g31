@@ -204,23 +204,27 @@ struct VariantKey {
     clip: u8,
     broadcast: u8,
     alpha: Option<graphics::AlphaTest>,
+    fp32_blend: bool,
 }
 impl Executable {
     fn variant(&self, mask: u8, enabled: u8) -> Result<Arc<Program>> {
-        self.variant_with_alpha(mask, enabled, None)
+        self.variant_with_options(mask, enabled, None, false)
     }
-    fn variant_with_alpha(
+    fn variant_with_options(
         &self,
         mask: u8,
         enabled: u8,
         alpha: Option<graphics::AlphaTest>,
+        fp32_blend: bool,
     ) -> Result<Arc<Program>> {
         let broadcast = if self.program.broadcast_color() {
             enabled.max(1)
         } else {
             1
         };
-        if self.program.vertex_only() || (mask == 0 && broadcast == 1 && alpha.is_none()) {
+        if self.program.vertex_only()
+            || (mask == 0 && broadcast == 1 && alpha.is_none() && !fp32_blend)
+        {
             return Ok(self.program.clone());
         }
         if self.geometry.is_some() {
@@ -230,6 +234,7 @@ impl Executable {
             clip: mask,
             broadcast,
             alpha,
+            fp32_blend,
         };
         let mut v = lock(&self.variants);
         if let Some((_, program)) = v.iter().find(|(m, _)| *m == key) {
@@ -253,6 +258,9 @@ impl Executable {
         }
         if self.fast_opt {
             fs.enable_fast_opt();
+        }
+        if fp32_blend {
+            fs.require_fp32_blend();
         }
         fs.set_fragment_alu(self.fragment_alu);
         fs.set_sample_alu(self.sample_alu);
@@ -1159,10 +1167,20 @@ impl Binding {
         } else {
             None
         };
+        let fp32_blend = !discard
+            && bin.program.fragment_config().fp16_blend
+            && self.raster.blends().iter().any(|&b| {
+                matches!(
+                    b,
+                    g31_linux::BlendMode::Logic(_)
+                        | g31_linux::BlendMode::Arithmetic(_)
+                        | g31_linux::BlendMode::Advanced(_)
+                )
+            });
         let program = if discard {
             bin.program.clone()
-        } else if alpha.is_some() {
-            bin.variant_with_alpha(self.clip_mask, self.frames.draw_slots(), alpha)?
+        } else if alpha.is_some() || fp32_blend {
+            bin.variant_with_options(self.clip_mask, self.frames.draw_slots(), alpha, fp32_blend)?
         } else {
             bin.variant(self.clip_mask, self.frames.draw_slots())?
         };

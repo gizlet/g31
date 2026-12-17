@@ -181,6 +181,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fast_opt: bool,
+    disable_fp16_blend: bool,
     fragment_alu: FragmentAlu,
     sample_alu: SampleAlu,
     alpha_test: Option<AlphaTest>,
@@ -247,6 +248,11 @@ impl Shader<'_> {
         if self.stage == Stage::Fragment && self.language != Language::Spirv {
             self.sample_alu = options;
         }
+    }
+
+    /// Disable FP16 fixed-function blend output (required when a draw uses a blend shader).
+    pub fn require_fp32_blend(&mut self) {
+        self.disable_fp16_blend = true;
     }
 
     /// Compare against the full fragment staging path on the next link.
@@ -1417,6 +1423,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fast_opt: false,
+            disable_fp16_blend: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
             alpha_test: None,

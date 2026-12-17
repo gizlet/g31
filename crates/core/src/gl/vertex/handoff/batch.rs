@@ -288,7 +288,7 @@ impl Draws {
                 return Ok(fence);
             }
         }
-        self.insert_clears(ops)?;
+        self.insert_clears(ops, depth.is_none())?;
         if self.clear_work
             && !self.clears.is_empty()
             && !Device::fits_clear_batch(
@@ -319,12 +319,16 @@ impl Draws {
             .map_err(|_| LOST)
     }
 
-    fn insert_clears(&self, ops: &mut Vec<RenderOp<'_>>) -> Result<()> {
+    fn insert_clears(&self, ops: &mut Vec<RenderOp<'_>>, strip_zs: bool) -> Result<()> {
         if self.clears.last().is_some_and(|p| p.0 >= ops.len()) {
             return Err(LOST);
         }
         ops.try_reserve_exact(self.clears.len()).map_err(|_| LOST)?;
-        for &(index, clear) in self.clears.iter().rev() {
+        for &(index, mut clear) in self.clears.iter().rev() {
+            if strip_zs {
+                clear.depth = None;
+                clear.stencil = None;
+            }
             ops.insert(index, RenderOp::Clear(clear));
         }
         Ok(())
@@ -340,14 +344,38 @@ struct Batch {
     draws: Draws,
 }
 impl Batch {
-    fn layout(&self) -> stream::Layout {
+    fn elides_zs(&self) -> bool {
+        self.depth
+            .as_ref()
+            .is_some_and(|z| !z.buffer.is_imported() && z.samples == 0)
+            && self.draws.packets.iter().all(|p| !p.raster.uses_zs())
+    }
+
+    fn depth_publish(&self) -> crate::gl::framebuffer::DepthPublish {
+        if self.elides_zs() {
+            let last = self
+                .draws
+                .clears
+                .last()
+                .map(|(_, c)| *c)
+                .unwrap_or(self.first);
+            crate::gl::framebuffer::DepthPublish::UniformClear(
+                last.depth.unwrap_or(1.0),
+                last.stencil.map_or(0, |(v, _)| v),
+            )
+        } else {
+            crate::gl::framebuffer::DepthPublish::Materialized
+        }
+    }
+
+    fn layout_with_zs(&self, keep_zs: bool) -> stream::Layout {
         let (has_depth, has_stencil) = self.target.aspects;
         stream::Layout {
             multi: false,
             flip_y: false,
-            attached: self.depth.is_some(),
-            has_depth,
-            has_stencil,
+            attached: keep_zs && self.depth.is_some(),
+            has_depth: keep_zs && has_depth,
+            has_stencil: keep_zs && has_stencil,
             operations: self.draws.triangles,
         }
     }
@@ -362,12 +390,13 @@ impl Batch {
     }
 
     fn encode(&self) -> std::io::Result<Fence> {
+        let keep_zs = !self.elides_zs();
         self.draws
             .encode(
                 &self.device,
                 &self.color,
-                self.zbuffer(),
-                self.layout(),
+                keep_zs.then(|| self.zbuffer()).flatten(),
+                self.layout_with_zs(keep_zs),
                 ColorLoad::Clear(self.first.color),
             )
             .map_err(|_| std::io::Error::other("invalid merged offscreen pass"))

@@ -2,7 +2,7 @@
 //! stream. The progress service requests the next step only after the
 //! preceding physical fence and all of its audits succeeded.
 use super::*;
-use std::sync::atomic::AtomicBool;
+use crate::gl::framebuffer::{DepthPublish, DepthState};
 
 // Metadata bound only. The total retained packet, triangle and byte
 // budgets of the two original streams also apply across all targets.
@@ -23,7 +23,7 @@ impl Footprint {
     fn add(&mut self, bytes: usize, packets: usize, triangles: usize, clears: usize) {
         self.bytes += size_of::<Lane>()
             + 9 * size_of::<ImageWrite>()
-            + size_of::<Arc<AtomicBool>>()
+            + size_of::<Arc<DepthState>>()
             + bytes
             + packets * size_of::<Option<Prepared>>()
             + (clears + 1) * size_of::<(usize, RectClear)>();
@@ -93,7 +93,7 @@ pub(super) struct Lane {
     rest: Vec<Batch>,
     permit: StreamPermit,
     write: Vec<ImageWrite>,
-    depth: Vec<Arc<AtomicBool>>,
+    depth: Vec<Arc<DepthState>>,
 }
 
 // A joined segment's load becomes a pair of explicit triangles. Keep
@@ -252,7 +252,27 @@ impl Lane {
         // A single Outputs cannot describe all writers in a longer lane.
         // Force queue.prefix() to wait before allowing a later dependency.
         let outputs = self.rest.is_empty().then_some(self.first.target.outputs);
-        let publish = publish_writes(self.first.depth.as_ref(), self.write);
+        let first_depth = self
+            .first
+            .depth
+            .as_ref()
+            .map(|p| (p.initialized.clone(), self.first.depth_publish()));
+        let mut rest_depths: Vec<(Arc<DepthState>, DepthPublish)> = Vec::new();
+        for b in &self.rest {
+            if let Some(z) = &b.depth {
+                let state = b.depth_publish();
+                if let Some(slot) = rest_depths
+                    .iter_mut()
+                    .find(|(existing, _)| Arc::ptr_eq(existing, &z.initialized))
+                {
+                    slot.1 = state;
+                } else {
+                    rest_depths.push((z.initialized.clone(), state));
+                }
+            }
+        }
+        let write = self.write;
+        drop(self.depth);
         let (token, done) = gpu_draw::Running::pair();
         self.permit
             .single_target()
@@ -269,11 +289,18 @@ impl Lane {
                 ),
                 move |ok| {
                     if ok {
-                        for z in self.depth {
-                            z.store(true, Ordering::Release);
+                        if let Some((z, state)) = first_depth {
+                            z.publish(state);
                         }
+                        for (z, state) in rest_depths {
+                            z.publish(state);
+                        }
+                        for lease in write {
+                            lease.complete();
+                        }
+                    } else {
+                        drop(write);
                     }
-                    publish(ok);
                     done(ok);
                 },
             )

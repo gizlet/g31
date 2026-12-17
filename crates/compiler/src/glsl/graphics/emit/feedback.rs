@@ -97,6 +97,9 @@ impl FeedbackProgram {
                     return Err(error(1, "texel buffer only valid in fragment shader"));
                 }
                 Push::Uniform(i) => values[i as usize].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[lo as usize], values[hi as usize])
+                }
                 Push::AlphaReference => return Err(error(1, "fragment alpha in vertex feedback")),
                 Push::Block(_) => return Err(error(1, "unresolved feedback block word")),
                 // The first three register pairs remain reserved but no
@@ -124,6 +127,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         fragment_entry: 0,
         fragment_tuples: 0,
         fast_scheduled: false,
+        fragment_config: Default::default(),
         fragment_schedule: Default::default(),
         reused_literals: 0,
         saved_sample_words: 0,

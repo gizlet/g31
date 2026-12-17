@@ -109,10 +109,9 @@ impl Expr {
                 Type::U32
             }
             IntegerToFloat { .. } => Type::F32,
-            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | FNma(..) | Reciprocal(_) | ReciprocalSqrt(_)
-            | Floor(_) | RoundEven(_) | SinTable(_) | CosTable(_) | FMin(..) | FMax(..) => {
-                Type::F32
-            }
+            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | FNma(..) | Reciprocal(_)
+            | ReciprocalSqrt(_) | Floor(_) | RoundEven(_) | SinTable(_) | CosTable(_)
+            | FMin(..) | FMax(..) => Type::F32,
         }
     }
 

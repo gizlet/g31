@@ -474,6 +474,11 @@ pub(super) struct Submission {
     pub write: Vec<g31_linux::ImageWrite>,
     pub colors: Colors,
     pub depth: Option<Plane>,
+    pub depth_state: Option<(
+        Arc<super::super::framebuffer::DepthState>,
+        super::super::framebuffer::DepthPublish,
+    )>,
+    pub zs: (f32, u8),
     pub count: usize,
     pub layout: Layout,
     pub restore: bool,
@@ -488,11 +493,12 @@ impl Submission {
             write,
             colors,
             depth,
+            depth_state,
+            zs,
             count,
             layout,
             restore,
         } = self;
-        let initialized = depth.as_ref().map(|p| p.initialized.clone());
         let mut stream = Batch {
             device: device.clone(),
             colors,
@@ -503,7 +509,7 @@ impl Submission {
             images,
             expanded,
             clear: i.clear,
-            zs: (i.depth, i.stencil),
+            zs,
             packets: std::mem::take(&mut i.pending),
             clears: std::mem::take(&mut i.clears),
             barriers: std::mem::take(&mut i.barriers),
@@ -516,8 +522,8 @@ impl Submission {
             move |prior| stream.step(prior),
             move |ok| {
                 if ok {
-                    if let Some(z) = initialized {
-                        z.store(true, Ordering::Release);
+                    if let Some((z, state)) = depth_state {
+                        z.publish(state);
                     }
                     for lease in write {
                         lease.complete();

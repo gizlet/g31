@@ -84,9 +84,14 @@ impl ForwardPixels {
     }
     // Verify every field used to authorize this optimization, including
     // fixed Z/S state, disabled counters, coverage and destination reads.
-    fn check(self, s: &RasterState, b: &[u8; GEOMETRY_BYTES]) -> Result<(), Error> {
+    fn check(
+        self,
+        s: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        fp16_blend: bool,
+    ) -> Result<(), Error> {
         let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let expected_blend = match self {
+        let mut expected_blend = match self {
             Self::BeKilled => ColorState {
                 blend: s.blend,
                 mask: s.color_mask,
@@ -94,14 +99,15 @@ impl ForwardPixels {
             .descriptor(0, false)?,
             _ => ColorState::default().descriptor(0, false)?,
         };
+        if fp16_blend && matches!(expected_blend[2] & 3, 1 | 2) {
+            expected_blend[3] &= !(7 << 24);
+        }
         let test = s.depth.unwrap_or(DepthTest {
             compare: Compare::Always,
             write: false,
         });
-        let depth = CLIP_DEPTH
-            | 0xffff
-            | ((test.compare as u32) << 24)
-            | (u32::from(test.write) << 27);
+        let depth =
+            CLIP_DEPTH | 0xffff | ((test.compare as u32) << 24) | (u32::from(test.write) << 27);
         let mask = s
             .stencil
             .map_or(0, |st| (1 << 16) | (u32::from(st.write_mask) * 0x101));
@@ -128,7 +134,7 @@ impl ForwardPixels {
         if self == Self::Disabled {
             return Ok(());
         }
-        self.check(s, b)?;
+        self.check(s, b, false)?;
         if b[FS + 16..FS + 20] != FIXED_FRAGMENT.to_le_bytes() {
             return Err(Error::InvalidJob);
         }
@@ -174,10 +180,36 @@ impl ForwardPixels {
         restore: bool,
         helpers: bool,
     ) -> Result<(), Error> {
+        self.validate_shader_with_config(
+            s,
+            b,
+            mode,
+            discard,
+            restore,
+            helpers,
+            FragmentConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_shader_with_config(
+        self,
+        s: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        restore: bool,
+        helpers: bool,
+        cfg: FragmentConfig,
+    ) -> Result<(), Error> {
         if self == Self::Disabled {
-            return s.validate_properties(b, mode, discard, restore, helpers);
+            return s.validate_properties(b, mode, discard, restore, helpers, cfg);
         }
-        let expected = FIXED_FRAGMENT | self.bits() | if helpers { QUAD_HELPERS } else { 0 };
+        let expected = FIXED_FRAGMENT
+            | self.bits()
+            | if helpers { QUAD_HELPERS } else { 0 }
+            | (u32::from(cfg.wait_6) << 30)
+            | (u32::from(cfg.wait_7) << 31);
         if mode != SampleMode::Single
             || discard
             || restore
@@ -185,6 +217,6 @@ impl ForwardPixels {
         {
             return Err(Error::InvalidJob);
         }
-        self.check(s, b)
+        self.check(s, b, cfg.fp16_blend)
     }
 }

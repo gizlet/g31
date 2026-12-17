@@ -40,13 +40,10 @@ pub(super) fn try_cached(
     if !eligible_program(c, state, triangles) {
         return Ok(None);
     }
-    let Some(mesh) = c.inputs.vaos.cached_indexed_mesh(
-        state.locations,
-        index,
-        count,
-        instances,
-        base_vertex,
-    )?
+    let Some(mesh) =
+        c.inputs
+            .vaos
+            .cached_indexed_mesh(state.locations, index, count, instances, base_vertex)?
     else {
         return Ok(None);
     };
