@@ -7,6 +7,7 @@
 use crate::Error;
 pub mod blend;
 mod forward;
+mod literal;
 pub use forward::Forward;
 mod blit;
 pub(crate) use blit::blit_program;
@@ -545,6 +546,25 @@ pub enum GraphicsOp {
         src: u8,
         word: u8,
     },
+    /// MOV.i32 of EC0.lo. The payload is a raw, unmodified FP32 word.
+    Literal {
+        dst: u8,
+        bits: u32,
+    },
+    /// Same source substitution as ArithmeticPush, using EC0.lo.
+    ArithmeticLiteral {
+        dst: u8,
+        op: Alu,
+        src: u8,
+        bits: u32,
+    },
+    /// FMA.f32(src, EC0.lo, EC0.hi), with no uniform slot.
+    FmaLiterals {
+        dst: u8,
+        src: u8,
+        mul: u32,
+        add: u32,
+    },
     /// FP32 FMA-to-ADD passthrough with one ADD write.
     Forward(Forward),
     Viewport(u8),
@@ -613,6 +633,9 @@ impl GraphicsOp {
                     | Forward(_)
                     | ArithmeticPush { .. }
                     | FmaPair { .. }
+                    | Literal { .. }
+                    | ArithmeticLiteral { .. }
+                    | FmaLiterals { .. }
                     | Interpolate
                     | PointCoord
                     | InterpolateClip(_)
@@ -643,6 +666,9 @@ impl GraphicsOp {
         }
         let ids = (2 << 20) | (1 << 25) | (8 << 31);
         Ok(match self {
+            Literal { .. } | ArithmeticLiteral { .. } | FmaLiterals { .. } => {
+                return Err(Error::InvalidJob);
+            }
             Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),
             AttributeAt(index) => {
                 if index >= 16 {
