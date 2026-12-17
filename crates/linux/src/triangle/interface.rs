@@ -168,7 +168,11 @@ fn interpolation(
         // a bounded buffer fetch. Do not accept a vertex-style LEA_ATTR,
         // a changed table, or an unattached LD_CVT. Check the encoded
         // registers, forwarding selector, staging range and waits as well.
-        if texel_load || matches!(message, 2 | 5) {
+        // A stale clause cannot hide its attribute/load opcode by
+        // relabelling both its message and its predecessor's announcement.
+        let texel_op =
+            code[at] & 0xf8 == 0x48 && (add & 0xffc00 == 0xc8000 || add & 0xff800 == 0xc9000);
+        if texel_load || matches!(message, 2 | 5) || texel_op {
             use g31_bifrost::isa::GraphicsOp::{TexelAddress, TexelLoad, TexelMask};
             let word = if texel_load {
                 texel_load = false;
@@ -321,6 +325,14 @@ mod tests {
         // Previously accepted NOP + LEA_ATTR_IMM.auto r9. This issued an
         // invalid fragment instruction on the G31.
         code[37..41].copy_from_slice(&[0x18, 0xcb, 0x80, 0x83]);
+        assert!(check(&code).is_err());
+        // Remove both messages and their two matching announcements.
+        // The original opcodes are still present in the ADD pipes.
+        for at in [32, 48] {
+            code[at - 1] &= 7;
+            code[at + 14] &= 0x3f;
+            code[at + 15] &= 0xf8;
+        }
         assert!(check(&code).is_err());
     }
 
