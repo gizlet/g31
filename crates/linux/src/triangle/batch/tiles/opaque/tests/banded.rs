@@ -85,6 +85,23 @@ fn actual_orientation_job_limit_and_full_cost_determine_admission() {
 }
 
 #[test]
+fn the_shared_tiler_heap_covers_all_records_before_any_band_can_run() {
+    let granules = |size, n| band_heap_bytes(size, n).map(|b| b / HEAP_BYTES);
+    // Six full visits fit one old segment. At 24 visits the single
+    // 2 MiB list exhausted JS1 on a G31 before JS0 could run.
+    for (records, expected) in [(22, 1), (46, 2), (94, 4), (128, 5)] {
+        assert_eq!(granules([640, 480], records), Some(expected));
+    }
+    assert_eq!(granules([512, 512], 32), Some(1));
+    assert_eq!(granules([512, 512], 33), Some(2));
+    assert_eq!(granules([2048, 1024], 128), Some(32));
+    assert_eq!(granules([2048, 1040], 128), None);
+    assert_eq!(granules([640, 481], 94), None);
+    assert_eq!(granules([640, 480], 129), None);
+    assert_eq!(granules([0, 0], 0), None);
+}
+
+#[test]
 fn band_graph_recomputes_weight_and_checks_every_relocated_record() {
     let p = link_xy(DIRECT);
     let clear = pass::clear_shader().unwrap();
@@ -166,6 +183,19 @@ fn band_graph_recomputes_weight_and_checks_every_relocated_record() {
         let mut packet = plan.encode(va, 0x209).unwrap();
         assert!(plan.graph(&packet, maps).is_err());
         plan.forward.bands = Some(budget);
+        let mut maps = maps;
+        let unbanded = packet;
+        let bytes = plan.heap_bytes().unwrap();
+        assert_eq!(
+            bytes,
+            if n == 24 {
+                4 * HEAP_BYTES
+            } else {
+                2 * HEAP_BYTES
+            }
+        );
+        maps[3].size = u64::from(bytes);
+        packet = plan.encode(va, 0x209).unwrap();
         assert!(plan.graph(&packet, maps).is_err());
         let stride = plan.fragment_bytes();
         let mut first = Vec::new();
@@ -176,6 +206,18 @@ fn band_graph_recomputes_weight_and_checks_every_relocated_record() {
             rows.bind_at(i, maps[1].gpu_va, gpu, &mut band).unwrap();
             if i == 0 {
                 first = band.clone();
+                // No copy may retain the old cursor, even when an
+                // equally short BO has been supplied along with it.
+                let mut short = maps;
+                short[3].size = HEAP_BYTES.into();
+                assert!(plan.graph_at(&unbanded, short, offset, &band).is_err());
+                assert!(plan.graph_at(&unbanded, maps, offset, &band).is_err());
+                assert!(plan.graph_at(&packet, short, offset, &band).is_err());
+                for at in [1284, 1296, 1304] {
+                    packet.draws[0][at] ^= 1;
+                    assert!(plan.graph_at(&packet, maps, offset, &band).is_err());
+                    packet.draws[0][at] ^= 1;
+                }
             }
             let (space, vt, fs) = plan.graph_at(&packet, maps, offset, &band).unwrap();
             assert_eq!(space.check(&vt).unwrap().handles(), [1, 3, 4, 7, 8]);

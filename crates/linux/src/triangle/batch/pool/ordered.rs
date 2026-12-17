@@ -25,6 +25,7 @@ fn band_budget(
     if clears + 1 < segments {
         return None;
     }
+    band_heap_bytes(size, ops.len() + clears)?;
     let mut proof = OpaqueBands::new(size, clears)?;
     for op in ops {
         if let RenderOp::Draw(d) = op

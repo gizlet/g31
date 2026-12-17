@@ -507,6 +507,16 @@ the original segments. An incompatible numeric `G31_GL_TILE_ROWS` cap,
 including a two-row cap on a 30-row framebuffer, keeps the segment path.
 Leave the numeric cap unset in both arms when comparing automatic bands.
 
+All bands share a single polygon list. The tiler must have room for
+the whole list before the first fragment job runs. Only the joined
+path reserves one 2 MiB heap granule per 32,768 triangle and tile
+combinations, rounded up. It charges every expanded record against
+the full 16×16 tile grid. For example, 46 records at 640×480 are
+charged for 55,200 combinations. This is an experimental reservation
+policy. Actual polygon list occupancy can differ. The graph checks the size
+again from the final record count and relocated framebuffer extent.
+The 64 MiB heap ceiling and existing cache budgets still apply.
+
 The Linux backend rebuilds each complete fragment record at its final
 address, verifies the UV and fragment push words, checks all buffer
 references and reserves the entire chain before submission. The first

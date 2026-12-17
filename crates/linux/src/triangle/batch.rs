@@ -17,6 +17,27 @@ mod pool;
 pub use pool::BatchPool;
 mod tiles;
 pub(super) use tiles::OpaqueBands;
+
+/// The tiler builds a single polygon list before any JS0 band runs.
+/// Bound the whole list, including both triangles per clear. The full
+/// tile rectangle per triangle deliberately ignores diagonal, scissor
+/// and hidden-pixel discounts. This is a VA reservation policy, not a
+/// hardware guarantee of bytes per primitive.
+pub(super) fn band_heap_bytes(size: [u32; 2], records: usize) -> Option<u32> {
+    const BIN_REFERENCES_PER_GRANULE: u64 = 1 << 15;
+    if !(4..=128).contains(&records)
+        || !size
+            .into_iter()
+            .all(|n| (48..=16384).contains(&n) && n.is_multiple_of(16))
+    {
+        return None;
+    }
+    let touches = size
+        .into_iter()
+        .fold(records as u64, |n, pixels| n * u64::from(pixels / 16));
+    let bytes = touches.div_ceil(BIN_REFERENCES_PER_GRANULE) * u64::from(HEAP_BYTES);
+    (bytes <= u64::from(triangle::MAX_HEAP_BYTES)).then_some(bytes as u32)
+}
 pub use tiles::OpaqueBudget;
 mod verify;
 use super::mrt;
@@ -290,6 +311,11 @@ impl<'a> Plan<'a> {
     }
 
     fn heap_bytes(&self) -> io::Result<u32> {
+        if self.forward.bands.is_some() {
+            let first = self.draws.first().ok_or(invalid("empty row pass"))?;
+            return band_heap_bytes(first.triangle.size, self.draws.len())
+                .ok_or(invalid("row pass exceeds the tiler heap limit"));
+        }
         let Some(lists) = self.packed else {
             return Ok(HEAP_BYTES);
         };
@@ -765,6 +791,7 @@ impl<'a> Plan<'a> {
             self.mrt.map(|m| &m.frame),
             self.texture_features,
             self.suballocated,
+            self.forward.bands.is_some(),
         )
     }
     fn fragment_bytes(&self) -> usize {

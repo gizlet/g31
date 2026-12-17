@@ -25,7 +25,7 @@ fn every_ordered_root_pins_both_sampler_views_and_their_actual_storage() {
     let g = data(10);
     let f = data(2);
     let c = Buffer::batch_fixture(&device, 3, MemoryKind::Code, 65536);
-    let h = Buffer::batch_fixture(&device, 4, MemoryKind::TilerHeap, HEAP_BYTES);
+    let h = Buffer::batch_fixture(&device, 4, MemoryKind::TilerHeap, 4 * HEAP_BYTES);
     let [dst, zs, a, b, source] = [5, 6, 7, 8, 9].map(data);
     let view = TextureInfo::probe(source.mapping());
     let view = view.rebound(b.mapping(), view.sampler, view.params);

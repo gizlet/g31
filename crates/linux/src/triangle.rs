@@ -85,6 +85,7 @@ fn graph(
         None,
         [0; 4],
         false,
+        false,
     )
 }
 
@@ -171,6 +172,7 @@ fn batch_graph(
     mrt: Option<&mrt::Frame>,
     texture_features: [u64; 4],
     suballocated: bool,
+    banded: bool,
 ) -> io::Result<(AddressSpace, Chain, Chain)> {
     if records.is_empty() || records.len() > input::MAX_BATCH_DRAWS {
         return Err(invalid("triangle count out of range"));
@@ -202,11 +204,22 @@ fn batch_graph(
         return Err(invalid("invalid fragment record offset or size"));
     }
     let pixel = |at, len| Address::new(b, base + at, len);
-    let heap_bytes = batch::packed::heap_bytes(records.iter().map(|r| {
-        r.packed.map_or((false, 1), |block| {
-            block.heap_load(r.program.is_some_and(|p| p.four_attributes().is_some()))
-        })
-    }))?;
+    let heap_bytes = if banded {
+        if records.iter().any(|r| r.packed.is_some()) {
+            return Err(invalid("packed records in an ordered row pass"));
+        }
+        // Reconstruct the footprint from this relocated FBD and the
+        // final expanded command chain, independent of the allocation.
+        let extent = u32::from_le_bytes(f[96..100].try_into().unwrap());
+        let size = [(extent & 0xffff) + 1, (extent >> 16) + 1];
+        batch::band_heap_bytes(size, records.len()).ok_or(invalid("invalid row heap footprint"))?
+    } else {
+        batch::packed::heap_bytes(records.iter().map(|r| {
+            r.packed.map_or((false, 1), |block| {
+                block.heap_load(r.program.is_some_and(|p| p.four_attributes().is_some()))
+            })
+        }))?
+    };
     if heap.size != u64::from(heap_bytes) || !heap.gpu_va.is_multiple_of(HEAP_BYTES.into()) {
         return Err(invalid("unexpected heap capacity or alignment"));
     }
