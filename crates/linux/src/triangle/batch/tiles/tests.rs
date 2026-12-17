@@ -55,6 +55,9 @@ fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
             });
         }
         plan.link_blends().unwrap();
+        for height in [1, 2, 4, 11, 29] {
+            compare_partition(&plan, Rows::new(size, height).unwrap(), zs);
+        }
         let mut before = None;
         for i in 0..rows.jobs() {
             let id = 8 + i;
@@ -103,6 +106,70 @@ fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
             before = Some(packet.draws);
         }
     }
+}
+
+// Compare against a complete independent encode at every actual GPU
+// address, including the last partial band and records crossing pages.
+fn compare_partition(plan: &Plan<'_>, rows: Rows, zs: bool) {
+    let stride = plan.fragment_bytes();
+    let bytes = rows.jobs() as usize * stride;
+    let maps = [
+        mapping(1, 8192),
+        mapping(2, bytes as u64),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 2560 * 480),
+    ];
+    let packed = partition(plan, rows, maps, 0x809).unwrap();
+    assert_eq!(packed.jobs.len(), rows.jobs() as usize);
+    assert_eq!(packed.fragments.len(), bytes);
+    assert_eq!(packed.vertex.handles(), [1, 3, 4]);
+    for (i, proof) in packed.jobs.iter().enumerate() {
+        let offset = i * stride;
+        let gpu = maps[1].gpu_va + offset as u64;
+        let mut expected = plan
+            .encode(
+                Addresses {
+                    geometry: maps[0].gpu_va,
+                    fragment: gpu,
+                    code: maps[2].gpu_va,
+                    heap: maps[3].gpu_va,
+                    target: maps[4].gpu_va,
+                },
+                0x809,
+            )
+            .unwrap();
+        rows.bind(i as u32, gpu, &mut expected.fragment[..stride])
+            .unwrap();
+        let record = &packed.fragments[offset..offset + stride];
+        assert_eq!(record, &expected.fragment[..stride]);
+        assert_eq!(packed.draws, expected.draws);
+        assert_eq!(proof.jc(), gpu);
+        assert_eq!(proof.handles(), &[1, 2, 3, 4, 5, 6][..5 + usize::from(zs)]);
+        assert_eq!(proof.gpu_vas()[1], maps[1].gpu_va);
+        assert_eq!(proof.sizes()[1], bytes as u64);
+        assert_eq!(proof.generations()[1], maps[1].generation);
+        // A pointer into a neighbouring job is in bounds for the BO,
+        // but it must not validate against this particular root.
+        let other = (i + 1) % packed.jobs.len() * stride;
+        for field in [40, 80] {
+            let mut wrong = record.to_vec();
+            wrong[field..field + 8]
+                .copy_from_slice(&packed.fragments[other + field..other + field + 8]);
+            assert!(rows.validate(i as u32, gpu, &wrong).is_err());
+            let (space, _, fs) = plan
+                .graph_at(&expected, maps, offset as u32, &wrong)
+                .unwrap();
+            assert!(space.check(&fs).is_err());
+        }
+        assert!(
+            plan.graph_at(&expected, maps, offset as u32 + 64, record)
+                .is_err()
+        );
+    }
+    let mut short = maps;
+    short[1].size -= 1;
+    assert!(partition(plan, rows, short, 0x809).is_err());
 }
 
 #[test]
@@ -341,5 +408,68 @@ void main() {
         );
         assert_eq!(fragment_cost(program), fragment_cost(&before));
         assert_eq!(check(program), check(&before));
+    }
+}
+
+#[test]
+fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
+    let p = gradient().unwrap();
+    let size = [640, 512];
+    let draws = [BatchDraw {
+        program: &p,
+        uniforms: &[1.; 6],
+        triangle: Triangle {
+            size,
+            stride: 2560,
+            ..INPUT
+        },
+    }; 2];
+    let rows = Rows::new(size, 1).unwrap();
+    assert_eq!(rows.jobs(), MAX_JOBS);
+    for zs in [false, true] {
+        let mut plan = Plan::new(&draws).unwrap();
+        if zs {
+            plan.depth = Some(DepthInfo {
+                mapping: mapping(6, 2560 * 512),
+                stride: 2560,
+                depth: 1.,
+                stencil: 9,
+            });
+        }
+        plan.link_blends().unwrap();
+        let stride = plan.fragment_bytes() as u64;
+        let bytes = stride * u64::from(rows.jobs());
+        let mut maps = [
+            mapping(1, 8192),
+            mapping(2, bytes),
+            mapping(3, 65536),
+            mapping(4, 2 << 20),
+            mapping(5, 2560 * 512),
+        ];
+        // Exact logical lengths, even if a real allocation rounds up a page.
+        maps[1].gpu_va = (1u64 << 32) - bytes;
+        let jobs = partition(&plan, rows, maps, 0x809).unwrap();
+        assert_eq!(jobs.jobs.len(), MAX_JOBS as usize);
+        assert_eq!(jobs.fragments.len() as u64, bytes);
+        for (i, job) in jobs.jobs.iter().enumerate() {
+            let gpu = maps[1].gpu_va + i as u64 * stride;
+            assert_eq!(job.jc(), gpu);
+            assert_eq!(job.sizes()[1], bytes);
+            let begin = i * stride as usize;
+            rows.validate(
+                i as u32,
+                gpu,
+                &jobs.fragments[begin..begin + stride as usize],
+            )
+            .unwrap();
+        }
+        assert_eq!(jobs.jobs.last().unwrap().jc() + stride, 1u64 << 32);
+        for size in [bytes - 1, bytes + 1] {
+            let mut bad = maps;
+            bad[1].size = size;
+            assert!(partition(&plan, rows, bad, 0x809).is_err());
+        }
+        maps[1].gpu_va += 64;
+        assert!(partition(&plan, rows, maps, 0x809).is_err());
     }
 }

@@ -130,7 +130,7 @@ fn checked(
     let (space, a, b) = batch_graph(
         maps,
         records,
-        fragment,
+        (0, fragment),
         0,
         N,
         None,

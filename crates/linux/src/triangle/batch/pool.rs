@@ -364,6 +364,25 @@ pub(super) fn acquire<'a>(
     checkout(device, sizes, &plan.code, eligible, allocate)
 }
 
+// Tile bands always have at least two private fragment records. Their
+// exact combined length distinguishes them from a single packed job.
+pub(super) fn acquire_tiled<'a>(
+    device: &'a Device,
+    plan: &Plan<'_>,
+    bands: u32,
+) -> io::Result<Scratch<'a>> {
+    let sizes = Lengths {
+        geometry: (plan.draws.len() * GEOMETRY_BYTES) as u32,
+        fragment: plan.fragment_bytes() as u32 * bands,
+        heap: plan.heap_bytes()?,
+        ordered: false,
+        separate_heap: false,
+    };
+    checkout(device, sizes, &plan.code, true, |n, kind| {
+        device.allocate(n, kind)
+    })
+}
+
 fn checkout<'a>(
     device: &'a Device,
     sizes: Lengths,

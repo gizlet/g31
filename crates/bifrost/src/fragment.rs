@@ -1,6 +1,6 @@
 //! Inclusive v7 fragment bounds in 16×16 units. A partition never
 //! changes the pixel-space framebuffer or the shared tiler context.
-use crate::{CLEAR_BYTES, Error, JobType, end, single, word};
+use crate::{CLEAR_BYTES, Error, JobType, double, end, single, word};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Rows {
@@ -35,14 +35,25 @@ impl Rows {
         let last = (first + self.rows).min(self.size[1].div_ceil(16)) - 1;
         Ok([first << 16, ((self.size[0] - 1) >> 4) | (last << 16)])
     }
-    /// The independent BO must already contain an ordinary, complete,
+    /// The independent record must already contain an ordinary, complete,
     /// freshly encoded single-target pass, optionally with packed Z/S.
     pub fn bind(self, i: u32, gpu: u64, job: &mut [u8]) -> Result<(), Error> {
+        self.bind_at(i, gpu, gpu, job)
+    }
+
+    /// Turn a copy of a full-frame job into one disjoint tile range.
+    /// Validate the source before relocating its two internal pointers.
+    /// The shared tiler context and external attachment addresses stay fixed.
+    pub fn bind_at(self, i: u32, source: u64, gpu: u64, job: &mut [u8]) -> Result<(), Error> {
         let full = Self::new(self.size, self.size[1].div_ceil(16))?;
-        full.validate(0, gpu, job)?;
+        full.validate(0, source, job)?;
         let [lo, hi] = self.bounds(i)?;
+        let limit = end(gpu, job.len() as u64, 64)?;
+        let tag = 1 | (u64::from(job.len() != CLEAR_BYTES) << 1);
         word(job, 32, lo);
         word(job, 36, hi);
+        double(job, 40, (gpu + 64) | tag);
+        double(job, 80, limit - 256);
         Ok(())
     }
     pub fn validate(self, i: u32, gpu: u64, job: &[u8]) -> Result<(), Error> {
@@ -124,6 +135,30 @@ mod tests {
                 assert_eq!(expected, ny);
             }
         }
+    }
+    #[test]
+    fn relocation_requires_a_fresh_record_and_preserves_all_external_addresses() {
+        let size = [641, 481];
+        let rows = Rows::new(size, 3).unwrap();
+        let input = job(size);
+        let dst = (1u64 << 32) - CLEAR_BYTES as u64;
+        let mut copy = input;
+        rows.bind_at(10, GPU, dst, &mut copy).unwrap();
+        rows.validate(10, dst, &copy).unwrap();
+        assert_eq!(copy[..32], input[..32]);
+        assert_eq!(copy[48..80], input[48..80]);
+        assert_eq!(copy[88..], input[88..]);
+        for address in [dst - 1, dst + 64, u64::MAX - 63] {
+            let mut rejected = input;
+            assert!(rows.bind_at(10, GPU, address, &mut rejected).is_err());
+            assert_eq!(input, rejected);
+        }
+        for word in [40, 80] {
+            let mut bad = input;
+            bad[word] ^= 64;
+            assert!(rows.bind_at(10, GPU, dst, &mut bad).is_err());
+        }
+        assert!(rows.bind_at(0, dst, GPU, &mut copy).is_err());
     }
     #[test]
     fn reject_partial_replay_out_of_frame_bounds_and_enable_maps() {

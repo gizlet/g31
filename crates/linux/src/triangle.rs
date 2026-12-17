@@ -77,7 +77,7 @@ fn graph(
     batch_graph(
         mappings,
         &[data],
-        &image.fragment,
+        (0, &image.fragment),
         0,
         output_bytes,
         None,
@@ -163,7 +163,7 @@ fn vertex_layout(
 fn batch_graph(
     [geom, frag, code, heap, dst]: [Mapping; 5],
     records: &[Record<'_>],
-    f: &[u8],
+    (fragment_offset, f): (u32, &[u8]),
     output_offset: u32,
     output_bytes: u64,
     depth: Option<raster::DepthInfo>,
@@ -195,7 +195,13 @@ fn batch_graph(
     if f.len() != CLEAR_BYTES + extra {
         return Err(invalid("unexpected attachment image length"));
     }
-    let pixel = |at, len| Address::new(b, at, len);
+    // Every job keeps the real mapping identity and allocation size.
+    // Only the descriptor offsets are relative to the private record.
+    let base = u64::from(fragment_offset);
+    if !base.is_multiple_of(f.len() as u64) || base + f.len() as u64 > frag.size {
+        return Err(invalid("invalid fragment record offset or size"));
+    }
+    let pixel = |at, len| Address::new(b, base + at, len);
     let heap_bytes = batch::packed::heap_bytes(records.iter().map(|r| {
         r.packed.map_or((false, 1), |block| {
             block.heap_load(r.program.is_some_and(|p| p.four_attributes().is_some()))

@@ -599,6 +599,16 @@ impl<'a> Plan<'a> {
         image: &Packet,
         mappings: [Mapping; 5],
     ) -> io::Result<(AddressSpace, Chain, Chain)> {
+        self.graph_at(image, mappings, 0, &image.fragment[..self.fragment_bytes()])
+    }
+
+    fn graph_at(
+        &self,
+        image: &Packet,
+        mappings: [Mapping; 5],
+        offset: u32,
+        fragment: &[u8],
+    ) -> io::Result<(AddressSpace, Chain, Chain)> {
         if let Some(lists) = self.packed {
             lists.validate(self.draws.len())?;
         }
@@ -738,7 +748,7 @@ impl<'a> Plan<'a> {
         batch_graph(
             mappings,
             &records,
-            &image.fragment[..self.fragment_bytes()],
+            (offset, fragment),
             self.output_offset,
             self.output_bytes,
             self.depth,

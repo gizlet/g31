@@ -247,10 +247,69 @@ fn divide(size: [u32; 2], weight: u64) -> io::Result<Option<Rows>> {
     Ok(Some(bands))
 }
 
-struct Band {
-    bo: Buffer,
-    proof: CheckedChain<'static>,
-    ticket: crate::submit::Reservation,
+struct Partition {
+    draws: Vec<[u8; GEOMETRY_BYTES]>,
+    fragments: Vec<u8>,
+    vertex: CheckedChain<'static>,
+    jobs: Vec<CheckedChain<'static>>,
+}
+
+// Keep the descriptor image and all of its checked roots together. A
+// fragment record owns its header, framebuffer and sample table, so GPU
+// completion writes for one job cannot overwrite another job's header.
+fn partition(
+    plan: &Plan<'_>,
+    bands: Rows,
+    mappings: [Mapping; 5],
+    features: u64,
+) -> io::Result<Partition> {
+    let [geometry, fragment, code, heap, dst] = mappings;
+    let packet = plan.encode(
+        Addresses {
+            geometry: geometry.gpu_va,
+            fragment: fragment.gpu_va,
+            code: code.gpu_va,
+            heap: heap.gpu_va,
+            target: dst.gpu_va,
+        },
+        features,
+    )?;
+    let stride = plan.fragment_bytes();
+    let len = stride * bands.jobs() as usize;
+    if len as u64 > fragment.size {
+        return Err(invalid("short partition storage"));
+    }
+    let mut fragments = Vec::new();
+    fragments.try_reserve_exact(len).map_err(io::Error::other)?;
+    let mut jobs = Vec::new();
+    jobs.try_reserve_exact(bands.jobs() as usize)
+        .map_err(io::Error::other)?;
+    let mut vertex = None;
+    for i in 0..bands.jobs() {
+        let offset = fragments.len();
+        let gpu = fragment
+            .gpu_va
+            .checked_add(offset as u64)
+            .ok_or(invalid("partition address overflow"))?;
+        fragments.extend_from_slice(&packet.fragment[..stride]);
+        let f = &mut fragments[offset..];
+        bands
+            .bind_at(i, fragment.gpu_va, gpu, f)
+            .map_err(io::Error::other)?;
+        bands.validate(i, gpu, f).map_err(io::Error::other)?;
+        let (space, first, second) = plan.graph_at(&packet, mappings, offset as u32, f)?;
+        let space = Arc::new(space);
+        if i == 0 {
+            vertex = Some(space.check_shared(&first).map_err(io::Error::other)?);
+        }
+        jobs.push(space.check_shared(&second).map_err(io::Error::other)?);
+    }
+    Ok(Partition {
+        draws: packet.draws,
+        fragments,
+        vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
+        jobs,
+    })
 }
 
 impl Device {
@@ -261,73 +320,57 @@ impl Device {
         dst: &Buffer,
         depth: Option<&Buffer>,
     ) -> io::Result<Fence> {
-        let geometry =
-            self.allocate((plan.draws.len() * GEOMETRY_BYTES) as u32, MemoryKind::Data)?;
-        let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
-        let code = self.allocate(plan.code.len() as u32, MemoryKind::Code)?;
-        let mut work = Vec::new();
-        work.try_reserve_exact(bands.jobs() as usize)
-            .map_err(io::Error::other)?;
-        let vt_ticket = self.reserve_job()?;
-        let mut common: Option<(Vec<[u8; GEOMETRY_BYTES]>, CheckedChain<'static>)> = None;
-        // Freeze every job, VA proof and admission before the first ioctl
-        // that may execute work. No BO can be patched during execution.
-        for i in 0..bands.jobs() {
-            let bo = self.allocate(plan.fragment_bytes() as u32, MemoryKind::Data)?;
-            let mut packet = plan.encode(
-                Addresses {
-                    geometry: geometry.gpu_va(),
-                    fragment: bo.gpu_va(),
-                    code: code.gpu_va(),
-                    heap: heap.gpu_va(),
-                    target: dst.gpu_va(),
-                },
-                self.info().tiler_features,
-            )?;
-            let f = &mut packet.fragment[..plan.fragment_bytes()];
-            bands.bind(i, bo.gpu_va(), f).map_err(io::Error::other)?;
-            bands
-                .validate(i, bo.gpu_va(), f)
-                .map_err(io::Error::other)?;
-            let (space, first, second) = plan.graph(
-                &packet,
-                [&geometry, &bo, &code, &heap, dst].map(Buffer::mapping),
-            )?;
-            let space = Arc::new(space);
-            let proof = space.check_shared(&second).map_err(io::Error::other)?;
-            if let Some((base, _)) = &common {
-                if base != &packet.draws {
-                    return Err(invalid("fragment split changed shared geometry"));
-                }
-            } else {
-                common = Some((
-                    packet.draws,
-                    space.check_shared(&first).map_err(io::Error::other)?,
-                ));
-            }
-            bo.write(0, &packet.fragment[..plan.fragment_bytes()])?;
-            work.push(Band {
-                bo,
-                proof,
-                ticket: self.reserve_job()?,
-            });
+        if !(2..=MAX_JOBS).contains(&bands.jobs()) {
+            return Err(invalid("invalid partition count"));
         }
-        let (draws, vt) = common.ok_or(invalid("empty fragment schedule"))?;
-        geometry.write(0, draws.as_flattened())?;
-        code.write(0, &plan.code)?;
+        let pool::Scratch {
+            geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+        } = pool::acquire_tiled(self, plan, bands.jobs())?;
+        let sealed = partition(
+            plan,
+            bands,
+            [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping),
+            self.info().tiler_features,
+        )?;
+        // Reserve the full chain before its first ioctl. Any failure,
+        // including a partially accepted prefix, drops the checkout.
+        let vt_ticket = self.reserve_job()?;
+        let mut tickets = Vec::new();
+        tickets
+            .try_reserve_exact(sealed.jobs.len())
+            .map_err(io::Error::other)?;
+        for _ in &sealed.jobs {
+            tickets.push(self.reserve_job()?);
+        }
+        geometry.write(0, sealed.draws.as_flattened())?;
+        fragment.write(0, &sealed.fragments)?;
+        if !cache.hit() {
+            code.write(0, &plan.code)?;
+        }
         let mut ready = self.submit_reserved(
-            &vt,
+            &sealed.vertex,
             &[&geometry, &code, &heap],
             &[],
             Stage::VertexTiler,
             ImageUse::None,
             Some(vt_ticket),
         )?;
-        for band in work {
-            let buffers = [&geometry, &code, &heap, &band.bo, dst, depth.unwrap_or(dst)];
-            let pins = &buffers[..5 + usize::from(depth.is_some())];
+        let buffers = [
+            &geometry,
+            &code,
+            &heap,
+            &fragment,
+            dst,
+            depth.unwrap_or(dst),
+        ];
+        let pins = &buffers[..5 + usize::from(depth.is_some())];
+        for (proof, ticket) in sealed.jobs.iter().zip(tickets) {
             ready = self.submit_reserved(
-                &band.proof,
+                proof,
                 pins,
                 &[&ready],
                 Stage::Fragment,
@@ -335,9 +378,10 @@ impl Device {
                     samples: SampleReads::default(),
                     writer: None,
                 },
-                Some(band.ticket),
+                Some(ticket),
             )?;
         }
+        cache.publish(&geometry, &fragment, code, heap, &ready);
         Ok(ready)
     }
 }

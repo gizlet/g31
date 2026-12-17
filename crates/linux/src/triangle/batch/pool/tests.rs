@@ -118,6 +118,50 @@ fn older_ready_frame_survives_newer_in_flight_and_the_reverse() {
 }
 
 #[test]
+fn partition_storage_waits_for_the_last_job_and_every_predecessor() {
+    // The program, geometry and heap stay pinned across all 15 JS0 jobs.
+    let bands = Lengths {
+        fragment: 15 * (CLEAR_BYTES as u32 + 64),
+        ..NORMAL
+    };
+    for failed in [None, Some(0), Some(7), Some(14)] {
+        let pool = BatchPool::default();
+        let d = fixture().with_batch_pool(&pool);
+        let batch = reserve(&d, 8, bands, PROGRAM);
+        let expected = ids(&batch);
+        let mut tail = test_fence(&d, Status::Success);
+        let mut completions = Vec::new();
+        for _ in 0..15 {
+            let (next, complete) = batch_retirement(&d, &pins(&batch), vec![tail]);
+            completions.push(complete);
+            tail = next;
+        }
+        store(batch, &tail);
+        for (i, complete) in completions.into_iter().enumerate() {
+            assert!(pool.take(&d, bands, PROGRAM).is_none());
+            complete(if failed == Some(i) && i == 7 {
+                Status::Failed(libc::EIO)
+            } else if failed == Some(i) {
+                Status::Failed(libc::ENOMEM)
+            } else {
+                Status::Success
+            });
+        }
+        assert!(pool.take(&d, NORMAL, PROGRAM).is_none());
+        assert_eq!(tail.status() == Status::Success, failed.is_none());
+        assert_eq!(d.is_lost(), failed == Some(7));
+        if d.is_lost() {
+            assert!(pool.take(&d, bands, PROGRAM).is_none());
+            assert!(d.0.buffers.lock().unwrap().is_empty());
+        } else {
+            let next = reserve(&d, 16, bands, PROGRAM);
+            assert_eq!(next.cache.hit(), failed.is_none());
+            assert_eq!(ids(&next) == expected, failed.is_none());
+        }
+    }
+}
+
+#[test]
 fn failed_dependency_ambiguous_completion_and_lost_files_never_recycle() {
     for (parent, status) in [
         (Status::Success, Status::Failed(libc::EINVAL)),

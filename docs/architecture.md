@@ -316,6 +316,15 @@ the target's 16 × 16 tiles. A qualifying clear pass shares a single
 polygon list across up to 32 serialized fragment jobs. Each job owns a
 disjoint range of whole tile rows. The last row can be partial. The
 final fence covers geometry and every row, including earlier errors.
+The geometry is encoded once. Each band has a distinct 64-byte-aligned
+job header, framebuffer descriptor and sample table in one private
+allocation. The encoder validates the initial full-frame record before
+relocating its internal pointers. Each job's address graph checks its
+actual offset against the full allocation. Upload and reservation of
+the entire sequence precede the first submit. With the batch pool
+enabled, storage is reusable only after successful completion of the
+last fragment and its predecessors. A hit rewrites all geometry and
+all fragment records, including the job status words.
 Dimensions, shader instructions, depth and sample count stay unchanged.
 GL rejects an oversized direct pass if it requires unsupported state
 such as a depth restore, texture sampling or a query. A failed submit
