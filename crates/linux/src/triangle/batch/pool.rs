@@ -16,6 +16,7 @@ pub struct BatchPool {
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
+    mixed: bool,
 }
 mod ordered;
 
@@ -30,6 +31,13 @@ impl BatchPool {
         self.sparse_upload = true;
         self
     }
+    /// Allow one slot to survive a short burst of the other layout.
+    /// Only useful for contexts that pool both packed and ordered work.
+    pub fn with_mixed_retention(mut self) -> Self {
+        self.mixed = true;
+        self
+    }
+
     /// Keep the same two-slot limit and byte budget. Indexed passes with
     /// a heap too large to fit reserve a new full heap on every submission.
     pub fn with_transient_heaps() -> Self {
@@ -82,6 +90,10 @@ struct Lengths {
 }
 
 struct Entry {
+    // A deferred eviction belongs to the preserved entry. Reusing its
+    // competitor cannot renew this preference indefinitely.
+    spared: bool,
+    reused: bool,
     geometry: Buffer,
     fragment: Buffer,
     code: Buffer,
@@ -172,7 +184,7 @@ impl BatchPool {
         None
     }
 
-    fn insert(&self, entry: Entry) {
+    fn insert(&self, mut entry: Entry) {
         let bytes = entry.bytes();
         let extra = entry.heap_charge();
         if bytes > LIMIT || extra > PER_HEAP || (extra != 0 && self.mesh != MeshMode::Retain) {
@@ -183,12 +195,37 @@ impl BatchPool {
                 return;
             };
             let mut retired = std::mem::take(&mut *slots);
+            let fits =
+                |e: &Entry| e.bytes() <= LIMIT - bytes && e.heap_charge() <= LARGE_LIMIT - extra;
+            // When two matching submissions overlap, prefer the previous
+            // other layout once. The next same-layout conflict returns to
+            // ordinary MRU so long runs can reuse both slots. This choice
+            // examines metadata only; take() still proves retirement.
+            if self.mixed
+                && let [Some(recent), Some(other)] = &mut retired
+                && other.geometry.file_id() == entry.geometry.file_id()
+                && recent.geometry.file_id() == entry.geometry.file_id()
+            {
+                if !other.spared
+                    && recent.sizes.ordered == entry.sizes.ordered
+                    && other.sizes.ordered != entry.sizes.ordered
+                    && fits(other)
+                {
+                    other.spared = true;
+                    retired.swap(0, 1);
+                } else if !entry.reused
+                    && recent.reused
+                    && other.reused
+                    && recent.sizes.ordered == other.sizes.ordered
+                    && recent.sizes.ordered != entry.sizes.ordered
+                {
+                    // Don't let a single new layout displace both members
+                    // of a hot pair when that pair resumes immediately.
+                    entry.spared = true;
+                }
+            }
             slots[0] = Some(entry);
-            if let Some(other) = retired.iter_mut().find(|e| {
-                e.as_ref().is_some_and(|e| {
-                    e.bytes() <= LIMIT - bytes && e.heap_charge() <= LARGE_LIMIT - extra
-                })
-            }) {
+            if let Some(other) = retired.iter_mut().find(|e| e.as_ref().is_some_and(fits)) {
                 slots[1] = other.take();
             }
             retired
@@ -261,6 +298,8 @@ impl Cache<'_> {
             && matches!(finish.status(), Status::Active | Status::Success)
         {
             pool.insert(Entry {
+                spared: false,
+                reused: self.hit,
                 geometry: geometry.clone(),
                 fragment: fragment.clone(),
                 code,

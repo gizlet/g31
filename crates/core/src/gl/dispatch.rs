@@ -163,15 +163,19 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         } else {
             g31_linux::BatchPool::new()
         };
-        binding.batch_pool = Some(if enabled("G31_GL_SPARSE_UPLOAD") {
+        let pool = if enabled("G31_GL_SPARSE_UPLOAD") {
             pool.with_sparse_upload()
+        } else {
+            pool
+        };
+        binding.clear_pool = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
+            && enabled("G31_GL_CLEAR_POOL");
+        binding.batch_pool = Some(if binding.clear_pool {
+            pool.with_mixed_retention()
         } else {
             pool
         });
     }
-    binding.clear_pool = binding.batch_pool.is_some()
-        && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-        && enabled("G31_GL_CLEAR_POOL");
     binding.mesh_lists = binding.indexed_lists
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
     binding.trace_lists = binding.mesh_lists

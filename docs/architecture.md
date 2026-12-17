@@ -387,6 +387,13 @@ The pass must start and end with a draw. Intervening full clears keep
 their position in the command stream. Masked or scissored clears, query
 reports and unsupported state take the ordinary allocation path.
 
+The two slots can hold different layouts. When a second submission of
+one kind would evict the only slot of the other kind, the pool can
+defer that eviction once. An isolated cold allocation following two
+reused slots does not get this preference. Only the eviction order
+changes. Checkout still checks the exact program, allocation sizes,
+render file, exclusive ownership and successful retirement.
+
 With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
 large indexed pass to retain only the private geometry, fragment and
 executable buffers. A heap of 8 MiB or more is allocated at its full size
