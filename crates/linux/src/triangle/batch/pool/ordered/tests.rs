@@ -72,9 +72,9 @@ fn scoped_view_rejects_nonlocal_inputs_and_incomplete_clear_boundaries() {
     let c = clear(3);
     let normal = [RenderOp::Draw(r), RenderOp::Clear(c), RenderOp::Draw(r)];
     let selected =
-        |color, zs, ops: &[RenderOp<'_>]| base.for_clear_batch(color, ops, zs).2.unwrap().2;
+        |color, zs, ops: &[RenderOp<'_>]| base.for_clear_batch(color, ops, zs).2.unwrap().ordered;
     assert!(selected(dst, zs, &normal));
-    assert!(!base.2.as_ref().unwrap().2);
+    assert!(!base.2.as_ref().unwrap().ordered);
     assert!(!selected(dst, None, &normal));
     assert!(!selected(
         ColorAttachment { bgra: true, ..dst },
@@ -183,7 +183,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
         } else {
             d.clone()
         };
-        assert_eq!(once.2.as_ref().unwrap().2, enabled);
+        assert_eq!(once.2.as_ref().unwrap().ordered, enabled);
         let fill = |n: usize| {
             clear((phase + n * 7) as u8)
                 .color

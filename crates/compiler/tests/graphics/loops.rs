@@ -107,13 +107,21 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         });
         fs.set_trig_table(Some(std::sync::Arc::new(table)));
         let measured = link(&vs, &fs).unwrap();
-        fs.set_fragment_alu(g31_compiler::graphics::FragmentAlu {
+        let mut options = g31_compiler::graphics::FragmentAlu {
             dual_alu: true,
             const_fold: true,
             fau_pairs: true,
             uniform_alu: true,
-        });
+            ..Default::default()
+        };
+        fs.set_fragment_alu(options);
         let forwarded = link(&vs, &fs).unwrap();
+        options.trig_share = true;
+        fs.set_fragment_alu(options);
+        let shared = link(&vs, &fs).unwrap();
+        assert!(shared.fragment_tuples() < forwarded.fragment_tuples());
+        assert_eq!(shared.fragment_entry(), forwarded.fragment_entry());
+        assert_eq!(shared.uniforms(), forwarded.uniforms());
         assert!(forwarded.fragment_tuples() < measured.fragment_tuples());
         assert!(forwarded.code().len() < measured.code().len());
         assert_eq!(forwarded.uniforms(), measured.uniforms());
@@ -124,6 +132,10 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         assert_eq!(measured.uniforms(), baseline.uniforms());
         assert_eq!(measured.fragment_entry(), baseline.fragment_entry());
         let params = [1.25, 0.875, 12., -0.];
+        assert_eq!(
+            shared.push(Stage::Fragment, [8, 8], &params).unwrap(),
+            forwarded.push(Stage::Fragment, [8, 8], &params).unwrap()
+        );
         assert_eq!(
             measured.push(Stage::Fragment, [8, 8], &params).unwrap(),
             baseline.push(Stage::Fragment, [8, 8], &params).unwrap()
@@ -219,7 +231,7 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            for variant in [&dual, &pairs, &both, &measured, &forwarded]
+            for variant in [&dual, &pairs, &both, &measured, &forwarded, &shared]
                 .into_iter()
                 .chain(&folded)
             {
@@ -327,6 +339,85 @@ fn malformed_or_unbounded_loops_and_unsupported_exponents_are_not_lowered() {
     let src = fragment(&format!("float f=0.0; {a}{a} result=vec4(f);"));
     let err = compile_shader(Stage::Fragment, &src).err().unwrap();
     assert_eq!(err.reason, "loop iteration limit");
+}
+
+#[test]
+fn flipped_product_keeps_the_addend_and_the_sign_of_a_zero_result() {
+    use g31_bifrost::isa::{GraphicsOp::*, PREFETCH_PADDING};
+    let ops = [
+        Interpolate,
+        NegativeProduct {
+            dst: 0,
+            inputs: [8, 9, 10],
+        },
+        Move { dst: 1, src: 8 },
+        Move { dst: 2, src: 9 },
+        Move { dst: 3, src: 11 },
+        AlphaTest,
+        Blend,
+    ];
+    let mut code = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        code.extend(op.encode(ops.get(i + 1).copied()).unwrap());
+    }
+    code.resize(code.len() + PREFETCH_PADDING, 0);
+    for x in [0f32, -0., 1., -1., 1. + f32::EPSILON] {
+        for y in [0f32, -0., 1., -1., 1. - f32::EPSILON] {
+            for z in [0f32, -0., 1., -1.] {
+                let out = model(&code, &[], [x, y, z, 1.])[0].unwrap();
+                assert_eq!(out[0].to_bits(), (-x).mul_add(y, z).to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn correction_sharing_preserves_signed_zero_boundaries_both_orders_and_push_updates() {
+    let vs = compile_shader(Stage::Vertex, VS).unwrap();
+    let table = std::sync::Arc::new(std::array::from_fn(|i| {
+        let x = (i as f64) * std::f64::consts::PI / 32.;
+        [x.sin() as f32, x.cos() as f32].map(f32::to_bits)
+    }));
+    for (a, b) in [("sin", "cos"), ("cos", "sin"), ("sin", "sin")] {
+        let body = format!(
+            "float total=0.0;
+            for(int i=1;i<15;i++){{
+                float x=field.x*cos(float(i))+params.x;
+                total+={a}(x)*params.y+{b}(x);
+            }}
+            result=vec4(total,{a}(field.y),{b}(field.y),1.0);"
+        );
+        let source = fragment(&body);
+        let mut fs = compile_shader(Stage::Fragment, &source).unwrap();
+        let mut opt = g31_compiler::graphics::FragmentAlu {
+            const_fold: true,
+            dual_alu: true,
+            fau_pairs: true,
+            ..Default::default()
+        };
+        fs.set_trig_table(Some(table.clone()));
+        fs.set_fragment_alu(opt);
+        let old = link(&vs, &fs).unwrap();
+        opt.trig_share = true;
+        fs.set_fragment_alu(opt);
+        let new = link(&vs, &fs).unwrap();
+        if a == b {
+            assert_eq!(new.code(), old.code());
+        } else {
+            assert!(new.fragment_tuples() < old.fragment_tuples());
+        }
+        for phase in [-65536., -1., -0., 0., 1., 65536.] {
+            for k in -64..=64 {
+                let x = (k as f32 + 0.5) * std::f32::consts::PI / 32.;
+                let y = if k == 0 { phase } else { -x };
+                let params = [phase, x, 1., 1.];
+                assert_eq!(
+                    run(&new, [x, y], params).map(f32::to_bits),
+                    run(&old, [x, y], params).map(f32::to_bits)
+                );
+            }
+        }
+    }
 }
 
 #[test]

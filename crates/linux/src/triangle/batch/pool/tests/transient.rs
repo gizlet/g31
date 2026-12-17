@@ -148,7 +148,7 @@ fn transient_heap_selection_does_not_extend_the_pool_budget_or_change_small_hits
     retired(&d, reserve(&d, 24, big, b"one"));
     retired(&d, reserve(&d, 32, big, b"two"));
     let bytes = || {
-        pool.0
+        pool.slots
             .lock()
             .unwrap()
             .iter()
@@ -237,7 +237,7 @@ fn retained_heaps_are_fully_charged_and_pressure_evicts_only_cache_refs() {
     store(a, &f);
     retired(&d, reserve(&d, 16, LARGE, b"frame-B"));
     {
-        let slots = p.0.lock().unwrap();
+        let slots = p.slots.lock().unwrap();
         assert_eq!(
             slots.iter().flatten().map(Entry::heap_charge).sum::<u64>(),
             96 << 20

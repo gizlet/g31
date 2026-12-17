@@ -19,6 +19,30 @@ fn wd(b: &[u8], at: usize) -> u32 {
 }
 
 #[test]
+fn product_sign_modifies_only_the_fma_sign_bit_even_when_sources_alias() {
+    use g31_bifrost::isa::{Alu, GraphicsOp::*};
+    for n in 0u16..=u16::MAX {
+        let [x, y, z, dst] = [0, 4, 8, 12].map(|i| ((n >> i) & 15) as u8);
+        let plain = Arithmetic {
+            dst,
+            op: Alu::Fma(x, y, z),
+        };
+        let flipped = NegativeProduct {
+            dst,
+            inputs: [x, y, z],
+        };
+        let encode = |op: GraphicsOp| u128::from_le_bytes(op.encode(Some(AlphaTest)).unwrap());
+        assert_eq!(encode(plain) ^ encode(flipped), 1u128 << (43 + 17));
+    }
+    for inputs in [[16, 0, 0], [0, 16, 0], [0, 0, 16]] {
+        assert_eq!(
+            NegativeProduct { dst: 0, inputs }.encode(Some(AlphaTest)),
+            Err(Error::InvalidRegister)
+        );
+    }
+}
+
+#[test]
 fn fp32_fma_reads_a_register_and_both_halves_of_one_fau_pair() {
     use GraphicsOp::*;
     let encode = |dst, src, pair| FmaPair { dst, src, pair }.encode(Some(AlphaTest));

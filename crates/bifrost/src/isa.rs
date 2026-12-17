@@ -567,6 +567,11 @@ pub enum GraphicsOp {
     },
     /// FP32 FMA-to-ADD passthrough with one ADD write.
     Forward(Forward),
+    /// FMA.f32 with the product sign flipped before the fused addition.
+    NegativeProduct {
+        dst: u8,
+        inputs: [u8; 3],
+    },
     /// One rounded register × EC0.lo product, forwarded to a register ADD.
     ForwardLiteral {
         pair: Forward,
@@ -636,6 +641,7 @@ impl GraphicsOp {
                     | Move { .. }
                     | Arithmetic { .. }
                     | Forward(_)
+                    | NegativeProduct { .. }
                     | ForwardLiteral { .. }
                     | ArithmeticPush { .. }
                     | FmaPair { .. }
@@ -891,6 +897,11 @@ impl GraphicsOp {
                 ((bits & ((1 << 83) - 1)) | (header << 83)).to_le_bytes()
             }
             Forward(pair) => pair.encode(header)?,
+            NegativeProduct { dst, inputs } => {
+                let (regs, selectors) = ports(dst, &inputs, false)?;
+                // v7 FMA.f32 derived neg0 XOR neg1, no widening or clamp.
+                clause(regs, selectors | (1 << 17), ADD_NOP, header)
+            }
             Viewport(axis) => {
                 if axis >= 3 {
                     return Err(Error::InvalidRegister);

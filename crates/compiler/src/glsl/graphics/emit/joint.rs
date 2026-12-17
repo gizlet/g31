@@ -3,6 +3,7 @@
 //! keep every iteration of one accumulator until another starts.
 use super::*;
 mod fold;
+mod trig;
 
 pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Result<Alu> {
     Ok(match e {
@@ -247,7 +248,7 @@ impl Emitter<'_> {
             return Ok(());
         };
         candidate.extend_from_slice(&self.instructions[..start]);
-        let old = std::mem::replace(&mut self.instructions, candidate);
+        let mut old = std::mem::replace(&mut self.instructions, candidate);
         let words = self.slots.len();
         if self
             .schedule(value, map.as_deref(), Some(&cuts), true)
@@ -259,6 +260,25 @@ impl Emitter<'_> {
         {
             self.instructions = old;
             self.slots.truncate(words);
+        } else if s.fragment_alu.trig_share
+            && let Some(aliases) = map
+                .as_deref()
+                .and_then(|m| trig::aliases(&s.nodes, m, &cuts))
+        {
+            // Reuse the discarded buffer. Keep the measured program if
+            // a longer live range would spill or change its push image.
+            old.truncate(start);
+            std::mem::swap(&mut self.instructions, &mut old);
+            let scheduled =
+                self.schedule_with_aliases(value, map.as_deref(), Some(&cuts), true, &aliases);
+            let size = |ops: &[Op]| ops.len() + ops.iter().filter(|op| op.is_extended()).count();
+            if scheduled.is_err()
+                || self.slots.len() != words
+                || size(&self.instructions) >= size(&old)
+            {
+                self.instructions = old;
+                self.slots.truncate(words);
+            }
         }
         Ok(())
     }
@@ -310,10 +330,21 @@ impl Emitter<'_> {
 
     fn schedule(
         &mut self,
+        value: Value,
+        map: Option<&[usize]>,
+        cuts: Option<&[Option<u32>]>,
+        embedded: bool,
+    ) -> Result<()> {
+        self.schedule_with_aliases(value, map, cuts, embedded, &[])
+    }
+
+    fn schedule_with_aliases(
+        &mut self,
         mut value: Value,
         map: Option<&[usize]>,
         cuts: Option<&[Option<u32>]>,
         embedded: bool,
+        aliases: &[Option<usize>],
     ) -> Result<()> {
         let constants = if embedded { cuts } else { None };
         let source = self.shader;
@@ -323,10 +354,15 @@ impl Emitter<'_> {
             }
         }
         let roots = &value.idx[..value.len];
-        let ordered = source
-            .nodes
-            .iter()
-            .map(|&node| map.map_or(node, |m| node.remap(m)));
+        let ordered = source.nodes.iter().enumerate().map(|(i, &node)| {
+            let op = map.map_or(node, |m| node.remap(m));
+            match (aliases.get(i), op) {
+                (Some(Some(previous)), Expr::Fma(_, slope, base)) => {
+                    Expr::Fma(*previous, slope, base)
+                }
+                _ => op,
+            }
+        });
         let vertex = source.stage == Stage::Vertex;
         let mesh = source.mesh_alu && roots.len() == 8;
         let mut resident = mesh.then_some(u8::MAX);
@@ -377,6 +413,23 @@ impl Emitter<'_> {
                 uses[s] += 1;
             }
         }
+        // EC0 competes with the one FAU pair per tuple. Reuse at most
+        // one uniform across the repeated expressions, without moving
+        // work to the CPU or extending the uniform bank.
+        let saved = if aliases.is_empty() {
+            None
+        } else {
+            source
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| uses[*i] >= 3 && matches!(n, Expr::Input(_, 4..=59)))
+                .max_by_key(|(i, _)| uses[*i])
+                .map(|(i, _)| i)
+        };
+        if let Some(id) = saved {
+            self.ensure(id, &mut regs, &mut free, &mut resident, constants)?;
+        }
         let mut previous = None;
         for (i, node) in ordered.enumerate() {
             if uses[i] == 0 || matches!(node, Expr::Input(..) | Expr::Literal(..)) {
@@ -406,7 +459,8 @@ impl Emitter<'_> {
             for s in node.sources() {
                 uses[s] -= 1;
                 let r = regs[s];
-                let keep = mesh && matches!(source.nodes[s], Expr::Input(_, 80..=95));
+                let keep =
+                    saved == Some(s) || mesh && matches!(source.nodes[s], Expr::Input(_, 80..=95));
                 if r != u8::MAX
                     && (uses[s] == 0
                         || !keep && reload(source.nodes[s])
@@ -421,7 +475,15 @@ impl Emitter<'_> {
             let dst = allocate(&mut free, line)?;
             // A rematerialized scalar never survives this node. Read a
             // matching FAU pair or fold just the last push as before.
-            if embedded
+            if matches!(aliases.get(i), Some(Some(_))) {
+                let Alu::Fma(a, b, c) = op else {
+                    return Err(error(line, "unexpected correction"));
+                };
+                self.emit(Op::NegativeProduct {
+                    dst,
+                    inputs: [a, b, c],
+                })?;
+            } else if embedded
                 && let Some(pair) = literal_pair(dst, op, &self.instructions[start..], &self.slots)
             {
                 self.instructions.truncate(start);

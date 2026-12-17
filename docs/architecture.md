@@ -254,6 +254,14 @@ the physical register ports. Each operation keeps its own FP32 rounding
 point. The immutable push layout and both constant quadwords are checked
 when validating the executable.
 
+The independent diagnostic `G31_GL_TRIG_SHARE=1` tries a second schedule
+for paired sine and cosine evaluations with the same reduced argument.
+The two odd polynomial terms have opposite signs. In the reduced interval
+the coefficient is nonzero, so reversing the product sign in the consuming
+FMA also preserves signed zero. The schedule keeps both dynamic table
+reads. It may retain a repeated uniform in a register and must reduce
+the complete instruction size without expanding the push table.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single
@@ -388,6 +396,13 @@ job chains continue to reference their own heap. A matching allocation
 must have no external owners or observers and its final fence must have
 succeeded. New work resets the allocation cursors. Heaps above the
 per-slot maximum remain transient.
+
+With the pool enabled, `G31_GL_SPARSE_UPLOAD=1` skips CPU zeroing only
+for private position and varying bytes completely written by the vertex
+shader before any read. Every input is copied. Padding between instances
+and at the ends of records is cleared using the current validated layout.
+Small and heavily padded batches retain the full clear, as do ordered
+clear passes. The same ownership and retirement checks apply.
 
 Reuse requires a successful terminal fence, the original render file,
 an exact size and code match and exclusive ownership of every buffer.

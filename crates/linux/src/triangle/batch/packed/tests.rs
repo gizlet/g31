@@ -1,10 +1,12 @@
 use super::*;
+mod outputs;
 use crate::{
     BlendMode, SampledImage,
     submit::faults,
     triangle::{INPUT, ptr},
 };
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex, link};
+use outputs::check_live_outputs;
 
 const VA: Addresses = Addresses {
     geometry: 0x02000000,
@@ -145,6 +147,16 @@ fn both_layouts_cover_exact_ranges_and_both_job_slots() {
         ptr(&packet.draws[1], 768),
         (VA.geometry + (heads + first_size) as u64) | 1
     );
+    let spans = lists.upload_ranges().unwrap();
+    let headers = packet.draws.as_flattened();
+    let mut clean = vec![0; total];
+    spans.copy(&mut clean, headers, &lists.data);
+    let mut reused = vec![0xad; total];
+    assert!(lists.prefer_sparse_upload(total - heads));
+    spans.reset_padding(&mut reused, &lists);
+    spans.copy(&mut reused, headers, &lists.data);
+    check_live_outputs(&mut reused, &packet, VA.geometry);
+    assert!(reused == clean, "a stale input or padding byte survived");
     let mut truncated = maps;
     truncated[0].size -= 1;
     assert!(check(&plan, &packet, truncated).is_err());

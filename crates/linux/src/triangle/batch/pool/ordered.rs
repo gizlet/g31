@@ -94,7 +94,7 @@ impl Device {
     ) -> Self {
         let mut once = self.clone();
         if let Some(pool) = once.2.as_mut() {
-            pool.2 = !dst.bgra
+            pool.ordered = !dst.bgra
                 && dst.buffer.file_id() == self.id()
                 && !dst.buffer.is_imported()
                 && depth.is_none_or(|z| {

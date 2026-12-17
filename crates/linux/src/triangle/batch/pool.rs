@@ -11,7 +11,12 @@ enum MeshMode {
     Retain,
 }
 #[derive(Clone, Default)]
-pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, MeshMode, bool);
+pub struct BatchPool {
+    slots: Arc<Mutex<[Option<Entry>; 2]>>,
+    mesh: MeshMode,
+    ordered: bool,
+    sparse_upload: bool,
+}
 mod ordered;
 
 impl BatchPool {
@@ -19,15 +24,27 @@ impl BatchPool {
         Self::default()
     }
 
+    /// On a retired private list, leave only the vertex shader's live
+    /// output rows for the GPU to initialize. Never skip an input or gap.
+    pub fn with_sparse_upload(mut self) -> Self {
+        self.sparse_upload = true;
+        self
+    }
     /// Keep the same two-slot limit and byte budget. Indexed passes with
     /// a heap too large to fit reserve a new full heap on every submission.
     pub fn with_transient_heaps() -> Self {
-        Self(Arc::default(), MeshMode::Transient, false)
+        Self {
+            mesh: MeshMode::Transient,
+            ..Self::default()
+        }
     }
     /// Opt in to two complete reservations of up to 48 MiB each,
     /// charged separately even when the kernel has not faulted all pages.
     pub fn with_retained_heaps() -> Self {
-        Self(Arc::default(), MeshMode::Retain, false)
+        Self {
+            mesh: MeshMode::Retain,
+            ..Self::default()
+        }
     }
 }
 
@@ -125,7 +142,7 @@ impl BatchPool {
         // cannot hide a ready older frame. Never hold this lock while
         // observing a fence, locking the GEM table or releasing a BO.
         let pending = {
-            let slots = self.0.try_lock().ok()?;
+            let slots = self.slots.try_lock().ok()?;
             slots.each_ref().map(|slot| {
                 let e = slot.as_ref()?;
                 (e.geometry.file_id() == d.id() && e.sizes == sizes && e.source == code)
@@ -139,7 +156,7 @@ impl BatchPool {
             // Publication or eviction can move entries. A recycled set
             // always has a new submission ID, even with identical code.
             let mut candidate = {
-                let mut slots = self.0.try_lock().ok()?;
+                let mut slots = self.slots.try_lock().ok()?;
                 let Some(slot) = slots
                     .iter_mut()
                     .find(|slot| slot.as_ref().is_some_and(|e| e.finish.id() == fence.id()))
@@ -158,11 +175,11 @@ impl BatchPool {
     fn insert(&self, entry: Entry) {
         let bytes = entry.bytes();
         let extra = entry.heap_charge();
-        if bytes > LIMIT || extra > PER_HEAP || (extra != 0 && self.1 != MeshMode::Retain) {
+        if bytes > LIMIT || extra > PER_HEAP || (extra != 0 && self.mesh != MeshMode::Retain) {
             return;
         }
         let displaced = {
-            let Ok(mut slots) = self.0.try_lock() else {
+            let Ok(mut slots) = self.slots.try_lock() else {
                 return;
             };
             let mut retired = std::mem::take(&mut *slots);
@@ -182,7 +199,7 @@ impl BatchPool {
 
     fn purge(&self) -> bool {
         let old = {
-            let Ok(mut slots) = self.0.try_lock() else {
+            let Ok(mut slots) = self.slots.try_lock() else {
                 return false;
             };
             std::mem::take(&mut *slots)
@@ -216,11 +233,17 @@ impl Cache<'_> {
         lists: &packed::Lists,
         ranges: &packed::UploadRanges,
     ) {
-        // A packed upload skips VS output and alignment gaps. Give a
-        // reused arena the same zeroed tail as a new GEM allocation,
-        // even when another layout happens to have the same total size.
+        // Every hit proved exclusive ownership after both GPU stages.
+        // Use only this pass's validated layout, even when a different
+        // previous layout happened to have the same total BO length.
         if self.hit {
-            dst[headers.len()..].fill(0);
+            if self.pool.is_some_and(|p| p.sparse_upload && !p.ordered)
+                && lists.prefer_sparse_upload(dst.len() - headers.len())
+            {
+                ranges.reset_padding(dst, lists);
+            } else {
+                dst[headers.len()..].fill(0);
+            }
         }
         ranges.copy(dst, headers, &lists.data);
     }
@@ -244,7 +267,7 @@ impl Cache<'_> {
                 // Never shorten or replace either physical job's pin.
                 // Over-limit heaps follow the original transient path.
                 heap: (!self.sizes.separate_heap
-                    || pool.1 == MeshMode::Retain && (LIMIT..=PER_HEAP).contains(&heap.size()))
+                    || pool.mesh == MeshMode::Retain && (LIMIT..=PER_HEAP).contains(&heap.size()))
                 .then_some(heap),
                 finish: finish.clone(),
                 sizes: self.sizes,
@@ -281,7 +304,7 @@ pub(super) fn acquire<'a>(
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
     let heap = plan.heap_bytes()?;
-    let ordered = device.2.as_ref().is_some_and(|pool| pool.2);
+    let ordered = device.2.as_ref().is_some_and(|pool| pool.ordered);
     let eligible = eligible(plan, external, inputs, ordered);
     let sizes = Lengths {
         geometry,
@@ -293,7 +316,7 @@ pub(super) fn acquire<'a>(
             && device
                 .2
                 .as_ref()
-                .is_some_and(|pool| pool.1 != MeshMode::Off)
+                .is_some_and(|pool| pool.mesh != MeshMode::Off)
             && plan.packed.is_some_and(packed::Lists::has_indexed),
     };
     checkout(device, sizes, &plan.code, eligible, allocate)

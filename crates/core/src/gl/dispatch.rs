@@ -154,7 +154,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.indexed_lists =
         diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
     if enabled("G31_GL_BATCH_POOL") {
-        binding.batch_pool = Some(if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
+        let pool = if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
             if enabled("G31_GL_MESH_HEAP_REUSE") {
                 g31_linux::BatchPool::with_retained_heaps()
             } else {
@@ -162,6 +162,11 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             }
         } else {
             g31_linux::BatchPool::new()
+        };
+        binding.batch_pool = Some(if enabled("G31_GL_SPARSE_UPLOAD") {
+            pool.with_sparse_upload()
+        } else {
+            pool
         });
     }
     binding.clear_pool = binding.batch_pool.is_some()
@@ -178,6 +183,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
         const_fold: enabled("G31_GL_CONST_FOLD"),
         uniform_alu: enabled("G31_GL_UNIFORM_ALU"),
+        trig_share: enabled("G31_GL_TRIG_SHARE"),
     };
     binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
     binding.staged_tint =
@@ -1167,6 +1173,10 @@ mod tests {
                 assert_eq!(
                     c.fragment_alu.uniform_alu,
                     diagnostic && enabled("G31_GL_UNIFORM_ALU")
+                );
+                assert_eq!(
+                    c.fragment_alu.trig_share,
+                    diagnostic && enabled("G31_GL_TRIG_SHARE")
                 );
                 Ok(true)
             }));

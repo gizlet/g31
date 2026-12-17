@@ -304,8 +304,9 @@ pub(super) fn model_samples<const N: usize>(
                         0x2c0000 => x + y,
                         0x2c0100 => x - y,
                         _ => {
-                            assert_eq!(fma & !0x401ff, 0);
+                            assert_eq!(fma & !0x601ff, 0);
                             let z = get(fma >> 6);
+                            let y = if fma & 0x20000 != 0 { -y } else { y };
                             x.mul_add(y, if fma & 0x40000 != 0 { -z } else { z })
                         }
                     }

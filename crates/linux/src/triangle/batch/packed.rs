@@ -283,6 +283,33 @@ pub(super) struct UploadRanges {
     spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
 }
 impl UploadRanges {
+    /// Reinitialize the gaps between complete VS outputs. The closed
+    /// packed pipeline writes a full 16-byte position and each 16-byte
+    /// varying before the dependent tiler reads them. An instanced list
+    /// strides over padded vertices which do not run the VS.
+    pub(super) fn reset_padding(&self, dst: &mut [u8], lists: &Lists) {
+        for (block, &(at, _, bytes)) in lists.blocks.iter().zip(&self.spans[..self.count]) {
+            let input_end = at + bytes;
+            let start = input_end.next_multiple_of(64);
+            dst[input_end..start].fill(0);
+            let (live, stride, rows) = match block.native {
+                Some(l) => (l.vertices() * 16, l.padded_vertices() * 16, l.instances()),
+                None => (block.vertices * 16, block.vertices * 16, 1),
+            };
+            let len = stride * rows;
+            let span = len.next_multiple_of(64);
+            for stream in 0..=block.inputs.streams() {
+                let off = start + stream * span;
+                if live != stride {
+                    for row in dst[off..off + len].chunks_exact_mut(stride) {
+                        row[live..].fill(0);
+                    }
+                }
+                dst[off + len..off + span].fill(0);
+            }
+        }
+    }
+
     pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
         dst[..headers.len()].copy_from_slice(headers);
         for &(at, from, length) in &self.spans[..self.count] {
@@ -292,6 +319,16 @@ impl UploadRanges {
 }
 
 impl Lists {
+    // Favor a contiguous clear for small records and for short padded
+    // rows which otherwise require a tiny memset for every instance.
+    pub(super) fn prefer_sparse_upload(&self, payload: usize) -> bool {
+        payload >= self.blocks.len() * 1024
+            && !self.blocks.iter().any(|b| {
+                b.native
+                    .is_some_and(|l| l.vertices() < 32 && l.vertices() != l.padded_vertices())
+            })
+    }
+
     /// Only the immutable prefixes are inputs. The vertex shader writes
     /// positions and varyings, including the per-instance separation in
     /// the private BO. No previous output data is uploaded.

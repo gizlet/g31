@@ -8,14 +8,16 @@ enum Mode {
     Cold,
     Transient,
     Retained,
+    Sparse,
 }
-fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
+fn run(mode: Mode, mixed: bool, fixed: bool, resize: bool) -> Vec<Vec<u8>> {
     let pool = match mode {
         Mode::Cold => BatchPool::new(),
         Mode::Transient => BatchPool::with_transient_heaps(),
         Mode::Retained => BatchPool::with_retained_heaps(),
+        Mode::Sparse => BatchPool::with_retained_heaps().with_sparse_upload(),
     };
-    let reuse = mode == Mode::Retained;
+    let reuse = matches!(mode, Mode::Retained | Mode::Sparse);
     let d = faults::fixture().with_batch_pool(&pool);
     let p = four();
     let ground = pair(
@@ -32,7 +34,12 @@ fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     let mut previous = None;
     for step in 0..4 {
-        let data = snapshot(rows, count, instances);
+        // Consecutive layouts can have equal lengths but different live rows.
+        let data = snapshot(
+            rows + usize::from(resize && step % 2 == 1),
+            count,
+            instances,
+        );
         let mut ids = data.indices().to_vec();
         ids.rotate_left(step);
         let mesh =
@@ -141,6 +148,9 @@ fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
         let mut encoded = vec![if hit { 0xad } else { 0 }; size as usize];
         let ranges = lists.upload_ranges().unwrap();
         job.cache.upload(&mut encoded, headers, lists, &ranges);
+        if hit && mode == Mode::Sparse {
+            check_live_outputs(&mut encoded, &packet, g.gpu_va);
+        }
         encoded.extend_from_slice(&packet.fragment[..plan.fragment_bytes()]);
         encoded.extend_from_slice(&plan.code);
         packets.push(encoded);
@@ -172,7 +182,7 @@ fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
         match mode {
             Mode::Cold => 16,
             Mode::Transient => 7,
-            Mode::Retained => 4,
+            Mode::Retained | Mode::Sparse => 4,
         }
     );
     assert!(packets.windows(2).all(|w| w[0] != w[1]));
@@ -182,8 +192,8 @@ fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
 #[test]
 fn reuse_changes_only_allocations_for_large_indexed_and_mixed_passes() {
     for mixed in [false, true] {
-        let cold = run(Mode::Cold, mixed, false);
-        let warm = run(Mode::Transient, mixed, false);
+        let cold = run(Mode::Cold, mixed, false, false);
+        let warm = run(Mode::Transient, mixed, false, false);
         for (a, b) in cold.iter().zip(&warm) {
             assert!(a == b, "submission bytes changed")
         }
@@ -193,8 +203,17 @@ fn reuse_changes_only_allocations_for_large_indexed_and_mixed_passes() {
 #[test]
 fn exact_retained_heap_rebinds_preserve_both_actual_command_chains() {
     for mixed in [false, true] {
-        let a = run(Mode::Transient, mixed, true);
-        let b = run(Mode::Retained, mixed, true);
+        let a = run(Mode::Transient, mixed, true, false);
+        let b = run(Mode::Retained, mixed, true, false);
         assert!(a == b);
+    }
+}
+
+#[test]
+fn retired_output_rows_may_change_width_at_fixed_allocation_size() {
+    for mixed in [false, true] {
+        let regular = run(Mode::Retained, mixed, true, true);
+        let sparse = run(Mode::Sparse, mixed, true, true);
+        assert!(regular == sparse);
     }
 }
