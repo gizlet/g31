@@ -77,7 +77,7 @@ impl<'a> Markers<'a> {
             std::io::stderr().lock(),
             "G31_LIST_TRACE draws={} indexed={indexed} triangles={triangles} vertex_invocations={vertices} headers={headers} payload={payload} geometry={} hz={} vt_ticks={vt} fs_ticks={fs} ticks={ticks:?} ids={ids:?}",
             self.lists.blocks.len(),
-            headers + self.lists.data.len(),
+            self.lists.validate(self.lists.blocks.len())?,
             self.frequency
         );
         Ok(())

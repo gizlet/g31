@@ -83,7 +83,7 @@ impl IndexedMesh {
     }
     pub(super) fn write(&self, dst: &mut [u8]) -> io::Result<()> {
         self.layout
-            .write(dst, &self.vertices, &self.instances, &self.indices)
+            .write_inputs(dst, &self.vertices, &self.instances, &self.indices)
             .map_err(io::Error::other)
     }
 }

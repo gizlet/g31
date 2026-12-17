@@ -179,7 +179,10 @@ impl Inputs {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::triangle) struct Block {
+    // GPU byte offset including the headers, and the independent offset
+    // in the CPU staging vector, which omits indexed output streams.
     start: usize,
+    source: usize,
     inputs: Inputs,
     // Always count the complete application work for tile and heap bounds.
     // For an indexed draw this is index_count * instance_count.
@@ -188,6 +191,13 @@ pub(in crate::triangle) struct Block {
 }
 
 impl Block {
+    fn staged_bytes(self) -> io::Result<usize> {
+        match self.native {
+            Some(layout) => Ok(layout.input_bytes()),
+            None => self.bytes(),
+        }
+    }
+
     fn bytes(self) -> io::Result<usize> {
         if let Some(layout) = self.native {
             if self.inputs != Inputs::Four
@@ -223,7 +233,7 @@ impl Block {
     ) -> io::Result<()> {
         if let Some(layout) = self.native {
             return layout
-                .bind(b, geometry, self.arena(base)?, lists.payload(self)?)
+                .bind_staged(b, geometry, self.arena(base)?, lists.staged(self)?)
                 .map_err(io::Error::other);
         }
         let layout = self.layout()?;
@@ -245,13 +255,13 @@ impl Block {
             .ok_or(invalid("packed job address overflow"))?;
         if let Some(layout) = self.native {
             return layout
-                .validate(
+                .validate_staged(
                     state,
                     b,
                     size,
                     geometry,
                     self.arena(base)?,
-                    lists.payload(self)?,
+                    lists.staged(self)?,
                 )
                 .map_err(io::Error::other);
         }
@@ -290,7 +300,6 @@ impl Lists {
             count: 0,
             spans: [(0, 0, 0); MAX_PACKED_DRAWS],
         };
-        let header = self.blocks.len() * GEOMETRY_BYTES;
         self.validate(self.blocks.len())?;
         for block in &self.blocks {
             let length = if let Some(layout) = block.native {
@@ -298,35 +307,41 @@ impl Lists {
             } else {
                 block.vertices * block.layout()?.stride()
             };
-            if length > block.bytes()? {
+            if length > block.bytes()? || length > block.staged_bytes()? {
                 return Err(invalid("vertex upload exceeds its arena"));
             }
-            ranges.spans[ranges.count] = (block.start, block.start - header, length);
+            ranges.spans[ranges.count] = (block.start, block.source, length);
             ranges.count += 1;
         }
         Ok(ranges)
     }
     fn payload(&self, block: Block) -> io::Result<&[u8]> {
-        let bytes = block.bytes()?;
-        block
-            .start
-            .checked_sub(self.blocks.len() * GEOMETRY_BYTES)
-            .and_then(|at| self.data.get(at..))
+        let bytes = block.staged_bytes()?;
+        self.data
+            .get(block.source..)
             .and_then(|tail| tail.get(..bytes))
             .ok_or_else(|| invalid("truncated private mesh"))
     }
-    pub(super) fn validate(&self, draws: usize) -> io::Result<()> {
+    fn staged(&self, block: Block) -> io::Result<triangle::native::Staged<'_>> {
+        Ok(triangle::native::Staged {
+            inputs: self.payload(block)?,
+            arena_bytes: block.bytes()?,
+        })
+    }
+    /// Verify both layouts and return the full geometry BO size with headers.
+    pub(super) fn validate(&self, draws: usize) -> io::Result<usize> {
         if draws == 0 || draws > MAX_PACKED_DRAWS || self.blocks.len() != draws {
             return Err(invalid("packed draw count mismatch"));
         }
-        let headers = draws * GEOMETRY_BYTES;
-        let mut next = headers;
+        let mut next = draws * GEOMETRY_BYTES;
+        let mut staged = 0;
         let mut total = 0;
         for &block in &self.blocks {
-            if next != block.start {
+            if next != block.start || staged != block.source {
                 return Err(invalid("overlapping or missing packed arrays"));
             }
             next += block.bytes()?;
+            staged += block.staged_bytes()?;
             total += block.vertices / 3;
         }
         let limit = if self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
@@ -334,10 +349,10 @@ impl Lists {
         } else {
             MAX_PACKED_PASS_TRIANGLES
         };
-        if total > limit || next > LIMIT || self.data.len() != next - headers {
+        if total > limit || next > LIMIT || self.data.len() != staged {
             return Err(invalid("truncated packed vertex data"));
         }
-        Ok(())
+        Ok(next)
     }
 
     pub(super) fn block(&self, i: usize) -> io::Result<Block> {
@@ -503,6 +518,7 @@ fn pack<'a>(
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
+    let mut staged = 0;
     for (&group, &n) in groups.iter().zip(sizes) {
         let Some(first) = group.head(0, size, stride) else {
             return Ok(None);
@@ -553,6 +569,7 @@ fn pack<'a>(
             };
             let block = Block {
                 start: end,
+                source: staged,
                 inputs,
                 vertices: count * 3,
                 native: group.indexed().map(IndexedMesh::layout),
@@ -563,6 +580,7 @@ fn pack<'a>(
             if end > LIMIT {
                 return Ok(None);
             }
+            staged += block.staged_bytes()?;
             blocks.push(block);
             // List headers start at offset zero. All source IDs were
             // checked above and cannot be observed by either shader.
@@ -574,16 +592,16 @@ fn pack<'a>(
         }
     }
     let mut data = Vec::new();
-    data.try_reserve_exact(end - job_bytes)
+    data.try_reserve_exact(staged)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    data.resize(end - job_bytes, 0);
+    data.resize(staged, 0);
     let mut remaining = blocks.iter();
     for (&group, &n) in groups.iter().zip(sizes) {
         let mut index = 0;
         while index < n {
             let block = remaining.next().ok_or(invalid("missing packed block"))?;
-            let start = block.start - job_bytes;
-            let dst = &mut data[start..start + block.bytes()?];
+            let start = block.source;
+            let dst = &mut data[start..start + block.staged_bytes()?];
             if let Some(mesh) = group.indexed() {
                 mesh.write(dst)?;
                 break;

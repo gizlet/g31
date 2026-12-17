@@ -51,7 +51,7 @@ fn exercise(input: &PreparedLists<'_>, native_at: usize, pages: u64, has_texture
         ..VA
     };
     let mut packet = plan.encode(va, 0x209).unwrap();
-    let bytes = commands.len() * GEOMETRY_BYTES + input.lists.data.len();
+    let bytes = input.lists.validate(commands.len()).unwrap();
     let header_bytes = commands.len() * GEOMETRY_BYTES;
     let mut region = vec![0xcd; bytes];
     let spans = input.lists.upload_ranges().unwrap();
@@ -66,13 +66,14 @@ fn exercise(input: &PreparedLists<'_>, native_at: usize, pages: u64, has_texture
         } else {
             block.vertices * block.layout().unwrap().stride()
         };
-        let uploaded = &region[block.start..block.start + data.len()];
+        let uploaded = &region[block.start..block.start + block.bytes().unwrap()];
         assert_eq!(&uploaded[..real_bytes], &data[..real_bytes]);
         assert!(uploaded[real_bytes..].iter().all(|x| *x == 0xcd));
         copied += real_bytes;
     }
     if records.len() == 1 && layout.vertices() == 219 && layout.instances() == 68 {
         assert_eq!(copied, 11_328);
+        assert_eq!(input.lists.data.len(), copied);
         assert_eq!(header_bytes, 2432);
         assert_eq!(bytes, 501_184);
     }
@@ -283,6 +284,47 @@ fn indexed_and_array_draws_share_one_checked_depth_pass() {
     assert_eq!(batch.lists.blocks[1].vertices, 48384);
     exercise(&batch, 1, 17, true);
 }
+
+#[test]
+fn staged_indexed_blocks_cannot_alias_or_shrink_the_geometry_bo() {
+    let p = four();
+    let args = vec![1.; p.uniform_words()];
+    let a = snapshot(5, 9, 3);
+    let b = snapshot(163, 756, 64);
+    let mut pass = PreparedLists::prepare_draws(
+        [640, 480],
+        2560,
+        [1, 2, 3, 4],
+        &[command(&a, &p, &args), command(&b, &p, &args)],
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let lists = &mut pass.lists;
+    let start = 2 * GEOMETRY_BYTES;
+    let prefix = a.layout().input_bytes();
+    assert_eq!(lists.data.len(), prefix + b.layout().input_bytes());
+    assert_eq!(lists.blocks[1].source, prefix);
+    assert_eq!(lists.blocks[1].start, start + a.layout().bytes());
+    assert_eq!(
+        lists.validate(2).unwrap(),
+        start + a.layout().bytes() + b.layout().bytes()
+    );
+    for at in [0, prefix - 1, prefix + 1, usize::MAX] {
+        lists.blocks[1].source = at;
+        assert!(lists.validate(2).is_err());
+        assert!(lists.upload_ranges().is_err());
+    }
+    lists.blocks[1].source = prefix;
+    lists.blocks[1].start = start + prefix;
+    assert!(lists.validate(2).is_err());
+    lists.blocks[1].start = start + a.layout().bytes();
+    let last = lists.data.pop().unwrap();
+    assert!(lists.upload_ranges().is_err());
+    lists.data.push(last);
+    exercise(&pass, 1, 16, false);
+}
+
 #[test]
 fn malformed_or_sparse_indexed_inputs_never_submit() {
     let mesh = snapshot(4, 6, 2);
@@ -330,3 +372,4 @@ fn malformed_or_sparse_indexed_inputs_never_submit() {
 }
 
 mod pool;
+mod transient;

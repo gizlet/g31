@@ -4,11 +4,17 @@ use super::*;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
-pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>);
+pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, bool);
 
 impl BatchPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep the same two-slot limit and byte budget. Indexed passes with
+    /// a heap too large to fit reserve a new full heap on every submission.
+    pub fn with_transient_heaps() -> Self {
+        Self(Arc::default(), true)
     }
 }
 
@@ -24,7 +30,7 @@ use crate::Status;
 use std::fmt;
 
 // The pool owns at most two recently submitted sets. Charge page-rounded
-// BOs (including the full heap) and the executable's CPU identity bytes.
+// BOs (including every retained heap) and the CPU executable copies.
 const LIMIT: u64 = 8 << 20;
 
 impl fmt::Debug for BatchPool {
@@ -38,13 +44,14 @@ struct Lengths {
     geometry: u32,
     fragment: u32,
     heap: u32,
+    transient: bool,
 }
 
 struct Entry {
     geometry: Buffer,
     fragment: Buffer,
     code: Buffer,
-    heap: Buffer,
+    heap: Option<Buffer>,
     finish: Fence,
     sizes: Lengths,
     source: Vec<u8>,
@@ -55,7 +62,7 @@ impl Entry {
         self.geometry.size()
             + self.fragment.size()
             + self.code.size()
-            + self.heap.size()
+            + self.heap.as_ref().map_or(0, Buffer::size)
             + self.source.capacity() as u64
     }
 
@@ -73,9 +80,13 @@ impl Entry {
             && self
                 .code
                 .private_batch_storage(d, self.source.len() as u32, MemoryKind::Code)
-            && self
-                .heap
-                .private_batch_storage(d, self.sizes.heap, MemoryKind::TilerHeap)
+            && match &mut self.heap {
+                Some(heap) => {
+                    !self.sizes.transient
+                        && heap.private_batch_storage(d, self.sizes.heap, MemoryKind::TilerHeap)
+                }
+                None => self.sizes.transient && u64::from(self.sizes.heap) >= LIMIT,
+            }
             && !d.is_lost()
     }
 }
@@ -200,7 +211,9 @@ impl Cache<'_> {
                 geometry: geometry.clone(),
                 fragment: fragment.clone(),
                 code,
-                heap,
+                // JS1 and JS0 each hold their own pin. The pool must not
+                // prolong a transient allocation beyond actual retirement.
+                heap: (!self.sizes.transient).then_some(heap),
                 finish: finish.clone(),
                 sizes: self.sizes,
                 source: self.source,
@@ -230,12 +243,17 @@ pub(super) fn acquire<'a>(
     inputs: &[&Fence],
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
+    let heap = plan.heap_bytes()?;
+    let eligible = eligible(plan, external, inputs);
     let sizes = Lengths {
         geometry,
         fragment: plan.fragment_bytes() as u32,
-        heap: plan.heap_bytes()?,
+        heap,
+        transient: eligible
+            && u64::from(heap) >= LIMIT
+            && device.2.as_ref().is_some_and(|pool| pool.1)
+            && plan.packed.is_some_and(packed::Lists::has_indexed),
     };
-    let eligible = eligible(plan, external, inputs);
     checkout(device, sizes, &plan.code, eligible, allocate)
 }
 
@@ -259,19 +277,38 @@ fn checkout<'a>(
         source: Vec::new(),
         hit: false,
     };
+    let pressure = |e: &io::Error| {
+        e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(libc::ENOSPC)
+    };
+    let mut retry = true;
     if let Some(pool) = pool
         && let Some(entry) = pool.take(device, sizes, source)
     {
-        cache.pool = Some(pool);
-        cache.hit = true;
-        cache.source = entry.source;
-        return Ok(Scratch {
-            geometry: entry.geometry,
-            fragment: entry.fragment,
-            code: entry.code,
-            heap: entry.heap,
-            cache,
-        });
+        let heap = match entry.heap {
+            Some(heap) => Ok(heap),
+            None => allocate(sizes.heap, MemoryKind::TilerHeap),
+        };
+        match heap {
+            Ok(heap) => {
+                cache.pool = Some(pool);
+                cache.hit = true;
+                cache.source = entry.source;
+                return Ok(Scratch {
+                    geometry: entry.geometry,
+                    fragment: entry.fragment,
+                    code: entry.code,
+                    heap,
+                    cache,
+                });
+            }
+            Err(e) if pressure(&e) && !device.is_lost() => {
+                // Release both this checkout and other cached VA before
+                // the sole cold retry. Nothing has been encoded or submitted.
+                pool.purge();
+                retry = false;
+            }
+            Err(e) => return Err(e),
+        }
     }
     let mut fresh = || {
         Ok::<_, io::Error>((
@@ -285,18 +322,18 @@ fn checkout<'a>(
         // A retained batch must not turn temporary memory pressure into a
         // permanent failure. This retry is strictly before either SUBMIT.
         Err(e)
-            if (e.kind() == io::ErrorKind::OutOfMemory
-                || e.raw_os_error() == Some(libc::ENOSPC))
-                && pool.is_some_and(BatchPool::purge)
-                && !device.is_lost() =>
+            if retry && pressure(&e) && pool.is_some_and(BatchPool::purge) && !device.is_lost() =>
         {
             fresh()?
         }
         other => other?,
     };
+    let retained = geometry.size()
+        + fragment.size()
+        + code.size()
+        + if sizes.transient { 0 } else { heap.size() };
     if pool.is_some()
-        && geometry.size() + fragment.size() + code.size() + heap.size() + source.len() as u64
-            <= LIMIT
+        && retained + source.len() as u64 <= LIMIT
         && cache.source.try_reserve_exact(source.len()).is_ok()
     {
         cache.source.extend_from_slice(source);

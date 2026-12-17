@@ -1,7 +1,7 @@
 //! Directly decode the two job headers, the v7 launch, and both
 //! attribute-addressing modes. Shader instructions are only fixtures.
 use super::*;
-use triangle::native::{Layout as Indexed, TABLE};
+use triangle::native::{Layout as Indexed, Staged, TABLE};
 
 fn rows(count: usize, instance: bool) -> Vec<[[f32; 4]; 2]> {
     (0..count)
@@ -29,6 +29,72 @@ fn arena(layout: Indexed, idx: &[u16]) -> Vec<u8> {
 }
 fn decode_padded(byte: u8) -> usize {
     ((2 * usize::from(byte >> 5)) + 1) << (byte & 31)
+}
+
+#[test]
+fn staged_inputs_preserve_all_outputs_and_check_both_bounds() {
+    let layout = Indexed::new(5, 9, 7).unwrap();
+    let ids = [0, 1, 2, 3, 1, 4, 2, 0, 4];
+    let full = arena(layout, &ids);
+    let mut prefix = vec![0xa5; layout.input_bytes()];
+    let v = rows(5, false);
+    let instances = rows(7, true);
+    assert!(layout.write(&mut prefix, &v, &instances, &ids).is_err());
+    let limit = prefix.len() - 1;
+    assert!(
+        layout
+            .write_inputs(&mut prefix[..limit], &v, &instances, &ids)
+            .is_err()
+    );
+    assert!(prefix.iter().all(|&v| v == 0xa5));
+    layout
+        .write_inputs(&mut prefix, &v, &instances, &ids)
+        .unwrap();
+    assert_eq!(prefix, full[..layout.index_offset() + 2 * ids.len()]);
+    let staged = Staged {
+        inputs: &prefix,
+        arena_bytes: full.len(),
+    };
+    let (base, state) = mesh(GPU);
+    let mut expected = base;
+    let mut encoded = base;
+    layout.bind(&mut expected, GPU, DATA, &full).unwrap();
+    assert!(layout.bind(&mut encoded, GPU, DATA, &prefix).is_err());
+    layout.bind_staged(&mut encoded, GPU, DATA, staged).unwrap();
+    assert_eq!(encoded, expected);
+    layout
+        .validate_staged(&state, &encoded, SIZE, GPU, DATA, staged)
+        .unwrap();
+    for bad in [
+        Staged {
+            inputs: &prefix[..limit],
+            ..staged
+        },
+        Staged {
+            arena_bytes: full.len() - 1,
+            ..staged
+        },
+        Staged {
+            arena_bytes: usize::MAX,
+            ..staged
+        },
+    ] {
+        let mut unmodified = base;
+        assert!(layout.bind_staged(&mut unmodified, GPU, DATA, bad).is_err());
+        assert_eq!(unmodified, base);
+        assert!(
+            layout
+                .validate_staged(&state, &encoded, SIZE, GPU, DATA, bad)
+                .is_err()
+        );
+    }
+    // The headers would overlap only the GPU output, outside the prefix.
+    let overlap = GPU - layout.position_offset() as u64;
+    assert!(
+        layout
+            .bind_staged(&mut encoded, GPU, overlap, staged)
+            .is_err()
+    );
 }
 
 fn instance(b: &Record, id: usize) -> usize {

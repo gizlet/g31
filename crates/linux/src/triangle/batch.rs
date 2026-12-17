@@ -960,11 +960,11 @@ impl Device {
         {
             return Err(invalid("invalid triangle destination"));
         }
-        let headers = GEOMETRY_BYTES * plan.draws.len();
-        let size = headers
-            .checked_add(plan.packed.map_or(0, |lists| lists.data.len()))
-            .and_then(|size| u32::try_from(size).ok())
-            .ok_or(invalid("geometry allocation overflow"))?;
+        let bytes = match plan.packed {
+            Some(lists) => lists.validate(plan.draws.len())?,
+            None => GEOMETRY_BYTES * plan.draws.len(),
+        };
+        let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
         let pool::Scratch {
             mut geometry,
             fragment,

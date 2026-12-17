@@ -3,6 +3,12 @@
 //! This is a budget policy, not a claim about bytes emitted per primitive.
 use super::{HEAP_BYTES, input, invalid, io, triangle};
 
+impl super::Lists {
+    pub(in crate::triangle::batch) fn has_indexed(&self) -> bool {
+        self.blocks.iter().any(|block| block.native.is_some())
+    }
+}
+
 impl super::Block {
     pub(in crate::triangle) fn heap_load(&self, mesh: bool) -> (bool, usize) {
         // A malformed count must never round down into a smaller heap.

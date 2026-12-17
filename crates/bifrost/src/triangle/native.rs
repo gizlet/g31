@@ -23,6 +23,23 @@ const _: () = assert!(TABLE.is_multiple_of(32) && TABLE + 5 * 16 <= EXTENDED_INP
 type Record = [u8; GEOMETRY_BYTES];
 type Row = [[f32; 4]; 2];
 
+/// The CPU needs only the input prefix. All address bounds, including
+/// the two writable streams, use the full GPU arena length.
+#[derive(Clone, Copy)]
+pub struct Staged<'a> {
+    pub inputs: &'a [u8],
+    pub arena_bytes: usize,
+}
+
+impl<'a> From<&'a [u8]> for Staged<'a> {
+    fn from(inputs: &'a [u8]) -> Self {
+        Self {
+            inputs,
+            arena_bytes: inputs.len(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     vertices: usize,
@@ -118,7 +135,10 @@ impl Layout {
         self.instance_offset() + (ROW * self.instances).next_multiple_of(64)
     }
     pub fn position_offset(self) -> usize {
-        self.index_offset() + (self.indices * 2).next_multiple_of(64)
+        self.input_bytes().next_multiple_of(64)
+    }
+    pub fn input_bytes(self) -> usize {
+        self.index_offset() + self.indices * 2
     }
     fn output(self) -> usize {
         self.padded * self.instances * 16
@@ -140,6 +160,20 @@ impl Layout {
         indices: &[u16],
     ) -> Result<(), Error> {
         if out.len() < self.bytes() {
+            return Err(Error::Truncated);
+        }
+        self.write_inputs(out, vertices, instances, indices)
+    }
+
+    /// Write a staging prefix without allocating CPU mirrors for GPU output.
+    pub fn write_inputs(
+        self,
+        out: &mut [u8],
+        vertices: &[Row],
+        instances: &[Row],
+        indices: &[u16],
+    ) -> Result<(), Error> {
+        if out.len() < self.input_bytes() {
             return Err(Error::Truncated);
         }
         if vertices.len() != self.vertices
@@ -172,11 +206,15 @@ impl Layout {
         Ok(())
     }
 
-    fn data(self, gpu: u64, arena: u64, data: &[u8]) -> Result<(), Error> {
-        if data.len() < self.bytes() {
+    fn data(self, gpu: u64, arena: u64, staged: Staged<'_>) -> Result<(), Error> {
+        let data = staged.inputs;
+        if staged.arena_bytes < self.bytes()
+            || data.len() < self.input_bytes()
+            || data.len() > staged.arena_bytes
+        {
             return Err(Error::Truncated);
         }
-        let limit = end(arena, data.len() as u64, 64)?;
+        let limit = end(arena, staged.arena_bytes as u64, 64)?;
         let stop = end(gpu, GEOMETRY_BYTES as u64, 64)?;
         if arena < stop && gpu < limit {
             return Err(Error::Overlap);
@@ -280,6 +318,17 @@ impl Layout {
     /// Bind a four-input single-triangle template. Chained records keep
     /// the original job links, dependencies, and shared tiler context.
     pub fn bind(self, b: &mut Record, gpu: u64, arena: u64, data: &[u8]) -> Result<(), Error> {
+        self.bind_staged(b, gpu, arena, data.into())
+    }
+
+    /// Bind a template using separately staged vertex, instance and index inputs.
+    pub fn bind_staged(
+        self,
+        b: &mut Record,
+        gpu: u64,
+        arena: u64,
+        data: Staged<'_>,
+    ) -> Result<(), Error> {
         self.data(gpu, arena, data)?;
         self.template(b, gpu, arena)?;
         self.patch(b, gpu, arena);
@@ -294,6 +343,19 @@ impl Layout {
         gpu: u64,
         arena: u64,
         data: &[u8],
+    ) -> Result<(), Error> {
+        self.validate_staged(state, b, size, gpu, arena, data.into())
+    }
+
+    /// Check the same descriptors and GPU spans as a complete arena.
+    pub fn validate_staged(
+        self,
+        state: &RasterState,
+        b: &Record,
+        size: [u32; 2],
+        gpu: u64,
+        arena: u64,
+        data: Staged<'_>,
     ) -> Result<(), Error> {
         self.data(gpu, arena, data)?;
         state.validate_vertex_inputs()?;

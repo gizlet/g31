@@ -50,7 +50,7 @@ fn pooled_lists_keep_their_exact_heap_and_replace_every_indexed_input() {
         plan.extra = vec![input.draws[0].extra];
         plan.states[0] = input.draws[0].state;
         plan.link_blends().unwrap();
-        let size = GEOMETRY_BYTES + lists.data.len();
+        let size = lists.validate(commands.len()).unwrap();
         let job = acquire(&d, &plan, size as u32, false, &[], |bytes, kind| {
             let b = Buffer::batch_fixture(&d, next, kind, bytes);
             next += 1;
