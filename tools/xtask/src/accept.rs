@@ -213,6 +213,7 @@ pub fn reference() -> Result<()> {
         false,
         Some(&manifest),
     )?;
+    partial_samples(&sampled, true)?;
     // Require every baseline format in both modes. Mesa builds can expose
     // additional ETC2/EAC or ASTC formats, which the workload checks too.
     for dynamic in [false, true] {
@@ -690,6 +691,47 @@ fn a_report_has_one_llvm_device_and_one_vector_width() {
     }
 }
 
+fn graphics_prefix<'a>(first: &'a str, label: &str, software: bool) -> Result<&'a str> {
+    if !software {
+        return Ok("loader ");
+    }
+    let (prefix, _) = first.split_once(label).context("missing graphics device")?;
+    let device = prefix
+        .strip_prefix("software reference ")
+        .context("unknown graphics reference")?;
+    let line = format!("software {device}");
+    ensure!(
+        matches!(software_row(&line), Some((_, " "))),
+        "invalid graphics reference device"
+    );
+    Ok(prefix)
+}
+
+fn partial_samples(log: &str, software: bool) -> Result<()> {
+    const LABEL: &str = "partial indexed sampler dynamic=";
+    let rows: Vec<_> = log.lines().filter(|l| l.contains(LABEL)).collect();
+    ensure!(
+        rows.len() == 4,
+        "incomplete or duplicate partial sampler trace"
+    );
+    let prefix = graphics_prefix(rows[0], LABEL, software)?;
+    let proof = if software {
+        "pixels and guards"
+    } else {
+        "gathers and callbacks"
+    };
+    for dynamic in [false, true] {
+        for format in ["RGBA8", "BGRA8"] {
+            let line = format!("{prefix}{LABEL}{dynamic}, format={format}, A/B/A {proof} verified");
+            ensure!(
+                rows.contains(&line.as_str()),
+                "missing partial sampler result for {format}, dynamic={dynamic}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn clear_workload(log: &str, software: bool) -> Result<()> {
     const LABEL: &str = "vkCmdClearAttachments dynamic=";
     let rows: Vec<_> = log.lines().filter(|l| l.contains(LABEL)).collect();
@@ -697,19 +739,11 @@ fn clear_workload(log: &str, software: bool) -> Result<()> {
         rows.len() == 4,
         "incomplete or duplicate attachment clear trace"
     );
-    let (prefix, proof) = if software {
-        let (prefix, _) = rows[0].split_once(LABEL).context("missing clear device")?;
-        let device = prefix
-            .strip_prefix("software reference ")
-            .context("unknown clear reference")?;
-        let line = format!("software {device}");
-        ensure!(
-            matches!(software_row(&line), Some((_, " "))),
-            "invalid clear reference device"
-        );
-        (prefix, "replay and guards")
+    let prefix = graphics_prefix(rows[0], LABEL, software)?;
+    let proof = if software {
+        "replay and guards"
     } else {
-        ("loader ", "A/B/A callbacks")
+        "A/B/A callbacks"
     };
     const PARTIAL: &str = "partial renderArea dynamic=";
     let partial: Vec<_> = log.lines().filter(|l| l.contains(PARTIAL)).collect();
@@ -952,6 +986,7 @@ pub fn vk_commands() -> Result<()> {
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
     clear_workload(&proof, false)?;
+    partial_samples(&proof, false)?;
     timestamps(&proof, None)?;
     draw_parameters(&proof, None)?;
     indexed::loader(&proof)?;
@@ -1169,6 +1204,39 @@ pub fn assess(command: &str, options: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_sampler_trace_is_complete_and_backend_specific() {
+        for (software, prefix, proof) in [
+            (
+                true,
+                "software reference llvmpipe (LLVM 19.1.7, 128 bits), ",
+                "pixels and guards",
+            ),
+            (false, "loader ", "gathers and callbacks"),
+        ] {
+            let mut log = String::new();
+            for mode in [false, true] {
+                for f in ["RGBA8", "BGRA8"] {
+                    log.push_str(&format!("{prefix}partial indexed sampler dynamic={mode}, format={f}, A/B/A {proof} verified\n"));
+                }
+            }
+            partial_samples(&log, software).unwrap();
+            assert!(partial_samples(&log, !software).is_err());
+            for invalid in [
+                log.replacen("RGBA8", "BGRA8", 1),
+                log.replacen("true", "false", 1),
+                log.replacen("A/B/A", "A/B", 1),
+                log.replacen('\n', " ", 1),
+                format!("{log}{log}"),
+            ] {
+                assert!(partial_samples(&invalid, software).is_err());
+            }
+            if software {
+                assert!(partial_samples(&log.replacen("128 bits", "256 bits", 1), true).is_err());
+            }
+        }
+    }
+
     #[test]
     fn clear_evidence_requires_each_pass_format_and_backend_once() {
         for (software, prefix, evidence) in [

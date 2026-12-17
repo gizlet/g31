@@ -5,6 +5,7 @@ use g31_abi::{GATHER_BYTES, GATHER_OFFSET, VertexGather};
 
 #[derive(Default)]
 struct Trace {
+    sampled: bool,
     gathers: Vec<(usize, usize, usize, usize, VertexGather)>,
     copies: Vec<(usize, usize, u64)>,
 }
@@ -20,6 +21,9 @@ pub(super) unsafe fn copy(
 ) -> Option<Token> {
     let mut active = TRACE.lock().unwrap();
     let t = active.as_mut()?;
+    if t.sampled {
+        return None;
+    }
     if src.is_null()
         || dst.is_null()
         || src == dst
@@ -101,6 +105,16 @@ pub(in crate::device::tests::loader::graphics) unsafe extern "C" fn gather(
         };
         out[GATHER_OFFSET as usize + i * 8..][..8].copy_from_slice(xy);
     }
+    if t.sampled {
+        if indices != positions {
+            return ptr::null_mut();
+        }
+        LOGGED
+            .lock()
+            .unwrap()
+            .push(Event::Gather(indices.addr(), scratch.addr(), r));
+        return fence();
+    }
     t.gathers.push((
         BATCHES.lock().unwrap().len(),
         indices.addr(),
@@ -109,6 +123,18 @@ pub(in crate::device::tests::loader::graphics) unsafe extern "C" fn gather(
         r,
     ));
     fence()
+}
+
+pub(in crate::device::tests::loader::graphics) fn sampled_pass(run: impl FnOnce()) {
+    let mut trace = TRACE.lock().unwrap();
+    assert!(trace.is_none());
+    *trace = Some(Trace {
+        sampled: true,
+        ..Default::default()
+    });
+    drop(trace);
+    run();
+    assert!(TRACE.lock().unwrap().take().unwrap().sampled);
 }
 
 pub(super) fn exercise(d: &ash::Device, format: vk::Format, dynamic: bool, promoted: bool) {

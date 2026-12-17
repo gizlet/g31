@@ -150,6 +150,9 @@ fn check(run: impl FnOnce(&Board<'_>)) {
 }
 
 fn graphics(run: impl Fn(&ash::Device, bool, u32)) {
+    graphics_with_parameters(false, run)
+}
+fn graphics_with_parameters(parameters: bool, run: impl Fn(&ash::Device, bool, u32)) {
     check(|b| {
         for dynamic in [false, true] {
             let queues = [vk::DeviceQueueCreateInfo::default().queue_priorities(&[1.0])];
@@ -159,6 +162,13 @@ fn graphics(run: impl Fn(&ash::Device, bool, u32)) {
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .push_next(&mut features);
+            let mut params = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+                .shader_draw_parameters(true);
+            let info = if parameters {
+                info.push_next(&mut params)
+            } else {
+                info
+            };
             // SAFETY: the checked physical device owns family zero. Each
             // workload waits for completion before reading or destroying BOs.
             unsafe {
@@ -286,6 +296,22 @@ fn packaged_sampling() {
             draw::sampled::blit(d, dynamic, format, true, mask);
         }
         eprintln!("G31 Vulkan sampling dynamic={dynamic} verified two formats with draw and blit");
+    })
+}
+
+#[test]
+#[ignore = "samples indexed, scissored partial draws through the staged ICD"]
+fn packaged_partial_sampled() {
+    graphics_with_parameters(true, |d, dynamic, mask| {
+        for (format, label) in [
+            (vk::Format::R8G8B8A8_UNORM, "RGBA8"),
+            (vk::Format::B8G8R8A8_UNORM, "BGRA8"),
+        ] {
+            draw::sampled::partial(d, dynamic, format, true, mask);
+            eprintln!(
+                "G31 Vulkan partial indexed sampler dynamic={dynamic}, format={label}, A/B/A pixels and guards verified"
+            );
+        }
     })
 }
 

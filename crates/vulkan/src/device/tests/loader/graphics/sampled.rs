@@ -220,3 +220,119 @@ pub(super) unsafe extern "C" fn blit(
     };
     unsafe { record(src, Image::capture(dst), None, Some(*region)) }
 }
+
+pub(super) unsafe fn scissored(
+    program: Token,
+    info: *const GraphicsDraw,
+    clip: g31_abi::ScissoredDraw,
+    src: *const GraphicsSampling,
+) -> Token {
+    // SAFETY: the queue owns the draw and the sampler for the duration of this call.
+    let (Some(d), Some(s)) = (unsafe { info.as_ref() }, unsafe { src.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    if d.vertices.is_null()
+        || !d.clear.is_null()
+        || (d.vertex_offset, d.vertex_stride, d.vertex_count) != (64, 8, 3)
+        || (s.samples, s.sample_mask, s.alpha_to_coverage) != (1, 1, 0)
+    {
+        return ptr::null_mut();
+    }
+    // SAFETY: the recorder owns this scratch vector, filled by the preceding gather.
+    let vbo = unsafe { &*d.vertices.cast::<Vec<u8>>() };
+    let Some(bytes) = vbo.get(64..88) else {
+        return ptr::null_mut();
+    };
+    let points = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let at = i * 8 + j * 4;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+        })
+    });
+    LOGGED.lock().unwrap().push(Event::Partial(clip, points));
+    unsafe { submit(ptr::null_mut(), program, info, src) }
+}
+
+pub(super) fn partial(d: &ash::Device, dynamic: bool) {
+    use super::super::super::draw::sampled as workload;
+    for (format, label) in [
+        (vk::Format::R8G8B8A8_UNORM, "RGBA8"),
+        (vk::Format::B8G8R8A8_UNORM, "BGRA8"),
+    ] {
+        direct::indexed::sampled_pass(|| workload::partial(d, dynamic, format, false, 1));
+        let log = std::mem::take(&mut *LOGGED.lock().unwrap());
+        assert_eq!(log.len(), 24);
+        let mut targets = [0usize; 2];
+        for (i, step) in log.as_chunks::<4>().0.iter().enumerate() {
+            let [
+                Event::Rect(image, clear),
+                Event::Gather(data, scratch, g),
+                Event::Partial(clip, vertices),
+                Event::Sample(sample),
+            ] = step
+            else {
+                panic!("wrong sampled order {step:?}")
+            };
+            let mip = i % 2;
+            let (at, base, instance) = [(1266, -2, 1), (1272, 1, 2)][mip];
+            if i < 2 {
+                targets[mip] = image.token;
+            }
+            assert_eq!(targets[mip], image.token);
+            assert_eq!(*image, sample.image);
+            assert_eq!(
+                *clear,
+                g31_abi::AttachmentClear {
+                    rect: [2, 1, 12, 6],
+                    color: [0, 255, 0, 255],
+                    samples: 1
+                }
+            );
+            assert_eq!(
+                *g,
+                g31_abi::VertexGather {
+                    index_offset: at,
+                    vertex_offset: 1088,
+                    vertex_bytes: 1024,
+                    width: 2,
+                    count: 3,
+                    base,
+                    attribute: 0,
+                    stride: 8,
+                    robust: 0
+                }
+            );
+            assert_ne!(data, scratch);
+            assert_ne!(*scratch, image.token);
+            assert_eq!(
+                clip.rect,
+                if dynamic { [3, 2, 10, 4] } else { [4, 2, 8, 4] }
+            );
+            assert_eq!(
+                clip.values,
+                g31_abi::DrawValues {
+                    base_vertex: base as u32,
+                    base_instance: instance,
+                    draw_index: 0,
+                    samples: 1,
+                    sample_mask: 1,
+                    alpha_to_coverage: 0
+                }
+            );
+            let x = if i / 2 == 1 { 0f32 } else { -1f32 };
+            assert_eq!(
+                *vertices,
+                [[x, -1.], [x + 4., -1.], [x, 3.]].map(|v| v.map(f32::to_bits))
+            );
+            check(sample, format, 128, 448, mip == 1);
+            assert_eq!(sample.vertex, Some((64, 8, 3, *scratch)));
+            assert!(sample.blit.is_none());
+        }
+        assert_ne!(targets[0], targets[1]);
+        let transfers = super::super::transfer::take_copies();
+        assert_eq!(transfers.len(), 3 * (7 + 16 + 7 + 16));
+        eprintln!(
+            "loader partial indexed sampler dynamic={dynamic}, format={label}, A/B/A gathers and callbacks verified"
+        );
+    }
+}

@@ -165,6 +165,16 @@ Lavapipe configuration included a sample on row 1 above the scissor
 starting at y=2. The extra reference keeps the strict geometric check.
 A successful pair of axis tests does not establish that result.
 
+The [indexed sampling workload](../crates/vulkan/src/device/tests/draw/sampled/workload.rs)
+combines a nonzero render area, static or dynamic scissor, two mip views
+and nonzero base vertex and instance values. The application changes
+the 16-bit indices between A/B/A submissions of one command buffer.
+The loader records the gather offsets and draw parameters. The software
+reference and `device::tests::board::packaged_partial_sampled` check both
+16×8 output images, including the original border, clear rectangle and
+nearest or linear samples. They also check the input data, padding and
+allocation guards. This combined case is single-sampled.
+
 ## Image event dependencies
 
 The [event recorder](../crates/vulkan/src/device/sync/event.rs) retains

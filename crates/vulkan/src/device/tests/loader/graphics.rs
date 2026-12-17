@@ -36,6 +36,8 @@ enum Event {
     Scissor([u32; 4]),
     Rect(Image, g31_abi::AttachmentClear),
     Sample(sampled::Capture),
+    Gather(usize, usize, g31_abi::VertexGather),
+    Partial(g31_abi::ScissoredDraw, [[u32; 2]; 3]),
     Draw {
         vertex: u64,
         stride: u32,
@@ -203,11 +205,12 @@ unsafe extern "C" fn submit_scissored(
     let Some(clip) = (unsafe { clip.as_ref() }) else {
         return ptr::null_mut();
     };
+    if !source.is_null() {
+        // SAFETY: all borrowed draw inputs remain pinned until this callback returns.
+        return unsafe { sampled::scissored(program, info, *clip, source) };
+    }
     let v = clip.values;
-    if !source.is_null()
-        || v.alpha_to_coverage != 0
-        || !matches!((v.samples, v.sample_mask), (1, 1) | (4, 5 | 3))
-    {
+    if v.alpha_to_coverage != 0 || !matches!((v.samples, v.sample_mask), (1, 1) | (4, 5 | 3)) {
         return ptr::null_mut();
     }
     LOGGED.lock().unwrap().push(Event::Scissor(clip.rect));
@@ -408,6 +411,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         );
     }
     sampled::exercise(&api, dynamic);
+    sampled::partial(&api, dynamic);
     unsafe { api.destroy_device(None) };
     eprintln!("loader dynamic={dynamic}, 4x draw and resolve callbacks verified");
     let command = if dynamic {

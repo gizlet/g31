@@ -7,12 +7,23 @@ struct Buffer {
     bytes: u64,
 }
 impl Buffer {
-    unsafe fn new(d: &ash::Device, coherent: u32, input: Option<&[u8; pattern::SIZE]>) -> Self {
+    unsafe fn new(
+        d: &ash::Device,
+        coherent: u32,
+        input: Option<&[u8; pattern::SIZE]>,
+        indexed: bool,
+    ) -> Self {
         // SAFETY: a host-coherent allocation with a nonzero binding offset
         // and host guards on both sides of the VkBuffer.
         unsafe {
             let usage = if input.is_some() {
-                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::VERTEX_BUFFER
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | if indexed {
+                        vk::BufferUsageFlags::INDEX_BUFFER
+                    } else {
+                        vk::BufferUsageFlags::empty()
+                    }
             } else {
                 vk::BufferUsageFlags::TRANSFER_DST
             };
@@ -43,6 +54,23 @@ impl Buffer {
                 offset,
                 bytes,
             }
+        }
+    }
+    unsafe fn indices(&self, d: &ash::Device, data: &mut [u8; pattern::SIZE], narrow: bool) {
+        let r = pattern::change_indices(data, narrow);
+        // SAFETY: the buffer was created from this whole input, with a
+        // coherent binding. Every prior submission has retired.
+        unsafe {
+            let p = d
+                .map_memory(self.mem, 0, self.bytes, vk::MemoryMapFlags::empty())
+                .unwrap()
+                .cast::<u8>();
+            ptr::copy_nonoverlapping(
+                data[r.clone()].as_ptr(),
+                p.add(self.offset as usize + r.start),
+                r.len(),
+            );
+            d.unmap_memory(self.mem);
         }
     }
     unsafe fn check(&self, d: &ash::Device, verify: impl FnOnce(&[u8])) {
@@ -254,9 +282,13 @@ pub(super) fn submit(
         let blit = op == Operation::Blit;
         let late = op == Operation::UpdateAfterBind;
         let f = source.format;
-        let data = source.upload(blit);
-        let upload = Buffer::new(d, coherent, Some(&data));
-        let output = Buffer::new(d, coherent, None);
+        let partial = op == Operation::Partial;
+        let mut data = source.upload(blit);
+        if partial {
+            pattern::triangles(&mut data);
+        }
+        let upload = Buffer::new(d, coherent, Some(&data), partial);
+        let output = Buffer::new(d, coherent, None, false);
         let transfer = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
         let tex = Image::new(d, f, pattern::BASE, 2, transfer | Usage::SAMPLED, None);
         let targets: Vec<_> = (0..if blit { 1 } else { 2 })
@@ -268,6 +300,8 @@ pub(super) fn submit(
                     1,
                     if blit {
                         transfer
+                    } else if partial {
+                        transfer | Usage::COLOR_ATTACHMENT
                     } else {
                         Usage::COLOR_ATTACHMENT | Usage::TRANSFER_SRC
                     },
@@ -282,7 +316,7 @@ pub(super) fn submit(
                 tex.raw,
                 [targets[0].raw, targets[1].raw],
                 dynamic,
-                late,
+                &op,
             )
         });
         let pool = d
@@ -309,7 +343,20 @@ pub(super) fn submit(
                 .vertices
                 .map_or((upload.raw, pattern::VERTEX), |v| (v, 0));
             for (i, image) in targets.iter().enumerate() {
-                image.transition(d, cmd, L::UNDEFINED, color);
+                if partial {
+                    image.transition(d, cmd, L::UNDEFINED, to);
+                    // Seed both borders from a guarded part of the upload.
+                    d.cmd_copy_buffer_to_image(
+                        cmd,
+                        upload.raw,
+                        image.raw,
+                        to,
+                        &[pattern::dst_region(1)],
+                    );
+                    image.transition(d, cmd, to, color);
+                } else {
+                    image.transition(d, cmd, L::UNDEFINED, color);
+                }
                 pipeline.record(d, cmd, vertices, i);
                 image.transition(d, cmd, color, from);
             }
@@ -340,21 +387,35 @@ pub(super) fn submit(
         if late {
             draw.as_ref().unwrap().write(d, false);
         }
-        let fence = d
-            .create_fence(&vk::FenceCreateInfo::default(), None)
+        let sequence: &[bool] = if partial {
+            &[false, true, false]
+        } else {
+            &[false]
+        };
+        for &narrow in sequence {
+            if partial {
+                upload.indices(d, &mut data, narrow);
+            }
+            let fence = d
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .unwrap();
+            d.queue_submit(
+                d.get_device_queue(0, 0),
+                &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                fence,
+            )
             .unwrap();
-        d.queue_submit(
-            d.get_device_queue(0, 0),
-            &[vk::SubmitInfo::default().command_buffers(&[cmd])],
-            fence,
-        )
-        .unwrap();
-        d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
-        if readback {
-            output.check(d, |bytes| pattern::verify(source, blit, bytes));
-            upload.check(d, |bytes| assert_eq!(bytes, data));
+            d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
+            if readback {
+                output.check(d, |bytes| {
+                    pattern::verify(source, blit, bytes, partial.then_some((dynamic, narrow)))
+                });
+            }
+            if readback || partial {
+                upload.check(d, |bytes| assert_eq!(bytes, data));
+            }
+            d.destroy_fence(fence, None);
         }
-        d.destroy_fence(fence, None);
         d.destroy_command_pool(pool, None);
         if let Some(draw) = draw {
             draw.destroy(d);

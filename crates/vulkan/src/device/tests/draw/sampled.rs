@@ -12,6 +12,7 @@ enum Operation {
     Draw,
     Blit,
     UpdateAfterBind,
+    Partial,
 }
 
 pub(in crate::device::tests) fn formats() -> Vec<F> {
@@ -37,6 +38,23 @@ pub(in crate::device::tests) fn exercise(
         dynamic,
         &pattern::Source::direct(format),
         Operation::Draw,
+        readback,
+        coherent,
+    )
+}
+/// Replay a scissored indexed draw after changing only the host index data.
+pub(in crate::device::tests) fn partial(
+    d: &ash::Device,
+    dynamic: bool,
+    format: F,
+    readback: bool,
+    coherent: u32,
+) {
+    workload::submit(
+        d,
+        dynamic,
+        &pattern::Source::direct(format),
+        Operation::Partial,
         readback,
         coherent,
     )
@@ -134,7 +152,10 @@ fn software_sampled_reference() {
                 let mut flags = vk::PhysicalDeviceVulkan13Features::default()
                     .dynamic_rendering(dynamic)
                     .synchronization2(true);
+                let mut parameters = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+                    .shader_draw_parameters(true);
                 let info = vk::DeviceCreateInfo::default()
+                    .push_next(&mut parameters)
                     .queue_create_infos(&queues)
                     .enabled_features(&features)
                     .push_next(&mut flags);
@@ -201,6 +222,13 @@ fn software_sampled_reference() {
                     decoded += 1;
                     workload::submit(&d, dynamic, &source, Operation::Blit, true, coherent);
                     decoded_blits += 1;
+                }
+                for format in [F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM] {
+                    partial(&d, dynamic, format, true, coherent);
+                    eprintln!(
+                        "software reference {name}, partial indexed sampler dynamic={dynamic}, format={}, A/B/A pixels and guards verified",
+                        pattern::label(format)
+                    );
                 }
                 d.destroy_device(None);
                 assert_eq!((decoded, decoded_blits), (50, 50));

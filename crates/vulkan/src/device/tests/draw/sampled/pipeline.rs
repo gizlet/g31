@@ -13,6 +13,7 @@ pub(super) struct Draw {
     sets: [vk::DescriptorSet; 2],
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    partial: bool,
 }
 
 impl Draw {
@@ -22,11 +23,13 @@ impl Draw {
         source: vk::Image,
         dsts: [vk::Image; 2],
         dynamic: bool,
-        late: bool,
+        op: &Operation,
     ) -> Self {
         // SAFETY: all image memory is bound, and the fixture keeps every
         // image, view, descriptor and pipeline alive through the last fence.
         unsafe {
+            let late = *op == Operation::UpdateAfterBind;
+            let partial = *op == Operation::Partial;
             let view = |image, format, base, count| {
                 d.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -132,7 +135,7 @@ impl Draw {
                     .unwrap()
                 });
             }
-            let pipeline = sample_pipeline(d, layout, pass, pattern::signed(format));
+            let pipeline = sample_pipeline(d, layout, pass, pattern::signed(format), partial);
             let draw = Self {
                 pass,
                 fb,
@@ -144,6 +147,7 @@ impl Draw {
                 sets,
                 layout,
                 pipeline,
+                partial,
             };
             draw.write(d, late);
             draw
@@ -182,6 +186,11 @@ impl Draw {
         // SAFETY: the caller transitioned both attachment and sampled mips.
         unsafe {
             let dynamic = self.pass == vk::RenderPass::null();
+            let area = if self.partial {
+                rect(2, 1, 12, 6)
+            } else {
+                AREA
+            };
             if dynamic {
                 let color = [vk::RenderingAttachmentInfo::default()
                     .image_view(self.targets[i])
@@ -192,7 +201,7 @@ impl Draw {
                 d.cmd_begin_rendering(
                     cmd,
                     &vk::RenderingInfo::default()
-                        .render_area(AREA)
+                        .render_area(area)
                         .layer_count(1)
                         .color_attachments(&color),
                 );
@@ -202,7 +211,7 @@ impl Draw {
                     &vk::RenderPassBeginInfo::default()
                         .render_pass(self.pass)
                         .framebuffer(self.fb[i])
-                        .render_area(AREA)
+                        .render_area(area)
                         .clear_values(&[COLOR]),
                     vk::SubpassContents::INLINE,
                 );
@@ -218,10 +227,21 @@ impl Draw {
             );
             if dynamic {
                 d.cmd_set_viewport(cmd, 0, &[viewport()]);
-                d.cmd_set_scissor(cmd, 0, &[AREA]);
+                let scissor = if self.partial {
+                    rect(3, 2, 10, 4)
+                } else {
+                    AREA
+                };
+                d.cmd_set_scissor(cmd, 0, &[scissor]);
             }
             d.cmd_bind_vertex_buffers(cmd, 0, &[vertices], &[offset]);
-            d.cmd_draw(cmd, 3, 1, 0, 0);
+            if self.partial {
+                d.cmd_bind_index_buffer(cmd, vertices, pattern::INDEX, vk::IndexType::UINT16);
+                let (start, base, instance) = [(1, -2, 1), (4, 1, 2)][i];
+                d.cmd_draw_indexed(cmd, 3, 1, start, base, instance);
+            } else {
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            }
             if dynamic {
                 d.cmd_end_rendering(cmd)
             } else {
@@ -252,6 +272,12 @@ impl Draw {
     }
 }
 
+fn rect(x: i32, y: i32, width: u32, height: u32) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D { width, height },
+    }
+}
 fn viewport() -> vk::Viewport {
     vk::Viewport::default().width(16.).height(8.).max_depth(1.)
 }
@@ -261,12 +287,17 @@ unsafe fn sample_pipeline(
     layout: vk::PipelineLayout,
     pass: vk::RenderPass,
     signed: bool,
+    partial: bool,
 ) -> vk::Pipeline {
     // SAFETY: all arrays and extension structs outlive the creation call.
     unsafe {
-        let vertex =
+        let vertex = if partial {
+            include_bytes!("../../../../../../compiler/tests/shaders/draw/sampled.vert.spv")
+                .as_slice()
+        } else {
             include_bytes!("../../../../../../compiler/tests/shaders/vulkan-sampled.vert.spv")
-                .as_slice();
+                .as_slice()
+        };
         let fragment = if signed {
             include_bytes!("../../../../../../compiler/tests/shaders/vulkan-signed.frag.spv")
                 .as_slice()
@@ -300,7 +331,7 @@ unsafe fn sample_pipeline(
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
             .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let vp = [viewport()];
-        let area = [AREA];
+        let area = [if partial { rect(4, 2, 8, 4) } else { AREA }];
         let view = vk::PipelineViewportStateCreateInfo::default()
             .viewports(&vp)
             .scissors(&area);

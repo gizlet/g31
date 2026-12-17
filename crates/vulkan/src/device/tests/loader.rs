@@ -942,9 +942,12 @@ fn loader_vk04_submit() {
                 .texture_compression_astc_ldr(true);
             let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
                 .descriptor_binding_sampled_image_update_after_bind(true);
+            let mut params = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+                .shader_draw_parameters(true);
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_features(&base)
+                .push_next(&mut params)
                 .push_next(&mut indexing)
                 .push_next(&mut flags);
             assert_eq!(

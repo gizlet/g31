@@ -7,6 +7,7 @@ use super::*;
 pub(super) const GUARD: u8 = 0xa5;
 pub(super) const BASE: [u32; 2] = [9, 5];
 pub(super) const VERTEX: u64 = 1024;
+pub(super) const INDEX: u64 = 1200;
 pub(super) const SIZE: usize = 2048;
 const OUT: usize = 512;
 const STRIDE: usize = 768;
@@ -348,6 +349,28 @@ impl Source {
         data
     }
 }
+// Vertex zero and index zero are deliberately skipped. Replaying this
+// command selects either a fullscreen triangle or one covering x >= 8.
+// Both bound views fetch the same vertices through different base values.
+pub(super) fn triangles(data: &mut [u8; SIZE]) {
+    for (i, x) in [-1.0f32, -1., 3., -1., -1., 3., 0., -1., 4., -1., 0., 3.]
+        .into_iter()
+        .enumerate()
+    {
+        let at = VERTEX as usize + 8 + i * 4;
+        data[at..at + 4].copy_from_slice(&x.to_le_bytes());
+    }
+    data[INDEX as usize..INDEX as usize + 14].fill(0xff);
+}
+pub(super) fn change_indices(data: &mut [u8; SIZE], narrow: bool) -> std::ops::Range<usize> {
+    let start = INDEX as usize + 2;
+    for (i, v) in [3u16, 4, 5, 0, 1, 2].into_iter().enumerate() {
+        let at = start + i * 2;
+        data[at..at + 2].copy_from_slice(&(v + if narrow { 3 } else { 0 }).to_le_bytes());
+    }
+    start..start + 12
+}
+
 fn expect(f: F, blit: bool, mip: usize, x: usize, y: usize) -> [u8; 4] {
     let (bw, bh, _) = block(f);
     let get = |a: usize, b: usize| color(f, mip, a / bw, b / bh).1;
@@ -376,33 +399,61 @@ fn expect(f: F, blit: bool, mip: usize, x: usize, y: usize) -> [u8; 4] {
     rgba.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
 }
 
-pub(super) fn verify(source: &Source, blit: bool, read: &[u8]) {
+fn partial_pixel(
+    f: F,
+    mip: usize,
+    x: usize,
+    y: usize,
+    dynamic: bool,
+    narrow: bool,
+) -> ([u8; 4], u8) {
+    if !(2..14).contains(&x) || !(1..7).contains(&y) {
+        return ([SENTINEL; 4], 0);
+    }
+    let interval = if dynamic { 3..13 } else { 4..12 };
+    if !interval.contains(&x) || !(2..6).contains(&y) || narrow && x < 8 {
+        return ([0, 255, 0, 255], 0);
+    }
+    // The original normalized pixel center moves by BaseVertex / 16 and
+    // BaseInstance / 8. DrawID is zero for both direct indexed draws.
+    let (u, v) = if mip == 0 {
+        (x - 2, y + 1)
+    } else {
+        (x + 1, y + 2)
+    };
+    (expect(f, false, mip, u, v), if mip == 0 { 0 } else { 2 })
+}
+
+pub(super) fn verify(source: &Source, blit: bool, read: &[u8], partial: Option<(bool, bool)>) {
     let f = source.original;
     let mut bytes = source.readback;
     for m in 0..if blit { 1 } else { 2 } {
         for y in 0..8 {
             for x in 0..16 {
                 let offset = OUT + m * STRIDE + 80 * y + 4 * x;
-                let expected = expect(f, blit, m, x, y);
                 let observed = &read[offset..offset + 4];
                 // Nearest sampling from an uncompressed UNORM source
                 // preserves its components. Block interpolation and sRGB
                 // conversion permit small implementation-specific rounding.
                 let exact = (m == 0 && matches!(f, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM))
                     || blit && (!(1..15).contains(&x) || !(1..7).contains(&y));
-                let tolerance = if exact {
+                let default_tolerance = if exact {
                     0
                 } else if srgb(f) {
                     3
                 } else {
                     2
                 };
+                let (expected, tolerance) = match partial {
+                    Some((dynamic, narrow)) => partial_pixel(f, m, x, y, dynamic, narrow),
+                    None => (expect(f, blit, m, x, y), default_tolerance),
+                };
                 assert!(
                     observed
                         .iter()
                         .zip(expected)
                         .all(|(&a, b)| a.abs_diff(b) <= tolerance),
-                    "{} blit={blit} mip={m} ({x},{y}): observed {observed:?}, expected {expected:?}",
+                    "{} blit={blit} partial={partial:?} mip={m} ({x},{y}): observed {observed:?}, expected {expected:?}",
                     label(f)
                 );
                 bytes[offset..offset + 4].copy_from_slice(observed);
@@ -492,4 +543,49 @@ fn reference_covers_block_edges_signed_data_and_color_spaces() {
     assert_eq!(expect(rgba, false, 1, 4, 1), [120, 156, 196, 234]);
     assert_eq!(expect(rgba, true, 0, 1, 1), [77, 113, 153, 191]);
     assert_eq!(expect(rgba, true, 0, 14, 6), [17, 53, 93, 131]);
+}
+
+#[test]
+fn partial_replay_changes_only_the_indices_and_half_the_visible_pixels() {
+    for format in [F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM] {
+        let mut data = Source::direct(format).upload(false);
+        triangles(&mut data);
+        let mut first = None;
+        for narrow in [false, true, false] {
+            let updated = change_indices(&mut data, narrow);
+            assert_eq!(updated, 1202..1214);
+            assert_eq!(&data[1200..1202], &[255, 255]);
+            assert!(data[1280..].iter().all(|&b| b == SENTINEL));
+            if let Some(ref initial) = first {
+                assert_eq!(data == *initial, !narrow);
+            } else {
+                first = Some(data);
+            }
+        }
+        for (dynamic, n) in [(false, 16), (true, 20)] {
+            for mip in [0, 1] {
+                let mut changed = 0;
+                let mut displaced = 0;
+                for y in 0..8 {
+                    for x in 0..16 {
+                        let (a, tol) = partial_pixel(format, mip, x, y, dynamic, false);
+                        let (b, _) = partial_pixel(format, mip, x, y, dynamic, true);
+                        if a != b {
+                            assert_eq!(b, [0, 255, 0, 255]);
+                            changed += 1;
+                            let unshifted = expect(format, false, mip, x, y);
+                            if a.into_iter()
+                                .zip(unshifted)
+                                .any(|(a, b)| a.abs_diff(b) > tol)
+                            {
+                                displaced += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(changed, n);
+                assert!(displaced > 0);
+            }
+        }
+    }
 }

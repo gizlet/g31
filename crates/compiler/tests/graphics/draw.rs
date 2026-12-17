@@ -334,3 +334,30 @@ fn retained_geometry_chain_shares_code_without_sharing_per_draw_inputs() {
         );
     }
 }
+
+#[test]
+fn sampled_interpolants_use_signed_draw_values_with_the_original_position() {
+    let vs = vertex("sampled.vert");
+    let fs = words(include_bytes!("../shaders/vulkan-sampled.frag.spv"));
+    assert!(link_spirv(&vs, "main", &fs, "main").is_err());
+    let p = link_spirv_with_draw_parameters(&vs, "main", &fs, "main").unwrap();
+    assert_eq!(p.sampled_binding(), Some((0, 0)));
+    assert!(p.draw_slots().iter().all(Option::is_some));
+    let code = &p.code()[..p.fragment_entry()];
+    for (base, instance, id) in [(-2, 1, 0), (1, 2, 0), (-5, 3, 6)] {
+        let push = p
+            .push_for_draw([16, 8], params(base, instance, id))
+            .unwrap();
+        for [x, y] in [[-1., -1.], [3., -1.], [-1., 3.], [0., -1.]] {
+            let [position, uv] = model(code, &push, [x, y, 0., 1.]);
+            assert_eq!(position, Some([x * 8. + 8., y * 4. + 4., 0., 1.]));
+            assert_eq!(
+                &uv.unwrap()[..2],
+                &[
+                    x * 0.5 + 0.5 + (base + id as i32) as f32 / 16.,
+                    y * 0.5 + 0.5 + instance as f32 / 8.
+                ]
+            );
+        }
+    }
+}
