@@ -110,10 +110,14 @@ pub struct Program {
     capture: Option<FeedbackProgram>,
     polygon: Option<Box<polygon::Recipe>>,
     polygon_input: bool,
+    fast_scheduled: bool,
     raster_validated: std::sync::atomic::AtomicBool,
 }
 
 impl Program {
+    pub fn fast_scheduled(&self) -> bool {
+        self.fast_scheduled
+    }
     pub fn raster_validated(&self) -> bool {
         self.raster_validated
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1623,6 +1627,7 @@ struct StageCode {
     cuts: polygon::Cuts,
     push: Vec<Push>,
     returns: [usize; 8],
+    scheduled_tuples: Option<usize>,
 }
 
 fn build(
@@ -1658,10 +1663,14 @@ fn build(
     {
         emitter.compact_mesh(value);
     }
-    if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
+    if shader.stage == Stage::Vertex
+        && !shader.fast_opt
+        && emitter.instructions.iter().any(|op| op.is_extended())
+    {
         return Err(error(1, "embedded literals require a fragment stage"));
     }
     let reused_literals = if shader.stage == Stage::Fragment
+        && !shader.fast_opt
         && shader.fragment_alu.reuse_literals
         && shader.language != Language::Spirv
         && shader.outputs.entries.len() == 1
@@ -1690,10 +1699,29 @@ fn build(
     } else {
         0
     };
+    let mut scheduled_tuples = None;
+    let returns = if shader.fast_opt
+        && shader.language != Language::Spirv
+        && let Ok(Some(enc)) = g31_bifrost::isa::schedule::general::encode(
+            &emitter.instructions,
+            shader.stage == Stage::Fragment,
+            code,
+        ) {
+        scheduled_tuples = Some(enc.tuples);
+        enc.returns
+    } else {
+        if shader.stage == Stage::Vertex
+            && emitter.instructions.iter().any(|op| op.is_extended())
+        {
+            return Err(error(1, "embedded literals require a fragment stage"));
+        }
+        encode_ops(&emitter.instructions, code)?
+    };
     Ok(StageCode {
         saved_sample_words,
         reused_literals,
-        returns: encode_ops(&emitter.instructions, code)?,
+        returns,
+        scheduled_tuples,
         cuts: emitter.cuts,
         ops: emitter.instructions,
         push: emitter.slots,
@@ -1991,8 +2019,10 @@ fn link_bound(
             Expr::Literal(crate::Type::F32, 0),
             Expr::Literal(crate::Type::F32, 1f32.to_bits()),
         ]);
+    let fast_scheduled = vs.scheduled_tuples.is_some() || fs.scheduled_tuples.is_some();
     let mut fragment_schedule = Default::default();
-    if fragment.fragment_alu.port_schedule
+    if fs.scheduled_tuples.is_none()
+        && fragment.fragment_alu.port_schedule
         && fragment.alpha_test.is_none()
         && fragment.language != Language::Spirv
         && fragment.discards.is_empty()
@@ -2020,6 +2050,7 @@ fn link_bound(
         polygon: (vertex.language != Language::Spirv && attributes.is_empty())
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
         polygon_input: false,
+        fast_scheduled,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
@@ -2035,7 +2066,9 @@ fn link_bound(
         ) << 1),
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
-        fragment_tuples: fs.ops.len() - fragment_schedule.saved_tuples,
+        fragment_tuples: fs
+            .scheduled_tuples
+            .unwrap_or_else(|| fs.ops.len() - fragment_schedule.saved_tuples),
         fragment_schedule,
         reused_literals: fs.reused_literals,
         saved_sample_words: fs.saved_sample_words,

@@ -5,6 +5,7 @@ use super::{ADD_NOP, FMA_NOP, GraphicsOp};
 use std::sync::Arc;
 mod audit;
 mod constants;
+pub mod general;
 use constants::{Banks, Literals};
 mod pack;
 mod tuple;

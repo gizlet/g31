@@ -57,6 +57,11 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     if streams > 3 || ordinary > 2 || p.flat_mask() >> ordinary != 0 {
         return Err(invalid("invalid flat interpolation mask"));
     }
+    if p.fast_scheduled() {
+        let _ = instructions(vertex)?;
+        let _ = instructions(fragment)?;
+        return Ok(());
+    }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
     let scheduled = p.fragment_schedule();
     if scheduled.groups != 0

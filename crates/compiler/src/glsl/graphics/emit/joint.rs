@@ -174,7 +174,8 @@ impl Emitter<'_> {
             Expr::Input(_, slot @ 80..=95) if resident.is_some() => {
                 // Only LD_ATTR writes r8..11 while computing mesh outputs.
                 let index = (slot - super::super::ATTRIBUTE_BASE) / 4;
-                if resident.replace(index) != Some(index) {
+                let fresh = resident.replace(index) != Some(index);
+                if fresh {
                     self.emit(Op::AttributeAt(index))?;
                 }
                 self.emit(Op::Move {
@@ -388,8 +389,8 @@ impl Emitter<'_> {
         let vertex = source.stage == Stage::Vertex;
         let mesh = (source.mesh_alu || (source.fast_opt && vertex)) && roots.len() == 8;
         let fau_pairs = source.fragment_alu.fau_pairs || source.fast_opt;
-        let dual_alu = source.fragment_alu.dual_alu || source.fast_opt;
-        let uniform_alu = source.fragment_alu.uniform_alu || source.fast_opt;
+        let dual_alu = source.fragment_alu.dual_alu && !source.fast_opt;
+        let uniform_alu = source.fragment_alu.uniform_alu && !source.fast_opt;
         let mut resident = mesh.then_some(u8::MAX);
         if roots.is_empty() || (roots.len() > 4 && !mesh) {
             return Err(error(1, "expected a pure arithmetic vector"));

@@ -326,6 +326,7 @@ fn metadata(p: &Program) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         fragment_tuples: 0,
+        fast_scheduled: false,
         fragment_schedule: Default::default(),
         reused_literals: 0,
         saved_sample_words: 0,

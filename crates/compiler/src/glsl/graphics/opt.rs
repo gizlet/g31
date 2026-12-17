@@ -15,7 +15,6 @@ use crate::Type;
 use std::collections::HashMap;
 
 const SINCOS_BIAS: f32 = f32::from_bits(0x4940_0000); // 1.5 * 2^19 = 786432.0
-const NEG_SINCOS_BIAS: f32 = f32::from_bits(0xc940_0000);
 const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
 const NEG_FRAC_PI_2: f32 = -std::f32::consts::FRAC_PI_2;
 
@@ -206,13 +205,12 @@ impl Builder {
         } else {
             let k_2_pi = self.lit(FRAC_2_PI, line)?;
             let bias = self.lit_bits(SINCOS_BIAS.to_bits(), line)?;
-            let neg_bias = self.lit_bits(NEG_SINCOS_BIAS.to_bits(), line)?;
             let k_mpi2 = self.lit(NEG_FRAC_PI_2, line)?;
             let neg_half = self.lit(-0.5, line)?;
             let one = self.lit(1.0, line)?;
 
             let idx = self.push(Expr::Fma(x, k_2_pi, bias), line)?;
-            let coarse = self.push(Expr::FAdd(idx, neg_bias), line)?;
+            let coarse = self.push(Expr::FSub(idx, bias), line)?;
             let e = self.push(Expr::Fma(coarse, k_mpi2, x), line)?;
             let sin_tbl = self.push(Expr::SinTable(idx), line)?;
             let cos_tbl = self.push(Expr::CosTable(idx), line)?;
@@ -298,6 +296,20 @@ impl Builder {
                             return self.simplify(Fma(p, l1, m2), line, uses);
                         }
                     }
+                    // Fma(p, c1, Fma(q, c2, c3)) * c4 -> Fma(p, c1*c4, Fma(q, c2*c4, c3*c4))
+                    if let Fma(p, cp, rhs) = self.nodes[x]
+                        && let (Some(c1), Fma(q, cq, cb)) = (self.f32_val(cp), self.nodes[rhs])
+                        && let (Some(c2), Some(c3)) = (self.f32_val(cq), self.f32_val(cb))
+                    {
+                        let (k1, k2, k3) = (c1 * c, c2 * c, c3 * c);
+                        if k1.is_finite() && k2.is_finite() && k3.is_finite() {
+                            let l1 = self.lit(k1, line)?;
+                            let l2 = self.lit(k2, line)?;
+                            let l3 = self.lit(k3, line)?;
+                            let inner = self.simplify(Fma(q, l2, l3), line, uses)?;
+                            return self.simplify(Fma(p, l1, inner), line, uses);
+                        }
+                    }
                     // Fma(p, c1, c2) * c3 -> Fma(p, c1*c3, c2*c3)
                     if let Fma(p, cp, cb) = self.nodes[x]
                         && let (Some(c1), Some(c2)) = (self.f32_val(cp), self.f32_val(cb))
@@ -320,8 +332,10 @@ impl Builder {
                     if c == 0.0 {
                         return Some(a);
                     }
-                    let neg = self.lit(-c, line)?;
-                    return self.simplify(FAdd(a, neg), line, uses);
+                    if c.to_bits() != SINCOS_BIAS.to_bits() {
+                        let neg = self.lit(-c, line)?;
+                        return self.simplify(FAdd(a, neg), line, uses);
+                    }
                 }
                 // c - (p * q) -> Fma(p, -q, c) if const else FNma(p, q, c)
                 if let FMul(p, q) = self.nodes[b] {
@@ -426,8 +440,8 @@ impl Builder {
                     (_, Some((p, q, false))) => return self.simplify(Fma(p, q, x), line, uses),
                     (None, None) => {}
                 }
-                // Push addend into a single-use FMA chain ending in FMul:
-                // e.g. ((a*b + c*d) + e*f) + g -> Fma(e, f, Fma(a, b, Fma(c, d, g)))
+                // Push addend into a single-use FMA chain ending in FMul or constant bias:
+                // e.g. Fma(p, c1, Fma(q, c2, k1)) + Fma(u, k2, k3) -> Fma(p, c1, Fma(q, c2, Fma(u, k2, k1+k3)))
                 if let Some(absorbed) = self.try_absorb_add(x, y, line, uses, 4) {
                     return Some(absorbed);
                 }
@@ -487,11 +501,32 @@ impl Builder {
         match self.nodes[chain] {
             Expr::FMul(p, q) => self.simplify(Expr::Fma(p, q, addend), line, uses),
             Expr::Fma(a, b, c) => {
-                if let (Some(c1), Some(c2)) = (self.f32_val(c), self.f32_val(addend)) {
-                    let sum = c1 + c2;
-                    if sum.is_finite() {
-                        let k = self.lit(sum, line)?;
-                        return self.simplify(Expr::Fma(a, b, k), line, uses);
+                if let Some(c1) = self.f32_val(c) {
+                    if let Some(c2) = self.f32_val(addend) {
+                        let sum = c1 + c2;
+                        if sum.is_finite() {
+                            let k = self.lit(sum, line)?;
+                            return self.simplify(Expr::Fma(a, b, k), line, uses);
+                        }
+                    }
+                    // Fma(a, b, c1) + Fma(u, v, c2) -> Fma(a, b, Fma(u, v, c1 + c2))
+                    if uses.get(addend).copied().unwrap_or(2) <= 1
+                        && let Expr::Fma(u, v, c2_id) = self.nodes[addend]
+                        && let Some(c2) = self.f32_val(c2_id)
+                    {
+                        let sum = c1 + c2;
+                        if sum.is_finite() {
+                            let k = self.lit(sum, line)?;
+                            let inner = self.simplify(Expr::Fma(u, v, k), line, uses)?;
+                            return self.simplify(Expr::Fma(a, b, inner), line, uses);
+                        }
+                    }
+                    // Fma(a, b, c1) + FMul(u, v) -> Fma(a, b, Fma(u, v, c1))
+                    if uses.get(addend).copied().unwrap_or(2) <= 1
+                        && let Expr::FMul(u, v) = self.nodes[addend]
+                    {
+                        let inner = self.simplify(Expr::Fma(u, v, c), line, uses)?;
+                        return self.simplify(Expr::Fma(a, b, inner), line, uses);
                     }
                 }
                 let new_c = self.try_absorb_add(c, addend, line, uses, depth - 1)?;
@@ -852,8 +887,48 @@ void main() {
     frag = vec4(mix(vColor, uSky.rgb, vFog), 1.0);
 }";
 
+    const FILL_VS: &str = "#version 300 es
+in vec2 vertexPosition;
+in vec2 vertexTexCoord;
+uniform vec4 uLayer;
+out vec2 vUv;
+void main() {
+    vUv = vertexTexCoord * uLayer.zw + uLayer.xy;
+    gl_Position = vec4(vertexPosition, 0.0, 1.0);
+}";
+
+    const FILL_FS: &str = "#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec4 uTint;
+out vec4 frag;
+void main() {
+    vec4 t = texture(uTex, vUv);
+    frag = vec4(t.rgb * uTint.rgb, t.a * uTint.a);
+}";
+
+    const TEX_FS: &str = "#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTexA;
+uniform sampler2D uTexB;
+uniform vec4 uScale;
+uniform vec4 uOffA;
+uniform vec4 uOffB;
+out vec4 frag;
+void main() {
+    vec2 ua = vUv * uScale.xy;
+    vec2 ub = vUv * uScale.zw;
+    vec4 c = texture(uTexA, ua + uOffA.xy) + texture(uTexA, ua + uOffA.zw)
+           + texture(uTexB, ub + uOffB.xy) + texture(uTexB, ub + uOffB.zw);
+    frag = vec4(c.rgb * 0.25, 1.0);
+}";
+
     #[test]
     fn fast_opt_shrinks_benchmark_shaders() {
+        use crate::glsl::graphics::compile_sampled_fragment;
+        let dump_dir = std::env::var("G31_DUMP_ISA_DIR").ok();
         let legacy_alu = FragmentAlu {
             dual_alu: true,
             fau_pairs: true,
@@ -864,26 +939,38 @@ void main() {
             port_schedule: true,
             port_constants: true,
         };
+        let legacy_sample = crate::glsl::graphics::SampleAlu {
+            reuse: true,
+            direct_export: true,
+        };
         for (name, vs_src, fs_src) in [
             ("ALU", FULLSCREEN_VS, ALU_FS),
             ("GROUND", GROUND_VS, GROUND_FS),
             ("ROCK", ROCK_VS, ROCK_FS),
+            ("FILL", FILL_VS, FILL_FS),
+            ("TEX", FULLSCREEN_VS, TEX_FS),
         ] {
             let mut vs0 = compile_shader(Stage::Vertex, vs_src)
                 .or_else(|_| compile_uv_vertex(vs_src))
                 .unwrap();
-            let mut fs0 = compile_shader(Stage::Fragment, fs_src).unwrap();
+            let mut fs0 = compile_shader(Stage::Fragment, fs_src)
+                .or_else(|_| compile_sampled_fragment(fs_src))
+                .unwrap();
             vs0.enable_mesh_alu();
             fs0.set_fragment_alu(legacy_alu);
+            fs0.set_sample_alu(legacy_sample);
             let p0 = link(&vs0, &fs0).unwrap();
 
             let mut vs1 = compile_shader(Stage::Vertex, vs_src)
                 .or_else(|_| compile_uv_vertex(vs_src))
                 .unwrap();
-            let mut fs1 = compile_shader(Stage::Fragment, fs_src).unwrap();
+            let mut fs1 = compile_shader(Stage::Fragment, fs_src)
+                .or_else(|_| compile_sampled_fragment(fs_src))
+                .unwrap();
             vs1.enable_mesh_alu();
             vs1.enable_fast_opt();
             fs1.set_fragment_alu(legacy_alu);
+            fs1.set_sample_alu(legacy_sample);
             fs1.enable_fast_opt();
             let p1 = link(&vs1, &fs1).unwrap();
 
@@ -900,6 +987,17 @@ void main() {
                 p1.fragment_tuples(),
                 s1.groups,
             );
+            if let Some(dir) = &dump_dir {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(
+                    format!("{dir}/{name}.vs.bin"),
+                    &p1.code()[..p1.fragment_entry() - 112],
+                );
+                let _ = std::fs::write(
+                    format!("{dir}/{name}.fs.bin"),
+                    &p1.code()[p1.fragment_entry()..p1.code().len() - 112],
+                );
+            }
             assert!(
                 fs1_bytes <= fs0_bytes,
                 "{name} FS grew: {fs0_bytes} -> {fs1_bytes}"
