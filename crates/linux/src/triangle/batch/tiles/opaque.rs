@@ -2,6 +2,7 @@
 //! The upper bound is on covered fragment tiles, not measured GPU ticks.
 //! Charge every triangle including both jobs in every explicit clear.
 use super::*;
+mod corners;
 use crate::triangle::{pass, sampled};
 use g31_bifrost::{ClearPass, Color, Depth, Layout, Surface, Target, raster::ForwardPixels};
 
@@ -64,6 +65,7 @@ pub struct OpaqueBudget {
     work: u64,
     clipped: bool,
     boundary: u64,
+    corners: Option<corners::Corners>,
 }
 
 fn shader(p: &Program) -> bool {
@@ -96,6 +98,7 @@ impl OpaqueBudget {
             work: 0,
             clipped: false,
             boundary: 0,
+            corners: None,
         };
         let clear = pass::clear_shader().ok()?;
         if !shader(clear) || !budget.charge(clear, budget.tiles * clears as u64 * 2) {
@@ -107,23 +110,45 @@ impl OpaqueBudget {
         Some(budget)
     }
 
+    /// Like the clipped policy, with an additional discrete bound for
+    /// batches made entirely of exact viewport-corner triangles.
+    pub fn with_corner_tiles(size: [u32; 2], clears: usize) -> Option<Self> {
+        let mut value = Self::new(size, clears)?;
+        value.clip_to_framebuffer();
+        value.corners = corners::Corners::new(size, pass::clear_shader().ok()?, clears);
+        Some(value)
+    }
+
+    fn totals(&self) -> (u64, u64) {
+        self.corners
+            .as_ref()
+            .map_or((self.work, self.boundary), corners::Corners::totals)
+    }
+
     /// Cost and work-limited capacity for repetitions of a single
     /// complete pass. Only valid for a budget initialized with one
     /// separating clear. The first repetition uses the initial load.
     /// Prediction cannot authorize a draw. The actual sequence is
     /// checked both during recording and on its final hardware packets.
     pub fn repeat_estimate(&self) -> Option<(u64, usize)> {
-        if self.boundary == 0 || self.work <= self.boundary || self.work > ROW_BUDGET {
-            return None;
-        }
-        Some((
-            self.work,
-            ((ROW_BUDGET + self.boundary) / self.work) as usize,
-        ))
+        Self::estimate(self.totals())
     }
 
-    /// Refine application geometry only. All explicit clears retain the
-    /// original charge and every primitive keeps its two-tile margin.
+    /// Keep the clipped alternative even when an exact corner proof
+    /// succeeds. A larger capacity may just move a split earlier or later.
+    pub fn without_corner_estimate(&self) -> Option<(u64, usize)> {
+        Self::estimate((self.work, self.boundary))
+    }
+
+    fn estimate((work, boundary): (u64, u64)) -> Option<(u64, usize)> {
+        if boundary == 0 || work <= boundary || work > ROW_BUDGET {
+            return None;
+        }
+        Some((work, ((ROW_BUDGET + boundary) / work) as usize))
+    }
+
+    /// The clipped estimate retains the original clear price. Only the
+    /// separate all-corner proof may also refine those triangles.
     pub fn clip_to_framebuffer(&mut self) {
         self.clipped = true;
     }
@@ -136,7 +161,7 @@ impl OpaqueBudget {
         self.work = self
             .work
             .saturating_add((cost as u64).saturating_mul(tiles));
-        self.work <= ROW_BUDGET
+        self.totals().0 <= ROW_BUDGET
     }
 
     pub fn include(&mut self, p: &Program, s: &RasterState, points: &[[[f32; 2]; 3]]) -> bool {
@@ -165,7 +190,19 @@ impl OpaqueBudget {
         if !valid {
             return false;
         }
-        let tiles = if self.clipped && x == 0 && y == 0 && [w as u32, h as u32] == self.size {
+        let full = x == 0 && y == 0 && [w as u32, h as u32] == self.size;
+        if let Some(corners) = self.corners.as_mut()
+            && (!full
+                || !corners.add(
+                    points,
+                    (fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64,
+                ))
+        {
+            // A single unsupported primitive cancels *all* discounts,
+            // including those on earlier draws and intermediate clears.
+            self.corners = None;
+        }
+        let tiles = if self.clipped && full {
             points.iter().fold(0u64, |sum, triangle| {
                 sum.saturating_add(clipped_tiles(self.size, triangle, self.tiles))
             })
@@ -285,7 +322,21 @@ impl Plan<'_> {
         let clears = (0..self.draws.len())
             .filter(|&i| self.forward.clear(i))
             .count();
-        let mut budget = OpaqueBudget::new(size, clears / 2).ok_or_else(error)?;
+        // Clear expansion normally supplies the default full viewport.
+        // Decline the additional proof for any other clear viewport.
+        let corners = self.forward.clip_budget
+            && self.forward.corner_budget
+            && self
+                .states
+                .iter()
+                .enumerate()
+                .all(|(i, s)| !self.forward.clear(i) || s.viewport.is_none());
+        let mut budget = if corners {
+            OpaqueBudget::with_corner_tiles(size, clears / 2)
+        } else {
+            OpaqueBudget::new(size, clears / 2)
+        }
+        .ok_or_else(error)?;
         if self.forward.clip_budget {
             budget.clip_to_framebuffer();
         }

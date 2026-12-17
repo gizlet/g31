@@ -38,6 +38,33 @@ impl Footprint {
     }
 }
 
+/// A homogeneous forecast is safe to compare past two targets only
+/// while every simulated batch can fill without forcing an earlier
+/// global storage drain. Charge an extra metadata entry per target to
+/// cover the tentative packet in fits(), including an append.
+pub(super) fn forecast_limit(cost: Cost, limit: usize) -> usize {
+    if !(2..=g31_linux::MAX_PACKED_DRAWS).contains(&limit)
+        || !(1..=MAX_BYTES).contains(&cost.bytes)
+        || !(1..=g31_linux::MAX_PACKED_DRAWS).contains(&cost.packets)
+        || !(1..=MAX_TRIANGLES).contains(&cost.triangles)
+    {
+        return 2;
+    }
+    let mut one = Footprint::default();
+    one.add(
+        cost.bytes * limit,
+        cost.packets * limit,
+        cost.triangles * limit,
+        limit - 1,
+    );
+    one.add(0, 0, 0, 0);
+    MAX_TARGETS
+        .min(2 * MAX_BYTES / one.bytes)
+        .min(2 * g31_linux::MAX_PACKED_DRAWS / one.packets)
+        .min(2 * MAX_TRIANGLES / one.triangles)
+        .max(2)
+}
+
 pub(super) fn fits<'a>(
     existing: impl Iterator<Item = &'a Draws>,
     input: &Inputs,

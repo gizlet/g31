@@ -119,6 +119,7 @@ struct View {
     pool: Option<BatchPool>,
     forward_pixels: bool,
     clip_budget: bool,
+    corner_budget: bool,
     trace: Option<Arc<trace::Scope>>,
 }
 

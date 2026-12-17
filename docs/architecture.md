@@ -512,21 +512,46 @@ For example, at 640 × 480 a triangle along the full diagonal is charged
 896-tile triangles. The [boundary tests](../crates/linux/src/triangle/batch/tiles/opaque/tests.rs)
 exercise a one-ULP change that crosses the original work ceiling.
 
-With this coverage option enabled, `G31_GL_ADAPT_BUDGET=1` compares
-two possible batch capacities using the previous complete window of
-similar passes. It [simulates both partitions](../crates/core/src/gl/vertex/handoff/batch/burst.rs)
-with the same two target slots. When either fills, both nonempty slots
-contribute to the predicted submission count. The first draw uses the
-attachment load. Additional passes each pay for their separating clear.
-The packet, memory and primitive limits apply to both estimates.
+With adaptive scheduling enabled, `G31_GL_CORNER_BUDGET=1` can use
+a [closed tile count](../crates/linux/src/triangle/batch/tiles/opaque/corners.rs)
+when every triangle has three distinct exact viewport corners. Each
+dimension must consist of at least three whole tiles. The viewport
+must cover the target. Verified intermediate clear pairs must use
+the built-in full-size geometry and the default viewport. The original
+clipped total is accumulated alongside the discrete count. A later
+non-corner triangle cancels the new estimate for the entire batch,
+including earlier clears.
 
-A cold window may try the larger capacity. On a matching window the
-larger capacity is selected only if it would have submitted fewer pairs.
+Reflect a right triangle until the interior satisfies
+`xH + yW <= WH` in tile coordinates. A tile at integer origin (i,j)
+can intersect the triangle with a full extra tile of guard on every
+edge only if `(i-1)H + (j-1)W <= WH`. Count equality. This accounts
+for the full extent of each closed tile and an additional tile for
+snapping, helper invocations and sample placement. The vertex shader,
+code cost, job references and the work ceiling are unchanged.
+
+With `G31_GL_CLIP_BUDGET=1`, `G31_GL_ADAPT_BUDGET=1` compares the
+ordinary and clipped capacities using the previous complete window of
+similar passes. The optional corner bound adds a third candidate while
+retaining both earlier choices. It [simulates each partition](../crates/core/src/gl/vertex/handoff/batch/burst.rs)
+with the observed target order. When one fills, every nonempty slot
+contributes to the predicted submission count. The first draw uses the
+attachment load. Additional passes each pay for their separating clear.
+The packet, memory and primitive limits apply to every estimate.
+
+A cold window may try the clipped capacity. On a matching window the
+least expansive bound with the fewest predicted submissions wins.
+For example, a repeated ten-pass sequence split into 5+5 takes the
+same number of submissions as 6+4. The scheduler keeps 5+5.
 An external drain seals the observation. A capacity split continues it
 only after the following append succeeds. Changes of cost, attachment
-generation, aliases or a third target can discard the prediction. The
-state holds two target identities and two sets of counters, with no
-command, BO or texture references. It cannot postpone a flush or skip
+generation, aliases or an unexpected peer can discard the prediction.
+The two common target identities are inline. With retained passes and
+an additional corner capacity, more identities can be recorded if
+all simulated groups could fill under the global recording limits.
+The table never exceeds 32 entries and holds no command, BO or texture
+references. A failed metadata reservation disables the prediction.
+Prediction cannot postpone a flush or skip
 the real admission and hardware-packet checks. The previous window
 does not predict a workload change or guarantee a shorter frame.
 
@@ -756,8 +781,12 @@ A texture range that ends in a partial texel excludes the partial texel.
 [Upload](../crates/linux/src/triangle/raster/texels.rs) places the frozen
 bytes and a 40-byte fragment attribute table in separate allocations.
 Both are charged to the texture budget through retirement. The shader
-uses the pushed texel count to select a safe address for LEA_ATTR and
-uses LD_CVT to load the texel. An out-of-range coordinate reads from the
+uses the pushed texel count to select a bounded index. On v7 the
+fragment instruction pair selects the primary attribute table with
+`DTSEL_IMM.attribute_1` and forwards the index through T to
+`LEA_ATTR_IMM.auto`. The following `LD_CVT.v4` loads the texel. The
+submission check validates this exact pair and both scoreboard waits.
+An out-of-range coordinate reads from the
 start of the valid view and returns zero. [Both job chains](../crates/linux/src/triangle/texel.rs)
 retain the table and the exact data interval. The batch validator checks
 the descriptor bytes, ownership, renderer state and relocations.

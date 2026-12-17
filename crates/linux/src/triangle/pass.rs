@@ -508,6 +508,7 @@ impl Device {
         );
         forward.bound_work = bound_work;
         forward.clip_budget = bound_work && self.1.clip_budget;
+        forward.corner_budget = forward.clip_budget && self.1.corner_budget;
         for (op, color) in ops.iter().zip(&colors) {
             match op {
                 RenderOp::Draw(d) => {

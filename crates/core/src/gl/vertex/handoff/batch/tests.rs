@@ -77,24 +77,26 @@ fn only_a_successful_continuation_can_carry_history_across_a_capacity_split() {
     let cost = Cost {
         ordinary: 140,
         clipped: 110,
+        corners: 110,
         triangles: 2,
         packets: 1,
         bytes: 64,
     };
     let mut history = History::default();
     for _ in 0..4 {
-        assert!(history.observe(a, cost, 4, 5));
+        assert_eq!(history.observe(a, cost, [4, 5, 5]), Bound::Clipped);
     }
-    assert!(slots.history.get().is_none());
+    assert!(slots.history.take().is_none());
     slots.history.set(Some(history));
     // The original four-pass window fills either schedule equally.
     slots.submit(true).unwrap();
-    let mut observed = slots.history.get().unwrap();
-    assert!(!observed.observe(a, cost, 4, 5));
+    let mut observed = slots.history.take().unwrap();
+    assert_eq!(observed.observe(a, cost, [4, 5, 5]), Bound::Ordinary);
     // Simulate an empty prefix after the target has been detached. If
     // the following reservation fails there is no replacement history.
+    slots.history.set(Some(observed));
     slots.submit(false).unwrap();
-    assert!(slots.history.get().is_none());
+    assert!(slots.history.take().is_none());
 }
 
 fn clear(red: u8) -> RectClear {
@@ -210,8 +212,13 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
         assert_eq!(error(), 0);
         current(|c| {
             let i = &mut c.inputs;
-            let (cost, normal, clipped) = Cost::estimate(size, i).unwrap();
-            assert_eq!((normal, clipped), (4, 5));
+            let (cost, limits) = Cost::estimate(size, i, false).unwrap();
+            let (detailed, all) = Cost::estimate(size, i, true).unwrap();
+            assert_eq!(all, [4, 5, 6]);
+            assert_eq!(detailed.clipped, cost.clipped);
+            assert!(detailed.corners < detailed.clipped);
+            draws.corner_budget = false;
+            assert_eq!(limits, [4, 5, 5]);
             assert_eq!((cost.triangles, cost.packets), (2, 1));
             assert!(cost.ordinary > cost.clipped);
             draws.clip_budget = false;
@@ -221,11 +228,19 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
             assert_eq!(draws.accepts(size, i), n <= 4, "pass {n}");
             draws.clip_budget = true;
             assert_eq!(draws.accepts(size, i), n <= 5, "clipped pass {n}");
+            draws.corner_budget = true;
+            assert!(draws.accepts(size, i));
+            if n == 6 {
+                let save = i.pending[0].vertices[1][2][1];
+                i.pending[0].vertices[1][2][1] = save.next_down();
+                assert!(!draws.accepts(size, i));
+                i.pending[0].vertices[1][2][1] = save;
+            }
             if n == 4 || n == 5 {
                 let save = i.pending[0].vertices[1][2][1];
                 i.pending[0].vertices[1][2][1] = 1.001;
                 assert!(!draws.accepts(size, i));
-                assert!(Cost::estimate(size, i).is_none());
+                assert!(Cost::estimate(size, i, false).is_none());
                 i.pending[0].vertices[1][2][1] = save;
                 let prior = draws.packets[0].vertices[0][0][0];
                 draws.packets[0].vertices[0][0][0] = -2.;
@@ -263,7 +278,17 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
     // SAFETY: the array remains live through the last capture.
     unsafe { attribute(0, 2, 0x1406, 0, 0, points.as_ptr().cast()) };
     enabled(0);
-    for (targets, pairs) in [(2, 6), (4, 8), (6, 6), (8, 8), (12, 12), (24, 24)] {
+    for (targets, pairs, clip_budget, corner_budget) in
+        [(2, 6), (4, 8), (6, 6), (8, 8), (12, 12), (24, 24)]
+            .into_iter()
+            .flat_map(|(n, k)| {
+                [
+                    (n, k, false, false),
+                    (n, k, true, false),
+                    (n, if n <= 4 { 4 } else { k }, true, true),
+                ]
+            })
+    {
         for retain in [false, true] {
             let mut pending = Vec::<(Target, Draws, u8)>::new();
             let mut actual = vec![Vec::new(); targets];
@@ -276,6 +301,10 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
                     assert_eq!(draws.triangles, 2 * draws.packets.len());
                     assert_eq!(draws.packets.len(), 1 + draws.clears.len());
                     assert_eq!(draws.images.len(), draws.packets.len());
+                    if corner_budget {
+                        assert!(draws.packets.len() <= 6);
+                        assert!(draws.triangles + 2 * draws.clears.len() <= MAX_TRIANGLES);
+                    }
                     out.push(red);
                     for (i, (at, r)) in draws.clears.iter().enumerate() {
                         assert_eq!(*at, (i + 1) * 2);
@@ -303,6 +332,8 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
                         }
                         let fresh = Draws {
                             clear_work: true,
+                            clip_budget,
+                            corner_budget,
                             ..Draws::default()
                         };
                         assert!(fresh.accepts(size, i));
@@ -316,7 +347,11 @@ fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
                 });
             }
             drain(&mut pending);
-            assert_eq!(jobs, if retain || targets == 2 { pairs } else { 24 });
+            assert_eq!(
+                jobs,
+                if retain || targets == 2 { pairs } else { 24 },
+                "targets={targets} retain={retain} clip={clip_budget} corners={corner_budget}"
+            );
             for (index, stream) in actual.into_iter().enumerate() {
                 let expected: Vec<_> = (index as u8..24).step_by(targets).collect();
                 assert_eq!(stream, expected);
@@ -376,4 +411,70 @@ fn additional_targets_cannot_alias_a_tail_or_exceed_the_original_total_budgets()
         Ok(())
     });
     assert_eq!(error(), 0);
+}
+
+#[test]
+fn a_full_target_still_causes_an_internal_split_at_the_global_storage_limit() {
+    let (_ctx, error) = texture_program();
+    let points = [
+        [-1f32, -1.],
+        [1., -1.],
+        [1., 1.],
+        [-1., -1.],
+        [1., 1.],
+        [-1., 1.],
+        [-1., -1.],
+        [1., -1.],
+        [1., 1.],
+    ];
+    let size = [640, 320];
+    configure(size[0], size[1], true);
+    // SAFETY: all nine vertices remain valid throughout the captures.
+    unsafe { attribute(0, 2, 0x1406, 0, 0, points.as_ptr().cast()) };
+    enabled(0);
+    let mut pending = Vec::<(Target, Draws)>::new();
+    for frame in 0..=54 {
+        let mut next = target(1 + 2 * (frame % 9) as u64);
+        next.size = size;
+        begin(frame);
+        unsafe { arrays(TRIANGLES, 0, 9) };
+        assert_eq!(error(), 0);
+        current(|c| {
+            let i = &mut c.inputs;
+            let (cost, limits) = Cost::estimate(size, i, true).unwrap();
+            assert_eq!(limits, [4, 5, 6]);
+            assert_eq!((cost.triangles, cost.packets), (3, 1));
+            assert_eq!(lane::forecast_limit(cost, limits[2]), 9);
+            let (action, external) = choose(pending.iter().map(|(t, d)| (*t, d)), i, next, true)?;
+            if frame == 54 {
+                // 9 * (6*3 + 5*2) = 252 resident triangles. Appending a
+                // further pass would need 257. A global drain would also
+                // fit the split, but it must not seal the history.
+                assert!(!lane::fits(pending.iter().map(|(_, d)| d), i, true));
+                assert!(!pending[0].1.accepts(size, i));
+                assert!(matches!(action, Action::Drain));
+                assert!(!external);
+                return Ok(());
+            }
+            let at = match action {
+                Action::Begin => {
+                    let fresh = Draws {
+                        clear_work: true,
+                        clip_budget: true,
+                        corner_budget: true,
+                        ..Default::default()
+                    };
+                    assert!(fresh.accepts(size, i));
+                    pending.push((next, fresh));
+                    pending.len() - 1
+                }
+                Action::Append(index) => index,
+                Action::Drain => panic!("early drain at {frame}"),
+            };
+            let draws = &mut pending[at].1;
+            draws.reserve(1)?;
+            draws.append(i, vec![None], clear(frame as u8));
+            Ok(())
+        });
+    }
 }

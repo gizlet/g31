@@ -10,6 +10,7 @@ mod lane;
 use lane::Lane;
 
 type History = burst::Burst<Cost>;
+use burst::Bound;
 
 const LOST: u32 = 0x507;
 const MAX_BYTES: usize = 2 << 20;
@@ -22,8 +23,8 @@ const MAX_TRIANGLES: usize = 128;
 pub(in crate::gl::vertex) struct OpenBatches {
     slots: RefCell<Vec<Lane>>,
     failed: Cell<bool>,
-    // Bounded metadata only. Committing a successful capture must not
-    // allocate after transferring the owner's pending draws.
+    // Move the bounded prediction state between captures. Allocating
+    // target metadata is allowed only before transferring pending draws.
     history: Cell<Option<History>>,
 }
 
@@ -98,6 +99,7 @@ struct Draws {
     clear_pool: bool,
     clear_work: bool,
     clip_budget: bool,
+    corner_budget: bool,
     packets: Vec<Packet>,
     images: Vec<Option<Prepared>>,
     // Indices count triangles, before inserting the intermediate clears.
@@ -110,15 +112,20 @@ struct Draws {
 struct Cost {
     ordinary: u64,
     clipped: u64,
+    corners: u64,
     triangles: usize,
     packets: usize,
     bytes: usize,
 }
 
 impl Cost {
-    fn estimate(size: [u32; 2], inputs: &Inputs) -> Option<(Self, usize, usize)> {
+    fn estimate(size: [u32; 2], inputs: &Inputs, corners: bool) -> Option<(Self, [usize; 3])> {
         let mut ordinary = g31_linux::OpaqueBudget::new(size, 1)?;
-        let mut clipped = g31_linux::OpaqueBudget::new(size, 1)?;
+        let mut clipped = if corners {
+            g31_linux::OpaqueBudget::with_corner_tiles(size, 1)?
+        } else {
+            g31_linux::OpaqueBudget::new(size, 1)?
+        };
         clipped.clip_to_framebuffer();
         for p in &inputs.pending {
             let state = eligible_raster(size, p)?;
@@ -129,10 +136,12 @@ impl Cost {
             }
         }
         let (normal_work, normal_capacity) = ordinary.repeat_estimate()?;
-        let (clipped_work, clip_capacity) = clipped.repeat_estimate()?;
+        let (clipped_work, clip_capacity) = clipped.without_corner_estimate()?;
+        let (corner_work, corner_capacity) = clipped.repeat_estimate()?;
         let cost = Self {
             ordinary: normal_work,
             clipped: clipped_work,
+            corners: corner_work,
             triangles: inputs.operation_count(),
             packets: inputs.pending.len(),
             bytes: inputs.packet_bytes(),
@@ -140,7 +149,8 @@ impl Cost {
         let cap = ((MAX_TRIANGLES + 2) / cost.triangles.checked_add(2)?)
             .min(g31_linux::MAX_PACKED_DRAWS.checked_div(cost.packets)?)
             .min(MAX_BYTES.checked_div(cost.bytes)?);
-        Some((cost, normal_capacity.min(cap), clip_capacity.min(cap)))
+        let limits = [normal_capacity, clip_capacity, corner_capacity];
+        Some((cost, limits.map(|limit| limit.min(cap))))
     }
 }
 
@@ -191,7 +201,12 @@ impl Draws {
     // No new path for a single draw or a previously ineligible first
     // pass. Only extend an already admissible batch of frozen packets.
     fn prove(&self, size: [u32; 2], inputs: &Inputs, clears: usize) -> bool {
-        let Some(mut budget) = g31_linux::OpaqueBudget::new(size, clears) else {
+        let make = if self.corner_budget && self.clip_budget {
+            g31_linux::OpaqueBudget::with_corner_tiles
+        } else {
+            g31_linux::OpaqueBudget::new
+        };
+        let Some(mut budget) = make(size, clears) else {
             return false;
         };
         if self.clip_budget {
@@ -340,7 +355,7 @@ impl Batch {
     }
 }
 
-// External boundaries end the two-target predictor's history. A work-only
+// External boundaries end the predictor's history. A work-only
 // split is a continuation. No prediction ever admits additional work.
 fn choose<'a>(
     batches: impl Iterator<Item = (Target, &'a Draws)> + Clone,
@@ -349,23 +364,28 @@ fn choose<'a>(
     retain: bool,
 ) -> Result<(Action, bool)> {
     let action = select(batches.clone().map(|(t, _)| t), target, retain);
-    let append = matches!(action, Action::Append(_));
-    if matches!(action, Action::Drain)
-        || retain
-            && batches.clone().count() + usize::from(!append) > 2
-            && !lane::fits(batches.clone().map(|(_, d)| d), i, append)
-    {
+    if matches!(action, Action::Drain) {
         return Ok((Action::Drain, true));
     }
+    // A full target already forces an internal split. The incoming
+    // packet belongs to the next group, so it cannot turn that split
+    // into an external storage boundary for the predictor.
     if let Action::Append(index) = action
         && !batches
-            .into_iter()
+            .clone()
             .nth(index)
             .ok_or(LOST)?
             .1
             .accepts(target.size, i)
     {
         return Ok((Action::Drain, false));
+    }
+    let append = matches!(action, Action::Append(_));
+    if retain
+        && batches.clone().count() + usize::from(!append) > 2
+        && !lane::fits(batches.map(|(_, d)| d), i, append)
+    {
+        return Ok((Action::Drain, true));
     }
     Ok((action, false))
 }
@@ -425,29 +445,37 @@ pub(super) fn append(
         target,
         c.retain_passes,
     )?;
-    // Simulate both choices before touching the stream. Only publish
+    // Simulate all eligible bounds before touching the stream. Only publish
     // this update after successful capture and append. A split caused
     // solely by capacity must not terminate the observation window.
     let mut history = c
         .adapt_budget
-        .then(|| i.open_batches.history.get().unwrap_or_default());
-    let clip_budget = if let Some(h) = history.as_mut() {
+        .then(|| i.open_batches.history.take().unwrap_or_default());
+    let bound = if let Some(h) = history.as_mut() {
         if external {
             h.seal();
         }
-        if let Some((cost, normal, clipped)) = Cost::estimate(target.size, i) {
-            h.observe(target, cost, normal, clipped)
+        if let Some((cost, limits)) = Cost::estimate(target.size, i, c.corner_budget) {
+            let max_targets = if c.corner_budget && c.retain_passes && limits[2] > limits[1] {
+                lane::forecast_limit(cost, limits[2])
+            } else {
+                2
+            };
+            h.observe_up_to(target, cost, limits, max_targets)
         } else {
             h.invalidate();
-            false
+            Bound::Ordinary
         }
+    } else if c.clip_budget {
+        Bound::Clipped
     } else {
-        c.clip_budget
+        Bound::Ordinary
     };
     let mut fresh = Draws {
         clear_pool: c.clear_pool,
         clear_work: c.clear_work,
-        clip_budget,
+        clip_budget: bound != Bound::Ordinary,
+        corner_budget: bound == Bound::Corners,
         ..Default::default()
     };
     let n = i.pending.len();
@@ -490,7 +518,9 @@ pub(super) fn append(
         } else {
             device
         };
-        let device = if fresh.clip_budget {
+        let device = if fresh.corner_budget {
+            device.with_corner_budget()
+        } else if fresh.clip_budget {
             device.with_clipped_budget()
         } else {
             device

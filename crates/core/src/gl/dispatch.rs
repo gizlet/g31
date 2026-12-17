@@ -190,6 +190,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         && enabled("G31_GL_CLEAR_WORK");
     binding.clip_budget = binding.clear_work && enabled("G31_GL_CLIP_BUDGET");
     binding.adapt_budget = binding.clip_budget && enabled("G31_GL_ADAPT_BUDGET");
+    binding.corner_budget = binding.adapt_budget && enabled("G31_GL_CORNER_BUDGET");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
@@ -1191,6 +1192,10 @@ mod tests {
                         && enabled("G31_GL_RETAIN_PASSES")
                 );
                 assert_eq!(c.clip_budget, c.clear_work && enabled("G31_GL_CLIP_BUDGET"));
+                assert_eq!(
+                    c.corner_budget,
+                    c.adapt_budget && enabled("G31_GL_CORNER_BUDGET")
+                );
                 assert_eq!(
                     c.adapt_budget,
                     c.clip_budget && enabled("G31_GL_ADAPT_BUDGET")

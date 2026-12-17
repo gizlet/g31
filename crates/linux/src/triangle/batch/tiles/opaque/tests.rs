@@ -232,14 +232,35 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         heap: buffers[3].gpu_va,
         target: buffers[4].gpu_va,
     };
-    for (n, depth, clip) in [
-        (4, true, false),
-        (4, false, false),
-        (5, true, false),
-        (5, true, true),
-        (5, false, true),
-        (6, true, true),
+    for (n, depth, clip, corners) in [
+        (4, true, false, false),
+        (4, false, false, false),
+        (5, true, false, false),
+        (5, true, true, false),
+        (5, false, true, false),
+        (6, true, true, false),
+        (6, true, true, true),
+        (6, false, true, true),
+        (7, true, true, true),
     ] {
+        // Exercise the same closed arithmetic with real 11-level
+        // U-interleaved texture descriptors as well as the linear probe.
+        let view = |mut t: TextureInfo| {
+            if corners && !depth {
+                t.size = [1024, 1024];
+                t.levels = 11;
+                t.mapping.size = u64::from(crate::utiled_texture_bytes(t.size, 11).unwrap());
+                t.source = crate::triangle::raster::TextureSource::UTiled(None);
+                t.sampler = crate::Sampler {
+                    min: crate::Filter::Linear,
+                    mag: crate::Filter::Linear,
+                    mip: Some(crate::Filter::Linear),
+                    wrap: [crate::Wrap::Repeat; 2],
+                };
+            }
+            t
+        };
+        let (primary, second) = (view(primary), view(second));
         let mut draws = Vec::new();
         let mut policy = forward::Policy::new(true);
         for i in 0..n {
@@ -296,9 +317,22 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         let before = plan.encode(va, 0x209).unwrap();
         plan.forward.bound_work = true;
         plan.forward.clip_budget = clip;
+        plan.forward.corner_budget = corners;
         let mut packet = plan.encode(va, 0x209).unwrap();
         assert_eq!(packet.draws.len(), 4 * n - 2);
         assert!(before.draws == packet.draws && before.fragment == packet.fragment);
+        if corners && n == 6 {
+            // The same numerical viewport would encode the same corners,
+            // but only an internal clear with its default state qualifies.
+            assert!(plan.forward.clear(2));
+            assert!(plan.states[2].viewport.is_none());
+            plan.states[2].viewport = Some([0, 0, SIZE[0] as i32, SIZE[1] as i32]);
+            assert!(plan.graph(&packet, buffers).is_err());
+            plan.states[2].viewport = None;
+            plan.forward.corner_budget = false;
+            assert!(plan.graph(&packet, buffers).is_err());
+            plan.forward.corner_budget = true;
+        }
         let verify = |packet: &Packet| -> io::Result<()> {
             let (space, a, b) = plan.graph(packet, buffers)?;
             assert_eq!(space.check(&a).unwrap().handles(), [1, 3, 4, 7, 8]);
@@ -310,7 +344,13 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
             assert_eq!(space.check(&b).unwrap().handles(), handles);
             Ok(())
         };
-        if n > if clip { 5 } else { 4 } {
+        if n > if corners {
+            6
+        } else if clip {
+            5
+        } else {
+            4
+        } {
             assert!(verify(&packet).is_err());
             continue;
         }
@@ -331,6 +371,17 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
                 }
             );
             let words = (ptr(g, 496) >> 15 & 127) as usize * 2;
+            // Require the exact Renderer Properties word. In particular
+            // reject dropping bit 11 on a filtered draw or inventing it
+            // on the immediately adjacent constant-color clear.
+            if corners {
+                for bit in 0..32 {
+                    let byte = 528 + bit / 8;
+                    packet.draws[i][byte] ^= 1 << (bit % 8);
+                    assert!(verify(&packet).is_err(), "draw={i} renderer bit={bit}");
+                    packet.draws[i][byte] ^= 1 << (bit % 8);
+                }
+            }
             for j in 6..words {
                 let byte = triangle::VS_PUSH + 4 * j;
                 packet.draws[i][byte] ^= 1;
@@ -382,6 +433,52 @@ fn support_rounding_at_the_last_admissible_pair_survives_y_reflection() {
                 assert_eq!(budget.include(&p, &state, &pair), expected);
                 assert_eq!(budget.work, if expected { 524134 } else { 524644 });
             }
+        }
+    }
+}
+
+#[test]
+fn one_late_non_corner_restores_original_accounting_including_every_clear() {
+    let p = link_xy(DIRECT);
+    for size in [SIZE, [480, 640]] {
+        for flip_y in [false, true] {
+            let state = RasterState {
+                flip_y,
+                ..Default::default()
+            };
+            let mut exact = OpaqueBudget::with_corner_tiles(size, 5).unwrap();
+            for _ in 0..6 {
+                assert!(exact.include(&p, &state, &TRI));
+            }
+            assert_eq!(exact.totals().0, 523110);
+            assert!(exact.work > ROW_BUDGET);
+            assert!(!exact.include(&p, &state, &TRI));
+            let forecast = |points: &[[[f32; 2]; 3]]| {
+                let mut trial = OpaqueBudget::with_corner_tiles(size, 1).unwrap();
+                assert!(trial.include(&p, &state, points));
+                trial.repeat_estimate().unwrap().1
+            };
+            assert_eq!(forecast(&TRI), 6);
+            let mut alternate = TRI;
+            alternate[1][2][0] = (-1f32).next_up();
+            assert_eq!(forecast(&alternate), 5);
+            let mut fallback = OpaqueBudget::with_corner_tiles(size, 5).unwrap();
+            for _ in 0..5 {
+                assert!(fallback.include(&p, &state, &TRI));
+            }
+            assert!(!fallback.include(&p, &state, &alternate));
+            assert_eq!(fallback.totals().0, fallback.work);
+            assert!(fallback.work > ROW_BUDGET);
+            let mut limited = OpaqueBudget::with_corner_tiles(size, 1).unwrap();
+            assert!(limited.include(
+                &p,
+                &RasterState {
+                    viewport: Some([1, 1, size[0] as i32 - 1, size[1] as i32 - 1]),
+                    ..state
+                },
+                &TRI
+            ));
+            assert!(limited.corners.is_none());
         }
     }
 }

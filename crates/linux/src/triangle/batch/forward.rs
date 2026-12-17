@@ -11,6 +11,12 @@ impl Device {
         self
     }
 
+    /// Enable the additional full-viewport lattice count on this view.
+    pub fn with_corner_budget(mut self) -> Self {
+        self.1.corner_budget = true;
+        self.with_clipped_budget()
+    }
+
     /// Enable forward pixel kill on this device view's eligible GL passes.
     /// No state is changed on the render file or any sibling device view.
     pub fn with_forward_pixel_kill(&self) -> Self {
@@ -27,6 +33,7 @@ pub(in crate::triangle) struct Policy {
     enabled: bool,
     pub(in crate::triangle) bound_work: bool,
     pub(in crate::triangle) clip_budget: bool,
+    pub(in crate::triangle) corner_budget: bool,
     clears: [u64; input::MAX_BATCH_DRAWS.div_ceil(64)],
 }
 impl Policy {
