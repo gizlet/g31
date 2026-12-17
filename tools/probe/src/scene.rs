@@ -1,6 +1,6 @@
 //! One native draw per batch. Change only the admission depth, never
 //! the target rotation, visible work or number of submitted frames.
-use g31_linux::{Buffer, Device, Fence, MemoryKind, Triangle};
+use g31_linux::{Buffer, Device, Fence, MemoryKind, Triangle, TriangleCode};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 
@@ -12,6 +12,23 @@ const POISON: u8 = 0x39;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const WARMUP: usize = 4;
 const MAX_FRAMES: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Code {
+    Fresh,
+    Shared,
+    Split,
+}
+
+impl Code {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Code::Fresh => "fresh",
+            Code::Shared => "shared",
+            Code::Split => "split",
+        }
+    }
+}
 
 fn clock(id: libc::clockid_t) -> io::Result<u64> {
     let mut t = std::mem::MaybeUninit::<libc::timespec>::uninit();
@@ -99,6 +116,7 @@ impl Drop for Slot {
 
 fn play(
     targets: &[Buffer; 2],
+    code: &[TriangleCode],
     rows: &mut [Frame],
     depth: usize,
     first: u64,
@@ -126,7 +144,11 @@ fn play(
             let draw = triangle(row.id);
             let view = mark(row.id, row.id, row.image);
             row.enter = now()?;
-            let f = view.draw_triangle(draw, output, &[])?;
+            let f = if code.is_empty() {
+                view.draw_triangle(draw, output, &[])?
+            } else {
+                code[i % code.len()].draw(&view, draw, output, &[])?
+            };
             row.submit = f.id();
             slot.0 = Some(f);
             row.returned = now()?;
@@ -186,6 +208,7 @@ pub(super) fn run(
     d: &Device,
     frames: u32,
     depth: u32,
+    mode: Code,
     mut mark: impl FnMut(u64, u64, u64) -> Device,
 ) -> io::Result<Value> {
     if !(1..=MAX_FRAMES).contains(&frames) || !matches!(depth, 1 | 2) {
@@ -206,9 +229,22 @@ pub(super) fn run(
     if targets[0].shares_image(&targets[1]) || targets[0].generation() == targets[1].generation() {
         return Err(io::Error::other("aliased draw targets"));
     }
+    // Warm both copies before measuring. No code upload or validation
+    // of application memory is added to just one side of the comparison.
+    let code = match mode {
+        Code::Fresh => vec![],
+        Code::Shared => vec![d.triangle_code()?],
+        Code::Split => vec![d.triangle_code()?, d.triangle_code()?],
+    };
+    if let [a, b] = code.as_slice()
+        && (a.generation() == b.generation() || a.reservation() == b.reservation())
+    {
+        return Err(io::Error::other("split shader allocations alias"));
+    }
     let mut warmup: [Frame; WARMUP] = std::array::from_fn(|_| Frame::default());
     play(
         &targets,
+        &code,
         &mut warmup,
         depth,
         u64::from(MAX_FRAMES) + 1,
@@ -219,8 +255,12 @@ pub(super) fn run(
     rows.try_reserve_exact(frames as usize)
         .map_err(io::Error::other)?;
     rows.resize_with(frames as usize, Frame::default);
-    let cpu = play(&targets, &mut rows, depth, 1, &mut mark)?;
+    let cpu = play(&targets, &code, &mut rows, depth, 1, &mut mark)?;
     let mut value = report(&rows, depth, cpu)?;
+    value["code_mode"] = json!(mode.name());
+    value["retained_code"] = Value::Array(code.iter().map(|v| json!({
+        "generation":v.generation(), "reservation":v.reservation(), "allocation_bytes":v.bytes()
+    })).collect());
     let mut verified = Vec::new();
     for (i, output) in targets.iter().enumerate() {
         let image = output.generation();

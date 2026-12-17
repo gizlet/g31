@@ -58,20 +58,22 @@ fn main() -> ExitCode {
         [n] if node_name(n) => (n, false, false, None),
         [n, s] if node_name(n) && s == "--submit" => (n, true, false, None),
         [n, s, t] if node_name(n) && s == "--submit" && t == "--trig" => (n, true, true, None),
-        [n, s, t, f, d]
+        [n, s, t, f, d, mode @ ..]
             if node_name(n)
                 && s == "--submit"
                 && matches!(t.as_str(), "--timeline" | "--untraced") =>
         {
-            let Some(config) = timeline::Config::parse(t, f, d) else {
-                eprintln!("expected 1..=4096 frames and depth 1 or 2");
+            let Some(config) = timeline::Config::parse(t, f, d, mode) else {
+                eprintln!(
+                    "expected 1..=4096 frames, depth 1 or 2, optional fresh, shared or split"
+                );
                 return ExitCode::from(2);
             };
             (n, true, false, Some(config))
         }
         _ => {
             eprintln!(
-                "usage: g31-probe /dev/dri/renderD128 [--submit [--trig | --timeline FRAMES DEPTH | --untraced FRAMES DEPTH]]"
+                "usage: g31-probe /dev/dri/renderD128 [--submit [--trig | (--timeline | --untraced) FRAMES DEPTH [fresh|shared|split]]]"
             );
             return ExitCode::from(2);
         }

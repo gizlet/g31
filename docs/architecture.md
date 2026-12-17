@@ -1724,6 +1724,16 @@ inside the measured interval and checks the latest image and trailing
 guard of both targets afterward. This short diagnostic does not meet the
 full qualification sampling protocol.
 
+An optional final argument selects code placement. The default `fresh`
+uploads the fixed shaders for each draw. Use `shared` to upload once for
+both targets, or `split` for two identical private copies, one per target.
+Both retained variants allocate and initialize code before warmup. They
+keep the same geometry, fragment work, color sequence, draw count, target
+rotation, FIFO depth and final drain. A traced run checks each executable
+against both submission graphs. Adjacent frames must share exactly the
+code reservation in shared mode, and none in split or fresh mode. Compare
+times only at the same depth and record tracing overhead separately.
+
 The [recorder](../crates/linux/src/trace.rs) belongs to the selected
 device view. Labels follow the view through worker handoffs. Every
 attempt to enter SUBMIT gets the ID of its own fence. The input IDs,

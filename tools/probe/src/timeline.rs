@@ -7,14 +7,18 @@ use g31_linux::{
 };
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct Config {
     frames: u32,
     depth: u32,
     trace: bool,
+    code: scene::Code,
 }
 
 impl Config {
-    pub(super) fn parse(mode: &str, frames: &str, depth: &str) -> Option<Self> {
+    pub(super) fn parse(mode: &str, frames: &str, depth: &str, code: &[String]) -> Option<Self> {
         let frames = frames.parse().ok().filter(|n| (1..=4096).contains(n))?;
         let depth = depth.parse().ok().filter(|n| (1..=2).contains(n))?;
         let trace = match mode {
@@ -22,10 +26,18 @@ impl Config {
             "--untraced" => false,
             _ => return None,
         };
+        let code = match code {
+            [] => scene::Code::Fresh,
+            [v] if v == "fresh" => scene::Code::Fresh,
+            [v] if v == "shared" => scene::Code::Shared,
+            [v] if v == "split" => scene::Code::Split,
+            _ => return None,
+        };
         Some(Self {
             frames,
             depth,
             trace,
+            code,
         })
     }
 }
@@ -89,6 +101,24 @@ fn chain(row: &Submission<'_>) -> io::Result<Value> {
 }
 
 fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
+    let code = output["retained_code"]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|bo| {
+            Ok(Allocation {
+                generation: number(bo, "generation")?,
+                reservation: number(bo, "reservation")?,
+                bytes: number(bo, "allocation_bytes")?,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    match (output["code_mode"].as_str(), code.as_slice()) {
+        (Some("fresh"), []) | (Some("shared"), [_]) => (),
+        (Some("split"), [a, b])
+            if a.generation != b.generation && a.reservation != b.reservation => {}
+        _ => return Err(invalid()),
+    }
     let rows = output["frames"].as_array_mut().ok_or_else(invalid)?;
     let (pairs, tail) = records.as_chunks::<2>();
     if !tail.is_empty() || rows.is_empty() || rows.len() != pairs.len() {
@@ -96,7 +126,7 @@ fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
     }
     let mut seen = HashSet::new();
     let mut prior = None;
-    for (frame, [vt, fs]) in rows.iter_mut().zip(pairs) {
+    for (i, (frame, [vt, fs])) in rows.iter_mut().zip(pairs).enumerate() {
         let (a, b) = (vt.attempt, fs.attempt);
         let image = number(frame, "image_id")?;
         let label = Label {
@@ -131,13 +161,29 @@ fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
         {
             return Err(invalid());
         }
+        if !code.is_empty() {
+            let expected = code[i % code.len()];
+            if !a.buffers.contains(&expected) || !b.buffers.contains(&expected) {
+                return Err(invalid());
+            }
+            frame["code_generation"] = json!(expected.generation);
+        }
         frame["submit_ids"] = json!([a.submit_id, b.submit_id]);
         frame["submits"] = Value::Array(vec![chain(vt)?, chain(fs)?]);
         frame["shared_reservations"] = json!(shared(&a.buffers, &b.buffers));
-        frame["prior_js0_to_js1_shared_reservations"] = prior
-            .map_or(Value::Null, |last: &[Allocation]| {
-                json!(shared(last, &a.buffers))
-            });
+        frame["prior_js0_to_js1_shared_reservations"] = if let Some(last) = prior {
+            let intersection = shared(last, &a.buffers);
+            let expected = match code.as_slice() {
+                [only] => std::slice::from_ref(&only.reservation),
+                _ => &[],
+            };
+            if intersection != expected {
+                return Err(invalid());
+            }
+            json!(intersection)
+        } else {
+            Value::Null
+        };
         prior = Some(b.buffers.as_slice());
     }
     output["physical_submits"] = json!(records.len());
@@ -159,6 +205,7 @@ pub(super) fn run(path: &Path, config: Config) -> io::Result<Value> {
         &d,
         config.frames,
         config.depth,
+        config.code,
         |frame_id, batch_id, image_id| {
             capture.as_ref().map_or_else(
                 || d.clone(),

@@ -46,6 +46,7 @@ pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
+pub use triangle::TriangleCode;
 pub use triangle::batch::{
     BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
     MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists,

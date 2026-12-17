@@ -854,14 +854,51 @@ struct Submitted {
     finish: Fence,
 }
 
+/// One private, immutable copy of the fixed vertex and fragment shaders.
+/// Its BO is pinned by both physical chains of every consuming draw.
+pub struct TriangleCode(Buffer);
+
+impl TriangleCode {
+    pub fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+    pub fn reservation(&self) -> u64 {
+        self.0.reservation_id()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.0.size()
+    }
+    pub fn draw(
+        &self,
+        device: &Device,
+        draw: Triangle,
+        dst: &Buffer,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        device
+            .submit_triangle(None, Some(self), draw, dst, inputs)
+            .map(|s| s.finish)
+    }
+}
+
 impl Device {
+    pub fn triangle_code(&self) -> io::Result<TriangleCode> {
+        let code = self.allocate(GRAPHICS_CODE_BYTES as u32, MemoryKind::Code)?;
+        code.write(0, &g31_bifrost::isa::flat_shaders())?;
+        Ok(TriangleCode(code))
+    }
+
     fn submit_triangle(
         &self,
         linked: Option<(&Program, &[f32])>,
+        retained: Option<&TriangleCode>,
         draw: Triangle,
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Submitted> {
+        if retained.is_some_and(|code| linked.is_some() || code.0.file_id() != self.id()) {
+            return Err(invalid("foreign or incompatible fixed shader allocation"));
+        }
         if let Some((program, _)) = linked {
             interface::validate(program)?;
         }
@@ -882,12 +919,15 @@ impl Device {
         let geometry = self.allocate(GEOMETRY_BYTES as u32, MemoryKind::Data)?;
         let fragment = self.allocate(CLEAR_BYTES as u32, MemoryKind::Data)?;
         let code_bytes = linked.map_or(GRAPHICS_CODE_BYTES, |(p, _)| p.code().len());
-        let code = self.allocate(
-            code_bytes
-                .try_into()
-                .map_err(|_| invalid("program too long"))?,
-            MemoryKind::Code,
-        )?;
+        let code = match retained {
+            Some(program) => program.0.clone(),
+            None => self.allocate(
+                code_bytes
+                    .try_into()
+                    .map_err(|_| invalid("program too long"))?,
+                MemoryKind::Code,
+            )?,
+        };
         let heap = self.allocate(HEAP_BYTES, MemoryKind::TilerHeap)?;
         let addresses = Addresses {
             geometry: geometry.gpu_va(),
@@ -947,7 +987,11 @@ impl Device {
         let fs = space.check(&second).map_err(io::Error::other)?;
         geometry.write(0, &image.geometry)?;
         fragment.write(0, &image.fragment)?;
-        code.write(0, image.code)?;
+        if retained.is_none() {
+            code.write(0, image.code)?;
+        } else if image.code != g31_bifrost::isa::flat_shaders() {
+            return Err(invalid("fixed shader encoding changed"));
+        }
         let produced = self.submit(&vt, &[&geometry, &code, &heap], inputs, Stage::VertexTiler)?;
         let finish = self.submit(
             &fs,
@@ -970,7 +1014,7 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_triangle(None, draw, dst, inputs)
+        self.submit_triangle(None, None, draw, dst, inputs)
             .map(|s| s.finish)
     }
 
@@ -984,7 +1028,7 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.submit_triangle(Some((program, uniforms)), draw, dst, inputs)
+        self.submit_triangle(Some((program, uniforms)), None, draw, dst, inputs)
             .map(|s| s.finish)
     }
 
@@ -1008,7 +1052,7 @@ impl Device {
         let dst = self.allocate(64 * 64 * 4 + 64, MemoryKind::Data)?;
         let mut pixels = [0x39; 64 * 64 * 4 + 64];
         dst.write(0, &pixels)?;
-        let submitted = self.submit_triangle(program, INPUT, &dst, &[])?;
+        let submitted = self.submit_triangle(program, None, INPUT, &dst, &[])?;
         submitted.finish.wait(timeout)?;
         probe::completed(&submitted.geometry)?;
         probe::completed(&submitted.fragment)?;
