@@ -122,6 +122,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         fragment_tuples: 0,
+        reused_literals: 0,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         blocks: Default::default(),
         words: 0,

@@ -15,7 +15,9 @@ fn fragment_cost(p: &Program) -> usize {
         .saturating_sub(p.fragment_entry())
         .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
         / 16;
-    words.max(p.fragment_tuples())
+    words
+        .saturating_add(p.reused_literals())
+        .max(p.fragment_tuples())
 }
 
 impl Device {

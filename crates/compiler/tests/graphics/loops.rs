@@ -119,6 +119,22 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         options.trig_share = true;
         fs.set_fragment_alu(options);
         let shared = link(&vs, &fs).unwrap();
+        options.reuse_literals = true;
+        fs.set_fragment_alu(options);
+        let compact = link(&vs, &fs).unwrap();
+        assert!(compact.reused_literals() > 0);
+        assert_eq!(
+            compact.code().len() + 16 * compact.reused_literals(),
+            shared.code().len()
+        );
+        assert_eq!(compact.fragment_tuples(), shared.fragment_tuples());
+        assert_eq!(compact.fragment_entry(), shared.fragment_entry());
+        assert_eq!(compact.fragment_push_pairs(), shared.fragment_push_pairs());
+        assert_eq!(compact.uniforms(), shared.uniforms());
+        assert_eq!(
+            &compact.code()[..compact.fragment_entry()],
+            &shared.code()[..shared.fragment_entry()]
+        );
         assert!(shared.fragment_tuples() < forwarded.fragment_tuples());
         assert_eq!(shared.fragment_entry(), forwarded.fragment_entry());
         assert_eq!(shared.uniforms(), forwarded.uniforms());
@@ -231,9 +247,15 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            for variant in [&dual, &pairs, &both, &measured, &forwarded, &shared]
-                .into_iter()
-                .chain(&folded)
+            assert_eq!(
+                compact.push(Stage::Fragment, [8, 8], &params).unwrap()[..4],
+                params.map(f32::to_bits)
+            );
+            for variant in [
+                &dual, &pairs, &both, &measured, &forwarded, &shared, &compact,
+            ]
+            .into_iter()
+            .chain(&folded)
             {
                 assert_eq!(
                     run(variant, xy, params).map(f32::to_bits),

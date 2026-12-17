@@ -10,6 +10,7 @@ mod feedback;
 mod geometry;
 mod inputs;
 mod joint;
+mod literals;
 pub use geometry::{link_evaluation, link_geometry};
 mod polygon;
 mod samples;
@@ -66,6 +67,7 @@ pub struct Program {
     code: Vec<u8>,
     fragment_entry: usize,
     fragment_tuples: usize,
+    reused_literals: usize,
     uniforms: Vec<Uniform>,
     blocks: Arc<blocks::Interface>,
     words: usize,
@@ -128,6 +130,10 @@ impl Program {
     /// quadwords and the trailing prefetch window are not instructions.
     pub fn fragment_tuples(&self) -> usize {
         self.fragment_tuples
+    }
+    /// Number of EC0 payloads carried in existing literal push words.
+    pub fn reused_literals(&self) -> usize {
+        self.reused_literals
     }
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
@@ -1550,6 +1556,7 @@ fn encode_ops(ops: &[Op], code: &mut Vec<u8>) -> Result<[usize; 8]> {
 
 struct StageCode {
     ops: Vec<Op>,
+    reused_literals: usize,
     cuts: polygon::Cuts,
     push: Vec<Push>,
     returns: [usize; 8],
@@ -1588,7 +1595,21 @@ fn build(
     if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
         return Err(error(1, "embedded literals require a fragment stage"));
     }
+    let reused_literals = if shader.stage == Stage::Fragment
+        && shader.fragment_alu.reuse_literals
+        && shader.language != Language::Spirv
+        && shader.outputs.entries.len() == 1
+        && shader.outputs.builtin.is_none()
+        && shader.sampler.is_none()
+        && clip == 0
+        && emitter.cuts.fragment_body == 0
+    {
+        literals::reuse(&mut emitter.instructions, &mut emitter.slots)
+    } else {
+        0
+    };
     Ok(StageCode {
+        reused_literals,
         returns: encode_ops(&emitter.instructions, code)?,
         cuts: emitter.cuts,
         ops: emitter.instructions,
@@ -1906,6 +1927,7 @@ fn link_bound(
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
         fragment_tuples: fs.ops.len(),
+        reused_literals: fs.reused_literals,
         uniforms,
         blocks: Default::default(),
         words,

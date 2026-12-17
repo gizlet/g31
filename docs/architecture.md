@@ -268,6 +268,17 @@ FMA also preserves signed zero. The schedule keeps both dynamic table
 reads. It may retain a repeated uniform in a register and must reduce
 the complete instruction size without expanding the push table.
 
+With `G31_DIAGNOSTIC=1`, `G31_GL_REUSE_LITERALS=1` tries a
+[final constant placement pass](../crates/compiler/src/glsl/graphics/emit/literals.rs)
+after staging the entire fragment shader. It considers only private literal
+words without any remaining readers. Every other push entry keeps its
+location and value, including uniforms, both halves of an active pair
+and forwarded operands. The pass ranks repeated embedded words by use
+count, replaces eligible EC0 reads with FAU reads, and keeps all FP32
+operations, destinations and rounding points. An unsupported instruction
+form leaves the original stage intact. The submission planner adds back
+the saved constant quadwords before choosing fragment bands.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

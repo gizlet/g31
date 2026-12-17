@@ -118,6 +118,27 @@ impl GraphicsOp {
 }
 
 impl Forward {
+    /// Each physical FAU read names a word in the linked push bank.
+    /// This is not the set of register-file reads or the EC0 value.
+    pub fn push_mask(self) -> u64 {
+        self.sources
+            .into_iter()
+            .filter(|s| s & 0x80 != 0)
+            .fold(0, |mask, v| mask | (1u64 << (v & 63)))
+    }
+
+    /// Rebind an EC0-backed product after its last-use and port checks.
+    /// Only the literal source changes. No multiply/add contraction.
+    pub fn with_product_word(mut self, word: u8) -> Option<Self> {
+        if word >= 64 || !self.literal_product() {
+            return None;
+        }
+        let which = self.sources.iter().position(|x| *x == 0x80)?;
+        self.sources[which] |= word;
+        self.encode(0).ok()?;
+        Some(self)
+    }
+
     pub(super) fn literal_product(self) -> bool {
         matches!(self.first, First::Mul)
             && matches!(self.second, Second::AddLeft | Second::AddRight)
