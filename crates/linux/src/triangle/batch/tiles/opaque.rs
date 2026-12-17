@@ -1,0 +1,274 @@
+//! A stricter admission proof for one opaque single-sample ordered pass.
+//! The upper bound is on covered fragment tiles, not measured GPU ticks.
+//! Charge every triangle including both jobs in every explicit clear.
+use super::*;
+use crate::triangle::{pass, sampled};
+use g31_bifrost::{ClearPass, Color, Depth, Layout, Surface, Target, raster::ForwardPixels};
+
+/// Let T be the window-space triangle, in units of 16x16 tiles. If all
+/// three vertices are inside a W by H rectangle, T has area <= WH/2
+/// (maximize the determinant in each coordinate at an endpoint). Each
+/// intersected unit tile lies in T expanded by one tile on each side.
+/// Allow a further whole tile for sample placement, snapping and helper
+/// quads. Expanding a convex polygon by two horizontally then vertically
+/// adds <= 4H + 4(W+4) to its area. The union of disjoint unit tile
+/// interiors has exactly their count as its area.
+fn tile_bound(size: [u32; 2]) -> Option<u64> {
+    if !size.into_iter().all(|n| (1..=16384).contains(&n)) {
+        return None;
+    }
+    let [w, h] = size.map(|n| u64::from(n.div_ceil(16)));
+    let all = w * h;
+    Some(all.min(all.div_ceil(2) + 4 * (w + h) + 16))
+}
+
+/// The GL recorder uses this only after its unchanged full-target test
+/// declines a further pass. The device recomputes it on the actual jobs.
+pub struct OpaqueBudget {
+    size: [u32; 2],
+    tiles: u64,
+    work: u64,
+}
+
+fn shader(p: &Program) -> bool {
+    p.direct_clip_xy()
+        && p.feedback().is_none()
+        && !p.reads_instance_id()
+        && p.draw_slots() == [None; 3]
+        && !p.vertex_only()
+        && !p.dual_source()
+        && p.output_mask() == 1
+        && !p.broadcast_color()
+        && !p.may_discard()
+        && !p.restores_depth()
+        && !p.polygon_input()
+        && !p.reads_point_coord()
+        && !p.writes_point_size()
+        && !p.buffer_sampler()
+        && p.flat_integer_attribute().is_none()
+        && p.clip_distance_mask() == 0
+}
+
+impl OpaqueBudget {
+    pub fn new(size: [u32; 2], clears: usize) -> Option<Self> {
+        if !(1..=63).contains(&clears) {
+            return None;
+        }
+        let mut budget = Self {
+            size,
+            tiles: tile_bound(size)?,
+            work: 0,
+        };
+        let clear = pass::clear_shader().ok()?;
+        (shader(clear) && budget.charge(clear, clears * 2)).then_some(budget)
+    }
+
+    fn charge(&mut self, p: &Program, triangles: usize) -> bool {
+        let cost = fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16;
+        if triangles == 0 || cost >= 1024 {
+            return false;
+        }
+        self.work = self.work.saturating_add(
+            (cost as u64)
+                .saturating_mul(self.tiles)
+                .saturating_mul(triangles as u64),
+        );
+        self.work <= ROW_BUDGET
+    }
+
+    pub fn include(&mut self, p: &Program, s: &RasterState, points: &[[[f32; 2]; 3]]) -> bool {
+        // Integer viewport endpoints <= 16384 and their half scales are
+        // exactly representable. With w=1 and |x,y|<=1 even separately
+        // rounded multiply/add cannot exceed these endpoints. Reflection
+        // preserves the bound. Scissor and culling can only remove work.
+        let [x, y, w, h] = s
+            .viewport
+            .unwrap_or([0, 0, self.size[0] as i32, self.size[1] as i32]);
+        shader(p)
+            && s.position_z.is_none()
+            && s.position_w.is_none()
+            && ForwardPixels::for_state(s, false) == ForwardPixels::Replace
+            && x >= 0
+            && y >= 0
+            && w > 0
+            && h > 0
+            && i64::from(x) + i64::from(w) <= i64::from(self.size[0])
+            && i64::from(y) + i64::from(h) <= i64::from(self.size[1])
+            && points
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|v| (-1.0..=1.0).contains(v))
+            && self.charge(p, points.len())
+    }
+}
+
+// Closed single-target draw interface. No second stage, UBO,
+// additional resource pointer, explicit job barrier or programmable
+// storage can change the invocation contract used for admission.
+fn fixed_fields(g: &[u8; GEOMETRY_BYTES]) -> bool {
+    let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+    (g[17] | g[triangle::TILER_JOB + 17]) & 1 == 0
+        && g[44..64] == [0; 20]
+        && g[76..112] == [0; 36]
+        && g[160..168] == [0; 8]
+        && g[184..192] == [0; 8]
+        && g[272..320] == [0; 48]
+        && g[332..336] == [0; 4]
+        && g[344..352] == [0; 8]
+        && g[440..448] == [0; 8]
+        && word(456) == 0
+        && word(464) == 2 << 12
+        && g[468..496] == [0; 28]
+        && g[500..512] == [0; 12]
+        && g[564..576] == [0; 12]
+        && g[592..644] == [0; 52]
+        && word(644) == 31
+        && g[648..704] == [0; 56]
+        && [704, 708]
+            .into_iter()
+            .all(|at| word(at) == f32::NEG_INFINITY.to_bits())
+        && [712, 716]
+            .into_iter()
+            .all(|at| word(at) == f32::INFINITY.to_bits())
+        && g[736..768] == [0; 32]
+}
+
+impl Plan<'_> {
+    // Pin the complete single-sample FBD and JS0 extent to the target
+    // used for admission. No pre/post shaders, reduced tile, or enable map.
+    fn verify_frame(&self, image: &Packet, maps: [Mapping; 5]) -> io::Result<()> {
+        let draw = self.draws[0].triangle;
+        let mut expected = [0; CLEAR_BYTES + 64];
+        let color = Target {
+            surface: Surface {
+                gpu: maps[4]
+                    .gpu_va
+                    .checked_add(self.output_offset.into())
+                    .ok_or(invalid("opaque target offset overflow"))?,
+                bytes: self.output_bytes,
+                layout: Layout::Linear { pitch: draw.stride },
+            },
+            clear: Color::Rgba8(draw.clear),
+            resolve: SampleMode::Single.resolve(),
+        };
+        let depth = self.depth.map(|z| {
+            (
+                Surface {
+                    gpu: z.mapping.gpu_va,
+                    bytes: z.mapping.size,
+                    layout: Layout::Linear { pitch: z.stride },
+                },
+                Depth::D24S8(z.depth, z.stencil),
+            )
+        });
+        let n = ClearPass {
+            extent: draw.size,
+            samples: SampleMode::Single.samples(),
+            colors: &[color],
+            depth,
+        }
+        .encode_for_tiler(
+            maps[1].gpu_va,
+            maps[0]
+                .gpu_va
+                .checked_add(triangle::CONTEXT as u64)
+                .ok_or(invalid("opaque tiler address overflow"))?,
+            &mut expected,
+        )
+        .map_err(io::Error::other)?;
+        if n != self.fragment_bytes() || expected[..n] != image.fragment[..n] {
+            return Err(invalid("unexpected opaque framebuffer or fragment grid"));
+        }
+        Ok(())
+    }
+
+    pub(in crate::triangle::batch) fn verify_opaque(
+        &self,
+        image: &Packet,
+        maps: [Mapping; 5],
+    ) -> io::Result<()> {
+        if !self.forward.bound_work {
+            return Ok(());
+        }
+        let error = || invalid("unproven opaque pass coverage");
+        if self.draws.is_empty()
+            || self.draws.len() > 128
+            || self.states.len() != self.draws.len()
+            || self.draws.len() != image.draws.len()
+            || self.packed.is_some()
+            || self.order != StoreOrder::Rgba
+            || self.mode != SampleMode::Single
+            || self.mrt.is_some()
+            || !self.extra.is_empty()
+            || image.indirect.is_some()
+            || self.forward.clear(0)
+            || self.forward.clear(self.draws.len() - 1)
+        {
+            return Err(error());
+        }
+        self.verify_frame(image, maps)?;
+        let size = self.draws[0].triangle.size;
+        let clears = (0..self.draws.len())
+            .filter(|&i| self.forward.clear(i))
+            .count();
+        let mut budget = OpaqueBudget::new(size, clears / 2).ok_or_else(error)?;
+        let clear = pass::clear_shader()?;
+        let corners = sampled::quad(clear);
+        let mut second = false;
+        for (i, (draw, g)) in self.draws.iter().zip(&image.draws).enumerate() {
+            let s = &self.states[i];
+            let points = &draw.triangle.points;
+            let valid = if self.forward.clear(i) {
+                let n = usize::from(second);
+                second = !second;
+                self.forward_pixels(i) == ForwardPixels::Clear
+                    && std::ptr::eq(draw.program, clear)
+                    && points == &corners[n].triangle.points
+                    && s.position_z.is_none()
+                    && s.position_w.is_none()
+            } else {
+                !second
+                    && self.forward_pixels(i) == ForwardPixels::Replace
+                    && budget.include(draw.program, s, std::slice::from_ref(points))
+            };
+            // Even an unmodified clip position can load the Z/W literals
+            // from the push bank. Recheck the full preload and all such
+            // words against this immutable program and uniform snapshot.
+            let push = draw
+                .program
+                .push_for_primitive(ShaderStage::Vertex, size, draw.uniforms, s.primitive_id)
+                .map_err(io::Error::other)?;
+            let word = |at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+            let vs = draw.program.vertex_push_pairs();
+            let fs = draw.program.fragment_push_pairs();
+            // validate_primitive checks the six final VS viewport words;
+            // batch_graph proves the XYUV attribute table and BO identity.
+            // Also check the actual two position words in each vertex.
+            if !valid
+                || draw.triangle.size != size
+                || !(3..=32).contains(&vs)
+                || fs > 32
+                || !fixed_fields(g)
+                || word(496) != (3 << 13) | (vs << 15)
+                || word(560) != (1 << 7) | (fs << 15)
+                || push.len() != vs as usize * 2
+                || push
+                    .iter()
+                    .enumerate()
+                    .skip(6)
+                    .any(|(j, bits)| word(triangle::VS_PUSH + j * 4) != *bits)
+                || points.iter().enumerate().any(|(j, [x, y])| {
+                    let off = 960 + j * 16;
+                    g[off..off + 4] != x.to_le_bytes() || g[off + 4..off + 8] != y.to_le_bytes()
+                })
+            {
+                return Err(error());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

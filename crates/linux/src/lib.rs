@@ -49,7 +49,7 @@ pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::TriangleCode;
 pub use triangle::batch::{
     BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists,
+    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, OpaqueBudget, PreparedLists,
     TriangleArrays,
 };
 pub use triangle::geometry::GeometryOutput;

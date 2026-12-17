@@ -80,6 +80,7 @@ fn select(targets: impl Iterator<Item = Target>, next: Target) -> Action {
 #[derive(Default)]
 struct Draws {
     clear_pool: bool,
+    clear_work: bool,
     packets: Vec<Packet>,
     images: Vec<Option<Prepared>>,
     // Indices count triangles, before inserting the intermediate clears.
@@ -99,7 +100,7 @@ impl Draws {
             && self.triangles + n * copies + 2 * boundaries <= MAX_TRIANGLES
             && self.packets.len() + inputs.pending.len() * copies <= g31_linux::MAX_PACKED_DRAWS
             && self.bytes + inputs.packet_bytes() * copies <= MAX_BYTES
-            && Device::fits_clear_batch(
+            && (Device::fits_clear_batch(
                 size,
                 self.packets
                     .iter()
@@ -111,7 +112,34 @@ impl Draws {
                             .map(|p| (p.state.program.as_ref(), p.primitives() * copies)),
                     ),
                 boundaries,
-            )
+            ) || self.clear_work
+                && !self.packets.is_empty()
+                && self.prove(size, inputs, boundaries))
+    }
+
+    // No new path for a single draw or a previously ineligible first
+    // pass. Only extend an already admissible batch of frozen packets.
+    fn prove(&self, size: [u32; 2], inputs: &Inputs, clears: usize) -> bool {
+        let Some(mut budget) = g31_linux::OpaqueBudget::new(size, clears) else {
+            return false;
+        };
+        self.packets.iter().chain(&inputs.pending).all(|p| {
+            if p.mesh()
+                || p.generated.is_some()
+                || p.occlusion.is_some()
+                || p.raster.expands()
+                || p.position_z.is_some()
+                || p.position_w.is_some()
+                || p.blends[0] != g31_linux::BlendMode::Replace
+            {
+                return false;
+            }
+            let Ok(mut state) = p.raster.resolve(size[1], false, true) else {
+                return false;
+            };
+            p.raster.samples.apply(&mut state, 0);
+            budget.include(&p.state.program, &state, &p.vertices)
+        })
     }
 
     fn reserve(&mut self, n: usize) -> Result<()> {
@@ -172,6 +200,23 @@ impl Draws {
             }
         }
         self.insert_clears(ops)?;
+        if self.clear_work
+            && !self.clears.is_empty()
+            && !Device::fits_clear_batch(
+                target.size,
+                self.packets
+                    .iter()
+                    .map(|p| (p.state.program.as_ref(), p.primitives())),
+                self.clears.len(),
+            )
+        {
+            let ColorLoad::Clear(initial) = load else {
+                return Err(LOST);
+            };
+            return device
+                .render_opaque_batch_at(target, color.offset, initial, ops, depth, self.clear_pool)
+                .map_err(|_| LOST);
+        }
         if self.clear_pool
             && !self.clears.is_empty()
             && let ColorLoad::Clear(initial) = load
@@ -312,6 +357,7 @@ pub(super) fn append(
     );
     let mut fresh = Draws {
         clear_pool: c.clear_pool,
+        clear_work: c.clear_work,
         ..Default::default()
     };
     let n = i.pending.len();

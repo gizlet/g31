@@ -334,6 +334,7 @@ fn metadata(p: &Program) -> Result<Program> {
         attribute_active: false,
         attributes: Vec::new(),
         position_width: 4,
+        direct_clip_xy: false,
         locations: [None; 3],
         color: None,
         targets: Vec::new(),

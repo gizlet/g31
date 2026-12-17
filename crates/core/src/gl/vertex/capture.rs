@@ -26,7 +26,7 @@ pub(super) fn open(locations: [u32; 3]) -> (Session, extern "C" fn() -> u32) {
     open_program(0x30a0, locations, VERTEX, FRAGMENT, true)
 }
 
-fn open_program(
+pub(super) fn open_program(
     client: u32,
     locations: [u32; 3],
     vertex_src: &str,

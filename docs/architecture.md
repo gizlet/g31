@@ -394,6 +394,33 @@ reused slots does not get this preference. Only the eviction order
 changes. Checkout still checks the exact program, allocation sizes,
 render file, exclusive ownership and successful retirement.
 
+### Coverage of opaque ordered batches
+
+The diagnostic `G31_GL_CLEAR_WORK=1` requires `G31_GL_FBO_HANDOFF=batch`
+and `G31_GL_FPK=1`. Once the ordinary full-target estimate would split a
+batch, a [coverage check](../crates/linux/src/triangle/batch/tiles/opaque.rs)
+can admit another bounded pass. This does not depend on pool reuse.
+The compiler must prove that the vertex stage emits the exact input XY
+and constant Z=0, W=1. Coordinates must be in clip space with a contained
+viewport. This path excludes derived positions, multidraw meshes,
+discard, query side effects and partial replacements.
+
+For a target of W by H tiles, an in-bounds triangle occupies at most
+half the rectangle's area. Expand its footprint by two tiles on every
+side to bound the number of intersected tiles, including edge rounding
+and helper quads. The conservative count is the lesser of WH and
+`ceil(WH / 2) + 4(W + H) + 16`. Each primitive, including both triangles
+of every intervening clear, is charged separately at the original shader
+cost. The 524,288 work-unit ceiling and long-shader limits stay fixed.
+No assumed overdraw elimination is deducted.
+
+Admission uses frozen draw inputs. Before submission the backend verifies
+the final single-sample framebuffer, 16 × 16 tiles, job extents, program
+and state, preload fields, positions, push words and both address graphs.
+Unsupported inputs keep the ordinary split. A mismatched encoded pass
+cannot be submitted. These units estimate fragment work, and must not be
+reported as measured cycles, physical memory traffic or executed samples.
+
 With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
 large indexed pass to retain only the private geometry, fragment and
 executable buffers. A heap of 8 MiB or more is allocated at its full size

@@ -18,6 +18,7 @@ impl Device {
 #[derive(Default)]
 pub(in crate::triangle) struct Policy {
     enabled: bool,
+    pub(in crate::triangle) bound_work: bool,
     clears: [u64; input::MAX_BATCH_DRAWS.div_ceil(64)],
 }
 impl Policy {
@@ -26,6 +27,9 @@ impl Policy {
             enabled,
             ..Default::default()
         }
+    }
+    pub(super) fn clear(&self, i: usize) -> bool {
+        self.clears[i / 64] & (1 << (i % 64)) != 0
     }
     pub(in crate::triangle) fn clear_pair(&mut self, first: usize) -> io::Result<()> {
         if first > input::MAX_BATCH_DRAWS - 2 {
@@ -66,7 +70,7 @@ impl Plan<'_> {
         {
             return ForwardPixels::Disabled;
         }
-        let clear = self.forward.clears[i / 64] & (1 << (i % 64)) != 0;
+        let clear = self.forward.clear(i);
         ForwardPixels::for_state(&self.states[i], clear)
     }
 }

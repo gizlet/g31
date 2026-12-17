@@ -1,7 +1,9 @@
 //! Large single-sample fragment workloads can cover a pass using
 //! disjoint JS0 tile rows and the same JS1 polygon list.
 use super::*;
+mod opaque;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
+pub use opaque::OpaqueBudget;
 
 // An embedded constant consumes instruction storage even though it does
 // not count as an ALU tuple. Keep the larger cost for both admission and

@@ -72,7 +72,11 @@ fn scoped_view_rejects_nonlocal_inputs_and_incomplete_clear_boundaries() {
     let c = clear(3);
     let normal = [RenderOp::Draw(r), RenderOp::Clear(c), RenderOp::Draw(r)];
     let selected = |color, zs, ops: &[RenderOp<'_>]| {
-        base.for_clear_batch(color, ops, zs).1.pool.unwrap().ordered
+        base.for_clear_batch(color, ops, zs, false)
+            .1
+            .pool
+            .unwrap()
+            .ordered
     };
     assert!(selected(dst, zs, &normal));
     assert!(!base.1.pool.as_ref().unwrap().ordered);
@@ -180,7 +184,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
             );
         }
         let once = if enabled {
-            d.for_clear_batch(dst, &ops, Some(ds))
+            d.for_clear_batch(dst, &ops, Some(ds), false)
         } else {
             d.clone()
         };

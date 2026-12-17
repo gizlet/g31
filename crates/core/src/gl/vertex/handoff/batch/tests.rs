@@ -143,3 +143,59 @@ fn budget_declines_without_consuming_the_current_pass() {
         Ok(())
     });
 }
+
+#[test]
+fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_stop() {
+    let vs = "#version 300 es\nprecision highp float; in vec2 vertexPosition; in vec2 vertexTexCoord; out vec2 uv; void main(){uv=vertexTexCoord;gl_Position=vec4(vertexPosition,0.0,1.0);}";
+    let fs="#version 300 es\nprecision highp float; in vec2 uv;uniform sampler2D a;uniform sampler2D b;uniform vec4 s;uniform vec4 t;uniform vec4 f;out vec4 color;
+    void main(){vec2 x=uv*s.xy;vec2 y=uv*s.zw;vec4 c=texture(a,x+t.xy)+texture(a,x+t.zw)+texture(b,y+f.xy)+texture(b,y+f.zw);color=vec4(c.rgb*0.25,1.0);}";
+    let (_ctx, error) = capture::open_program(0x30a0, [0, 1, 0], vs, fs, true);
+    let points = [
+        [-1f32, -1.],
+        [1., -1.],
+        [1., 1.],
+        [-1., -1.],
+        [1., 1.],
+        [-1., 1.],
+    ];
+    let mut draws = Draws::default();
+    let size = [640, 480];
+    configure(size[0], size[1], true);
+    // SAFETY: all six XY vertices remain live throughout all five draws.
+    unsafe {
+        attribute(0, 2, 0x1406, 0, 0, points.as_ptr().cast());
+    }
+    enabled(0);
+    for n in 1..=5 {
+        begin(n);
+        // SAFETY: use the full client attribute range set above.
+        unsafe { arrays(TRIANGLES, 0, 6) };
+        assert_eq!(error(), 0);
+        current(|c| {
+            let i = &mut c.inputs;
+            draws.clear_work = false;
+            assert_eq!(draws.accepts(size, i), n <= 3);
+            draws.clear_work = true;
+            assert_eq!(draws.accepts(size, i), n <= 4, "pass {n}");
+            if n == 4 {
+                let save = i.pending[0].vertices[1][2][1];
+                i.pending[0].vertices[1][2][1] = 1.001;
+                assert!(!draws.accepts(size, i));
+                i.pending[0].vertices[1][2][1] = save;
+                let prior = draws.packets[0].vertices[0][0][0];
+                draws.packets[0].vertices[0][0][0] = -2.;
+                assert!(!draws.accepts(size, i));
+                draws.packets[0].vertices[0][0][0] = prior;
+            }
+            if n < 5 {
+                draws.reserve(1)?;
+                draws.append(i, vec![None], clear(n as u8));
+            } else {
+                assert_eq!(i.pending.len(), 1);
+                assert_eq!(draws.triangles, 8);
+                assert_eq!(draws.clears.len(), 3);
+            }
+            Ok(())
+        });
+    }
+}

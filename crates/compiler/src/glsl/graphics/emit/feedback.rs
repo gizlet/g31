@@ -133,6 +133,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         attribute_active: false,
         attributes: Vec::new(),
         position_width: pos.width as u8,
+        direct_clip_xy: false,
         locations: v.locations,
         color: None,
         targets: Vec::new(),

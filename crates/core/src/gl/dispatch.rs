@@ -181,6 +181,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.trace_lists = binding.mesh_lists
         && std::env::var_os("G31_GL_LIST_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"));
     binding.forward_pixels = enabled("G31_GL_FPK");
+    binding.clear_work = binding.forward_pixels
+        && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
+        && enabled("G31_GL_CLEAR_WORK");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
@@ -1162,6 +1165,12 @@ mod tests {
             assert!(bind(ctx));
             assert!(current(|c| {
                 assert_eq!(c.forward_pixels, diagnostic && enabled("G31_GL_FPK"));
+                assert_eq!(
+                    c.clear_work,
+                    c.forward_pixels
+                        && std::env::var_os("G31_GL_FBO_HANDOFF").is_some_and(|s| s == "batch")
+                        && enabled("G31_GL_CLEAR_WORK")
+                );
                 assert_eq!(
                     c.fragment_alu.dual_alu,
                     diagnostic && enabled("G31_GL_DUAL_ALU")

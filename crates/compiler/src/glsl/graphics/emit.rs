@@ -79,6 +79,7 @@ pub struct Program {
     attribute_active: bool,
     attributes: Vec<(String, Option<u8>)>,
     position_width: u8,
+    direct_clip_xy: bool,
     locations: [Option<u8>; 3],
     color: Option<String>,
     targets: Vec<(u8, u8, String)>,
@@ -184,6 +185,12 @@ impl Program {
     }
     pub fn position_components(&self) -> u8 {
         self.position_width
+    }
+    /// The vertex stage exports (input.x, input.y, 0, 1) before the
+    /// standard viewport transform. Derived positions are never assumed
+    /// to follow the extent of their source attributes.
+    pub fn direct_clip_xy(&self) -> bool {
+        self.direct_clip_xy
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -1866,6 +1873,16 @@ fn link_bound(
         &mut code,
     )?;
     let position = vertex.input.ok_or(error(1, "missing position"))?;
+    let direct_clip_xy = position.width == 2
+        && vertex.main.len == 4
+        && vertex.attributes.is_empty()
+        && mask == 0
+        && vertex.main.idx[..4].iter().map(|&i| vertex.nodes[i]).eq([
+            Expr::Input(crate::Type::F32, 0),
+            Expr::Input(crate::Type::F32, 1),
+            Expr::Literal(crate::Type::F32, 0),
+            Expr::Literal(crate::Type::F32, 1f32.to_bits()),
+        ]);
     Ok(Program {
         code,
         depth_restore: false,
@@ -1905,6 +1922,7 @@ fn link_bound(
             || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         attributes,
         position_width: position.width as u8,
+        direct_clip_xy,
         locations: vertex.locations,
         color,
         uv: vertex

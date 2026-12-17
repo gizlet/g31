@@ -373,6 +373,25 @@ impl Device {
         external: Option<super::vertices::External<'_>>,
         mode: SampleMode,
     ) -> io::Result<Fence> {
+        self.issue_pass(dst, offset, load, ops, depth, inputs, external, mode, false)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Pass kind selects the additional fragment-work proof"
+    )]
+    pub(super) fn issue_pass(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        external: Option<super::vertices::External<'_>>,
+        mode: SampleMode,
+        bound_work: bool,
+    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
@@ -487,6 +506,7 @@ impl Device {
         let mut forward = super::batch::forward::Policy::new(
             self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
         );
+        forward.bound_work = bound_work;
         for (op, color) in ops.iter().zip(&colors) {
             match op {
                 RenderOp::Draw(d) => {

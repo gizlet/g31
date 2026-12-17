@@ -16,6 +16,7 @@ pub use packed::{
 mod pool;
 pub use pool::BatchPool;
 mod tiles;
+pub use tiles::OpaqueBudget;
 mod verify;
 use super::mrt;
 use super::raster::{DepthInfo, DepthStencil, RasterDraw, TextureInfo};
@@ -623,6 +624,7 @@ impl<'a> Plan<'a> {
             return Err(invalid("invalid initial tiler context or heap"));
         }
         self.verify_code(mappings[2])?;
+        self.verify_opaque(image, mappings)?;
         let direct = self.stream_push()?;
         let mut records = Vec::new();
         records
