@@ -384,6 +384,7 @@ pub fn gles_reference() -> Result<()> {
         )?;
     }
     for fixture in [
+        "board",
         "compute",
         "indirect",
         "copy",
@@ -420,7 +421,7 @@ pub fn gles_reference() -> Result<()> {
         ])
         .arg(inputs.join(format!("egl-{fixture}.c")))
         .arg("-lEGL");
-        if !matches!(fixture, "compute" | "indirect" | "advanced") {
+        if !matches!(fixture, "board" | "compute" | "indirect" | "advanced") {
             cc.args(["-Wl,--no-as-needed", "-lOpenGL"]);
         }
         cc.args(["-lGLESv2", "-lgbm"]);
@@ -581,7 +582,8 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
             "LP_NUM_THREADS",
             if matches!(
                 fixture,
-                "uniforms"
+                "board"
+                    | "uniforms"
                     | "texels"
                     | "flat"
                     | "integers"
@@ -608,7 +610,8 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
     }
     if matches!(
         fixture,
-        "compute"
+        "board"
+            | "compute"
             | "feedback"
             | "discard"
             | "occlusion"
@@ -633,6 +636,7 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
                 outcome.status
             );
             match fixture {
+                "board" => verify_windows(&log, bits)?,
                 "compute" => compute::reference(&log, bits, alternate)?,
                 "feedback" => verify_feedback(&log, bits)?,
                 "discard" => discard::reference(&log, bits)?,
@@ -654,6 +658,55 @@ fn run_gles_reference(fixture: &str, app: &Path, inputs: &Path, alternate: bool)
     Ok(())
 }
 
+// The packaged board example has a separate software-only entry point.
+fn verify_windows(log: &str, bits: &str) -> Result<()> {
+    ensure!(
+        matches!(bits, "128" | "256"),
+        "invalid window reference width"
+    );
+    let mut lines = log.lines();
+    let suffix = format!(", {bits} bits) retained windows and reuse passed");
+    let version = lines
+        .next()
+        .and_then(|row| row.strip_prefix("CPU reference ES llvmpipe (LLVM "))
+        .and_then(|tail| tail.strip_suffix(&suffix))
+        .context("missing ES window reference")?;
+    let release = version.strip_suffix("git").unwrap_or(version);
+    ensure!(
+        !release.starts_with('0')
+            && release.split('.').count() <= 3
+            && release
+                .split('.')
+                .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())),
+        "invalid window LLVM version"
+    );
+    let expected = format!("CPU reference GL llvmpipe (LLVM {version}{suffix}");
+    ensure!(
+        lines.next() == Some(expected.as_str()) && lines.next().is_none(),
+        "missing, inconsistent or duplicate window results"
+    );
+    Ok(())
+}
+#[test]
+fn window_reference_requires_each_profile_and_a_single_device() {
+    for bits in ["128", "256"] {
+        let log = format!(
+            "CPU reference ES llvmpipe (LLVM 19.1.7, {bits} bits) retained windows and reuse passed\nCPU reference GL llvmpipe (LLVM 19.1.7, {bits} bits) retained windows and reuse passed\n"
+        );
+        verify_windows(&log, bits).unwrap();
+        for bad in [
+            log.replacen("ES", "GL", 1),
+            log.replacen("llvmpipe", "G31", 1),
+            log.replace("19.1.7", "fake"),
+            log.replacen("19.1.7", "19.1.8", 1),
+            log.replacen(bits, "64", 1),
+            log.replacen('\n', " ", 1),
+            format!("{log}{log}"),
+        ] {
+            assert!(verify_windows(&bad, bits).is_err());
+        }
+    }
+}
 fn renderer(provider: &str, profile: &str, bits: &str) -> Result<()> {
     ensure!(
         ["Mesa", "Mesa/X.org"]

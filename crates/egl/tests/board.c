@@ -1,6 +1,6 @@
-/* Public-loader diagnostic. Only invoke with a dedicated G31 render file
- * and explicit --submit. No KMS changes, no software fallback or baseline
- * update. A pass demonstrates only these operations, never conformance. */
+/* Public-loader diagnostic. --submit requires a dedicated G31 render file.
+ * --reference selects only the host software vendor. No KMS changes,
+ * automatic fallback, baseline update or conformance claim. */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -22,11 +22,12 @@
     fprintf(stderr,"failed GL line %d error 0x%x\n",__LINE__,error); return 1; } } while(0)
 enum { SIDE = 16, STRIDE = SIDE*4 };
 
-static int color(const uint8_t expected[4]) {
+static int halves(const uint8_t left[4],const uint8_t right[4]) {
     uint8_t pixels[STRIDE*SIDE] = {0};
     glReadPixels(0,0,SIDE,SIDE,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
     CHECK_GL();
     for (size_t i=0;i<sizeof(pixels);i+=4) {
+        const uint8_t *expected=i%STRIDE < STRIDE/2 ? left : right;
         if(memcmp(expected,pixels+i,4)==0) continue;
         fprintf(stderr,"pixel (%zu,%zu) expected %u,%u,%u,%u got %u,%u,%u,%u\n",
             i/4%SIDE,i/STRIDE,expected[0],expected[1],expected[2],expected[3],
@@ -34,6 +35,10 @@ static int color(const uint8_t expected[4]) {
         return 1;
     }
     return 0;
+}
+
+static int color(const uint8_t expected[4]) {
+    return halves(expected,expected);
 }
 
 static int native_fences(EGLDisplay d) {
@@ -161,10 +166,50 @@ static int pass_program(int desktop,int sampled,GLuint *out) {
     return 0;
 }
 
+/* The first two visits per target use 62 triangles each plus one clear
+ * pair, or 126 triangles. A third visit would require 129. The two
+ * successors still fit the aggregate limit at 254 triangles. */
+static int pass_windows(const GLuint fb[2],GLint tint) {
+    const uint8_t blue[]={0,0,255,255}, ink[][4]={{255,0,0,255},{0,255,0,255}};
+    for(int round=0;round<2;round++) {
+        for(int visit=0;visit<3;visit++) for(int slot=0;slot<2;slot++) {
+            int i=slot^round;
+            glBindFramebuffer(GL_FRAMEBUFFER,fb[i]);
+            glClearColor(0,0,visit==2,1);
+            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+            if(visit<2) {
+                glUniform4f(tint,1,1,visit,1);
+                for(int k=0;k<20;k++) glDrawArrays(GL_TRIANGLES,0,9);
+                glDrawArrays(GL_TRIANGLES,0,6);
+            } else {
+                /* The z=0 triangle must pass after the earlier z=-0.5.
+                 * Swap halves on reuse so stale data cannot pass twice. */
+                glUniform4f(tint,i==0,i==1,0,1);
+                glScissor(slot*SIDE/2,0,SIDE/2,SIDE);
+                glEnable(GL_SCISSOR_TEST);
+                glDrawArrays(GL_TRIANGLES,0,3);
+                glDisable(GL_SCISSOR_TEST);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER,0);
+            CHECK_GL();
+        }
+        if(round) glFinish();
+        for(int i=0;i<2;i++) {
+            glBindFramebuffer(GL_FRAMEBUFFER,fb[i]);
+            CHECK(!halves(i==round ? ink[i] : blue,i==round ? blue : ink[i]));
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+    }
+    glClearColor(0,0,0,1);
+    glScissor(0,0,SIDE,SIDE);
+    CHECK_GL();
+    return 0;
+}
+
 /* Two disjoint targets followed by a third binding which aliases the
  * first color and second depth. Read every surviving pixel before reuse.
  * Exercise both explicit completion and a direct read after handoff. */
-static int offscreen_passes(int desktop) {
+static int offscreen_passes(int desktop,int windows_only) {
     GLuint program,sampled;
     CHECK(!pass_program(desktop,0,&program));
     CHECK(!pass_program(desktop,1,&sampled));
@@ -208,6 +253,10 @@ static int offscreen_passes(int desktop) {
     glClearColor(0,0,0,1);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
+    if(windows_only) {
+        CHECK(!pass_windows(fb,tint));
+        goto done;
+    }
     const uint8_t colors[][4]={{255,0,0,255},{0,255,0,255},{0,0,255,255},{255,255,0,255},{0,255,255,255}};
     for(int round=0;round<2;round++) {
         for(int i=0;i<2+round;i++) {
@@ -290,6 +339,7 @@ static int offscreen_passes(int desktop) {
         glBindFramebuffer(GL_FRAMEBUFFER,0);
     }
     glBindTexture(GL_TEXTURE_2D,0);
+done:
     glDeleteFramebuffers(3,fb);
     glDeleteTextures(2,tex);
     glDeleteRenderbuffers(2,zs);
@@ -303,10 +353,38 @@ static int offscreen_passes(int desktop) {
     return 0;
 }
 
+/* Explicit CPU reference for the same two windows, without the board
+ * probe's render node, dma-buf operations or native fence requirements. */
+static int reference(void) {
+    CHECK(!setenv("LIBGL_ALWAYS_SOFTWARE","1",1));
+    CHECK(!setenv("GALLIUM_DRIVER","llvmpipe",1));
+    CHECK(!setenv("MESA_LOADER_DRIVER_OVERRIDE","swrast",1));
+    EGLDisplay d=eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,NULL,NULL);
+    CHECK(d && eglInitialize(d,NULL,NULL));
+    const char *vendor=eglQueryString(d,EGL_VENDOR);
+    CHECK(vendor && !strcmp(vendor,"Mesa Project"));
+    for(int pass=0;pass<2;pass++) {
+        CHECK(eglBindAPI(pass?EGL_OPENGL_API:EGL_OPENGL_ES_API));
+        EGLint args[]={EGL_CONTEXT_MAJOR_VERSION,3,EGL_CONTEXT_MINOR_VERSION,pass?3:0,EGL_NONE};
+        EGLContext c=eglCreateContext(d,EGL_NO_CONFIG_KHR,EGL_NO_CONTEXT,args);
+        CHECK(c && eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,c));
+        const char *renderer=(const char *)glGetString(GL_RENDERER);
+        CHECK(renderer && !strncmp(renderer,"llvmpipe (",10));
+        CHECK(!offscreen_passes(pass,1));
+        printf("CPU reference %s %s retained windows and reuse passed\n",pass?"GL":"ES",renderer);
+        CHECK(eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT));
+        CHECK(eglDestroyContext(d,c));
+    }
+    CHECK(eglTerminate(d));
+    return 0;
+}
+
 int main(int argc,char **argv) {
-    if (argc!=2 || strcmp(argv[1],"--submit") || !getenv("G31_DIAGNOSTIC") ||
+    if(argc==2 && !strcmp(argv[1],"--reference")) return reference();
+    int windows=argc==3 && !strcmp(argv[2],"--windows");
+    if ((argc!=2 && !windows) || strcmp(argv[1],"--submit") || !getenv("G31_DIAGNOSTIC") ||
         strcmp(getenv("G31_DIAGNOSTIC"),"1")) {
-        fprintf(stderr,"requires G31_DIAGNOSTIC=1 and --submit\n");
+        fprintf(stderr,"use --reference or G31_DIAGNOSTIC=1 and --submit [--windows]\n");
         return 2;
     }
     EGLDisplay d=eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,NULL,NULL);
@@ -342,18 +420,23 @@ int main(int argc,char **argv) {
         CHECK(c && eglMakeCurrent(d,surface,surface,c));
         const char *renderer=(const char *)glGetString(GL_RENDERER);
         CHECK(renderer && strstr(renderer,"G31"));
-        glClearColor(0,0,1,1);
-        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
-        const uint8_t blue[]={0,0,255,255};
-        CHECK(!color(blue));
-        CHECK(!native_fences(d) && !image(d,device));
-        CHECK(!offscreen_passes(pass));
+        if(windows) {
+            CHECK(!offscreen_passes(pass,1));
+            printf("G31 diagnostic %s retained windows and reuse passed\n",pass?"GL":"ES");
+        } else {
+            glClearColor(0,0,1,1);
+            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+            const uint8_t blue[]={0,0,255,255};
+            CHECK(!color(blue));
+            CHECK(!native_fences(d) && !image(d,device));
+            CHECK(!offscreen_passes(pass,0));
+        }
         CHECK(eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT));
         CHECK(eglDestroyContext(d,c));
     }
     CHECK(eglDestroySurface(d,surface));
     gbm_device_destroy(device); close(fd);
     CHECK(eglTerminate(d));
-    puts("G31 diagnostic color, native fences, live EGLImage siblings and offscreen passes passed");
+    if(!windows) puts("G31 diagnostic color, native fences, live EGLImage siblings and offscreen passes passed");
     return 0;
 }

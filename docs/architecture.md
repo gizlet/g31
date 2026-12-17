@@ -452,6 +452,21 @@ multi-target stream in full. A failing stream cannot publish its
 results or retry previously submitted work. The option does not remove
 intermediate draws or clears.
 
+With retention enabled, `G31_GL_CONTINUE_PASSES=1` allows a full local
+target to start a new physical segment on the same stream. The new
+segment needs a full clear and must independently pass the fresh batch
+checks. The stream keeps one set of output write leases, one completion
+deadline and one final publication. The previous segment cannot accept
+new commands. A later segment can start only after all preceding work
+on its stream has succeeded.
+
+The recorder counts every segment against the 32-entry limit and the
+aggregate recording budgets. Exhausting a global limit still drains the
+recording. The adaptive estimates count per-target splits without
+closing partly filled peers. They cannot relax actual admission checks.
+Sampling, readback and other observation points keep their usual
+ordering. Leave this diagnostic disabled for a whole-queue comparison.
+
 The independent diagnostic `G31_GL_FPK=1` selects a device view that
 can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
 on a single RGBA target. Eligible opaque replacements can both cover and
@@ -472,6 +487,20 @@ after both an explicit finish and a readback without that finish.
 The example also detaches each D24S8 aspect in turn and checks the
 other aspect after reattachment. A second full clear followed by a
 scissored draw tests sampling both halves without an intervening finish.
+
+The same example alternates two 16×16 RGBA8 targets with independent
+D24S8 attachments. Each target receives 62 triangles, a full clear,
+62 triangles, another full clear and a scissored triangle. Including
+the intervening clear pair, the first segment uses 126 triangles.
+Adding the last visit would require 129. Two separate successors bring
+the total to 254. Readback checks both halves on both targets. A second
+round reverses target order and swaps the halves after an observation.
+Run `--reference` on llvmpipe for the same window check without a render
+node. For a device comparison use `--submit --windows`, `G31_DIAGNOSTIC=1`,
+`G31_GL_FBO_HANDOFF=batch`, `G31_GL_RETAIN_PASSES=1` and the default
+packed path. Compare the default with `G31_GL_CONTINUE_PASSES=1`.
+The images verify observable results. Submission grouping requires a
+separate trace.
 
 ## GL batch checks
 
