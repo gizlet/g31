@@ -39,6 +39,72 @@ fn compare(op: GraphicsOp, push: GraphicsOp, pair: u64, next: GraphicsOp) {
 }
 
 #[test]
+fn one_ec0_product_may_feed_either_add_source_without_using_an_extra_register() {
+    for i in 0u32..4096 {
+        let [x, y, dst] = [0, 4, 8].map(|n| ((i >> n) & 15) as u8);
+        let tmp = y ^ 1;
+        let src = x ^ 1;
+        let bits = i.wrapping_mul(0x9e37_79b9);
+        for op in [FMul(x, src), FMul(src, x)] {
+            let first = ArithmeticLiteral {
+                dst: tmp,
+                op,
+                src,
+                bits,
+            };
+            for add in [FAdd(tmp, y), FAdd(y, tmp)] {
+                let second = Arithmetic { dst, op: add };
+                let pair = first.forward_literal_to(second).unwrap();
+                let push = ArithmeticPush {
+                    dst: tmp,
+                    op,
+                    src,
+                    word: 0,
+                }
+                .forward_to(second)
+                .unwrap();
+                compare(pair, push, u64::from(bits), AlphaTest);
+            }
+        }
+    }
+}
+
+#[test]
+fn embedded_forwarding_refuses_other_modes_and_corrupt_headers() {
+    let literal = |op| ArithmeticLiteral {
+        dst: 3,
+        op,
+        src: 2,
+        bits: 0xffff_ffff,
+    };
+    let product = literal(FMul(0, 2));
+    let after = |op| Arithmetic { dst: 4, op };
+    let add = after(FAdd(3, 1));
+    for bad in [FAdd(3, 3), FAdd(4, 1), FMul(3, 1), FSub(1, 3), RoundEven(3)] {
+        assert!(product.forward_literal_to(after(bad)).is_none());
+    }
+    for bad in [FMul(2, 2), FMul(0, 1), FAdd(2, 0), FSub(2, 0), Fma(0, 1, 2)] {
+        assert!(literal(bad).forward_literal_to(add).is_none());
+    }
+    assert!(
+        product
+            .forward_literal_to(ArithmeticPush {
+                dst: 4,
+                op: FAdd(3, 1),
+                src: 1,
+                word: 0
+            })
+            .is_none()
+    );
+    let bytes = triple(product.forward_literal_to(add).unwrap(), AlphaTest);
+    for bit in [3, 6, 12, 43 + 18, 66 + 8, 107, 123, 128 + 4, 128 + 68, 255] {
+        let mut changed = bytes;
+        changed[bit / 8] ^= 1 << (bit % 8);
+        assert!(GraphicsOp::decode_extended(&changed).is_err(), "bit={bit}");
+    }
+}
+
+#[test]
 fn all_low_nibbles_register_aliases_and_successor_waits_survive() {
     let mut state = 0xf407_953d_b831_e31au64;
     for i in 0..4096 {

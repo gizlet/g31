@@ -65,7 +65,13 @@ pub(super) fn model_samples<const N: usize>(
         let ec0 = if a & 0xf8 == 0x08 {
             // Independently reconstruct both FAU halves from format 12.
             let (_, q) = quads.next().unwrap();
-            assert_eq!((add, msg, (a >> 12) & 15), (0x3d964, 0, 4));
+            assert_eq!((msg, (a >> 12) & 15), (0, 4));
+            if add != 0x3d964 {
+                assert_eq!(add & !63, 0x20000);
+                assert_eq!(fma & !63, 0x0400c0);
+                assert!(matches!((fma & 7, fma >> 3 & 7), (4, 0..=1) | (0..=1, 4)));
+                assert!(matches!((add & 7, add >> 3 & 7), (3, 0..=1) | (0..=1, 3)));
+            }
             assert_eq!(q[0], 0x70);
             assert_eq!(q[8] >> 4, 0);
             assert_eq!(q[9..15], [0; 6]);
@@ -73,6 +79,9 @@ pub(super) fn model_samples<const N: usize>(
             let word = |at| u32::from_le_bytes(q[at..at + 4].try_into().unwrap());
             let lo = (word(1) << 4) | ((a >> 8) & 15);
             let hi = (word(4) >> 4) | (u32::from(q[8]) << 28);
+            if add != 0x3d964 {
+                assert_eq!(hi, 0);
+            }
             Some([lo, hi])
         } else {
             assert_eq!(a & 0xf8, 0x48);
@@ -96,6 +105,7 @@ pub(super) fn model_samples<const N: usize>(
                 let input = |op: u32, t: Option<f32>| match op & 7 {
                     n @ 0..=1 => r[ports[n as usize] as usize],
                     3 => t.unwrap(),
+                    4 if ec0.is_some() => f32::from_bits(ec0.unwrap()[0]),
                     n @ (4 | 5) => {
                         let fau = (a >> 8) & 255;
                         assert!((0x80..=0x9f).contains(&fau));

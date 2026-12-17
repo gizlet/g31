@@ -9,6 +9,7 @@ const NORMAL: Lengths = Lengths {
     fragment: CLEAR_BYTES as u32,
     heap: HEAP_BYTES,
     separate_heap: false,
+    ordered: false,
 };
 const PROGRAM: &[u8] = b"shader with embedded\0bytes";
 fn reserve<'a>(d: &'a Device, base: u32, sizes: Lengths, code: &[u8]) -> Scratch<'a> {
@@ -299,7 +300,7 @@ fn disabled_or_segmented_paths_do_not_consume_or_refill_the_pool() {
     let draws = crate::triangle::sampled::quad(&program);
     let mut plan = Plan::new(&draws).unwrap();
     let f = test_fence(&d, Status::Success);
-    assert!(!eligible(&plan, false, &[]));
+    assert!(!eligible(&plan, false, &[], false));
     let lists = |trace| packed::Lists {
         trace,
         blocks: vec![],
@@ -307,16 +308,16 @@ fn disabled_or_segmented_paths_do_not_consume_or_refill_the_pool() {
     };
     let (markers, ordinary) = (lists(true), lists(false));
     plan.packed = Some(&markers);
-    assert!(!eligible(&plan, false, &[]));
+    assert!(!eligible(&plan, false, &[], false));
     plan.packed = Some(&ordinary);
-    assert!(eligible(&plan, false, &[]));
-    assert!(!eligible(&plan, false, &[&f]));
-    assert!(!eligible(&plan, true, &[]));
+    assert!(eligible(&plan, false, &[], false));
+    assert!(!eligible(&plan, false, &[&f], false));
+    assert!(!eligible(&plan, true, &[], false));
     plan.mode = SampleMode::Resolve4;
-    assert!(!eligible(&plan, false, &[]));
+    assert!(!eligible(&plan, false, &[], false));
     plan.mode = SampleMode::Single;
     plan.suballocated = true;
-    assert!(!eligible(&plan, false, &[]));
+    assert!(!eligible(&plan, false, &[], false));
     retired(&d, reserve(&d, 8, NORMAL, PROGRAM));
     for (device, enabled) in [(&base, true), (&d, false)] {
         let mut h = 15;

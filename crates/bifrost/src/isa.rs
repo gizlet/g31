@@ -567,6 +567,11 @@ pub enum GraphicsOp {
     },
     /// FP32 FMA-to-ADD passthrough with one ADD write.
     Forward(Forward),
+    /// One rounded register × EC0.lo product, forwarded to a register ADD.
+    ForwardLiteral {
+        pair: Forward,
+        bits: u32,
+    },
     Viewport(u8),
     /// FMA.f32(src, FAU[pair].lo, FAU[pair].hi).
     FmaPair {
@@ -631,6 +636,7 @@ impl GraphicsOp {
                     | Move { .. }
                     | Arithmetic { .. }
                     | Forward(_)
+                    | ForwardLiteral { .. }
                     | ArithmeticPush { .. }
                     | FmaPair { .. }
                     | Literal { .. }
@@ -666,7 +672,10 @@ impl GraphicsOp {
         }
         let ids = (2 << 20) | (1 << 25) | (8 << 31);
         Ok(match self {
-            Literal { .. } | ArithmeticLiteral { .. } | FmaLiterals { .. } => {
+            Literal { .. }
+            | ArithmeticLiteral { .. }
+            | FmaLiterals { .. }
+            | ForwardLiteral { .. } => {
                 return Err(Error::InvalidJob);
             }
             Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),

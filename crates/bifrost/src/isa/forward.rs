@@ -67,6 +67,25 @@ impl Step {
 }
 
 impl GraphicsOp {
+    /// Same last-use proof as forward_to. Use selector 4 for EC0.lo.
+    /// There is no second FAU in the tuple. Do not contract the product.
+    pub fn forward_literal_to(self, consumer: Self) -> Option<Self> {
+        let Self::ArithmeticLiteral { dst, op, src, bits } = self else {
+            return None;
+        };
+        let first = Self::ArithmeticPush {
+            dst,
+            op,
+            src,
+            word: 0,
+        };
+        let Self::Forward(pair) = first.forward_to(consumer)? else {
+            return None;
+        };
+        pair.literal_product()
+            .then_some(Self::ForwardLiteral { pair, bits })
+    }
+
     /// The caller must prove this is the last read of the FMA result.
     /// No opcode is contracted and no operand is commuted.
     pub fn forward_to(self, consumer: Self) -> Option<Self> {
@@ -99,6 +118,15 @@ impl GraphicsOp {
 }
 
 impl Forward {
+    pub(super) fn literal_product(self) -> bool {
+        matches!(self.first, First::Mul)
+            && matches!(self.second, Second::AddLeft | Second::AddRight)
+            && matches!(
+                self.sources,
+                [0x80, 0..=15, 0..=15] | [0..=15, 0x80, 0..=15]
+            )
+    }
+
     pub(super) fn encode(self, header: u128) -> Result<[u8; 16], Error> {
         let n = if self.second == Second::Even { 2 } else { 3 };
         let mut reads = [0; 3];

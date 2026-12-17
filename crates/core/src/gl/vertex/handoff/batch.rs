@@ -79,6 +79,7 @@ fn select(targets: impl Iterator<Item = Target>, next: Target) -> Action {
 
 #[derive(Default)]
 struct Draws {
+    clear_pool: bool,
     packets: Vec<Packet>,
     images: Vec<Option<Prepared>>,
     // Indices count triangles, before inserting the intermediate clears.
@@ -171,6 +172,14 @@ impl Draws {
             }
         }
         self.insert_clears(ops)?;
+        if self.clear_pool
+            && !self.clears.is_empty()
+            && let ColorLoad::Clear(initial) = load
+        {
+            return device
+                .render_clear_batch_at(target, color.offset, initial, ops, depth)
+                .map_err(|_| LOST);
+        }
         device
             .render_pass_at(target, color.offset, load, ops, depth, &[])
             .map_err(|_| LOST)
@@ -301,7 +310,10 @@ pub(super) fn append(
         i.open_batches.slots.borrow().iter().map(|b| b.target),
         target,
     );
-    let mut fresh = Draws::default();
+    let mut fresh = Draws {
+        clear_pool: c.clear_pool,
+        ..Default::default()
+    };
     let n = i.pending.len();
     if let Action::Append(index) = action
         && !i.open_batches.slots.borrow()[index]

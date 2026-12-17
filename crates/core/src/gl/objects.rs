@@ -774,6 +774,7 @@ pub struct Binding {
     pub(super) compatibility: bool,
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) batch_pool: Option<g31_linux::BatchPool>,
+    pub(super) clear_pool: bool,
     pub(super) general_ubo_gather: bool,
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
@@ -817,6 +818,7 @@ impl Binding {
             compatibility: false,
             batch_encoder: None,
             batch_pool: None,
+            clear_pool: false,
             general_ubo_gather: false,
             staged_discard: false,
             staged_tint: false,
@@ -1237,6 +1239,7 @@ mod tests {
             dual_alu: true,
             fau_pairs: true,
             const_fold: true,
+            ..Default::default()
         };
         let mut t = lock(&shared);
         let p = t.new_program().unwrap();
@@ -1276,6 +1279,7 @@ mod tests {
                 dual_alu,
                 fau_pairs,
                 const_fold,
+                ..Default::default()
             };
             linking.link(p).unwrap();
             normal.use_program(p).unwrap();

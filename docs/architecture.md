@@ -247,6 +247,13 @@ after an arithmetic tuple. The Linux interface verifier checks both
 quadwords and the successor message. It counts one execution tuple
 while the tile budget charges both quadwords.
 
+With embedded constants and dual issue enabled, `G31_GL_UNIFORM_ALU=1`
+allows an embedded-constant FMA to feed the adjacent ADD through the
+tuple bypass. The compiler checks the last use of the temporary and
+the physical register ports. Each operation keeps its own FP32 rounding
+point. The immutable push layout and both constant quadwords are checked
+when validating the executable.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single
@@ -358,6 +365,13 @@ The pool only applies to direct single-sample, single-target packed
 lists with no external vertex stream, query report, timing markers or
 incoming dependency. Large mesh heaps retain their full allocation and
 stay outside the pool when a set exceeds the limit.
+
+With `G31_GL_BATCH_POOL=1` and `G31_GL_FBO_HANDOFF=batch`, the diagnostic
+switch `G31_GL_CLEAR_POOL=1` extends this pool to eligible
+[ordered color passes](../crates/linux/src/triangle/batch/pool/ordered.rs).
+The pass must start and end with a draw. Intervening full clears keep
+their position in the command stream. Masked or scissored clears, query
+reports and unsupported state take the ordinary allocation path.
 
 With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
 large indexed pass to retain only the private geometry, fragment and

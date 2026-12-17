@@ -164,6 +164,9 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             g31_linux::BatchPool::new()
         });
     }
+    binding.clear_pool = binding.batch_pool.is_some()
+        && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
+        && enabled("G31_GL_CLEAR_POOL");
     binding.mesh_lists = binding.indexed_lists
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
     binding.trace_lists = binding.mesh_lists
@@ -174,6 +177,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
         const_fold: enabled("G31_GL_CONST_FOLD"),
+        uniform_alu: enabled("G31_GL_UNIFORM_ALU"),
     };
     binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
     binding.staged_tint =
@@ -1160,6 +1164,10 @@ mod tests {
                     c.fragment_alu.const_fold,
                     diagnostic && enabled("G31_GL_CONST_FOLD")
                 );
+                assert_eq!(
+                    c.fragment_alu.uniform_alu,
+                    diagnostic && enabled("G31_GL_UNIFORM_ALU")
+                );
                 Ok(true)
             }));
             assert!(unbind(ctx));
@@ -1428,6 +1436,10 @@ mod tests {
         let selected = std::env::var_os("G31_DIAGNOSTIC").as_deref()
             == Some(std::ffi::OsStr::new("1"))
             && std::env::var_os("G31_GL_BATCH_POOL").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let clear = selected
+            && std::env::var_os("G31_GL_FBO_HANDOFF").as_deref()
+                == Some(std::ffi::OsStr::new("batch"))
+            && std::env::var_os("G31_GL_CLEAR_POOL").as_deref() == Some(std::ffi::OsStr::new("1"));
         // SAFETY: these contexts are current only on the creating thread.
         unsafe {
             let a = create_with_checks(0x30a0, null_mut(), false);
@@ -1436,6 +1448,7 @@ mod tests {
             assert!(!b.is_null());
             current(|c| {
                 assert_eq!(c.batch_pool.is_some(), selected);
+                assert_eq!(c.clear_pool, clear);
                 assert!(c.batch_encoder.is_none());
                 c.batch_pool = None;
                 Ok(())
@@ -1443,6 +1456,7 @@ mod tests {
             assert!(bind(b));
             current(|c| {
                 assert_eq!(c.batch_pool.is_some(), selected);
+                assert_eq!(c.clear_pool, clear);
                 assert!(c.batch_encoder.is_some());
                 Ok(())
             });

@@ -78,6 +78,7 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
                 dual_alu,
                 fau_pairs,
                 const_fold,
+                ..Default::default()
             };
             vs.set_fragment_alu(opt); // Ignored for vertex shaders.
             fs.set_fragment_alu(opt);
@@ -106,6 +107,17 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
         });
         fs.set_trig_table(Some(std::sync::Arc::new(table)));
         let measured = link(&vs, &fs).unwrap();
+        fs.set_fragment_alu(g31_compiler::graphics::FragmentAlu {
+            dual_alu: true,
+            const_fold: true,
+            fau_pairs: true,
+            uniform_alu: true,
+        });
+        let forwarded = link(&vs, &fs).unwrap();
+        assert!(forwarded.fragment_tuples() < measured.fragment_tuples());
+        assert!(forwarded.code().len() < measured.code().len());
+        assert_eq!(forwarded.uniforms(), measured.uniforms());
+        assert_eq!(forwarded.fragment_entry(), measured.fragment_entry());
         let baseline = &folded[3];
         assert!(measured.fragment_tuples() < baseline.fragment_tuples());
         assert!(measured.code().len() < baseline.code().len());
@@ -117,6 +129,10 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             baseline.push(Stage::Fragment, [8, 8], &params).unwrap()
         );
         fs.set_trig_table(None);
+        assert_eq!(
+            forwarded.push(Stage::Fragment, [8, 8], &params).unwrap(),
+            baseline.push(Stage::Fragment, [8, 8], &params).unwrap()
+        );
         assert_eq!(link(&vs, &fs).unwrap().code(), baseline.code());
         assert!(pairs.code().len() < p.code().len());
         assert!(both.code().len() < dual.code().len());
@@ -203,7 +219,10 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            for variant in [&dual, &pairs, &both, &measured].into_iter().chain(&folded) {
+            for variant in [&dual, &pairs, &both, &measured, &forwarded]
+                .into_iter()
+                .chain(&folded)
+            {
                 assert_eq!(
                     run(variant, xy, params).map(f32::to_bits),
                     result.map(f32::to_bits)
@@ -308,6 +327,58 @@ fn malformed_or_unbounded_loops_and_unsupported_exponents_are_not_lowered() {
     let src = fragment(&format!("float f=0.0; {a}{a} result=vec4(f);"));
     let err = compile_shader(Stage::Fragment, &src).err().unwrap();
     assert_eq!(err.reason, "loop iteration limit");
+}
+
+#[test]
+fn embedded_product_rounds_once_before_add_and_preserves_the_sign_of_zero() {
+    use g31_bifrost::isa::{Alu, GraphicsOp::*, PREFETCH_PADDING};
+    let run = |x: f32, y: f32, z: f32, rev: bool| {
+        let mul = ArithmeticLiteral {
+            dst: 10,
+            op: if rev {
+                Alu::FMul(7, 8)
+            } else {
+                Alu::FMul(8, 7)
+            },
+            src: 7,
+            bits: y.to_bits(),
+        };
+        let add = Arithmetic {
+            dst: 0,
+            op: if rev {
+                Alu::FAdd(9, 10)
+            } else {
+                Alu::FAdd(10, 9)
+            },
+        };
+        let ops = [
+            Interpolate,
+            mul.forward_literal_to(add).unwrap(),
+            Move { dst: 1, src: 8 },
+            Move { dst: 2, src: 9 },
+            Push { dst: 3, word: 0 },
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            let next = ops.get(i + 1).copied();
+            if op.is_extended() {
+                code.extend(op.encode_extended(next).unwrap());
+            } else {
+                code.extend(op.encode(next).unwrap());
+            }
+        }
+        code.resize(code.len() + PREFETCH_PADDING, 0);
+        model(&code, &[1f32.to_bits()], [x, z, 0., 0.])[0].unwrap()[0].to_bits()
+    };
+    let (x, y) = (1. + f32::EPSILON, 1. - f32::EPSILON);
+    assert_ne!(x.mul_add(y, -1.), x * y - 1.);
+    for reverse in [false, true] {
+        assert_eq!(run(x, y, -1., reverse), 0);
+        assert_eq!(run(-1., 0., -0., reverse), 0x8000_0000);
+        assert_eq!(run(-1., 0., 0., reverse), 0);
+    }
 }
 
 #[test]

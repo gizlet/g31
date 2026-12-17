@@ -459,8 +459,16 @@ impl Emitter<'_> {
             if forward
                 && start != 0
                 && self.instructions.len() == start + 1
-                && let Some(pair) =
-                    self.instructions[start - 1].forward_to(self.instructions[start])
+                && let Some(pair) = self.instructions[start - 1]
+                    .forward_to(self.instructions[start])
+                    .or_else(|| {
+                        if source.fragment_alu.uniform_alu && embedded {
+                            self.instructions[start - 1]
+                                .forward_literal_to(self.instructions[start])
+                        } else {
+                            None
+                        }
+                    })
             {
                 self.instructions[start - 1] = pair;
                 self.instructions.pop();

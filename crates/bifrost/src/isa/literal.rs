@@ -7,7 +7,10 @@ impl GraphicsOp {
     pub fn is_extended(self) -> bool {
         matches!(
             self,
-            Self::Literal { .. } | Self::ArithmeticLiteral { .. } | Self::FmaLiterals { .. }
+            Self::Literal { .. }
+                | Self::ArithmeticLiteral { .. }
+                | Self::FmaLiterals { .. }
+                | Self::ForwardLiteral { .. }
         )
     }
 
@@ -18,6 +21,9 @@ impl GraphicsOp {
         use GraphicsOp::*;
         let (op, pair) = match self {
             Literal { dst, bits } => (Push { dst, word: 0 }, u64::from(bits)),
+            ForwardLiteral { pair, bits } if pair.literal_product() => {
+                (Forward(pair), u64::from(bits))
+            }
             ArithmeticLiteral { dst, op, src, bits } => (
                 ArithmeticPush {
                     dst,
@@ -36,7 +42,8 @@ impl GraphicsOp {
         let x = u128::from_le_bytes(op.encode(next)?);
         let regs = (x >> 8) & 0x7_ffff_ff00;
         let fma = ((x >> 43) & 0x7f_ffff) as u32;
-        Ok(extended(regs, fma, ADD_NOP, x >> 83, pair))
+        let add = (((x >> 66) & 0x1ffff) | ((x & 7) << 17)) as u32;
+        Ok(extended(regs, fma, add, x >> 83, pair))
     }
 
     /// Decode the first two quadwords and check the successor message
@@ -97,8 +104,35 @@ impl GraphicsOp {
                 ArithmeticLiteral { dst, op, src, bits }
             }
         };
+        let add = (((x >> 66) & 0x1ffff) | ((x & 7) << 17)) as u32;
+        let op = if add == ADD_NOP {
+            op
+        } else {
+            let ArithmeticLiteral { op, src, .. } = op else {
+                return Err(Error::InvalidJob);
+            };
+            // The temporary has no physical register write. Give it the
+            // same free virtual ID as the dead EC0 input for reconstruction.
+            let read = |s: u32| match s & 7 {
+                n @ 0..=1 => Ok(regs[n as usize]),
+                3 => Ok(src),
+                _ => Err(Error::InvalidRegister),
+            };
+            let consumer = Arithmetic {
+                dst,
+                op: Alu::FAdd(read(add)?, read(add >> 3)?),
+            };
+            ArithmeticLiteral {
+                dst: src,
+                op,
+                src,
+                bits,
+            }
+            .forward_literal_to(consumer)
+            .ok_or(Error::InvalidJob)?
+        };
         // Covers every port mode and selector, both tags, the unused EC1
-        // bits, M1=0, no ADD operation and the full dependency header.
+        // bits, M1=0, the exact ADD opcode and the full dependency header.
         if op.encode_extended(Some(following))? != stream[..32] {
             return Err(Error::InvalidJob);
         }

@@ -140,6 +140,7 @@ pub struct FragmentAlu {
     pub dual_alu: bool,
     pub fau_pairs: bool,
     pub const_fold: bool,
+    pub uniform_alu: bool,
 }
 
 /// Raw [sin, cos] FP32 bits, in low-six-bit phase order, measured on

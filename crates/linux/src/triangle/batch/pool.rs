@@ -11,7 +11,8 @@ enum MeshMode {
     Retain,
 }
 #[derive(Clone, Default)]
-pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, MeshMode);
+pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, MeshMode, bool);
+mod ordered;
 
 impl BatchPool {
     pub fn new() -> Self {
@@ -21,12 +22,12 @@ impl BatchPool {
     /// Keep the same two-slot limit and byte budget. Indexed passes with
     /// a heap too large to fit reserve a new full heap on every submission.
     pub fn with_transient_heaps() -> Self {
-        Self(Arc::default(), MeshMode::Transient)
+        Self(Arc::default(), MeshMode::Transient, false)
     }
     /// Opt in to two complete reservations of up to 48 MiB each,
     /// charged separately even when the kernel has not faulted all pages.
     pub fn with_retained_heaps() -> Self {
-        Self(Arc::default(), MeshMode::Retain)
+        Self(Arc::default(), MeshMode::Retain, false)
     }
 }
 
@@ -60,6 +61,7 @@ struct Lengths {
     heap: u32,
     // The heap does not share the ordinary command storage budget.
     separate_heap: bool,
+    ordered: bool,
 }
 
 struct Entry {
@@ -254,9 +256,14 @@ impl Cache<'_> {
 
 // Keep stream continuations, explicit predecessors, query reports and
 // externally patched jobs on their original allocation path.
-fn eligible(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
+fn eligible(plan: &Plan<'_>, external: bool, inputs: &[&Fence], ordered: bool) -> bool {
     !external
-        && plan.packed.is_some_and(|lists| !lists.trace)
+        && match plan.packed {
+            Some(lists) => !ordered && !lists.trace,
+            None => {
+                ordered && plan.order == StoreOrder::Rgba && (4..=128).contains(&plan.draws.len())
+            }
+        }
         && inputs.is_empty()
         && plan.mode == SampleMode::Single
         && plan.mrt.is_none()
@@ -274,11 +281,13 @@ pub(super) fn acquire<'a>(
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
     let heap = plan.heap_bytes()?;
-    let eligible = eligible(plan, external, inputs);
+    let ordered = device.2.as_ref().is_some_and(|pool| pool.2);
+    let eligible = eligible(plan, external, inputs, ordered);
     let sizes = Lengths {
         geometry,
         fragment: plan.fragment_bytes() as u32,
         heap,
+        ordered,
         separate_heap: eligible
             && u64::from(heap) >= LIMIT
             && device
