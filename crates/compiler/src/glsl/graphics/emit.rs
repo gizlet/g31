@@ -73,6 +73,7 @@ pub struct Program {
     fragment_tuples: usize,
     fragment_schedule: g31_bifrost::isa::schedule::Schedule,
     reused_literals: usize,
+    saved_sample_words: usize,
     uniforms: Vec<Uniform>,
     blocks: Arc<blocks::Interface>,
     words: usize,
@@ -143,6 +144,11 @@ impl Program {
     /// Number of EC0 payloads carried in existing literal push words.
     pub fn reused_literals(&self) -> usize {
         self.reused_literals
+    }
+    /// Original one-tuple clauses removed from normalized sampling.
+    /// Admission and tile subdivision still charge these words.
+    pub fn saved_sample_words(&self) -> usize {
+        self.saved_sample_words
     }
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
@@ -1567,6 +1573,7 @@ fn encode_ops(ops: &[Op], code: &mut Vec<u8>) -> Result<[usize; 8]> {
 struct StageCode {
     ops: Vec<Op>,
     reused_literals: usize,
+    saved_sample_words: usize,
     cuts: polygon::Cuts,
     push: Vec<Push>,
     returns: [usize; 8],
@@ -1621,7 +1628,24 @@ fn build(
     } else {
         0
     };
+    let saved_sample_words = if shader.stage == Stage::Fragment
+        && shader.sample_alu != Default::default()
+        && shader.lookups.len() > 1
+        && shader.language != Language::Spirv
+        && shader.alpha_test.is_none()
+        && shader.discards.is_empty()
+        && clip == 0
+    {
+        samples::compact(
+            &mut emitter.instructions,
+            shader.sample_alu,
+            emitter.slots.len(),
+        )
+    } else {
+        0
+    };
     Ok(StageCode {
+        saved_sample_words,
         reused_literals,
         returns: encode_ops(&emitter.instructions, code)?,
         cuts: emitter.cuts,
@@ -1963,6 +1987,7 @@ fn link_bound(
         fragment_tuples: fs.ops.len() - fragment_schedule.saved_tuples,
         fragment_schedule,
         reused_literals: fs.reused_literals,
+        saved_sample_words: fs.saved_sample_words,
         uniforms,
         blocks: Default::default(),
         words,

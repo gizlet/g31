@@ -147,6 +147,13 @@ pub struct FragmentAlu {
     pub port_constants: bool,
 }
 
+/// Independent FP32 optimizations for normalized GLSL texture lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleAlu {
+    pub reuse: bool,
+    pub direct_export: bool,
+}
+
 /// Raw [sin, cos] FP32 bits, in low-six-bit phase order, measured on
 /// the render device. An absent table keeps all lookups on the GPU.
 pub type TrigTable = std::sync::Arc<[[u32; 2]; 64]>;
@@ -173,6 +180,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fragment_alu: FragmentAlu,
+    sample_alu: SampleAlu,
     alpha_test: Option<AlphaTest>,
     trig: Option<TrigTable>,
     point_size: Option<usize>,
@@ -221,6 +229,12 @@ impl Shader<'_> {
     pub fn set_fragment_alu(&mut self, options: FragmentAlu) {
         if self.stage == Stage::Fragment && self.language != Language::Spirv {
             self.fragment_alu = options;
+        }
+    }
+
+    pub fn set_sample_alu(&mut self, options: SampleAlu) {
+        if self.stage == Stage::Fragment && self.language != Language::Spirv {
+            self.sample_alu = options;
         }
     }
 
@@ -1391,6 +1405,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: FragmentAlu::default(),
+            sample_alu: SampleAlu::default(),
             alpha_test: None,
             trig: None,
             point_size: point_size.map(|v| v.idx[0]),

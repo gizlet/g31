@@ -1,13 +1,20 @@
 use super::*;
 use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
 
+#[path = "samples/compact.rs"]
+mod compact;
+
 fn shader(body: &str) -> Result<Program, String> {
+    with_options(body, Default::default())
+}
+fn with_options(body: &str, options: g31_compiler::graphics::SampleAlu) -> Result<Program, String> {
     let vert = "#version 300 es\nin vec2 position;in vec2 coords;out vec2 uv;void main(){uv=coords;gl_Position=vec4(position,0.,1.);}";
     let frag = format!(
         "#version 300 es\nprecision highp float;in vec2 uv;uniform sampler2D texA;uniform sampler2D texB;out vec4 color;{body}"
     );
     let vs = compile_uv_vertex(vert).unwrap();
-    let fs = compile_sampled_fragment(&frag).map_err(|e| e.to_string())?;
+    let mut fs = compile_sampled_fragment(&frag).map_err(|e| e.to_string())?;
+    fs.set_sample_alu(options);
     link(&vs, &fs).map_err(|e| e.to_string())
 }
 #[test]

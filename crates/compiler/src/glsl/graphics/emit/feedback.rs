@@ -125,6 +125,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         fragment_tuples: 0,
         fragment_schedule: Default::default(),
         reused_literals: 0,
+        saved_sample_words: 0,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,
         blocks: Default::default(),
         words: 0,

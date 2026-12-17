@@ -584,6 +584,7 @@ impl<'a> Module<'a> {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: super::FragmentAlu::default(),
+            sample_alu: super::SampleAlu::default(),
             alpha_test: None,
             trig: None,
             varying: if vertex { self.output } else { None },

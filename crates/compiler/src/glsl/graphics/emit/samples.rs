@@ -4,6 +4,8 @@
 use super::super::lookups::UV;
 use super::*;
 use crate::Type;
+mod compact;
+pub(super) use compact::compact;
 
 // r8..11 are the interpolation staging registers. Save cross-sample
 // values only in r4..7 and r12..15.

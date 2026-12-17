@@ -17,6 +17,7 @@ fn fragment_cost(p: &Program) -> usize {
         / 16;
     words
         .saturating_add(p.reused_literals())
+        .saturating_add(p.saved_sample_words())
         .saturating_add(p.fragment_schedule().saved_words())
         .max(p.fragment_tuples())
 }

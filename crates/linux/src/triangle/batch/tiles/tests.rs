@@ -322,6 +322,34 @@ fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
 }
 
 #[test]
+fn sample_shortening_keeps_full_tile_cost_and_admission() {
+    use g31_compiler::graphics::{SampleAlu, compile_sampled_fragment, compile_uv_vertex, link};
+    let vs=compile_uv_vertex("#version 300 es\nin vec2 p;in vec2 t;out vec2 uv;void main(){uv=t;gl_Position=vec4(p,0.,1.);}").unwrap();
+    let mut fs=compile_sampled_fragment("#version 300 es\nprecision highp float;in vec2 uv;uniform sampler2D img;uniform vec4 k;out vec4 color;
+    void main(){vec2 q=uv*k.xy;vec4 c=texture(img,q+k.zw)+texture(img,q+k.wz);color=vec4(c.rgb*0.5,1.);}").unwrap();
+    let old = link(&vs, &fs).unwrap();
+    for (reuse, direct_export) in [(true, false), (false, true), (true, true)] {
+        fs.set_sample_alu(SampleAlu {
+            reuse,
+            direct_export,
+        });
+        let p = link(&vs, &fs).unwrap();
+        crate::triangle::interface::validate(&p).unwrap();
+        assert!(p.saved_sample_words() > 0);
+        assert_eq!(
+            p.fragment_tuples() + p.saved_sample_words(),
+            old.fragment_tuples()
+        );
+        assert_eq!(fragment_cost(&p), fragment_cost(&old));
+        let size = [640, 480];
+        let fits = |p: &Program, n| Device::fits_clear_batch(size, [(p, n)].into_iter(), 0);
+        let limit = (1..100).find(|&n| !fits(&old, n)).unwrap();
+        assert!(fits(&p, limit - 1));
+        assert!(!fits(&p, limit));
+    }
+}
+
+#[test]
 fn scheduling_across_1024_quadwords_keeps_original_limits_and_band_count() {
     use g31_compiler::graphics::{FragmentAlu, Stage, compile_shader, link};
     let vertex=compile_shader(Stage::Vertex,"#version 300 es\nlayout(location=0) in vec2 p;out vec2 uv;void main(){uv=p;gl_Position=vec4(p,0.0,1.0);}").unwrap();

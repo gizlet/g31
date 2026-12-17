@@ -188,6 +188,7 @@ struct Executable {
     staged_tint: bool,
     mesh_alu: bool,
     fragment_alu: graphics::FragmentAlu,
+    sample_alu: graphics::SampleAlu,
     trig: Option<graphics::TrigTable>,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
@@ -247,6 +248,7 @@ impl Executable {
             fs.require_staged_tint();
         }
         fs.set_fragment_alu(self.fragment_alu);
+        fs.set_sample_alu(self.sample_alu);
         fs.set_alpha_test(alpha);
         fs.set_trig_table(self.trig.clone());
         // Freeze the active locations from the installed executable. New
@@ -696,6 +698,7 @@ impl Objects {
                         s.require_staged_tint();
                     }
                     s.set_fragment_alu(options.fragment_alu);
+                    s.set_sample_alu(options.sample_alu);
                     s.set_trig_table(options.trig.clone());
                     if options.mesh_alu {
                         s.enable_mesh_alu();
@@ -796,6 +799,7 @@ pub struct Binding {
     pub(super) staged_tint: bool,
     pub(super) mesh_alu: bool,
     pub(super) fragment_alu: graphics::FragmentAlu,
+    pub(super) sample_alu: graphics::SampleAlu,
     pub(super) probe_trig: bool,
     pub(super) trig: Option<graphics::TrigTable>,
     pub(super) packed_triangles: bool,
@@ -847,6 +851,7 @@ impl Binding {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: graphics::FragmentAlu::default(),
+            sample_alu: graphics::SampleAlu::default(),
             probe_trig: false,
             trig: None,
             packed_triangles: true,
@@ -1014,6 +1019,7 @@ impl Binding {
                     staged_tint: self.staged_tint,
                     mesh_alu: self.mesh_alu,
                     fragment_alu: self.fragment_alu,
+                    sample_alu: self.sample_alu,
                     trig: self.trig.clone(),
                     program: Arc::new(program),
                     locations,
@@ -1264,6 +1270,82 @@ mod tests {
             &gl.record().unwrap().program,
             &ordinary.program
         ));
+    }
+
+    #[test]
+    fn sample_alu_is_frozen_at_link_across_contexts_and_relinks() {
+        let shared = Group::default();
+        let mut owner = Binding::new(Client::Es, shared.clone());
+        let mut peer = Binding::new(Client::Es, shared.clone());
+        let mut t = lock(&shared);
+        let p = t.new_program().unwrap();
+        for (stage, source) in [
+            (
+                Stage::Vertex,
+                "#version 300 es\nin vec2 p;in vec2 a;out vec2 u;void main(){u=a;gl_Position=vec4(p,0.,1.);}",
+            ),
+            (
+                Stage::Fragment,
+                "#version 300 es\nprecision highp float;in vec2 u;uniform sampler2D s;uniform vec4 k;out vec4 o;void main(){vec2 f=u*k.xy;vec4 c=texture(s,f+k.zw)+texture(s,f+k.wz);o=vec4(c.rgb*0.5,1.);}",
+            ),
+        ] {
+            let id = t.new_shader(stage).unwrap();
+            let shader = t.shader_mut(id).unwrap();
+            shader.source = Arc::from(source);
+            shader.compile(Client::Es);
+            assert!(shader.compiled(), "{}", shader.log);
+            t.attach(p, id, Client::Es).unwrap();
+        }
+        drop(t);
+        owner.link(p).unwrap();
+        peer.use_program(p).unwrap();
+        let old = peer
+            .bound
+            .as_ref()
+            .unwrap()
+            .1
+            .graphics()
+            .unwrap()
+            .program
+            .clone();
+        assert_eq!(old.saved_sample_words(), 0);
+        owner.sample_alu = graphics::SampleAlu {
+            reuse: true,
+            direct_export: true,
+        };
+        owner.link(p).unwrap();
+        assert!(Arc::ptr_eq(
+            &old,
+            &peer.bound.as_ref().unwrap().1.graphics().unwrap().program
+        ));
+        peer.use_program(p).unwrap();
+        let new = peer
+            .bound
+            .as_ref()
+            .unwrap()
+            .1
+            .graphics()
+            .unwrap()
+            .program
+            .clone();
+        assert!(new.saved_sample_words() > 0);
+        assert_eq!(
+            new.fragment_tuples() + new.saved_sample_words(),
+            old.fragment_tuples()
+        );
+        peer.link(p).unwrap();
+        assert_eq!(
+            old.code(),
+            peer.bound
+                .as_ref()
+                .unwrap()
+                .1
+                .graphics()
+                .unwrap()
+                .program
+                .code()
+        );
+        assert!(new.saved_sample_words() > 0);
     }
 
     #[test]

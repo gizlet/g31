@@ -203,6 +203,10 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         port_schedule: enabled("G31_GL_PORT_SCHEDULE"),
         port_constants: enabled("G31_GL_PORT_CONSTANTS"),
     };
+    binding.sample_alu = g31_compiler::graphics::SampleAlu {
+        reuse: enabled("G31_GL_SAMPLE_REUSE"),
+        direct_export: enabled("G31_GL_SAMPLE_EXPORT"),
+    };
     binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
@@ -1237,6 +1241,14 @@ mod tests {
                 assert_eq!(
                     c.fragment_alu.reuse_literals,
                     diagnostic && enabled("G31_GL_REUSE_LITERALS")
+                );
+                assert_eq!(
+                    c.sample_alu.reuse,
+                    diagnostic && enabled("G31_GL_SAMPLE_REUSE")
+                );
+                assert_eq!(
+                    c.sample_alu.direct_export,
+                    diagnostic && enabled("G31_GL_SAMPLE_EXPORT")
                 );
                 Ok(true)
             }));

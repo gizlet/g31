@@ -268,6 +268,7 @@ impl Recipe {
             .checked_sub(self.cuts.fragment_body)
             .ok_or(error(1, "invalid fragment tuple count"))?;
         out.reused_literals = p.reused_literals;
+        out.saved_sample_words = p.saved_sample_words;
         // The only discarded fragment prefix comprises the clip-distance
         // loads/tests already handled by the clipping kernel. The rest is
         // position independent except for externally held BLEND return PCs.
@@ -327,6 +328,7 @@ fn metadata(p: &Program) -> Result<Program> {
         fragment_tuples: 0,
         fragment_schedule: Default::default(),
         reused_literals: 0,
+        saved_sample_words: 0,
         uniforms,
         blocks: p.blocks.clone(),
         words: p.words,
