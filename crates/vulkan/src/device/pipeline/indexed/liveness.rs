@@ -91,3 +91,50 @@ fn primary_observes_stale_indirect_arguments_in_a_shared_secondary() {
         assert_eq!(accepted[0].indirect.as_ref().unwrap().1, 4);
     }
 }
+
+#[test]
+fn late_scatter_rejects_indirect_at_recording_and_resolves_direct_at_admission() {
+    const DRAW: &[u8] =
+        include_bytes!("../../../../../compiler/tests/shaders/draw/indirect.comp.spv");
+    for robust in [false, true] {
+        let api = creation::tests::fixture(true, false, |logical, _| {
+            logical.update_after_bind = true;
+            logical.robust = robust;
+        });
+        let case = Case::with_device(api, false, true, 320, DRAW, 8);
+        // UPDATE_AFTER_BIND defers the range check. Even in robust mode
+        // the direct producer needs all 73 words when resolving a replay.
+        case.dispatch(&[], [1; 3]).unwrap();
+        case.write(16, 291);
+        assert!(case.inspect().is_err());
+        assert_eq!(state(case.cmd), Executable);
+        case.write(16, 292);
+        let direct = case.inspect().unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].groups_x, 1);
+        assert!(direct[0].indirect.is_none());
+        assert_eq!(
+            (direct[0].output.offset, direct[0].output.range),
+            (BASE + 16, 292)
+        );
+
+        // SAFETY: the indirect argument occupies the exact 12-byte tail
+        // of the free prefix before the storage buffer. No work is submitted.
+        unsafe {
+            let args = case
+                .api
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(BASE)
+                        .usage(vk::BufferUsageFlags::INDIRECT_BUFFER),
+                    None,
+                )
+                .unwrap();
+            case.api.bind_buffer_memory(args, case.memory, 0).unwrap();
+            // Profile restrictions cannot be deferred to descriptor resolution.
+            assert_eq!(case.indirect(args, 4), Err(UNSUPPORTED));
+            assert_eq!(state(case.cmd), Invalid);
+            case.api.destroy_buffer(args, None);
+        }
+    }
+}
