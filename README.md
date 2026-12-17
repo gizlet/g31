@@ -192,6 +192,10 @@ ICD exposes platform extensions only in explicit diagnostic mode.
   [correlate physical submissions](docs/architecture.md#offscreen-submission-timeline)
   for 128 frames with at most two frames in flight. Replace `--timeline`
   with `--untraced` to measure the same work without recording the chains.
+  For a separate serialized timing run, use
+  `g31-probe /dev/dri/renderD128 --submit --markers 16 1 shared`.
+  The three additional GPU markers change scheduling and are excluded
+  from the ordinary throughput comparison.
 
 ```console
 cargo run --release --offline --locked -p xtask -- bench --profile host --plan profiles/bench.toml

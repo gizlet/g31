@@ -1,6 +1,6 @@
 //! One native draw per batch. Change only the admission depth, never
 //! the target rotation, visible work or number of submitted frames.
-use g31_linux::{Buffer, Device, Fence, MemoryKind, Triangle, TriangleCode};
+use g31_linux::{Buffer, Device, Fence, MemoryKind, Triangle, TriangleCode, TriangleTiming};
 use serde_json::{Value, json};
 use std::{io, time::Duration};
 
@@ -120,8 +120,13 @@ fn play(
     rows: &mut [Frame],
     depth: usize,
     first: u64,
+    mut timings: Option<&mut Vec<TriangleTiming>>,
     mut mark: impl FnMut(u64, u64, u64) -> Device,
 ) -> io::Result<u64> {
+    if timings.is_some() && depth != 1 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut stamped: Option<g31_linux::MarkedTriangle> = None;
     let mut slots = [Slot::default(), Slot::default()];
     let cpu = clock(libc::CLOCK_THREAD_CPUTIME_ID)?;
     for i in 0..rows.len() + depth {
@@ -135,6 +140,16 @@ fn play(
                 .ok_or_else(|| io::Error::other("missing draw fence"))?;
             f.wait(TIMEOUT)?;
             row.seen = now()?;
+            if let Some(samples) = timings.as_mut() {
+                let submitted = stamped
+                    .take()
+                    .ok_or_else(|| io::Error::other("missing GPU markers"))?;
+                let sample = submitted.read()?;
+                if sample.submit_ids[4] != f.id() {
+                    return Err(io::Error::other("unrelated marker completion"));
+                }
+                samples.push(sample);
+            }
         }
         if let Some(row) = rows.get_mut(i) {
             row.record = now()?;
@@ -144,10 +159,16 @@ fn play(
             let draw = triangle(row.id);
             let view = mark(row.id, row.id, row.image);
             row.enter = now()?;
-            let f = if code.is_empty() {
-                view.draw_triangle(draw, output, &[])?
+            let program = (!code.is_empty()).then(|| &code[i % code.len()]);
+            let f = if timings.is_some() {
+                let tagged = view.draw_triangle_marked(draw, output, &[], program)?;
+                let fence = tagged.fence().clone();
+                stamped = Some(tagged);
+                fence
+            } else if let Some(program) = program {
+                program.draw(&view, draw, output, &[])?
             } else {
-                code[i % code.len()].draw(&view, draw, output, &[])?
+                view.draw_triangle(draw, output, &[])?
             };
             row.submit = f.id();
             slot.0 = Some(f);
@@ -209,9 +230,13 @@ pub(super) fn run(
     frames: u32,
     depth: u32,
     mode: Code,
+    mut timings: Option<&mut Vec<TriangleTiming>>,
     mut mark: impl FnMut(u64, u64, u64) -> Device,
 ) -> io::Result<Value> {
-    if !(1..=MAX_FRAMES).contains(&frames) || !matches!(depth, 1 | 2) {
+    if !(1..=MAX_FRAMES).contains(&frames)
+        || !matches!(depth, 1 | 2)
+        || timings.is_some() && (depth != 1 || frames > 1638)
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let depth = depth as usize;
@@ -242,20 +267,29 @@ pub(super) fn run(
         return Err(io::Error::other("split shader allocations alias"));
     }
     let mut warmup: [Frame; WARMUP] = std::array::from_fn(|_| Frame::default());
+    if let Some(samples) = timings.as_mut() {
+        samples
+            .try_reserve_exact(WARMUP.max(frames as usize))
+            .map_err(io::Error::other)?;
+    }
     play(
         &targets,
         &code,
         &mut warmup,
         depth,
         u64::from(MAX_FRAMES) + 1,
+        timings.as_deref_mut(),
         |_, _, _| d.clone(),
     )?;
+    if let Some(samples) = timings.as_mut() {
+        samples.clear();
+    }
 
     let mut rows = Vec::new();
     rows.try_reserve_exact(frames as usize)
         .map_err(io::Error::other)?;
     rows.resize_with(frames as usize, Frame::default);
-    let cpu = play(&targets, &code, &mut rows, depth, 1, &mut mark)?;
+    let cpu = play(&targets, &code, &mut rows, depth, 1, timings, &mut mark)?;
     let mut value = report(&rows, depth, cpu)?;
     value["code_mode"] = json!(mode.name());
     value["retained_code"] = Value::Array(code.iter().map(|v| json!({

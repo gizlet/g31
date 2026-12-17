@@ -71,3 +71,34 @@ fn elapsed_guard_excludes_suspend_overflow_and_ambiguous_or_unbounded_gpu_deltas
         ((1u128 << SYSTEM_TIMESTAMP_BITS) * 1_000_000_000 / u128::from(guard.frequency_hz)) as u64;
     assert!(guard.validate_at(0, host(100 + wrap_ns)).is_err());
 }
+
+#[test]
+fn three_markers_share_one_clock_window_even_when_the_counter_wraps() {
+    let guard = TimestampGuard {
+        start: host(100),
+        frequency_hz: 24_000_000,
+    };
+    let end = host(1100);
+    let m = marker::DOMAIN_MASK;
+    let pair = |ticks| guard.intervals_at(ticks, end);
+    assert_eq!(pair([m - 2, m, 1]).unwrap(), ([2, 2], [83, 83]));
+    assert_eq!(pair([m, 0, 3]).unwrap(), ([1, 3], [41, 125]));
+    assert_eq!(pair([11; 3]).unwrap(), ([0, 0], [0, 0]));
+    assert_eq!(pair([0, 24, 24]).unwrap(), ([24, 0], [1000, 0]));
+    for bad in [
+        [0, 16, 32], // either half would fit, their sum cannot
+        [1, 3, 2],
+        [m, 1, m],
+        [0, marker::HALF_DOMAIN, marker::HALF_DOMAIN],
+        [m + 1, 0, 0],
+        [0, m + 1, 0],
+        [0, 0, m + 1],
+    ] {
+        assert!(pair(bad).is_err());
+    }
+    assert!(
+        guard
+            .intervals_at([3; 3], Host { boot: 1700, ..end })
+            .is_err()
+    );
+}

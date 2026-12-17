@@ -46,7 +46,6 @@ pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
-pub use triangle::TriangleCode;
 pub use triangle::batch::{
     BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
     MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, OpaqueBudget, PreparedLists,
@@ -66,6 +65,7 @@ pub use triangle::raster::{
     BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes, validate_mips,
 };
 pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
+pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
 
 use std::{
     fs::File,

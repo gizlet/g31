@@ -1,5 +1,5 @@
-//! Attribute the normal two-slot draw path without inserting timestamp
-//! jobs or waiting for either slot ahead of the selected queue depth.
+//! Attribute ordinary two-slot draws and a separate, serialized GPU
+//! timestamp experiment. No markers are injected into ordinary captures.
 use super::{Device, Path, Value, io, json, metadata, scene};
 use g31_linux::{
     Stage, Status,
@@ -7,6 +7,7 @@ use g31_linux::{
 };
 use std::collections::HashSet;
 
+mod markers;
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +15,7 @@ pub(super) struct Config {
     frames: u32,
     depth: u32,
     trace: bool,
+    markers: bool,
     code: scene::Code,
 }
 
@@ -23,6 +25,7 @@ impl Config {
         let depth = depth.parse().ok().filter(|n| (1..=2).contains(n))?;
         let trace = match mode {
             "--timeline" => true,
+            "--markers" if frames <= 1638 && depth == 1 => true,
             "--untraced" => false,
             _ => return None,
         };
@@ -37,6 +40,7 @@ impl Config {
             frames,
             depth,
             trace,
+            markers: mode == "--markers",
             code,
         })
     }
@@ -100,7 +104,11 @@ fn chain(row: &Submission<'_>) -> io::Result<Value> {
     }))
 }
 
-fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
+fn attach(
+    output: &mut Value,
+    records: &[Submission<'_>],
+    timings: Option<&[g31_linux::TriangleTiming]>,
+) -> io::Result<()> {
     let code = output["retained_code"]
         .as_array()
         .ok_or_else(invalid)?
@@ -119,14 +127,29 @@ fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
             if a.generation != b.generation && a.reservation != b.reservation => {}
         _ => return Err(invalid()),
     }
+    let stride = if timings.is_some() { 5 } else { 2 };
+    if timings.is_some() && number(output, "depth")? != 1 {
+        return Err(invalid());
+    }
     let rows = output["frames"].as_array_mut().ok_or_else(invalid)?;
-    let (pairs, tail) = records.as_chunks::<2>();
-    if !tail.is_empty() || rows.is_empty() || rows.len() != pairs.len() {
+    if rows.is_empty()
+        || records.len() != rows.len() * stride
+        || timings.is_some_and(|samples| samples.len() != rows.len())
+    {
         return Err(invalid());
     }
     let mut seen = HashSet::new();
     let mut prior = None;
-    for (i, (frame, [vt, fs])) in rows.iter_mut().zip(pairs).enumerate() {
+    for (i, (frame, group)) in rows
+        .iter_mut()
+        .zip(records.chunks_exact(stride))
+        .enumerate()
+    {
+        let (vt, fs) = match group {
+            [a, b] => (a, b),
+            [_, a, _, b, _] => (a, b),
+            _ => return Err(invalid()),
+        };
         let (a, b) = (vt.attempt, fs.attempt);
         let image = number(frame, "image_id")?;
         let label = Label {
@@ -134,23 +157,21 @@ fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
             batch_id: number(frame, "batch_id")?,
             image_id: image,
         };
-        if a.label != label
-            || b.label != label
-            || a.file_id != b.file_id
-            || a.file_id != records[0].attempt.file_id
-            || !seen.insert(a.submit_id)
-            || !seen.insert(b.submit_id)
-            || a.stage != Stage::VertexTiler
+        let terminal = group.last().ok_or_else(invalid)?;
+        if group.iter().any(|r| {
+            r.attempt.label != label
+                || r.attempt.file_id != records[0].attempt.file_id
+                || !seen.insert(r.attempt.submit_id)
+        }) || a.stage != Stage::VertexTiler
             || b.stage != Stage::Fragment
             || a.requirements != 0
             || b.requirements != 1
-            || !a.predecessors.is_empty()
-            || b.predecessors != [a.submit_id]
-            || b.submit_id != number(frame, "submit_id")?
-            || a.submit_enter_ns < number(frame, "draw_enter_ns")?
-            || a.submit_return_ns > b.submit_enter_ns
-            || b.submit_return_ns > number(frame, "draw_return_ns")?
-            || fs.published.ok_or_else(invalid)?.ns > number(frame, "fence_seen_ns")?
+            || terminal.attempt.submit_id != number(frame, "submit_id")?
+            || group[0].attempt.submit_enter_ns < number(frame, "draw_enter_ns")?
+            || group
+                .windows(2)
+                .any(|p| p[0].attempt.submit_return_ns > p[1].attempt.submit_enter_ns)
+            || terminal.published.ok_or_else(invalid)?.ns > number(frame, "fence_seen_ns")?
             || vt.published.ok_or_else(invalid)?.ns > fs.published.ok_or_else(invalid)?.ns
             || a.buffers.len() != 3
             || b.buffers.len() != 5
@@ -168,8 +189,19 @@ fn attach(output: &mut Value, records: &[Submission<'_>]) -> io::Result<()> {
             }
             frame["code_generation"] = json!(expected.generation);
         }
-        frame["submit_ids"] = json!([a.submit_id, b.submit_id]);
-        frame["submits"] = Value::Array(vec![chain(vt)?, chain(fs)?]);
+        if let Some(samples) = timings {
+            markers::verify(group, &samples[i])?;
+            frame["render_submit_id"] = json!(b.submit_id);
+        } else if !a.predecessors.is_empty() || b.predecessors != [a.submit_id] {
+            return Err(invalid());
+        }
+        frame["submit_ids"] = json!(
+            group
+                .iter()
+                .map(|s| s.attempt.submit_id)
+                .collect::<Vec<_>>()
+        );
+        frame["submits"] = Value::Array(group.iter().map(chain).collect::<io::Result<_>>()?);
         frame["shared_reservations"] = json!(shared(&a.buffers, &b.buffers));
         frame["prior_js0_to_js1_shared_reservations"] = if let Some(last) = prior {
             let intersection = shared(last, &a.buffers);
@@ -199,13 +231,20 @@ pub(super) fn run(path: &Path, config: Config) -> io::Result<Value> {
     );
     let capture = config
         .trace
-        .then(|| Capture::new(&d, config.frames as usize * 2))
+        .then(|| {
+            Capture::new(
+                &d,
+                config.frames as usize * if config.markers { 5 } else { 2 },
+            )
+        })
         .transpose()?;
+    let mut samples = config.markers.then(Vec::new);
     let mut data = scene::run(
         &d,
         config.frames,
         config.depth,
         config.code,
+        samples.as_mut(),
         |frame_id, batch_id, image_id| {
             capture.as_ref().map_or_else(
                 || d.clone(),
@@ -220,11 +259,15 @@ pub(super) fn run(path: &Path, config: Config) -> io::Result<Value> {
         },
     )?;
     if let Some(c) = capture {
-        attach(&mut data, &c.snapshot()?)?;
+        attach(&mut data, &c.snapshot()?, samples.as_deref())?;
     }
     data["capture_enabled"] = json!(config.trace);
-    data["gpu_intervals"] = Value::Null;
-    data["gpu_intervals_unavailable"] = json!("No hardware markers are inserted into this run");
+    if let Some(samples) = samples {
+        data["gpu_intervals"] = markers::report(&samples)?;
+    } else {
+        data["gpu_intervals"] = Value::Null;
+        data["gpu_intervals_unavailable"] = json!("No hardware markers are inserted into this run");
+    }
     report["timeline"] = data;
     Ok(report)
 }

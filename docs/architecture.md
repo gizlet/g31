@@ -1782,6 +1782,35 @@ the caller's successful wait. The recorder adds no GPU markers or waits.
 GPU execution intervals stay null. Neither these host windows nor a gain
 in drained throughput establishes simultaneous hardware execution.
 
+### Ordered GPU clock experiment
+
+The separate `--submit --markers FRAMES 1 [fresh|shared|split]` mode
+accepts 1–1638 frames. Each application draw creates five actual
+submissions on the same traced device view, with independent fences.
+The 8192-record limit includes the three extra submissions per frame.
+Warmup uses the same marker schedule with no capture.
+
+| Index | Job | Prerequisites by index | Requirements |
+| --- | --- | --- | --- |
+| 0 | W0 time sample | None | 2 |
+| 1 | Vertex and tiler | 0 | 0 |
+| 2 | W1 time sample | 1 | 2 |
+| 3 | Fragment | 1 and 2 | 1 |
+| 4 | W2 time sample | 3 | 2 |
+
+The [marker owner](../crates/linux/src/triangle/markers.rs) checks
+all five final statuses, the three guarded writes, and the full time
+window. A missing sample, discontinuity, ambiguous wrap or corrupt guard
+fails the run. Repeated successful reads retain the original result.
+The [probe](../tools/probe/src/timeline/markers.rs) checks the exact
+dependency lists, requirements, marker allocations and measured IDs
+against the physical trace. In this mode `render_submit_id` is JS0
+and `submit_id` is W2. `gpu_intervals.frames` retains the original
+56-bit ticks, both modular differences, and each interval converted
+to nanoseconds with the device clock frequency. The two windows include
+queueing, submission gaps and marker overhead. They cannot establish
+exclusive shader time, or overlap between JS0 and JS1.
+
 ## GLES indirect draws
 
 The diagnostic ES path accepts `glDrawArraysIndirect` and

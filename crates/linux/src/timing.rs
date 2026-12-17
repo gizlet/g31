@@ -115,6 +115,10 @@ impl TimestampGuard {
     }
 
     fn validate_at(&self, ticks: u64, end: Host) -> io::Result<()> {
+        self.duration_at(ticks, end).map(|_| ())
+    }
+
+    fn duration_at(&self, ticks: u64, end: Host) -> io::Result<u64> {
         if ticks >= marker::HALF_DOMAIN {
             return Err(invalid("ambiguous system timestamp interval"));
         }
@@ -126,8 +130,26 @@ impl TimestampGuard {
             self.frequency_hz,
             upper,
         )
-        .map(|_| ())
         .map_err(io::Error::other)
+    }
+
+    pub(crate) fn intervals(&self, ticks: [u64; 3]) -> io::Result<([u64; 2], [u64; 2])> {
+        self.intervals_at(ticks, Host::capture()?)
+    }
+
+    fn intervals_at(&self, [a, b, c]: [u64; 3], end: Host) -> io::Result<([u64; 2], [u64; 2])> {
+        if (a | b | c) & !marker::DOMAIN_MASK != 0 {
+            return Err(invalid("invalid system timestamp width"));
+        }
+        let x = marker::elapsed(a, b);
+        let y = marker::elapsed(b, c);
+        // Two 56-bit deltas fit in u64. Validate the *sum* before conversion,
+        // so two separately plausible spans cannot exceed the common window.
+        self.validate_at(x + y, end)?;
+        Ok((
+            [x, y],
+            [self.duration_at(x, end)?, self.duration_at(y, end)?],
+        ))
     }
 }
 

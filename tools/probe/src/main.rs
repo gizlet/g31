@@ -61,11 +61,11 @@ fn main() -> ExitCode {
         [n, s, t, f, d, mode @ ..]
             if node_name(n)
                 && s == "--submit"
-                && matches!(t.as_str(), "--timeline" | "--untraced") =>
+                && matches!(t.as_str(), "--timeline" | "--untraced" | "--markers") =>
         {
             let Some(config) = timeline::Config::parse(t, f, d, mode) else {
                 eprintln!(
-                    "expected 1..=4096 frames, depth 1 or 2, optional fresh, shared or split"
+                    "expected 1..=4096 frames at depth 1 or 2, or up to 1638 marked frames at depth 1, optional fresh, shared or split"
                 );
                 return ExitCode::from(2);
             };
@@ -73,7 +73,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: g31-probe /dev/dri/renderD128 [--submit [--trig | (--timeline | --untraced) FRAMES DEPTH [fresh|shared|split]]]"
+                "usage: g31-probe /dev/dri/renderD128 [--submit [--trig | (--timeline | --untraced | --markers) FRAMES DEPTH [fresh|shared|split]]]"
             );
             return ExitCode::from(2);
         }

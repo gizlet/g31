@@ -8,6 +8,8 @@ pub(crate) mod decode;
 pub(super) mod geometry;
 pub(super) mod input;
 mod interface;
+mod markers;
+pub use markers::{MarkedTriangle, TriangleTiming};
 mod mixed;
 pub(super) mod mrt;
 pub(super) mod occlusion;
@@ -848,10 +850,36 @@ fn batch_graph(
     Ok((space, first, second))
 }
 
-struct Submitted {
+struct Submitted<T = Fence> {
     geometry: Buffer,
     fragment: Buffer,
-    finish: Fence,
+    finish: T,
+}
+
+// Both diagnostics and ordinary draws submit the same frozen graphs.
+// The scheduler can add predecessors but cannot substitute BOs or flags.
+struct DrawPair<'a> {
+    device: &'a Device,
+    vertex: g31_execution::CheckedChain<'a>,
+    fragment: g31_execution::CheckedChain<'a>,
+    pins: [&'a Buffer; 5],
+}
+
+impl DrawPair<'_> {
+    fn vertex(&self, inputs: &[&Fence]) -> io::Result<Fence> {
+        let [geometry, _, code, heap, _] = self.pins;
+        self.device.submit(
+            &self.vertex,
+            &[geometry, code, heap],
+            inputs,
+            Stage::VertexTiler,
+        )
+    }
+
+    fn fragment(&self, inputs: &[&Fence]) -> io::Result<Fence> {
+        self.device
+            .submit(&self.fragment, &self.pins, inputs, Stage::Fragment)
+    }
 }
 
 /// One private, immutable copy of the fixed vertex and fragment shaders.
@@ -896,6 +924,20 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Submitted> {
+        self.with_triangle(linked, retained, draw, dst, |pair| {
+            let produced = pair.vertex(inputs)?;
+            pair.fragment(&[&produced])
+        })
+    }
+
+    fn with_triangle<T>(
+        &self,
+        linked: Option<(&Program, &[f32])>,
+        retained: Option<&TriangleCode>,
+        draw: Triangle,
+        dst: &Buffer,
+        run: impl FnOnce(DrawPair<'_>) -> io::Result<T>,
+    ) -> io::Result<Submitted<T>> {
         if retained.is_some_and(|code| linked.is_some() || code.0.file_id() != self.id()) {
             return Err(invalid("foreign or incompatible fixed shader allocation"));
         }
@@ -992,13 +1034,12 @@ impl Device {
         } else if image.code != g31_bifrost::isa::flat_shaders() {
             return Err(invalid("fixed shader encoding changed"));
         }
-        let produced = self.submit(&vt, &[&geometry, &code, &heap], inputs, Stage::VertexTiler)?;
-        let finish = self.submit(
-            &fs,
-            &[&geometry, &fragment, &code, &heap, dst],
-            &[&produced],
-            Stage::Fragment,
-        )?;
+        let finish = run(DrawPair {
+            device: self,
+            vertex: vt,
+            fragment: fs,
+            pins: [&geometry, &fragment, &code, &heap, dst],
+        })?;
         Ok(Submitted {
             geometry,
             fragment,
