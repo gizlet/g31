@@ -392,6 +392,9 @@ pub(super) unsafe extern "C" fn invoke(
     current(|c| {
         let code = match run(c) {
             Ok(mask) => {
+                if c.frames.default_bound() && (mask & S) != 0 {
+                    c.frames.default_stencil_dirty = true;
+                }
                 if !written.is_null() {
                     // SAFETY: publish only aspects whose final fences succeeded.
                     unsafe {

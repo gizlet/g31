@@ -61,7 +61,7 @@ impl Plan<'_> {
     pub(super) fn forward_pixels(&self, i: usize) -> ForwardPixels {
         if !self.forward.enabled
             || self.mode != SampleMode::Single
-            || self.order != StoreOrder::Rgba
+            || (self.order != StoreOrder::Rgba && super::strict_audit())
             || self.mrt.is_some()
             || self.stream.is_some()
             || self.suballocated

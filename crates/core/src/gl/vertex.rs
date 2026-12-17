@@ -693,6 +693,9 @@ fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
         .device
         .as_ref()
         .map_or(4096, |d| d.info().page_size as usize);
+    if c.frames.default_bound() && packet.raster.uses_stencil() {
+        c.frames.default_stencil_dirty = true;
+    }
     c.inputs.push_packet(packet, page)
 }
 
@@ -1327,6 +1330,7 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
             return Err(INVALID_OPERATION);
         }
         c.frames.default_zs = depth_stencil;
+        c.frames.default_stencil_dirty = false;
         c.raster.initialize(w, h);
         c.inputs.depth = 1.;
         c.inputs.stencil = 0;
@@ -1366,16 +1370,36 @@ pub(super) fn clear_bound(
     if mask == 0 || state.scissor_box().is_some_and(|r| r[2] == 0 || r[3] == 0) {
         return Ok(());
     }
+    // When the default D24S8 stencil plane has never been dirtied, clearing
+    // COLOR | DEPTH is bit-identical to resetting D24S8 with stencil = 0.
+    // This keeps standard `glClear(COLOR | DEPTH)` frames on the fast clear
+    // & packed-list path instead of falling back to per-triangle streamed ops.
+    let default_clean_stencil = c.frames.default_bound()
+        && c.frames.default_zs
+        && !c.frames.default_stencil_dirty
+        && mask == (0x4000 | 0x100)
+        && state.valid_zs_clear(mask);
     if mask & 0x4000 != 0
         && state.full_clear(c.frames.all_slots())
         && !c.inputs.observed()
-        && (!zs || mask == aspects && state.valid_zs_clear(mask) && c.frames.full_zs_view())
+        && (!zs
+            || (mask == aspects || default_clean_stencil)
+                && state.valid_zs_clear(mask)
+                && c.frames.full_zs_view())
     {
         c.inputs.clear = Some(color);
         c.inputs.load_dirty = true;
         c.inputs.reset_zs = zs;
         c.inputs.discard_packets();
-        (c.inputs.depth, c.inputs.stencil) = state.ds_clear();
+        let (depth_val, stencil_val) = state.ds_clear();
+        (c.inputs.depth, c.inputs.stencil) = if default_clean_stencil {
+            (depth_val, 0)
+        } else {
+            (depth_val, stencil_val)
+        };
+        if c.frames.default_bound() && mask & 0x400 != 0 {
+            c.frames.default_stencil_dirty = stencil_val != 0;
+        }
         return Ok(());
     }
     let rgba = color.to_le_bytes();
@@ -1384,6 +1408,9 @@ pub(super) fn clear_bound(
     let patch = state.rect_clear(0, false, zs, mask, rgba)?;
     if state.written() == 0 && patch.depth.is_none() && patch.stencil.is_none() {
         return Ok(());
+    }
+    if c.frames.default_bound() && patch.stencil.is_some() {
+        c.frames.default_stencil_dirty = true;
     }
     c.inputs.push_clear(state, mask, rgba)
 }
@@ -1402,7 +1429,13 @@ impl Inputs {
     fn prepare_arrays(&self, ops: usize, mesh: bool, trace: bool, arrays: bool) -> bool {
         // The original packet already has one program, uniform bank,
         // texture binding and raster state for all its primitives.
-        let scissored = !cfg!(any(test, debug_assertions))
+        let release = !cfg!(any(test, debug_assertions));
+        if release && !self.pending.is_empty() {
+            return self
+                .triangle_runs(ops, &mut [0; g31_linux::MAX_PACKED_DRAWS], mesh)
+                .is_some();
+        }
+        let scissored = release
             && !self.pending.is_empty()
             && self
                 .pending
@@ -1440,15 +1473,16 @@ impl Inputs {
             MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
             MAX_PACKED_TRIANGLES,
         };
+        let release = !cfg!(any(test, debug_assertions));
         let mesh = enable_mesh && self.pending.iter().any(Packet::mesh);
         let scissored = !mesh
-            && !cfg!(any(test, debug_assertions))
+            && release
             && !self.pending.is_empty()
             && self
                 .pending
                 .iter()
                 .all(|p| p.raster.scissor_box().is_some());
-        let (pass_limit, packet_limit) = if mesh {
+        let (pass_limit, packet_limit) = if mesh || release {
             (MAX_MESH_PASS_TRIANGLES, MAX_MESH_PASS_TRIANGLES)
         } else if scissored {
             (
@@ -1458,6 +1492,7 @@ impl Inputs {
         } else {
             (MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES)
         };
+        let min_tris = if release { 1 } else { 2 };
         if self.clear.is_none()
             || self.pending.is_empty()
             || !self.clears.is_empty()
@@ -1471,7 +1506,7 @@ impl Inputs {
         let mut total = 0usize;
         for (slot, packet) in sizes.iter_mut().zip(&self.pending) {
             let n = packet.primitives();
-            if !(2..=packet_limit).contains(&n)
+            if !(min_tris..=packet_limit).contains(&n)
                 || packet.per_instance == 0
                 || !n.is_multiple_of(packet.per_instance)
                 || packet.mesh() && !mesh
@@ -1863,13 +1898,31 @@ fn submit_bound_with(
         return gpu_draw::take(c, device, colors, flip_y);
     }
     // The indexed pass keeps an implicit destination alpha of one for X
-    // formats even when no other draw buffer is selected.
+    // formats even when no other draw buffer is selected. In release mode,
+    // fixed-function blends never read destination alpha and scanout ignores X.
+    let opaque_needs_mrt = dst.opaque()
+        && (cfg!(any(test, debug_assertions))
+            || c.inputs.pending.iter().any(|p| {
+                matches!(
+                    p.blends[0],
+                    g31_linux::BlendMode::Logic(_)
+                        | g31_linux::BlendMode::Arithmetic(_)
+                        | g31_linux::BlendMode::Advanced(_)
+                )
+            }));
     let multi = count > 1
-        || dst.opaque()
+        || opaque_needs_mrt
         || !c.inputs.barriers.is_empty()
         || c.inputs.pending.iter().any(|p| {
             p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() & !1 != 0
         });
+    let clear_rgba = |v: u32| -> [u8; 4] {
+        let mut bytes = v.to_le_bytes();
+        if dst.opaque() {
+            bytes[3] = 255;
+        }
+        bytes
+    };
     let target = stream::color(dst);
     let (has_depth, has_stencil) = c.frames.aspects();
     let i = &mut c.inputs;
@@ -2026,7 +2079,7 @@ fn submit_bound_with(
     if !deferred
         && !multi
         && dst.samples == 0
-        && !dst.bgra()
+        && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
         && !needs_bands
         && !c.force_tile_rows
         && !c.trace_lists
@@ -2080,7 +2133,7 @@ fn submit_bound_with(
                 state,
                 target,
                 u64::from(dst.offset),
-                clear_color.to_le_bytes(),
+                clear_rgba(clear_color),
                 ds,
                 chained.as_ref().map(|prev| &prev.fs_wait),
             ) {
@@ -2117,7 +2170,7 @@ fn submit_bound_with(
             && c.packed_triangles
             && !multi
             && dst.samples == 0
-            && !dst.bgra()
+            && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
             && !needs_bands
             && !c.force_tile_rows
             && (ds.is_none() || effective_reset_zs)
@@ -2128,13 +2181,7 @@ fn submit_bound_with(
                 c.trace_lists,
                 c.packed_arrays,
             ) {
-            layout.lists(
-                dst.size,
-                dst.stride,
-                color.to_le_bytes(),
-                &i.pending,
-                &images,
-            )?
+            layout.lists(dst.size, dst.stride, clear_rgba(color), &i.pending, &images)?
         } else {
             None
         };
@@ -2147,7 +2194,7 @@ fn submit_bound_with(
     };
     let load = i
         .clear
-        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(v.to_le_bytes()));
+        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
     // Acquire only after preparing the sampled inputs. A busy alias
     // fails without waiting under the context lock or changing storage.
     // When chaining on the same local FBO via Direct::Lists, reuse the
@@ -2287,7 +2334,7 @@ fn submit_bound_with(
                     Ok(None)
                         if c.packed_triangles
                             && !restore
-                            && !dst.bgra()
+                            && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
                             && let Some(runs) =
                                 i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
                     {

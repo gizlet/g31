@@ -485,8 +485,12 @@ pub(super) struct Bindings {
     read: u32,
     buffer: Option<(u32, Shared)>,
     pub(super) default_zs: bool,
+    pub(super) default_stencil_dirty: bool,
 }
 impl Bindings {
+    pub(super) fn default_bound(&self) -> bool {
+        self.draw == 0
+    }
     pub(super) fn samples(&self) -> Result<u32> {
         self.require_draw()?;
         if self.draw == 0 {

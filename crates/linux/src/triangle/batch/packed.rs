@@ -23,7 +23,7 @@ impl Device {
         let ColorLoad::Clear(color) = load else {
             return Ok(None);
         };
-        if dst.bgra || restore {
+        if (dst.bgra && super::strict_audit()) || restore {
             return Ok(None);
         }
         let Some((draws, lists)) = capture(
@@ -78,7 +78,7 @@ impl Device {
         inputs: &[&Fence],
         fs_wait: Option<&Fence>,
     ) -> io::Result<Fence> {
-        if dst.bgra
+        if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
             || dst.stride != batch.stride
             || depth.is_some() != batch.depth
@@ -104,6 +104,9 @@ impl Device {
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         commands.extend(draws.iter().map(|d| d.draw));
         let mut plan = Plan::new(&commands)?;
+        if dst.bgra {
+            plan.order = StoreOrder::Bgra;
+        }
         plan.forward = forward::Policy::new(self.1.forward_pixels);
         plan.packed = Some(&lists);
         plan.fs_wait = fs_wait;
@@ -228,8 +231,9 @@ impl Block {
         }
     }
     fn layout(self) -> io::Result<Layout> {
+        let min_verts = if super::strict_audit() { 6 } else { 3 };
         if self.native.is_some()
-            || !(6..=LIST_LIMIT * 3).contains(&self.vertices)
+            || !(min_verts..=LIST_LIMIT * 3).contains(&self.vertices)
             || !self.vertices.is_multiple_of(3)
         {
             return Err(invalid("invalid packed draw dimensions"));
@@ -428,13 +432,14 @@ impl Lists {
             staged += block.staged_bytes()?;
             total += block.vertices / 3;
         }
-        let limit = if self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
-            MAX_MESH_PASS_TRIANGLES
-        } else if self.scissored && !super::strict_audit() {
-            MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
-        } else {
-            MAX_PACKED_PASS_TRIANGLES
-        };
+        let limit =
+            if !super::strict_audit() || self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
+                MAX_MESH_PASS_TRIANGLES
+            } else if self.scissored && !super::strict_audit() {
+                MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
+            } else {
+                MAX_PACKED_PASS_TRIANGLES
+            };
         if total > limit || next > LIMIT || self.staged_bytes().len() != staged {
             return Err(invalid("truncated packed vertex data"));
         }
@@ -557,10 +562,11 @@ fn pack<'a>(
     sizes: &[usize],
     depth: bool,
 ) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
+    let min_tris = if super::strict_audit() { 2 } else { 1 };
     if sizes.len() != groups.len()
         || sizes
             .iter()
-            .any(|n| !(2..=MAX_MESH_PASS_TRIANGLES).contains(n))
+            .any(|n| !(min_tris..=MAX_MESH_PASS_TRIANGLES).contains(n))
     {
         return Ok(None);
     }
@@ -587,6 +593,7 @@ fn pack<'a>(
         });
     if jobs > MAX_PACKED_DRAWS
         || !mesh
+            && super::strict_audit()
             && ((total > MAX_PACKED_PASS_TRIANGLES && !scissored)
                 || sizes.iter().any(|n| *n > MAX_PACKED_TRIANGLES))
     {
@@ -596,7 +603,7 @@ fn pack<'a>(
     // Large four-input passes reserve one heap page per original
     // primitive budget. Ordinary lists keep the single page and may use
     // the existing scissor allowance.
-    let pages = if mesh {
+    let pages = if mesh || !super::strict_audit() {
         total.div_ceil(input::MAX_BATCH_DRAWS)
     } else {
         1
@@ -646,7 +653,7 @@ fn pack<'a>(
         let Some(inputs) = Inputs::for_program(p) else {
             return Ok(None);
         };
-        if !mesh && inputs == Inputs::Position {
+        if !mesh && super::strict_audit() && inputs == Inputs::Position {
             return Ok(None);
         }
         if !group.check(&first, size, stride, inputs)? {

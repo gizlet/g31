@@ -1661,7 +1661,6 @@ impl Device {
     ) -> io::Result<Option<Fence>> {
         if super::strict_audit()
             || self.1.trace.is_some()
-            || dst.bgra
             || uniforms.len() != program.uniform_words()
         {
             return Ok(None);
@@ -1751,6 +1750,11 @@ impl Device {
             heap: slot.heap.gpu_va(),
             target: target_va,
         };
+        let order = if dst.bgra {
+            StoreOrder::Bgra
+        } else {
+            StoreOrder::Rgba
+        };
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         if let Some(d) = depth {
             let tri = Triangle {
@@ -1762,7 +1766,7 @@ impl Device {
             };
             DepthInfo::from(d).frame(
                 tri,
-                StoreOrder::Rgba,
+                order,
                 SampleMode::Single,
                 addrs,
                 &mut frag[..slot.fragment_bytes],
@@ -1774,7 +1778,11 @@ impl Device {
                     bytes: u64::from(dst.stride) * u64::from(dst.size[1]),
                     layout: g31_bifrost::Layout::Linear { pitch: dst.stride },
                 },
-                clear: g31_bifrost::Color::Rgba8(clear),
+                clear: if dst.bgra {
+                    g31_bifrost::Color::Bgra8(clear)
+                } else {
+                    g31_bifrost::Color::Rgba8(clear)
+                },
                 resolve: false,
             };
             let n = g31_bifrost::ClearPass {

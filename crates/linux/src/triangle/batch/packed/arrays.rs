@@ -22,7 +22,8 @@ pub struct TriangleArrays<'a> {
 impl<'a> TriangleArrays<'a> {
     pub(super) fn valid_shape(&self) -> bool {
         let n = self.points.len();
-        (2..=MAX_MESH_PASS_TRIANGLES).contains(&n)
+        let min_tris = if super::super::strict_audit() { 2 } else { 1 };
+        (min_tris..=MAX_MESH_PASS_TRIANGLES).contains(&n)
             && self.per_instance != 0
             && n.is_multiple_of(self.per_instance)
             && (self.extra.is_some() || self.per_instance == n)

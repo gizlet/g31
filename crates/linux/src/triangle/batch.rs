@@ -1397,7 +1397,7 @@ impl Device {
                     && plan.blends.is_empty()
                     && plan.textures[0].is_none()
                     && plan.secondary.is_empty()
-                    && plan.order == StoreOrder::Rgba
+                    && (plan.order == StoreOrder::Rgba || !strict_audit())
                     && plan.mode == SampleMode::Single
                     && let Some((shared, layout)) =
                         plan.packed.and_then(packed::Lists::single_indexed_layout)

@@ -337,6 +337,9 @@ impl State {
     pub(super) fn uses_zs(self) -> bool {
         self.depth || self.stencil
     }
+    pub(super) fn uses_stencil(self) -> bool {
+        self.stencil
+    }
     pub(super) fn rect_clear(
         self,
         height: u32,

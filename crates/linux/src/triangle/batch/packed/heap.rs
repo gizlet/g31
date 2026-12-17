@@ -54,7 +54,7 @@ pub(in crate::triangle) fn heap_bytes(
     if total == 0 {
         return Err(invalid("empty tiler batch"));
     }
-    if !any_mesh {
+    if !any_mesh && (super::super::strict_audit() || total <= input::MAX_BATCH_DRAWS) {
         return Ok(HEAP_BYTES);
     }
     u32::try_from(total.div_ceil(input::MAX_BATCH_DRAWS))

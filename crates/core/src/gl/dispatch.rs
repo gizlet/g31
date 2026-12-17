@@ -149,12 +149,12 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     binding.fbo_handoff = match std::env::var_os("G31_GL_FBO_HANDOFF") {
         Some(v) => super::vertex::handoff::Mode::select(diagnostic, Some(v.as_os_str())),
-        None if release_default => super::vertex::handoff::Mode::Batch,
+        None if release_default => super::vertex::handoff::Mode::Pair,
         None => super::vertex::handoff::Mode::Off,
     };
     binding.retain_passes = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-        && enabled("G31_GL_RETAIN_PASSES");
-    binding.continue_passes = binding.retain_passes && enabled("G31_GL_CONTINUE_PASSES");
+        && opt_in("G31_GL_RETAIN_PASSES");
+    binding.continue_passes = binding.retain_passes && opt_in("G31_GL_CONTINUE_PASSES");
     if diagnostic && let Ok(rows) = std::env::var("G31_GL_TILE_ROWS") {
         binding.force_tile_rows = rows == "force";
         binding.tile_row_limit = rows.parse().ok();
@@ -184,7 +184,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             pool
         };
         binding.clear_pool = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-            && enabled("G31_GL_CLEAR_POOL");
+            && opt_in("G31_GL_CLEAR_POOL");
         let pool = if binding.clear_pool {
             pool.with_mixed_retention()
         } else {
@@ -205,10 +205,10 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.forward_pixels = enabled("G31_GL_FPK");
     binding.clear_work = binding.forward_pixels
         && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-        && enabled("G31_GL_CLEAR_WORK");
-    binding.clip_budget = binding.clear_work && enabled("G31_GL_CLIP_BUDGET");
-    binding.adapt_budget = binding.clip_budget && enabled("G31_GL_ADAPT_BUDGET");
-    binding.corner_budget = binding.adapt_budget && enabled("G31_GL_CORNER_BUDGET");
+        && opt_in("G31_GL_CLEAR_WORK");
+    binding.clip_budget = binding.clear_work && opt_in("G31_GL_CLIP_BUDGET");
+    binding.adapt_budget = binding.clip_budget && opt_in("G31_GL_ADAPT_BUDGET");
+    binding.corner_budget = binding.adapt_budget && opt_in("G31_GL_CORNER_BUDGET");
     // Row banding stays opt-in: release coalescing fits whole clear batches
     // in one JS0 without multi-band overhead.
     binding.band_passes =
