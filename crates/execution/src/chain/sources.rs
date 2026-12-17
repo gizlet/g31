@@ -52,12 +52,26 @@ impl Sources {
         self.sparse.len() + self.region.as_ref().map_or(0, |r| r.nodes.len())
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Address, &Source)> {
-        self.sparse.iter().chain(
-            self.region
+    pub(super) fn for_each_ordered<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a Address, &'a Source) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(region) = &self.region else {
+            return self
+                .sparse
                 .iter()
-                .flat_map(|r| r.nodes.iter().map(|(addr, s)| (addr, s))),
-        )
+                .try_for_each(|(addr, node)| visit(addr, node));
+        };
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(self.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        ordered.extend(self.sparse.iter());
+        ordered.extend(region.nodes.iter().map(|(addr, node)| (addr, node)));
+        ordered.sort_unstable_by_key(|&(addr, _)| addr);
+        ordered
+            .into_iter()
+            .try_for_each(|(addr, node)| visit(addr, node))
     }
 
     pub(super) fn get(&self, addr: &Address) -> Option<&Source> {

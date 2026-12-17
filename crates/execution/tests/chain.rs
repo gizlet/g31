@@ -40,6 +40,7 @@ fn descriptor_index_preserves_collisions_cycles_implicit_roots_and_error_order()
     for region in [
         None,
         Some(root),
+        Some(Address::new(b, 0, 128)),
         Some(Address::new(b, 1, 127)),
         Some(Address::new(a, 8, 0)),
     ] {
@@ -72,6 +73,13 @@ fn descriptor_index_preserves_collisions_cycles_implicit_roots_and_error_order()
         implicit.uses_bda = true;
         implicit.indirect(Address::new(b, 4094, 4), leaf);
         assert_eq!(space.check(&implicit).unwrap_err(), Error::InvalidRange);
+        // Implicit roots go onto the traversal stack in address order,
+        // regardless of insertion order or which ones had a dense slot.
+        let mut broken = new();
+        broken.uses_bda = true;
+        broken.indirect(dynamic, stale);
+        broken.reference(Address::new(b, 0, 64), leaf, 0);
+        assert_eq!(space.check(&broken).unwrap_err(), Error::StaleObject);
         let mut not_a_synonym = new();
         not_a_synonym.indirect(root, inside);
         not_a_synonym.indirect(narrow, leaf);

@@ -193,25 +193,28 @@ impl AddressSpace {
         objects.insert(chain.root.bo.handle);
         let mut todo = Vec::new();
         if let Some(root) = chain.edges.get(&chain.root) {
-            todo.push(root);
+            todo.push((root, None));
         }
         if chain.uses_bda {
             // Also follow the references of descriptors that may themselves
-            // be reached through a dynamically produced address.
-            for (&src, node) in chain.edges.iter() {
-                let mapping = self.lookup(src.bo)?;
-                if mapping.bda {
-                    mapping.resolve(src.offset, src.bytes)?;
-                    todo.push(node);
+            // be reached through a dynamically produced address. Preserve
+            // the address order and error priority of the sparse index.
+            chain.edges.for_each_ordered(|src, node| {
+                if self.lookup(src.bo)?.bda {
+                    todo.push((node, Some(src)));
                 }
-            }
+                Ok(())
+            })?;
         }
-        while let Some(node) = todo.pop() {
+        while let Some((node, implicit)) = todo.pop() {
             let visited = reached.get_mut(node.index).ok_or(Error::InvalidRange)?;
             if *visited {
                 continue;
             }
             *visited = true;
+            if let Some(src) = implicit {
+                self.resolve(*src)?;
+            }
             let mut cursor = node.head;
             while let Some(index) = cursor {
                 let edge = chain
@@ -233,7 +236,7 @@ impl AddressSpace {
                 }
                 objects.insert(target.bo.handle);
                 if let Some(next) = chain.edges.get(&target) {
-                    todo.push(next);
+                    todo.push((next, None));
                 }
             }
         }
