@@ -89,7 +89,7 @@ mod tests {
         let sampler = |cache: &mut Cache<u32, Arc<TextureCharge>>, file, pixels| {
             cache
                 .resolve(
-                    (file, None),
+                    (file, None, false),
                     4096,
                     Sampler::NEAREST,
                     SamplerParams::default(),

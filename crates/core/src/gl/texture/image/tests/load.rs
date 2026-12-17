@@ -75,7 +75,7 @@ fn store_identity_uses_the_slot_and_level_and_cpu_replacement_preserves_the_pinn
         assert!(!old.same_target(&store(3)));
         assert!(old.0.slot.try_lock().is_ok());
         assert!(current(|c| Ok(c.objects.try_lock().is_ok())));
-        lock(&old.0.previous.gpu).key = Some((7, None));
+        lock(&old.0.previous.gpu).key = Some((7, None, false));
         write(1, [5, 6, 7, 8]);
         let new = required(1);
         assert_ne!(first(&new), first(&old));
@@ -83,11 +83,11 @@ fn store_identity_uses_the_slot_and_level_and_cpu_replacement_preserves_the_pinn
         assert_eq!(first(&new), [5, 6, 7, 8]);
         assert!(!Arc::ptr_eq(&old.0.previous, &new.0.previous));
         assert!(old.same_target(&store(2)));
-        assert_eq!(lock(&old.0.previous.gpu).key, Some((7, None)));
+        assert_eq!(lock(&old.0.previous.gpu).key, Some((7, None, false)));
         assert!(lock(&new.0.previous.gpu).key.is_none());
         // Without a live capture the upload can edit in place. Invalidate
         // both caches even though the level need not change identity.
-        lock(&new.0.previous.gpu).key = Some((9, None));
+        lock(&new.0.previous.gpu).key = Some((9, None, false));
         drop(new);
         write(1, [3, 2, 1, 0]);
         let latest = required(1);

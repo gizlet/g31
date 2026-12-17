@@ -197,6 +197,7 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
 }
 #[derive(Clone)]
 pub(super) struct Sample {
+    utiled: bool,
     texels: Option<g31_linux::TexelFormat>,
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
@@ -216,6 +217,65 @@ pub(super) struct Prepared {
     _charge: [Option<Arc<blocks::gpu::Charge>>; 2],
 }
 impl Sample {
+    // A materialized external image can also look like an owned level.
+    // Compare each Arc with the original texture while still holding its
+    // lock. Only a complete, private RGBA8 pyramid starting at zero fits.
+    fn owned_pyramid(&self, texture: &Texture) -> bool {
+        let Some(mips) = self.chain.as_ref() else {
+            return false;
+        };
+        mips.first == 0
+            && mips.levels.len() == levels_for(self.level.size)
+            && mips.levels.iter().enumerate().all(|(i, l)| {
+                matches!(l.internal, RGBA | RGBA8)
+                    && matches!(l.source, Source::Owned(_))
+                    && texture
+                        .at(i)
+                        .is_some_and(|original| Arc::ptr_eq(l, original))
+            })
+    }
+
+    fn tiled_upload(
+        &self,
+        device: &Device,
+        levels: &[Arc<Level>],
+    ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        let invalid = std::io::ErrorKind::InvalidInput;
+        let Source::Owned(base) = &self.level.source else {
+            return Err(invalid.into());
+        };
+        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
+        let mut sources = [&[][..]; 15];
+        for (i, l) in levels.iter().enumerate() {
+            let Source::Owned(p) = &l.source else {
+                return Err(invalid.into());
+            };
+            if !matches!(l.internal, RGBA | RGBA8)
+                || l.size != mip_extent(self.level.size, i)
+                || !Arc::ptr_eq(&p.budget, &base.budget)
+            {
+                return Err(invalid.into());
+            }
+            sources[i] = &p.bytes;
+        }
+        let charge = g31_linux::TextureCharge::reserve(
+            &base.budget,
+            MAX_STORAGE,
+            bytes,
+            device.info().page_size,
+        )?;
+        let image = device.upload_utiled_rgba8(
+            self.level.size,
+            &sources[..levels.len()],
+            self.sampler,
+            self.params,
+            &charge,
+        )?;
+        Ok(blocks::gpu::View {
+            image,
+            charge: Some(charge),
+        })
+    }
     /// A host snapshot may have a private upload cache, but cannot read
     /// a previous pass's color or depth attachment through a GPU alias.
     pub(super) fn host_snapshot(&self) -> bool {
@@ -277,11 +337,14 @@ impl Sample {
         // descriptor cache is locked here. No texture name or shared GL
         // object lock survives into upload or the subsequent fence wait.
         lock(cache).resolve(
-            (device.id(), format),
+            (device.id(), format, self.utiled),
             page,
             self.sampler,
             self.params,
             || {
+                if self.utiled {
+                    return self.tiled_upload(device, levels);
+                }
                 if let Some(texels) = self.texels {
                     let Source::Owned(pixels) = &self.level.source else {
                         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -402,7 +465,7 @@ struct Cache<T = SampledImage, P = Plane> {
     // Immutable CPU mip uploads used by imageLoad are independent of
     // minification filters, sampled descriptors and multi-level views.
     load_plane: Option<Arc<P>>,
-    key: Option<(u64, Option<g31_linux::TextureFormat>)>,
+    key: Option<(u64, Option<g31_linux::TextureFormat>, bool)>,
     views: [Option<(Sampler, SamplerParams, blocks::gpu::View<T>)>; 2],
 }
 impl<T, P> Default for Cache<T, P> {
@@ -417,7 +480,7 @@ impl<T, P> Default for Cache<T, P> {
 impl<T: Clone, P> Cache<T, P> {
     fn resolve(
         &mut self,
-        key: (u64, Option<g31_linux::TextureFormat>),
+        key: (u64, Option<g31_linux::TextureFormat>, bool),
         page: u32,
         sampler: Sampler,
         params: SamplerParams,
@@ -439,7 +502,7 @@ impl<T: Clone, P> Cache<T, P> {
         }
         // Return the least recently used descriptor's page before asking
         // for a new one. Outstanding Prepared copies retain their own pin.
-        if key.1.is_some() {
+        if key.1.is_some() || key.2 {
             self.views[1] = None;
         }
         let view = match &self.views[0] {
@@ -614,6 +677,7 @@ impl Texture {
             _ => (),
         }
         Ok(Some(Sample {
+            utiled: false,
             texels: None,
             level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
             chain,
@@ -917,6 +981,7 @@ impl Rows {
 
 #[derive(Default)]
 pub(super) struct Units {
+    pub(super) utiled: bool,
     images: [image::Unit; image::LIMIT as usize],
     active: usize,
     ids: [u32; UNITS],
@@ -955,7 +1020,14 @@ impl Units {
         let state = self.samplers[index as usize]
             .as_ref()
             .map(|s| *lock(&s.state));
-        lock(self.unit(index as usize)).snapshot(state)
+        let mut texture = lock(self.unit(index as usize));
+        let mut snapshot = texture.snapshot(state)?;
+        if self.utiled
+            && let Some(ref mut sample) = snapshot
+        {
+            sample.utiled = sample.owned_pyramid(&texture);
+        }
+        Ok(snapshot)
     }
     pub(super) fn capture(&self, index: i32) -> Result<Sample> {
         if let Some(sample) = self.selected(index)? {
@@ -972,6 +1044,7 @@ impl Units {
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
         Ok(Sample {
+            utiled: false,
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
             chain: None,
@@ -1369,6 +1442,7 @@ mod tests {
     mod mip_budget;
     mod samplers;
     mod uploads;
+    mod utiled;
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;

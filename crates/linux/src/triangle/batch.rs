@@ -1646,6 +1646,57 @@ mod tests {
     }
 
     #[test]
+    fn utiled_mips_and_rebound_descriptors_are_bound_to_both_graphs() {
+        use crate::triangle::raster::TextureSource;
+        let program = crate::triangle::sampled::program().unwrap();
+        let draws = crate::triangle::sampled::quad(&program);
+        let mut plan = Plan::new(&draws).unwrap();
+        let base = Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 4416,
+            gpu_va: 0x0700_0000,
+            ..map()[0]
+        };
+        let mut image = TextureInfo::probe(base);
+        image.levels = 4;
+        image.source = TextureSource::UTiled(None);
+        image.sampler.mip = Some(crate::Filter::Linear);
+        let view = image.rebound(
+            Mapping {
+                handle: 7,
+                generation: 7,
+                reservation: 7,
+                size: 4096,
+                gpu_va: 0x0800_0000,
+                ..map()[0]
+            },
+            image.sampler,
+            crate::SamplerParams::default(),
+        );
+        plan.textures.copy_from_slice(&[Some(image), Some(view)]);
+        let data = plan.encode(BASE, 0x809).unwrap();
+        let (space, vt, fs) = plan.graph(&data, map()).unwrap();
+        assert_eq!(space.check(&vt).unwrap().handles(), &[1, 3, 4, 6, 7]);
+        assert_eq!(space.check(&fs).unwrap().handles(), &[1, 2, 3, 4, 5, 6, 7]);
+        for storage in [
+            Mapping { size: 4415, ..base },
+            Mapping {
+                generation: 99,
+                ..base
+            },
+            Mapping { file: 2, ..base },
+            map()[4],
+        ] {
+            plan.textures[1] = Some(TextureInfo {
+                source: TextureSource::UTiled(Some(storage)),
+                ..view
+            });
+            assert!(plan.graph(&data, map()).is_err());
+        }
+    }
+    #[test]
     fn two_samplers_share_only_the_original_upload_across_both_job_slots() {
         use crate::{SamplerParams, Wrap, triangle::raster::TextureSource};
         let program = crate::triangle::sampled::program().unwrap();

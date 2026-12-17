@@ -867,6 +867,34 @@ border, leaving the shared sampler's query values unchanged. For an LOD
 range wholly in magnification or minification the descriptor can select
 that filter even if the texture has just one level.
 
+Both linear and tiled sampling use the v7 renderer's Shader contains
+barrier bit for implicit LOD. It enables helper lanes so the GPU can
+compute derivatives when a 2×2 pixel group straddles a primitive edge.
+The [encoder and verifier](../crates/bifrost/src/raster/forward.rs) check
+this independently of the forward pixel kill permissions. A plain clear
+or buffer fetch does not request these lanes. The packed depth/stencil
+restore shader needs them for its 2D stencil sample.
+
+With diagnostics enabled, `G31_GL_UTILED=1` selects
+[16 × 16 U-interleaved uploads](../crates/linux/src/triangle/raster/utiled.rs)
+for complete multi-level RGBA or RGBA8 chains starting at level zero.
+Every selected level must still be the original private host snapshot.
+Other formats, materialized external images, rendered planes and partial
+chains retain their ordinary paths. Recording captures the selection
+and retains the original CPU mip data for later reads and updates.
+A cached sampler view may only reuse the same generation, file, encoding
+and texel ordering.
+
+The GPU upload reserves the page-rounded bytes of the descriptor and all
+padded mip levels against the shared texture budget. Rebinding a sampler
+keeps that source alive and charges the new descriptor separately.
+Each physical row spans sixteen logical rows, including when the last
+level contains only one texel. Both job graphs retain every padded level.
+The [CPU decoder](../crates/linux/src/triangle/raster/utiled/tests.rs)
+checks the inverse tile mapping and the unused edge bytes independently.
+The shader, sampler parameters, job budget and number of lookups are
+unchanged.
+
 Normalized 2D uploads cover R8, RG8, RGB8, RGBA8, SRGB8 and SRGB8_ALPHA8.
 The sRGB descriptor requests hardware decoding. Generated mip colors are
 averaged in linear light with independent alpha. A read from an uploaded

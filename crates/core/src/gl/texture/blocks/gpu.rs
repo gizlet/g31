@@ -331,7 +331,7 @@ mod tests {
         let rebound = Cell::new(0);
         let resolve = |cache: &mut Cache<u32>, id, format, bias| {
             cache.resolve(
-                (id, Some(format)),
+                (id, Some(format), false),
                 PAGE,
                 Sampler::NEAREST,
                 SamplerParams {

@@ -12,8 +12,10 @@ mod mips;
 pub(super) mod pair;
 mod texels;
 mod upload;
+mod utiled;
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
+pub use utiled::utiled_texture_bytes;
 
 #[derive(Clone, Debug)]
 pub struct SampledImage {
@@ -75,6 +77,13 @@ impl SampledImage {
         self.validate_view(device)
     }
     fn validate_view(&self, device: &Device) -> io::Result<()> {
+        if matches!(self.info.source, TextureSource::UTiled(_))
+            && (self.attachment_load
+                || self.buffer.is_imported()
+                || self.source.as_ref().is_some_and(Buffer::is_imported))
+        {
+            return Err(invalid("expected private U-tiled texture storage"));
+        }
         if let Some(view) = self.info.texels() {
             if self.attachment_load {
                 return Err(invalid("buffer textures cannot restore attachments"));
@@ -219,6 +228,8 @@ pub(super) enum TextureSource {
     Inline(Format),
     /// Levels in the original upload, never an intermediate view.
     Levels(Mapping, Format),
+    /// Private RGBA8 mip chain. A separate descriptor holds the original mapping.
+    UTiled(Option<Mapping>),
     Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
     Plane(Plane),
     Texels(
@@ -285,6 +296,7 @@ impl TextureInfo {
             TextureSource::Inline(format)
             | TextureSource::Levels(_, format)
             | TextureSource::Mips(_, format, _) => format,
+            TextureSource::UTiled(_) => Format::Rgba8,
             TextureSource::Plane(p) => p.format,
             TextureSource::Texels(..) => {
                 return Err(invalid(
@@ -300,6 +312,7 @@ impl TextureInfo {
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
             | TextureSource::Texels(m, ..) => Some(m),
+            TextureSource::UTiled(m) => m,
             TextureSource::Inline(_) => None,
         }
     }
@@ -323,6 +336,7 @@ impl TextureInfo {
     pub fn rebound(self, mapping: Mapping, sampler: Sampler, params: SamplerParams) -> Self {
         let source = match self.source {
             TextureSource::Inline(format) => TextureSource::Levels(self.mapping, format),
+            TextureSource::UTiled(None) => TextureSource::UTiled(Some(self.mapping)),
             source => source,
         };
         Self {
@@ -343,6 +357,9 @@ impl TextureInfo {
         }
         let (pitch, bytes) = if let Some(p) = self.plane() {
             (p.stride, u64::from(p.stride) * u64::from(self.size[1]))
+        } else if matches!(self.source, TextureSource::UTiled(_)) {
+            let l = utiled::level(self.size, mip)?;
+            (l.pitch * 16, u64::from(l.bytes))
         } else if let Some(level) = self.external(mip) {
             let span = level.range(self.size, mip, self.format()?)?;
             (level.row_pitch, span.end - span.start)
@@ -364,7 +381,15 @@ impl TextureInfo {
         let gpu = self.mapping.gpu_va;
         let count = usize::from(self.levels);
         let format = self.format()?;
-        let allocation = upload::chain_size(self.size, count, self.sampler, self.clamped, format)?;
+        let tiled = matches!(self.source, TextureSource::UTiled(_));
+        let allocation = if tiled {
+            if self.clamped || self.srgb {
+                return Err(invalid("invalid tiled upload interpretation"));
+            }
+            utiled_texture_bytes(self.size, count)?
+        } else {
+            upload::chain_size(self.size, count, self.sampler, self.clamped, format)?
+        };
         if self.mapping.size < TEXTURE_BYTES as u64 || self.plane().is_some() && count != 1 {
             return Err(invalid(
                 "expected one external level and a complete descriptor",
@@ -427,14 +452,22 @@ impl TextureInfo {
                     pitch,
                     bytes: length,
                     ..
-                } = upload::layout(self.size, i, format)?;
+                } = if tiled {
+                    utiled::level(self.size, i)?
+                } else {
+                    upload::layout(self.size, i, format)?
+                };
                 *s = Surface {
                     gpu: upload
                         .gpu_va
                         .checked_add(offset)
                         .ok_or_else(|| invalid("mip address overflow"))?,
                     bytes: u64::from(length),
-                    layout: Layout::Linear { pitch },
+                    layout: if tiled {
+                        Layout::UTiled { pitch }
+                    } else {
+                        Layout::Linear { pitch }
+                    },
                 };
                 offset += u64::from(length);
             }
@@ -660,13 +693,17 @@ impl Device {
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
         upload::available(self.info(), old.format()?, old.srgb, sampler)?;
-        upload::chain_size(
-            old.size,
-            usize::from(old.levels),
-            sampler,
-            old.clamped,
-            old.format()?,
-        )?;
+        if matches!(old.source, TextureSource::UTiled(_)) {
+            utiled_texture_bytes(old.size, usize::from(old.levels))?;
+        } else {
+            upload::chain_size(
+                old.size,
+                usize::from(old.levels),
+                sampler,
+                old.clamped,
+                old.format()?,
+            )?;
+        }
         let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
         let info = old.rebound(buffer.mapping(), sampler, params);
         let source = image.source.as_ref().unwrap_or(&image.buffer).clone();
