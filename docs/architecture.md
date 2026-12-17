@@ -279,6 +279,24 @@ operations, destinations and rounding points. An unsupported instruction
 form leaves the original stage intact. The submission planner adds back
 the saved constant quadwords before choosing fragment bands.
 
+The independent `G31_GL_PORT_SCHEDULE=1` diagnostic tries
+[eight-tuple Bifrost clauses](../crates/bifrost/src/isa/schedule.rs)
+within straight-line fragment arithmetic. Reverse liveness runs to the
+next message or unrecognized instruction, where every staging register
+is conservatively live. The scheduler can issue a table lookup or
+rounding operation alongside an independent FMA. It drops a physical
+destination only when the immediately following tuple consumes the
+forwarded result and no later read needs the register before overwrite.
+No multiply and add are contracted. Messages, scoreboard waits, register
+limits, push bindings and the prefetch tail stay in force.
+
+The [decoder](../crates/bifrost/src/isa/schedule/audit.rs) verifies
+the encoded clauses, original logical destinations, read masks and
+physical write enables. A suppressed destination is invalid until a
+real write restores it. Saved constant and instruction words are added
+back into the work estimate, including when literal reuse is enabled.
+Changes to either option affect newly linked programs only.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single

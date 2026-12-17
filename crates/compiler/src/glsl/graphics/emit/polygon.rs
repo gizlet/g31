@@ -262,6 +262,7 @@ impl Recipe {
         encode_ops(&ops, &mut out.code)?;
         out.vertex_push = push;
         out.fragment_entry = out.code.len();
+        out.fragment_schedule = p.fragment_schedule.clone();
         out.fragment_tuples = p
             .fragment_tuples
             .checked_sub(self.cuts.fragment_body)
@@ -324,6 +325,7 @@ fn metadata(p: &Program) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         fragment_tuples: 0,
+        fragment_schedule: Default::default(),
         reused_literals: 0,
         uniforms,
         blocks: p.blocks.clone(),

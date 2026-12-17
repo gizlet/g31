@@ -1,0 +1,227 @@
+//! Physical v7 dependency and constant limits of eight-tuple scheduling.
+use g31_bifrost::isa::{
+    Alu::*,
+    GraphicsOp::{self, *},
+    schedule::{Schedule, compact},
+};
+type Q = [u8; 16];
+const END: GraphicsOp = Move { dst: 3, src: 0 };
+fn product(dst: u8, x: u8) -> GraphicsOp {
+    Arithmetic {
+        dst,
+        op: FMul(x, x),
+    }
+}
+
+fn raw(ops: &[GraphicsOp]) -> Vec<Q> {
+    let mut words = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
+        let next = Some(ops.get(i + 1).copied().unwrap_or(END));
+        if op.is_extended() {
+            let raw = op.encode_extended(next).unwrap();
+            words.extend_from_slice(raw.as_chunks::<16>().0);
+        } else {
+            words.push(op.encode(next).unwrap());
+        }
+    }
+    words
+}
+fn scheduled(ops: &[GraphicsOp], pairs: u32) -> (Vec<Q>, Schedule) {
+    let mut words = raw(ops);
+    let meta = compact(&mut words, pairs);
+    words.truncate(words.len() - meta.saved_words());
+    assert!(meta.valid(&words, pairs));
+    (words, meta)
+}
+#[test]
+fn all_immediate_only_values_use_t0_even_when_the_register_is_overwritten() {
+    for reg in 0..16 {
+        let mut src = vec![product(reg, reg); 8];
+        src.push(END);
+        let (words, s) = scheduled(&src, 0);
+        assert_eq!(
+            (s.groups, s.saved_writes, s.saved_tuples, s.saved_words()),
+            (1, 7, 0, 2)
+        );
+        assert_eq!(words.len(), 7);
+        let a = u128::from_le_bytes(words[0]);
+        let b = u128::from_le_bytes(words[1]);
+        assert_eq!(
+            (a >> 16 & 63, a >> 22 & 63),
+            (u128::from(reg), u128::from(reg))
+        );
+        // Tuple one has no ordinary read or write: IDLE=27 and two
+        // immediate reads through passthrough selector 6.
+        assert_eq!((b >> 35 & 15, b >> 16 & 4095, b >> 43 & 63), (11, 0, 54));
+        assert_eq!(words[6], END.encode(Some(END)).unwrap());
+        let mut stale = words.clone();
+        // A different but otherwise legal source register. This tuple
+        // would read a value outside the original live interval.
+        stale[0][3] ^= 1 << 4;
+        assert!(!s.valid(&stale, 0));
+        if reg == 0 {
+            // Re-enable a previously suppressed write. Even a matching
+            // tampered aggregate count cannot replace its original marker.
+            let mut fake = words.clone();
+            fake[1][4] ^= 10 << 3;
+            let mut bad = s.clone();
+            bad.saved_writes -= 1;
+            assert!(!bad.valid(&fake, 0));
+        }
+        assert!(!Schedule::default().valid(&words, 0));
+        for len in 0..words.len() {
+            assert!(!s.valid(&words[..len], 0));
+        }
+        for bit in [
+            3,
+            6,
+            8,
+            43,
+            83,
+            99,
+            107,
+            118,
+            123,
+            128 + 3,
+            128 + 35,
+            128 + 43,
+            128 + 44,
+            256,
+            256 + 113,
+            384 + 5,
+            512 + 7,
+            640 + 6,
+            640 + 110,
+            768 + 118,
+        ] {
+            let mut bad = words.clone();
+            bad.as_flattened_mut()[bit / 8] ^= 1 << (bit % 8);
+            assert!(!s.valid(&bad, 0), "bit {bit}");
+        }
+    }
+}
+#[test]
+fn late_read_after_a_clause_is_live_and_message_sources_are_conservative() {
+    let mut ops = vec![product(1, 1); 8];
+    ops[0] = product(0, 2);
+    ops[1] = product(1, 0);
+    ops.extend([product(0, 2), END]);
+    let (killed, s) = scheduled(&ops, 0);
+    assert_eq!((s.saved_writes, s.groups), (7, 1));
+    // A new use after the eight-tuple window invalidates the elision.
+    let mut altered = killed.clone();
+    altered[6] = product(0, 0).encode(Some(END)).unwrap();
+    assert!(!s.valid(&altered, 0));
+    ops[8] = product(0, 0);
+    let (_, survives) = scheduled(&ops, 0);
+    assert_eq!(survives.saved_writes, 6);
+    // Even when the next step is a MOV of a different register, no
+    // transfer across an unmodeled operation may rely on an old value.
+    ops[8] = Move { dst: 3, src: 2 };
+    assert_eq!(scheduled(&ops, 0).1.saved_writes, 6);
+}
+#[test]
+fn embedded_halves_keep_all_bits_and_fau_pair_bounds() {
+    let literal = |bits| ArithmeticLiteral {
+        dst: 0,
+        op: FMul(0, 1),
+        src: 1,
+        bits,
+    };
+    for x in [0u32, 0x8000_0000, 0x7fc0_ffff, 0x3d99_999a, 0xffff_ffff] {
+        let y = x.rotate_right(7) ^ 0x949a_5def;
+        let mut ops = vec![product(0, 0); 8];
+        ops[0] = literal(x);
+        ops[1] = literal(y);
+        ops[2] = literal(x);
+        ops[3] = ArithmeticPush {
+            dst: 0,
+            op: FMul(0, 2),
+            src: 2,
+            word: 63,
+        };
+        ops.push(END);
+        let (words, s) = scheduled(&ops, 32);
+        assert_eq!((s.groups, s.saved_writes, s.embedded), (1, 7, 3));
+        assert!(!s.valid(&words, 31));
+        assert!(!s.valid(&words, 33));
+        let [a, b, _, _, g, h] = words.first_chunk::<6>().unwrap().map(u128::from_le_bytes);
+        assert_eq!((a >> 46 & 7, b >> 46 & 7), (4, 5));
+        let ec = (g >> 113) << 4 | (h >> 83) << 19 | (a >> 8 & 15);
+        assert_eq!(ec, u128::from(x) | u128::from(y) << 32);
+        assert_eq!(a >> 8 & 255, b >> 8 & 255);
+        for bit in [8, 128 + 8, 512 + 113, 640 + 83, 640 + 127] {
+            let mut bad = words.clone();
+            bad.as_flattened_mut()[bit / 8] ^= 1 << (bit % 8);
+            assert!(!s.valid(&bad, 32), "literal bit {bit}");
+        }
+        ops[2] = literal((!x).wrapping_add(1) ^ 0x0400);
+        if ops[2] != ops[0] && ops[2] != ops[1] {
+            assert_eq!(scheduled(&ops, 32).1, Schedule::default());
+        }
+    }
+}
+#[test]
+fn round_accepts_current_t_table_requires_an_independent_producer() {
+    let mut ops = vec![product(4, 4); 9];
+    ops[0] = product(0, 3);
+    ops[1] = Arithmetic {
+        dst: 1,
+        op: RoundEven(0),
+    };
+    ops[2] = Arithmetic {
+        dst: 4,
+        op: Fma(0, 1, 4),
+    };
+    ops.push(END);
+    let (words, s) = scheduled(&ops, 0);
+    assert_eq!(s.saved_tuples, 1);
+    assert_eq!(u128::from_le_bytes(words[0]) >> 66 & 7, 3);
+    let b = u128::from_le_bytes(words[1]);
+    assert_eq!((b >> 43 & 7, b >> 46 & 7), (6, 7));
+    ops[1] = Arithmetic {
+        dst: 1,
+        op: SinTable(0),
+    };
+    assert_eq!(scheduled(&ops, 0).1.saved_tuples, 0);
+    ops[1] = Arithmetic {
+        dst: 1,
+        op: CosTable(3),
+    };
+    let (mut words, s) = scheduled(&ops, 0);
+    assert_eq!(s.saved_tuples, 1);
+    words[0][8] |= 3 << 2;
+    assert!(!s.valid(&words, 0));
+    ops[1] = Arithmetic {
+        dst: 0,
+        op: RoundEven(0),
+    };
+    assert_eq!(scheduled(&ops, 0).1.saved_tuples, 0);
+}
+#[test]
+fn malformed_or_control_bearing_groups_never_compact() {
+    let mut ops = vec![product(1, 1); 8];
+    ops.push(END);
+    let original = raw(&ops);
+    for len in 0..=8 {
+        let mut prefix = original[..len].to_vec();
+        assert_eq!(compact(&mut prefix, 0), Schedule::default());
+        assert_eq!(prefix, original[..len]);
+    }
+    for (i, mask) in [
+        (0, 64),
+        (1, 64),
+        (13, 8),
+        (14, 64),
+        (15, 128),
+        (128 + 14, 64),
+    ] {
+        let mut bad = original.clone();
+        bad.as_flattened_mut()[i] ^= mask;
+        let before = bad.clone();
+        assert_eq!(compact(&mut bad, 0), Schedule::default());
+        assert_eq!(bad, before);
+    }
+    ops[8] = AlphaTest;
+    assert_eq!(scheduled(&ops, 0).1, Schedule::default());
+}

@@ -62,6 +62,18 @@ pub(super) fn model_samples<const N: usize>(
         let fma = (b >> 11) | ((c & 3) << 21);
         let add = (c >> 2) & 0x1ffff | (a & 7) << 17;
         let msg = (d >> 22) & 31;
+        if a & 0xf8 == 0x28 {
+            assert_eq!(msg, 0);
+            assert_eq!(next.unwrap_or(0), 0);
+            let (_, b) = quads.next().unwrap();
+            let (_, c) = quads.next().unwrap();
+            let (_, d) = quads.next().unwrap();
+            let (_, e) = quads.next().unwrap();
+            let (_, f) = quads.next().unwrap();
+            run_schedule([*clause, *b, *c, *d, *e, *f], &mut r, push);
+            next = Some(0);
+            continue;
+        }
         let ec0 = if a & 0xf8 == 0x08 {
             // Independently reconstruct both FAU halves from format 12.
             let (_, q) = quads.next().unwrap();
@@ -322,3 +334,5 @@ pub(super) fn model_samples<const N: usize>(
     }
     panic!("missing termination")
 }
+
+include!("scheduled.rs");

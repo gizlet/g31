@@ -8,6 +8,7 @@ use crate::Error;
 pub mod blend;
 mod forward;
 mod literal;
+pub mod schedule;
 pub use forward::Forward;
 mod blit;
 pub(crate) use blit::blit_program;

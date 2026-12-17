@@ -11,6 +11,9 @@ fn fragment(body: &str) -> String {
     )
 }
 
+#[path = "loops/schedule.rs"]
+mod schedule;
+
 fn run(p: &Program, xy: [f32; 2], params: [f32; 4]) -> [f32; 4] {
     let push = p
         .push(Stage::Fragment, [8, 8], &params[..p.uniform_words()])

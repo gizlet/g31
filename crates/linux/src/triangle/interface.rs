@@ -1,8 +1,8 @@
 //! Cross-check linked v7 attribute/varying instructions against the
-//! descriptors used by both hardware jobs. Each clause has one tuple,
-//! optionally followed by a validated fragment constant quadword.
+//! descriptors used by both hardware jobs, including fragment constants
+//! and the optional eight-tuple arithmetic schedule.
 use super::{Program, invalid};
-use g31_bifrost::isa::PREFETCH_PADDING;
+use g31_bifrost::isa::{PREFETCH_PADDING, schedule::Schedule};
 use std::io;
 
 fn instructions(code: &[u8]) -> io::Result<impl Iterator<Item = (u32, u32)> + '_> {
@@ -47,12 +47,24 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
         return Err(invalid("invalid flat interpolation mask"));
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
+    let scheduled = p.fragment_schedule();
+    if scheduled.groups != 0
+        && (p.may_discard()
+            || p.sampler_count() != 0
+            || p.output_mask() != 1
+            || p.dual_source()
+            || (0..8).any(|i| p.blend_return(i) != 0))
+    {
+        return Err(invalid("scheduled fragment has a non-linear interface"));
+    }
     let (mask, tuples) = interpolation(
         fragment,
         streams,
         p.flat_mask(),
         p.reads_point_coord(),
         p.may_discard(),
+        scheduled,
+        p.fragment_push_pairs(),
     )?;
     if tuples != p.fragment_tuples() {
         return Err(invalid(
@@ -122,21 +134,24 @@ fn interpolation(
     flat: u8,
     point: bool,
     discard: bool,
+    expected: &Schedule,
+    pairs: u32,
 ) -> io::Result<(u8, usize)> {
     let mut has_discard = false;
     let mut samples = 0u8;
-    let mut constant = false;
+    let mut skip = 0;
+    let mut groups = 0;
     let mut announced = None;
     let mut tuples = 0;
     for (index, (message, add)) in instructions(code)?.enumerate() {
-        if constant {
-            constant = false;
+        if skip != 0 {
+            skip -= 1;
             continue;
         }
         tuples += 1;
         let at = index * 16;
-        // Bits 123..127 announce the next clause's message. Skip EC0
-        // payloads above, so only a real successor can satisfy this.
+        // Bits 123..127 announce the next clause's message. Only an
+        // actual successor, never a continuation, can satisfy this.
         if announced.is_some_and(|expected| expected != message) {
             return Err(invalid("fragment successor message mismatch"));
         }
@@ -148,7 +163,13 @@ fn interpolation(
                     &code[at..code.len() - PREFETCH_PADDING],
                 )
                 .map_err(|_| invalid("invalid embedded fragment constant"))?;
-                constant = true;
+                skip = 1;
+                continue;
+            }
+            0x28 if groups < expected.groups => {
+                groups += 1;
+                tuples += 7;
+                skip = 5;
                 continue;
             }
             _ => return Err(invalid("unexpected fragment clause format")),
@@ -201,6 +222,15 @@ fn interpolation(
             ));
         }
     }
+    if groups != expected.groups
+        || expected != &Schedule::default()
+            && !expected.valid(
+                code[..code.len() - PREFETCH_PADDING].as_chunks::<16>().0,
+                pairs,
+            )
+    {
+        return Err(invalid("fragment schedule differs from linked program"));
+    }
     if announced != Some(0) {
         return Err(invalid("terminal fragment clause announces a message"));
     }
@@ -215,6 +245,61 @@ mod tests {
     use super::*;
     use g31_compiler::graphics::{Stage, compile_shader, link_with_clip_distances};
     #[test]
+    fn eight_tuple_schedule_requires_a_valid_liveness_record_and_successor() {
+        use g31_bifrost::isa::{Alu::*, GraphicsOp::*, schedule};
+        let mut ops = vec![
+            Arithmetic {
+                dst: 0,
+                op: FMul(0, 0)
+            };
+            8
+        ];
+        ops[0] = ArithmeticPush {
+            dst: 0,
+            op: FMul(0, 2),
+            src: 2,
+            word: 5,
+        };
+        ops.extend([Move { dst: 3, src: 0 }, AlphaTest, Blend]);
+        let mut code = ops
+            .iter()
+            .enumerate()
+            .flat_map(|(i, op)| op.encode(ops.get(i + 1).copied()).unwrap())
+            .collect::<Vec<_>>();
+        let meta = schedule::compact(code.as_chunks_mut::<16>().0, 3);
+        assert_eq!((meta.groups, meta.saved_writes), (1, 7));
+        code.truncate(code.len() - 16 * meta.saved_words());
+        code.extend([0; PREFETCH_PADDING]);
+        let audit = |bytes: &[u8], expected: &Schedule, pairs| {
+            interpolation(bytes, 0, 0, false, false, expected, pairs)
+        };
+        assert_eq!(audit(&code, &meta, 3).unwrap(), (0, 11));
+        assert!(audit(&code, &meta, 2).is_err());
+        assert!(audit(&code, &Schedule::default(), 3).is_err());
+        for field in 0..4 {
+            let mut m = meta.clone();
+            let f = match field {
+                0 => &mut m.groups,
+                1 => &mut m.saved_writes,
+                2 => &mut m.saved_tuples,
+                _ => &mut m.embedded,
+            };
+            *f += 1;
+            assert!(audit(&code, &m, 3).is_err());
+        }
+        for at in [0, 14, 16, 32, 48, 64, 80, 110, 111] {
+            let mut invalid = code.clone();
+            invalid[at] ^= 0x40;
+            assert!(audit(&invalid, &meta, 3).is_err(), "byte {at}");
+        }
+        for n in 1..=6 {
+            let mut truncated = code[..n * 16].to_vec();
+            truncated.extend([0; PREFETCH_PADDING]);
+            assert!(audit(&truncated, &meta, 3).is_err());
+        }
+    }
+
+    #[test]
     fn fragment_successors_must_match_the_next_header_or_end() {
         use g31_bifrost::isa::GraphicsOp::*;
         let mov = Move { dst: 3, src: 1 };
@@ -228,7 +313,7 @@ mod tests {
         code.extend(AlphaTest.encode(Some(Blend)).unwrap());
         code.extend(Blend.encode(None).unwrap());
         code.extend([0; PREFETCH_PADDING]);
-        let audit = |code: &[u8]| interpolation(code, 0, 0, false, false);
+        let audit = |code: &[u8]| interpolation(code, 0, 0, false, false, &Default::default(), 0);
         assert_eq!(audit(&code).unwrap(), (0, 5));
         // MOV before ATEST, MOV before EC0, ATEST and the terminal BLEND.
         // The payload between EC0 and MOV is never a clause header.
@@ -255,11 +340,11 @@ mod tests {
         assert!(outputs(vs, 1, 3, false).is_err());
         assert!(outputs(vs, 1, 2, true).is_err());
         assert!(outputs(vs, 0, 3, true).is_err());
-        assert!(interpolation(fs, 3, 0, true, true).is_err());
-        assert!(interpolation(fs, 3, 3, true, true).is_err());
-        assert!(interpolation(fs, 3, 1, false, true).is_err());
-        assert!(interpolation(fs, 2, 1, true, true).is_err());
-        assert!(interpolation(fs, 3, 1, true, false).is_err());
+        assert!(interpolation(fs, 3, 0, true, true, &Default::default(), 0).is_err());
+        assert!(interpolation(fs, 3, 3, true, true, &Default::default(), 0).is_err());
+        assert!(interpolation(fs, 3, 1, false, true, &Default::default(), 0).is_err());
+        assert!(interpolation(fs, 2, 1, true, true, &Default::default(), 0).is_err());
+        assert!(interpolation(fs, 3, 1, true, false, &Default::default(), 0).is_err());
         let mut modified = vs.to_vec();
         let at = instructions(vs)
             .unwrap()
@@ -278,13 +363,19 @@ mod tests {
         fs[16..32].copy_from_slice(&Sample2DAt(1).encode(Some(AlphaTest)).unwrap());
         fs[32..48].copy_from_slice(&AlphaTest.encode(Some(Blend)).unwrap());
         fs[48..64].copy_from_slice(&Blend.encode(None).unwrap());
-        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), (3, 4));
+        assert_eq!(
+            interpolation(&fs, 0, 0, false, false, &Default::default(), 0).unwrap(),
+            (3, 4)
+        );
         // Change only the texture or sampler, LOD mode, staging base,
         // dependency mask, scoreboard slot or message type.
         for bit in [66 + 6, 66 + 10, 66 + 13, 101, 107, 115, 118] {
             let at = 16 + bit / 8;
             fs[at] ^= 1 << (bit % 8);
-            assert!(interpolation(&fs, 0, 0, false, false).is_err(), "{bit}");
+            assert!(
+                interpolation(&fs, 0, 0, false, false, &Default::default(), 0).is_err(),
+                "{bit}"
+            );
             fs[at] ^= 1 << (bit % 8);
         }
     }
@@ -309,7 +400,7 @@ mod tests {
         code.extend(AlphaTest.encode(Some(Blend)).unwrap());
         code.extend(Blend.encode(None).unwrap());
         code.extend([0; PREFETCH_PADDING]);
-        let check = |code: &[u8]| interpolation(code, 0, 0, false, false);
+        let check = |code: &[u8]| interpolation(code, 0, 0, false, false, &Default::default(), 0);
         assert_eq!(check(&code).unwrap(), (1, 5));
         // Reject detached EC0, bad FAU, invalid format 12, nonzero EC1,
         // a wrong successor type, and a TEX without its slot-zero wait.

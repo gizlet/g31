@@ -253,3 +253,88 @@ fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
     let rows = schedule(size, &ops, false).unwrap().unwrap();
     assert!((2..=32).contains(&rows.jobs()));
 }
+
+#[test]
+fn scheduling_across_1024_quadwords_keeps_original_limits_and_band_count() {
+    use g31_compiler::graphics::{FragmentAlu, Stage, compile_shader, link};
+    let vertex=compile_shader(Stage::Vertex,"#version 300 es\nlayout(location=0) in vec2 p;out vec2 uv;void main(){uv=p;gl_Position=vec4(p,0.0,1.0);}").unwrap();
+    let mut fragment = compile_shader(
+        Stage::Fragment,
+        "#version 300 es
+precision highp float;
+in vec2 uv;
+out vec4 color;
+uniform vec4 params;
+void main() {
+    vec2 grad=vec2(0.0);
+    float sum=0.0;
+    for(int i=1;i<27;i++){
+        float x=float(i);
+        vec2 axis=vec2(sin(0.7*x),cos(0.7*x));
+        float angle=dot(uv,axis)*x+params.x*(x*0.05)+0.3*x;
+        sum+=sin(angle)*(0.1*x);
+        grad+=cos(angle)*axis;
+    }
+    color=vec4(grad,sum,1.0);
+}",
+    )
+    .unwrap();
+    // Distinct synthetic table values force inline constants in both runs.
+    fragment.set_trig_table(Some(std::sync::Arc::new(std::array::from_fn(|i| {
+        let x = i as f32 / 64.;
+        [x, 1. - x].map(f32::to_bits)
+    }))));
+    let mut program = |port_schedule, reuse_literals| {
+        fragment.set_fragment_alu(FragmentAlu {
+            dual_alu: true,
+            uniform_alu: true,
+            const_fold: true,
+            fau_pairs: true,
+            port_schedule,
+            reuse_literals,
+            ..Default::default()
+        });
+        link(&vertex, &fragment).unwrap()
+    };
+    let before = program(false, false);
+    let after = program(true, false);
+    let reused = program(false, true);
+    let both = program(true, true);
+    let size = [640, 480];
+    let physical = |p: &Program| {
+        (p.code().len() - p.fragment_entry() - g31_bifrost::isa::PREFETCH_PADDING) / 16
+    };
+    assert!(physical(&before) >= 1024 && physical(&after) < 1024);
+    assert_eq!(
+        after.fragment_tuples() + after.fragment_schedule().saved_tuples,
+        before.fragment_tuples()
+    );
+    assert_eq!(
+        after.fragment_schedule().saved_words(),
+        physical(&before) - physical(&after)
+    );
+    assert_eq!(fragment_cost(&after), fragment_cost(&before));
+    let check = |p: &Program| {
+        crate::triangle::interface::validate(p).unwrap();
+        assert!(Device::needs_fragment_bands(size, [(p, 2)].into_iter()));
+        assert!(!Device::fits_clear_batch(size, [(p, 2)].into_iter(), 0));
+        divide(size, fragment_cost(p) as u64 * 2)
+            .unwrap()
+            .unwrap()
+            .jobs()
+    };
+    assert_eq!(check(&before), check(&after));
+    assert!(reused.reused_literals() > 0);
+    assert_eq!(reused.reused_literals(), both.reused_literals());
+    assert!(both.fragment_schedule().saved_writes > 0);
+    for program in [&reused, &both] {
+        assert_eq!(
+            physical(program)
+                + program.reused_literals()
+                + program.fragment_schedule().saved_words(),
+            physical(&before)
+        );
+        assert_eq!(fragment_cost(program), fragment_cost(&before));
+        assert_eq!(check(program), check(&before));
+    }
+}

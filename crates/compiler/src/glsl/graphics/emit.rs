@@ -67,6 +67,7 @@ pub struct Program {
     code: Vec<u8>,
     fragment_entry: usize,
     fragment_tuples: usize,
+    fragment_schedule: g31_bifrost::isa::schedule::Schedule,
     reused_literals: usize,
     uniforms: Vec<Uniform>,
     blocks: Arc<blocks::Interface>,
@@ -130,6 +131,10 @@ impl Program {
     /// quadwords and the trailing prefetch window are not instructions.
     pub fn fragment_tuples(&self) -> usize {
         self.fragment_tuples
+    }
+    /// Post-encoding groups, with their original register liveness and costs.
+    pub fn fragment_schedule(&self) -> &g31_bifrost::isa::schedule::Schedule {
+        &self.fragment_schedule
     }
     /// Number of EC0 payloads carried in existing literal push words.
     pub fn reused_literals(&self) -> usize {
@@ -1904,6 +1909,25 @@ fn link_bound(
             Expr::Literal(crate::Type::F32, 0),
             Expr::Literal(crate::Type::F32, 1f32.to_bits()),
         ]);
+    let mut fragment_schedule = Default::default();
+    if fragment.fragment_alu.port_schedule
+        && fragment.language != Language::Spirv
+        && fragment.discards.is_empty()
+        && fragment.sampler.is_none()
+        && mask == 0
+        && colors.mask() == 1
+        && colors.secondary.is_none()
+        && fs.cuts.fragment_body == 0
+        && fs.returns == [0; 8]
+    {
+        let end = code.len() - PREFETCH_PADDING;
+        fragment_schedule = g31_bifrost::isa::schedule::compact(
+            code[fragment_entry..end].as_chunks_mut::<16>().0,
+            fs.push.len().div_ceil(2) as u32,
+        );
+        code.truncate(end - 16 * fragment_schedule.saved_words());
+        code.resize(code.len() + PREFETCH_PADDING, 0);
+    }
     Ok(Program {
         code,
         depth_restore: false,
@@ -1926,7 +1950,8 @@ fn link_bound(
         ) << 1),
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
-        fragment_tuples: fs.ops.len(),
+        fragment_tuples: fs.ops.len() - fragment_schedule.saved_tuples,
+        fragment_schedule,
         reused_literals: fs.reused_literals,
         uniforms,
         blocks: Default::default(),
