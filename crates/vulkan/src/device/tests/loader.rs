@@ -247,6 +247,11 @@ pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
         }
         let original = unsafe { ptr::read(core()) };
         Api {
+            // The host provider ends at ComputeAtomic.
+            header: g31_abi::Header {
+                features: original.header.features & !g31_abi::COMPUTE_SCATTER,
+                ..original.header
+            },
             create: create_bo,
             destroy: destroy_bo,
             compute: table,

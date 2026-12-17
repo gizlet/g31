@@ -27,6 +27,7 @@ pub mod occlusion;
 pub mod polygon;
 pub mod raster;
 pub mod robust;
+pub mod scatter;
 mod storage;
 pub mod subgroup;
 pub mod texel;

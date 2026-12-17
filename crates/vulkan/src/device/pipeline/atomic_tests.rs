@@ -86,6 +86,7 @@ fn recorder() -> Arc<queue::Render> {
     static TABLE: OnceLock<Api> = OnceLock::new();
     Arc::new(queue::Render {
         api: TABLE.get_or_init(|| Api {
+            header: g31_abi::Header::new(g31_abi::ATOMIC_FEATURES),
             compute: record,
             // SAFETY: the immutable header and callbacks have no drop glue.
             ..unsafe { ptr::read(api()) }
@@ -94,7 +95,7 @@ fn recorder() -> Arc<queue::Render> {
     })
 }
 
-fn build(d: &ash::Device, code: &[u8], bytes: u32) -> Result<Arc<Kernel>> {
+pub(super) fn build(d: &ash::Device, code: &[u8], bytes: u32) -> Result<Arc<Kernel>> {
     // SAFETY: the device owns every object through creation. Only the
     // resulting executable and layout survive destruction of the PFN handles.
     unsafe {

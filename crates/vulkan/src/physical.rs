@@ -66,7 +66,7 @@ impl Physical {
     }
 }
 
-fn valid_node(path: &str) -> bool {
+pub(super) fn valid_node(path: &str) -> bool {
     path.strip_prefix("/dev/dri/renderD")
         .and_then(|n| n.parse::<u16>().ok())
         .is_some_and(|n| (128..=191).contains(&n) && path == format!("/dev/dri/renderD{n}"))

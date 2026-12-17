@@ -3,7 +3,7 @@
 //! same geometry and expose the logical draw's system values.
 use super::*;
 
-mod indirect;
+pub(in crate::device::tests) mod indirect;
 pub(in crate::device::tests) mod recorder;
 mod replay;
 use replay::Replay;
@@ -410,7 +410,7 @@ fn hardware_indexed_readback() {
     });
 }
 
-fn readback_indices(
+pub(in crate::device::tests) fn readback_indices(
     label: &str,
     coherent: u32,
     bits: u32,

@@ -453,7 +453,10 @@ impl Bindings {
             return Err(INVALID);
         }
         let kernel = self.pipeline.as_ref().ok_or(INVALID)?.clone();
-        if groups_x > 65535 || !kernel.indexed && groups_x > 1 {
+        if groups_x > 65535
+            || !kernel.indexed && groups_x > 1
+            || indirect.is_some() && !kernel.supports_indirect()
+        {
             return Err(UNSUPPORTED);
         }
         self.check_push(&kernel.layout, kernel.push_mask(), maintenance4)?;

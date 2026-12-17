@@ -131,6 +131,19 @@ _Static_assert(offsetof(struct g31_compute_atomic,compile_atomic)==400,"atomic c
 _Static_assert(offsetof(struct g31_compute_atomic,submit_atomic)==408,"atomic submit");
 _Static_assert(offsetof(struct g31_compute_atomic,submit_atomic_indirect)==416,"atomic indirect");
 _Static_assert(offsetof(struct g31_compute_atomic,destroy_atomic)==424,"atomic destroy");
+_Static_assert(G31_COMPUTE_SCATTER==(UINT64_C(1)<<45),"scatter feature");
+_Static_assert(sizeof(struct g31_scatter_info)==24,"scatter reflection");
+_Static_assert(offsetof(struct g31_scatter_info,set)==0,"scatter descriptor set");
+_Static_assert(offsetof(struct g31_scatter_info,binding)==4,"scatter binding");
+_Static_assert(offsetof(struct g31_scatter_info,push_bytes)==8,"scatter push size");
+_Static_assert(offsetof(struct g31_scatter_info,push_mask)==12,"scatter live words");
+_Static_assert(offsetof(struct g31_scatter_info,required_bytes)==16,"scatter storage size");
+_Static_assert(offsetof(struct g31_scatter_info,maintenance4)==20,"scatter local size ID");
+_Static_assert(sizeof(struct g31_compute_scatter)==456,"scatter extension");
+_Static_assert(offsetof(struct g31_compute_scatter,base)==0,"atomic prefix");
+_Static_assert(offsetof(struct g31_compute_scatter,compile_scatter)==432,"scatter compile");
+_Static_assert(offsetof(struct g31_compute_scatter,submit_scatter)==440,"scatter submit");
+_Static_assert(offsetof(struct g31_compute_scatter,destroy_scatter)==448,"scatter destroy");
 _Static_assert(offsetof(struct g31_compute_timestamp,base)==0,"workgroup prefix");
 _Static_assert(offsetof(struct g31_compute_timestamp,timestamp_info)==312,"clock capabilities");
 _Static_assert(offsetof(struct g31_compute_timestamp,write_timestamp)==320,"write timestamp");
@@ -1212,6 +1225,13 @@ int main(void) {
         atom->submit_atomic(NULL,NULL,NULL,0,NULL,0,1,4) ||
         atom->submit_atomic_indirect(NULL,NULL,NULL,0,NULL,0,4,NULL)) return 25;
     atom->destroy_atomic(NULL);
+    if (g31_get_api_v1(1,0,sizeof(*api),G31_COMPUTE_SCATTER)!=h) return 26;
+    const struct g31_compute_scatter *scatter=(const void *)api->compute();
+    struct g31_scatter_info scatter_info={0};
+    if (!scatter || !scatter->compile_scatter || !scatter->submit_scatter || !scatter->destroy_scatter ||
+        scatter->compile_scatter(NULL,0,NULL,NULL,0,&scatter_info) ||
+        scatter->submit_scatter(NULL,NULL,NULL,0,NULL,0,1,4)) return 26;
+    scatter->destroy_scatter(NULL);
     struct g31_uniforms uniforms = { .count=99 };
     if (!compute || !compute->uniforms || !compute->read_uniform ||
         g31_get_api_v1(1,0,144,G31_COMPUTE|G31_COMPUTE_1D) != h ||

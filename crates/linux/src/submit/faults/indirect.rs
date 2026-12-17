@@ -291,3 +291,69 @@ fn an_address_argument_lease_is_deduplicated_across_existing_write_domains() {
     other.begin_image_write(None).unwrap().complete();
     drop(blocked);
 }
+
+#[test]
+fn scatter_commands_cannot_be_consumed_until_the_predecessor_and_private_audit_pass() {
+    use Status::{Failed, Success, Unknown};
+    for (prior, observed, audit, expected) in [
+        (Success, Success, true, Success),
+        (Success, Success, false, Failed(libc::EIO)),
+        (
+            Failed(libc::ECANCELED),
+            Success,
+            true,
+            Failed(libc::ECANCELED),
+        ),
+        (
+            Success,
+            Failed(libc::ECANCELED),
+            true,
+            Failed(libc::ECANCELED),
+        ),
+        (Success, Unknown, true, Unknown),
+    ] {
+        let d = fixture();
+        let mut previous = pending(&d, vec![]);
+        let mut job = pending(&d, vec![previous.fence.clone()]);
+        job.buffers = (1..=4)
+            .map(|id| Buffer::retirement_fixture_at(&d, id))
+            .collect();
+        let ssbo = job.buffers[0].clone();
+        let alias = ssbo.retirement_alias(&d, 5);
+        let pins: Vec<_> = job.buffers[1..]
+            .iter()
+            .map(|b| Arc::downgrade(&b.0))
+            .collect();
+        let reserve = || ImageUse::Transfer(&ssbo, None).reserve();
+        let read = alias.image_read().unwrap();
+        assert!(reserve().is_err());
+        drop(read);
+        // An ioctl rejection must leave the original stream usable.
+        reserve().unwrap().release(true);
+        assert!(alias.image_read().is_ok());
+        job.leases = reserve().unwrap();
+        let view = alias.clone();
+        job.leases.check = Some(Box::new(move || {
+            assert_eq!((prior, observed), (Success, Success));
+            assert!(view.image_read().is_err());
+            if audit {
+                Ok(())
+            } else {
+                Err(invalid("corrupted scatter scratch"))
+            }
+        }));
+        job.leases.accepted();
+        if observed == Unknown {
+            assert!(!job.advance_with(export, |_| Ok(Unknown), |_| false));
+        }
+        assert!(!job.advance_with(export, |_| Ok(observed), ready));
+        assert!(pins.iter().all(|p| p.strong_count() == 1));
+        assert!(alias.image_read().is_err());
+        assert!(previous.advance_with(export, |_| Ok(prior), ready));
+        assert!(job.advance_with(export, |_| unreachable!(), ready));
+        assert_eq!(job.fence.status(), expected);
+        assert!(pins.iter().all(|p| p.strong_count() == 0));
+        assert_eq!(alias.image_read().is_ok(), expected == Success);
+        assert_eq!(d.is_lost(), !audit);
+    }
+}

@@ -63,7 +63,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 if d.stride.is_none()
                     && matches!(
                         (self.model, *stride),
-                        (Model::Physical, 4)
+                        (Model::Physical | Model::Scatter, 4)
                             | (Model::Workgroup, 8)
                             | (Model::Logical, 16)
                             | (Model::Subgroup | Model::Dot, 32)
@@ -140,7 +140,11 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                     },
                 )
             }
-            (20, [id]) if matches!(self.model, Model::Subgroup | Model::Ballot) => (*id, Bool),
+            (20, [id])
+                if matches!(self.model, Model::Subgroup | Model::Ballot | Model::Scatter) =>
+            {
+                (*id, Bool)
+            }
             (21, [id, w @ (8 | 16 | 64), 0]) if self.model == Model::Ballot => {
                 let bit = match *w {
                     8 => 1,
@@ -183,6 +187,15 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 }
                 (*id, Fixed(*t, n))
             }
+            (28, [id, t, len])
+                if self.model == Model::Scatter && matches!(self.ty(*t)?, Uint | Int) =>
+            {
+                let n = self.integer(*len, false)?;
+                if !(1..=64).contains(&n) {
+                    return None;
+                }
+                (*id, Fixed(*t, n))
+            }
             (28, [id, t, len]) if self.model == Model::Workgroup && self.ty(*t)? == Uint => {
                 let n = self.integer(*len, true)?;
                 if !(1..=64).contains(&n) {
@@ -201,7 +214,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             (29, [id, t])
                 if matches!(
                     (self.model, self.ty(*t)?),
-                    (Model::Physical, Uint)
+                    (Model::Physical | Model::Scatter, Uint)
                         | (Model::Logical, Struct([_, _, _, _]))
                         | (
                             Model::Subgroup | Model::Dot,
@@ -213,6 +226,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             }
             (30, [id, fields @ ..])
                 if (1..=4).contains(&fields.len())
+                    || self.model == Model::Scatter && (1..=16).contains(&fields.len())
                     || self.model == Model::Subgroup && fields.len() == 8
                     || self.model == Model::Dot && matches!(fields.len(), 5 | 7 | 8 | 9)
                     || self.model == Model::Ballot && fields.len() == 17 =>
@@ -232,6 +246,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 let element = self.ty(*t)?;
                 match (*class, element) {
                     (INPUT, Uint | Vector(_)) | (FUNCTION, Uint) | (PUSH, Uint | Struct(_)) => (),
+                    (FUNCTION, Int | Fixed(..)) if self.model == Model::Scatter => (),
                     (WORKGROUP, Uint | Fixed(..)) | (STORAGE, Packed(_, 2))
                         if self.model == Model::Workgroup => {}
                     (PUSH, Pointer(PHYSICAL, _))
@@ -278,6 +293,23 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                         special,
                     },
                 );
+            }
+            (44, [ty, id, items @ ..])
+                if self.model == Model::Scatter && matches!(self.ty(*ty)?, Fixed(..)) =>
+            {
+                let Fixed(element, n) = self.ty(*ty)? else {
+                    return None;
+                };
+                if items.len() != n as usize {
+                    return None;
+                }
+                for &item in items {
+                    if !matches!(self.def(item)?,Def::Constant{ty:t,special:false,..} if t==element)
+                    {
+                        return None;
+                    }
+                }
+                return self.define(*id, Def::Table(*ty, items));
             }
             (44 | 51, [ty, id, x, y, z]) => {
                 let Vector(t) = self.ty(*ty)? else {
@@ -448,7 +480,8 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 }
                 Def::Type(Type::Array(_)) if d.stride.is_some() => d.stride = None,
                 Def::Type(Type::Fixed(..))
-                    if self.model == Model::Workgroup && d.stride.is_none() => {}
+                    if matches!(self.model, Model::Workgroup | Model::Scatter)
+                        && d.stride.is_none() => {}
                 Def::Type(Type::Fixed(..)) if d.stride == Some(4) => d.stride = None,
                 Def::Type(Type::Fixed(..)) => return None,
                 Def::Type(Type::Array(_)) => return None,

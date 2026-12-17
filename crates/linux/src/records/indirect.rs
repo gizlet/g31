@@ -15,6 +15,7 @@ use g31_bifrost::indirect::{
 
 mod atomic;
 mod graph;
+mod scatter;
 mod word;
 use graph::Private;
 pub(crate) use graph::{HelperGraph, helper_chain};

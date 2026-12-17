@@ -16,12 +16,19 @@ mod ballot;
 mod dot;
 mod indirect;
 mod robust;
+mod scatter;
 mod subgroup;
 mod timestamp;
 mod visibility;
 mod workgroup;
 
-static TABLE: g31_abi::ComputeAtomic = g31_abi::ComputeAtomic {
+static TABLE: g31_abi::ComputeScatter = g31_abi::ComputeScatter {
+    base: ATOMIC,
+    compile_scatter: scatter::compile,
+    submit_scatter: scatter::submit,
+    destroy_scatter: scatter::destroy,
+};
+const ATOMIC: g31_abi::ComputeAtomic = g31_abi::ComputeAtomic {
     base: INDIRECT,
     compile_atomic: atomic::compile,
     submit_atomic: atomic::submit,

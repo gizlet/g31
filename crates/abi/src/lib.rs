@@ -69,6 +69,7 @@ pub const COMPUTE_ATOMIC: u64 = 1 << 42;
 pub const GL_OCCLUSION: u64 = 1 << 43;
 /// The framebuffer replay table appends an optional FBO binding operation.
 pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
+pub const COMPUTE_SCATTER: u64 = 1 << 45;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
@@ -76,6 +77,7 @@ pub const OCCLUSION_PENDING: i32 = 1;
 /// No new batch accepted. Keep the recorded commands for another poll.
 pub const OCCLUSION_RETRY: i32 = 2;
 pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
+pub const SCATTER_FEATURES: u64 = ATOMIC_FEATURES | COMPUTE_SCATTER;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
@@ -850,7 +852,51 @@ pub struct ComputeAtomic {
     pub destroy_atomic: unsafe extern "C" fn(Handle),
 }
 
+/// One invocation reads and writes disjoint, statically bounded words of
+/// a single SSBO. The push mask counts live 32-bit words from offset zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScatterInfo {
+    pub set: u32,
+    pub binding: u32,
+    pub push_bytes: u32,
+    pub push_mask: u32,
+    pub required_bytes: u32,
+    pub maintenance4: u32,
+}
+
+#[repr(C)]
+pub struct ComputeScatter {
+    pub base: ComputeAtomic,
+    pub compile_scatter: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut ScatterInfo,
+    ) -> Handle,
+    pub submit_scatter: RobustSubmit,
+    pub destroy_scatter: unsafe extern "C" fn(Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated table must remain immutable and live for this borrow.
+    pub unsafe fn compute_scatter(&self) -> Option<&ComputeScatter> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, SCATTER_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.compute)().cast::<ComputeScatter>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The negotiated table must remain immutable and live for this borrow.
     pub unsafe fn compute_atomic(&self) -> Option<&ComputeAtomic> {
@@ -1441,6 +1487,19 @@ mod tests {
             416
         );
         assert_eq!(std::mem::offset_of!(ComputeAtomic, destroy_atomic), 424);
+        assert_eq!(COMPUTE_SCATTER, 1 << 45);
+        assert_eq!(size_of::<ScatterInfo>(), 24);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, set), 0);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, binding), 4);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, push_bytes), 8);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, push_mask), 12);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, required_bytes), 16);
+        assert_eq!(std::mem::offset_of!(ScatterInfo, maintenance4), 20);
+        assert_eq!(size_of::<ComputeScatter>(), 456);
+        assert_eq!(std::mem::offset_of!(ComputeScatter, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeScatter, compile_scatter), 432);
+        assert_eq!(std::mem::offset_of!(ComputeScatter, submit_scatter), 440);
+        assert_eq!(std::mem::offset_of!(ComputeScatter, destroy_scatter), 448);
         assert_eq!(std::mem::offset_of!(TimestampInfo, valid_bits), 8);
         assert_eq!(size_of::<ComputeTimestamp>(), 344);
         assert_eq!(std::mem::offset_of!(ComputeTimestamp, base), 0);

@@ -3,6 +3,7 @@
 //! computing an address. Each invocation owns a distinct output record.
 mod emit;
 use crate::{COMPUTE_BYTES, Dispatch1D, Error, Scratch, compute::compute_record, end, word};
+pub(crate) use emit::encode_scatter;
 use std::{
     cell::RefCell,
     collections::HashMap,

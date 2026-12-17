@@ -53,6 +53,7 @@ pub(super) enum Profile {
     DrawParameters,
     Dot(g31_abi::DotInfo),
     Atomic(g31_abi::AtomicInfo),
+    Scatter(g31_abi::ScatterInfo),
     Workgroup(g31_abi::WorkgroupInfo),
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
@@ -82,6 +83,7 @@ struct Compiler {
     layout: Option<&'static g31_abi::ComputeLayout>,
     dots: Option<&'static g31_abi::ComputeDot>,
     atomic: Option<&'static g31_abi::ComputeAtomic>,
+    scatter: Option<&'static g31_abi::ComputeScatter>,
     workgroup: Option<&'static g31_abi::ComputeWorkgroup>,
     arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
@@ -99,6 +101,22 @@ impl Compiler {
         match profile {
             Profile::DrawParameters if self.draw.is_none() => Err(UNSUPPORTED),
             Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
+            Profile::Scatter(info) => {
+                if self.scatter.is_none() || info.maintenance4 == 1 && !self.maintenance4 {
+                    return Err(UNSUPPORTED);
+                }
+                if info.set as usize >= pipeline::MAX_SETS
+                    || info.maintenance4 > 1
+                    || info.push_bytes > 64
+                    || !info.push_bytes.is_multiple_of(4)
+                    || info.push_mask >> (info.push_bytes / 4) != 0
+                    || !(4..=4096).contains(&info.required_bytes)
+                    || !info.required_bytes.is_multiple_of(4)
+                {
+                    return Err(INVALID);
+                }
+                Ok(())
+            }
             Profile::Atomic(info) => {
                 if self.atomic.is_none() {
                     return Err(UNSUPPORTED);
@@ -134,6 +152,12 @@ impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            scatter: d
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| unsafe { r.api.compute_scatter() }),
             atomic: d
                 .queue
                 .backend
@@ -236,6 +260,7 @@ struct Requirements {
     local_size_id: bool,
     atomic_add: bool,
     atomic: bool,
+    scatter: bool,
     subgroup: bool,
     ballot: Option<u32>,
 }
@@ -246,6 +271,7 @@ impl Requirements {
         // every type, memory operation, scope, instruction and operand.
         let mut req = Requirements::default();
         let (mut logical, mut compute) = (false, false);
+        let (mut stores, mut locals, mut selection) = (0, false, false);
         let mut code = &words[5..];
         while let Some(&word) = code.first() {
             let n = (word >> 16) as usize;
@@ -256,6 +282,9 @@ impl Requirements {
                 // OpVariable in Workgroup storage. Route even an unused
                 // declaration through the compiler that checks its initializer.
                 (59, [_, _, 4, ..]) => req.workgroup = true,
+                (59, [_, _, 7, ..]) => locals = true, // Function
+                (62, _) => stores += 1,
+                (247, _) => selection = true,    // OpSelectionMerge
                 (17, [4427]) => req.draw = true, // OpCapability DrawParameters
                 (17, [6016..=6019]) => req.dot = true,
                 (17, [39]) => req.byte_vectors = true,
@@ -287,12 +316,25 @@ impl Requirements {
             }
             code = &code[n..];
         }
+        // Ordinary scalar programs may store repeatedly to function
+        // variables but have one terminal storage write and no branch.
+        // Filter unambiguous multi-write producers on older cores before
+        // an unsupported key could invalidate unrelated cache entries.
+        req.scatter = logical
+            && compute
+            && !req.vulkan
+            && !req.workgroup
+            && !req.atomic
+            && !req.dot
+            && !req.subgroup
+            && (selection || (!locals && stores > 1));
         req
     }
 
     fn supported(&self, device: Compiler) -> bool {
         (device.maintenance4 || !self.local_size_id)
             && (!self.atomic || device.atomic.is_some())
+            && (!self.scatter || device.scatter.is_some())
             && (!self.workgroup || device.workgroup.is_some())
             && (!self.dot
                 || device.dots.is_some()
@@ -511,6 +553,29 @@ impl Key {
                         specs.len(),
                         &mut compact,
                     );
+                    if raw.is_null()
+                        && let Some(scatter) = device.scatter
+                    {
+                        let mut info = g31_abi::ScatterInfo::default();
+                        let raw = (scatter.compile_scatter)(
+                            s.words.as_ptr(),
+                            s.words.len(),
+                            s.name.as_ptr(),
+                            specs.as_ptr().cast(),
+                            specs.len(),
+                            &mut info,
+                        );
+                        let executable = Executable {
+                            profile: Profile::Scatter(info),
+                            raw,
+                            destroy: scatter.destroy_scatter,
+                        };
+                        if raw.is_null() {
+                            return Err(INVALID);
+                        }
+                        device.check(executable.profile)?;
+                        return Ok(Arc::new(executable));
+                    }
                     let program = Executable {
                         profile: if compact == 0 {
                             Profile::Standard

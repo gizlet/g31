@@ -272,8 +272,38 @@ includes local object identities, push bytes, ranges and event scopes.
 Only equality within that recording is meaningful. It excludes GPU data,
 live descriptor contents and queue state. The [multi-draw reference](../crates/vulkan/src/device/tests/draw/direct/indexed/indirect.rs)
 additionally compares fixed and GPU-counted calls on Lavapipe.
-These references leave actual NULL-job behavior, coherency and board
-results open.
+These software references alone cannot establish NULL-job behavior or
+coherency on physical hardware.
+
+### GPU command producers
+
+The optional `G31_COMPUTE_SCATTER` suffix supports a single direct
+invocation over one storage buffer. The [SPIR-V frontend](../crates/compiler/src/spirv/scatter.rs)
+accepts static word addresses, equality, selection, guarded stores and
+bounded structured branches. Reads and writes must be disjoint. Limits
+are 256 nodes, 64 destination words, 4 KiB of addressed storage and
+64 bytes of push constants. Cache imports recompile the module.
+The caller must supply the full reflected range, including on robust
+devices. Larger grids and indirect dispatch of this profile are rejected.
+
+The [Bifrost program](../crates/bifrost/src/scatter.rs) evaluates live
+inputs on each submission. Its temporary values and the sink for inactive
+stores live in a separate private allocation. The draw helper consumes
+the resulting records after the compute dependency, with no host patch
+of the argument or count words.
+
+On Linux AArch64 the ignored [board tests](../crates/vulkan/src/device/tests/board.rs)
+require a staged diagnostic package and the system Vulkan loader. Set
+`G31_DIAGNOSTIC=1`, point `G31_RENDER_NODE` at the selected render node,
+set both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` to the same absolute
+staged JSON path, and set `VK_LOADER_LAYERS_DISABLE=~implicit~`. Use the
+staged library directory and clear display, preload and layer overrides.
+Run the exact test `device::tests::board::packaged_producer` with
+`--ignored --exact --test-threads=1` before `packaged_indirect_draw`.
+The first checks six command buffers with three changing phases each,
+including all 80 words and guards. The second also checks rendered pixels,
+timeline progress and both fixed and counted commands. The diagnostic
+device continues to report API version zero.
 
 ## Robust buffer access
 

@@ -32,6 +32,7 @@ pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
     RasterState, StencilOp, StencilTest,
 };
+pub use g31_bifrost::scatter;
 pub use g31_bifrost::texel::{Class as TexelClass, Format as TexelFormat};
 pub use g31_bifrost::texture::{
     BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,

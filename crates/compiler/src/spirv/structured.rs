@@ -21,6 +21,7 @@ pub(crate) enum Model {
     Ballot,
     Dot,
     Workgroup,
+    Scatter,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub(crate) enum Def<'a, V, P> {
     Label,
     Constant { ty: u32, word: u32, special: bool },
     Composite([u32; 3]),
+    Table(u32, &'a [u32]),
     NullArray(u32),
     Local(u32, Option<V>),
     Pointer(u32, P),
@@ -105,6 +107,12 @@ pub(crate) struct Parser<'a, V, P> {
 impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
     pub(crate) fn peek(&self) -> Option<u16> {
         self.code.get(self.at).map(|w| *w as u16)
+    }
+    pub(crate) fn initial_label(&self) -> Option<u32> {
+        self.ids
+            .iter()
+            .position(|id| id.def == Def::Label)
+            .map(|i| i as u32)
     }
     pub(crate) fn next(&mut self) -> Option<(u16, &'a [u32])> {
         self.word = self.at;
@@ -251,7 +259,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
                 Model::Subgroup => BASIC,
                 Model::Ballot => BASIC | BALLOT,
                 Model::Dot => DOT,
-                Model::Workgroup => 0,
+                Model::Workgroup | Model::Scatter => 0,
             };
         self.device_scope = capabilities & DEVICE != 0;
         self.vulkan_memory = capabilities & VULKAN != 0;
@@ -403,6 +411,7 @@ impl<'a, V: Copy + Eq, P: Copy + Eq> Parser<'a, V, P> {
             };
             let ty = self.ty(self.pointer(*ptr, FUNCTION)?)?;
             if ty != Type::Uint
+                && !(self.model == Model::Scatter && matches!(ty, Type::Fixed(..)))
                 && !(self.model == Model::Ballot
                     && matches!(ty, Type::Bool | Type::Packed(..) | Type::Unsigned(64)))
                 && !(matches!(self.model, Model::Dot | Model::Workgroup)

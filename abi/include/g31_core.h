@@ -48,6 +48,7 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_COMPUTE_ATOMIC (UINT64_C(1) << 42)
 #define G31_GL_OCCLUSION (UINT64_C(1) << 43)
 #define G31_GL_FRAME_HANDOFF (UINT64_C(1) << 44)
+#define G31_COMPUTE_SCATTER (UINT64_C(1) << 45)
 #define G31_FRAME_DECLINED 1
 enum { G31_OCCLUSION_PENDING = 1, G31_OCCLUSION_RETRY = 2 };
 #define G31_INDIRECT_VERTICES 3072u
@@ -313,6 +314,20 @@ struct g31_compute_atomic {
     g31_robust_submit submit_atomic;
     g31_indirect_submit submit_atomic_indirect;
     void (*destroy_atomic)(void *program);
+};
+struct g31_scatter_info {
+    uint32_t set, binding, push_bytes, push_mask, required_bytes, maintenance4;
+};
+/* Optional tail after G31_COMPUTE_ATOMIC. One GPU invocation, fixed
+ * word accesses and the full reflected storage range are required.
+ * Only a live token from compile_scatter may be passed to submit_scatter
+ * or destroy_scatter. Destroy once after the last submission call. */
+struct g31_compute_scatter {
+    struct g31_compute_atomic base;
+    void *(*compile_scatter)(const uint32_t *spirv, size_t words, const char *entry,
+                             const uint32_t *specs, size_t pairs, struct g31_scatter_info *info);
+    g31_robust_submit submit_scatter;
+    void (*destroy_scatter)(void *program);
 };
 struct g31_pixel_request {
     int32_t rect[4];

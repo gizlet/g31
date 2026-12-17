@@ -18,6 +18,8 @@ mod indexed;
 mod interface;
 #[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod scatter_tests;
 pub(super) mod specializations;
 #[cfg(test)]
 mod subgroup_tests;
@@ -102,13 +104,16 @@ pub(crate) struct Invocation {
 }
 
 impl Kernel {
+    pub(super) fn supports_indirect(&self) -> bool {
+        !matches!(self.program.profile, cache::Profile::Scatter(_))
+    }
     pub(super) fn capture_push(&self, bytes: &[u8; MAX_PUSH]) -> Result<Vec<u8>> {
         let mut push = Vec::new();
         push.try_reserve_exact(self.bytes).map_err(|_| OOM)?;
         push.extend_from_slice(&bytes[..self.bytes]);
-        if let cache::Profile::Atomic(info) = self.program.profile {
+        if let cache::Profile::Atomic(_) | cache::Profile::Scatter(_) = self.program.profile {
             for (i, word) in push.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                if info.push_mask & (1 << i) == 0 {
+                if self.push_mask() & (1 << i) == 0 {
                     word.fill(0);
                 }
             }
@@ -128,10 +133,18 @@ impl Kernel {
         match self.program.profile {
             cache::Profile::Ballot(info) => info.push_mask.into(),
             cache::Profile::Atomic(info) => info.push_mask,
+            cache::Profile::Scatter(info) => info.push_mask.into(),
             _ => (1u64 << (self.bytes / 4)) - 1,
         }
     }
     fn required(&self, x: u32) -> std::result::Result<u64, Error> {
+        if let cache::Profile::Scatter(info) = self.program.profile {
+            return if x == 1 {
+                Ok(u64::from(info.required_bytes))
+            } else {
+                Err(Error::InvalidRange)
+            };
+        }
         match (self.indexed, x) {
             (false, 1) => Ok(4),
             (true, 1..=65535) => {
@@ -150,7 +163,9 @@ impl Kernel {
                         return Ok(4 * words);
                     }
                     cache::Profile::Workgroup(_) => g31_abi::WORKGROUP_STRIDE,
-                    cache::Profile::DrawParameters | cache::Profile::Address(_) => {
+                    cache::Profile::DrawParameters
+                    | cache::Profile::Address(_)
+                    | cache::Profile::Scatter(_) => {
                         return Err(Error::InvalidRange);
                     }
                 };
@@ -196,14 +211,18 @@ impl Recorded {
             .map_err(|_| Error::StaleObject)?;
         // A valid descriptor can be captured before an earlier transfer
         // has written the indirect command. Validate its final span at start.
+        let scatter = !self.kernel.supports_indirect();
         let bytes = if self.indirect.is_some() {
+            if scatter {
+                return Err(Error::InvalidRange);
+            }
             // Even a non-robust 1..3 byte descriptor is valid when no
             // work executes. The helper rejects an unsafe positive count.
             1
         } else {
             self.kernel.required(self.groups_x)?
         };
-        if output.range == 0 || (bytes > output.range && !self.kernel.layout.robust) {
+        if output.range == 0 || (bytes > output.range && (scatter || !self.kernel.layout.robust)) {
             return Err(Error::InvalidRange);
         }
         Ok(output)
@@ -299,7 +318,9 @@ impl Invocation {
                             .submit_atomic_indirect
                     }
                     cache::Profile::Workgroup(_) => ops.workgroup,
-                    cache::Profile::DrawParameters | cache::Profile::Address(_) => {
+                    cache::Profile::DrawParameters
+                    | cache::Profile::Address(_)
+                    | cache::Profile::Scatter(_) => {
                         return Err(Error::InvalidRange);
                     }
                 };
@@ -322,13 +343,24 @@ impl Invocation {
         }
         let groups_x = self.groups_x;
         let short = self.kernel.required(groups_x)? > self.output.range;
-        if self.output.range == 0 || short && !self.kernel.layout.robust {
+        if self.output.range == 0
+            || short
+                && (!self.kernel.layout.robust
+                    || matches!(self.kernel.program.profile, cache::Profile::Scatter(_)))
+        {
             return Err(Error::InvalidRange);
         }
         // SAFETY: private immutable ownership covers the executable, bytes,
         // writable BO and validated 4-byte offset through the core call.
         let fence = unsafe {
             if let Some(submit) = match self.kernel.program.profile {
+                cache::Profile::Scatter(_) => Some(
+                    render
+                        .api
+                        .compute_scatter()
+                        .ok_or(Error::DeviceLost)?
+                        .submit_scatter,
+                ),
                 cache::Profile::Workgroup(_) => Some(
                     render
                         .api
@@ -370,6 +402,7 @@ impl Invocation {
                     cache::Profile::DrawParameters
                     | cache::Profile::Address(_)
                     | cache::Profile::Atomic(_)
+                    | cache::Profile::Scatter(_)
                     | cache::Profile::Workgroup(_) => {
                         return Err(Error::InvalidRange);
                     }
@@ -591,6 +624,9 @@ unsafe fn compile(
         )?));
     }
     let storage = match program.profile {
+        cache::Profile::Scatter(info) => {
+            Some((1, info.set, info.binding, info.push_bytes as usize))
+        }
         cache::Profile::Atomic(info) => Some((
             info.local_x,
             info.set,
@@ -644,6 +680,7 @@ unsafe fn compile(
         launch.check(local_x)?;
         let set = set as usize;
         let covered = match program.profile {
+            cache::Profile::Scatter(info) => u64::from(info.push_mask) & !layout.push_words == 0,
             cache::Profile::Atomic(info) => info.push_mask & !layout.push_words == 0,
             cache::Profile::Ballot(info) => {
                 u64::from(info.declared_push_mask) & !layout.push_words == 0
@@ -658,6 +695,7 @@ unsafe fn compile(
         {
             return Err(INVALID);
         }
+        let indexed = !matches!(program.profile, cache::Profile::Scatter(_));
         return Ok(Pipeline::Compute(Arc::new(Kernel {
             program,
             ops,
@@ -667,7 +705,7 @@ unsafe fn compile(
             uniforms: Vec::new(),
             buffer_words: 0,
             local_x,
-            indexed: true,
+            indexed,
         })));
     }
     let raw = program.raw;

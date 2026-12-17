@@ -2,7 +2,9 @@
 //! output bases. r2/r3 are address/select temporaries, r4..7 are a cached
 //! vector load or a store payload. Keep the hardware IDs r55/r57/r60 live.
 use super::{Error, MAX_CODE_BYTES, NONE, Node, Op, PushLayout};
+mod scatter;
 use crate::isa::{ADD_NOP, Alu, FMA_NOP, PREFETCH_PADDING, clause, extended, full_alu, full_ports};
+pub(crate) use scatter::encode_scatter;
 
 const AVAILABLE: u64 = !0xff & !(1 << 55 | 1 << 57 | 1 << 60);
 const NEXT: u128 = 3 << 11 | 1 << 16;

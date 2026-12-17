@@ -9,6 +9,7 @@ mod annotations;
 pub mod atomic;
 mod layout;
 mod scalar;
+pub mod scatter;
 pub(crate) mod structured;
 use annotations::Offsets;
 use layout::Layout as BlockLayout;

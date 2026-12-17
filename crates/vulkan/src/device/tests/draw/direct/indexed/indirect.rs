@@ -261,10 +261,76 @@ fn run(replay: Replay<'_>, producer: &Producer<'_>, shape: Shape, counted: bool)
     );
 }
 
+/// Establish the argument bytes on their own before a graphics consumer
+/// can interpret them. Host code supplies the phase and untouched guards
+/// only. The same command buffer must observe all three phase changes.
+#[cfg(target_arch = "aarch64")]
+pub(in crate::device::tests) fn producer_only(d: &ash::Device, coherent: u32, alignment: u64) {
+    // SAFETY: every replay waits for its own successful fence before
+    // accessing the allocation again or freeing the command buffer.
+    unsafe {
+        let producer = Producer::new(d, coherent, alignment, WORDS as u64 * 4, CODE);
+        let pool = d
+            .create_command_pool(&vk::CommandPoolCreateInfo::default(), None)
+            .unwrap();
+        let queue = d.get_device_queue(0, 0);
+        for shape in [Shape::Arrays, Shape::U16, Shape::U32] {
+            for counted in [false, true] {
+                let command = d
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .command_buffer_count(1),
+                    )
+                    .unwrap()[0];
+                d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+                    .unwrap();
+                producer.record(command, shape, counted);
+                d.end_command_buffer(command).unwrap();
+                let submits =
+                    [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command))];
+                for phase in [false, true, false] {
+                    producer
+                        .args
+                        .initialize(&[[u32::from(phase), SEED, SEED, SEED]]);
+                    let fence = d
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                        .unwrap();
+                    d.queue_submit(queue, &submits, fence).unwrap();
+                    d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
+                    producer.args.inspect(|words| {
+                        assert_eq!(
+                            words,
+                            shape.records(phase, counted),
+                            "producer {shape:?}, counted={counted}, phase={phase}"
+                        )
+                    });
+                    d.destroy_fence(fence, None);
+                }
+                d.free_command_buffers(pool, &[command]);
+            }
+        }
+        d.destroy_command_pool(pool, None);
+    }
+}
+
 #[test]
 #[ignore = "isolated Lavapipe ICD and Khronos validation, no physical device"]
 fn software_indirect_draw_reference() {
-    reference::reference(TEST, &[], |_, i, p, name| unsafe {
+    reference::reference(TEST, &[], |_, i, p, name| {
+        readback(i, p, &format!("software {name}"), false)
+    });
+}
+
+pub(in crate::device::tests) fn readback(
+    i: &ash::Instance,
+    p: vk::PhysicalDevice,
+    label: &str,
+    require_count: bool,
+) {
+    // SAFETY: the reference and board callers retain this instance and
+    // physical device until the last queue operation and destruction.
+    unsafe {
         features(p, i.fp_v1_1().get_physical_device_features2);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
@@ -278,6 +344,7 @@ fn software_indirect_draw_reference() {
         );
         assert_eq!(v12.timeline_semaphore, 1);
         let counted = v12.draw_indirect_count == 1;
+        assert!(!require_count || counted);
         let limits = i.get_physical_device_properties(p).limits;
         assert!(limits.max_draw_indirect_count >= 5);
         let bits = i.get_physical_device_queue_family_properties(p)[0].timestamp_valid_bits;
@@ -340,7 +407,7 @@ fn software_indirect_draw_reference() {
                         };
                         run(replay, &writer, shape, count_buffer);
                         eprintln!(
-                            "software {name}, indirect draw {shape:?} count_buffer={count_buffer} dynamic={dynamic} format={} timestamp_bits={bits} modules=8 submissions=24 pixels=3072 producer, DrawIndex, timeline and guards verified",
+                            "{label}, indirect draw {shape:?} count_buffer={count_buffer} dynamic={dynamic} format={} timestamp_bits={bits} modules=8 submissions=24 pixels=3072 producer, DrawIndex, timeline and guards verified",
                             format.as_raw()
                         );
                     }
@@ -349,5 +416,5 @@ fn software_indirect_draw_reference() {
         }
         drop(writer);
         d.destroy_device(None);
-    });
+    }
 }
