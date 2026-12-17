@@ -6,6 +6,8 @@ use crate::gl::{framebuffer::acquire_writes, texture::Prepared};
 use g31_linux::{ColorLoad, DepthStencil, Fence, ImageWrite, RectClear, RenderOp, StreamPermit};
 use std::cell::{Cell, RefCell};
 mod burst;
+mod lane;
+use lane::Lane;
 
 type History = burst::Burst<Cost>;
 
@@ -18,7 +20,7 @@ const MAX_TRIANGLES: usize = 128;
 // result before it can materialize an image. Take the slots before I/O.
 #[derive(Default)]
 pub(in crate::gl::vertex) struct OpenBatches {
-    slots: RefCell<Vec<Batch>>,
+    slots: RefCell<Vec<Lane>>,
     failed: Cell<bool>,
     // Bounded metadata only. Committing a successful capture must not
     // allocate after transferring the owner's pending draws.
@@ -73,7 +75,7 @@ enum Action {
     Drain,
 }
 
-fn select(targets: impl Iterator<Item = Target>, next: Target) -> Action {
+fn select(targets: impl Iterator<Item = Target>, next: Target, retain: bool) -> Action {
     let mut count = 0;
     for (i, previous) in targets.enumerate() {
         if previous == next {
@@ -84,7 +86,7 @@ fn select(targets: impl Iterator<Item = Target>, next: Target) -> Action {
         }
         count += 1;
     }
-    if count < 2 {
+    if count < 2 || retain && count < lane::MAX_TARGETS {
         Action::Begin
     } else {
         Action::Drain
@@ -308,12 +310,9 @@ struct Batch {
     depth: Option<Plane>,
     first: RectClear,
     draws: Draws,
-    write: Vec<ImageWrite>,
-    permit: StreamPermit,
 }
-
 impl Batch {
-    fn submit(self) -> Result<Pass> {
+    fn encode(&self) -> std::io::Result<Fence> {
         let (has_depth, has_stencil) = self.target.aspects;
         let layout = stream::Layout {
             multi: false,
@@ -323,47 +322,52 @@ impl Batch {
             has_stencil,
             operations: self.draws.triangles,
         };
-        let publish = publish_writes(self.depth.as_ref(), self.write);
-        let (token, done) = gpu_draw::Running::pair();
-        // The logical stream reserves physical queue slots before the
-        // first call. A saturated render file can then progress without
-        // replaying a partially accepted VS/tiler and fragment pair.
-        self.permit
-            .single_target()
-            .start(
-                TIMEOUT,
-                move |previous| {
-                    if previous.is_some() {
-                        return Ok(None);
-                    }
-                    let zs = self.depth.as_ref().map(|p| DepthStencil {
-                        buffer: &p.buffer,
-                        stride: p.stride,
-                        clear_depth: self.first.depth.unwrap_or(1.0),
-                        clear_stencil: self.first.stencil.map_or(0, |(value, _)| value),
-                    });
-                    self.draws
-                        .encode(
-                            &self.device,
-                            &self.color,
-                            zs,
-                            layout,
-                            ColorLoad::Clear(self.first.color),
-                        )
-                        .map(Some)
-                        .map_err(|_| std::io::Error::other("invalid merged offscreen pass"))
-                },
-                move |ok| {
-                    publish(ok);
-                    done(ok);
-                },
+        let zs = self.depth.as_ref().map(|p| DepthStencil {
+            buffer: &p.buffer,
+            stride: p.stride,
+            clear_depth: self.first.depth.unwrap_or(1.0),
+            clear_stencil: self.first.stencil.map_or(0, |(value, _)| value),
+        });
+        self.draws
+            .encode(
+                &self.device,
+                &self.color,
+                zs,
+                layout,
+                ColorLoad::Clear(self.first.color),
             )
-            .map_err(|_| LOST)?;
-        Ok(Pass {
-            token,
-            outputs: Some(self.target.outputs),
-        })
+            .map_err(|_| std::io::Error::other("invalid merged offscreen pass"))
     }
+}
+
+// External boundaries end the two-target predictor's history. A work-only
+// split is a continuation. No prediction ever admits additional work.
+fn choose<'a>(
+    batches: impl Iterator<Item = (Target, &'a Draws)> + Clone,
+    i: &Inputs,
+    target: Target,
+    retain: bool,
+) -> Result<(Action, bool)> {
+    let action = select(batches.clone().map(|(t, _)| t), target, retain);
+    let append = matches!(action, Action::Append(_));
+    if matches!(action, Action::Drain)
+        || retain
+            && batches.clone().count() + usize::from(!append) > 2
+            && !lane::fits(batches.clone().map(|(_, d)| d), i, append)
+    {
+        return Ok((Action::Drain, true));
+    }
+    if let Action::Append(index) = action
+        && !batches
+            .into_iter()
+            .nth(index)
+            .ok_or(LOST)?
+            .1
+            .accepts(target.size, i)
+    {
+        return Ok((Action::Drain, false));
+    }
+    Ok((action, false))
 }
 
 pub(super) fn append(
@@ -410,14 +414,20 @@ pub(super) fn append(
         depth: aspects.0.then_some(i.depth),
         stencil: aspects.1.then_some((i.stencil, 255)),
     };
-    let mut action = select(
-        i.open_batches.slots.borrow().iter().map(|b| b.target),
+    let (mut action, external) = choose(
+        i.open_batches
+            .slots
+            .borrow()
+            .iter()
+            .flat_map(Lane::batches)
+            .map(|b| (b.target, &b.draws)),
+        i,
         target,
-    );
+        c.retain_passes,
+    )?;
     // Simulate both choices before touching the stream. Only publish
     // this update after successful capture and append. A split caused
     // solely by capacity must not terminate the observation window.
-    let external = matches!(action, Action::Drain);
     let mut history = c
         .adapt_budget
         .then(|| i.open_batches.history.get().unwrap_or_default());
@@ -441,15 +451,6 @@ pub(super) fn append(
         ..Default::default()
     };
     let n = i.pending.len();
-    if let Action::Append(index) = action
-        && !i.open_batches.slots.borrow()[index]
-            .draws
-            .accepts(target.size, i)
-    {
-        // Seal at a work limit. Start the next complete pass as a new
-        // batch rather than forcing one extra singleton at each split.
-        action = Action::Drain;
-    }
     if !matches!(action, Action::Append(_)) && !fresh.accepts(target.size, i) {
         return Ok(false);
     }
@@ -478,20 +479,8 @@ pub(super) fn append(
         }
     }
     let slots = i.open_batches.slots.get_mut();
-    let index = if let Action::Append(index) = action {
-        slots[index].draws.reserve(n)?;
-        index
-    } else {
-        slots.try_reserve_exact(1).map_err(|_| OUT_OF_MEMORY)?;
+    if !matches!(action, Action::Append(_)) {
         fresh.reserve(n)?;
-        let Ok(permit) = device.reserve_stream() else {
-            return Ok(false);
-        };
-        let Ok(write) =
-            acquire_writes(std::iter::once(&color.buffer).chain(depth.map(|z| &z.buffer)))
-        else {
-            return Ok(false);
-        };
         let device = c
             .batch_pool
             .as_ref()
@@ -506,21 +495,39 @@ pub(super) fn append(
         } else {
             device
         };
-        slots.push(Batch {
-            target,
-            device,
-            color: color.clone(),
-            depth: depth.cloned(),
-            first: clear,
-            draws: fresh,
-            write,
-            permit,
-        });
-        slots.len() - 1
-    };
-    let mut draws = std::mem::take(&mut slots[index].draws);
+        if !Lane::push(
+            slots,
+            Batch {
+                target,
+                device,
+                color: color.clone(),
+                depth: depth.cloned(),
+                first: clear,
+                draws: fresh,
+            },
+        )? {
+            return Ok(false);
+        }
+    }
+    let position = |b: &&mut Batch| b.target == target;
+    let batch = slots
+        .iter_mut()
+        .flat_map(Lane::batches_mut)
+        .find(position)
+        .ok_or(LOST)?;
+    if matches!(action, Action::Append(_)) {
+        batch.draws.reserve(n)?;
+    }
+    let mut draws = std::mem::take(&mut batch.draws);
     draws.append(i, images, clear);
-    i.open_batches.slots.get_mut()[index].draws = draws;
+    i.open_batches
+        .slots
+        .get_mut()
+        .iter_mut()
+        .flat_map(Lane::batches_mut)
+        .find(position)
+        .ok_or(LOST)?
+        .draws = draws;
     *i.open_batches.history.get_mut() = history;
     Ok(true)
 }

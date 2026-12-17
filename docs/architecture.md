@@ -405,6 +405,22 @@ The bounds are independent of expected hidden pixels. Long fragment
 programs, programmable blending, query draws, nonlocal reads and
 indirect operations use the existing submission paths.
 
+In batch mode the optional `G31_GL_RETAIN_PASSES=1` diagnostic separates
+the number of open local targets from the two hardware submission
+streams. The recorder checks the color and depth reservations of every
+target, including aliases. It can retain up to 32 independent targets,
+subject to the original combined limits of 4 MiB, 128 packets and 256
+triangles. Extra targets count toward the byte limit. Every individual
+pass also has to fit its own tile and storage budgets.
+
+Each [stream](../crates/core/src/gl/vertex/handoff/batch/lane.rs)
+reserves one permit. The next job in that stream starts only after the
+preceding fence succeeds. All captured images and write leases survive
+until the stream terminates. A later conflicting draw waits for a
+multi-target stream in full. A failing stream cannot publish its
+results or retry previously submitted work. The option does not remove
+intermediate draws or clears.
+
 The independent diagnostic `G31_GL_FPK=1` selects a device view that
 can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
 on a single RGBA target. Eligible opaque replacements can both cover and

@@ -21,9 +21,15 @@ fn reuse_requires_the_complete_view_and_no_cross_plane_hazard() {
     let a = target(13);
     let b = target(15);
     let c = target(17);
-    assert!(matches!(select([a].into_iter(), b), Action::Begin));
-    assert!(matches!(select([a, b].into_iter(), a), Action::Append(0)));
-    assert!(matches!(select([a, b].into_iter(), b), Action::Append(1)));
+    assert!(matches!(select([a].into_iter(), b, false), Action::Begin));
+    assert!(matches!(
+        select([a, b].into_iter(), a, false),
+        Action::Append(0)
+    ));
+    assert!(matches!(
+        select([a, b].into_iter(), b, false),
+        Action::Append(1)
+    ));
     for conflict in [
         c,
         target(14),
@@ -58,7 +64,7 @@ fn reuse_requires_the_complete_view_and_no_cross_plane_hazard() {
         },
     ] {
         assert!(matches!(
-            select([a, b].into_iter(), conflict),
+            select([a, b].into_iter(), conflict, false),
             Action::Drain
         ));
     }
@@ -171,12 +177,16 @@ fn budget_declines_without_consuming_the_current_pass() {
     });
 }
 
-#[test]
-fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_stop() {
+fn texture_program() -> (capture::Session, extern "C" fn() -> u32) {
     let vs = "#version 300 es\nprecision highp float; in vec2 vertexPosition; in vec2 vertexTexCoord; out vec2 uv; void main(){uv=vertexTexCoord;gl_Position=vec4(vertexPosition,0.0,1.0);}";
     let fs="#version 300 es\nprecision highp float; in vec2 uv;uniform sampler2D a;uniform sampler2D b;uniform vec4 s;uniform vec4 t;uniform vec4 f;out vec4 color;
     void main(){vec2 x=uv*s.xy;vec2 y=uv*s.zw;vec4 c=texture(a,x+t.xy)+texture(a,x+t.zw)+texture(b,y+f.xy)+texture(b,y+f.zw);color=vec4(c.rgb*0.25,1.0);}";
-    let (_ctx, error) = capture::open_program(0x30a0, [0, 1, 0], vs, fs, true);
+    capture::open_program(0x30a0, [0, 1, 0], vs, fs, true)
+}
+
+#[test]
+fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_stop() {
+    let (_ctx, error) = texture_program();
     let points = [
         [-1f32, -1.],
         [1., -1.],
@@ -233,4 +243,137 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
             Ok(())
         });
     }
+}
+
+// The CPU schedule keeps independent targets apart. Count every application
+// quad, each in-stream clear and the first load clear of each physical job.
+#[test]
+fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
+    let (_ctx, error) = texture_program();
+    let points = [
+        [-1f32, -1.],
+        [1., -1.],
+        [1., 1.],
+        [-1., -1.],
+        [1., 1.],
+        [-1., 1.],
+    ];
+    let size = [640, 480];
+    configure(size[0], size[1], true);
+    // SAFETY: the array remains live through the last capture.
+    unsafe { attribute(0, 2, 0x1406, 0, 0, points.as_ptr().cast()) };
+    enabled(0);
+    for (targets, pairs) in [(2, 6), (4, 8), (6, 6), (8, 8), (12, 12), (24, 24)] {
+        for retain in [false, true] {
+            let mut pending = Vec::<(Target, Draws, u8)>::new();
+            let mut actual = vec![Vec::new(); targets];
+            let mut jobs = 0;
+            let mut drain = |pending: &mut Vec<(Target, Draws, u8)>| {
+                jobs += pending.len();
+                for (key, draws, red) in pending.drain(..) {
+                    let index = (key.outputs.color as usize - 1) / 2;
+                    let out = &mut actual[index];
+                    assert_eq!(draws.triangles, 2 * draws.packets.len());
+                    assert_eq!(draws.packets.len(), 1 + draws.clears.len());
+                    assert_eq!(draws.images.len(), draws.packets.len());
+                    out.push(red);
+                    for (i, (at, r)) in draws.clears.iter().enumerate() {
+                        assert_eq!(*at, (i + 1) * 2);
+                        assert_eq!(r.stencil, clear(r.color[0]).stencil);
+                        out.push(r.color[0]);
+                    }
+                }
+            };
+            for frame in 0..24u8 {
+                let mut next = target(1 + 2 * (frame as usize % targets) as u64);
+                next.size = size;
+                begin(u32::from(frame));
+                // SAFETY: the recorded array spans all six vertices.
+                unsafe { arrays(TRIANGLES, 0, 6) };
+                assert_eq!(error(), 0);
+                current(|c| {
+                    let i = &mut c.inputs;
+                    let (action, _) =
+                        choose(pending.iter().map(|(t, d, _)| (*t, d)), i, next, retain)?;
+                    let index = if let Action::Append(index) = action {
+                        index
+                    } else {
+                        if matches!(action, Action::Drain) {
+                            drain(&mut pending);
+                        }
+                        let fresh = Draws {
+                            clear_work: true,
+                            ..Draws::default()
+                        };
+                        assert!(fresh.accepts(size, i));
+                        pending.push((next, fresh, frame));
+                        pending.len() - 1
+                    };
+                    let draws = &mut pending[index].1;
+                    draws.reserve(1)?;
+                    draws.append(i, vec![None], clear(frame));
+                    Ok(())
+                });
+            }
+            drain(&mut pending);
+            assert_eq!(jobs, if retain || targets == 2 { pairs } else { 24 });
+            for (index, stream) in actual.into_iter().enumerate() {
+                let expected: Vec<_> = (index as u8..24).step_by(targets).collect();
+                assert_eq!(stream, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn additional_targets_cannot_alias_a_tail_or_exceed_the_original_total_budgets() {
+    let active: Vec<_> = (0..lane::MAX_TARGETS)
+        .map(|i| target(2 * i as u64 + 1))
+        .collect();
+    let select_next = |next| select(active.iter().copied(), next, true);
+    let tail = *active.last().unwrap();
+    assert!(matches!(select_next(tail), Action::Append(i) if i == active.len() - 1));
+    assert!(matches!(select_next(target(500)), Action::Drain));
+    for alias in [
+        target(tail.outputs.color - 1),
+        target(tail.outputs.color + 1),
+        Target {
+            generation: 0,
+            ..tail
+        },
+        Target {
+            depth_generation: None,
+            ..tail
+        },
+    ] {
+        // At twelve distinct targets, space alone cannot trigger a drain.
+        let current = active.iter().rev().take(12).copied();
+        assert!(matches!(
+            select(current.clone(), target(500), true),
+            Action::Begin
+        ));
+        assert!(matches!(select(current, alias, true), Action::Drain));
+    }
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    begin(1);
+    // SAFETY: constant attributes in a live test context.
+    unsafe { arrays(TRIANGLES, 0, 6) };
+    current(|c| {
+        let i = &c.inputs;
+        let mut full = Draws::default();
+        let next = target(99);
+        let decide =
+            |d: &Draws| choose([(target(1), d), (target(5), d)].into_iter(), i, next, true);
+        assert!(matches!(decide(&full)?, (Action::Begin, _)));
+        full.bytes = MAX_BYTES - i.packet_bytes();
+        assert!(matches!(decide(&full)?, (Action::Drain, _)));
+        full.bytes = 0;
+        full.triangles = MAX_TRIANGLES - 1;
+        full.clears.push((1, clear(3)));
+        assert!(matches!(decide(&full)?, (Action::Drain, _)));
+        assert_eq!(i.pending.len(), 1);
+        assert_eq!(i.operation_count(), 2);
+        Ok(())
+    });
+    assert_eq!(error(), 0);
 }
