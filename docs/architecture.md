@@ -915,10 +915,13 @@ The [sampler application](../crates/egl/tests/sampler.c) compares
 desktop GL 3.3 Core and GLES 3.2 behavior on llvmpipe. It checks guarded
 framebuffer reads, mapped and undersized buffers, mip selection, sampler
 replacement, border channel defaults, forced filter selection on a
-one-level black and white image, sRGB decoding and alpha. Core tests use the application's
-shader sources to check linking and recording without a render file.
+one-level black and white image, sRGB decoding and alpha. A 96×80
+two-triangle draw selects mip 1 by implicit derivatives. The test
+checks every pixel, including the 48 quads that cross the diagonal,
+and reports errors on and off that edge separately. Core tests use the
+application's shader sources to check linking and recording without a render file.
 Hardware filtering and render-to-texture results still need a board.
-Current limits include one sampled 2D input per shader and 8-bit
+The GL fragment path supports up to two sampled 2D inputs and 8-bit
 framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.

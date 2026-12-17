@@ -172,6 +172,8 @@ static struct rgba texel(int x, int y)
     return (struct rgba){16 + 64 * x, 32 + 64 * y, 48, 255};
 }
 
+static bool diagonal_mip(const struct scene *s);
+
 static bool upload(struct scene *s)
 {
     struct rgba base[4][4], half[4] = {mip1, mip1, mip1, mip1};
@@ -197,6 +199,7 @@ static bool upload(struct scene *s)
     TEST(configure(a, GL_NEAREST, GL_NEAREST, GL_REPEAT));
     TEST(configure(b, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE));
     TEST(configure(c, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE));
+    TEST(diagonal_mip(s));
     TEST(integer(GL_SAMPLER_BINDING, 0));
     glBindSampler(UNIT, a);
     TEST(integer(GL_SAMPLER_BINDING, (GLint)a));
@@ -258,6 +261,47 @@ static bool draw(GLfloat u, GLfloat v, GLfloat span)
     glClearColor(1, 0, 1, 0);
     glClear(GL_COLOR_BUFFER_BIT);
     glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_GL();
+    return true;
+}
+
+/* The 4x4 base and UV span 40 give max(160/96, 160/80) = 2 texels
+ * per pixel, hence implicit LOD 1. Both triangles need helper lanes
+ * along their shared diagonal. Leave sampler LOD limits untouched. */
+static bool diagonal_mip(const struct scene *s)
+{
+    enum { W = 96, H = 80 };
+    struct rgba pixels[H][W] = {0};
+    glBindRenderbuffer(GL_RENDERBUFFER, s->color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H);
+    TEST(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, W, H);
+    glBindSampler(UNIT, s->samplers[MIP]);
+    TEST(draw(0, 0, 40));
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK_GL();
+    int quads = 0, bad = 0, edge = 0;
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            /* Signed diagonal distances at the two extreme pixel centers. */
+            int d = (2 * (x & ~1) + 1) * H + (2 * (y & ~1) + 1) * W - 2 * W * H;
+            bool split = d < 0 && d + 2 * (W + H) > 0;
+            quads += split && !(x & 1) && !(y & 1);
+            struct rgba p = pixels[y][x];
+            if (memcmp(&p, &mip1, sizeof(p)) == 0)
+                continue;
+            if (!bad++)
+                fprintf(stderr, "implicit mip 1 at (%d,%d) expected %u,%u,%u,%u got %u,%u,%u,%u\n",
+                        x, y, mip1.r, mip1.g, mip1.b, mip1.a, p.r, p.g, p.b, p.a);
+            edge += split;
+        }
+    }
+    if (bad)
+        fprintf(stderr, "shared diagonal mismatches %d/%d, elsewhere %d\n", edge, 4 * quads, bad - edge);
+    TEST(quads == 48 && !bad);
+    glBindSampler(UNIT, 0);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, SIDE, SIDE);
+    glViewport(0, 0, SIDE, SIDE);
     CHECK_GL();
     return true;
 }
