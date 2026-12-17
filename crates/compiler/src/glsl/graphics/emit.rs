@@ -634,6 +634,9 @@ impl Emitter<'_> {
             n
         } else {
             if self.slots.len() >= 64 {
+                if self.shader.fast_opt && self.shader.stage == Stage::Fragment {
+                    return Ok(Op::Literal { dst, bits });
+                }
                 return Err(error(line, "push constant limit"));
             }
             self.slots.push(literal);
@@ -784,6 +787,10 @@ impl Emitter<'_> {
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
                 Expr::Literal(_, bits) => self.literal(dst, bits, line)?,
+                Expr::FNma(a, b, c) => Op::NegativeProduct {
+                    dst,
+                    inputs: [r(a), r(b), r(c)],
+                },
                 _ => Op::Arithmetic {
                     dst,
                     op: joint::arithmetic(e, r, line)?,
@@ -834,6 +841,31 @@ impl Emitter<'_> {
         }
         let start = self.instructions.len();
         let words = self.slots.len();
+        if self.shader.fast_opt {
+            let joint_ok = self.pack_joint(value).is_ok();
+            let joint_len = self.instructions.len() - start;
+            if !joint_ok {
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                return self.pack_separate(value);
+            }
+            // For small outputs (e.g. passthrough VS), pack_separate avoids
+            // parallel-copy moves by writing directly into r0..3.
+            if joint_len <= 16 {
+                let joint_ops = self.instructions.split_off(start);
+                let joint_slots = self.slots.split_off(words);
+                if self.pack_separate(value).is_ok()
+                    && self.instructions.len() - start < joint_ops.len()
+                {
+                    return Ok(());
+                }
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                self.instructions.extend_from_slice(&joint_ops);
+                self.slots.extend_from_slice(&joint_slots);
+            }
+            return Ok(());
+        }
         match self.pack_separate(value) {
             Err(err) if matches!(err.reason, Self::SCALAR_LIMIT | Self::CLAUSE_LIMIT) => {
                 self.instructions.truncate(start);
@@ -1030,10 +1062,15 @@ impl Emitter<'_> {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
                 return Ok(false);
             };
-            if nodes[left] != Expr::Input(crate::Type::F32, i as u8) {
+            let texel = Expr::Input(crate::Type::F32, i as u8);
+            let uniform = if nodes[left] == texel {
+                nodes[right]
+            } else if self.shader.fast_opt && nodes[right] == texel {
+                nodes[left]
+            } else {
                 return Ok(false);
-            }
-            let Expr::Input(crate::Type::F32, slot @ 4..=59) = nodes[right] else {
+            };
+            let Expr::Input(crate::Type::F32, slot @ 4..=59) = uniform else {
                 return Ok(false);
             };
             *word = self.uniform_map[usize::from(slot - 4)];
@@ -1615,7 +1652,7 @@ fn build(
     if let Some(test) = shader.alpha_test {
         emitter.alpha_test(test, colors)?;
     }
-    if shader.mesh_alu
+    if (shader.mesh_alu || (shader.fast_opt && shader.stage == Stage::Vertex))
         && clip == 0
         && let Some(value) = varying.value
     {
@@ -1768,6 +1805,10 @@ fn link_bound(
     if vertex.main.len != 4 {
         return Err(error(1, "missing raster position"));
     }
+    let opt_vs = super::opt::optimize(vertex);
+    let vertex = opt_vs.as_ref().unwrap_or(vertex);
+    let opt_fs = super::opt::optimize(fragment);
+    let fragment = opt_fs.as_ref().unwrap_or(fragment);
     for input in [fragment.input, fragment.color_varying]
         .into_iter()
         .flatten()

@@ -95,6 +95,8 @@ pub enum Expr {
     FMin(usize, usize),
     FMax(usize, usize),
     Fma(usize, usize, usize),
+    /// Fused multiply-add with negated product: -a * b + c.
+    FNma(usize, usize, usize),
 }
 
 impl Expr {
@@ -107,7 +109,7 @@ impl Expr {
                 Type::U32
             }
             IntegerToFloat { .. } => Type::F32,
-            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | Reciprocal(_) | ReciprocalSqrt(_)
+            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | FNma(..) | Reciprocal(_) | ReciprocalSqrt(_)
             | Floor(_) | RoundEven(_) | SinTable(_) | CosTable(_) | FMin(..) | FMax(..) => {
                 Type::F32
             }
@@ -146,7 +148,7 @@ impl Expr {
                 src[..2].copy_from_slice(&[a, b]);
                 2
             }
-            Fma(a, b, c) => {
+            Fma(a, b, c) | FNma(a, b, c) => {
                 src = [a, b, c];
                 3
             }
@@ -183,6 +185,7 @@ impl Expr {
             FMin(a, b) => FMin(map[a], map[b]),
             FMax(a, b) => FMax(map[a], map[b]),
             Fma(a, b, c) => Fma(map[a], map[b], map[c]),
+            FNma(a, b, c) => FNma(map[a], map[b], map[c]),
         }
     }
 
@@ -535,6 +538,7 @@ fn emit(
             Expr::FMin(a, b) => Alu::FMin(r(a), r(b)),
             Expr::FMax(a, b) => Alu::FMax(r(a), r(b)),
             Expr::Fma(a, b, c) => Alu::Fma(r(a), r(b), r(c)),
+            Expr::FNma(..) => unreachable!("negated fma is graphics-only"),
         };
         code.extend_from_slice(&isa::alu(dst, op, i == output && !indexed)?);
         // Do not overlap a three-read FMA's last read and its write.

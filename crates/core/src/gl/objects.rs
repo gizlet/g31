@@ -187,6 +187,7 @@ struct Executable {
     staged_discard: bool,
     staged_tint: bool,
     mesh_alu: bool,
+    fast_opt: bool,
     fragment_alu: graphics::FragmentAlu,
     sample_alu: graphics::SampleAlu,
     trig: Option<graphics::TrigTable>,
@@ -239,6 +240,9 @@ impl Executable {
         if self.mesh_alu {
             vs.enable_mesh_alu();
         }
+        if self.fast_opt {
+            vs.enable_fast_opt();
+        }
         let mut fs = compile_stage(Stage::Fragment, &self.sources[1], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
         if self.staged_discard {
@@ -246,6 +250,9 @@ impl Executable {
         }
         if self.staged_tint {
             fs.require_staged_tint();
+        }
+        if self.fast_opt {
+            fs.enable_fast_opt();
         }
         fs.set_fragment_alu(self.fragment_alu);
         fs.set_sample_alu(self.sample_alu);
@@ -703,6 +710,9 @@ impl Objects {
                     if options.mesh_alu {
                         s.enable_mesh_alu();
                     }
+                    if options.fast_opt {
+                        s.enable_fast_opt();
+                    }
                     (s, source.clone())
                 })
                 .map_err(|d| d.to_string())
@@ -798,6 +808,7 @@ pub struct Binding {
     pub(super) staged_discard: bool,
     pub(super) staged_tint: bool,
     pub(super) mesh_alu: bool,
+    pub(super) fast_opt: bool,
     pub(super) fragment_alu: graphics::FragmentAlu,
     pub(super) sample_alu: graphics::SampleAlu,
     pub(super) probe_trig: bool,
@@ -851,6 +862,7 @@ impl Binding {
             staged_discard: false,
             staged_tint: false,
             mesh_alu: false,
+            fast_opt: false,
             fragment_alu: graphics::FragmentAlu::default(),
             sample_alu: graphics::SampleAlu::default(),
             probe_trig: false,
@@ -1020,6 +1032,7 @@ impl Binding {
                     staged_discard: self.staged_discard,
                     staged_tint: self.staged_tint,
                     mesh_alu: self.mesh_alu,
+                    fast_opt: self.fast_opt,
                     fragment_alu: self.fragment_alu,
                     sample_alu: self.sample_alu,
                     trig: self.trig.clone(),

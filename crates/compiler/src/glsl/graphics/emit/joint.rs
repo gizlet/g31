@@ -48,7 +48,7 @@ fn allocate(free: &mut u16, line: usize) -> Result<u8> {
 }
 
 fn reload(e: Expr) -> bool {
-    matches!(e, Expr::Literal(..) | Expr::Input(_, 4..))
+    matches!(e, Expr::Literal(..) | Expr::Input(_, 4..=59 | 80..=95))
 }
 
 // Place two fresh literal words together before scalar rematerialization
@@ -213,9 +213,16 @@ impl Emitter<'_> {
         value.idx[4..8].copy_from_slice(&s.main.idx[..4]);
         value.len = 8;
         let map = representatives(&s.nodes);
+        let slots_ok = |len: usize| {
+            if s.fast_opt {
+                len <= 64
+            } else {
+                len == words
+            }
+        };
         if self.schedule(value, map.as_deref(), None, false).is_err()
             || self.instructions.len() >= raw
-            || self.slots.len() != words
+            || !slots_ok(self.slots.len())
         {
             self.instructions = old;
             self.slots.truncate(words);
@@ -226,6 +233,21 @@ impl Emitter<'_> {
     }
 
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
+        let s = self.shader;
+        if s.fast_opt {
+            let start = self.instructions.len();
+            let words = self.slots.len();
+            let map = representatives(&s.nodes);
+            let embedded = s.stage == Stage::Fragment;
+            if self
+                .schedule_with_aliases(value, map.as_deref(), None, embedded, &[])
+                .is_ok()
+            {
+                return Ok(());
+            }
+            self.instructions.truncate(start);
+            self.slots.truncate(words);
+        }
         let start = self.instructions.len();
         self.pack_baseline(value)?;
         let s = self.shader;
@@ -364,7 +386,10 @@ impl Emitter<'_> {
             }
         });
         let vertex = source.stage == Stage::Vertex;
-        let mesh = source.mesh_alu && roots.len() == 8;
+        let mesh = (source.mesh_alu || (source.fast_opt && vertex)) && roots.len() == 8;
+        let fau_pairs = source.fragment_alu.fau_pairs || source.fast_opt;
+        let dual_alu = source.fragment_alu.dual_alu || source.fast_opt;
+        let uniform_alu = source.fragment_alu.uniform_alu || source.fast_opt;
         let mut resident = mesh.then_some(u8::MAX);
         if roots.is_empty() || (roots.len() > 4 && !mesh) {
             return Err(error(1, "expected a pure arithmetic vector"));
@@ -382,19 +407,27 @@ impl Emitter<'_> {
             if uses[i] == 0 || cuts.is_some_and(|cuts| cuts[i].is_some()) {
                 continue;
             }
-            if let Expr::Input(_, slot @ 0..4) = node {
-                let r = 8 + slot;
+            if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = node {
+                let r = if slot < 4 {
+                    8 + slot
+                } else if slot >= POINT_INPUT {
+                    12 + (slot - POINT_INPUT)
+                } else {
+                    12 + (slot - COLOR_INPUT)
+                };
                 if fixed & (1 << r) != 0 {
                     return Err(error(source.lines[i], "duplicate vector input"));
                 }
                 fixed |= 1 << r;
                 free &= !(1 << r);
                 regs[i] = r;
-            } else if source.fragment_alu.fau_pairs
+            } else if !source.fast_opt
+                && fau_pairs
                 && let Expr::Fma(_, y, z) = node
             {
                 reserve_pair(&mut self.slots, source.nodes[y], source.nodes[z]);
-            } else if source.fragment_alu.dual_alu
+            } else if !source.fast_opt
+                && dual_alu
                 && let Some(cuts) = cuts
                 && let Expr::FAdd(a, b) | Expr::FSub(a, b) = node
             {
@@ -413,10 +446,84 @@ impl Emitter<'_> {
                 uses[s] += 1;
             }
         }
+        if source.fast_opt && self.slots.len() < 64 {
+            // Prioritize repeated FMA literal pairs and hot single literals in the
+            // 64-word FAU bank so hot loop constants never spill to embedded quadwords.
+            let mut pair_counts: Vec<((u32, u32), u16)> = Vec::new();
+            let mut single_counts: Vec<(u32, u16)> = Vec::new();
+            for (i, node) in ordered.clone().enumerate() {
+                if uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::Fma(_, y, z) = node
+                    && let (
+                        Expr::Literal(crate::Type::F32, a),
+                        Expr::Literal(crate::Type::F32, b),
+                    ) = (source.nodes[y], source.nodes[z])
+                    && a != b
+                {
+                    if let Some((_, c)) = pair_counts.iter_mut().find(|(p, _)| *p == (a, b)) {
+                        *c = c.saturating_add(1);
+                    } else {
+                        pair_counts.push(((a, b), 1));
+                    }
+                } else if let Expr::Literal(crate::Type::F32, bits) = node {
+                    if let Some((_, c)) = single_counts.iter_mut().find(|(b, _)| *b == bits) {
+                        *c = c.saturating_add(uses[i]);
+                    } else {
+                        single_counts.push((bits, uses[i]));
+                    }
+                }
+            }
+            pair_counts.sort_by(|a, b| b.1.cmp(&a.1));
+            single_counts.sort_by(|a, b| b.1.cmp(&a.1));
+            // Reserve hot pairs (count >= 2) first, aligning an odd FAU count with a hot single literal.
+            for &((a, b), count) in &pair_counts {
+                if count < 2 {
+                    break;
+                }
+                if self.slots.contains(&Push::Literal(a)) || self.slots.contains(&Push::Literal(b))
+                {
+                    continue;
+                }
+                if !self.slots.len().is_multiple_of(2) && self.slots.len() + 3 <= 64 {
+                    if let Some(&(sbits, _)) = single_counts.iter().find(|&&(bits, _)| {
+                        bits != a && bits != b && !self.slots.contains(&Push::Literal(bits))
+                    }) {
+                        self.slots.push(Push::Literal(sbits));
+                    }
+                }
+                reserve_pair(
+                    &mut self.slots,
+                    Expr::Literal(crate::Type::F32, a),
+                    Expr::Literal(crate::Type::F32, b),
+                );
+            }
+            // Reserve remaining hot single literals (uses >= 2) so they don't spill.
+            for &(bits, count) in &single_counts {
+                if count < 2 || self.slots.len() >= 64 {
+                    break;
+                }
+                if !self.slots.contains(&Push::Literal(bits)) {
+                    self.slots.push(Push::Literal(bits));
+                }
+            }
+            // Finally reserve single-use FMA literal pairs while FAU slots remain.
+            for &((a, b), count) in &pair_counts {
+                if count >= 2 || self.slots.len() + 2 > 64 {
+                    continue;
+                }
+                reserve_pair(
+                    &mut self.slots,
+                    Expr::Literal(crate::Type::F32, a),
+                    Expr::Literal(crate::Type::F32, b),
+                );
+            }
+        }
         // EC0 competes with the one FAU pair per tuple. Reuse at most
         // one uniform across the repeated expressions, without moving
         // work to the CPU or extending the uniform bank.
-        let saved = if aliases.is_empty() {
+        let saved = if aliases.is_empty() && !(source.fast_opt && free.count_ones() >= 10) {
             None
         } else {
             source
@@ -446,14 +553,22 @@ impl Emitter<'_> {
                 previous = None;
                 continue;
             }
-            let forward = source.fragment_alu.dual_alu
+            let forward = dual_alu
                 && previous.is_some_and(|id| uses[id] == 1 && node.sources().any(|s| s == id));
             let start = self.instructions.len();
             for s in node.sources() {
                 self.ensure(s, &mut regs, &mut free, &mut resident, constants)?;
             }
             let line = source.lines[i];
-            let op = arithmetic(node, |s| regs[s], line)?;
+            let fnma = match node {
+                Expr::FNma(a, b, c) => Some([regs[a], regs[b], regs[c]]),
+                _ => None,
+            };
+            let op = if fnma.is_some() {
+                None
+            } else {
+                Some(arithmetic(node, |s| regs[s], line)?)
+            };
             // One clause reads every port before writing its result.
             // Rematerialize FAU literals and uniform or attribute inputs.
             for s in node.sources() {
@@ -475,44 +590,49 @@ impl Emitter<'_> {
             let dst = allocate(&mut free, line)?;
             // A rematerialized scalar never survives this node. Read a
             // matching FAU pair or fold just the last push as before.
-            if matches!(aliases.get(i), Some(Some(_))) {
-                let Alu::Fma(a, b, c) = op else {
+            if let Some(inputs) = fnma {
+                self.emit(Op::NegativeProduct { dst, inputs })?;
+            } else if matches!(aliases.get(i), Some(Some(_))) {
+                let Alu::Fma(a, b, c) = op.unwrap() else {
                     return Err(error(line, "unexpected correction"));
                 };
                 self.emit(Op::NegativeProduct {
                     dst,
                     inputs: [a, b, c],
                 })?;
-            } else if embedded
-                && let Some(pair) = literal_pair(dst, op, &self.instructions[start..], &self.slots)
-            {
-                self.instructions.truncate(start);
-                self.emit(pair)?;
-            } else if embedded
-                && matches!(
-                    op,
-                    Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
-                )
-                && let Some(&Op::Literal { dst: src, bits }) = self.instructions[start..].last()
-            {
-                self.instructions.pop();
-                self.emit(Op::ArithmeticLiteral { dst, op, src, bits })?;
-            } else if (source.fragment_alu.fau_pairs || mesh)
-                && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
-            {
-                self.instructions.truncate(start);
-                self.emit(pair)?;
-            } else if (!vertex || mesh)
-                && matches!(
-                    op,
-                    Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
-                )
-                && let Some(&Op::Push { dst: src, word }) = self.instructions[start..].last()
-            {
-                self.instructions.pop();
-                self.emit(Op::ArithmeticPush { dst, op, src, word })?;
             } else {
-                self.emit(Op::Arithmetic { dst, op })?;
+                let op = op.unwrap();
+                if embedded
+                    && let Some(pair) = literal_pair(dst, op, &self.instructions[start..], &self.slots)
+                {
+                    self.instructions.truncate(start);
+                    self.emit(pair)?;
+                } else if embedded
+                    && matches!(
+                        op,
+                        Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+                    )
+                    && let Some(&Op::Literal { dst: src, bits }) = self.instructions[start..].last()
+                {
+                    self.instructions.pop();
+                    self.emit(Op::ArithmeticLiteral { dst, op, src, bits })?;
+                } else if (fau_pairs || mesh)
+                    && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
+                {
+                    self.instructions.truncate(start);
+                    self.emit(pair)?;
+                } else if (!vertex || mesh)
+                    && matches!(
+                        op,
+                        Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+                    )
+                    && let Some(&Op::Push { dst: src, word }) = self.instructions[start..].last()
+                {
+                    self.instructions.pop();
+                    self.emit(Op::ArithmeticPush { dst, op, src, word })?;
+                } else {
+                    self.emit(Op::Arithmetic { dst, op })?;
+                }
             }
             // No intervening push or message is allowed. A single
             // remaining use counts output roots too, so no later lane
@@ -524,7 +644,7 @@ impl Emitter<'_> {
                 && let Some(pair) = self.instructions[start - 1]
                     .forward_to(self.instructions[start])
                     .or_else(|| {
-                        if source.fragment_alu.uniform_alu && embedded {
+                        if uniform_alu && embedded {
                             self.instructions[start - 1]
                                 .forward_literal_to(self.instructions[start])
                         } else {

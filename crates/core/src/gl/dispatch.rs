@@ -200,6 +200,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.band_passes =
         binding.continue_passes && binding.corner_budget && enabled("G31_GL_BAND_PASSES");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
+    binding.fast_opt = enabled("G31_GL_FAST_OPT");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),

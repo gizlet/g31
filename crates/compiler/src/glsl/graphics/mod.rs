@@ -11,6 +11,7 @@ mod keywords;
 mod lookups;
 mod loops;
 mod math;
+mod opt;
 mod size;
 use g31_bifrost::texel::Class;
 mod spirv;
@@ -179,10 +180,12 @@ pub struct Shader<'a> {
     staged_discard: bool,
     staged_tint: bool,
     mesh_alu: bool,
+    fast_opt: bool,
     fragment_alu: FragmentAlu,
     sample_alu: SampleAlu,
     alpha_test: Option<AlphaTest>,
     trig: Option<TrigTable>,
+    trig_ops: Vec<(usize, usize, bool)>,
     point_size: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
@@ -216,6 +219,14 @@ impl Shader<'_> {
     /// Try sharing vertex expressions across both four-attribute exports.
     pub fn enable_mesh_alu(&mut self) {
         self.mesh_alu = self.stage == Stage::Vertex && self.attributes.len() == 4;
+    }
+
+    /// Enable spec-compliant SSA optimization (FMA contraction, constant folding,
+    /// fast shared Bifrost trig, unified joint emission, and general 1..8-tuple scheduling).
+    pub fn enable_fast_opt(&mut self) {
+        if self.language != Language::Spirv {
+            self.fast_opt = true;
+        }
     }
 
     /// Opt in to single-tuple FP32 forwarding for pure GLSL fragments.
@@ -346,6 +357,7 @@ struct Reader<'a> {
     color_varying: Option<Decl<'a>>,
     locations: [Option<u8>; 3],
     attributes: Vec<(Decl<'a>, Option<u8>)>,
+    trig_ops: Vec<(usize, usize, bool)>,
 }
 
 impl<'a> Reader<'a> {
@@ -1404,10 +1416,12 @@ impl<'a> Reader<'a> {
             staged_discard: false,
             staged_tint: false,
             mesh_alu: false,
+            fast_opt: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
             alpha_test: None,
             trig: None,
+            trig_ops: self.trig_ops,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying,
@@ -1598,6 +1612,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         color_varying: None,
         locations: [None; 3],
         attributes: Vec::new(),
+        trig_ops: Vec::new(),
     }
     .parse()
 }
