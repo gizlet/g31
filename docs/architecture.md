@@ -1823,7 +1823,12 @@ dependency lists, requirements, marker allocations and measured IDs
 against the physical trace. In this mode `render_submit_id` is JS0
 and `submit_id` is W2. `gpu_intervals.frames` retains the original
 56-bit ticks, both modular differences, and each interval converted
-to nanoseconds with the device clock frequency. The two windows include
+to nanoseconds with the device clock frequency. The full hardware
+counter samples are retained for completed header validation across a
+wrap. Client timestamps keep their specified width. In marker mode,
+`marker_read_end_ns` follows each guarded read. The wall interval and
+caller CPU accounting both include the final read. `drain_ns` still
+ends at the last observed fence. The two windows include
 queueing, submission gaps and marker overhead. They cannot establish
 exclusive shader time, or overlap between JS0 and JS1.
 

@@ -112,10 +112,26 @@ fn ticks(start: u64, end: u64, gpu: u64, job: &Bytes, bytes: &Bytes) -> io::Resu
     // observation interval. Reject impossible high bits even if the low
     // timestamp bits would alias a valid sample.
     let writeback = op.header.fault_pointer;
-    if writeback != 0 && writeback.wrapping_sub(raw) > elapsed(raw, end) {
+    if writeback != 0
+        && (!bounded_writeback(start, raw, end) || !bounded_writeback(raw, writeback, end))
+    {
         return Err(invalid("unexpected completed timestamp header writeback"));
     }
     Ok(raw & DOMAIN_MASK)
+}
+
+fn bounded_writeback(sample: u64, value: u64, end: u64) -> bool {
+    let remaining = elapsed(sample, end);
+    if sample <= end {
+        return end - sample == remaining && (sample..=end).contains(&value);
+    }
+    // The enclosing window is shorter than half of 2^56. Only one
+    // hardware wrap is possible. Recover its modulus from the two
+    // full readings and the known low-bit distance, including 2^64.
+    let modulus = u128::from(sample - end) + u128::from(remaining);
+    modulus.is_power_of_two()
+        && u128::from(sample.max(value)) < modulus
+        && (value >= sample || value <= end)
 }
 
 /// The client may drop the token and its fence in either order. The submit
@@ -137,6 +153,11 @@ impl Device {
     /// Synchronous server-side observation, independent of pending queue
     /// work. Use a submitted marker for framebuffer-complete semantics.
     pub fn system_timestamp(&self) -> io::Result<u64> {
+        self.system_counter().map(|v| v & DOMAIN_MASK)
+    }
+
+    // Retain the upper bits only for validating a completed JM header.
+    fn system_counter(&self) -> io::Result<u64> {
         self.system_with(|| self.timestamp(), || crate::param(&self.0.fd, 42))
     }
 
@@ -158,7 +179,7 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        Ok(sample & DOMAIN_MASK)
+        Ok(sample)
     }
 
     pub fn write_timestamp(&self, inputs: &[&Fence]) -> io::Result<Timestamp> {
@@ -174,7 +195,7 @@ impl Device {
                 .map_err(io::Error::other)?;
         let (space, chain) = graph(job.mapping(), slot.mapping(), &encoded)?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
-        let start = self.system_timestamp()?;
+        let start = self.system_counter()?;
         slot.write(0, &initial(start))?;
         job.write(0, &encoded)?;
         let fence = self.submit(&checked, &[&job, &slot], inputs, Stage::VertexTiler)?;
@@ -204,7 +225,7 @@ impl Timestamp {
     pub fn read_system(&self) -> io::Result<u64> {
         self.read_with(
             |bo, bytes| bo.read(0, bytes),
-            || self.device.system_timestamp(),
+            || self.device.system_counter(),
         )
     }
 

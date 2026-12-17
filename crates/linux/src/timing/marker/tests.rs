@@ -267,10 +267,9 @@ fn synchronous_server_counter_is_independent_of_gpu_fences_and_checks_the_rate()
     });
     let active = faults::test_fence(&d, Status::Active);
     let raw = (0xab << 56) | (1 << 36) | 123;
-    assert_eq!(
-        d.system_with(|| Ok(raw), || Ok(hz)).unwrap(),
-        (1 << 36) | 123
-    );
+    // Preserve the full observation for header validation. Application
+    // timestamps are narrowed only after the checks have succeeded.
+    assert_eq!(d.system_with(|| Ok(raw), || Ok(hz)).unwrap(), raw);
     assert_eq!(active.status(), Status::Active);
     for rate in [0, hz - 1, hz + 1] {
         assert!(d.system_with(|| Ok(raw), || Ok(rate)).is_err());
@@ -377,4 +376,61 @@ fn completed_write_value_accepts_only_bounded_device_writeback() {
         }
         assert!(ticks(start, observed, gpu, &job, &initial(start)).is_err());
     }
+}
+
+#[test]
+fn completed_marker_accepts_a_short_wrap_at_the_implemented_counter_width() {
+    let gpu = 0x2000018;
+    let mut job = descriptor(gpu, true);
+    for width in SYSTEM_TIMESTAMP_BITS..=64 {
+        let top = u64::MAX >> (64 - width);
+        let start = top - 6;
+        let sample = top - 2;
+        let bytes = stamp(start, sample);
+        for writeback in [sample, top, 1, 4] {
+            job[8..16].copy_from_slice(&writeback.to_le_bytes());
+            assert_eq!(
+                ticks(start, 4, gpu, &job, &bytes).ok(),
+                Some(sample & DOMAIN_MASK),
+                "counter width {width}, writeback {writeback}"
+            );
+        }
+        for bad in [sample - 1, 5, 1 | (1 << 55)] {
+            job[8..16].copy_from_slice(&bad.to_le_bytes());
+            assert!(ticks(start, 4, gpu, &job, &bytes).is_err());
+        }
+    }
+}
+
+#[test]
+fn low_bit_aliases_do_not_establish_a_completed_header_writeback() {
+    let gpu = 0x2000018;
+    let mut job = descriptor(gpu, true);
+    let start = DOMAIN_MASK - 6;
+    let bytes = stamp(start, DOMAIN_MASK - 2);
+    let wide = DOMAIN_MASK + 2;
+    // Only the first counter wrapped. On a wider counter the low 56 bits
+    // of the interval are identical but the device-owned header differs.
+    for (end, good, bad) in [(4, 1, wide), (DOMAIN_MASK + 5, wide, 1)] {
+        job[8..16].copy_from_slice(&bad.to_le_bytes());
+        assert!(ticks(start, end, gpu, &job, &bytes).is_err());
+        job[8..16].copy_from_slice(&good.to_le_bytes());
+        assert_eq!(
+            ticks(start, end, gpu, &job, &bytes).unwrap(),
+            DOMAIN_MASK - 2
+        );
+    }
+    // Corrupt high bits cannot imply a wrap at a non-power-of-two width.
+    let fake = 3u64 << SYSTEM_TIMESTAMP_BITS;
+    job[8..16].copy_from_slice(&1u64.to_le_bytes());
+    assert!(ticks(fake - 6, 4, gpu, &job, &stamp(fake - 6, fake - 2)).is_err());
+    // A counterfeit sample alone must not suggest a wider modulus than
+    // the pair of complete counter observations permits.
+    assert!(ticks(start, 4, gpu, &job, &stamp(start, u64::MAX - 2)).is_err());
+    let high = 1u64 << 56;
+    job[8..16].copy_from_slice(&(high + 12).to_le_bytes());
+    assert_eq!(
+        ticks(high + 7, high + 14, gpu, &job, &stamp(high + 7, high + 11)).unwrap(),
+        11
+    );
 }

@@ -99,6 +99,13 @@ struct Frame {
     returned: u64,
     wait: u64,
     seen: u64,
+    marker_read_end: Option<u64>,
+}
+
+impl Frame {
+    fn end(&self) -> u64 {
+        self.marker_read_end.unwrap_or(self.seen)
+    }
 }
 
 // On an error, also drain any other accepted frame. If observation
@@ -149,6 +156,8 @@ fn play(
                     return Err(io::Error::other("unrelated marker completion"));
                 }
                 samples.push(sample);
+                drop(submitted);
+                row.marker_read_end = Some(now()?);
             }
         }
         if let Some(row) = rows.get_mut(i) {
@@ -201,8 +210,11 @@ fn report(rows: &[Frame], depth: usize, cpu: u64) -> io::Result<Value> {
             || r.enter > r.returned
             || rows[(i + depth - 1).min(rows.len() - 1)].returned > r.wait
             || r.wait > r.seen
-            || (i >= depth && r.record < rows[i - depth].seen)
-            || (i > 0 && r.wait < rows[i - 1].seen)
+            || r.seen > r.end()
+            || r.marker_read_end.is_some() != first.marker_read_end.is_some()
+            || (r.marker_read_end.is_some() && depth != 1)
+            || (i >= depth && r.record < rows[i - depth].end())
+            || (i > 0 && r.wait < rows[i - 1].end())
         {
             return Err(io::Error::other("invalid frame timeline"));
         }
@@ -210,17 +222,18 @@ fn report(rows: &[Frame], depth: usize, cpu: u64) -> io::Result<Value> {
         frames.push(json!({
             "frame_id":r.id, "batch_id":r.id, "image_id":r.image, "submit_id":r.submit,
             "record_start_ns":r.record, "draw_enter_ns":r.enter, "draw_return_ns":r.returned,
-            "wait_enter_ns":r.wait, "fence_seen_ns":r.seen, "wait_ns":r.seen-r.wait
+            "wait_enter_ns":r.wait, "fence_seen_ns":r.seen, "wait_ns":r.seen-r.wait,
+            "marker_read_end_ns":r.marker_read_end
         }));
     }
-    if last.seen <= first.record {
+    if last.end() <= first.record {
         return Err(io::Error::other("nonpositive draw interval"));
     }
     Ok(json!({
         "scene":"native-triangle", "size":[WIDTH,HEIGHT], "format":"RGBA8",
         "depth":depth, "warmup_frames":WARMUP, "frame_count":rows.len(),
         "clock":"CLOCK_MONOTONIC", "caller_thread_cpu_ns":cpu,
-        "start_ns":first.record, "end_ns":last.seen, "elapsed_ns":last.seen-first.record,
+        "start_ns":first.record, "end_ns":last.end(), "elapsed_ns":last.end()-first.record,
         "drain_ns":last.seen-last.returned, "frames":frames
     }))
 }
@@ -366,6 +379,7 @@ mod tests {
                 returned: 20,
                 wait: 31,
                 seen: 50,
+                marker_read_end: None,
             },
             Frame {
                 id: 2,
@@ -376,6 +390,7 @@ mod tests {
                 returned: 30,
                 wait: 51,
                 seen: 60,
+                marker_read_end: None,
             },
             Frame {
                 id: 3,
@@ -386,6 +401,7 @@ mod tests {
                 returned: 51,
                 wait: 61,
                 seen: 75,
+                marker_read_end: None,
             },
         ];
         for (n, expected) in [
@@ -403,6 +419,16 @@ mod tests {
         assert_eq!(value["drain_ns"], 24);
         assert_eq!(value["frames"][1]["wait_ns"], 9);
         assert_eq!(value["frames"][2]["image_id"], 2);
+        rows[0].marker_read_end = Some(54);
+        let tagged = report(&rows[..1], 1, 15).unwrap();
+        assert_eq!(tagged["end_ns"], 54);
+        assert_eq!(tagged["elapsed_ns"], 44);
+        assert_eq!(tagged["drain_ns"], 30);
+        assert_eq!(tagged["frames"][0]["fence_seen_ns"], 50);
+        assert_eq!(tagged["frames"][0]["marker_read_end_ns"], 54);
+        rows[0].marker_read_end = Some(49);
+        assert!(report(&rows[..1], 1, 15).is_err());
+        rows[0].marker_read_end = None;
         assert!(report(&rows, 1, 15).is_err());
         rows[2].record -= 1;
         assert!(report(&rows, 2, 15).is_err());
