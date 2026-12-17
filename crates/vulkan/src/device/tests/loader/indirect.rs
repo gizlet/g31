@@ -291,6 +291,13 @@ pub(super) unsafe extern "C" fn submit<const SLOT: u8>(
     fence
 }
 
+pub(super) fn no_dispatches() {
+    assert!(PENDING.lock().unwrap().is_none());
+    assert!(COMPLETED.lock().unwrap().is_empty());
+    assert_eq!(ADDRESS.load(Ordering::SeqCst), 0);
+    assert_eq!(EARLY.load(Ordering::SeqCst), 0);
+}
+
 pub(super) fn verify(
     physical: vk::PhysicalDevice,
     gpa: vk::PFN_vkGetDeviceProcAddr,

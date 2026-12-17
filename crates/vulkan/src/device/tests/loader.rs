@@ -268,20 +268,43 @@ pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
     }))
 }
 
-#[test]
-#[ignore = "requires a system Vulkan loader with VK_LUNARG_direct_driver_loading"]
-fn loader_vk04_submit() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    All,
+    Compute,
+    Attachments,
+    Draw,
+    Indirect,
+}
+
+macro_rules! loader_test {
+    ($name:ident, $part:ident) => {
+        #[test]
+        #[ignore = "requires a system Vulkan loader with VK_LUNARG_direct_driver_loading"]
+        fn $name() {
+            run_loader(
+                concat!("device::tests::loader::", stringify!($name)),
+                Part::$part,
+            );
+        }
+    };
+}
+
+// Keep the full sequence for manual reproduction, including all shared
+// callback state. CI runs each independently bounded fixture below.
+loader_test!(loader_vk04_submit, All);
+loader_test!(loader_vk04_compute, Compute);
+loader_test!(loader_vk04_attachments, Attachments);
+loader_test!(loader_vk04_draw, Draw);
+loader_test!(loader_vk04_indirect, Indirect);
+
+fn run_loader(test: &str, part: Part) {
     // Prevent probing installed ICDs even when an old loader does not
     // recognize direct loading. Isolate loader configuration from other tests.
-    if std::env::var_os("G31_VK04_TEST_CHILD").is_none() {
+    if std::env::var("G31_VK04_TEST_CHILD").as_deref() != Ok(test) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "device::tests::loader::loader_vk04_submit",
-                "--nocapture",
-            ])
-            .env("G31_VK04_TEST_CHILD", "1")
+            .args(["--ignored", "--exact", test, "--nocapture"])
+            .env("G31_VK04_TEST_CHILD", test)
             .env_remove("G31_DIAGNOSTIC")
             .env_remove("G31_RENDER_NODE")
             .env_remove("VK_INSTANCE_LAYERS")
@@ -291,7 +314,7 @@ fn loader_vk04_submit() {
             .env("VK_ICD_FILENAMES", "/nonexistent-g31-test-manifest.json")
             .status()
             .unwrap();
-        assert!(status.success());
+        assert!(status.success(), "{test} child exited with {status}");
         return;
     }
     unsafe extern "C" {
@@ -752,6 +775,26 @@ fn loader_vk04_submit() {
             .push_next(&mut transitive);
         assert_eq!(open(physical, &request, ptr::null(), &mut bad), UNSUPPORTED);
         assert_eq!(bad, vk::Device::null());
+        let close = || {
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+            destroy(instance, ptr::null());
+            ENABLED.set(false);
+            assert_eq!(dlclose(library), 0);
+            // Only a child that actually ran its selected test can attest completion.
+            eprintln!("G31 loader finished {test}");
+        };
+        // Compute callbacks from the early workloads are checked together
+        // with the final dispatches by indirect::verify. Keep all of them
+        // in one process. Graphics cases must leave those counters alone.
+        if !matches!(part, Part::All | Part::Compute) {
+            draw_workloads(part, physical, gpa, open);
+            assert!(LOG.lock().unwrap().is_empty());
+            assert!(INDEXED.lock().unwrap().is_empty());
+            assert!(COMMANDS.lock().unwrap().is_empty());
+            indirect::no_dispatches();
+            close();
+            return;
+        }
         timestamp::exercise(
             physical,
             gpa,
@@ -932,6 +975,72 @@ fn loader_vk04_submit() {
         );
         transfer::exercise(dev, gpa);
         assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        if part == Part::All {
+            draw_workloads(part, physical, gpa, open);
+        }
+        for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([
+            (false, Mode::Indirect, Some(4)),
+            (true, Mode::Indirect, Some(65536)),
+        ]) {
+            let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                .descriptor_binding_storage_buffer_update_after_bind(true);
+            let info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .push_next(&mut indexing);
+            let mut device = vk::Device::null();
+            assert_eq!(
+                open(physical, &info, ptr::null(), &mut device),
+                vk::Result::SUCCESS
+            );
+            LOADER.set(Some(gpa));
+            compute_case(device, dynamic, false, mode, bad_count);
+            LOADER.set(None);
+            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        }
+        let push = vec![91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0];
+        assert_eq!(*LOG.lock().unwrap(), [(52, push.clone()), (44, push)]);
+        let values = [91, 0, 0, 0, 37, 0, 0, 0];
+        assert_eq!(
+            *INDEXED.lock().unwrap(),
+            [52, 44, 52, 44].map(|offset| (offset, 3, 84, values, 7))
+        );
+        assert_eq!(*COMMANDS.lock().unwrap(), [136, 148, 136, 148, 136, 136]);
+        indirect::verify(physical, gpa, open);
+        close();
+    }
+}
+
+unsafe fn draw_workloads(
+    part: Part,
+    physical: vk::PhysicalDevice,
+    gpa: vk::PFN_vkGetDeviceProcAddr,
+    open: vk::PFN_vkCreateDevice,
+) {
+    // SAFETY: the caller keeps the exclusive loader and instance live.
+    // Each suite destroys all devices before the next suite may start.
+    unsafe {
+        if matches!(part, Part::All | Part::Attachments) {
+            attachments(physical, gpa, open);
+        }
+        if matches!(part, Part::All | Part::Draw) {
+            draws(physical, gpa, open);
+        }
+        if matches!(part, Part::All | Part::Indirect) {
+            graphics::indirect::exercise(physical, gpa, open);
+        }
+    }
+}
+
+unsafe fn attachments(
+    physical: vk::PhysicalDevice,
+    gpa: vk::PFN_vkGetDeviceProcAddr,
+    open: vk::PFN_vkCreateDevice,
+) {
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(0)
+        .queue_priorities(&[1.0])];
+    // SAFETY: each device borrows the same loader and queue family.
+    unsafe {
         for dynamic in [false, true] {
             let mut flags = vk::PhysicalDeviceVulkan13Features::default()
                 .dynamic_rendering(dynamic)
@@ -998,6 +1107,19 @@ fn loader_vk04_submit() {
             api.destroy_device(None);
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
+    }
+}
+
+unsafe fn draws(
+    physical: vk::PhysicalDevice,
+    gpa: vk::PFN_vkGetDeviceProcAddr,
+    open: vk::PFN_vkCreateDevice,
+) {
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(0)
+        .queue_priorities(&[1.0])];
+    // SAFETY: the shared-secondary replay retains its original device.
+    unsafe {
         for enabled in [None, Some(false), Some(true)] {
             let mut single = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
                 .shader_draw_parameters(true);
@@ -1042,37 +1164,5 @@ fn loader_vk04_submit() {
             graphics::direct::released();
             assert_eq!(LIVE.load(Ordering::SeqCst), 0);
         }
-        graphics::indirect::exercise(physical, gpa, open);
-        for (dynamic, mode, bad_count) in CASES.map(|(d, m)| (d, m, None)).into_iter().chain([
-            (false, Mode::Indirect, Some(4)),
-            (true, Mode::Indirect, Some(65536)),
-        ]) {
-            let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
-                .descriptor_binding_storage_buffer_update_after_bind(true);
-            let info = vk::DeviceCreateInfo::default()
-                .queue_create_infos(&queues)
-                .push_next(&mut indexing);
-            let mut device = vk::Device::null();
-            assert_eq!(
-                open(physical, &info, ptr::null(), &mut device),
-                vk::Result::SUCCESS
-            );
-            LOADER.set(Some(gpa));
-            compute_case(device, dynamic, false, mode, bad_count);
-            LOADER.set(None);
-            assert_eq!(LIVE.load(Ordering::SeqCst), 0);
-        }
-        let push = vec![91, 0, 0, 0, 37, 0, 0, 0, 12, 0, 0, 0];
-        assert_eq!(*LOG.lock().unwrap(), [(52, push.clone()), (44, push)]);
-        let values = [91, 0, 0, 0, 37, 0, 0, 0];
-        assert_eq!(
-            *INDEXED.lock().unwrap(),
-            [52, 44, 52, 44].map(|offset| (offset, 3, 84, values, 7))
-        );
-        assert_eq!(*COMMANDS.lock().unwrap(), [136, 148, 136, 148, 136, 136]);
-        indirect::verify(physical, gpa, open);
-        destroy(instance, ptr::null());
-        ENABLED.set(false);
-        assert_eq!(dlclose(library), 0);
     }
 }

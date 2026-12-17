@@ -15,6 +15,23 @@ path. Loading an ICD through a Vulkan 1.3 loader does not qualify a device.
 | `cargo xtask probe-wayland-wire` | Private libwayland sockets exercise v3/v4 dma-buf negotiation, feedback tables, FIFO pacing, mailbox commits and late release | Test compositor and test storage |
 | `cargo xtask probe-vk-reference` | Separate ARM64 Linux processes select Lavapipe and the Khronos validation layer. Both render modes run the [draw workload](../crates/vulkan/src/device/tests/draw.rs). An [XCB workload](../crates/vulkan/src/device/tests/draw/reference/present.rs) presents, resizes, replaces the swapchain and checks the virtual screen. | Validates the workload and software reference pixels only |
 
+The [loader recorder](../crates/vulkan/src/device/tests/loader.rs) uses
+four independent test processes. Each fixture has a 120-second limit
+and must exit successfully after its own child reports completion.
+`cargo xtask probe-vk-commands` checks all four logs and runs the separate
+pipeline cache fixture. Computation, descriptor updates and indirect
+dispatch keep their shared observation history. Attachment draws, direct
+and indexed draws with shared secondaries, and indirect graphics draws
+run separately. These processes have no render node or GPU access.
+
+To reproduce one group on Linux AArch64, run the following command with
+the suffix `compute`, `attachments`, `draw` or `indirect`. The original
+`submit` suffix replays all cases in one process for diagnosis.
+
+```console
+timeout 120 cargo test --offline --locked -p g31-vulkan device::tests::loader::loader_vk04_compute -- --exact --ignored --nocapture --test-threads=1
+```
+
 For the last check, install the distribution's Mesa Vulkan drivers and
 Vulkan validation layers in the test environment. The command looks for
 one `lvp_icd.*json` under `/usr/share/vulkan/icd.d`. Use an absolute

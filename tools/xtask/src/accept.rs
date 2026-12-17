@@ -336,6 +336,7 @@ fn fixture_with_env(
             "--test-threads=1",
         ])
         .env_remove("G31_REFERENCE_CHILD")
+        .env_remove("G31_VK04_TEST_CHILD")
         .env_remove("G31_WSI_TEST_CHILD")
         .env_remove("G31_VK_CACHE_CHECK_CHILD")
         .env_remove("G31_DIAGNOSTIC")
@@ -351,7 +352,8 @@ fn fixture_with_env(
     eprint!("{diagnostics}{text}");
     ensure!(
         result.status.success() && text.contains("test result: ok. 1 passed; 0 failed"),
-        "fixture {test} did not pass"
+        "fixture {test} did not pass ({})",
+        result.status
     );
     Ok(diagnostics.into_owned())
 }
@@ -979,12 +981,35 @@ fn visibility_workload(log: &str, reference: bool) -> Result<()> {
     Ok(())
 }
 
+fn loader_fixtures(mut run: impl FnMut(&str) -> Result<String>) -> Result<String> {
+    const DONE: &str = "G31 loader finished ";
+    let mut proof = String::new();
+    for part in ["compute", "attachments", "draw", "indirect"] {
+        let test = format!("device::tests::loader::loader_vk04_{part}");
+        let log = run(&test)?;
+        let mut done = log.lines().filter_map(|s| s.strip_prefix(DONE));
+        ensure!(
+            done.next() == Some(test.as_str()) && done.next().is_none(),
+            "missing or mismatched loader fixture completion for {test}"
+        );
+        proof.push_str(&log);
+        proof.push('\n');
+    }
+    Ok(proof)
+}
+
 pub fn vk_commands() -> Result<()> {
     ensure!(
         build::native(),
         "Vulkan loader checks require Linux AArch64"
     );
-    let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    let proof = loader_fixtures(|test| {
+        let start = std::time::Instant::now();
+        eprintln!("running {test}");
+        let result = fixture(test, false, None);
+        eprintln!("{test} elapsed {:.2}s", start.elapsed().as_secs_f64());
+        result
+    })?;
     clear_workload(&proof, false)?;
     partial_samples(&proof, false)?;
     timestamps(&proof, None)?;
@@ -1237,6 +1262,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn loader_parts_are_required_once_and_errors_stop_the_run() {
+        let parts = ["compute", "attachments", "draw", "indirect"];
+        let mut asked = Vec::new();
+        let complete = |test: &str| format!("proof {test}\nG31 loader finished {test}\n");
+        let log = loader_fixtures(|test| {
+            asked.push(test.to_owned());
+            Ok(complete(test))
+        })
+        .unwrap();
+        let expected = parts.map(|name| format!("device::tests::loader::loader_vk04_{name}"));
+        assert_eq!(asked, expected);
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.starts_with("proof "))
+                .collect::<Vec<_>>(),
+            expected.each_ref().map(|test| format!("proof {test}"))
+        );
+        for missing in &expected {
+            for bad in [
+                String::new(),
+                complete(missing).repeat(2),
+                complete("device::tests::loader::loader_vk04_submit"),
+            ] {
+                let result = loader_fixtures(|test| {
+                    Ok(if test == missing {
+                        bad.clone()
+                    } else {
+                        complete(test)
+                    })
+                });
+                assert!(result.is_err());
+            }
+            let mut last = String::new();
+            let result = loader_fixtures(|test| {
+                last = test.to_owned();
+                ensure!(test != missing, "timeout exit code 124");
+                Ok(complete(test))
+            });
+            assert!(result.is_err());
+            assert_eq!(&last, missing);
+        }
+    }
     #[test]
     fn clear_evidence_requires_each_pass_format_and_backend_once() {
         for (software, prefix, evidence) in [
