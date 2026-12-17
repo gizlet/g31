@@ -184,6 +184,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.clear_work = binding.forward_pixels
         && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
         && enabled("G31_GL_CLEAR_WORK");
+    binding.clip_budget = binding.clear_work && enabled("G31_GL_CLIP_BUDGET");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
@@ -1171,6 +1172,7 @@ mod tests {
                         && std::env::var_os("G31_GL_FBO_HANDOFF").is_some_and(|s| s == "batch")
                         && enabled("G31_GL_CLEAR_WORK")
                 );
+                assert_eq!(c.clip_budget, c.clear_work && enabled("G31_GL_CLIP_BUDGET"));
                 assert_eq!(
                     c.fragment_alu.dual_alu,
                     diagnostic && enabled("G31_GL_DUAL_ALU")

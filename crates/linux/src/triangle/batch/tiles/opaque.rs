@@ -22,12 +22,47 @@ fn tile_bound(size: [u32; 2]) -> Option<u64> {
     Some(all.min(all.div_ceil(2) + 4 * (w + h) + 16))
 }
 
+// In normalized window coordinates each of the four reflected triangles
+// satisfies u+v <= 1 + max(±x ±y)/2, using the original clip coordinates.
+// The whole twice-expanded triangle is therefore below the same diagonal
+// translated by 2/W+2/H. Its intersection with the framebuffer cannot
+// touch the opposite triangular corner. Only subtract the largest single
+// such corner: the four exclusions are not necessarily disjoint.
+fn clipped_tiles(size: [u32; 2], points: &[[f32; 2]; 3], original: u64) -> u64 {
+    let [w, h] = size.map(|n| u64::from(n / 16));
+    if w == 0 || h == 0 || size.iter().any(|n| !n.is_multiple_of(16)) {
+        return original;
+    }
+    let mut support = [-2f32; 4];
+    for &[x, y] in points {
+        if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+            return original;
+        }
+        for (max, value) in support.iter_mut().zip([x + y, x - y, y - x, -x - y]) {
+            *max = max.max(value);
+        }
+    }
+    let m = support.into_iter().fold(2f32, f32::min);
+    // Work in 1/4096 units. Allow one unit for truncation and a second
+    // for binary32 projection and addition (combined normalized error
+    // below 2^-20 for the exact integer and half-integer viewport).
+    // Round the two-tile margin out and the excluded area down. The
+    // corner's legs cannot exceed one even for a degenerate point.
+    const SCALE: u64 = 4096;
+    let all = w * h;
+    let margin = (2 * SCALE * (w + h)).div_ceil(all);
+    let leg = (SCALE as i64 - 2 - (m * 2048.) as i64 - margin as i64).clamp(0, SCALE as i64) as u64;
+    // W,H <= 1024 and leg <= 4096, so the numerator fits in 45 bits.
+    original.min(all - all * leg * leg / (2 * SCALE * SCALE))
+}
+
 /// The GL recorder uses this only after its unchanged full-target test
 /// declines a further pass. The device recomputes it on the actual jobs.
 pub struct OpaqueBudget {
     size: [u32; 2],
     tiles: u64,
     work: u64,
+    clipped: bool,
 }
 
 fn shader(p: &Program) -> bool {
@@ -58,21 +93,26 @@ impl OpaqueBudget {
             size,
             tiles: tile_bound(size)?,
             work: 0,
+            clipped: false,
         };
         let clear = pass::clear_shader().ok()?;
-        (shader(clear) && budget.charge(clear, clears * 2)).then_some(budget)
+        (shader(clear) && budget.charge(clear, budget.tiles * clears as u64 * 2)).then_some(budget)
     }
 
-    fn charge(&mut self, p: &Program, triangles: usize) -> bool {
+    /// Refine application geometry only. All explicit clears retain the
+    /// original charge and every primitive keeps its two-tile margin.
+    pub fn clip_to_framebuffer(&mut self) {
+        self.clipped = true;
+    }
+
+    fn charge(&mut self, p: &Program, tiles: u64) -> bool {
         let cost = fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16;
-        if triangles == 0 || cost >= 1024 {
+        if tiles == 0 || cost >= 1024 {
             return false;
         }
-        self.work = self.work.saturating_add(
-            (cost as u64)
-                .saturating_mul(self.tiles)
-                .saturating_mul(triangles as u64),
-        );
+        self.work = self
+            .work
+            .saturating_add((cost as u64).saturating_mul(tiles));
         self.work <= ROW_BUDGET
     }
 
@@ -84,7 +124,7 @@ impl OpaqueBudget {
         let [x, y, w, h] = s
             .viewport
             .unwrap_or([0, 0, self.size[0] as i32, self.size[1] as i32]);
-        shader(p)
+        let valid = shader(p)
             && s.position_z.is_none()
             && s.position_w.is_none()
             && ForwardPixels::for_state(s, false) == ForwardPixels::Replace
@@ -98,8 +138,18 @@ impl OpaqueBudget {
                 .iter()
                 .flatten()
                 .flatten()
-                .all(|v| (-1.0..=1.0).contains(v))
-            && self.charge(p, points.len())
+                .all(|v| (-1.0..=1.0).contains(v));
+        if !valid {
+            return false;
+        }
+        let tiles = if self.clipped && x == 0 && y == 0 && [w as u32, h as u32] == self.size {
+            points.iter().fold(0u64, |sum, triangle| {
+                sum.saturating_add(clipped_tiles(self.size, triangle, self.tiles))
+            })
+        } else {
+            self.tiles.saturating_mul(points.len() as u64)
+        };
+        self.charge(p, tiles)
     }
 }
 
@@ -213,6 +263,9 @@ impl Plan<'_> {
             .filter(|&i| self.forward.clear(i))
             .count();
         let mut budget = OpaqueBudget::new(size, clears / 2).ok_or_else(error)?;
+        if self.forward.clip_budget {
+            budget.clip_to_framebuffer();
+        }
         let clear = pass::clear_shader()?;
         let corners = sampled::quad(clear);
         let mut second = false;

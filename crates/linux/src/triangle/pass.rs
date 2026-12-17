@@ -507,6 +507,7 @@ impl Device {
             self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
         );
         forward.bound_work = bound_work;
+        forward.clip_budget = bound_work && self.1.clip_budget;
         for (op, color) in ops.iter().zip(&colors) {
             match op {
                 RenderOp::Draw(d) => {

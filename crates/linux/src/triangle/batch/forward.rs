@@ -4,6 +4,13 @@ use super::*;
 use g31_bifrost::raster::ForwardPixels;
 
 impl Device {
+    /// Permit the additional full-viewport bound during the final
+    /// validation of opaque batches on this device view.
+    pub fn with_clipped_budget(mut self) -> Self {
+        self.1.clip_budget = true;
+        self
+    }
+
     /// Enable forward pixel kill on this device view's eligible GL passes.
     /// No state is changed on the render file or any sibling device view.
     pub fn with_forward_pixel_kill(&self) -> Self {
@@ -19,6 +26,7 @@ impl Device {
 pub(in crate::triangle) struct Policy {
     enabled: bool,
     pub(in crate::triangle) bound_work: bool,
+    pub(in crate::triangle) clip_budget: bool,
     clears: [u64; input::MAX_BATCH_DRAWS.div_ceil(64)],
 }
 impl Policy {

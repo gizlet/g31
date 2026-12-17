@@ -81,6 +81,7 @@ fn select(targets: impl Iterator<Item = Target>, next: Target) -> Action {
 struct Draws {
     clear_pool: bool,
     clear_work: bool,
+    clip_budget: bool,
     packets: Vec<Packet>,
     images: Vec<Option<Prepared>>,
     // Indices count triangles, before inserting the intermediate clears.
@@ -123,6 +124,9 @@ impl Draws {
         let Some(mut budget) = g31_linux::OpaqueBudget::new(size, clears) else {
             return false;
         };
+        if self.clip_budget {
+            budget.clip_to_framebuffer();
+        }
         self.packets.iter().chain(&inputs.pending).all(|p| {
             if p.mesh()
                 || p.generated.is_some()
@@ -358,6 +362,7 @@ pub(super) fn append(
     let mut fresh = Draws {
         clear_pool: c.clear_pool,
         clear_work: c.clear_work,
+        clip_budget: c.clip_budget,
         ..Default::default()
     };
     let n = i.pending.len();
@@ -418,6 +423,11 @@ pub(super) fn append(
             .map_or_else(|| device.clone(), |pool| device.with_batch_pool(pool));
         let device = if c.forward_pixels {
             device.with_forward_pixel_kill()
+        } else {
+            device
+        };
+        let device = if fresh.clip_budget {
+            device.with_clipped_budget()
         } else {
             device
         };

@@ -117,6 +117,7 @@ struct View {
     encoder: Option<BatchEncoder>,
     pool: Option<BatchPool>,
     forward_pixels: bool,
+    clip_budget: bool,
     trace: Option<Arc<trace::Scope>>,
 }
 

@@ -421,6 +421,22 @@ Unsupported inputs keep the ordinary split. A mismatched encoded pass
 cannot be submitted. These units estimate fragment work, and must not be
 reported as measured cycles, physical memory traffic or executed samples.
 
+`G31_GL_CLIP_BUDGET=1` additionally clips the coverage estimate to the
+framebuffer. It requires the ordered work check above. For an exact
+full-size viewport on whole 16 × 16 tiles, the recorder tests all four
+diagonal directions of the actual input triangle. In normalized window
+coordinates, each support line bounds the triangle. Move the line outward
+by `2/W + 2/H` for the existing margin and round the excluded area down.
+Only the largest single excluded corner can be subtracted. The resulting
+bound cannot exceed the earlier one. The backend recomputes it using
+the verified draw records. Partial tiles, non-full viewports and clear
+triangles keep their previous charges.
+
+For example, at 640 × 480 a triangle along the full diagonal is charged
+733 tiles instead of 896. A complete intervening clear still costs two
+896-tile triangles. The [boundary tests](../crates/linux/src/triangle/batch/tiles/opaque/tests.rs)
+exercise a one-ULP change that crosses the original work ceiling.
+
 With indexed lists and the pool enabled, `G31_GL_MESH_POOL=1` allows a
 large indexed pass to retain only the private geometry, fragment and
 executable buffers. A heap of 8 MiB or more is allocated at its full size

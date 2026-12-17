@@ -23,6 +23,48 @@ const TRI: [[[f32; 2]; 3]; 2] = [
 ];
 
 #[test]
+fn clip_proof_uses_one_corner_per_triangle_and_keeps_the_clear_cost() {
+    let p = link_xy(DIRECT);
+    let fallback = tile_bound(SIZE).unwrap();
+    let small = clipped_tiles(SIZE, &TRI[0], fallback);
+    assert_eq!(small, 733);
+    assert_eq!(small, clipped_tiles(SIZE, &TRI[1], fallback));
+    assert_eq!(clipped_tiles(SIZE, &[[0., 0.]; 3], fallback), small);
+    assert_eq!(clipped_tiles(SIZE, &[[1., 1.]; 3], fallback), 600);
+    let side = [[-1., -1.], [-1., 1.], [1., 0.]];
+    assert_eq!(clipped_tiles(SIZE, &side, fallback), fallback);
+    for size in [[641, 480], [640, 479], [1, 1], [0, 0]] {
+        assert_eq!(clipped_tiles(size, &TRI[0], fallback), fallback);
+    }
+    for x in [f32::INFINITY, f32::NAN, -1.001, 1.001] {
+        assert_eq!(clipped_tiles(SIZE, &[[x, 1.]; 3], fallback), fallback);
+    }
+    let fresh = || {
+        let mut b = OpaqueBudget::new(SIZE, 4).unwrap();
+        b.clip_to_framebuffer();
+        b
+    };
+    let mut b = fresh();
+    let clear = pass::clear_shader().unwrap();
+    assert_eq!(
+        b.work,
+        8 * fallback * (fragment_cost(clear) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64
+    );
+    for _ in 0..5 {
+        assert!(b.include(&p, &RasterState::default(), &TRI));
+    }
+    assert!(!b.include(&p, &RasterState::default(), &TRI));
+    for viewport in [[0, 0, 639, 480], [1, 0, 639, 480], [0, 1, 640, 479]] {
+        let state = RasterState {
+            viewport: Some(viewport),
+            ..Default::default()
+        };
+        let mut b = fresh();
+        assert!(!(0..5).all(|_| b.include(&p, &state, &TRI)));
+    }
+}
+
+#[test]
 fn direct_in_clip_only_and_all_actual_clear_words_are_charged() {
     let p = link_xy(DIRECT);
     let mut state = RasterState::default();
@@ -160,7 +202,14 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         heap: buffers[3].gpu_va,
         target: buffers[4].gpu_va,
     };
-    for (n, depth) in [(4, true), (4, false), (5, true)] {
+    for (n, depth, clip) in [
+        (4, true, false),
+        (4, false, false),
+        (5, true, false),
+        (5, true, true),
+        (5, false, true),
+        (6, true, true),
+    ] {
         let mut draws = Vec::new();
         let mut policy = forward::Policy::new(true);
         for i in 0..n {
@@ -216,6 +265,7 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         plan.link_blends().unwrap();
         let before = plan.encode(va, 0x209).unwrap();
         plan.forward.bound_work = true;
+        plan.forward.clip_budget = clip;
         let mut packet = plan.encode(va, 0x209).unwrap();
         assert_eq!(packet.draws.len(), 4 * n - 2);
         assert!(before.draws == packet.draws && before.fragment == packet.fragment);
@@ -230,7 +280,7 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
             assert_eq!(space.check(&b).unwrap().handles(), handles);
             Ok(())
         };
-        if n == 5 {
+        if n > if clip { 5 } else { 4 } {
             assert!(verify(&packet).is_err());
             continue;
         }
@@ -273,3 +323,35 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
 }
 
 mod edges;
+
+// One ULP at a quantized support boundary changes the decision for the
+// final pair. Reflect both triangles so they have equal cost either way.
+#[test]
+fn support_rounding_at_the_last_admissible_pair_survives_y_reflection() {
+    let p = link_xy(DIRECT);
+    let limit = -1582.0f32 / 2048.0;
+    for size in [[640, 480], [480, 640]] {
+        for flip_y in [false, true] {
+            let state = RasterState {
+                flip_y,
+                viewport: Some([0, 0, size[0] as i32, size[1] as i32]),
+                ..Default::default()
+            };
+            for (y, expected) in [
+                (limit.next_down(), true),
+                (limit, false),
+                (limit.next_up(), false),
+            ] {
+                let t = [[-1., y], [1., -1.], [1., 1.]];
+                let pair = [t, t.map(|[x, y]| [-x, -y])];
+                let mut budget = OpaqueBudget::new(size, 4).unwrap();
+                budget.clip_to_framebuffer();
+                for _ in 0..4 {
+                    assert!(budget.include(&p, &state, &pair));
+                }
+                assert_eq!(budget.include(&p, &state, &pair), expected);
+                assert_eq!(budget.work, if expected { 524134 } else { 524644 });
+            }
+        }
+    }
+}

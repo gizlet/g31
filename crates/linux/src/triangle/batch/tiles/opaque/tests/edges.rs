@@ -64,7 +64,22 @@ fn tiling_bound_covers_reversed_odd_degenerate_and_snapped_edges() {
         .into_iter()
         .chain((0..18).map(|_| std::array::from_fn(|_| [sample(w), sample(h)])))
         {
-            assert!(count(tri, size) <= limit, "{size:?} {tri:?}");
+            let touched = count(tri, size);
+            assert!(touched <= limit, "{size:?} {tri:?}");
+            let ndc =
+                tri.map(|[x, y]| [2. * x as f32 / w as f32 - 1., 2. * y as f32 / h as f32 - 1.]);
+            let tighter = clipped_tiles(size, &ndc, limit);
+            assert!(
+                touched <= tighter && tighter <= limit,
+                "{size:?} {tri:?} {touched} {tighter}"
+            );
+            for reflected in [
+                ndc.map(|[x, y]| [-x, y]),
+                ndc.map(|[x, y]| [x, -y]),
+                [ndc[2], ndc[0], ndc[1]],
+            ] {
+                assert_eq!(tighter, clipped_tiles(size, &reflected, limit));
+            }
         }
     }
 }

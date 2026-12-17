@@ -161,23 +161,26 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
     let mut draws = Draws::default();
     let size = [640, 480];
     configure(size[0], size[1], true);
-    // SAFETY: all six XY vertices remain live throughout all five draws.
+    // SAFETY: all six XY vertices remain live throughout all six draws.
     unsafe {
         attribute(0, 2, 0x1406, 0, 0, points.as_ptr().cast());
     }
     enabled(0);
-    for n in 1..=5 {
+    for n in 1..=6 {
         begin(n);
         // SAFETY: use the full client attribute range set above.
         unsafe { arrays(TRIANGLES, 0, 6) };
         assert_eq!(error(), 0);
         current(|c| {
             let i = &mut c.inputs;
+            draws.clip_budget = false;
             draws.clear_work = false;
             assert_eq!(draws.accepts(size, i), n <= 3);
             draws.clear_work = true;
             assert_eq!(draws.accepts(size, i), n <= 4, "pass {n}");
-            if n == 4 {
+            draws.clip_budget = true;
+            assert_eq!(draws.accepts(size, i), n <= 5, "clipped pass {n}");
+            if n == 4 || n == 5 {
                 let save = i.pending[0].vertices[1][2][1];
                 i.pending[0].vertices[1][2][1] = 1.001;
                 assert!(!draws.accepts(size, i));
@@ -187,13 +190,13 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
                 assert!(!draws.accepts(size, i));
                 draws.packets[0].vertices[0][0][0] = prior;
             }
-            if n < 5 {
+            if n < 6 {
                 draws.reserve(1)?;
                 draws.append(i, vec![None], clear(n as u8));
             } else {
                 assert_eq!(i.pending.len(), 1);
-                assert_eq!(draws.triangles, 8);
-                assert_eq!(draws.clears.len(), 3);
+                assert_eq!(draws.triangles, 10);
+                assert_eq!(draws.clears.len(), 4);
             }
             Ok(())
         });
