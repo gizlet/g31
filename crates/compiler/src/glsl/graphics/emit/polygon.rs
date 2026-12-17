@@ -262,6 +262,10 @@ impl Recipe {
         encode_ops(&ops, &mut out.code)?;
         out.vertex_push = push;
         out.fragment_entry = out.code.len();
+        out.fragment_tuples = p
+            .fragment_tuples
+            .checked_sub(self.cuts.fragment_body)
+            .ok_or(error(1, "invalid fragment tuple count"))?;
         // The only discarded fragment prefix comprises the clip-distance
         // loads/tests already handled by the clipping kernel. The rest is
         // position independent except for externally held BLEND return PCs.
@@ -318,6 +322,7 @@ fn metadata(p: &Program) -> Result<Program> {
     Ok(Program {
         code: Vec::new(),
         fragment_entry: 0,
+        fragment_tuples: 0,
         uniforms,
         blocks: p.blocks.clone(),
         words: p.words,

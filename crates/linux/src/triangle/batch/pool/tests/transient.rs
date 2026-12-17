@@ -4,7 +4,7 @@ use super::*;
 const LARGE: Lengths = Lengths {
     geometry: 501_184,
     heap: 48 << 20,
-    transient: true,
+    separate_heap: true,
     ..NORMAL
 };
 
@@ -175,4 +175,102 @@ fn transient_heap_selection_does_not_extend_the_pool_budget_or_change_small_hits
     assert!(pool.take(&d, big, b"one").is_none());
     assert!(pool.take(&d, big, b"two").is_some());
     assert_eq!(bytes(), 0);
+}
+
+#[test]
+fn retained_heap_must_be_unique_successful_and_same_device() {
+    for (v, f) in [
+        (Status::Failed(libc::EINVAL), Status::Success),
+        (Status::Success, Status::Unknown),
+        (Status::Success, Status::Success),
+    ] {
+        let p = BatchPool::with_retained_heaps();
+        let d = fixture().with_batch_pool(&p);
+        let job = reserve(&d, 8, LARGE, PROGRAM);
+        let expected = ids(&job);
+        let (vt, first) = batch_retirement(&d, &[&job.geometry, &job.code, &job.heap], vec![]);
+        let (js0, last) = batch_retirement(&d, &pins(&job), vec![vt]);
+        store(job, &js0);
+        assert!(p.take(&d, LARGE, PROGRAM).is_none());
+        let new = reserve(&d, 16, LARGE, PROGRAM);
+        assert!(!new.cache.hit());
+        assert_ne!(ids(&new)[3], expected[3]);
+        drop(new);
+        first(v);
+        assert!(p.take(&d, LARGE, PROGRAM).is_none());
+        last(f);
+        assert!(p.take(&fixture(), LARGE, PROGRAM).is_none());
+        assert!(
+            p.take(
+                &d,
+                Lengths {
+                    heap: 34 << 20,
+                    ..LARGE
+                },
+                PROGRAM
+            )
+            .is_none()
+        );
+        assert!(p.take(&d, LARGE, b"other").is_none());
+        if v == Status::Success && f == Status::Success {
+            let hot = checkout(&d, LARGE, PROGRAM, true, |_, _| {
+                panic!("should reuse all four")
+            })
+            .unwrap();
+            assert_eq!(ids(&hot), expected);
+            let weak = Arc::downgrade(&hot.heap.0);
+            retired(&d, hot);
+            assert!(p.take(&d, LARGE, PROGRAM).is_none());
+            assert!(weak.upgrade().is_none());
+        } else {
+            assert!(p.take(&d, LARGE, PROGRAM).is_none());
+        }
+        assert!(d.0.buffers.lock().unwrap().is_empty());
+    }
+}
+#[test]
+fn retained_heaps_are_fully_charged_and_pressure_evicts_only_cache_refs() {
+    let p = BatchPool::with_retained_heaps();
+    let d = fixture().with_batch_pool(&p);
+    let a = reserve(&d, 8, LARGE, b"frame-A");
+    let (f, end) = batch_retirement(&d, &pins(&a), vec![]);
+    store(a, &f);
+    retired(&d, reserve(&d, 16, LARGE, b"frame-B"));
+    {
+        let slots = p.0.lock().unwrap();
+        assert_eq!(
+            slots.iter().flatten().map(Entry::heap_charge).sum::<u64>(),
+            96 << 20
+        );
+        assert!(slots.iter().flatten().map(Entry::bytes).sum::<u64>() <= 8 << 20);
+    }
+    let mut calls = 0;
+    let fail = checkout(&d, LARGE, b"frame-C", true, |_, _| {
+        calls += 1;
+        if calls == 2 {
+            assert_eq!(d.0.buffers.lock().unwrap().len(), 4);
+            assert_eq!(f.status(), Status::Active);
+        }
+        Err(io::Error::from_raw_os_error(libc::ENOSPC))
+    });
+    assert!(fail.is_err());
+    assert_eq!(calls, 2);
+    assert!(!p.purge());
+    end(Status::Success);
+    assert!(d.0.buffers.lock().unwrap().is_empty());
+    let over = Lengths {
+        heap: 50 << 20,
+        ..LARGE
+    };
+    retired(&d, reserve(&d, 24, over, PROGRAM));
+    let mut counter = 0;
+    let job = checkout(&d, over, PROGRAM, true, |size, kind| {
+        counter += 1;
+        assert_eq!((size, kind), (over.heap, MemoryKind::TilerHeap));
+        Ok(Buffer::batch_fixture(&d, 32, kind, size))
+    })
+    .unwrap();
+    assert!(job.cache.hit());
+    assert_eq!(counter, 1);
+    assert_eq!(job.heap.size(), 50 << 20);
 }

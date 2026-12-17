@@ -188,6 +188,7 @@ struct Executable {
     staged_tint: bool,
     mesh_alu: bool,
     fragment_alu: graphics::FragmentAlu,
+    trig: Option<graphics::TrigTable>,
     locations: [u8; 4],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
@@ -236,6 +237,7 @@ impl Executable {
             fs.require_staged_tint();
         }
         fs.set_fragment_alu(self.fragment_alu);
+        fs.set_trig_table(self.trig.clone());
         // Freeze the active locations from the installed executable. New
         // bindings, even a failed relink, do not affect these variants.
         let mut slots = [("", 0, 0); 8];
@@ -638,15 +640,8 @@ impl Objects {
             }
         }
     }
-    fn link_stages(
-        &self,
-        p: u32,
-        compatibility: bool,
-        staged_discard: bool,
-        staged_tint: bool,
-        fragment_alu: graphics::FragmentAlu,
-        mesh_alu: bool,
-    ) -> std::result::Result<Stages, String> {
+    fn link_stages(&self, p: u32, options: &Binding) -> std::result::Result<Stages, String> {
+        let compatibility = options.compatibility;
         let ids = &self.programs[&p].attached;
         let feedback = &self.programs[&p].feedback;
         let gs = ids
@@ -682,14 +677,15 @@ impl Objects {
                 .ok_or_else(|| format!("{stage:?} shader is not compiled"))?;
             compile_stage(stage, source, compatibility)
                 .map(|mut s| {
-                    if staged_discard && stage == Stage::Fragment {
+                    if options.staged_discard && stage == Stage::Fragment {
                         s.require_staged_discard();
                     }
-                    if staged_tint && stage == Stage::Fragment {
+                    if options.staged_tint && stage == Stage::Fragment {
                         s.require_staged_tint();
                     }
-                    s.set_fragment_alu(fragment_alu);
-                    if mesh_alu {
+                    s.set_fragment_alu(options.fragment_alu);
+                    s.set_trig_table(options.trig.clone());
+                    if options.mesh_alu {
                         s.enable_mesh_alu();
                     }
                     (s, source.clone())
@@ -783,12 +779,15 @@ pub struct Binding {
     pub(super) staged_tint: bool,
     pub(super) mesh_alu: bool,
     pub(super) fragment_alu: graphics::FragmentAlu,
+    pub(super) probe_trig: bool,
+    pub(super) trig: Option<graphics::TrigTable>,
     pub(super) packed_triangles: bool,
     pub(super) mesh_lists: bool,
     pub(super) indexed_lists: bool,
     pub(super) trace_lists: bool,
     pub(super) forward_pixels: bool,
     pub(super) force_tile_rows: bool,
+    pub(super) tile_row_limit: Option<std::num::NonZeroU32>,
     pub(super) fbo_handoff: super::vertex::handoff::Mode,
     pub(super) prune_atomic_copies: bool,
     pub(super) inputs: super::vertex::Inputs,
@@ -823,12 +822,15 @@ impl Binding {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: graphics::FragmentAlu::default(),
+            probe_trig: false,
+            trig: None,
             packed_triangles: true,
             mesh_lists: false,
             indexed_lists: false,
             trace_lists: false,
             forward_pixels: false,
             force_tile_rows: false,
+            tile_row_limit: None,
             fbo_handoff: super::vertex::handoff::Mode::Off,
             prune_atomic_copies: false,
             inputs: Default::default(),
@@ -918,33 +920,24 @@ impl Binding {
             }
             return Ok(());
         }
-        let result = table
-            .link_stages(
-                name,
-                self.compatibility,
-                self.staged_discard,
-                self.staged_tint,
-                self.fragment_alu,
-                self.mesh_alu,
-            )
-            .and_then(|stages| {
-                let program = &stages.program;
-                // GLES 3.2 §7.3 requires both stages in a non-separable
-                // graphics program even if rasterization will be discarded.
-                if self.client == Client::Es && program.vertex_only() {
-                    return Err("GLES graphics program lacks a fragment shader".into());
-                }
-                let layout = program.blocks();
-                let limit = super::vertex::uniform_binding_limit(self.client);
-                if layout.blocks.len() > blocks::COMBINED
-                    || layout.blocks.iter().any(|b| b.binding >= limit)
-                    || layout.words.len() > program.uniform_words()
-                {
-                    return Err("invalid uniform block interface or binding".into());
-                }
-                let locations = table.programs[&name].bindings.resolve(program)?;
-                Ok((stages, locations))
-            });
+        let result = table.link_stages(name, self).and_then(|stages| {
+            let program = &stages.program;
+            // GLES 3.2 §7.3 requires both stages in a non-separable
+            // graphics program even if rasterization will be discarded.
+            if self.client == Client::Es && program.vertex_only() {
+                return Err("GLES graphics program lacks a fragment shader".into());
+            }
+            let layout = program.blocks();
+            let limit = super::vertex::uniform_binding_limit(self.client);
+            if layout.blocks.len() > blocks::COMBINED
+                || layout.blocks.iter().any(|b| b.binding >= limit)
+                || layout.words.len() > program.uniform_words()
+            {
+                return Err("invalid uniform block interface or binding".into());
+            }
+            let locations = table.programs[&name].bindings.resolve(program)?;
+            Ok((stages, locations))
+        });
         let link = table.programs.get_mut(&name).unwrap();
         link.validated = false;
         match result {
@@ -993,6 +986,7 @@ impl Binding {
                     staged_tint: self.staged_tint,
                     mesh_alu: self.mesh_alu,
                     fragment_alu: self.fragment_alu,
+                    trig: self.trig.clone(),
                     program: Arc::new(program),
                     locations,
                     sources,

@@ -98,6 +98,26 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             variant(false, true, true),
             variant(true, true, true),
         ];
+        // This is the test decoder's lookup model. The hardware path
+        // obtains all 128 bit patterns from the render node itself.
+        let table = std::array::from_fn(|i| {
+            let angle = i as f64 * std::f64::consts::PI / 32.;
+            [angle.sin() as f32, angle.cos() as f32].map(f32::to_bits)
+        });
+        fs.set_trig_table(Some(std::sync::Arc::new(table)));
+        let measured = link(&vs, &fs).unwrap();
+        let baseline = &folded[3];
+        assert!(measured.fragment_tuples() < baseline.fragment_tuples());
+        assert!(measured.code().len() < baseline.code().len());
+        assert_eq!(measured.uniforms(), baseline.uniforms());
+        assert_eq!(measured.fragment_entry(), baseline.fragment_entry());
+        let params = [1.25, 0.875, 12., -0.];
+        assert_eq!(
+            measured.push(Stage::Fragment, [8, 8], &params).unwrap(),
+            baseline.push(Stage::Fragment, [8, 8], &params).unwrap()
+        );
+        fs.set_trig_table(None);
+        assert_eq!(link(&vs, &fs).unwrap().code(), baseline.code());
         assert!(pairs.code().len() < p.code().len());
         assert!(both.code().len() < dual.code().len());
         let code = &pairs.code()[pairs.fragment_entry()..];
@@ -183,7 +203,7 @@ fn bounded_loop_preserves_every_dynamic_accumulator_and_output_alias() {
             }
             let z = 1. / grad[0].hypot(grad[1]).hypot(1.);
             let result = run(&p, xy, params);
-            for variant in [&dual, &pairs, &both].into_iter().chain(&folded) {
+            for variant in [&dual, &pairs, &both, &measured].into_iter().chain(&folded) {
                 assert_eq!(
                     run(variant, xy, params).map(f32::to_bits),
                     result.map(f32::to_bits)

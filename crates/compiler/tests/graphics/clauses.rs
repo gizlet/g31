@@ -54,14 +54,30 @@ pub(super) fn model_samples<const N: usize>(
     let mut output = [None; 8];
     let mut discarded = false;
     let mut next = None;
-    for (i, clause) in code.as_chunks::<16>().0.iter().enumerate() {
+    let mut quads = code.as_chunks::<16>().0.iter().enumerate();
+    while let Some((i, clause)) = quads.next() {
         let [a, b, c, d] = std::array::from_fn(|n| {
             u32::from_le_bytes(clause[n * 4..n * 4 + 4].try_into().unwrap())
         });
-        assert_eq!(a & 0xf8, 0x48);
         let fma = (b >> 11) | ((c & 3) << 21);
         let add = (c >> 2) & 0x1ffff | (a & 7) << 17;
         let msg = (d >> 22) & 31;
+        let ec0 = if a & 0xf8 == 0x08 {
+            // Independently reconstruct both FAU halves from format 12.
+            let (_, q) = quads.next().unwrap();
+            assert_eq!((add, msg, (a >> 12) & 15), (0x3d964, 0, 4));
+            assert_eq!(q[0], 0x70);
+            assert_eq!(q[8] >> 4, 0);
+            assert_eq!(q[9..15], [0; 6]);
+            assert_eq!(q[15], q[8] << 4);
+            let word = |at| u32::from_le_bytes(q[at..at + 4].try_into().unwrap());
+            let lo = (word(1) << 4) | ((a >> 8) & 15);
+            let hi = (word(4) >> 4) | (u32::from(q[8]) << 28);
+            Some([lo, hi])
+        } else {
+            assert_eq!(a & 0xf8, 0x48);
+            None
+        };
         if let Some(expected) = next {
             assert_eq!(msg, expected);
         }
@@ -254,9 +270,10 @@ pub(super) fn model_samples<const N: usize>(
                 let get = |sel: u32| match sel & 7 {
                     n @ 0..=2 => r[ports[n as usize] as usize],
                     3 => 0.0,
-                    n @ (4 | 5) => {
-                        f32::from_bits(push[((a >> 8) & 127) as usize * 2 + (n & 1) as usize])
-                    }
+                    n @ (4 | 5) => f32::from_bits(match ec0 {
+                        Some(pair) => pair[(n & 1) as usize],
+                        None => push[((a >> 8) & 127) as usize * 2 + (n & 1) as usize],
+                    }),
                     _ => panic!("unexpected selector"),
                 };
                 let x = get(fma);

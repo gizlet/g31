@@ -224,6 +224,29 @@ the new schedule only if it emits fewer instructions. Comparing schedules
 costs extra link time. This option is independent of FAU pairing and
 intra-tuple forwarding and is captured by the linked executable.
 
+### Device-measured constant expressions
+
+With diagnostics and constant folding enabled, `G31_GL_TRIG_FOLD=1`
+requests one [periodic table measurement](../crates/linux/src/feedback/trig.rs)
+before the first valid program link on a render file associated with the
+context. The probe submits one vertex-only job with private storage. It
+waits outside context and share-group locks. Two inputs per phase must
+agree bit for bit. The probe checks all 64 pairs for phase order, unit
+length and quadrants, retaining signed zeros. A missing or rejected
+measurement leaves table operations in the shader. Device loss still
+fails the link. The public probe tool can capture the same values
+separately with `--submit --trig`.
+
+The executable and its later variants share the measured words. Only
+literal-dependent expressions may use them. Dynamic arguments retain
+the shader's range reduction and polynomial, with the same FP32 operations
+and rounding. A candidate must preserve the push table and use fewer
+physical instruction words than the existing schedule. Excess constants
+can occupy an [embedded constant](../crates/bifrost/src/isa/literal.rs)
+after an arithmetic tuple. The Linux interface verifier checks both
+quadwords and the successor message. It counts one execution tuple
+while the tile budget charges both quadwords.
+
 For long single-sample fragment programs, the [submission planner](../crates/linux/src/triangle/batch/tiles.rs)
 estimates work from fragment instruction words, primitive count and
 the target's 16 × 16 tiles. A qualifying clear pass shares a single
@@ -239,6 +262,10 @@ Set both `G31_DIAGNOSTIC=1` and `G31_GL_TILE_ROWS=force` before creating
 a test context to require partitioning for a lightweight coverage check.
 Use a compatible, sufficiently large cleared RGBA8 target. This mode
 rejects passes that cannot use multiple tile rows.
+For an already partitioned workload a positive integer such as
+`G31_GL_TILE_ROWS=2` instead caps the height of each fragment job.
+The cap cannot increase the original work limit. If applying it would
+require more than 32 jobs, the original partition is retained.
 
 ## Offscreen framebuffer handoff
 
@@ -338,6 +365,15 @@ executable buffers. A heap of 8 MiB or more is allocated at its full size
 on every use and retired after the fragment fence. The retained resources
 still share the original two slots and 8 MiB budget. A heap allocation
 under memory pressure can evict the idle cache before a single retry.
+
+Adding `G31_GL_MESH_HEAP_REUSE=1` to that configuration permits eligible
+large heaps to stay with their retired slots. Each heap is limited to
+48 MiB. The separate 96 MiB per-context allowance charges the complete
+reservation, regardless of how many backing pages are resident. Both
+job chains continue to reference their own heap. A matching allocation
+must have no external owners or observers and its final fence must have
+succeeded. New work resets the allocation cursors. Heaps above the
+per-slot maximum remain transient.
 
 Reuse requires a successful terminal fence, the original render file,
 an exact size and code match and exclusive ownership of every buffer.

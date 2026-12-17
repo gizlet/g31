@@ -3,6 +3,19 @@
 use super::*;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
+// An embedded constant consumes instruction storage even though it does
+// not count as an ALU tuple. Keep the larger cost for both admission and
+// subdivision so a smaller tuple count cannot disable long-job protection.
+fn fragment_cost(p: &Program) -> usize {
+    let words = p
+        .code()
+        .len()
+        .saturating_sub(p.fragment_entry())
+        .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
+        / 16;
+    words.max(p.fragment_tuples())
+}
+
 impl Device {
     /// A merged pass cannot be split into tile rows. Charge every primitive
     /// for the whole target, including the two triangles per intervening
@@ -12,7 +25,8 @@ impl Device {
         draws: impl Iterator<Item = (&'a Program, usize)>,
         clears: usize,
     ) -> bool {
-        let cost = |p: &Program| p.code().len().saturating_sub(p.fragment_entry()) as u64 / 16;
+        let cost =
+            |p: &Program| (fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64;
         let mut total = 0u64;
         if clears != 0 {
             let Ok(shader) = super::super::pass::clear_shader() else {
@@ -43,12 +57,7 @@ impl Device {
         let mut total = 0u64;
         let mut longest = 0;
         for (p, count) in draws {
-            let n = p
-                .code()
-                .len()
-                .saturating_sub(p.fragment_entry())
-                .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING) as u64
-                / 16;
+            let n = fragment_cost(p) as u64;
             longest = longest.max(n);
             total = total.saturating_add(n.saturating_mul(count as u64));
         }
@@ -75,6 +84,29 @@ impl Device {
         inputs: &[&Fence],
         force: bool,
     ) -> io::Result<Option<Fence>> {
+        self.try_render_tiled_with_limit(
+            dst, offset, load, ops, depth, restore, inputs, force, None,
+        )
+    }
+
+    /// A diagnostic limit may split an already admitted pass more finely.
+    /// It cannot increase per-job work or relax the job count limit.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Existing single-target contract plus an optional row limit"
+    )]
+    pub fn try_render_tiled_with_limit(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+        force: bool,
+        row_limit: Option<std::num::NonZeroU32>,
+    ) -> io::Result<Option<Fence>> {
         let ColorLoad::Clear(clear) = load else {
             return Ok(None);
         };
@@ -84,6 +116,7 @@ impl Device {
         let Some(regions) = schedule(dst.size, ops, force)? else {
             return Ok(None);
         };
+        let regions = limit_rows(regions, row_limit);
         let offset = u32::try_from(offset).map_err(|_| invalid("tiled color offset overflow"))?;
         dst.validate(self, offset)?;
         if let Some(d) = depth
@@ -134,8 +167,17 @@ use g31_execution::CheckedChain;
 use std::sync::Arc;
 
 const MAX_JOBS: u32 = 32;
-// One v7 ALU tuple per 16 bytes. A conservative upper bound on
-// overlapping fragment work, independent of source text and filenames.
+fn limit_rows(original: Rows, limit: Option<std::num::NonZeroU32>) -> Rows {
+    let Some(n) = limit else { return original };
+    let candidate = original.limited(n);
+    if candidate.jobs() <= MAX_JOBS {
+        candidate
+    } else {
+        original
+    }
+}
+// Count executable tuples for overlapping fragment work. An embedded
+// constant occupies one more quadword but executes no additional ALU.
 const ROW_BUDGET: u64 = 1 << 19;
 fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Option<Rows>> {
     if ops.is_empty() || ops.len() > 16 || size.iter().any(|v| !(1..=16384).contains(v)) {
@@ -165,14 +207,10 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
         {
             return Ok(None);
         }
-        let n = p
-            .code()
-            .len()
-            .checked_sub(p.fragment_entry())
-            .and_then(|v| v.checked_sub(g31_bifrost::isa::PREFETCH_PADDING))
-            .filter(|v| *v > 0 && v.is_multiple_of(16))
-            .ok_or(invalid("invalid fragment instruction count"))?
-            / 16;
+        let n = fragment_cost(p);
+        if n == 0 {
+            return Err(invalid("invalid fragment instruction count"));
+        }
         total += n as u64;
         longest = longest.max(n);
     }

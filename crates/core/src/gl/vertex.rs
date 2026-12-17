@@ -2006,7 +2006,7 @@ fn submit_bound(
                 let offset = u64::from(dst.offset);
                 let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
                 let tiled = if needs_bands || c.force_tile_rows {
-                    device.try_render_tiled(
+                    device.try_render_tiled_with_limit(
                         target,
                         offset,
                         load,
@@ -2015,6 +2015,7 @@ fn submit_bound(
                         restore,
                         &[],
                         c.force_tile_rows,
+                        c.tile_row_limit,
                     )
                 } else {
                     Ok(None)

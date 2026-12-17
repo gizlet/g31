@@ -20,6 +20,13 @@ impl Rows {
     pub fn jobs(self) -> u32 {
         self.size[1].div_ceil(16).div_ceil(self.rows)
     }
+    /// Keep the same target and never exceed the admitted row count.
+    pub fn limited(self, maximum: std::num::NonZeroU32) -> Self {
+        Self {
+            rows: self.rows.min(maximum.get()),
+            ..self
+        }
+    }
     fn bounds(self, i: u32) -> Result<[u32; 2], Error> {
         if i >= self.jobs() {
             return Err(Error::InvalidExtent);

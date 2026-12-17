@@ -97,11 +97,10 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
         return false;
     };
     let mut data = lock(&session.state);
-    let slot = &mut data.binding.frames.device;
-    if let Some(previous) = slot {
+    if let Some(previous) = &data.binding.frames.device {
         return previous.id() == device.id();
     }
-    *slot = Some(device.clone());
+    data.binding.frames.device = Some(device.clone());
     true
 }
 
@@ -146,15 +145,21 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         diagnostic,
         std::env::var_os("G31_GL_FBO_HANDOFF").as_deref(),
     );
-    binding.force_tile_rows = diagnostic
-        && std::env::var_os("G31_GL_TILE_ROWS").as_deref() == Some(std::ffi::OsStr::new("force"));
+    if diagnostic && let Ok(rows) = std::env::var("G31_GL_TILE_ROWS") {
+        binding.force_tile_rows = rows == "force";
+        binding.tile_row_limit = rows.parse().ok();
+    }
     let packed = std::env::var_os("G31_GL_PACKED");
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
     binding.indexed_lists =
         diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
     if enabled("G31_GL_BATCH_POOL") {
         binding.batch_pool = Some(if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
-            g31_linux::BatchPool::with_transient_heaps()
+            if enabled("G31_GL_MESH_HEAP_REUSE") {
+                g31_linux::BatchPool::with_retained_heaps()
+            } else {
+                g31_linux::BatchPool::with_transient_heaps()
+            }
         } else {
             g31_linux::BatchPool::new()
         });
@@ -170,6 +175,7 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
         const_fold: enabled("G31_GL_CONST_FOLD"),
     };
+    binding.probe_trig = binding.fragment_alu.const_fold && enabled("G31_GL_TRIG_FOLD");
     binding.staged_tint =
         std::env::var_os("G31_GL_TINT").as_deref() == Some(std::ffi::OsStr::new("staged"));
     if threaded {
@@ -409,7 +415,44 @@ extern "C" fn compile(s: u32) {
     })
 }
 extern "C" fn link(p: u32) {
-    current(|c| c.link(p))
+    // Device association can hold the vendor's display lock. Calibrate
+    // once, on an opt-in program link, outside all context and object
+    // locks. This job only accesses its own private buffers.
+    let Some(device) = current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if super::vertex::lost(c) {
+            return Err(0x507);
+        }
+        if c.probe_trig
+            && let Some(device) = c.frames.device.clone()
+            && lock(&c.objects).program(p).is_ok()
+        {
+            c.probe_trig = false;
+            return Ok(Some(device));
+        }
+        c.link(p)?;
+        Ok(None)
+    }) else {
+        return;
+    };
+    let result = device.probe_trig_table(std::time::Duration::from_secs(5));
+    current(|c| {
+        if device.is_lost() || super::vertex::lost(c) {
+            super::vertex::lose(c);
+            return Err(0x507);
+        }
+        if c.frames
+            .device
+            .as_ref()
+            .is_none_or(|d| d.id() != device.id())
+        {
+            return Err(INVALID_OPERATION);
+        }
+        c.trig = result.ok().map(Arc::new);
+        c.link(p)
+    })
 }
 extern "C" fn validate(p: u32) {
     current(|c| {

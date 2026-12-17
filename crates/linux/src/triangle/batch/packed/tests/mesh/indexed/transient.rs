@@ -1,14 +1,21 @@
 //! Exercise fresh and pooled command construction at the same GPU addresses.
-//! The heap has a new VA on every pass, including on a cache hit.
+//! Check relocation of transient heaps and reuse at a stable address.
 use super::*;
 use crate::triangle::batch::pool::acquire;
 
-fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
-    let pool = if transient {
-        BatchPool::with_transient_heaps()
-    } else {
-        BatchPool::new()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Cold,
+    Transient,
+    Retained,
+}
+fn run(mode: Mode, mixed: bool, fixed: bool) -> Vec<Vec<u8>> {
+    let pool = match mode {
+        Mode::Cold => BatchPool::new(),
+        Mode::Transient => BatchPool::with_transient_heaps(),
+        Mode::Retained => BatchPool::with_retained_heaps(),
     };
+    let reuse = mode == Mode::Retained;
     let d = faults::fixture().with_batch_pool(&pool);
     let p = four();
     let ground = pair(
@@ -21,6 +28,7 @@ fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
         (219, 1056, 68, 24u32)
     };
     let mut calls = 0;
+    let mut prev_heap = None;
     let mut packets = Vec::new();
     let mut previous = None;
     for step in 0..4 {
@@ -74,7 +82,7 @@ fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
         });
         plan.link_blends().unwrap();
         let mut n = 8;
-        let heap_id = 32 + step as u32 * 8;
+        let heap_id = if fixed { 32 } else { 32 + step as u32 * 8 };
         let job = acquire(&d, &plan, size, false, &[], |bytes, kind| {
             calls += 1;
             let id = if kind == MemoryKind::TilerHeap {
@@ -87,10 +95,14 @@ fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
             Ok(Buffer::batch_fixture(&d, id, kind, bytes))
         })
         .unwrap();
-        let hit = step != 0 && transient;
+        let hit = step != 0 && mode != Mode::Cold;
         assert_eq!(job.cache.hit(), hit);
         let shared = [&job.geometry, &job.fragment, &job.code, &job.heap];
         let [g, f, c, h] = shared.map(Buffer::mapping);
+        if let Some(old) = prev_heap {
+            assert_eq!(old == h.generation, reuse);
+        }
+        prev_heap = Some(h.generation);
         if let Some(old) = previous {
             assert_eq!(old == [g, f, c], hit);
         }
@@ -153,9 +165,16 @@ fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
         vt(crate::Status::Success);
         assert!(d.0.buffers.lock().unwrap().contains_key(&heap_id));
         fs(crate::Status::Success);
-        assert!(!d.0.buffers.lock().unwrap().contains_key(&heap_id));
+        assert_eq!(d.0.buffers.lock().unwrap().contains_key(&heap_id), reuse);
     }
-    assert_eq!(calls, if transient { 7 } else { 16 });
+    assert_eq!(
+        calls,
+        match mode {
+            Mode::Cold => 16,
+            Mode::Transient => 7,
+            Mode::Retained => 4,
+        }
+    );
     assert!(packets.windows(2).all(|w| w[0] != w[1]));
     packets
 }
@@ -163,10 +182,19 @@ fn run(transient: bool, mixed: bool) -> Vec<Vec<u8>> {
 #[test]
 fn reuse_changes_only_allocations_for_large_indexed_and_mixed_passes() {
     for mixed in [false, true] {
-        let cold = run(false, mixed);
-        let warm = run(true, mixed);
+        let cold = run(Mode::Cold, mixed, false);
+        let warm = run(Mode::Transient, mixed, false);
         for (a, b) in cold.iter().zip(&warm) {
             assert!(a == b, "submission bytes changed")
         }
+    }
+}
+
+#[test]
+fn exact_retained_heap_rebinds_preserve_both_actual_command_chains() {
+    for mixed in [false, true] {
+        let a = run(Mode::Transient, mixed, true);
+        let b = run(Mode::Retained, mixed, true);
+        assert!(a == b);
     }
 }

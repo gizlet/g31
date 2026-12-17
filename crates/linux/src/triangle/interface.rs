@@ -1,6 +1,6 @@
 //! Cross-check linked v7 attribute/varying instructions against the
-//! descriptors used by both hardware jobs. This backend emits one tuple
-//! per clause and carries each descriptor index in the ADD instruction.
+//! descriptors used by both hardware jobs. Each clause has one tuple,
+//! optionally followed by a validated fragment constant quadword.
 use super::{Program, invalid};
 use g31_bifrost::isa::PREFETCH_PADDING;
 use std::io;
@@ -47,13 +47,18 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
         return Err(invalid("invalid flat interpolation mask"));
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
-    let mask = interpolation(
+    let (mask, tuples) = interpolation(
         fragment,
         streams,
         p.flat_mask(),
         p.reads_point_coord(),
         p.may_discard(),
     )?;
+    if tuples != p.fragment_tuples() {
+        return Err(invalid(
+            "fragment tuple count differs from the linked shader",
+        ));
+    }
     // Only depth restore pairs a second texture with sampler zero.
     let expected = if p.restores_depth() {
         1 | 4
@@ -74,7 +79,10 @@ fn outputs(code: &[u8], inputs: usize, streams: usize, point_size: bool) -> io::
     let count = 1 + streams + usize::from(point_size);
     let mut written = 0u32;
     let mut store = None;
-    for (message, add) in instructions(code)? {
+    for (index, (message, add)) in instructions(code)?.enumerate() {
+        if code[index * 16] & 0xf8 != 0x48 {
+            return Err(invalid("unexpected extended vertex instruction"));
+        }
         if let Some(slot) = store.take() {
             // The final R16F point-size export consumes one raw f32 lane.
             // SNAP4 and smooth/flat/clip streams consume a full vector.
@@ -114,10 +122,30 @@ fn interpolation(
     flat: u8,
     point: bool,
     discard: bool,
-) -> io::Result<u8> {
+) -> io::Result<(u8, usize)> {
     let mut has_discard = false;
     let mut samples = 0u8;
+    let mut constant = false;
+    let mut tuples = 0;
     for (index, (message, add)) in instructions(code)?.enumerate() {
+        if constant {
+            constant = false;
+            continue;
+        }
+        tuples += 1;
+        let at = index * 16;
+        match code[at] & 0xf8 {
+            0x48 if code[at + 1] & 0x40 == 0 => (),
+            0x08 => {
+                g31_bifrost::isa::GraphicsOp::decode_extended(
+                    &code[at..code.len() - PREFETCH_PADDING],
+                )
+                .map_err(|_| invalid("invalid embedded fragment constant"))?;
+                constant = true;
+                continue;
+            }
+            _ => return Err(invalid("unexpected fragment clause format")),
+        }
         if message == 3 || add & 0xfc000 == 0x58000 {
             let at = 16 * index + 12;
             let header = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
@@ -169,7 +197,7 @@ fn interpolation(
     if has_discard != discard {
         return Err(invalid("fragment discard disagrees with linked coverage"));
     }
-    Ok(samples)
+    Ok((samples, tuples))
 }
 
 #[cfg(test)]
@@ -211,7 +239,7 @@ mod tests {
         let mut fs = vec![0; 32 + PREFETCH_PADDING];
         fs[..16].copy_from_slice(&Sample2DAt(0).encode(Some(Sample2DAt(1))).unwrap());
         fs[16..32].copy_from_slice(&Sample2DAt(1).encode(Some(AlphaTest)).unwrap());
-        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), 3);
+        assert_eq!(interpolation(&fs, 0, 0, false, false).unwrap(), (3, 2));
         // Change only the texture or sampler, LOD mode, staging base,
         // dependency mask, scoreboard slot or message type.
         for bit in [66 + 6, 66 + 10, 66 + 13, 101, 107, 115, 118] {
@@ -220,5 +248,55 @@ mod tests {
             assert!(interpolation(&fs, 0, 0, false, false).is_err(), "{bit}");
             fs[at] ^= 1 << (bit % 8);
         }
+    }
+
+    #[test]
+    fn embedded_words_are_never_descriptors_or_work_items() {
+        use g31_bifrost::isa::GraphicsOp::*;
+        let literal = Literal {
+            dst: 4,
+            bits: 0xff80_000f,
+        };
+        let pair = FmaLiterals {
+            dst: 1,
+            src: 2,
+            mul: 0,
+            add: 0xfeca_fe61,
+        };
+        let mut code = Vec::new();
+        code.extend(literal.encode_extended(Some(pair)).unwrap());
+        code.extend(pair.encode_extended(Some(Sample2D)).unwrap());
+        code.extend(Sample2D.encode(Some(AlphaTest)).unwrap());
+        code.extend(AlphaTest.encode(Some(Blend)).unwrap());
+        code.extend(Blend.encode(None).unwrap());
+        code.extend([0; PREFETCH_PADDING]);
+        let check = |code: &[u8]| interpolation(code, 0, 0, false, false);
+        assert_eq!(check(&code).unwrap(), (1, 5));
+        // Reject detached EC0, bad FAU, invalid format 12, nonzero EC1,
+        // a wrong successor type, and a TEX without its slot-zero wait.
+        for (at, mask) in [
+            (0, 64),
+            (1, 16),
+            (16, 1),
+            (30, 128),
+            (48, 16),
+            (63, 16),
+            (47, 8),
+            (77, 8),
+        ] {
+            let mut bad = code.clone();
+            bad[at] ^= mask;
+            assert!(check(&bad).is_err(), "byte {at}");
+        }
+        let mut truncated = code[..64].to_vec();
+        truncated.extend([0; PREFETCH_PADDING]);
+        assert!(check(&truncated).is_err());
+        // The regular VS/feedback stream stays on the single-quadword ISA.
+        let mut vs = Vec::new();
+        vs.extend(literal.encode_extended(Some(VaryingAddress(0))).unwrap());
+        vs.extend(VaryingAddress(0).encode(Some(StoreVarying)).unwrap());
+        vs.extend(StoreVarying.encode(None).unwrap());
+        vs.extend([0; PREFETCH_PADDING]);
+        assert!(outputs(&vs, 1, 0, false).is_err());
     }
 }

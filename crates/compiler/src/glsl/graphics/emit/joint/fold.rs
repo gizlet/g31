@@ -43,6 +43,43 @@ fn account(slots: &mut Vec<Push>, word: u32) -> bool {
     true
 }
 
+// Evaluate in SSA order using the same conversion, rounding, range
+// reduction and polynomial as the emitted shader. Only the actual table
+// lookup is device-specific. No host transcendental is substituted.
+pub(super) fn measured(
+    nodes: &[Expr],
+    map: Option<&[usize]>,
+    table: &[[u32; 2]; 64],
+) -> Option<Vec<Option<u32>>> {
+    if !fp::supported() {
+        return None;
+    }
+    let mut values: Vec<Option<u32>> = reserve(nodes.len()).ok()?;
+    let mut lookup = false;
+    for (i, &node) in nodes.iter().enumerate() {
+        let op = map.map_or(node, |m| node.remap(m));
+        if op.sources().any(|s| s >= i) {
+            return None;
+        }
+        let word = match op {
+            Expr::SinTable(input) | Expr::CosTable(input) => {
+                values[input].and_then(|index| {
+                    // Both halves of the biased phase range were probed.
+                    if !(0x493f_ffc0..=0x4940_003f).contains(&index) {
+                        return None;
+                    }
+                    let cosine = matches!(op, Expr::CosTable(_));
+                    lookup = true;
+                    Some(table[(index & 63) as usize][usize::from(cosine)])
+                })
+            }
+            _ => evaluate(op, nodes, &values),
+        };
+        values.push(word);
+    }
+    lookup.then_some(values)
+}
+
 pub(super) fn plan(
     source: &[Expr],
     map: Option<&[usize]>,

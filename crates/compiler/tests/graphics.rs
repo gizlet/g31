@@ -50,6 +50,62 @@ mod clauses;
 use clauses::{model, model_all, model_exports, model_outputs};
 
 #[test]
+fn literal_operands_execute_with_every_push_word_occupied() {
+    use g31_bifrost::isa::{Alu::*, GraphicsOp::*};
+    let mut seed = 1u32;
+    let mut value = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f32::from_bits((seed & 0x807f_ffff) | 0x3f00_0000)
+    };
+    let mut push = [0xdeaf_beef; 64];
+    for _ in 0..2048 {
+        let [x, a, b, c, d] = std::array::from_fn(|_| value());
+        push[63] = x.to_bits();
+        let ops = [
+            Push { dst: 0, word: 63 },
+            Literal {
+                dst: 1,
+                bits: a.to_bits(),
+            },
+            ArithmeticLiteral {
+                dst: 2,
+                op: FSub(8, 1),
+                src: 8,
+                bits: b.to_bits(),
+            },
+            ArithmeticLiteral {
+                dst: 3,
+                op: Fma(0, 7, 2),
+                src: 7,
+                bits: c.to_bits(),
+            },
+            FmaLiterals {
+                dst: 0,
+                src: 3,
+                mul: d.to_bits(),
+                add: a.to_bits(),
+            },
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        for (i, &op) in ops.iter().enumerate() {
+            let next = ops.get(i + 1).copied();
+            if op.is_extended() {
+                code.extend(op.encode_extended(next).unwrap());
+            } else {
+                code.extend(op.encode(next).unwrap());
+            }
+        }
+        code.extend([0; 112]);
+        let z = x.mul_add(c, b - a);
+        let expected = [z.mul_add(d, a), a, b - a, z];
+        let actual = model(&code, &push, [f32::NAN; 4])[0].unwrap();
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+}
+
+#[test]
 fn es_link_executes_stage_expressions() {
     let p = pair(VS, FS);
     assert_eq!(

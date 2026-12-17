@@ -8,7 +8,7 @@ const NORMAL: Lengths = Lengths {
     geometry: 2 * GEOMETRY_BYTES as u32,
     fragment: CLEAR_BYTES as u32,
     heap: HEAP_BYTES,
-    transient: false,
+    separate_heap: false,
 };
 const PROGRAM: &[u8] = b"shader with embedded\0bytes";
 fn reserve<'a>(d: &'a Device, base: u32, sizes: Lengths, code: &[u8]) -> Scratch<'a> {

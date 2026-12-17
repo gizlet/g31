@@ -106,6 +106,28 @@ fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
 }
 
 #[test]
+fn diagnostic_limit_never_admits_a_larger_region_or_an_unbounded_chain() {
+    use std::num::NonZeroU32;
+    let standard = divide([640, 480], 2 * 1215).unwrap().unwrap();
+    assert_eq!(standard.jobs(), 6);
+    for (rows, expected) in [
+        (0, 6),
+        (1, 30),
+        (2, 15),
+        (3, 10),
+        (4, 8),
+        (5, 6),
+        (6, 6),
+        (u32::MAX, 6),
+    ] {
+        assert_eq!(limit_rows(standard, NonZeroU32::new(rows)).jobs(), expected);
+    }
+    let tall = divide([640, 1024], 2 * 1215).unwrap().unwrap();
+    assert_eq!(limit_rows(tall, NonZeroU32::new(1)).jobs(), tall.jobs());
+    assert_eq!(limit_rows(tall, NonZeroU32::new(2)).jobs(), 32);
+}
+
+#[test]
 fn cost_and_admission_are_bounded_before_a_submit() {
     assert!(divide([128, 128], 8014).unwrap().is_none());
     assert_eq!(divide([640, 480], 8014).unwrap().unwrap().jobs(), 30);

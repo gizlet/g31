@@ -142,6 +142,10 @@ pub struct FragmentAlu {
     pub const_fold: bool,
 }
 
+/// Raw [sin, cos] FP32 bits, in low-six-bit phase order, measured on
+/// the render device. An absent table keeps all lookups on the GPU.
+pub type TrigTable = std::sync::Arc<[[u32; 2]; 64]>;
+
 #[derive(Debug)]
 pub struct Shader<'a> {
     stage: Stage,
@@ -164,6 +168,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fragment_alu: FragmentAlu,
+    trig: Option<TrigTable>,
     point_size: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
@@ -183,6 +188,11 @@ pub struct Shader<'a> {
 }
 
 impl Shader<'_> {
+    pub fn set_trig_table(&mut self, table: Option<TrigTable>) {
+        if self.stage == Stage::Fragment && self.language != Language::Spirv {
+            self.trig = table;
+        }
+    }
     /// Try sharing vertex expressions across both four-attribute exports.
     pub fn enable_mesh_alu(&mut self) {
         self.mesh_alu = self.stage == Stage::Vertex && self.attributes.len() == 4;
@@ -1369,6 +1379,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fragment_alu: FragmentAlu::default(),
+            trig: None,
             point_size: point_size.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying,

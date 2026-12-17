@@ -78,6 +78,18 @@ fn decode(bytes: &[u8; LEN]) -> io::Result<[[u32; 2]; COUNT]> {
     {
         return Err(invalid("unexpected periodic table quadrants"));
     }
+    // A repeated or misplaced row can pass the norm and duplicate-input
+    // tests. Check the signed one-step rotation, including the wraparound,
+    // without changing a single bit of the measured values.
+    for i in 0..COUNT {
+        let [s, c] = table[i].map(f32::from_bits);
+        let [next_s, next_c] = table[(i + 1) % COUNT].map(f32::from_bits);
+        let cross = c * next_s - s * next_c;
+        let dot = s * next_s + c * next_c;
+        if !(0.09800..=0.09804).contains(&cross) || !(0.99516..=0.99521).contains(&dot) {
+            return Err(invalid("unexpected periodic table step"));
+        }
+    }
     Ok(table)
 }
 
@@ -106,6 +118,27 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase_order_and_raw_signs_survive_readback() {
+        let mut bytes = [0; LEN];
+        for (i, row) in bytes.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+            let angle = i as f64 * std::f64::consts::TAU / 64.;
+            let s = if i == 0 { -0.0 } else { angle.sin() as f32 };
+            let c = angle.cos() as f32;
+            for (slot, value) in row.as_chunks_mut::<4>().0.iter_mut().zip([s, c, s, c]) {
+                *slot = value.to_le_bytes();
+            }
+        }
+        assert_eq!(decode(&bytes).unwrap()[0][0], (-0.0f32).to_bits());
+        let mut bad = bytes;
+        bad[8] ^= 1;
+        assert!(decode(&bad).is_err());
+        for i in [1, 63] {
+            let mut bad = bytes;
+            bad.copy_within((i - 1) * STRIDE..i * STRIDE, i * STRIDE);
+            assert!(decode(&bad).is_err());
+        }
+    }
     #[test]
     fn probe_code_passes_normal_shader_checks_and_rejects_a_short_result() {
         let code = program().unwrap();

@@ -3,8 +3,15 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum MeshMode {
+    #[default]
+    Off,
+    Transient,
+    Retain,
+}
 #[derive(Clone, Default)]
-pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, bool);
+pub struct BatchPool(Arc<Mutex<[Option<Entry>; 2]>>, MeshMode);
 
 impl BatchPool {
     pub fn new() -> Self {
@@ -14,7 +21,12 @@ impl BatchPool {
     /// Keep the same two-slot limit and byte budget. Indexed passes with
     /// a heap too large to fit reserve a new full heap on every submission.
     pub fn with_transient_heaps() -> Self {
-        Self(Arc::default(), true)
+        Self(Arc::default(), MeshMode::Transient)
+    }
+    /// Opt in to two complete reservations of up to 48 MiB each,
+    /// charged separately even when the kernel has not faulted all pages.
+    pub fn with_retained_heaps() -> Self {
+        Self(Arc::default(), MeshMode::Retain)
     }
 }
 
@@ -29,9 +41,11 @@ impl Device {
 use crate::Status;
 use std::fmt;
 
-// The pool owns at most two recently submitted sets. Charge page-rounded
-// BOs (including every retained heap) and the CPU executable copies.
+// Ordinary sets (including small heaps) keep the original budget. The
+// optional separate heap allowance charges full VA and worst-case RSS.
 const LIMIT: u64 = 8 << 20;
+const LARGE_LIMIT: u64 = 96 << 20;
+const PER_HEAP: u64 = LARGE_LIMIT / 2;
 
 impl fmt::Debug for BatchPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,7 +58,8 @@ struct Lengths {
     geometry: u32,
     fragment: u32,
     heap: u32,
-    transient: bool,
+    // The heap does not share the ordinary command storage budget.
+    separate_heap: bool,
 }
 
 struct Entry {
@@ -58,12 +73,23 @@ struct Entry {
 }
 
 impl Entry {
+    fn heap_charge(&self) -> u64 {
+        if self.sizes.separate_heap {
+            self.heap.as_ref().map_or(0, Buffer::size)
+        } else {
+            0
+        }
+    }
     fn bytes(&self) -> u64 {
         self.geometry.size()
             + self.fragment.size()
             + self.code.size()
-            + self.heap.as_ref().map_or(0, Buffer::size)
             + self.source.capacity() as u64
+            + if self.sizes.separate_heap {
+                0
+            } else {
+                self.heap.as_ref().map_or(0, Buffer::size)
+            }
     }
 
     fn available(&mut self, d: &Device) -> bool {
@@ -82,10 +108,10 @@ impl Entry {
                 .private_batch_storage(d, self.source.len() as u32, MemoryKind::Code)
             && match &mut self.heap {
                 Some(heap) => {
-                    !self.sizes.transient
+                    (!self.sizes.separate_heap || (LIMIT..=PER_HEAP).contains(&heap.size()))
                         && heap.private_batch_storage(d, self.sizes.heap, MemoryKind::TilerHeap)
                 }
-                None => self.sizes.transient && u64::from(self.sizes.heap) >= LIMIT,
+                None => self.sizes.separate_heap && u64::from(self.sizes.heap) >= LIMIT,
             }
             && !d.is_lost()
     }
@@ -129,7 +155,8 @@ impl BatchPool {
 
     fn insert(&self, entry: Entry) {
         let bytes = entry.bytes();
-        if bytes > LIMIT {
+        let extra = entry.heap_charge();
+        if bytes > LIMIT || extra > PER_HEAP || (extra != 0 && self.1 != MeshMode::Retain) {
             return;
         }
         let displaced = {
@@ -138,10 +165,11 @@ impl BatchPool {
             };
             let mut retired = std::mem::take(&mut *slots);
             slots[0] = Some(entry);
-            if let Some(other) = retired
-                .iter_mut()
-                .find(|e| e.as_ref().is_some_and(|e| e.bytes() <= LIMIT - bytes))
-            {
+            if let Some(other) = retired.iter_mut().find(|e| {
+                e.as_ref().is_some_and(|e| {
+                    e.bytes() <= LIMIT - bytes && e.heap_charge() <= LARGE_LIMIT - extra
+                })
+            }) {
                 slots[1] = other.take();
             }
             retired
@@ -211,9 +239,11 @@ impl Cache<'_> {
                 geometry: geometry.clone(),
                 fragment: fragment.clone(),
                 code,
-                // JS1 and JS0 each hold their own pin. The pool must not
-                // prolong a transient allocation beyond actual retirement.
-                heap: (!self.sizes.transient).then_some(heap),
+                // Never shorten or replace either physical job's pin.
+                // Over-limit heaps follow the original transient path.
+                heap: (!self.sizes.separate_heap
+                    || pool.1 == MeshMode::Retain && (LIMIT..=PER_HEAP).contains(&heap.size()))
+                .then_some(heap),
                 finish: finish.clone(),
                 sizes: self.sizes,
                 source: self.source,
@@ -249,9 +279,12 @@ pub(super) fn acquire<'a>(
         geometry,
         fragment: plan.fragment_bytes() as u32,
         heap,
-        transient: eligible
+        separate_heap: eligible
             && u64::from(heap) >= LIMIT
-            && device.2.as_ref().is_some_and(|pool| pool.1)
+            && device
+                .2
+                .as_ref()
+                .is_some_and(|pool| pool.1 != MeshMode::Off)
             && plan.packed.is_some_and(packed::Lists::has_indexed),
     };
     checkout(device, sizes, &plan.code, eligible, allocate)
@@ -331,7 +364,7 @@ fn checkout<'a>(
     let retained = geometry.size()
         + fragment.size()
         + code.size()
-        + if sizes.transient { 0 } else { heap.size() };
+        + if sizes.separate_heap { 0 } else { heap.size() };
     if pool.is_some()
         && retained + source.len() as u64 <= LIMIT
         && cache.source.try_reserve_exact(source.len()).is_ok()

@@ -65,6 +65,7 @@ struct BufferPush {
 pub struct Program {
     code: Vec<u8>,
     fragment_entry: usize,
+    fragment_tuples: usize,
     uniforms: Vec<Uniform>,
     blocks: Arc<blocks::Interface>,
     words: usize,
@@ -121,6 +122,11 @@ impl Program {
             return self.code().len();
         }
         self.fragment_entry
+    }
+    /// Executable tuples in this fragment stage. Format 12 constant
+    /// quadwords and the trailing prefetch window are not instructions.
+    pub fn fragment_tuples(&self) -> usize {
+        self.fragment_tuples
     }
     pub fn uniforms(&self) -> &[Uniform] {
         &self.uniforms
@@ -1503,19 +1509,31 @@ fn encode(emitter: Emitter<'_>, code: &mut Vec<u8>) -> Result<(Vec<Push>, [usize
     Ok((emitter.slots, encode_ops(&emitter.instructions, code)?))
 }
 fn encode_ops(ops: &[Op], code: &mut Vec<u8>) -> Result<[usize; 8]> {
-    code.try_reserve_exact(16 * ops.len() + PREFETCH_PADDING)
+    let constants = ops.iter().filter(|op| op.is_extended()).count();
+    let quads = ops.len() + constants;
+    if constants != 0 && quads > 4096 {
+        return Err(error(1, "shader clause limit"));
+    }
+    code.try_reserve_exact(16 * quads + PREFETCH_PADDING)
         .map_err(|_| error(1, "code allocation failed"))?;
     let mut returns = [0; 8];
     for (i, op) in ops.iter().enumerate() {
-        let bytes = op
-            .encode(ops.get(i + 1).copied())
-            .map_err(|_| error(1, "graphics encoding failed"))?;
-        code.extend_from_slice(&bytes);
+        let next = ops.get(i + 1).copied();
+        if op.is_extended() {
+            let bytes = op
+                .encode_extended(next)
+                .map_err(|_| error(1, "literal encoding failed"))?;
+            code.extend_from_slice(&bytes);
+        } else {
+            let bytes = op
+                .encode(next)
+                .map_err(|_| error(1, "graphics encoding failed"))?;
+            code.extend_from_slice(&bytes);
+        }
         if let Op::BlendTarget(slot) = *op
             && i + 1 < ops.len()
         {
-            // Every encoded clause is one quadword. Only point to live
-            // clauses, never to the trailing instruction prefetch padding.
+            // Return PCs count physical bytes, including constant data.
             returns[usize::from(slot)] = code.len();
         }
     }
@@ -1559,6 +1577,9 @@ fn build(
         && let Some(value) = varying.value
     {
         emitter.compact_mesh(value);
+    }
+    if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
+        return Err(error(1, "embedded literals require a fragment stage"));
     }
     Ok(StageCode {
         returns: encode_ops(&emitter.instructions, code)?,
@@ -1867,6 +1888,7 @@ fn link_bound(
         ) << 1),
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
+        fragment_tuples: fs.ops.len(),
         uniforms,
         blocks: Default::default(),
         words,
@@ -1941,6 +1963,7 @@ pub fn depth_restore() -> Result<Program> {
     program
         .code
         .resize(program.code.len() + PREFETCH_PADDING, 0);
+    program.fragment_tuples = instructions.len();
     program
         .fragment_push
         .push(Push::Literal(255.0f32.to_bits()));
@@ -1975,4 +1998,40 @@ pub fn clear_target(slot: u8) -> Result<Program> {
         "#version 300 es\nprecision highp float;uniform vec4 fill;out vec4 result;void main(){result=fill;}",
     )?;
     link_with_targets(&vs, &fs, 0, &[("result", slot.into())])
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    #[test]
+    fn linked_returns_follow_constant_data_and_respect_the_stage_limit() {
+        let x = Op::Literal {
+            dst: 0,
+            bits: 0x3f80_0001,
+        };
+        let y = Op::FmaLiterals {
+            dst: 1,
+            src: 0,
+            mul: 1,
+            add: u32::MAX,
+        };
+        let mut code = vec![0xff; 48];
+        let ops = [x, Op::AlphaTest, Op::BlendTarget(0), y, Op::BlendTarget(1)];
+        let ret = encode_ops(&ops, &mut code).unwrap();
+        assert_eq!(ret, [48 + 64, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(code.len(), 48 + 7 * 16 + PREFETCH_PADDING);
+        assert_eq!(Op::decode_extended(&code[48..]).unwrap(), x);
+        assert_eq!(Op::decode_extended(&code[ret[0]..]).unwrap(), y);
+        assert!(code[48 + 7 * 16..].iter().all(|&v| v == 0));
+
+        let mut near_limit = vec![x; 2047];
+        near_limit.extend([Op::AlphaTest, Op::Blend]);
+        let mut full = Vec::new();
+        encode_ops(&near_limit, &mut full).unwrap();
+        assert_eq!(full.len(), 4096 * 16 + PREFETCH_PADDING);
+        near_limit[2047] = x;
+        assert!(encode_ops(&near_limit, &mut full).is_err());
+        assert_eq!(full.len(), 4096 * 16 + PREFETCH_PADDING);
+    }
 }

@@ -91,6 +91,30 @@ fn paired(dst: u8, op: Alu, loads: &[Op], slots: &[Push]) -> Option<Op> {
     })
 }
 
+fn literal_pair(dst: u8, op: Alu, loads: &[Op], slots: &[Push]) -> Option<Op> {
+    let Alu::Fma(src, mul, add) = op else {
+        return None;
+    };
+    let [x, y] = *loads else { return None };
+    if src == mul || src == add || mul == add || !(x.is_extended() || y.is_extended()) {
+        return None;
+    }
+    let word = |load, lane| match load {
+        Op::Literal { dst, bits } if dst == lane => Some(bits),
+        Op::Push { dst, word } if dst == lane => match *slots.get(usize::from(word))? {
+            Push::Literal(bits) => Some(bits),
+            _ => None,
+        },
+        _ => None,
+    };
+    Some(Op::FmaLiterals {
+        dst,
+        src,
+        mul: word(x, mul)?,
+        add: word(y, add)?,
+    })
+}
+
 /// Each pure node can use the first identical ordered expression that
 /// dominates it. Expr equality includes the type, literal bits and every
 /// source in order. Do not fold, commute or contract float operations.
@@ -115,12 +139,28 @@ impl Emitter<'_> {
         regs: &mut [u8],
         free: &mut u16,
         resident: &mut Option<u8>,
+        constants: Option<&[Option<u32>]>,
     ) -> Result<()> {
         if regs[id] != u8::MAX {
             return Ok(());
         }
         let line = self.shader.lines[id];
         let dst = allocate(free, line)?;
+        if let Some(bits) = constants.and_then(|v| v[id]) {
+            // Preserve the complete push layout from the validated link.
+            // Unrepresented constants travel in the clause itself.
+            let op = self
+                .slots
+                .iter()
+                .position(|p| *p == Push::Literal(bits))
+                .map_or(Op::Literal { dst, bits }, |word| Op::Push {
+                    dst,
+                    word: word as u8,
+                });
+            self.emit(op)?;
+            regs[id] = dst;
+            return Ok(());
+        }
         match self.shader.nodes[id] {
             Expr::Literal(_, bits) => {
                 let op = self.literal(dst, bits, line)?;
@@ -172,7 +212,7 @@ impl Emitter<'_> {
         value.idx[4..8].copy_from_slice(&s.main.idx[..4]);
         value.len = 8;
         let map = representatives(&s.nodes);
-        if self.schedule(value, map.as_deref(), None).is_err()
+        if self.schedule(value, map.as_deref(), None, false).is_err()
             || self.instructions.len() >= raw
             || self.slots.len() != words
         {
@@ -185,6 +225,45 @@ impl Emitter<'_> {
     }
 
     pub(super) fn pack_joint(&mut self, value: Value) -> Result<()> {
+        let start = self.instructions.len();
+        self.pack_baseline(value)?;
+        let s = self.shader;
+        if s.stage != Stage::Fragment
+            || !s.fragment_alu.const_fold
+            || s.outputs.entries.len() != 1
+            || s.outputs.builtin.is_some()
+            || !s.discards.is_empty()
+            || s.sampler.is_some()
+            || s.clip_count != 0
+        {
+            return Ok(());
+        }
+        let Some(table) = &s.trig else { return Ok(()) };
+        let map = representatives(&s.nodes);
+        let Some(cuts) = fold::measured(&s.nodes, map.as_deref(), table) else {
+            return Ok(());
+        };
+        let Ok(mut candidate) = reserve(4096) else {
+            return Ok(());
+        };
+        candidate.extend_from_slice(&self.instructions[..start]);
+        let old = std::mem::replace(&mut self.instructions, candidate);
+        let words = self.slots.len();
+        if self
+            .schedule(value, map.as_deref(), Some(&cuts), true)
+            .is_err()
+            || self.slots.len() != words
+            || self.instructions.len()
+                + self.instructions.iter().filter(|v| v.is_extended()).count()
+                >= old.len()
+        {
+            self.instructions = old;
+            self.slots.truncate(words);
+        }
+        Ok(())
+    }
+
+    fn pack_baseline(&mut self, value: Value) -> Result<()> {
         if self.shader.stage == Stage::Fragment {
             let map = representatives(&self.shader.nodes);
             // Sharing values can extend live ranges. If that exhausts
@@ -203,12 +282,14 @@ impl Emitter<'_> {
             {
                 // Keep the baseline's error boundary. Different literal
                 // pairings can also undo forwarding, so require a net win.
-                let baseline = self.schedule(value, map.as_deref(), None).is_ok();
+                let baseline = self.schedule(value, map.as_deref(), None, false).is_ok();
                 let limit = self.instructions.len();
                 self.instructions.truncate(start);
                 self.slots.truncate(words);
                 if baseline
-                    && self.schedule(value, map.as_deref(), Some(&cuts)).is_ok()
+                    && self
+                        .schedule(value, map.as_deref(), Some(&cuts), false)
+                        .is_ok()
                     && self.instructions.len() < limit
                 {
                     return Ok(());
@@ -217,14 +298,14 @@ impl Emitter<'_> {
                 self.slots.truncate(words);
             }
             if let Some(map) = map {
-                if self.schedule(value, Some(&map), None).is_ok() {
+                if self.schedule(value, Some(&map), None, false).is_ok() {
                     return Ok(());
                 }
                 self.instructions.truncate(start);
                 self.slots.truncate(words);
             }
         }
-        self.schedule(value, None, None)
+        self.schedule(value, None, None, false)
     }
 
     fn schedule(
@@ -232,7 +313,9 @@ impl Emitter<'_> {
         mut value: Value,
         map: Option<&[usize]>,
         cuts: Option<&[Option<u32>]>,
+        embedded: bool,
     ) -> Result<()> {
+        let constants = if embedded { cuts } else { None };
         let source = self.shader;
         if let Some(map) = map {
             for root in &mut value.idx[..value.len] {
@@ -300,6 +383,9 @@ impl Emitter<'_> {
                 continue;
             }
             if let Some(word) = cuts.and_then(|cuts| cuts[i]) {
+                if embedded {
+                    continue;
+                }
                 let dst = allocate(&mut free, source.lines[i])?;
                 let op = self.literal(dst, word, source.lines[i])?;
                 self.emit(op)?;
@@ -311,7 +397,7 @@ impl Emitter<'_> {
                 && previous.is_some_and(|id| uses[id] == 1 && node.sources().any(|s| s == id));
             let start = self.instructions.len();
             for s in node.sources() {
-                self.ensure(s, &mut regs, &mut free, &mut resident)?;
+                self.ensure(s, &mut regs, &mut free, &mut resident, constants)?;
             }
             let line = source.lines[i];
             let op = arithmetic(node, |s| regs[s], line)?;
@@ -321,7 +407,11 @@ impl Emitter<'_> {
                 uses[s] -= 1;
                 let r = regs[s];
                 let keep = mesh && matches!(source.nodes[s], Expr::Input(_, 80..=95));
-                if r != u8::MAX && (uses[s] == 0 || !keep && reload(source.nodes[s])) {
+                if r != u8::MAX
+                    && (uses[s] == 0
+                        || !keep && reload(source.nodes[s])
+                        || constants.is_some_and(|v| v[s].is_some()))
+                {
                     if !vertex || !(8..12).contains(&r) {
                         free |= 1 << r;
                     }
@@ -331,7 +421,21 @@ impl Emitter<'_> {
             let dst = allocate(&mut free, line)?;
             // A rematerialized scalar never survives this node. Read a
             // matching FAU pair or fold just the last push as before.
-            if (source.fragment_alu.fau_pairs || mesh)
+            if embedded
+                && let Some(pair) = literal_pair(dst, op, &self.instructions[start..], &self.slots)
+            {
+                self.instructions.truncate(start);
+                self.emit(pair)?;
+            } else if embedded
+                && matches!(
+                    op,
+                    Alu::FAdd(..) | Alu::FSub(..) | Alu::FMul(..) | Alu::Fma(..)
+                )
+                && let Some(&Op::Literal { dst: src, bits }) = self.instructions[start..].last()
+            {
+                self.instructions.pop();
+                self.emit(Op::ArithmeticLiteral { dst, op, src, bits })?;
+            } else if (source.fragment_alu.fau_pairs || mesh)
                 && let Some(pair) = paired(dst, op, &self.instructions[start..], &self.slots)
             {
                 self.instructions.truncate(start);
@@ -368,7 +472,7 @@ impl Emitter<'_> {
             // Finish every load before reusing the attribute bank. LEA
             // writes r4..6 and ST_CVT reads the varying from r0..3.
             for &id in roots {
-                self.ensure(id, &mut regs, &mut free, &mut resident)?;
+                self.ensure(id, &mut regs, &mut free, &mut resident, constants)?;
             }
             let (varying, position) = roots.split_at(4);
             for (i, &id) in position.iter().enumerate() {
@@ -389,7 +493,7 @@ impl Emitter<'_> {
         // destination overwrites another live lane or a repeated swizzle.
         free &= !15;
         for &root in roots {
-            self.ensure(root, &mut regs, &mut free, &mut resident)?;
+            self.ensure(root, &mut regs, &mut free, &mut resident, constants)?;
             let src = regs[root];
             if src < 4 {
                 let dst = allocate(&mut free, source.lines[root])?;
