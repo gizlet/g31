@@ -327,7 +327,7 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
                 if plan.forward.clear(i) {
                     0x82200
                 } else {
-                    0x182200
+                    0x182a00
                 }
             );
             let words = (ptr(g, 496) >> 15 & 127) as usize * 2;

@@ -290,7 +290,7 @@ fn trial(enabled: bool) -> Vec<Vec<u8>> {
         assert_eq!(packet.draws.len(), 10);
         for (i, g) in packet.draws.iter().enumerate() {
             let clear = matches!(i, 2 | 3 | 6 | 7);
-            assert_eq!(ptr(g, 528) as u32, if clear { 0x82200 } else { 0x182200 });
+            assert_eq!(ptr(g, 528) as u32, if clear { 0x82200 } else { 0x182a00 });
         }
         for (i, byte) in [(0, 352), (2, 530), (3, 548), (4, 360), (6, 552), (8, 264)] {
             packet.draws[i][byte] ^= 1;

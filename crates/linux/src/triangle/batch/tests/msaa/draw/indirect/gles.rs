@@ -261,7 +261,7 @@ fn armed(discard: bool, color: bool) {
             let prior = image.draws[..first].to_vec();
             helper.arm(&mut image.draws).unwrap();
             assert!(image.draws[..first] == prior);
-            assert!(prior.iter().all(|r| word(r, 528) == 0x2200));
+            assert!(prior.iter().all(|r| word(r, 528) == 0x2a00));
             for rec in &prior {
                 g31_bifrost::occlusion::validate(rec, None).unwrap();
             }
@@ -320,11 +320,11 @@ fn coverage_only_draw_updates_late_zs_after_both_layered_restores() {
     let mut image = plan.encode(BASE, 0x809).unwrap();
     let maps = mappings(4);
     assert!(valid(&plan, &image, maps));
-    assert!(image.draws[..8].iter().all(|b| word(b, 528) == 0x2200));
+    assert!(image.draws[..8].iter().all(|b| word(b, 528) == 0x2a00));
     assert!(
         image.draws[8..16]
             .iter()
-            .all(|b| word(b, 528) == 0x11e0_2300)
+            .all(|b| word(b, 528) == 0x11e0_2b00)
     );
     let b = &image.draws[16];
     assert_eq!(word(b, 528), 0x01e1_2200);

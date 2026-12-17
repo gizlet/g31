@@ -99,11 +99,17 @@ fn opaque_pairs_and_interleaved_clear_keep_all_jobs_and_depth_updates() {
             assert_eq!(after.draws.len(), 6);
             for (i, original) in before.draws.iter().enumerate() {
                 let mut expected = *original;
-                assert_eq!(ptr(&expected, 528) as u32, 0x2200);
+                // Retain helper lanes for implicit texture LOD even with
+                // forward killing disabled. Clear shaders don't sample.
+                let sampled = i != 2 && i != 3;
+                assert_eq!(
+                    ptr(&expected, 528) as u32,
+                    if sampled { 0x2a00 } else { 0x2200 }
+                );
                 let bits = if i == 2 || i == 3 {
                     0x0008_2200u32
                 } else {
-                    0x0018_2200
+                    0x0018_2a00
                 };
                 expected[528..532].copy_from_slice(&bits.to_le_bytes());
                 assert_eq!(after.draws[i], expected);

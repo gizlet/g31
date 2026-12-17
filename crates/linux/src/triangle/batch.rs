@@ -70,6 +70,13 @@ struct Packet {
     indirect: Option<indirect::Relocations>,
 }
 
+// interface::validate verifies the sampler mask against the final
+// instructions. A buffer fetch has no implicit derivatives. D24S8
+// restore does contain an implicit 2D sample for its stencil byte.
+fn quad_helpers(p: &Program) -> bool {
+    p.needs_sampled_image() && !p.buffer_sampler()
+}
+
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
     if !super::texel::valid_extent(program, state.texel_extent) {
         return Err(invalid("invalid buffer texture size"));
@@ -581,7 +588,7 @@ impl<'a> Plan<'a> {
                 )?;
             }
             self.forward_pixels(i)
-                .apply(&state, &mut instance.geometry)
+                .apply_shader(&state, &mut instance.geometry, quad_helpers(program))
                 .map_err(io::Error::other)?;
             draws.push(instance.geometry);
         }
@@ -700,12 +707,13 @@ impl<'a> Plan<'a> {
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
             self.forward_pixels(i)
-                .validate(
+                .validate_shader(
                     &self.states[i],
                     geometry,
                     self.mode,
                     program.may_discard(),
                     program.restores_depth(),
+                    quad_helpers(program),
                 )
                 .map_err(io::Error::other)?;
             let packed = self.list(i)?;
@@ -2188,7 +2196,7 @@ mod tests {
             assert_eq!(ptr(g, 1888), base + 1985);
             assert_eq!(ptr(g, 456) >> 32, 0x30003);
             assert_eq!(ptr(g, 520), 0x0002_0000_0001_0001);
-            assert_eq!(ptr(g, 528) as u32, 0x2200);
+            assert_eq!(ptr(g, 528) as u32, 0x2a00);
             for (j, [x, y]) in draws[i].triangle.points.into_iter().enumerate() {
                 let state = plan.states[i];
                 let [u, v] = state.uv.unwrap()[j];

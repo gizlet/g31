@@ -371,9 +371,17 @@ fn packed_forward_replacements_pin_both_textures_and_protect_the_blended_tail() 
     assert_eq!(pins, check(&plan, &active, maps).unwrap());
     assert_eq!(cold.fragment, active.fragment);
     assert_eq!(cold.draws[1], active.draws[1]);
-    assert_eq!(ptr(&active.draws[0], 528) as u32, 0x182200);
-    assert_eq!(ptr(&active.draws[1], 528) as u32, 0x2200);
-    for (i, byte) in [(0, 530), (1, 530), (0, 352), (1, 360), (0, 244)] {
+    assert_eq!(ptr(&active.draws[0], 528) as u32, 0x182a00);
+    assert_eq!(ptr(&active.draws[1], 528) as u32, 0x2a00);
+    for (i, byte) in [
+        (0, 529),
+        (1, 529),
+        (0, 530),
+        (1, 530),
+        (0, 352),
+        (1, 360),
+        (0, 244),
+    ] {
         active.draws[i][byte] ^= 8;
         assert!(check(&plan, &active, maps).is_err());
         active.draws[i][byte] ^= 8;

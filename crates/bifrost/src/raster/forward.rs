@@ -102,6 +102,21 @@ impl ForwardPixels {
         word(b, FS + 16, FIXED_FRAGMENT | self.bits());
         Ok(())
     }
+    /// Apply the shader's derivative requirement after all coverage and
+    /// depth decisions, even for passes with no forward kill permissions.
+    pub fn apply_shader(
+        self,
+        s: &RasterState,
+        b: &mut [u8; GEOMETRY_BYTES],
+        helpers: bool,
+    ) -> Result<(), Error> {
+        self.apply(s, b)?;
+        if helpers {
+            let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
+            word(b, FS + 16, p | QUAD_HELPERS);
+        }
+        Ok(())
+    }
     /// Recompute the complete word from the frozen policy. Generic
     /// validation continues to require both permissions to be clear.
     pub fn validate(
@@ -112,13 +127,28 @@ impl ForwardPixels {
         discard: bool,
         restore: bool,
     ) -> Result<(), Error> {
+        self.validate_shader(s, b, mode, discard, restore, false)
+    }
+
+    /// Require the exact helper mode of the linked program as well as
+    /// the independently selected forward permissions.
+    pub fn validate_shader(
+        self,
+        s: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        restore: bool,
+        helpers: bool,
+    ) -> Result<(), Error> {
         if self == Self::Disabled {
-            return s.validate_fragment_properties(b, mode, discard, restore);
+            return s.validate_properties(b, mode, discard, restore, helpers);
         }
+        let expected = FIXED_FRAGMENT | self.bits() | if helpers { QUAD_HELPERS } else { 0 };
         if mode != SampleMode::Single
             || discard
             || restore
-            || b[FS + 16..FS + 20] != (FIXED_FRAGMENT | self.bits()).to_le_bytes()
+            || b[FS + 16..FS + 20] != expected.to_le_bytes()
         {
             return Err(Error::InvalidJob);
         }

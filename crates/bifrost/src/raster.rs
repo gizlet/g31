@@ -20,6 +20,9 @@ pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);
 // v7 Renderer Properties. A2C alone is a fixed-function operation.
 // A shader DISCARD additionally requires Shader modifies coverage.
 pub(crate) const FIXED_FRAGMENT: u32 = (2 << 8) | (2 << 12);
+// On v7 the Shader contains barrier property also keeps uncovered
+// lanes of a fragment quad alive for implicit texture derivatives.
+const QUAD_HELPERS: u32 = 1 << 11;
 const COVERAGE: u32 = 1 << 16;
 const FORCE_LATE: u32 = (3 << 21) | (3 << 23);
 const RESTORE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE | (1 << 28);
@@ -509,6 +512,17 @@ impl RasterState {
         discard: bool,
         depth_restore: bool,
     ) -> Result<(), Error> {
+        self.validate_properties(b, mode, discard, depth_restore, false)
+    }
+
+    fn validate_properties(
+        &self,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        depth_restore: bool,
+        helpers: bool,
+    ) -> Result<(), Error> {
         let (_, alpha) = self.coverage(mode != SampleMode::Single);
         let expected = match (depth_restore, discard, alpha) {
             (true, false, false) => RESTORE_FRAGMENT,
@@ -517,7 +531,9 @@ impl RasterState {
             (false, false, true) => FIXED_FRAGMENT | FORCE_LATE,
             (false, false, false) => FIXED_FRAGMENT,
         };
-        let expected = expected | (u32::from(self.point_origin_max_y()) << 27);
+        let expected = expected
+            | (u32::from(self.point_origin_max_y()) << 27)
+            | if helpers { QUAD_HELPERS } else { 0 };
         if b[FS + 16..FS + 20] != expected.to_le_bytes() {
             return Err(Error::InvalidJob);
         }

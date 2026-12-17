@@ -516,9 +516,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         assert_eq!(ptr(g, 360), texture + if zs { 64 } else { 32 });
         assert_eq!(word(g, 520), if zs { 0x20001 } else { 0x10001 });
         assert_eq!(word(g, 544) & 0x7ffff, 0x10000 | (1 << ((i / 2) % 4)));
-        if zs {
-            assert_eq!(word(g, 528), 0x11e0_2300);
-        }
+        assert_eq!(word(g, 528), if zs { 0x11e0_2b00 } else { 0x2a00 });
         for rt in 0..8 {
             let state = 576 + rt * 16;
             if slot == rt {
