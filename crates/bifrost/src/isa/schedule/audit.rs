@@ -29,7 +29,9 @@ impl Audit {
         for (i, &t) in raw.iter().enumerate() {
             let logical = origin.logical(i);
             let op = Tuple::decode(t, i == 0, prev, logical, pairs)?;
-            if u16::from(op.literal_key()) != origin.targets[i] >> 12 {
+            if u16::from(op.literal_key()) != origin.targets[i] >> 12
+                || op.push_key() != origin.push[i]
+            {
                 return None;
             }
             if op.embedded() {

@@ -292,9 +292,13 @@ limits, push bindings and the prefetch tail stay in force.
 
 The [decoder](../crates/bifrost/src/isa/schedule/audit.rs) verifies
 the encoded clauses, original logical destinations, read masks and
-physical write enables. A suppressed destination is invalid until a
-real write restores it. Saved constant and instruction words are added
-back into the work estimate, including when literal reuse is enabled.
+physical write enables. For each scheduled tuple it also compares the
+push pair number and the low or high word selected at each operand
+against the plan. This catches swaps even when both words are in range
+and the set of reads stays the same. A suppressed destination stays
+invalid until a real write restores it. The work estimate adds back
+saved constant and instruction words, including when literal reuse is
+enabled.
 Changes to either option affect newly linked programs only.
 
 With port scheduling enabled, `G31_GL_PORT_CONSTANTS=1` can place up

@@ -107,6 +107,33 @@ impl Tuple {
             _ => v,
         })
     }
+    // The pair number alone cannot distinguish its halves or their
+    // order. Bind each actual source (absent, low, high) in two bits.
+    // A plain pair zero still has at least one nonzero selector.
+    pub(super) fn push_key(self) -> u16 {
+        if self.fau < 0x80 {
+            return 0;
+        }
+        let lane = |x: u32| match x & 7 {
+            4 => 1u16,
+            5 => 2,
+            _ => 0,
+        };
+        let (f, a) = (self.f.raw, self.a.raw);
+        let mut key = u16::from(self.fau & 31);
+        if f != FMA_NOP {
+            key |= lane(f) << 5 | lane(f >> 3) << 7;
+            // FADD/SUB and FMUL use the third field for control bits.
+            if matches!(f & !511, 0 | 0x20000) {
+                key |= lane(f >> 6) << 9;
+            }
+        }
+        if matches!(a & !63, 0x20000 | 0x20100) {
+            key |= lane(a) << 11 | lane(a >> 3) << 13 | (((a >> 8) & 1) as u16) << 15;
+        }
+        key
+    }
+
     pub(super) fn decode(
         t: u128,
         first: bool,

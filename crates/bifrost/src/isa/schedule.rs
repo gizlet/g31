@@ -22,6 +22,7 @@ struct Origin {
     ec: Banks,
     targets: [u16; 8],
     reads: [u16; 8],
+    push: [u16; 8],
 }
 impl Origin {
     fn new(pc: usize, window: &Window) -> Self {
@@ -37,6 +38,7 @@ impl Origin {
             ec: window.literals,
             targets,
             reads: window.ops.map(|op| op.reads()),
+            push: window.ops.map(Tuple::push_key),
         }
     }
     fn logical(&self, i: usize) -> Writes {

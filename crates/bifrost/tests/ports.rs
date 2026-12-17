@@ -316,3 +316,59 @@ fn constants_in_excess_of_capacity_and_disabled_modes_do_not_overflow_the_window
         }
     }
 }
+
+#[test]
+fn in_range_push_rebinding_and_swapping_both_halves_are_detected() {
+    for pair in 0..32 {
+        let mut ops = vec![product(0, 0); 8];
+        ops[0] = FmaPair {
+            dst: 0,
+            src: 0,
+            pair,
+        };
+        ops.push(END);
+        let (words, s) = scheduled(&ops, 32);
+        assert_eq!(s.groups, 1);
+        // The first FMA reads r0, pair.lo, pair.hi. Keep all register
+        // identities and writer controls unchanged. The last mutation
+        // preserves the unordered FAU mask but swaps multiplier and addend.
+        let q = u128::from_le_bytes(words[0]);
+        assert_eq!(
+            (q >> 8 & 255, q >> 46 & 7, q >> 49 & 7),
+            (0x80 + u128::from(pair), 4, 5)
+        );
+        for flip in [1 << 8, 1 << 46, 1 << 49, (1 << 46) | (1 << 49)] {
+            let mut forged = words.clone();
+            forged[0] = (q ^ flip).to_le_bytes();
+            assert!(!s.valid(&forged, 32), "pair {pair}, flip {flip:#x}");
+        }
+    }
+}
+
+#[test]
+fn push_identity_includes_which_source_reads_it_in_each_tuple() {
+    for word in 0..64 {
+        for i in 0..8 {
+            let encode = |op, word| {
+                let mut ops = vec![product(0, 0); 8];
+                ops[i] = ArithmeticPush {
+                    dst: 0,
+                    op,
+                    src: 1,
+                    word,
+                };
+                ops.push(END);
+                scheduled(&ops, 32)
+            };
+            let (words, s) = encode(FSub(0, 1), word);
+            let (swapped, _) = encode(FSub(1, 0), word);
+            let (wrong_half, _) = encode(FSub(0, 1), word ^ 1);
+            let (wrong_pair, _) = encode(FSub(0, 1), word ^ 2);
+            assert_eq!(s.groups, 1);
+            for other in [swapped, wrong_half, wrong_pair] {
+                assert_ne!(words, other);
+                assert!(!s.valid(&other, 32), "tuple {i}, word {word}");
+            }
+        }
+    }
+}
