@@ -487,6 +487,34 @@ closing partly filled peers. They cannot relax actual admission checks.
 Sampling, readback and other observation points keep their usual
 ordering. Leave this diagnostic disabled for a whole-queue comparison.
 
+### Shared tiler list for repeated full clears
+
+Set `G31_GL_BAND_PASSES=1` together with the continuation and adaptive
+corner diagnostics to try [joining a sealed stream](../crates/core/src/gl/vertex/handoff/batch/bands.rs).
+All segments must have the same private target, including its depth
+view. Only the initial clear stays in the framebuffer descriptor.
+Each subsequent load clear becomes two triangles at the original boundary.
+The recording limits include those triangles. All snapshots remain live
+through the last fragment fence.
+
+The [row proof](../crates/linux/src/triangle/batch/tiles/opaque/bands.rs)
+counts the covered tiles separately for both vertical orientations,
+including the final viewport flip. It uses the original one-tile margin
+and retains diagonal equality. Every band must fit 524,288 work units.
+One vertex/tiler job and two through five disjoint fragment jobs must
+fit the existing single-target permit, with no more submissions than
+the original segments. An incompatible numeric `G31_GL_TILE_ROWS` cap,
+including a two-row cap on a 30-row framebuffer, keeps the segment path.
+Leave the numeric cap unset in both arms when comparing automatic bands.
+
+The Linux backend rebuilds each complete fragment record at its final
+address, verifies the UV and fragment push words, checks all buffer
+references and reserves the entire chain before submission. The first
+submission depends on no external work. A fragment job always depends
+on its immediate predecessor. A failed submit cannot replay the stream
+or publish partial results to the cache. The original tiled path for
+unrelated long shaders keeps its own admission rules.
+
 The independent diagnostic `G31_GL_FPK=1` selects a device view that
 can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
 on a single RGBA target. Eligible opaque replacements can both cover and

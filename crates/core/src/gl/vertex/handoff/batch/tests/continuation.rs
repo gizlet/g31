@@ -66,6 +66,22 @@ fn only_the_newest_segment_stays_open_and_each_keeps_its_load_clear() {
             Ok(())
         });
     }
+    // Each joined target has 24 original triangles and 11 explicit
+    // clears. The original per-segment clear at each head is a load.
+    for lane in &lanes {
+        assert_eq!(
+            bands::capacity(lane.iter().map(|(t, d, _)| (*t, d))),
+            Some(35)
+        );
+        let (a, d, _) = &lane[0];
+        assert_eq!(
+            bands::capacity([(*a, d), (Target { offset: 64, ..*a }, d)].into_iter()),
+            None
+        );
+        // Five full segments expand to 118 triangles, six require 142.
+        assert_eq!(bands::capacity(std::iter::repeat_n((*a, d), 5)), Some(89));
+        assert_eq!(bands::capacity(std::iter::repeat_n((*a, d), 6)), None);
+    }
     for (slot, lane) in lanes.into_iter().enumerate() {
         assert_eq!(lane.len(), 2);
         let mut order = Vec::new();

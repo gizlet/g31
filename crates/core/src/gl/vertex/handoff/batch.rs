@@ -5,6 +5,8 @@ use super::*;
 use crate::gl::{framebuffer::acquire_writes, texture::Prepared};
 use g31_linux::{ColorLoad, DepthStencil, Fence, ImageWrite, RectClear, RenderOp, StreamPermit};
 use std::cell::{Cell, RefCell};
+use std::num::NonZeroU32;
+mod bands;
 mod burst;
 mod lane;
 use lane::Lane;
@@ -22,6 +24,7 @@ const MAX_TRIANGLES: usize = 128;
 #[derive(Default)]
 pub(in crate::gl::vertex) struct OpenBatches {
     slots: RefCell<Vec<Lane>>,
+    band_limit: Cell<Option<NonZeroU32>>,
     failed: Cell<bool>,
     // Move the bounded prediction state between captures. Allocating
     // target metadata is allowed only before transferring pending draws.
@@ -42,8 +45,13 @@ impl OpenBatches {
         // new draw has to fall back before acquiring its write leases.
         let prior = self.history.take();
         let mut queue = Queue::default();
-        for (slot, batch) in self.slots.take().into_iter().enumerate() {
-            queue.0[slot] = Some(batch.submit()?);
+        let slots = self.slots.take();
+        let limit = self
+            .band_limit
+            .take()
+            .filter(|_| lane::room_for_clears(&slots));
+        for (slot, batch) in slots.into_iter().enumerate() {
+            queue.0[slot] = Some(batch.submit(limit)?);
         }
         if boundary && let Some(mut history) = prior {
             history.seal();
@@ -332,28 +340,34 @@ struct Batch {
     draws: Draws,
 }
 impl Batch {
-    fn encode(&self) -> std::io::Result<Fence> {
+    fn layout(&self) -> stream::Layout {
         let (has_depth, has_stencil) = self.target.aspects;
-        let layout = stream::Layout {
+        stream::Layout {
             multi: false,
             flip_y: false,
             attached: self.depth.is_some(),
             has_depth,
             has_stencil,
             operations: self.draws.triangles,
-        };
-        let zs = self.depth.as_ref().map(|p| DepthStencil {
+        }
+    }
+
+    fn zbuffer(&self) -> Option<DepthStencil<'_>> {
+        self.depth.as_ref().map(|p| DepthStencil {
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth: self.first.depth.unwrap_or(1.0),
             clear_stencil: self.first.stencil.map_or(0, |(value, _)| value),
-        });
+        })
+    }
+
+    fn encode(&self) -> std::io::Result<Fence> {
         self.draws
             .encode(
                 &self.device,
                 &self.color,
-                zs,
-                layout,
+                self.zbuffer(),
+                self.layout(),
                 ColorLoad::Clear(self.first.color),
             )
             .map_err(|_| std::io::Error::other("invalid merged offscreen pass"))
@@ -572,6 +586,10 @@ pub(super) fn append(
     draws.append(i, images, clear);
     *position.draws(i.open_batches.slots.get_mut(), target)? = draws;
     *i.open_batches.history.get_mut() = history;
+    i.open_batches.band_limit.set(
+        c.band_passes
+            .then_some(c.tile_row_limit.unwrap_or(NonZeroU32::MAX)),
+    );
     Ok(true)
 }
 

@@ -96,6 +96,23 @@ pub(super) struct Lane {
     depth: Vec<Arc<AtomicBool>>,
 }
 
+// A joined segment's load becomes a pair of explicit triangles. Keep
+// charging the original packet snapshots, including each segment's spare
+// clear entry and separate image references, until the final completion.
+pub(super) fn room_for_clears(slots: &[Lane]) -> bool {
+    let mut cost = Footprint::default();
+    for lane in slots {
+        for (i, b) in lane.batches().enumerate() {
+            let d = &b.draws;
+            cost.add(d.bytes, d.packets.len(), d.triangles, d.clears.len());
+            if i != 0 {
+                cost.triangles += 2;
+            }
+        }
+    }
+    cost.fits()
+}
+
 // A flat index from choose() is valid only until a lane grows. Keep the
 // lane number and local position separately while committing the capture.
 #[derive(Clone, Copy)]
@@ -231,7 +248,7 @@ impl Lane {
         }
     }
 
-    pub(super) fn submit(self) -> Result<Pass> {
+    pub(super) fn submit(self, band_limit: Option<NonZeroU32>) -> Result<Pass> {
         // A single Outputs cannot describe all writers in a longer lane.
         // Force queue.prefix() to wait before allowing a later dependency.
         let outputs = self.rest.is_empty().then_some(self.first.target.outputs);
@@ -241,7 +258,15 @@ impl Lane {
             .single_target()
             .start(
                 TIMEOUT,
-                steps(self.first, self.rest, Batch::encode),
+                try_group(
+                    self.first,
+                    self.rest,
+                    Batch::encode,
+                    move |first, rest| match band_limit {
+                        Some(limit) => first.try_bands(rest, limit),
+                        None => Ok(None),
+                    },
+                ),
                 move |ok| {
                     if ok {
                         for z in self.depth {
@@ -260,10 +285,11 @@ impl Lane {
 // The first call takes no predecessor. Every continuation requires one.
 // Retain the whole snapshot through the final fence, including prepared
 // sampler charges. The progress service drops this step before publication.
-fn steps<T, F>(
+fn try_group<T, F>(
     first: T,
     rest: Vec<T>,
     encode: impl Fn(&T) -> std::io::Result<F>,
+    group: impl Fn(&T, &[T]) -> std::io::Result<Option<F>>,
 ) -> impl FnMut(Option<&F>) -> std::io::Result<Option<F>> {
     let mut cursor = Some(0);
     move |previous| {
@@ -272,6 +298,15 @@ fn steps<T, F>(
         };
         if previous.is_some() != (i != 0) {
             return Err(std::io::Error::other("invalid render predecessor"));
+        }
+        // Only the initial, unsubmitted state can decline grouping.
+        // A failure after a partial submit consumes this cursor forever.
+        if i == 0
+            && !rest.is_empty()
+            && let Some(fence) = group(&first, &rest)?
+        {
+            cursor = Some(rest.len() + 1);
+            return Ok(Some(fence));
         }
         let next = if i == 0 {
             Some(&first)
@@ -285,6 +320,15 @@ fn steps<T, F>(
         cursor = Some(i + 1);
         Ok(Some(fence))
     }
+}
+
+#[cfg(test)]
+fn steps<T, F>(
+    first: T,
+    rest: Vec<T>,
+    encode: impl Fn(&T) -> std::io::Result<F>,
+) -> impl FnMut(Option<&F>) -> std::io::Result<Option<F>> {
+    try_group(first, rest, encode, |_, _| Ok(None))
 }
 
 #[test]
@@ -326,6 +370,36 @@ fn a_new_segment_gets_a_load_clear_but_an_append_must_pay_for_both_triangles() {
     assert!(f.fits());
     f.bytes += 1;
     assert!(!f.fits());
+}
+
+#[test]
+fn a_join_commits_once_and_a_partial_failure_never_replays_the_originals() {
+    use std::io;
+    for outcome in [Ok(Some(17)), Err(io::ErrorKind::Interrupted)] {
+        let attempts = Cell::new(0);
+        let mut run = try_group(
+            3,
+            vec![4, 5],
+            |_| panic!("replayed a submitted prefix"),
+            |a, b| {
+                assert_eq!((*a, b), (3, &[4, 5][..]));
+                attempts.set(attempts.get() + 1);
+                outcome.map_err(io::Error::from)
+            },
+        );
+        assert_eq!(run(None).map_err(|e| e.kind()), outcome);
+        if outcome.is_ok() {
+            assert_eq!(run(Some(&17)).unwrap(), None);
+        }
+        assert!(run(Some(&17)).is_err());
+        assert!(run(None).is_err());
+        assert_eq!(attempts.get(), 1);
+    }
+    let mut fallback = try_group(3, vec![4, 5], |v| Ok(*v), |_, _| Ok(None));
+    assert_eq!(fallback(None).unwrap(), Some(3));
+    assert_eq!(fallback(Some(&3)).unwrap(), Some(4));
+    assert_eq!(fallback(Some(&4)).unwrap(), Some(5));
+    assert_eq!(fallback(Some(&5)).unwrap(), None);
 }
 
 #[test]
