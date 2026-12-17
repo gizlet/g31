@@ -243,6 +243,7 @@ pub fn reference() -> Result<()> {
         false,
         Some(&manifest),
     )?;
+    clear_workload(&msaa, true)?;
     for dynamic in [false, true] {
         for format in ["RGBA8", "BGRA8"] {
             let proof =
@@ -689,6 +690,40 @@ fn a_report_has_one_llvm_device_and_one_vector_width() {
     }
 }
 
+fn clear_workload(log: &str, software: bool) -> Result<()> {
+    const LABEL: &str = "vkCmdClearAttachments dynamic=";
+    let rows: Vec<_> = log.lines().filter(|l| l.contains(LABEL)).collect();
+    ensure!(
+        rows.len() == 4,
+        "incomplete or duplicate attachment clear trace"
+    );
+    let (prefix, proof) = if software {
+        let (prefix, _) = rows[0].split_once(LABEL).context("missing clear device")?;
+        let device = prefix
+            .strip_prefix("software reference ")
+            .context("unknown clear reference")?;
+        let line = format!("software {device}");
+        ensure!(
+            matches!(software_row(&line), Some((_, " "))),
+            "invalid clear reference device"
+        );
+        (prefix, "replay and guards")
+    } else {
+        ("loader ", "A/B/A callbacks")
+    };
+    for dynamic in [false, true] {
+        for format in ["RGBA8", "BGRA8"] {
+            let expected =
+                format!("{prefix}{LABEL}{dynamic}, format={format}, 1x and 4x {proof} verified");
+            ensure!(
+                rows.contains(&expected.as_str()),
+                "missing clear result for {format}, dynamic={dynamic}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn atomic_workload(log: &str, bits: Option<&str>) -> Result<()> {
     let mut found = log
         .lines()
@@ -907,6 +942,7 @@ pub fn vk_commands() -> Result<()> {
         "Vulkan loader checks require Linux AArch64"
     );
     let proof = fixture("device::tests::loader::loader_vk04_submit", false, None)?;
+    clear_workload(&proof, false)?;
     timestamps(&proof, None)?;
     draw_parameters(&proof, None)?;
     indexed::loader(&proof)?;
@@ -1124,6 +1160,38 @@ pub fn assess(command: &str, options: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_evidence_requires_each_pass_format_and_backend_once() {
+        for (software, prefix, evidence) in [
+            (
+                true,
+                "software reference llvmpipe (LLVM 19.1.7, 128 bits), ",
+                "replay and guards",
+            ),
+            (false, "loader ", "A/B/A callbacks"),
+        ] {
+            let mut log = String::new();
+            for dynamic in [false, true] {
+                for fmt in ["RGBA8", "BGRA8"] {
+                    log.push_str(&format!("{prefix}vkCmdClearAttachments dynamic={dynamic}, format={fmt}, 1x and 4x {evidence} verified\n"));
+                }
+            }
+            clear_workload(&log, software).unwrap();
+            assert!(clear_workload(&log, !software).is_err());
+            for bad in [
+                log.replacen("BGRA8", "RGBA8", 1),
+                log.replacen("1x and 4x", "4x", 1),
+                log.replacen('\n', " ", 1),
+                log.replacen(prefix, "unverified ", 1),
+                log.repeat(2),
+            ] {
+                assert!(clear_workload(&bad, software).is_err());
+            }
+            if software {
+                assert!(clear_workload(&log.replacen("128 bits", "256 bits", 1), true).is_err());
+            }
+        }
+    }
     #[test]
     fn direct_and_indirect_evidence_cannot_cross_devices_or_hide_an_early_cpu_read() {
         let mut loader = String::from(

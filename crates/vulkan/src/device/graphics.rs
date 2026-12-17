@@ -172,12 +172,18 @@ enum Texture {
         region: g31_abi::GraphicsBlit,
     },
 }
+#[derive(Clone, Copy)]
+enum Region {
+    Resolve(GraphicsRegion),
+    Clear(g31_abi::AttachmentClear),
+}
+
 pub(crate) struct Recorded {
     texture: Option<Texture>,
     target_mip: u32,
     target: Reference,
     resolve_src: Option<Reference>,
-    region: Option<GraphicsRegion>,
+    region: Option<Region>,
     clear: Option<u32>,
     vertices: Option<Vertices<Weak<memory::Backing>, Weak<Pipeline>>>,
 }
@@ -187,7 +193,7 @@ pub(crate) struct Invocation {
     level: image::Level,
     target: Arc<image::Binding>,
     resolve_src: Option<Arc<image::Binding>>,
-    region: Option<GraphicsRegion>,
+    region: Option<Region>,
     clear: Option<u32>,
     vertices: Option<Vertices<Arc<memory::Allocation>, Arc<Pipeline>>>,
 }
@@ -247,6 +253,16 @@ pub(super) fn resolve_fits_mip(
     }
 }
 impl Recorded {
+    pub(super) fn attachment_clear(
+        scope: &rendering::Scope,
+        clear: g31_abi::AttachmentClear,
+    ) -> Self {
+        Self {
+            region: Some(Region::Clear(clear)),
+            ..Self::finish(scope)
+        }
+    }
+
     pub(super) fn finish(scope: &rendering::Scope) -> Self {
         Self {
             texture: None,
@@ -280,7 +296,7 @@ impl Recorded {
             target_mip,
             target: Reference::Image(Arc::downgrade(target)),
             resolve_src: Some(Reference::Image(Arc::downgrade(source))),
-            region: Some(region),
+            region: Some(Region::Resolve(region)),
             clear: None,
             vertices: None,
         }
@@ -298,7 +314,12 @@ impl Recorded {
             .map_err(|_| Error::InvalidRange)?;
         if let Some(source) = &self.resolve_src {
             let read = source.resolve()?;
-            if !resolve_fits_mip(&read, &target, self.region, self.target_mip) {
+            let region = match self.region {
+                Some(Region::Resolve(r)) => Some(r),
+                None => None,
+                _ => return Err(Error::InvalidRange),
+            };
+            if !resolve_fits_mip(&read, &target, region, self.target_mip) {
                 return Err(Error::InvalidRange);
             }
             return Ok(Some(Invocation {
@@ -311,6 +332,11 @@ impl Recorded {
                 clear: None,
                 vertices: None,
             }));
+        }
+        if let Some(Region::Clear(op)) = self.region
+            && (op.samples != target.samples.as_raw() || !op.fits(level.size))
+        {
+            return Err(Error::InvalidRange);
         }
         let vertices = match &self.vertices {
             Some(v) => {
@@ -350,7 +376,9 @@ impl Recorded {
                     count: v.count,
                 })
             }
-            None if self.clear.is_none() && self.texture.is_none() => return Ok(None),
+            None if self.clear.is_none() && self.texture.is_none() && self.region.is_none() => {
+                return Ok(None);
+            }
             None => None,
         };
         let (sample, blit) = match &self.texture {
@@ -408,7 +436,7 @@ impl Recorded {
             level,
             target,
             resolve_src: None,
-            region: None,
+            region: self.region,
             vertices,
             clear: self.clear,
         }))
@@ -475,7 +503,7 @@ impl Invocation {
                 owner: Some(0),
             }
         };
-        let stage = if self.region.is_some() || self.blit.is_some() {
+        let stage = if matches!(self.region, Some(Region::Resolve(_))) || self.blit.is_some() {
             Stage::Transfer
         } else {
             Stage::ColorOutput
@@ -494,7 +522,7 @@ impl Invocation {
             });
         let b = &self.target.backing;
         let written = match self.region {
-            Some(r) => {
+            Some(Region::Resolve(r)) => {
                 let start = b.offset
                     + self.level.offset
                     + u64::from(r.dst[1]) * self.level.stride
@@ -503,7 +531,8 @@ impl Invocation {
                     u64::from(r.extent[1] - 1) * self.level.stride + u64::from(r.extent[0]) * 4;
                 start..start + len
             }
-            None => b.offset + self.level.offset..b.offset + self.level.offset + self.level.bytes,
+            // A scissored clear restores and writes back the complete image.
+            _ => b.offset + self.level.offset..b.offset + self.level.offset + self.level.bytes,
         };
         (
             src,
@@ -539,6 +568,19 @@ impl Invocation {
             height: self.level.size[1],
             bgra: u32::from(image.format == vk::Format::B8G8R8A8_UNORM),
         };
+        if let Some(Region::Clear(op)) = self.region {
+            // SAFETY: the checked table outlives the invocation. The
+            // captured target remains pinned until the returned fence.
+            let fence = unsafe {
+                let table = device.api.graphics_clear().ok_or(Error::DeviceLost)?;
+                (table.clear_attachment)(device.device, &dst, &op)
+            };
+            return if fence.is_null() {
+                Err(Error::DeviceLost)
+            } else {
+                Ok((device.api, fence))
+            };
+        }
         if let Some(source) = &self.resolve_src {
             let desc = |i: &image::Binding| GraphicsTarget {
                 target: i.backing.memory.bo,
@@ -552,7 +594,10 @@ impl Invocation {
             // through the final fence. The temporary records are copied now.
             let fence = unsafe {
                 match &self.region {
-                    Some(r) => (ops.resolve_region4)(device.device, &desc(source), &dst, r),
+                    Some(Region::Resolve(r)) => {
+                        (ops.resolve_region4)(device.device, &desc(source), &dst, r)
+                    }
+                    Some(Region::Clear(_)) => return Err(Error::InvalidRange),
                     None => (ops.resolve4)(device.device, &desc(source), &dst),
                 }
             };

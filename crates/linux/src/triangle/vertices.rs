@@ -252,6 +252,54 @@ fn output_span(
 }
 
 impl Device {
+    /// Clear one rectangle on the active linear color attachment. A
+    /// partial operation holds a write lease through the GPU snapshot,
+    /// restoration of all samples and the two scissored clear triangles.
+    pub fn clear_attachment_at(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        op: g31_abi::AttachmentClear,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        dst.validate(self, offset)?;
+        if !dst.buffer.transfer_data() || !op.fits(dst.size) {
+            return Err(invalid("invalid color attachment clear"));
+        }
+        let mode = if op.samples == 4 {
+            SampleMode::Layered4
+        } else {
+            SampleMode::Single
+        };
+        if op.rect == [0, 0, dst.size[0], dst.size[1]] {
+            return self.owned_pass(
+                dst,
+                offset,
+                ColorLoad::Clear(op.color),
+                &[],
+                mode,
+                None,
+                inputs,
+            );
+        }
+        let clear = crate::RectClear {
+            color: op.color,
+            color_mask: 15,
+            // validate() bounds the attachment and hence this rectangle to 16384.
+            scissor: Some(op.rect.map(|x| x as i32)),
+            ..Default::default()
+        };
+        self.owned_pass(
+            dst,
+            offset,
+            ColorLoad::Keep,
+            &[RenderOp::Clear(clear)],
+            mode,
+            None,
+            inputs,
+        )
+    }
+
     /// Prepare a private triangle stream from one GPU-resident command.
     /// The fence covers the helper's status audit and both raster slots.
     /// Its binary syncobj can be exported once JS0 has entered the kernel.
@@ -654,6 +702,74 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_clear_checks_all_sample_planes_and_the_exclusive_lease_before_work() {
+        let d = crate::submit::faults::fixture();
+        let bo = Buffer::batch_fixture(&d, 2, crate::MemoryKind::Data, 4096);
+        let target = ColorAttachment {
+            buffer: &bo,
+            size: [17, 3],
+            stride: 128,
+            bgra: true,
+        };
+        // A live reader must block an otherwise valid clear before any
+        // copy, allocation, submission or change to image validity.
+        let pin = bo.image_read().unwrap();
+        let run = |rect, samples, offset| {
+            d.clear_attachment_at(
+                target,
+                offset,
+                g31_abi::AttachmentClear {
+                    rect,
+                    color: [0, 1, 2, 3],
+                    samples,
+                },
+                &[],
+            )
+            .unwrap_err()
+            .kind()
+        };
+        for samples in [1, 4] {
+            let boundary = 4096 - 128 * 3 * samples;
+            for rect in [[0, 0, 17, 3], [16, 2, 1, 1]] {
+                assert_eq!(run(rect, samples, boundary), io::ErrorKind::WouldBlock);
+                assert_eq!(
+                    run(rect, samples, boundary + 64),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(run(rect, samples, 4), io::ErrorKind::InvalidInput);
+            }
+            for bad in [
+                [0, 0, 0, 1],
+                [17, 2, 1, 1],
+                [16, 2, 2, 1],
+                [16, 2, 1, 2],
+                [u32::MAX, 0, 1, 1],
+            ] {
+                assert_eq!(run(bad, samples, 0), io::ErrorKind::InvalidInput);
+            }
+        }
+        assert_eq!(run([0, 0, 1, 1], 2, 0), io::ErrorKind::InvalidInput);
+        drop(pin);
+        bo.begin_image_write(None).unwrap().complete();
+        let code = Buffer::batch_fixture(&d, 3, crate::MemoryKind::Code, 4096);
+        let op = g31_abi::AttachmentClear {
+            rect: [0, 0, 17, 3],
+            color: [0; 4],
+            samples: 1,
+        };
+        let executable = ColorAttachment {
+            buffer: &code,
+            ..target
+        };
+        assert_eq!(
+            d.clear_attachment_at(executable, 0, op, &[])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
     fn mapping(handle: u32) -> Mapping {
         Mapping {
             file: 1,

@@ -398,6 +398,40 @@ fn transition(app: &App, image: vk::Image, to: L) {
 }
 
 #[test]
+fn a_dynamic_load_preserves_all_four_layers_and_resolves_after_the_clear() {
+    let app = clear::host(BGRA);
+    let source = Extra::new(&app, BGRA, FOUR, AFTER);
+    let (a, r) = clear::input();
+    let colors = [app
+        .dynamic()
+        .image_view(source.view)
+        .load_op(Load::LOAD)
+        .resolve_mode(ResolveMode::AVERAGE)
+        .resolve_image_view(app.view)
+        .resolve_image_layout(L::GENERAL)];
+    // SAFETY: the live views own disjoint ranges of one allocation.
+    // Inspection admits the command stream without dispatching to hardware.
+    unsafe {
+        app.record(|| {
+            transition(&app, source.image, L::GENERAL);
+            transition(&app, app.image, L::GENERAL);
+            app.api.cmd_begin_rendering(app.cmd, &rendering(&colors));
+            app.api.cmd_clear_attachments(app.cmd, &[a], &[r]);
+            app.api.cmd_end_rendering(app.cmd);
+        })
+        .unwrap();
+        let work = queue::inspect_graphics(&stream(&app)).unwrap();
+        assert_eq!(work.len(), 2);
+        let (read, write) = work[0].accesses();
+        assert!(read.is_none());
+        assert_eq!(write.mode, Mode::ReadWrite);
+        assert_eq!(write.stage, g31_execution::Stage::ColorOutput);
+        assert_eq!(write.bytes, AFTER..1984);
+        check_order(&work[1..], false);
+    }
+}
+
+#[test]
 fn both_layout_transitions_publish_only_on_successful_queue_admission() {
     let app = App::new(RGBA, true);
     let api = &app.api;

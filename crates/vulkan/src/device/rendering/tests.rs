@@ -1,6 +1,7 @@
 //! No render device. Exercise the public handle and command APIs, and
 //! inspect captured state without ever sending a graphics job to hardware.
 use super::*;
+mod clear;
 mod imageless;
 mod msaa;
 
@@ -119,6 +120,9 @@ impl App {
     }
     fn configured(format: F, enabled: bool, imageless: bool) -> Self {
         let api = device(enabled, enabled, imageless);
+        Self::with_api(format, api)
+    }
+    fn with_api(format: F, api: ash::Device) -> Self {
         // SAFETY: all input arrays are valid for the corresponding API call.
         unsafe {
             let image = api.create_image(&image(format), None).unwrap();

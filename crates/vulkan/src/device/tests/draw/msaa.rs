@@ -113,7 +113,7 @@ fn resolve_rectangles_preserve_the_gap_and_exterior() {
 #[cfg(target_os = "linux")]
 mod workload;
 #[cfg(target_os = "linux")]
-pub(in crate::device::tests) use workload::{Mode, exercise};
+pub(in crate::device::tests) use workload::{Mode, exercise, exercise_attachments};
 
 #[cfg(target_os = "linux")]
 pub(super) use workload::{Image, Pixels};

@@ -213,6 +213,14 @@ fn graphics_reference(test: &str, mode: Option<msaa::Mode>) {
                         .unwrap();
                     assert!(props.sample_counts.contains(vk::SampleCountFlags::TYPE_4));
                     msaa::exercise(&d, dynamic, format, mode, true, coherent);
+                    if mode == msaa::Mode::Attachment {
+                        for multi in [false, true] {
+                            msaa::exercise_attachments(&d, dynamic, format, multi, true, coherent);
+                        }
+                        eprintln!(
+                            "software reference {name}, vkCmdClearAttachments dynamic={dynamic}, format={label}, 1x and 4x replay and guards verified"
+                        );
+                    }
                     if mode == msaa::Mode::Regions {
                         let command = if dynamic {
                             "vkCmdResolveImage2"

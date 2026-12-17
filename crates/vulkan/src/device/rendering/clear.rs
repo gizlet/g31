@@ -1,0 +1,76 @@
+//! One UNORM color attachment, full render area, layer zero. Rectangles
+//! stay in framebuffer coordinates and ignore pipeline scissor/write masks.
+use super::*;
+use g31_abi::AttachmentClear;
+
+fn operation(
+    a: &vk::ClearAttachment,
+    r: &vk::ClearRect,
+    size: [u32; 2],
+    samples: u32,
+) -> Result<AttachmentClear> {
+    if a.aspect_mask != vk::ImageAspectFlags::COLOR
+        || a.color_attachment != 0
+        || r.base_array_layer != 0
+        || r.layer_count != 1
+    {
+        return Err(UNSUPPORTED);
+    }
+    let vk::Rect2D { offset, extent } = r.rect;
+    let op = AttachmentClear {
+        samples,
+        color: clear_word(a.clear_value)?.to_le_bytes(),
+        rect: [
+            u32::try_from(offset.x).map_err(|_| INVALID)?,
+            u32::try_from(offset.y).map_err(|_| INVALID)?,
+            extent.width,
+            extent.height,
+        ],
+    };
+    op.fits(size).then_some(op).ok_or(INVALID)
+}
+
+pub(super) unsafe extern "system" fn record(
+    cmd: vk::CommandBuffer,
+    count: u32,
+    attachments: *const vk::ClearAttachment,
+    n: u32,
+    rects: *const vk::ClearRect,
+) {
+    // SAFETY: all caller arrays are borrowed for this recording call only.
+    // The stream copies each validated value and retains the view identity.
+    unsafe {
+        command::record_graphics(cmd, |stream, _, scope| {
+            let scope = scope.ok_or(INVALID)?;
+            let logical = cmd.get()?.device.get()?;
+            if !logical
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .is_some_and(|r| r.api.graphics_clear().is_some())
+            {
+                return Err(UNSUPPORTED);
+            }
+            if count != 1 || n == 0 || n as usize > queue::MAX_OPS {
+                return Err(INVALID);
+            }
+            let attachment = &items(attachments, count)?[0];
+            let regions = items(rects, n)?;
+            let size = scope.target.size;
+            let samples = scope.target.samples.as_raw();
+            // Validate the complete list before consuming the load clear.
+            for rect in regions {
+                operation(attachment, rect, size, samples)?;
+            }
+            scope.flush_load(stream)?;
+            for rect in regions {
+                let clear = operation(attachment, rect, size, samples)?;
+                stream
+                    .graphics(graphics::Recorded::attachment_clear(scope, clear))
+                    .map_err(error)?;
+            }
+            Ok(())
+        });
+    }
+}

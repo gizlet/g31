@@ -222,7 +222,8 @@ pub(crate) fn render() -> Option<Arc<Render>> {
                     & !(g31_abi::GRAPHICS_PARAMETERS
                         | g31_abi::GRAPHICS_INDEXED
                         | g31_abi::GRAPHICS_INDIRECT
-                        | g31_abi::GRAPHICS_COUNT),
+                        | g31_abi::GRAPHICS_COUNT
+                        | g31_abi::GRAPHICS_CLEAR),
             ),
             fence_status: poll,
             fence_destroy: destroy,

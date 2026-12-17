@@ -1,7 +1,9 @@
 //! Shared between the loader recorder, software reference and separately
 //! gated hardware test. Only the last two read pixels. The 4x image remains opaque.
 use super::*;
+mod clear;
 mod regions;
+pub(in crate::device::tests) use clear::exercise_attachments;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(in crate::device::tests) enum Mode {
@@ -207,7 +209,12 @@ impl Image {
     }
 }
 
-unsafe fn pass(d: &ash::Device, format: vk::Format, mode: Mode) -> vk::RenderPass {
+unsafe fn pass(
+    d: &ash::Device,
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
+    resolve_color: bool,
+) -> vk::RenderPass {
     let attachment = vk::AttachmentDescription::default()
         .format(format)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -215,7 +222,7 @@ unsafe fn pass(d: &ash::Device, format: vk::Format, mode: Mode) -> vk::RenderPas
         .final_layout(L::GENERAL);
     let views = [
         attachment
-            .samples(vk::SampleCountFlags::TYPE_4)
+            .samples(samples)
             .load_op(vk::AttachmentLoadOp::CLEAR),
         attachment
             .samples(vk::SampleCountFlags::TYPE_1)
@@ -228,7 +235,7 @@ unsafe fn pass(d: &ash::Device, format: vk::Format, mode: Mode) -> vk::RenderPas
         .attachment(1)
         .layout(L::COLOR_ATTACHMENT_OPTIMAL)];
     let mut sub = vk::SubpassDescription::default().color_attachments(&color);
-    let count = if mode == Mode::Attachment {
+    let count = if resolve_color {
         sub = sub.resolve_attachments(&resolve);
         2
     } else {
@@ -282,7 +289,7 @@ pub(in crate::device::tests) fn exercise(
         let pass = if dynamic {
             vk::RenderPass::null()
         } else {
-            pass(d, format, mode)
+            pass(d, format, vk::SampleCountFlags::TYPE_4, inline)
         };
         let (vertices, mem) = vertex_buffer(d, coherent);
         let pool = d

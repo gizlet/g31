@@ -220,6 +220,21 @@ compute_test!(packaged_compute_direct_dynamic, true, Direct);
 compute_test!(packaged_compute_indirect, false, Indirect);
 compute_test!(packaged_compute_indirect_dynamic, true, Indirect);
 #[test]
+#[ignore = "submits in-pass rectangle clears and checks all pixels and guards through the staged ICD"]
+fn packaged_clear_attachments() {
+    graphics(|d, dynamic, mask| {
+        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM] {
+            for multi in [false, true] {
+                draw::msaa::exercise_attachments(d, dynamic, format, multi, true, mask);
+            }
+        }
+        eprintln!(
+            "G31 Vulkan vkCmdClearAttachments dynamic={dynamic} verified RGBA8/BGRA8 1x/4x replay and guards"
+        );
+    })
+}
+
+#[test]
 #[ignore = "requires the staged ICD, explicit G31 render node and offscreen GPU work"]
 fn packaged_resolve() {
     graphics(|d, dynamic, mask| {

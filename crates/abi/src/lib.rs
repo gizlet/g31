@@ -70,6 +70,7 @@ pub const GL_OCCLUSION: u64 = 1 << 43;
 /// The framebuffer replay table appends an optional FBO binding operation.
 pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
 pub const COMPUTE_SCATTER: u64 = 1 << 45;
+pub const GRAPHICS_CLEAR: u64 = 1 << 46;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
@@ -79,6 +80,7 @@ pub const OCCLUSION_RETRY: i32 = 2;
 pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
 pub const SCATTER_FEATURES: u64 = ATOMIC_FEATURES | COMPUTE_SCATTER;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
+pub const GRAPHICS_CLEAR_FEATURES: u64 = GRAPHICS_COUNT_FEATURES | GRAPHICS_CLEAR;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
 pub const INDIRECT_INSTANCES: u32 = 4;
@@ -345,7 +347,51 @@ pub struct GraphicsCount {
     ) -> Handle,
 }
 
+/// Storage coordinates [x,y,width,height] and logical RGBA bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct AttachmentClear {
+    pub rect: [u32; 4],
+    pub color: [u8; 4],
+    pub samples: u32,
+}
+
+impl AttachmentClear {
+    pub fn fits(self, size: [u32; 2]) -> bool {
+        matches!(self.samples, 1 | 4)
+            && (0..2).all(|i| {
+                self.rect[i + 2] != 0
+                    && self.rect[i]
+                        .checked_add(self.rect[i + 2])
+                        .is_some_and(|v| v <= size[i])
+            })
+    }
+}
+
+#[repr(C)]
+pub struct GraphicsClear {
+    pub base: GraphicsCount,
+    pub clear_attachment:
+        unsafe extern "C" fn(Handle, *const GraphicsTarget, *const AttachmentClear) -> Handle,
+}
+
 impl Api {
+    /// # Safety
+    /// Every advertised prefix and suffix must remain valid through the borrow.
+    pub unsafe fn graphics_clear(&self) -> Option<&GraphicsClear> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_CLEAR_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.graphics)().cast::<GraphicsClear>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The provider retains the complete immutable table for each bit
     /// negotiated in the root header. Never borrow a tail from a prefix.
@@ -1382,6 +1428,13 @@ mod tests {
         assert_eq!(size_of::<GraphicsCount>(), 120);
         assert_eq!(std::mem::offset_of!(GraphicsCount, base), 0);
         assert_eq!(std::mem::offset_of!(GraphicsCount, submit_count), 112);
+        assert_eq!(GRAPHICS_CLEAR, 1 << 46);
+        assert_eq!(size_of::<AttachmentClear>(), 24);
+        assert_eq!(std::mem::offset_of!(AttachmentClear, color), 16);
+        assert_eq!(std::mem::offset_of!(AttachmentClear, samples), 20);
+        assert_eq!(size_of::<GraphicsClear>(), 128);
+        assert_eq!(std::mem::offset_of!(GraphicsClear, base), 0);
+        assert_eq!(std::mem::offset_of!(GraphicsClear, clear_attachment), 120);
         assert_eq!(size_of::<CountDraw>(), 112);
         assert_eq!(std::mem::offset_of!(CountDraw, base), 0);
         assert_eq!(std::mem::offset_of!(CountDraw, count_buffer), 96);

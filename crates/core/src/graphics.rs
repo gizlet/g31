@@ -37,12 +37,48 @@ const INDIRECT: g31_abi::GraphicsIndirect = g31_abi::GraphicsIndirect {
     base: INDEXED,
     submit_indirect: indirect::submit,
 };
-static COUNT: g31_abi::GraphicsCount = g31_abi::GraphicsCount {
+const COUNT: g31_abi::GraphicsCount = g31_abi::GraphicsCount {
     base: INDIRECT,
     submit_count: indirect::submit_count,
 };
+static CLEAR: g31_abi::GraphicsClear = g31_abi::GraphicsClear {
+    base: COUNT,
+    clear_attachment,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&COUNT).cast()
+    std::ptr::from_ref(&CLEAR).cast()
+}
+
+unsafe extern "C" fn clear_attachment(
+    device: Handle,
+    target: *const GraphicsTarget,
+    op: *const g31_abi::AttachmentClear,
+) -> Handle {
+    if device.is_null()
+        || !device.cast::<Device>().is_aligned()
+        || target.is_null()
+        || !target.is_aligned()
+        || op.is_null()
+        || !op.is_aligned()
+    {
+        return null_mut();
+    }
+    // SAFETY: the caller retains the immutable input records and both
+    // tokens through the call. The GPU jobs take their own buffer leases.
+    let (dst, op) = unsafe { (&*target, *op) };
+    let size = [dst.width, dst.height];
+    if !op.fits(size) || end(dst, op.samples).is_none() || !dst.target.cast::<Buffer>().is_aligned()
+    {
+        return null_mut();
+    }
+    let (device, buffer) = unsafe { (&*device.cast::<Device>(), &*dst.target.cast::<Buffer>()) };
+    let target = ColorAttachment {
+        buffer,
+        size,
+        stride: dst.row_pitch,
+        bgra: dst.bgra != 0,
+    };
+    crate::fence::issue(|| device.clear_attachment_at(target, dst.target_offset as u32, op, &[]))
 }
 
 unsafe extern "C" fn gpu_revision(device: Handle) -> u32 {

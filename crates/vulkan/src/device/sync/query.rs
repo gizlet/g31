@@ -200,15 +200,10 @@ unsafe fn record_timestamp(
                 return Err(UNSUPPORTED);
             }
             let range = pool.range(index, 1)?;
-            if let Some(scope) = scope
-                && scope.clear.is_some()
-            {
+            if let Some(scope) = scope {
                 // A pass can start with a deferred load clear. The marker
                 // must not leapfrog it or cause the next draw to clear twice.
-                stream
-                    .graphics(graphics::Recorded::finish(scope))
-                    .map_err(error)?;
-                scope.clear = None;
+                scope.flush_load(stream)?;
             }
             stream
                 .query(Recorded::new(pool, range, Action::Write), &[])

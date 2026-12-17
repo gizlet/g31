@@ -8,6 +8,7 @@ use vk::{
     ImageUsageFlags as U, SampleCountFlags as Samples,
 };
 
+mod clear;
 mod framebuffer;
 mod pass;
 #[cfg(test)]
@@ -259,6 +260,16 @@ struct Resolve {
 }
 
 impl Scope {
+    pub(super) fn flush_load(&mut self, stream: &queue::Buffer) -> Result {
+        if self.clear.is_some() {
+            stream
+                .graphics(graphics::Recorded::finish(self))
+                .map_err(error)?;
+            self.clear = None;
+        }
+        Ok(())
+    }
+
     pub fn capture(&self) -> Target {
         self.references.clone()
     }
@@ -411,6 +422,7 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdEndRenderPass2" => entry!(pass::end2, vk::PFN_vkCmdEndRenderPass2),
         b"vkCmdBeginRendering" => entry!(begin_dynamic, vk::PFN_vkCmdBeginRendering),
         b"vkCmdEndRendering" => entry!(end_dynamic, vk::PFN_vkCmdEndRendering),
+        b"vkCmdClearAttachments" => entry!(clear::record, vk::PFN_vkCmdClearAttachments),
         _ => None,
     }
 }

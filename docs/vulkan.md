@@ -100,6 +100,31 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
+## In-pass color clears
+
+The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)
+accepts `vkCmdClearAttachments` inside an inline render pass or dynamic
+rendering. The supported scope has one RGBA8 or BGRA8 UNORM attachment
+at color index zero and one layer. Each rectangle must lie within the
+full-image render area. Only one or four samples are supported. Depth,
+stencil and additional layers remain outside this path.
+
+The optional `G31_GRAPHICS_CLEAR` feature (bit 46) appends a callback
+after the counted draw table. Each operation copies its rectangle and
+logical RGBA bytes at recording. The command stream applies any pending
+load clear once, preserves draw order and resolves at the end of the pass.
+The [Linux backend](../crates/linux/src/triangle/vertices.rs) preserves all
+samples for a partial rectangle using a GPU snapshot and scissored clear
+triangles. The queue tracks the full backing range as a color read/write.
+The clear ignores the bound pipeline's sample mask.
+
+The [replay workload](../crates/vulkan/src/device/tests/draw/msaa/workload/clear.rs)
+submits two primaries in A/B/A order. It clears before and after a draw,
+including a single corner pixel, and tests a partial sample mask. The
+loader checks the ordered private callbacks. Lavapipe and the separate
+board test `device::tests::board::packaged_clear_attachments` compare all
+128 pixels and both allocation guards on each replay.
+
 ## Image event dependencies
 
 The [event recorder](../crates/vulkan/src/device/sync/event.rs) retains

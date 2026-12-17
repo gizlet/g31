@@ -31,6 +31,8 @@ impl Image {
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
     Clear(Image, [u8; 4]),
+    Clear4(Image, [u8; 4]),
+    Rect(Image, g31_abi::AttachmentClear),
     Sample(sampled::Capture),
     Draw {
         vertex: u64,
@@ -60,10 +62,15 @@ unsafe fn draw(program: Token, info: *const GraphicsDraw, coverage: Option<(u32,
         && program.is_null()
         && info.vertices.is_null()
         && info.vertex_count == 0
-        && coverage.is_none()
+        && matches!(coverage, None | Some((15, 0)))
         && let Some(color) = unsafe { info.clear.cast::<[u8; 4]>().as_ref() }
     {
-        return log(Event::Clear(
+        let clear = if coverage.is_some() {
+            Event::Clear4
+        } else {
+            Event::Clear
+        };
+        return log(clear(
             Image {
                 token: info.target.addr(),
                 offset: info.target_offset,
@@ -171,8 +178,20 @@ unsafe extern "C" fn resolve_region4(
     ))
 }
 
+unsafe extern "C" fn clear_attachment(
+    _: Token,
+    target: *const GraphicsTarget,
+    op: *const g31_abi::AttachmentClear,
+) -> Token {
+    // SAFETY: the work item owns both inputs through this call.
+    let (Some(target), Some(op)) = (unsafe { target.as_ref() }, unsafe { op.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    log(Event::Rect(Image::capture(target), *op))
+}
+
 pub(super) extern "C" fn table() -> *const Graphics {
-    static GRAPHICS: OnceLock<g31_abi::GraphicsCount> = OnceLock::new();
+    static GRAPHICS: OnceLock<g31_abi::GraphicsClear> = OnceLock::new();
     // SAFETY: negotiate the extended table before borrowing its compiler.
     let Some(api) = (unsafe {
         g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_COUNT_FEATURES)
@@ -181,26 +200,29 @@ pub(super) extern "C" fn table() -> *const Graphics {
         return ptr::null();
     };
     let api = &api.base.base.base;
-    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsCount {
-        submit_count: indirect::submit_count,
-        base: g31_abi::GraphicsIndirect {
-            submit_indirect: indirect::submit,
-            base: g31_abi::GraphicsIndexed {
-                gather: direct::indexed::gather,
-                base: g31_abi::GraphicsParameters {
-                    compile_draw: direct::compile,
-                    submit_draw: direct::submit,
-                    base: Graphics {
-                        compile: api.base.compile,
-                        destroy: direct::destroy,
-                        submit,
-                        submit4,
-                        resolve4,
-                        resolve_region4,
-                        sampled_binding: api.base.sampled_binding,
-                        submit_sampled: sampled::submit,
-                        blit_sampled: sampled::blit,
-                        gpu_revision: crate::device::graphics::fixture_gpu_revision,
+    ptr::from_ref(GRAPHICS.get_or_init(|| g31_abi::GraphicsClear {
+        clear_attachment,
+        base: g31_abi::GraphicsCount {
+            submit_count: indirect::submit_count,
+            base: g31_abi::GraphicsIndirect {
+                submit_indirect: indirect::submit,
+                base: g31_abi::GraphicsIndexed {
+                    gather: direct::indexed::gather,
+                    base: g31_abi::GraphicsParameters {
+                        compile_draw: direct::compile,
+                        submit_draw: direct::submit,
+                        base: Graphics {
+                            compile: api.base.compile,
+                            destroy: direct::destroy,
+                            submit,
+                            submit4,
+                            resolve4,
+                            resolve_region4,
+                            sampled_binding: api.base.sampled_binding,
+                            submit_sampled: sampled::submit,
+                            blit_sampled: sampled::blit,
+                            gpu_revision: crate::device::graphics::fixture_gpu_revision,
+                        },
                     },
                 },
             },
@@ -266,6 +288,7 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         c"vkCreateGraphicsPipelines",
         c"vkCmdBindVertexBuffers",
         c"vkCmdDraw",
+        c"vkCmdClearAttachments",
         c"vkCmdBeginRendering",
         c"vkCmdEndRendering",
         c"vkCmdBeginRenderPass",
@@ -332,6 +355,14 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
             )
         });
         assert_eq!(got, [triangle(source, Some(msaa::PASSES[0])), a, b]);
+        for multi in [false, true] {
+            msaa::exercise_attachments(&api, dynamic, format, multi, false, 1);
+            check_clear_replay(multi, bgra);
+        }
+        let label = if bgra { "BGRA8" } else { "RGBA8" };
+        eprintln!(
+            "loader vkCmdClearAttachments dynamic={dynamic}, format={label}, 1x and 4x A/B/A callbacks verified"
+        );
     }
     sampled::exercise(&api, dynamic);
     unsafe { api.destroy_device(None) };
@@ -342,4 +373,46 @@ pub(super) unsafe fn exercise(device: vk::Device, gpa: vk::PFN_vkGetDeviceProcAd
         "vkCmdResolveImage"
     };
     eprintln!("loader command={command}, 4x region callbacks verified");
+}
+
+fn check_clear_replay(multi: bool, bgra: bool) {
+    let got = std::mem::take(&mut *LOGGED.lock().unwrap());
+    let Event::Rect(target, _) = got[1] else {
+        panic!("missing first rectangle")
+    };
+    let image = expected(bgra, target.token, if multi { 128 } else { 64 });
+    let mut want = Vec::new();
+    for value in [0, 255, 0] {
+        let clear = if multi { Event::Clear4 } else { Event::Clear };
+        let rect = |rect, color| {
+            Event::Rect(
+                image,
+                g31_abi::AttachmentClear {
+                    rect,
+                    color,
+                    samples: if multi { 4 } else { 1 },
+                },
+            )
+        };
+        let mut draw = triangle(image, multi.then_some((5, false)));
+        let Event::Draw { load, .. } = &mut draw else {
+            unreachable!()
+        };
+        *load = None;
+        want.extend([
+            clear(image, [0, 255, 0, 255]),
+            rect([4, 1, 6, 5], [255, 0, value, 255]),
+            draw,
+            rect([5, 2, 2, 3], [0, value, 255, 255]),
+            rect([15, 7, 1, 1], [0, value, 255, 255]),
+        ]);
+        if multi {
+            let Event::Resolve(_, dst) = got[5] else {
+                panic!("missing resolve")
+            };
+            want.push(Event::Resolve(image, expected(bgra, dst.token, 64)));
+        }
+    }
+    assert_eq!(got, want);
+    assert_eq!(LIVE.load(Ordering::SeqCst), 0);
 }

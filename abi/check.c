@@ -13,6 +13,13 @@ _Static_assert(G31_GRAPHICS_COUNT==(UINT64_C(1)<<39),"count graphics feature");
 _Static_assert(sizeof(struct g31_graphics_count)==120,"count graphics table");
 _Static_assert(offsetof(struct g31_graphics_count,base)==0,"indirect graphics prefix");
 _Static_assert(offsetof(struct g31_graphics_count,submit_count)==112,"count graphics tail");
+_Static_assert(G31_GRAPHICS_CLEAR==(UINT64_C(1)<<46),"attachment clear feature");
+_Static_assert(sizeof(struct g31_attachment_clear)==24,"attachment clear input");
+_Static_assert(offsetof(struct g31_attachment_clear,color)==16,"logical color");
+_Static_assert(offsetof(struct g31_attachment_clear,samples)==20,"attachment samples");
+_Static_assert(sizeof(struct g31_graphics_clear)==128,"attachment clear table");
+_Static_assert(offsetof(struct g31_graphics_clear,base)==0,"count prefix");
+_Static_assert(offsetof(struct g31_graphics_clear,clear_attachment)==120,"attachment clear tail");
 _Static_assert(sizeof(struct g31_count_draw)==112,"count draw");
 _Static_assert(offsetof(struct g31_count_draw,base)==0,"indirect draw prefix");
 _Static_assert(offsetof(struct g31_count_draw,count_buffer)==96,"count buffer");
@@ -1156,6 +1163,9 @@ int main(void) {
     const struct g31_count_draw counted={.base=command,.count_offset=4};
     if (!count_ops->submit_count || count_ops->submit_count(NULL,NULL,NULL,NULL,NULL) ||
         count_ops->submit_count(NULL,NULL,NULL,&counted,NULL)) return 27;
+    if (g31_get_api_v1(1,0,sizeof(*api),G31_GRAPHICS_CLEAR)!=h) return 28;
+    const struct g31_graphics_clear *clear_ops=(const void *)graphics;
+    if (!clear_ops->clear_attachment || clear_ops->clear_attachment(NULL,NULL,NULL)) return 28;
     if (g31_get_api_v1(1,0,144,G31_LINEAR|G31_PRIME) != h || !api->transfer_buffer ||
         api->transfer_buffer(NULL,NULL,0,NULL,0,4,0,NULL)) return 11;
     const struct g31_compute_uniforms *compute=(const struct g31_compute_uniforms *)api->compute();
