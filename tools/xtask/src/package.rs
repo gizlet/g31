@@ -380,7 +380,7 @@ pub fn gles_reference() -> Result<()> {
             &dir.join(format!("{fixture}-record")),
             name,
             verify,
-            fixture != "images",
+            fixture,
         )?;
     }
     for fixture in [
@@ -484,7 +484,7 @@ fn record_fixture(
     app: &Path,
     name: &str,
     verify: fn(&str) -> Result<()>,
-    uses_ubo: bool,
+    fixture: &str,
 ) -> Result<()> {
     let runtime = Path::new("dist/runtime/lib").canonicalize()?;
     let core = LIBS[0].1;
@@ -509,7 +509,8 @@ fn record_fixture(
         "unexpected {name} recorder linkage {:?}",
         elf.libraries
     );
-    let check = |general: bool| -> Result<String> {
+    let uses_ubo = fixture != "images";
+    let check = |general: bool, full_view: bool| -> Result<String> {
         let mut command = Command::new("timeout");
         command
             .arg("30")
@@ -520,20 +521,35 @@ fn record_fixture(
         if general {
             command.env("G31_GL_UBO_GATHER", "general");
         }
+        if full_view {
+            command.env("G31_GL_TEXEL_EXTENT", "full");
+        }
         let output = command.output()?;
         eprint!("{}", String::from_utf8_lossy(&output.stderr));
         ensure!(
             output.status.success(),
-            "G31 {name} recorder returned {} (general={general})",
+            "G31 {name} recorder returned {} (general={general} full_view={full_view})",
             output.status
         );
         let log = String::from_utf8(output.stdout)?;
         verify(&log)?;
         Ok(log)
     };
-    let direct = check(false)?;
+    let direct = check(false, false)?;
     if uses_ubo {
-        ensure!(direct == check(true)?, "inconsistent {name} recordings");
+        ensure!(
+            direct == check(true, false)?,
+            "inconsistent {name} recordings"
+        );
+    }
+    if fixture == "texels" {
+        for general in [false, true] {
+            ensure!(
+                direct == check(general, true)?,
+                "inconsistent count-only and full-view texture recordings"
+            );
+        }
+        println!("G31 texture size recording matched full storage in both UBO modes");
     }
     print!("{direct}");
     if uses_ubo {

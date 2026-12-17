@@ -815,8 +815,19 @@ the descriptor bytes, ownership, renderer state and relocations.
 
 The [application test](../crates/egl/tests/texels.c) draws ten rows using
 two instances per call, replaces storage, reuses a deleted buffer name
-and changes the selector. CI runs the packaged recorder in both UBO
-modes and checks pixels separately at two llvmpipe vector widths.
+and changes the selector. A second fragment program only queries
+`textureSize`. Before the single readback it draws four more rows for
+A, B, resized B and A again. The red bytes must be 3, 9, 5 and 3 even
+after A grows to 13 texels and both stores are deleted. The last two
+rows must retain the clear. CI records both texture-size paths in
+both UBO modes without a device. Its separate llvmpipe checks use two
+vector widths and cannot supply hardware evidence.
+
+For board readback, run the packaged selector fixture with `--board`
+for desktop core and GLES, and `--compat-board` for desktop compatibility.
+Supply the explicit render node in both cases. Run each with
+`G31_GL_TEXEL_EXTENT` unset and again with `G31_GL_TEXEL_EXTENT=full`.
+Only the board modes report the requested path after pixel comparison.
 The [batch test](../crates/linux/src/triangle/batch/tests/texels.rs)
 decodes the chained fragment jobs. A separate [indexed application](../crates/egl/tests/flat.c)
 uses different positions per instance.

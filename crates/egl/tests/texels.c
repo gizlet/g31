@@ -104,13 +104,64 @@ static bool stripe(unsigned row, GLuint name, GLenum format, int count, GLint pi
     return true;
 }
 
+/* No texelFetch or block in this program. Encode the number of complete
+ * RGBA8 texels directly in the red byte. Blue and alpha distinguish an
+ * actual draw from the untouched clear rows. */
+static bool extent_only(unsigned profile, GLuint a, GLuint b)
+{
+    GLuint p = glCreateProgram();
+    TEST(p && attach(p, GL_VERTEX_SHADER, profile));
+    const char *parts[] = {
+        version[profile],
+        profile == ES ? "uniform highp samplerBuffer src;\n" : "uniform samplerBuffer src;\n",
+        "out vec4 result;\n"
+        "void main(){int n=textureSize(src);"
+        "result=vec4(float(n)*0.00392156862745,0.0,1.0,1.0);}\n"
+    };
+    TEST(shader_source(p, GL_FRAGMENT_SHADER, profile, 3, parts));
+    TEST(link_program(p, profile));
+    GLint src = glGetUniformLocation(p, "src");
+    TEST(src >= 0);
+    glUniform1i(src, UNIT);
+
+    /* A -> B -> resized B (no reattach) -> original A. Change A once
+     * more before readback. No recorded row should see the final 13. */
+    const GLuint stores[] = {a, b, b, a};
+    const GLsizeiptr sizes[] = {15, 39, 23, 0};
+    const GLint widths[] = {3, 9, 5, 3};
+    GLubyte poison[55];
+    memset(poison, 0x7d, sizeof(poison));
+    for (unsigned i = 0; i < 4; ++i) {
+        glBindBuffer(TBO, stores[i]);
+        if (sizes[i])
+            glBufferData(TBO, sizes[i], poison, GL_DYNAMIC_DRAW);
+        if (i != 2)
+            glTexBuffer(TBO, GL_RGBA8, stores[i]);
+        TEST(level(GL_TEXTURE_BUFFER_DATA_STORE_BINDING, (GLint)stores[i]));
+        TEST(level(GL_TEXTURE_WIDTH, widths[i]));
+        glViewport(0, 10 + (GLint)i, SIDE, 1);
+        glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL, 1);
+        CHECK_GL();
+#ifdef G31_UBO_RECORD
+        TEST(dispatch->pending());
+#endif
+    }
+    glBufferData(TBO, sizeof(poison), poison, GL_DYNAMIC_DRAW);
+    TEST(level(GL_TEXTURE_WIDTH, 13));
+    glUseProgram(0);
+    glDeleteProgram(p);
+    CHECK_GL();
+    return true;
+}
+
 #ifndef G31_UBO_RECORD
 static bool pixels(void)
 {
     static const GLubyte expected[SIDE][4] = {
         {21, 43, 65, 87},   {91, 113, 135, 157},  {43, 0, 0, 255},  {0, 0, 255, 255},
         {0, 255, 255, 255}, {233, 201, 179, 161}, {21, 43, 65, 87}, {17, 69, 101, 255},
-        {7, 13, 19, 31},    {137, 0, 0, 255}};
+        {7, 13, 19, 31},    {137, 0, 0, 255},
+        {3, 0, 255, 255},   {9, 0, 255, 255},     {5, 0, 255, 255},  {3, 0, 255, 255}};
     GLubyte data[SIDE][SIDE][4] = {0};
     glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, data);
     CHECK_GL();
@@ -237,6 +288,7 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
         glTexBuffer(TBO, GL_R8, replacement_name);
     }
     TEST(stripe(9, replacement_name, GL_R8, ranged ? 5 : 640, 4));
+    TEST(extent_only(profile, replacement_name, b));
     /* No flush or intermediate readback. Last mutations must not replace
      * any source retained by a previously recorded draw. */
     GLint last = 0;
@@ -248,6 +300,12 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     CHECK_GL();
 #ifndef G31_UBO_RECORD
     TEST(pixels());
+    if (!reference) {
+        const char *request = getenv("G31_GL_TEXEL_EXTENT");
+        const bool full = request && !strcmp(request, "full");
+        printf("G31 diagnostic extent-only %s request=%s widths=3/9/5/3 final=13 pixels=64\n",
+               label[profile], full ? "full" : "default");
+    }
 #endif
     const void *data = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(selectors), GL_MAP_READ_BIT);
     TEST(data);
@@ -259,7 +317,7 @@ static bool probe(unsigned profile, bool reference, unsigned scene)
     glDeleteProgram(p);
     CHECK_GL();
     printf(PREFIX "selector %s formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=%u "
-                  "picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=%s ubo=320 " RESULT "\n",
+                  "picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=%s ubo=320 extent=3/9/5/3 final=13 " RESULT "\n",
            label[profile], ranged ? 2u : 0u, reused ? "reused" : "fresh");
     return true;
 }

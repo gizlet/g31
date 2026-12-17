@@ -103,7 +103,7 @@ fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Re
         }
         let ranges = if profile == "GLES" { 2 } else { 0 };
         let expected = format!(
-            "{prefix}selector {profile} formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges={ranges} picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 {result}"
+            "{prefix}selector {profile} formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges={ranges} picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 {result}"
         );
         let observed = lines.next().context("missing texture selector result")?;
         ensure!(
@@ -131,16 +131,16 @@ fn verify(log: &str, bits: Option<&str>, compat: bool, selector: Selector) -> Re
 mod tests {
     use super::*;
     const GL:&str="CPU reference GL core vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
-selector GL core formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pixels=256
+selector GL core formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pixels=256
 CPU reference GLES vendor=Mesa/X.org renderer=llvmpipe (LLVM, 128 bits)
-selector GLES formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=2 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pixels=256
+selector GLES formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=2 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pixels=256
 texture selectors verified profiles=2";
     const COMPAT:&str="CPU reference GL compat vendor=Mesa renderer=llvmpipe (LLVM, 128 bits)
-selector GL compat formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pixels=256
+selector GL compat formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pixels=256
 texture selectors verified profiles=1";
-    const CPU:&str="G31 record selector GL core formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pending=1 pixels=not-read
-G31 record selector GLES formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=2 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pending=1 pixels=not-read
-G31 record selector GL compat formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 pending=1 pixels=not-read
+    const CPU:&str="G31 record selector GL core formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pending=1 pixels=not-read
+G31 record selector GLES formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=2 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pending=1 pixels=not-read
+G31 record selector GL compat formats=R8/RGBA8/RGBA32F draws=10 instances=20 ranges=0 picks=1/3/5/2/4/0/1/1/2/4 orphan=4-5 reattach=4-6 name=reused ubo=320 extent=3/9/5/3 final=13 pending=1 pixels=not-read
 G31 record texture selectors verified profiles=3";
 
     #[test]
@@ -162,6 +162,8 @@ G31 record texture selectors verified profiles=3";
                 "reattach=",
                 "name=",
                 "ubo=",
+                "extent=3/9/5/3",
+                "final=13",
                 "pixels=",
                 "profiles=",
             ] {
@@ -188,6 +190,8 @@ G31 record texture selectors verified profiles=3";
             ("name=reused", "name=fresh"),
             ("GL compat", "GL core"),
             ("orphan=4-5", "orphan=4-4"),
+            ("extent=3/9/5/3", "extent=3/5/5/3"),
+            ("final=13", "final=3"),
             ("profiles=3", "profiles=2"),
         ] {
             assert!(recorded(&CPU.replacen(from, to, 1)).is_err(), "{from}");
