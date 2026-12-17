@@ -24,6 +24,15 @@ fn instructions(code: &[u8]) -> io::Result<impl Iterator<Item = (u32, u32)> + '_
 }
 
 pub(super) fn validate(p: &Program) -> io::Result<()> {
+    if p.raster_validated() {
+        return Ok(());
+    }
+    validate_uncached(p)?;
+    p.mark_raster_validated();
+    Ok(())
+}
+
+fn validate_uncached(p: &Program) -> io::Result<()> {
     if p.vertex_only() {
         return Err(invalid("expected a complete raster program"));
     }

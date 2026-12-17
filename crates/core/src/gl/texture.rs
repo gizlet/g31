@@ -235,6 +235,20 @@ impl Sample {
             })
     }
 
+    fn owned_utiled(&self, texture: &Texture) -> bool {
+        if self.owned_pyramid(texture) {
+            return true;
+        }
+        self.chain.is_none()
+            && self.level.size[0] >= 32
+            && self.level.size[1] >= 32
+            && matches!(self.level.internal, RGBA | RGBA8)
+            && matches!(self.level.source, Source::Owned(_))
+            && texture
+                .at(0)
+                .is_some_and(|original| Arc::ptr_eq(&self.level, original))
+    }
+
     fn tiled_upload(
         &self,
         device: &Device,
@@ -1025,7 +1039,7 @@ impl Units {
         if self.utiled
             && let Some(ref mut sample) = snapshot
         {
-            sample.utiled = sample.owned_pyramid(&texture);
+            sample.utiled = sample.owned_utiled(&texture);
         }
         Ok(snapshot)
     }

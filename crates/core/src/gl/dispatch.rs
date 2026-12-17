@@ -175,10 +175,15 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         };
         binding.clear_pool = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
             && enabled("G31_GL_CLEAR_POOL");
-        binding.batch_pool = Some(if binding.clear_pool {
+        let pool = if binding.clear_pool {
             pool.with_mixed_retention()
         } else {
             pool
+        };
+        binding.batch_pool = Some(if std::env::var_os("G31_LEGACY_POOL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            pool
+        } else {
+            pool.with_fast_cache()
         });
     }
     binding.mesh_lists = binding.indexed_lists

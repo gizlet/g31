@@ -110,9 +110,18 @@ pub struct Program {
     capture: Option<FeedbackProgram>,
     polygon: Option<Box<polygon::Recipe>>,
     polygon_input: bool,
+    raster_validated: std::sync::atomic::AtomicBool,
 }
 
 impl Program {
+    pub fn raster_validated(&self) -> bool {
+        self.raster_validated
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn mark_raster_validated(&self) {
+        self.raster_validated
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     /// Both stages, each with its own prefetch window. VS starts at 0.
     pub fn code(&self) -> &[u8] {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
@@ -1970,6 +1979,7 @@ fn link_bound(
         polygon: (vertex.language != Language::Spirv && attributes.is_empty())
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
         polygon_input: false,
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
         flat_mask: u8::from(

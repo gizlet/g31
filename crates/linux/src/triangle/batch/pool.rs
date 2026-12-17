@@ -13,6 +13,7 @@ enum MeshMode {
 #[derive(Clone, Default)]
 pub struct BatchPool {
     slots: Arc<Mutex<[Option<Entry>; 2]>>,
+    fast: Option<Arc<Mutex<FastCache>>>,
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
@@ -20,9 +21,214 @@ pub struct BatchPool {
 }
 mod ordered;
 
+const FAST_DATA_BUDGET: u64 = 32 << 20;
+const FAST_CODE_BUDGET: u64 = 8 << 20;
+const FAST_HEAP_BUDGET: u64 = 128 << 20;
+const FAST_DATA_SLOTS: usize = 16;
+const FAST_CODE_SLOTS: usize = 8;
+const FAST_HEAP_SLOTS: usize = 4;
+
+struct RetiredBo {
+    bo: Buffer,
+    finish: Fence,
+}
+
+struct RetiredCode {
+    bo: Buffer,
+    finish: Fence,
+    hash: u64,
+    source: Vec<u8>,
+}
+
+#[derive(Default)]
+struct FastCache {
+    data: Vec<RetiredBo>,
+    code: Vec<RetiredCode>,
+    heaps: Vec<RetiredBo>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl FastCache {
+    fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+        let max_bytes = needed.saturating_mul(2).max(65536);
+        let mut guard = cache.try_lock().ok()?;
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, item) in guard.data.iter().enumerate() {
+            let sz = item.bo.size();
+            if item.bo.file_id() == d.id()
+                && sz >= u64::from(needed)
+                && sz <= u64::from(max_bytes)
+                && item.finish.status() == Status::Success
+                && best.is_none_or(|(_, bsz)| sz < bsz)
+            {
+                best = Some((idx, sz));
+            }
+        }
+        let (idx, _) = best?;
+        let mut item = guard.data.swap_remove(idx);
+        drop(guard);
+        if item.finish.belongs_to(d)
+            && !d.is_lost()
+            && item
+                .bo
+                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::Data)
+        {
+            item.bo.mark_retired();
+            return Some(item.bo);
+        }
+        None
+    }
+
+    fn take_heap(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+        let max_bytes = needed.saturating_mul(2);
+        let mut guard = cache.try_lock().ok()?;
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, item) in guard.heaps.iter().enumerate() {
+            let sz = item.bo.size();
+            if item.bo.file_id() == d.id()
+                && sz >= u64::from(needed)
+                && sz <= u64::from(max_bytes)
+                && item.finish.status() == Status::Success
+                && best.is_none_or(|(_, bsz)| sz < bsz)
+            {
+                best = Some((idx, sz));
+            }
+        }
+        let (idx, _) = best?;
+        let mut item = guard.heaps.swap_remove(idx);
+        drop(guard);
+        if item.finish.belongs_to(d)
+            && !d.is_lost()
+            && item
+                .bo
+                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::TilerHeap)
+        {
+            item.bo.mark_retired();
+            return Some(item.bo);
+        }
+        None
+    }
+
+    fn take_code(cache: &Mutex<Self>, d: &Device, source: &[u8], hash: u64) -> Option<(Buffer, bool)> {
+        let needed = u32::try_from(source.len()).ok()?;
+        let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
+        let mut guard = cache.try_lock().ok()?;
+        // Prefer exact code match to skip code.write().
+        let exact = guard.code.iter().position(|item| {
+            item.bo.file_id() == d.id()
+                && item.hash == hash
+                && item.source == source
+                && item.finish.status() == Status::Success
+        });
+        let idx = exact.or_else(|| {
+            guard.code.iter().position(|item| {
+                item.bo.file_id() == d.id()
+                    && item.bo.size() == u64::from(aligned)
+                    && item.finish.status() == Status::Success
+            })
+        })?;
+        let is_exact = exact == Some(idx);
+        let mut item = guard.code.swap_remove(idx);
+        drop(guard);
+        if item.finish.belongs_to(d)
+            && !d.is_lost()
+            && item
+                .bo
+                .private_batch_storage(d, needed, MemoryKind::Code)
+        {
+            item.bo.mark_retired();
+            return Some((item.bo, is_exact));
+        }
+        None
+    }
+
+    fn push_data(list: &mut Vec<RetiredBo>, bo: Buffer, finish: Fence, max_slots: usize, budget: u64, dropped: &mut Vec<Buffer>) {
+        if bo.size() > budget {
+            return;
+        }
+        list.push(RetiredBo { bo, finish });
+        let mut total: u64 = list.iter().map(|e| e.bo.size()).sum();
+        while list.len() > max_slots || total > budget {
+            let old = list.remove(0);
+            total = total.saturating_sub(old.bo.size());
+            dropped.push(old.bo);
+        }
+    }
+
+    fn insert(
+        cache: &Mutex<Self>,
+        geometry: Buffer,
+        fragment: Buffer,
+        code: Buffer,
+        heap: Buffer,
+        source: Vec<u8>,
+        hash: u64,
+        finish: &Fence,
+    ) {
+        let mut dropped = Vec::new();
+        {
+            let Ok(mut guard) = cache.try_lock() else {
+                return;
+            };
+            // Drop failed/unknown entries opportunistically.
+            guard.data.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            guard.heaps.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            guard.code.retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            Self::push_data(&mut guard.data, geometry, finish.clone(), FAST_DATA_SLOTS, FAST_DATA_BUDGET, &mut dropped);
+            Self::push_data(&mut guard.data, fragment, finish.clone(), FAST_DATA_SLOTS, FAST_DATA_BUDGET, &mut dropped);
+            Self::push_data(&mut guard.heaps, heap, finish.clone(), FAST_HEAP_SLOTS, FAST_HEAP_BUDGET, &mut dropped);
+            if code.size() <= FAST_CODE_BUDGET {
+                guard.code.push(RetiredCode {
+                    bo: code,
+                    finish: finish.clone(),
+                    hash,
+                    source,
+                });
+                let mut total: u64 = guard.code.iter().map(|e| e.bo.size()).sum();
+                while guard.code.len() > FAST_CODE_SLOTS || total > FAST_CODE_BUDGET {
+                    let old = guard.code.remove(0);
+                    total = total.saturating_sub(old.bo.size());
+                    dropped.push(old.bo);
+                }
+            }
+        }
+        drop(dropped);
+    }
+
+    fn purge(cache: &Mutex<Self>) -> bool {
+        let (d, c, h) = {
+            let Ok(mut guard) = cache.try_lock() else {
+                return false;
+            };
+            (
+                std::mem::take(&mut guard.data),
+                std::mem::take(&mut guard.code),
+                std::mem::take(&mut guard.heaps),
+            )
+        };
+        let had = !d.is_empty() || !c.is_empty() || !h.is_empty();
+        drop((d, c, h));
+        had
+    }
+}
+
 impl BatchPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enable the multi-slot bucketed BO and heap cache (used by release GL contexts).
+    pub fn with_fast_cache(mut self) -> Self {
+        self.fast = Some(Arc::new(Mutex::new(FastCache::default())));
+        self
     }
 
     /// On a retired private list, leave only the vertex shader's live
@@ -180,6 +386,12 @@ impl BatchPool {
                 slot.take()?
             };
             if candidate.available(d) {
+                candidate.geometry.mark_retired();
+                candidate.fragment.mark_retired();
+                candidate.code.mark_retired();
+                if let Some(h) = &candidate.heap {
+                    h.mark_retired();
+                }
                 return Some(candidate);
             }
         }
@@ -237,13 +449,14 @@ impl BatchPool {
     }
 
     fn purge(&self) -> bool {
+        let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
         let old = {
             let Ok(mut slots) = self.slots.try_lock() else {
-                return false;
+                return fast_purged;
             };
             std::mem::take(&mut *slots)
         };
-        old.iter().any(Option::is_some)
+        fast_purged || old.iter().any(Option::is_some)
     }
 }
 
@@ -259,11 +472,17 @@ pub(super) struct Cache<'a> {
     pool: Option<&'a BatchPool>,
     sizes: Lengths,
     source: Vec<u8>,
+    code_hash: u64,
     hit: bool,
+    code_hit: bool,
 }
 impl Cache<'_> {
+    #[allow(dead_code)]
     pub(super) fn hit(&self) -> bool {
         self.hit
+    }
+    pub(super) fn code_hit(&self) -> bool {
+        self.code_hit
     }
     pub(super) fn upload(
         &self,
@@ -273,15 +492,21 @@ impl Cache<'_> {
         ranges: &packed::UploadRanges,
     ) {
         // Every hit proved exclusive ownership after both GPU stages.
-        // Use only this pass's validated layout, even when a different
-        // previous layout happened to have the same total BO length.
+        // In release fast-cache mode, ranges.copy overwrites all headers and
+        // live vertex/index inputs; the VS initializes all live position and
+        // varying rows before the tiler reads them, so zeroing up to 2 MiB of
+        // WC memory on every draw is unnecessary outside strict audit builds.
         if self.hit {
-            if self.pool.is_some_and(|p| p.sparse_upload && !p.ordered)
-                && lists.prefer_sparse_upload(dst.len() - headers.len())
-            {
-                ranges.reset_padding(dst, lists);
-            } else {
-                dst[headers.len()..].fill(0);
+            let fast_release =
+                self.pool.is_some_and(|p| p.fast.is_some()) && !super::strict_audit();
+            if !fast_release {
+                if self.pool.is_some_and(|p| p.sparse_upload && !p.ordered)
+                    && lists.prefer_sparse_upload(dst.len() - headers.len())
+                {
+                    ranges.reset_padding(dst, lists);
+                } else {
+                    dst[headers.len()..].fill(0);
+                }
             }
         }
         ranges.copy(dst, headers, &lists.data);
@@ -299,6 +524,19 @@ impl Cache<'_> {
         if let Some(pool) = self.pool
             && matches!(finish.status(), Status::Active | Status::Success)
         {
+            if let Some(fast) = &pool.fast {
+                FastCache::insert(
+                    fast,
+                    geometry.clone(),
+                    fragment.clone(),
+                    code,
+                    heap,
+                    self.source,
+                    self.code_hash,
+                    finish,
+                );
+                return;
+            }
             pool.insert(Entry {
                 spared: false,
                 reused: self.hit,
@@ -336,6 +574,17 @@ fn eligible(plan: &Plan<'_>, external: bool, inputs: &[&Fence], ordered: bool) -
         && plan.queries.buffers().len() == 0
 }
 
+fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
+    !external
+        && !plan.packed.is_some_and(|lists| lists.trace)
+        && inputs.is_empty()
+        && plan.mode == SampleMode::Single
+        && plan.mrt.is_none()
+        && !plan.suballocated
+        && plan.stream.is_none()
+        && plan.queries.buffers().len() == 0
+}
+
 pub(super) fn acquire<'a>(
     device: &'a Device,
     plan: &Plan<'_>,
@@ -346,7 +595,12 @@ pub(super) fn acquire<'a>(
 ) -> io::Result<Scratch<'a>> {
     let heap = plan.heap_bytes()?;
     let ordered = device.1.pool.as_ref().is_some_and(|pool| pool.ordered);
-    let eligible = eligible(plan, external, inputs, ordered);
+    let fast = device.1.pool.as_ref().is_some_and(|pool| pool.fast.is_some());
+    let eligible = if fast {
+        eligible_fast(plan, external, inputs)
+    } else {
+        eligible(plan, external, inputs, ordered)
+    };
     let sizes = Lengths {
         geometry,
         fragment: plan.fragment_bytes() as u32,
@@ -378,8 +632,10 @@ pub(super) fn acquire_tiled<'a>(
 ) -> io::Result<Scratch<'a>> {
     // The ordinary tiled path may always use its pool. Ordered passes
     // must have the explicit clear-batch view even on a banded checkout.
-    let cacheable =
-        !ordered || (ordered_plan(plan) && device.1.pool.as_ref().is_some_and(|pool| pool.ordered));
+    let fast = device.1.pool.as_ref().is_some_and(|pool| pool.fast.is_some());
+    let cacheable = fast
+        || !ordered
+        || (ordered_plan(plan) && device.1.pool.as_ref().is_some_and(|pool| pool.ordered));
     let sizes = Lengths {
         geometry: (plan.draws.len() * GEOMETRY_BYTES) as u32,
         fragment: plan.fragment_bytes() as u32 * bands,
@@ -406,11 +662,52 @@ fn checkout<'a>(
         pool.purge();
         return Err(io::Error::from_raw_os_error(libc::ENODEV));
     }
+    if let Some(pool) = pool
+        && let Some(fast) = &pool.fast
+    {
+        let code_hash = hash_bytes(source);
+        let (geometry, geom_hit) = match FastCache::take_data(fast, device, sizes.geometry) {
+            Some(bo) => (bo, true),
+            None => (allocate(sizes.geometry, MemoryKind::Data)?, false),
+        };
+        let fragment = match FastCache::take_data(fast, device, sizes.fragment) {
+            Some(bo) => bo,
+            None => allocate(sizes.fragment, MemoryKind::Data)?,
+        };
+        let (code, code_hit) = match FastCache::take_code(fast, device, source, code_hash) {
+            Some(hit) => hit,
+            None => (allocate(source.len() as u32, MemoryKind::Code)?, false),
+        };
+        let heap = match FastCache::take_heap(fast, device, sizes.heap) {
+            Some(bo) => bo,
+            None => allocate(sizes.heap, MemoryKind::TilerHeap)?,
+        };
+        let mut cache = Cache {
+            pool: Some(pool),
+            sizes,
+            source: Vec::new(),
+            code_hash,
+            hit: geom_hit,
+            code_hit,
+        };
+        if cache.source.try_reserve_exact(source.len()).is_ok() {
+            cache.source.extend_from_slice(source);
+        }
+        return Ok(Scratch {
+            geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+        });
+    }
     let mut cache = Cache {
         pool: None,
         sizes,
         source: Vec::new(),
+        code_hash: 0,
         hit: false,
+        code_hit: false,
     };
     let pressure = |e: &io::Error| {
         e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(libc::ENOSPC)
@@ -427,6 +724,7 @@ fn checkout<'a>(
             Ok(heap) => {
                 cache.pool = Some(pool);
                 cache.hit = true;
+                cache.code_hit = true;
                 cache.source = entry.source;
                 return Ok(Scratch {
                     geometry: entry.geometry,

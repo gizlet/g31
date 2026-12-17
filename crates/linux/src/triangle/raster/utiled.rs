@@ -16,12 +16,14 @@ pub(super) fn level(size: [u32; 2], mip: usize) -> io::Result<upload::Level> {
     Ok(l)
 }
 /// Full private snapshot size, including headers and edge padding.
+/// Supports both complete mip pyramids and single-level textures >= 16x16.
 pub fn utiled_texture_bytes(size: [u32; 2], count: usize) -> io::Result<u32> {
-    if size.contains(&0)
-        || size.iter().any(|&v| v > 16384)
-        || count < 2
-        || count != size[0].max(size[1]).ilog2() as usize + 1
-    {
+    if size.contains(&0) || size.iter().any(|&v| v > 16384) {
+        return Err(invalid("expected a complete RGBA8 mip chain"));
+    }
+    let single = count == 1 && size[0] >= 16 && size[1] >= 16;
+    let complete_chain = count >= 2 && count == size[0].max(size[1]).ilog2() as usize + 1;
+    if !single && !complete_chain {
         return Err(invalid("expected a complete RGBA8 mip chain"));
     }
     (0..count).try_fold(sampled::PIXELS as u32, |bytes, i| {

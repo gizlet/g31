@@ -30,8 +30,9 @@ fn bins(extent: [u32; 2], mask: u32) -> u32 {
 }
 
 impl Tiler {
-    /// Choose a spread of levels including the largest one needed to
-    /// contain the complete image. Drop fine bins first under pressure.
+    /// Choose a spread of hierarchy levels matching Bifrost v7 best practice
+    /// (e.g. 0x82 = 32x32 + 2048x2048 on 2-level Mali-G31) while covering the
+    /// complete image. Drop fine bins first under heap memory pressure.
     pub fn hierarchy(&self) -> Result<(u32, u32), Error> {
         if self.extent.iter().any(|n| !(1..=65536).contains(n)) {
             return Err(Error::InvalidExtent);
@@ -40,11 +41,16 @@ impl Tiler {
         if !(2..=13).contains(&levels) {
             return Err(Error::InvalidTiler);
         }
+        const DEFAULT_MASK: [u32; 8] = [0, 0x80, 0x82, 0xa2, 0xaa, 0xea, 0xee, 0xfe];
+        let (mut mask, span_bits) = if levels < 8 {
+            (DEFAULT_MASK[levels as usize], 8u32)
+        } else {
+            ((1u32 << levels) - 1, levels)
+        };
         let tiles = self.extent[0].max(self.extent[1]).div_ceil(16);
-        let top = tiles.next_power_of_two().ilog2().max(levels - 1);
-        let mut mask = 0;
-        for i in 0..levels {
-            mask |= 1 << (i * top / (levels - 1));
+        let last_bit = 32 - tiles.leading_zeros();
+        if last_bit > span_bits {
+            mask <<= last_bit - span_bits;
         }
         let mut size = bins(self.extent, mask);
         while mask != 0 && size >= self.heap_bytes {

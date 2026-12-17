@@ -370,9 +370,9 @@ fn packed_forward_replacements_pin_both_textures_and_protect_the_blended_tail() 
     let mut active = plan.encode(VA, 0x209).unwrap();
     assert_eq!(pins, check(&plan, &active, maps).unwrap());
     assert_eq!(cold.fragment, active.fragment);
-    assert_eq!(cold.draws[1], active.draws[1]);
     assert_eq!(ptr(&active.draws[0], 528) as u32, 0x182a00);
-    assert_eq!(ptr(&active.draws[1], 528) as u32, 0x2a00);
+    // Blended tail gets BeKilled (bit 20) only, never Kill (bit 19).
+    assert_eq!(ptr(&active.draws[1], 528) as u32, 0x102a00);
     for (i, byte) in [
         (0, 529),
         (1, 529),

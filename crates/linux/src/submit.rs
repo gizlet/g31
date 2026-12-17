@@ -1112,6 +1112,9 @@ impl Device {
         }
         pending.leases = usage.reserve()?;
         pending.leases.check = check;
+        for bo in &pending.buffers {
+            bo.mark_submitted();
+        }
         memory::memory_barrier();
         let mut submit = || drm::SUBMIT.call(&self.0.fd, &mut req);
         let result = if let Some(trace) = trace {

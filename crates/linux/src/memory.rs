@@ -179,6 +179,9 @@ pub(super) struct Storage {
     // The final owner may be an accepted/unknown GPU job. Storage::drop
     // closes GEM before Rust drops this field. Buffer clones stay one Arc.
     texture_charge: OnceLock<Arc<TextureCharge>>,
+    // Tracks whether this private BO may have been submitted to the GPU since
+    // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
+    submitted: AtomicBool,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -292,7 +295,11 @@ impl Device {
         }
         let create = || {
             let mut flags = a.flags;
-            if self.info().drm_version[1] >= 6 {
+            if self.info().drm_version[1] >= 6
+                && (a.dma_buf.is_some()
+                    || a.flags & WB != 0
+                    || crate::triangle::batch::strict_audit())
+            {
                 let mut info = drm::QueryBo {
                     handle: a.handle,
                     ..Default::default()
@@ -316,6 +323,7 @@ impl Device {
             Ok((next_id()?, flags, image))
         };
         let (generation, flags, image) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
+        let imported = a.dma_buf.is_some();
         let storage = Arc::new(Storage {
             image,
             device: self.0.clone(),
@@ -328,6 +336,7 @@ impl Device {
             map: Mutex::new(None),
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
+            submitted: AtomicBool::new(imported),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -446,7 +455,16 @@ impl Buffer {
             map: Mutex::new(None),
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
+            submitted: AtomicBool::new(false),
         }))
+    }
+    pub(crate) fn mark_submitted(&self) {
+        self.0.submitted.store(true, Ordering::Release);
+    }
+    pub(crate) fn mark_retired(&self) {
+        if self.0.dma_buf.is_none() {
+            self.0.submitted.store(false, Ordering::Release);
+        }
     }
     pub fn handle(&self) -> u32 {
         self.0.handle
@@ -470,6 +488,45 @@ impl Buffer {
         if !Arc::ptr_eq(&self.0.device, &device.0)
             || self.0.flags != flags
             || self.0.size != size
+            || self.is_imported()
+            || self.0.texture_charge.get().is_some()
+            || self.image_failed()
+            || self.0.map.is_poisoned()
+        {
+            return false;
+        }
+        let Ok(mut table) = device.0.buffers.try_lock() else {
+            return false;
+        };
+        let Some(entry) = table.get_mut(&self.handle()) else {
+            return false;
+        };
+        if entry.as_ptr() != Arc::as_ptr(&self.0) {
+            return false;
+        }
+        *entry = Weak::new();
+        let private = Arc::get_mut(&mut self.0).is_some_and(|s| {
+            s.client_map.get_mut().is_ok_and(|map| map.is_none())
+                && Arc::get_mut(&mut s.image).is_some_and(|image| image.private_idle())
+        });
+        *entry = Arc::downgrade(&self.0);
+        private
+    }
+
+    pub(crate) fn private_batch_storage_at_least(
+        &mut self,
+        device: &Device,
+        min_bytes: u32,
+        max_bytes: u32,
+        kind: MemoryKind,
+    ) -> bool {
+        let Ok((min_size, flags)) = kind.layout(min_bytes, device.info().page_size) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.0.device, &device.0)
+            || self.0.flags != flags
+            || self.0.size < min_size
+            || self.0.size > max_bytes.max(min_size)
             || self.is_imported()
             || self.0.texture_charge.get().is_some()
             || self.image_failed()
@@ -755,11 +812,16 @@ impl Buffer {
             return Ok(());
         }
         let mut guard = self.lock()?;
-        let mut wait = drm::WaitBo {
-            handle: self.handle(),
-            ..Default::default()
-        };
-        drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
+        if self.0.dma_buf.is_some() || self.0.submitted.load(Ordering::Acquire) {
+            let mut wait = drm::WaitBo {
+                handle: self.handle(),
+                ..Default::default()
+            };
+            drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
+            if self.0.dma_buf.is_none() {
+                self.0.submitted.store(false, Ordering::Release);
+            }
+        }
         let map = match &*guard {
             Some(map) => map,
             None => guard.insert(Mapping::new(&self.0)?),

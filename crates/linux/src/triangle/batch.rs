@@ -49,9 +49,25 @@ use super::{
 };
 use crate::RasterState;
 use crate::submit::{ImageUse, SampleReads};
-use g31_execution::{AddressSpace, BatchDispatch, Chain};
+use g31_execution::{AddressSpace, BatchDispatch, Chain, CheckedChain};
 use std::io;
+use std::sync::OnceLock;
 use triangle::{SampleMode, StoreOrder};
+
+pub(crate) fn strict_audit() -> bool {
+    if cfg!(any(test, debug_assertions)) {
+        return true;
+    }
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    *STRICT.get_or_init(|| {
+        std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+pub(super) fn unique_bos<'a>(bos: &mut Vec<&'a Buffer>) {
+    bos.sort_unstable_by_key(|b| b.handle());
+    bos.dedup_by_key(|b| b.handle());
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct BatchDraw<'a> {
@@ -1060,6 +1076,118 @@ impl Device {
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
+        let fast_path = !strict_audit() && external.is_none() && patches.is_none();
+        if fast_path {
+            fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
+            if !cache.code_hit() {
+                code.write(0, &plan.code)?;
+            }
+            if let Some(lists) = plan.packed {
+                let ranges = lists.upload_ranges()?;
+                geometry.initialize_data(size, |dst_slice| {
+                    cache.upload(dst_slice, image.draws.as_flattened(), lists, &ranges)
+                })?;
+            } else {
+                geometry.write(0, image.draws.as_flattened())?;
+            }
+            let samples = SampleReads::acquire(&plan.sampled_planes)?;
+            let claims = plan.queries.begin()?;
+            let mut waits = Vec::new();
+            let inputs = if plan.queries.buffers().len() != 0 {
+                claims.dependencies(inputs, &mut waits)?;
+                &waits
+            } else {
+                inputs
+            };
+            let markers = plan
+                .packed
+                .filter(|lists| lists.trace)
+                .map(|lists| packed::trace::Markers::begin(self, lists, inputs))
+                .transpose()?;
+            let dependency = markers.as_ref().map(|t| [t.start.fence()]);
+            let inputs = dependency.as_ref().map_or(inputs, |f| &f[..]);
+
+            // JS1 (Vertex/Tiler): never include fragment-only textures so
+            // Panfrost kernel implicit DMA_RESV_USAGE_WRITE fences on shared
+            // textures do not serialize FBO1 JS1 behind FBO0 JS0.
+            let mut vt_bos: Vec<&Buffer> = Vec::with_capacity(
+                3 + plan.queries.buffers().len()
+                    + plan.mrt.map_or(0, |m| m.polygons.sources.len()),
+            );
+            vt_bos.push(&geometry);
+            vt_bos.push(&code);
+            vt_bos.push(&heap);
+            vt_bos.extend(plan.queries.buffers());
+            let mut vt_deps: Vec<&Fence> = Vec::new();
+            let vt_inputs: &[&Fence] = if let Some(mrt) = plan.mrt
+                && !mrt.polygons.sources.is_empty()
+            {
+                vt_bos.extend(mrt.polygons.buffers());
+                vt_deps.extend_from_slice(inputs);
+                vt_deps.extend(mrt.polygons.fences());
+                &vt_deps
+            } else {
+                inputs
+            };
+            unique_bos(&mut vt_bos);
+            let vt_maps: Vec<Mapping> = vt_bos.iter().map(|b| b.mapping()).collect();
+            let vt = CheckedChain::from_mappings(self.id(), geometry.gpu_va(), false, &vt_maps)
+                .map_err(io::Error::other)?;
+            let ready = self.submit_inner(&vt, &vt_bos, vt_inputs, Stage::VertexTiler, ImageUse::None)?;
+
+            // JS0 (Fragment): pins descriptors, fragment FBD, code, heap, target,
+            // depth, fragment textures, queries, and any MRT attachments.
+            let mut fs_bos: Vec<&Buffer> = Vec::with_capacity(
+                6 + textures.len()
+                    + plan.queries.buffers().len()
+                    + plan.mrt.map_or(0, |m| m.extra.len()),
+            );
+            fs_bos.push(&geometry);
+            fs_bos.push(&fragment);
+            fs_bos.push(&code);
+            fs_bos.push(&heap);
+            fs_bos.push(dst);
+            if let Some(z) = depth {
+                fs_bos.push(z);
+            }
+            fs_bos.extend_from_slice(textures);
+            fs_bos.extend(plan.queries.buffers());
+            if let Some(mrt) = plan.mrt {
+                fs_bos.extend_from_slice(&mrt.extra);
+            }
+            unique_bos(&mut fs_bos);
+            let fs_maps: Vec<Mapping> = fs_bos.iter().map(|b| b.mapping()).collect();
+            let fs = CheckedChain::from_mappings(self.id(), fragment.gpu_va(), false, &fs_maps)
+                .map_err(io::Error::other)?;
+            let split = markers
+                .as_ref()
+                .map(|_| self.write_timestamp(&[&ready]))
+                .transpose()?;
+            let fragment_inputs = [
+                &ready,
+                split.as_ref().map_or(&ready, crate::Timestamp::fence),
+            ];
+            let finish = self.submit_inner(
+                &fs,
+                &fs_bos,
+                &fragment_inputs[..1 + usize::from(split.is_some())],
+                Stage::Fragment,
+                ImageUse::Fragment {
+                    samples,
+                    writer: None,
+                },
+            )?;
+            claims.publish(&finish);
+            if let (Some(trace), Some(middle)) = (markers, split) {
+                trace.finish(self, &ready, middle, &finish)?;
+            }
+            cache.publish(&geometry, &fragment, code, heap, &finish);
+            return Ok(super::Submitted {
+                geometry,
+                fragment,
+                finish,
+            });
+        }
         let graph = plan.graph(&image, mappings)?;
         let assembled = verify::dispatch(
             self.1.encoder.as_ref(),
@@ -1068,7 +1196,7 @@ impl Device {
             graph,
         );
         fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-        if !cache.hit() {
+        if !cache.code_hit() {
             code.write(0, &plan.code)?;
         }
         let mut all = Vec::new();

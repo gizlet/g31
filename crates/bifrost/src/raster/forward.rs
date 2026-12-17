@@ -6,9 +6,15 @@ use crate::occlusion::{DRAW, MASK, POINTER};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardPixels {
     Disabled,
-    /// Pure replace. Both incoming and outgoing pixels can be elided
-    /// by the hardware when occlusion has actually been established.
+    /// Pure unconditional replace without depth/stencil test. Both incoming
+    /// and outgoing pixels can be elided by hardware.
     Replace,
+    /// Opaque depth-tested draw (full RGBA replace, no stencil). On Bifrost v7
+    /// hardware early-Z gates FPK so both kill and be-killed are safe.
+    OpaqueDepth,
+    /// Pure fragment shader with fixed-function blend (or stencil): cannot
+    /// kill earlier pixels, but can be killed by a later opaque or clear draw.
+    BeKilled,
     /// A full color clear can overwrite earlier pure pixels. Its own
     /// fixed-function depth/stencil writes must always take place.
     Clear,
@@ -19,7 +25,6 @@ impl ForwardPixels {
     pub fn for_state(s: &RasterState, clear: bool) -> Self {
         if s.primitive != Primitive::Triangles
             || s.color_mask != 15
-            || s.blend != BlendMode::Replace
             || s.sample_mask != u16::MAX
             || s.alpha_to_one
             || s.alpha_to_coverage
@@ -29,13 +34,27 @@ impl ForwardPixels {
             return Self::Disabled;
         }
         if !clear {
-            return if s.depth.is_none() && s.stencil.is_none() {
-                Self::Replace
+            if s.blend == BlendMode::Replace {
+                return if s.depth.is_none() && s.stencil.is_none() {
+                    Self::Replace
+                } else if s.stencil.is_none() {
+                    Self::OpaqueDepth
+                } else {
+                    Self::BeKilled
+                };
+            }
+            let color = ColorState {
+                blend: s.blend,
+                mask: s.color_mask,
+            };
+            return if !color.needs_shader() {
+                Self::BeKilled
             } else {
                 Self::Disabled
             };
         }
-        if s.scissor.is_some()
+        if s.blend != BlendMode::Replace
+            || s.scissor.is_some()
             || s.viewport.is_some()
             || s.cull_front
             || s.cull_back
@@ -58,7 +77,8 @@ impl ForwardPixels {
     fn bits(self) -> u32 {
         match self {
             Self::Disabled => 0,
-            Self::Replace => 3 << 19,
+            Self::Replace | Self::OpaqueDepth => 3 << 19,
+            Self::BeKilled => 1 << 20,
             Self::Clear => 1 << 19,
         }
     }
@@ -66,12 +86,25 @@ impl ForwardPixels {
     // fixed Z/S state, disabled counters, coverage and destination reads.
     fn check(self, s: &RasterState, b: &[u8; GEOMETRY_BYTES]) -> Result<(), Error> {
         let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        let replace = ColorState::default().descriptor(0, false)?;
+        let expected_blend = match self {
+            Self::BeKilled => ColorState {
+                blend: s.blend,
+                mask: s.color_mask,
+            }
+            .descriptor(0, false)?,
+            _ => ColorState::default().descriptor(0, false)?,
+        };
+        let test = s.depth.unwrap_or(DepthTest {
+            compare: Compare::Always,
+            write: false,
+        });
         let depth = CLIP_DEPTH
             | 0xffff
-            | ((Compare::Always as u32) << 24)
-            | (u32::from(s.depth.is_some()) << 27);
-        let mask = if s.stencil.is_some() { 0x1ffff } else { 0 };
+            | ((test.compare as u32) << 24)
+            | (u32::from(test.write) << 27);
+        let mask = s
+            .stencil
+            .map_or(0, |st| (1 << 16) | (u32::from(st.write_mask) * 0x101));
         let stencil = s.stencil.map_or(0, StencilTest::descriptor);
         if self != Self::for_state(s, self == Self::Clear)
             || sample_pattern(b) != 0
@@ -82,7 +115,7 @@ impl ForwardPixels {
             || get(FS + 40) != stencil
             || get(FS + 44) != stencil
             || get(FS + 48) & (1 << 13) != 0
-            || replace
+            || expected_blend
                 .iter()
                 .enumerate()
                 .any(|(i, &expected)| get(BLENDS + 4 * i) != expected)

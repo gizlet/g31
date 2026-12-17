@@ -453,6 +453,105 @@ impl Device {
             heap,
             cache,
         } = pool::acquire_tiled(self, plan, bands.jobs(), ordered.is_some())?;
+        let textures = ordered.unwrap_or_default();
+        if !strict_audit() {
+            let packet = plan.encode(
+                Addresses {
+                    geometry: geometry.gpu_va(),
+                    fragment: fragment.gpu_va(),
+                    code: code.gpu_va(),
+                    heap: heap.gpu_va(),
+                    target: dst.gpu_va(),
+                },
+                self.info().tiler_features,
+            )?;
+            let stride = plan.fragment_bytes();
+            let len = stride * bands.jobs() as usize;
+            if len as u64 > fragment.size() {
+                return Err(invalid("short partition storage"));
+            }
+            let mut fragments = Vec::new();
+            fragments.try_reserve_exact(len).map_err(io::Error::other)?;
+            let mut vt_bos: Vec<&Buffer> = vec![&geometry, &code, &heap];
+            unique_bos(&mut vt_bos);
+            let vt_maps: Vec<Mapping> = vt_bos.iter().map(|b| b.mapping()).collect();
+            let vertex = CheckedChain::from_mappings(self.id(), geometry.gpu_va(), false, &vt_maps)
+                .map_err(io::Error::other)?;
+            let mut fs_bos: Vec<&Buffer> =
+                Vec::with_capacity(5 + usize::from(depth.is_some()) + textures.len());
+            fs_bos.push(&geometry);
+            fs_bos.push(&fragment);
+            fs_bos.push(&code);
+            fs_bos.push(&heap);
+            fs_bos.push(dst);
+            if let Some(z) = depth {
+                fs_bos.push(z);
+            }
+            fs_bos.extend_from_slice(textures);
+            unique_bos(&mut fs_bos);
+            let fs_maps: Vec<Mapping> = fs_bos.iter().map(|b| b.mapping()).collect();
+            let mut jobs = Vec::with_capacity(bands.jobs() as usize);
+            for i in 0..bands.jobs() {
+                let offset = fragments.len();
+                let gpu = fragment
+                    .gpu_va()
+                    .checked_add(offset as u64)
+                    .ok_or(invalid("partition address overflow"))?;
+                fragments.extend_from_slice(&packet.fragment[..stride]);
+                let f = &mut fragments[offset..];
+                bands
+                    .bind_at(i, fragment.gpu_va(), gpu, f)
+                    .map_err(io::Error::other)?;
+                jobs.push(
+                    CheckedChain::from_mappings(self.id(), gpu, false, &fs_maps)
+                        .map_err(io::Error::other)?,
+                );
+            }
+            let sealed = Partition {
+                draws: packet.draws,
+                fragments,
+                vertex,
+                jobs,
+            };
+            let finish = sealed.issue(
+                || self.reserve_job(),
+                || {
+                    geometry.write(0, sealed.draws.as_flattened())?;
+                    fragment.write(0, &sealed.fragments)?;
+                    if !cache.code_hit() {
+                        code.write(0, &plan.code)?;
+                    }
+                    Ok(())
+                },
+                |proof, ticket, prior| match prior {
+                    None => self.submit_reserved(
+                        proof,
+                        &vt_bos,
+                        &[],
+                        Stage::VertexTiler,
+                        ImageUse::None,
+                        Some(ticket),
+                    ),
+                    Some(ready) => self.submit_reserved(
+                        proof,
+                        &fs_bos,
+                        &[ready],
+                        Stage::Fragment,
+                        ImageUse::Fragment {
+                            samples: SampleReads::default(),
+                            writer: None,
+                        },
+                        Some(ticket),
+                    ),
+                },
+            )?;
+            cache.publish(&geometry, &fragment, code, heap, &finish);
+            return Ok(super::super::Submitted {
+                geometry,
+                fragment,
+                finish,
+            });
+        }
         let sealed = partition(
             plan,
             bands,
@@ -469,7 +568,6 @@ impl Device {
         ];
         let fixed = &fixed[..5 + usize::from(depth.is_some())];
         let mut sampled = Vec::new();
-        let textures = ordered.unwrap_or_default();
         let vertex_end = 3 + textures.len();
         let pins = if textures.is_empty() {
             fixed
@@ -490,7 +588,7 @@ impl Device {
             || {
                 geometry.write(0, sealed.draws.as_flattened())?;
                 fragment.write(0, &sealed.fragments)?;
-                if !cache.hit() {
+                if !cache.code_hit() {
                     code.write(0, &plan.code)?;
                 }
                 Ok(())

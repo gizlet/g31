@@ -363,5 +363,6 @@ fn metadata(p: &Program) -> Result<Program> {
         capture: None,
         polygon: None,
         polygon_input: false,
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
     })
 }

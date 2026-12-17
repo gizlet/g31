@@ -96,7 +96,7 @@ fn forward_flags_are_opt_in_and_mutually_exclusive_with_counting() {
 
 #[test]
 fn only_unconditional_full_channel_replacements_receive_permissions() {
-    use ForwardPixels::{Clear, Disabled, Replace};
+    use ForwardPixels::{BeKilled, Clear, Disabled, OpaqueDepth, Replace};
     let base = RasterState::default();
     let classify = |s: RasterState| {
         assert_eq!(ForwardPixels::for_state(&s, false), Disabled);
@@ -115,7 +115,18 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         BlendMode::Additive,
         BlendMode::AdditiveAlpha,
     ] {
-        classify(RasterState { blend, ..base });
+        let s = RasterState { blend, ..base };
+        assert_eq!(ForwardPixels::for_state(&s, false), BeKilled);
+        assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
+        let mut data = record(&s, SampleMode::Single, false);
+        BeKilled.apply(&s, &mut data).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(data[528..532].try_into().unwrap()),
+            0x102200
+        );
+        BeKilled
+            .validate(&s, &data, SampleMode::Single, false, false)
+            .unwrap();
     }
     for state in [
         RasterState {
@@ -142,6 +153,10 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
             depth_bias: Some(Default::default()),
             ..base
         },
+    ] {
+        classify(state);
+    }
+    for depth_state in [
         RasterState {
             depth: Some(DepthTest {
                 compare: Compare::Always,
@@ -157,7 +172,17 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
             ..base
         },
     ] {
-        classify(state);
+        assert_eq!(ForwardPixels::for_state(&depth_state, false), OpaqueDepth);
+        assert_eq!(ForwardPixels::for_state(&depth_state, true), Disabled);
+        let mut data = record(&depth_state, SampleMode::Single, false);
+        OpaqueDepth.apply(&depth_state, &mut data).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(data[528..532].try_into().unwrap()),
+            0x182200
+        );
+        OpaqueDepth
+            .validate(&depth_state, &data, SampleMode::Single, false, false)
+            .unwrap();
     }
     assert_eq!(ForwardPixels::for_state(&base, false), Replace);
     let mut state = RasterState {
@@ -165,7 +190,7 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         color_mask: 15,
         ..RasterState::depth_restore()
     };
-    assert_eq!(ForwardPixels::for_state(&state, false), Disabled);
+    assert_eq!(ForwardPixels::for_state(&state, false), BeKilled);
     // Only the explicit clear is permitted to kill, never to be killed.
     let mut st = state.stencil.unwrap();
     st.pass = StencilOp::Replace;
@@ -181,13 +206,15 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         u32::from_le_bytes(data[528..532].try_into().unwrap()),
         0x82200
     );
-    classify(RasterState {
+    let scissored = RasterState {
         scissor: Some([1, 0, 31, 32]),
         ..state
-    });
+    };
+    assert_eq!(ForwardPixels::for_state(&scissored, true), Disabled);
     st.write_mask = 0xfe;
-    classify(RasterState {
+    let masked = RasterState {
         stencil: Some(st),
         ..state
-    });
+    };
+    assert_eq!(ForwardPixels::for_state(&masked, true), Disabled);
 }
