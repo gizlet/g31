@@ -769,3 +769,165 @@ void main() {
         &format!("{FS_ES3_RAW}{mip_es3_fs}"),
     );
 }
+
+#[test]
+fn wave19_composite_nested_branch_and_varying_liveness() {
+    let vs = "#version 100
+precision highp float;
+attribute vec3 vertexPosition;
+attribute vec2 vertexTexCoord;
+attribute vec4 vertexColor;
+uniform mat4 mvp;
+varying vec2 fragTexCoord;
+varying vec4 fragColor;
+void main() {
+    fragTexCoord = vertexTexCoord;
+    fragColor = vertexColor;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}";
+    let fs_body = "
+varying vec2 fragTexCoord;
+uniform sampler2D texture0;
+uniform sampler2D bloom;
+uniform sampler2D paper;
+uniform float bloomAmt;
+uniform float aberr;
+uniform float warp;
+uniform float flash;
+uniform float vignette;
+uniform float paperAmt;
+void main() {
+    vec2 uv = fragTexCoord;
+    vec2 d = uv - vec2(0.5);
+    float r2 = dot(d, d);
+    vec3 c;
+    if (warp > 0.001) {
+        vec3 c0 = texture2D(texture0, uv).rgb;
+        vec3 c1 = texture2D(texture0, vec2(0.5) + d * (1.0 - warp * 0.07)).rgb;
+        vec3 c2 = texture2D(texture0, vec2(0.5) + d * (1.0 - warp * 0.14)).rgb;
+        c = (c0 + c1 + c2) * 0.3333;
+        if (aberr > 0.001) {
+            c.r = mix(c.r, c0.r, 0.55 * aberr);
+            c.b = mix(c.b, c2.b, 0.55 * aberr);
+        }
+    } else {
+        c = texture2D(texture0, uv).rgb;
+        if (aberr > 0.001) {
+            vec2 o = d * aberr * 0.03;
+            c.r = mix(c.r, texture2D(texture0, uv + o).r, 0.85);
+            c.b = mix(c.b, texture2D(texture0, uv - o).b, 0.85);
+        }
+    }
+    if (bloomAmt > 0.0) {
+        c += texture2D(bloom, uv).rgb * bloomAmt;
+    }
+    if (paperAmt > 0.0 && warp <= 0.02) {
+        float p = texture2D(paper, uv * vec2(9.0, 6.75)).r;
+        c *= 1.0 + (p - 0.5) * 0.08 * paperAmt;
+        c = mix(c, c * vec3(1.03, 1.0, 0.95), paperAmt * 0.6);
+    }
+    c *= 1.0 - vignette * smoothstep(0.16, 0.6, r2);
+    c = mix(c, vec3(1.0), flash);
+    gl_FragColor = vec4(c, 1.0);
+}";
+    check_pair("composite_es2", vs, &format!("{FS_ES2}{fs_body}"));
+    let alu_fs = "
+VARY vec2 vUv;
+uniform vec4 uParams;
+void main() {
+    vec2 p = (vUv - 0.5) * vec2(uParams.y, 1.0) * 6.0;
+    float h = 0.0;
+    vec2 g = vec2(0.0);
+    float a = 0.5;
+    for (int k = 0; k < 24; k++) {
+        float fk = float(k);
+        vec2 d = vec2(cos(fk * 2.399963), sin(fk * 2.399963));
+        float f = 0.6 + 0.09 * fk;
+        float s = dot(d, p) * f + uParams.x * (0.3 + 0.02 * fk) + fk * 1.7;
+        h += a * sin(s);
+        g += (a * f * cos(s)) * d;
+        a *= 0.93;
+    }
+    vec3 n = normalize(vec3(-0.35 * g, 1.0));
+    vec3 l = normalize(vec3(0.4, 0.5, 0.75));
+    float diff = max(dot(n, l), 0.0);
+    vec3 hv = normalize(l + vec3(0.0, 0.0, 1.0));
+    float spec = pow(max(dot(n, hv), 0.0), 12.0);
+    vec3 base = 0.5 + 0.5 * cos(vec3(0.0, 2.1, 4.2) + 1.3 * h);
+    FRAG = vec4(base * (0.25 + 0.75 * diff) + 0.3 * spec, 1.0);
+}";
+    check_pair(
+        "basic_alu_es2",
+        &format!("{VS_ES2}{QUAD_VS}"),
+        &format!("{FS_ES2}{alu_fs}"),
+    );
+}
+
+#[test]
+fn wave22_strided_vec4_uniform_base_sharing() {
+    let skin_vs = format!(
+        "{VS_ES2}\n\
+ATTR vec3 aPos;\n\
+ATTR vec3 aNrm;\n\
+ATTR vec4 aBoneIdx;\n\
+ATTR vec4 aBoneW;\n\
+ATTR vec3 aColor;\n\
+uniform vec4 uBones[96];\n\
+VARY vec3 vColor;\n\
+vec3 xform(int b, vec3 p) {{\n\
+    vec4 r0 = uBones[b * 3];\n\
+    vec4 r1 = uBones[b * 3 + 1];\n\
+    vec4 r2 = uBones[b * 3 + 2];\n\
+    return vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);\n\
+}}\n\
+void main() {{\n\
+    vec3 sp = xform(int(aBoneIdx.x), aPos) * aBoneW.x\n\
+            + xform(int(aBoneIdx.y), aPos) * aBoneW.y\n\
+            + xform(int(aBoneIdx.z), aPos) * aBoneW.z\n\
+            + xform(int(aBoneIdx.w), aPos) * aBoneW.w;\n\
+    vColor = aColor * (0.35 + 0.65 * max(dot(normalize(aNrm), normalize(vec3(0.3, 0.4, 0.85))), 0.0));\n\
+    gl_Position = vec4(sp, 1.0);\n\
+}}"
+    );
+    let skin_fs =
+        format!("{FS_ES2}\nVARY vec3 vColor;\nvoid main() {{ FRAG = vec4(vColor, 1.0); }}");
+    check_pair("skin_es2_strided_vec4", &skin_vs, &skin_fs);
+
+    let rig_vs = "#version 100\nprecision highp float;\n\
+attribute vec3 vertexPosition;\n\
+attribute vec3 vertexNormal;\n\
+attribute vec2 vertexTexCoord;\n\
+uniform mat4 mvp;\n\
+uniform vec4 bones[256];\n\
+varying vec3 vN;\n\
+varying vec4 vC;\n\
+void main() {\n\
+    int i = int(vertexTexCoord.x + 0.5) * 4;\n\
+    vec4 r0 = bones[i];\n\
+    vec4 r1 = bones[i + 1];\n\
+    vec4 r2 = bones[i + 2];\n\
+    vec3 p = vertexPosition;\n\
+    vec3 w = vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);\n\
+    vN = normalize(vec3(dot(r0.xyz, vertexNormal), dot(r1.xyz, vertexNormal), dot(r2.xyz, vertexNormal)));\n\
+    vC = bones[i + 3] + vec4(float(i) * 0.001);\n\
+    gl_Position = mvp * vec4(w, 1.0);\n\
+}";
+    let rig_fs = "#version 100\nprecision highp float;\nvarying vec3 vN;\nvarying vec4 vC;\nvoid main() { gl_FragColor = vC * abs(vN.z); }";
+    check_pair("rig_es2_strided_vec4_live_scaled", rig_vs, rig_fs);
+
+    let stride2_vs = format!(
+        "{VS_ES2}\n\
+ATTR vec3 aPos;\n\
+ATTR float aIdx;\n\
+uniform vec4 uPairs[32];\n\
+VARY vec4 vOut;\n\
+void main() {{\n\
+    int b = int(aIdx);\n\
+    int k = b + b;\n\
+    vOut = uPairs[k] + uPairs[k + 1];\n\
+    gl_Position = vec4(aPos, 1.0);\n\
+}}"
+    );
+    let stride2_fs = format!("{FS_ES2}\nVARY vec4 vOut;\nvoid main() {{ FRAG = vOut; }}");
+    check_pair("stride2_add_self_vec4", &stride2_vs, &stride2_fs);
+}

@@ -104,6 +104,7 @@ struct Plan<'a> {
     fs_waits: &'a [&'a Fence],
     fs_wait_fn: Option<&'a (dyn Fn() -> io::Result<Vec<Fence>> + 'a)>,
     owned_writes: &'a [crate::ImageWrite],
+    deferred_owned: Option<&'a std::sync::Mutex<Vec<crate::ImageWrite>>>,
     queries: super::occlusion::Batch<'a>,
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
@@ -278,21 +279,23 @@ impl<'a> Plan<'a> {
         src: &'a super::raster::SampledImage,
     ) -> io::Result<()> {
         if self.draws[index].program.is_general() {
-            if self.multi_textures.is_empty() {
-                self.multi_textures
-                    .try_reserve_exact(self.draws.len())
-                    .map_err(io::Error::other)?;
-                self.multi_textures.resize(self.draws.len(), None);
-            }
-            let mut infos = [src.info; g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS];
-            let mut count = 0u8;
-            for v in src.views() {
-                if usize::from(count) < infos.len() {
-                    infos[usize::from(count)] = v.info;
-                    count += 1;
+            if src.view_count() > 1 {
+                if self.multi_textures.is_empty() {
+                    self.multi_textures
+                        .try_reserve_exact(self.draws.len())
+                        .map_err(io::Error::other)?;
+                    self.multi_textures.resize(self.draws.len(), None);
                 }
+                let mut infos = [src.info; g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS];
+                let mut count = 0u8;
+                for v in src.views() {
+                    if usize::from(count) < infos.len() {
+                        infos[usize::from(count)] = v.info;
+                        count += 1;
+                    }
+                }
+                self.multi_textures[index] = Some((infos, count));
             }
-            self.multi_textures[index] = Some((infos, count));
         } else {
             let second = src.second.as_deref().map(|v| &v.info);
             if second.is_some() && self.secondary.is_empty() {
@@ -321,6 +324,12 @@ impl<'a> Plan<'a> {
         self.textures[index] = Some(src.info);
         Ok(())
     }
+    fn general_views(&self, i: usize) -> Option<&[super::raster::TextureInfo]> {
+        self.multi_textures
+            .get(i)
+            .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]))
+            .or_else(|| self.textures[i].as_ref().map(std::slice::from_ref))
+    }
     fn polygon(&self, index: usize) -> Option<super::polygon::Fetch> {
         self.mrt?.polygons.fetches.get(index).copied().flatten()
     }
@@ -331,12 +340,18 @@ impl<'a> Plan<'a> {
         let strict = strict_audit();
         let head = draws[0].triangle;
         let output_bytes = u64::from(head.stride) * u64::from(head.size[1]);
-        let mut unique: Vec<&Program> = Vec::new();
-        let mut prog_idx = Vec::new();
-        prog_idx
-            .try_reserve_exact(draws.len())
-            .map_err(io::Error::other)?;
-        for draw in draws {
+        let mut unique_inline: [Option<&Program>; 16] = [None; 16];
+        let mut unique_len = 0usize;
+        let mut unique_vec: Vec<&Program> = Vec::new();
+        let mut prog_idx_stack = [0usize; packed::MAX_PACKED_DRAWS];
+        let mut prog_idx_vec: Vec<usize> = Vec::new();
+        let use_idx_stack = draws.len() <= packed::MAX_PACKED_DRAWS;
+        if !use_idx_stack {
+            prog_idx_vec
+                .try_reserve_exact(draws.len())
+                .map_err(io::Error::other)?;
+        }
+        for (di, draw) in draws.iter().enumerate() {
             let t = draw.triangle;
             if t.size != head.size
                 || t.stride != head.stride
@@ -348,47 +363,83 @@ impl<'a> Plan<'a> {
                     "mismatched clear, target, uniform layout or invalid vertex",
                 ));
             }
-            if let Some(n) = unique
-                .iter()
-                .position(|&old| std::ptr::eq(old, draw.program))
-            {
-                prog_idx.push(n);
+            let pos = if unique_vec.is_empty() {
+                unique_inline[..unique_len]
+                    .iter()
+                    .position(|old| std::ptr::eq(old.unwrap(), draw.program))
+            } else {
+                unique_vec
+                    .iter()
+                    .position(|&old| std::ptr::eq(old, draw.program))
+            };
+            let idx = if let Some(n) = pos {
+                n
             } else {
                 if strict {
                     super::interface::validate(draw.program)?;
                 }
-                prog_idx.push(unique.len());
-                unique.try_reserve(1).map_err(io::Error::other)?;
-                unique.push(draw.program);
+                if unique_vec.is_empty() {
+                    if unique_len < unique_inline.len() {
+                        unique_inline[unique_len] = Some(draw.program);
+                        unique_len += 1;
+                        unique_len - 1
+                    } else {
+                        unique_vec.try_reserve(17).map_err(io::Error::other)?;
+                        unique_vec.extend(unique_inline.iter().map(|p| p.unwrap()));
+                        unique_vec.push(draw.program);
+                        unique_vec.len() - 1
+                    }
+                } else {
+                    unique_vec.try_reserve(1).map_err(io::Error::other)?;
+                    unique_vec.push(draw.program);
+                    unique_vec.len() - 1
+                }
+            };
+            if use_idx_stack {
+                prog_idx_stack[di] = idx;
+            } else {
+                prog_idx_vec.push(idx);
             }
         }
+        let unique_count = if unique_vec.is_empty() {
+            unique_len
+        } else {
+            unique_vec.len()
+        };
+        let unique_at = |k: usize| -> &Program {
+            if unique_vec.is_empty() {
+                unique_inline[k].unwrap()
+            } else {
+                unique_vec[k]
+            }
+        };
         // Canonicalize code-BO layout by program ID in release mode so
         // frame-to-frame draw reordering hits FastCache's executable BO.
         let mut order: [usize; 16] = std::array::from_fn(|i| i);
         let mut order_vec: Vec<usize>;
-        let order_slice: &mut [usize] = if unique.len() <= order.len() {
-            &mut order[..unique.len()]
+        let order_slice: &mut [usize] = if unique_count <= order.len() {
+            &mut order[..unique_count]
         } else {
-            order_vec = (0..unique.len()).collect();
+            order_vec = (0..unique_count).collect();
             &mut order_vec
         };
         if !strict {
-            order_slice.sort_unstable_by_key(|&k| unique[k].id());
+            order_slice.sort_unstable_by_key(|&k| unique_at(k).id());
         }
         let mut unique_offsets_arr = [0u64; 16];
         let mut unique_offsets_vec: Vec<u64>;
-        let unique_offsets: &mut [u64] = if unique.len() <= unique_offsets_arr.len() {
-            &mut unique_offsets_arr[..unique.len()]
+        let unique_offsets: &mut [u64] = if unique_count <= unique_offsets_arr.len() {
+            &mut unique_offsets_arr[..unique_count]
         } else {
-            unique_offsets_vec = vec![0u64; unique.len()];
+            unique_offsets_vec = vec![0u64; unique_count];
             &mut unique_offsets_vec
         };
         let mut code = Vec::new();
-        let mut code_programs = Vec::with_capacity(unique.len());
-        let mut code_ids = Vec::with_capacity(unique.len());
+        let mut code_programs = Vec::with_capacity(unique_count);
+        let mut code_ids = Vec::with_capacity(unique_count);
         let mut code_bytes = 0usize;
         for &k in order_slice.iter() {
-            let prog = unique[k];
+            let prog = unique_at(k);
             let bytes = prog.code();
             if code_bytes + bytes.len() > blends::LIMIT {
                 return Err(invalid("linked programs exceed the executable BO limit"));
@@ -406,7 +457,12 @@ impl<'a> Plan<'a> {
         offsets
             .try_reserve_exact(draws.len())
             .map_err(io::Error::other)?;
-        for idx in prog_idx {
+        let prog_idx: &[usize] = if use_idx_stack {
+            &prog_idx_stack[..draws.len()]
+        } else {
+            &prog_idx_vec
+        };
+        for &idx in prog_idx {
             offsets.push(unique_offsets[idx]);
         }
         let mut textures = Vec::new();
@@ -425,6 +481,7 @@ impl<'a> Plan<'a> {
             fs_waits: &[],
             fs_wait_fn: None,
             owned_writes: &[],
+            deferred_owned: None,
             queries: Default::default(),
             draws,
             output_bytes,
@@ -754,14 +811,8 @@ impl<'a> Plan<'a> {
                     })
             {
                 let program = item.program;
-                let multi_views = self
-                    .multi_textures
-                    .get(i)
-                    .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
-                let prev_views = self
-                    .multi_textures
-                    .get(prev_idx)
-                    .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
+                let multi_views = self.general_views(i);
+                let prev_views = self.general_views(prev_idx);
                 let view_count = multi_views.map_or(0, |v| v.len());
                 if !super::raster::pair::matches_views(program, view_count) {
                     return Err(invalid("shader disagrees with paired texture table"));
@@ -1039,10 +1090,7 @@ impl<'a> Plan<'a> {
             let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
             let secondary = self.secondary.get(i).copied().flatten();
-            let multi_views = self
-                .multi_textures
-                .get(i)
-                .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
+            let multi_views = self.general_views(i);
             let view_count = if program.is_general() {
                 multi_views.map_or(0, |v| v.len())
             } else {
@@ -1440,7 +1488,8 @@ impl<'a> Plan<'a> {
                 if depth_pair != item.program.restores_depth()
                     || depth_pair
                         && (self.depth.is_none()
-                            || (state != restore && (strict_audit() || state != restore_depth_only))
+                            || (state != restore
+                                && (strict_audit() || state != restore_depth_only))
                             || self.mode == SampleMode::Layered4
                                 && !matches!(state.sample_mask, 1 | 2 | 4 | 8))
                 {
@@ -1566,7 +1615,7 @@ impl<'a> Plan<'a> {
         lists: &packed::Lists,
         base_bytes: usize,
         has_aux: bool,
-    ) -> io::Result<(u64, u64)> {
+    ) -> io::Result<()> {
         let heap_bytes = self.heap_bytes()?;
         let addresses = Addresses {
             target: addresses
@@ -1638,8 +1687,6 @@ impl<'a> Plan<'a> {
         }; 16];
         let mut tpl_len = 0usize;
         let mut rec = [0u8; GEOMETRY_BYTES];
-        let mut tpl_hits = 0u64;
-        let mut tpl_misses = 0u64;
         let chain_one =
             |b: &mut [u8; GEOMETRY_BYTES], i: usize, job_index: &mut u32, prev_tiler: &mut u32| {
                 let next = if i + 1 == count {
@@ -1766,14 +1813,8 @@ impl<'a> Plan<'a> {
                     })
             {
                 let program = item.program;
-                let multi_views = self
-                    .multi_textures
-                    .get(i)
-                    .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
-                let prev_views = self
-                    .multi_textures
-                    .get(prev_idx)
-                    .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
+                let multi_views = self.general_views(i);
+                let prev_views = self.general_views(prev_idx);
                 let view_count = multi_views.map_or(0, |v| v.len());
                 if !super::raster::pair::matches_views(program, view_count) {
                     return Err(invalid("shader disagrees with paired texture table"));
@@ -2026,7 +2067,6 @@ impl<'a> Plan<'a> {
                     dst_slice[base_off + triangle::FS_PUSH..base_off + triangle::FS_PUSH + nb]
                         .copy_from_slice(&rec[triangle::FS_PUSH..triangle::FS_PUSH + nb]);
                 }
-                tpl_hits += 1;
                 continue;
             }
 
@@ -2232,19 +2272,14 @@ impl<'a> Plan<'a> {
                     dst_slice[base_off + triangle::FS_PUSH..base_off + triangle::FS_PUSH + nb]
                         .copy_from_slice(&rec[triangle::FS_PUSH..triangle::FS_PUSH + nb]);
                 }
-                tpl_hits += 1;
                 continue;
             }
 
             // Cold draw path: encode into L1-resident `rec`, save template, chain, and stream to BO.
-            tpl_misses += 1;
             let (links, _) = self.links(i, addresses.code)?;
             let program = item.program;
             let secondary = self.secondary.get(i).copied().flatten();
-            let multi_views = self
-                .multi_textures
-                .get(i)
-                .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)]));
+            let multi_views = self.general_views(i);
             let view_count = if program.is_general() {
                 multi_views.map_or(0, |v| v.len())
             } else {
@@ -2677,7 +2712,7 @@ impl<'a> Plan<'a> {
                     .copy_from_slice(&geom[triangle::VS_PUSH..]);
             }
         }
-        Ok((tpl_hits, tpl_misses))
+        Ok(())
     }
 
     fn graph(
@@ -2830,10 +2865,11 @@ impl<'a> Plan<'a> {
                 code_offset: self.offsets[i],
                 texture: self.textures[i],
                 secondary: self.secondary.get(i).copied().flatten(),
-                multi_textures: self
-                    .multi_textures
-                    .get(i)
-                    .and_then(|v| v.as_ref().map(|(arr, n)| &arr[..usize::from(*n)])),
+                multi_textures: if self.draws[i].program.is_general() {
+                    self.general_views(i)
+                } else {
+                    None
+                },
                 multi_table_off: image.multi_table_offs.get(i).copied().flatten(),
                 ubuf_off: image.ubuf_offs.get(i).copied().flatten(),
                 texel_extent: self.states[i].texel_extent,
@@ -3196,7 +3232,6 @@ impl Device {
             .checked_add(aux_bytes)
             .ok_or(invalid("geometry allocation overflow"))?;
         let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
-        let t0 = std::time::Instant::now();
         let pool::Scratch {
             mut geometry,
             fragment,
@@ -3232,7 +3267,6 @@ impl Device {
             && plan.packed.is_some_and(|l| !l.trace)
             && (plan.draws.len() > 1 || plan.draws[0].program.is_general());
         if direct_fast {
-            let t1 = std::time::Instant::now();
             let lists = plan.packed.unwrap();
             let mut frag_buf = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
             let mut encode_err: Option<io::Error> = None;
@@ -3244,14 +3278,8 @@ impl Device {
                 target: dst.gpu_va(),
             };
             let tiler_features = self.info().tiler_features;
-            let mut te_rec = 0u64;
-            let mut te_copy = 0u64;
-            let mut tpl_counts = (0u64, 0u64);
-            static PROF: OnceLock<bool> = OnceLock::new();
-            let prof_on = *PROF.get_or_init(|| std::env::var_os("G31_TMP_PROF").is_some());
             geometry.initialize_data(size, |dst_slice| {
-                let tr0 = if prof_on { Some(std::time::Instant::now()) } else { None };
-                match plan.encode_packed_into_slice(
+                if let Err(e) = plan.encode_packed_into_slice(
                     dst_slice,
                     &mut frag_buf,
                     addrs,
@@ -3261,24 +3289,11 @@ impl Device {
                     base_bytes,
                     aux_bytes > 0,
                 ) {
-                    Ok(c) => tpl_counts = c,
-                    Err(e) => {
-                        encode_err = Some(e);
-                        return;
-                    }
-                }
-                let tr1 = if let Some(t) = tr0 {
-                    te_rec = t.elapsed().as_micros() as u64;
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                if let Err(e) = lists.copy_payload_direct(&mut dst_slice[..base_bytes]) {
                     encode_err = Some(e);
                     return;
                 }
-                if let Some(t) = tr1 {
-                    te_copy = t.elapsed().as_micros() as u64;
+                if let Err(e) = lists.copy_payload_direct(&mut dst_slice[..base_bytes]) {
+                    encode_err = Some(e);
                 }
             })?;
             if let Some(e) = encode_err {
@@ -3319,7 +3334,6 @@ impl Device {
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
-            let samples = SampleReads::acquire_except(&plan.sampled_planes, plan.owned_writes)?;
             let mut vt_handles_stack = [geometry.handle(), code.handle(), heap.handle()];
             vt_handles_stack.sort_unstable();
             let mut vt_len = 1usize;
@@ -3406,12 +3420,19 @@ impl Device {
             if added_mesh {
                 fs_buffers.sort_unstable_by_key(Buffer::handle);
             }
-            let t2 = std::time::Instant::now();
             let deferred_waits = match plan.fs_wait_fn {
                 Some(resolve) => resolve()?,
                 None => Vec::new(),
             };
-            let t3 = std::time::Instant::now();
+            let deferred_guard = plan
+                .deferred_owned
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
+            let samples = SampleReads::acquire_except_extra(
+                &plan.sampled_planes,
+                plan.owned_writes,
+                extra_owned,
+            )?;
             let mut fs_waits: Vec<&Fence> =
                 Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
             fs_waits.extend_from_slice(plan.fs_waits);
@@ -3425,57 +3446,11 @@ impl Device {
                 samples,
                 &fs_waits,
             )?;
+            drop(deferred_guard);
             if let Some((_, depth_key)) = &crc_binding {
                 dst.mark_crc_submitted(Some(*depth_key), &finish);
             }
-            let c_hit = cache.code_hit();
             cache.publish(&geometry, &fragment, code, heap, &finish);
-            if prof_on {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                let is_w = std::thread::current().name() == Some("g31-submit");
-                static N: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TEC: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TH: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TW: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static TI: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static DR: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static CM: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                static CRC: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-                let slot = usize::from(is_w);
-                TP[slot].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
-                TE[slot].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
-                TER[slot].fetch_add(te_rec, Ordering::Relaxed);
-                TEC[slot].fetch_add(te_copy, Ordering::Relaxed);
-                TH[slot].fetch_add(tpl_counts.0, Ordering::Relaxed);
-                TM[slot].fetch_add(tpl_counts.1, Ordering::Relaxed);
-                TW[slot].fetch_add((t3 - t2).as_micros() as u64, Ordering::Relaxed);
-                TI[slot].fetch_add(t3.elapsed().as_micros() as u64, Ordering::Relaxed);
-                DR[slot].fetch_add(plan.draws.len() as u64, Ordering::Relaxed);
-                if !c_hit { CM[slot].fetch_add(1, Ordering::Relaxed); }
-                if crc_binding.is_some() { CRC[slot].fetch_add(1, Ordering::Relaxed); }
-                let k = N[slot].fetch_add(1, Ordering::Relaxed) + 1;
-                if k.is_multiple_of(60) {
-                    let tag = if is_w { "W" } else { "M" };
-                    eprintln!(
-                        "BPROF_{tag} n=60 draws={} pool={:.1}ms enc={:.1}ms(rec={:.1} copy={:.1} hit={} miss={}) wait={:.1}ms io={:.1}ms cmiss={} crc={}",
-                        DR[slot].swap(0, Ordering::Relaxed),
-                        TP[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        TE[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        TER[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        TEC[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        TH[slot].swap(0, Ordering::Relaxed),
-                        TM[slot].swap(0, Ordering::Relaxed),
-                        TW[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        TI[slot].swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                        CM[slot].swap(0, Ordering::Relaxed),
-                        CRC[slot].swap(0, Ordering::Relaxed),
-                    );
-                }
-            }
             return Ok(super::Submitted {
                 geometry,
                 fragment,
@@ -3553,7 +3528,23 @@ impl Device {
                     geometry.write(image.aux_base as u64, &image.aux)?;
                 }
             }
-            let samples = SampleReads::acquire_except(&plan.sampled_planes, plan.owned_writes)?;
+            let mut prefetched_waits = if plan.deferred_owned.is_some()
+                && let Some(resolve) = plan.fs_wait_fn
+            {
+                Some(resolve()?)
+            } else {
+                None
+            };
+            let samples = {
+                let dg = plan
+                    .deferred_owned
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                SampleReads::acquire_except_extra(
+                    &plan.sampled_planes,
+                    plan.owned_writes,
+                    dg.as_deref().map_or(&[][..], Vec::as_slice),
+                )?
+            };
             let claims = plan.queries.begin()?;
             let mut waits = Vec::new();
             let inputs = if plan.queries.buffers().len() != 0 {
@@ -3675,9 +3666,12 @@ impl Device {
                 if added_mesh {
                     fs_buffers.sort_unstable_by_key(Buffer::handle);
                 }
-                let deferred_waits = match plan.fs_wait_fn {
-                    Some(resolve) => resolve()?,
-                    None => Vec::new(),
+                let deferred_waits = match prefetched_waits.take() {
+                    Some(w) => w,
+                    None => match plan.fs_wait_fn {
+                        Some(resolve) => resolve()?,
+                        None => Vec::new(),
+                    },
                 };
                 let mut fs_waits: Vec<&Fence> =
                     Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
@@ -3770,22 +3764,6 @@ impl Device {
                 } else {
                     cache.publish(&geometry, &fragment, code, heap, &finish);
                 }
-                if std::env::var_os("G31_TMP_PROF").is_some() {
-                    use std::sync::atomic::{AtomicU64, Ordering};
-                    static N: AtomicU64 = AtomicU64::new(0);
-                    static T: AtomicU64 = AtomicU64::new(0);
-                    static DR: AtomicU64 = AtomicU64::new(0);
-                    T.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    DR.fetch_add(plan.draws.len() as u64, Ordering::Relaxed);
-                    if (N.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(120) {
-                        eprintln!(
-                            "BPROF fp=120 draws={} tot={:.1}ms packed={}",
-                            DR.swap(0, Ordering::Relaxed),
-                            T.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                            plan.packed.is_some(),
-                        );
-                    }
-                }
                 return Ok(super::Submitted {
                     geometry,
                     fragment,
@@ -3866,12 +3844,13 @@ impl Device {
             if let Some(m) = split.as_ref() {
                 fragment_inputs.push(m.fence());
             }
-            let t2 = std::time::Instant::now();
-            let deferred_waits = match plan.fs_wait_fn {
-                Some(resolve) => resolve()?,
-                None => Vec::new(),
+            let deferred_waits = match prefetched_waits.take() {
+                Some(w) => w,
+                None => match plan.fs_wait_fn {
+                    Some(resolve) => resolve()?,
+                    None => Vec::new(),
+                },
             };
-            let t3 = std::time::Instant::now();
             fragment_inputs.extend_from_slice(plan.fs_waits);
             fragment_inputs.extend(deferred_waits.iter());
             let finish = self.submit_inner(
@@ -3925,7 +3904,23 @@ impl Device {
             .into_iter()
             .chain(textures.iter().copied())
             .chain(plan.queries.buffers());
-        let samples = SampleReads::acquire_except(&plan.sampled_planes, plan.owned_writes)?;
+        let mut prefetched_waits = if plan.deferred_owned.is_some()
+            && let Some(resolve) = plan.fs_wait_fn
+        {
+            Some(resolve()?)
+        } else {
+            None
+        };
+        let samples = {
+            let dg = plan
+                .deferred_owned
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            SampleReads::acquire_except_extra(
+                &plan.sampled_planes,
+                plan.owned_writes,
+                dg.as_deref().map_or(&[][..], Vec::as_slice),
+            )?
+        };
         // Serialize all counters through the previous JS0, including a
         // helper-led continuation. Keep the no-query path allocation free.
         let claims = plan.queries.begin()?;
@@ -4084,9 +4079,12 @@ impl Device {
         if let Some(m) = split.as_ref() {
             fragment_inputs.push(m.fence());
         }
-        let deferred_waits = match plan.fs_wait_fn {
-            Some(resolve) => resolve()?,
-            None => Vec::new(),
+        let deferred_waits = match prefetched_waits.take() {
+            Some(w) => w,
+            None => match plan.fs_wait_fn {
+                Some(resolve) => resolve()?,
+                None => Vec::new(),
+            },
         };
         fragment_inputs.extend_from_slice(plan.fs_waits);
         fragment_inputs.extend(deferred_waits.iter());

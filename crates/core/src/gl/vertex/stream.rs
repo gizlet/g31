@@ -189,6 +189,18 @@ impl Layout {
         packets: &'a [Packet],
         images: &'a [Option<Prepared>],
     ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
+        self.lists_with_rasters(size, stride, clear, packets, images, None)
+    }
+
+    pub(super) fn lists_with_rasters<'a>(
+        &self,
+        size: [u32; 2],
+        stride: u32,
+        clear: [u8; 4],
+        packets: &'a [Packet],
+        images: &'a [Option<Prepared>],
+        precomputed: Option<&[g31_linux::RasterState]>,
+    ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
         if self.multi
             || images.len() != packets.len()
             || packets.len() > g31_linux::MAX_PACKED_DRAWS
@@ -199,8 +211,12 @@ impl Layout {
         arrays
             .try_reserve_exact(packets.len())
             .map_err(|_| OUT_OF_MEMORY)?;
-        for (packet, image) in packets.iter().zip(images) {
-            let mut state = self.raster(packet, size[1], 0)?;
+        for (idx, (packet, image)) in packets.iter().zip(images).enumerate() {
+            let mut state = if let Some(rs) = precomputed {
+                rs[idx]
+            } else {
+                self.raster(packet, size[1], 0)?
+            };
             if let Some(gm) = &packet.general_mesh {
                 state.uv = None;
                 state.colors = None;

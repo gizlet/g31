@@ -115,7 +115,7 @@ impl AffinePos2D {
     pub fn z_in_clip(self, values: &[f32]) -> bool {
         self.z
             .eval(values)
-            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0 - 1e-4)
+            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0 + 1e-5)
     }
     pub fn eval(self, xy: [f32; 2], values: &[f32]) -> Option<[f32; 2]> {
         let sx = self.sx.eval(values)?;
@@ -126,6 +126,161 @@ impl AffinePos2D {
         let y = (xy[1] * sy + by) * self.inv_w;
         (x.is_finite() && y.is_finite()).then_some([x, y])
     }
+}
+
+/// Exact affine relationship between a single vertex attribute's `(x, y, z, 1)`
+/// and clip-space `gl_Position` (e.g. `mvp * vec4(vertexPosition, 1.0)`),
+/// supporting general ortho/perspective matrices checked per draw.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearPos3D {
+    pub attr: u8,
+    pub rows: [[AffineTerm; 4]; 4],
+}
+
+impl LinearPos3D {
+    pub fn eval_ndc(self, xyz: [f32; 3], values: &[f32]) -> Option<[f32; 3]> {
+        let mut out = [0.0f32; 4];
+        for (r, row) in self.rows.iter().enumerate() {
+            let mut sum = 0.0f32;
+            for (c, &term) in row.iter().enumerate() {
+                let k = term.eval(values)?;
+                let v = if c < 3 { xyz[c] } else { 1.0 };
+                sum += k * v;
+            }
+            out[r] = sum;
+        }
+        let w = out[3];
+        if !w.is_finite() || w <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / w;
+        let ndc = [out[0] * inv_w, out[1] * inv_w, out[2] * inv_w];
+        (ndc[0].is_finite() && ndc[1].is_finite() && ndc[2].is_finite()).then_some(ndc)
+    }
+}
+
+pub(super) fn detect_linear_pos3d_with(
+    vertex: &Shader<'_>,
+    term_of: &impl Fn(usize) -> Option<AffineTerm>,
+    attr_of: &impl Fn(usize) -> Option<(u8, u8)>,
+) -> Option<LinearPos3D> {
+    if vertex.main.len < 4 {
+        return None;
+    }
+    fn negate_term(t: AffineTerm) -> AffineTerm {
+        match t {
+            AffineTerm::Const(c) => AffineTerm::Const(-c),
+            AffineTerm::Uniform(w) => AffineTerm::ScaleBias(w, -1.0, 0.0),
+            AffineTerm::ScaleBias(w, s, b) => AffineTerm::ScaleBias(w, -s, -b),
+        }
+    }
+    fn accum(
+        nodes: &[Expr],
+        idx: usize,
+        neg: bool,
+        term_of: &impl Fn(usize) -> Option<AffineTerm>,
+        attr_of: &impl Fn(usize) -> Option<(u8, u8)>,
+        attr: &mut Option<u8>,
+        coeff: &mut [Option<AffineTerm>; 4],
+    ) -> bool {
+        let mut set_slot = |slot: usize, t: AffineTerm| -> bool {
+            let t = if neg { negate_term(t) } else { t };
+            if coeff[slot].is_some() {
+                if let (Some(AffineTerm::Const(a)), AffineTerm::Const(b)) = (coeff[slot], t)
+                    && (a + b).is_finite()
+                {
+                    coeff[slot] = Some(AffineTerm::Const(a + b));
+                    return true;
+                }
+                return false;
+            }
+            coeff[slot] = Some(t);
+            true
+        };
+        if let Some(t) = term_of(idx) {
+            return set_slot(3, t);
+        }
+        if let Some((hw, lane)) = attr_of(idx) {
+            if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                return false;
+            }
+            *attr = Some(hw);
+            return set_slot(usize::from(lane), AffineTerm::Const(1.0));
+        }
+        match *nodes.get(idx).unwrap_or(&Expr::GlobalInvocationX) {
+            Expr::FAdd(a, b) => {
+                accum(nodes, a, neg, term_of, attr_of, attr, coeff)
+                    && accum(nodes, b, neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FSub(a, b) => {
+                accum(nodes, a, neg, term_of, attr_of, attr, coeff)
+                    && accum(nodes, b, !neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FMul(a, b) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                if let Some(((hw, lane), t)) = pair {
+                    if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                        return false;
+                    }
+                    *attr = Some(hw);
+                    set_slot(usize::from(lane), t)
+                } else {
+                    false
+                }
+            }
+            Expr::Fma(a, b, c) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                let Some(((hw, lane), t)) = pair else {
+                    return false;
+                };
+                if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                    return false;
+                }
+                *attr = Some(hw);
+                set_slot(usize::from(lane), t)
+                    && accum(nodes, c, neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FNma(a, b, c) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                let Some(((hw, lane), t)) = pair else {
+                    return false;
+                };
+                if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                    return false;
+                }
+                *attr = Some(hw);
+                set_slot(usize::from(lane), negate_term(t))
+                    && accum(nodes, c, neg, term_of, attr_of, attr, coeff)
+            }
+            _ => false,
+        }
+    }
+    let mut attr = None;
+    let mut rows = [[AffineTerm::Const(0.0); 4]; 4];
+    for r in 0..4 {
+        let mut coeff = [None; 4];
+        if !accum(
+            &vertex.nodes,
+            vertex.main.idx[r],
+            false,
+            term_of,
+            attr_of,
+            &mut attr,
+            &mut coeff,
+        ) {
+            return None;
+        }
+        for c in 0..4 {
+            rows[r][c] = coeff[c].unwrap_or(AffineTerm::Const(0.0));
+        }
+    }
+    Some(LinearPos3D { attr: attr?, rows })
 }
 
 pub(super) fn detect_affine_pos2d_with(
@@ -246,6 +401,7 @@ pub struct Program {
     position_width: u8,
     direct_clip_xy: bool,
     affine_pos2d: Option<AffinePos2D>,
+    linear_pos3d: Option<LinearPos3D>,
     locations: [Option<u8>; 3],
     color: Option<String>,
     targets: Vec<(u8, u8, String)>,
@@ -439,6 +595,9 @@ impl Program {
     }
     pub fn affine_pos2d(&self) -> Option<AffinePos2D> {
         self.affine_pos2d
+    }
+    pub fn linear_pos3d(&self) -> Option<LinearPos3D> {
+        self.linear_pos3d
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -2505,36 +2664,42 @@ fn link_bound(
             Expr::Literal(crate::Type::F32, 0),
             Expr::Literal(crate::Type::F32, 1f32.to_bits()),
         ]);
+    let term_of = |idx: usize| match *vertex.nodes.get(idx)? {
+        Expr::Literal(crate::Type::F32, bits) => {
+            let f = f32::from_bits(bits);
+            f.is_finite().then_some(AffineTerm::Const(f))
+        }
+        Expr::Input(_, slot @ 4..=59) => {
+            let target = usize::from(slot - 4);
+            let mut cursor = 0usize;
+            for u in &vertex.uniforms {
+                let start = cursor;
+                cursor += u.width;
+                if target >= start && target < cursor {
+                    let linked = uniforms.iter().find(|old| old.name == u.name)?;
+                    let word = linked.word + (target - start) as u16;
+                    return Some(AffineTerm::Uniform(word));
+                }
+            }
+            None
+        }
+        _ => None,
+    };
     let affine_pos2d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
         .then(|| {
-            detect_affine_pos2d_with(
-                vertex,
-                |idx| match *vertex.nodes.get(idx)? {
-                    Expr::Literal(crate::Type::F32, bits) => {
-                        let f = f32::from_bits(bits);
-                        f.is_finite().then_some(AffineTerm::Const(f))
-                    }
-                    Expr::Input(_, slot @ 4..=59) => {
-                        let target = usize::from(slot - 4);
-                        let mut cursor = 0usize;
-                        for u in &vertex.uniforms {
-                            let start = cursor;
-                            cursor += u.width;
-                            if target >= start && target < cursor {
-                                let linked = uniforms.iter().find(|old| old.name == u.name)?;
-                                let word = linked.word + (target - start) as u16;
-                                return Some(AffineTerm::Uniform(word));
-                            }
-                        }
-                        None
-                    }
-                    _ => None,
-                },
-                |idx| match *vertex.nodes.get(idx)? {
-                    Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane)),
-                    _ => None,
-                },
-            )
+            detect_affine_pos2d_with(vertex, term_of, |idx| match *vertex.nodes.get(idx)? {
+                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane)),
+                _ => None,
+            })
+        })
+        .flatten();
+    let linear_pos3d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
+        .then(|| {
+            let attr_of = |idx: usize| match *vertex.nodes.get(idx)? {
+                Expr::Input(crate::Type::F32, lane @ 0..=2) => Some((0, lane)),
+                _ => None,
+            };
+            detect_linear_pos3d_with(vertex, &term_of, &attr_of)
         })
         .flatten();
     let fast_scheduled = vs.scheduled_tuples.is_some() || fs.scheduled_tuples.is_some();
@@ -2626,6 +2791,7 @@ fn link_bound(
         position_width: position.width as u8,
         direct_clip_xy,
         affine_pos2d,
+        linear_pos3d,
         locations: vertex.locations,
         color,
         uv: vertex

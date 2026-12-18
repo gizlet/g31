@@ -519,6 +519,10 @@ impl Buffer {
     /// rather than a racy strong-count sample. While holding the registry
     /// lock, detach only its own weak pointer. Arc::get_mut now rejects
     /// external Weak handles too, and the table is restored before unlock.
+    pub(crate) fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && !self.is_imported()
+    }
+
     pub(crate) fn private_batch_storage(
         &mut self,
         device: &Device,
@@ -538,7 +542,7 @@ impl Buffer {
         {
             return false;
         }
-        let Ok(mut table) = device.0.buffers.try_lock() else {
+        let Ok(mut table) = device.0.buffers.lock() else {
             return false;
         };
         let Some(entry) = table.get_mut(&self.handle()) else {
@@ -577,7 +581,7 @@ impl Buffer {
         {
             return false;
         }
-        let Ok(mut table) = device.0.buffers.try_lock() else {
+        let Ok(mut table) = device.0.buffers.lock() else {
             return false;
         };
         let Some(entry) = table.get_mut(&self.handle()) else {

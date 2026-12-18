@@ -299,10 +299,7 @@ impl BlendMode {
 
     /// Resolve a separate RGB/alpha blend equation to a canonical fixed-function
     /// `BlendMode` when expressible in Bifrost v7's `A + B*C` unit.
-    pub fn from_channels(
-        rgb: crate::blend::Channel,
-        alpha: crate::blend::Channel,
-    ) -> Option<Self> {
+    pub fn from_channels(rgb: crate::blend::Channel, alpha: crate::blend::Channel) -> Option<Self> {
         let r = Self::fixed_channel(rgb)?;
         let a = Self::fixed_channel(alpha)?;
         Some(match (r, a) {

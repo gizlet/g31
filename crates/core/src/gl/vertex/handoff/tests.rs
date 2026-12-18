@@ -22,6 +22,8 @@ fn attach() -> impl FnOnce(bool) + Send + 'static {
             extra_held: Vec::new(),
             reads: Vec::new(),
             leases_transferred: false,
+            deferred_write: false,
+            held_deferred_steal: false,
         });
         Ok(())
     });
@@ -209,6 +211,8 @@ fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
             extra_held: Vec::new(),
             reads: Vec::new(),
             leases_transferred: false,
+            deferred_write: false,
+            held_deferred_steal: false,
         },
         done,
     )

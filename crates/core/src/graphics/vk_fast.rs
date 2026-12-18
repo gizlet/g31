@@ -2149,6 +2149,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
                     &wait_refs,
                     None,
                     owned_writes,
+                    None,
                 ));
             }
         }

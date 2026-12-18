@@ -521,10 +521,11 @@ pub(super) fn is_int_valued_float(nodes: &[Expr], idx: usize, depth: u8) -> bool
             true
         }
         Expr::FAbs(a) => is_int_valued_float(nodes, a, d),
-        Expr::FAdd(a, b) | Expr::FSub(a, b) | Expr::FMul(a, b) | Expr::FMin(a, b)
-        | Expr::FMax(a, b) => {
-            is_int_valued_float(nodes, a, d) && is_int_valued_float(nodes, b, d)
-        }
+        Expr::FAdd(a, b)
+        | Expr::FSub(a, b)
+        | Expr::FMul(a, b)
+        | Expr::FMin(a, b)
+        | Expr::FMax(a, b) => is_int_valued_float(nodes, a, d) && is_int_valued_float(nodes, b, d),
         Expr::Fma(a, b, c) | Expr::FNma(a, b, c) => {
             is_int_valued_float(nodes, a, d)
                 && is_int_valued_float(nodes, b, d)

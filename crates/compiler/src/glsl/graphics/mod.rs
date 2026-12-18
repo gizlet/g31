@@ -21,9 +21,8 @@ mod targets;
 pub use emit::{
     AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
     Program, Uniform, clear_target, copy_target, depth_only_restore, depth_restore, link,
-    link_evaluation,
-    link_geometry, link_with_broadcast, link_with_clip_distances, link_with_feedback,
-    link_with_indexed_targets, link_with_targets,
+    link_evaluation, link_geometry, link_with_broadcast, link_with_clip_distances,
+    link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
 pub use general::compile_general_shader;
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};

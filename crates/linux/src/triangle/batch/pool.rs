@@ -141,7 +141,7 @@ fn hash_ids(ids: &[u64]) -> u64 {
 impl FastCache {
     fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
         let max_bytes = needed.saturating_mul(4).max(65536);
-        let mut guard = cache.try_lock().ok()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(usize, u64)> = None;
         for (idx, item) in guard.data.iter().enumerate() {
             let sz = item.bo.size();
@@ -149,6 +149,7 @@ impl FastCache {
                 && sz >= u64::from(needed)
                 && sz <= u64::from(max_bytes)
                 && item.finish.status() == Status::Success
+                && item.bo.is_unshared()
                 && best.is_none_or(|(_, bsz)| sz < bsz)
             {
                 best = Some((idx, sz));
@@ -166,12 +167,19 @@ impl FastCache {
             item.bo.mark_retired();
             return Some(item.bo);
         }
+        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .data
+                .push(item);
+        }
         None
     }
 
     fn take_heap(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
         let max_bytes = needed.saturating_mul(2);
-        let mut guard = cache.try_lock().ok()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut best: Option<(usize, u64)> = None;
         for (idx, item) in guard.heaps.iter().enumerate() {
             let sz = item.bo.size();
@@ -179,6 +187,7 @@ impl FastCache {
                 && sz >= u64::from(needed)
                 && sz <= u64::from(max_bytes)
                 && item.finish.status() == Status::Success
+                && item.bo.is_unshared()
                 && best.is_none_or(|(_, bsz)| sz < bsz)
             {
                 best = Some((idx, sz));
@@ -196,6 +205,13 @@ impl FastCache {
             item.bo.mark_retired();
             return Some(item.bo);
         }
+        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .heaps
+                .push(item);
+        }
         None
     }
 
@@ -210,7 +226,7 @@ impl FastCache {
     ) -> Option<(Buffer, bool, Option<Vec<u8>>)> {
         let needed = u32::try_from(code_len).ok()?;
         let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
-        let mut guard = cache.try_lock().ok()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         // Prefer exact code match to skip code.write() and avoid cloning source.
         // Executable code BOs are strictly read-only once populated, so an exact
         // hit can be safely shared across overlapping in-flight frames.
@@ -248,6 +264,7 @@ impl FastCache {
             item.bo.file_id() == d.id()
                 && item.bo.size() == u64::from(aligned)
                 && item.finish.status() == Status::Success
+                && item.bo.is_unshared()
         })?;
         let mut item = guard.code.swap_remove(idx);
         drop(guard);
@@ -257,6 +274,13 @@ impl FastCache {
         {
             item.bo.mark_retired();
             return Some((item.bo, false, None));
+        }
+        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .code
+                .push(item);
         }
         None
     }
@@ -268,17 +292,19 @@ impl FastCache {
         program_id: u64,
     ) -> Option<(Buffer, bool)> {
         let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
-        let mut guard = cache.try_lock().ok()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let exact = guard.code.iter().position(|item| {
             item.bo.file_id() == d.id()
                 && item.program_id == Some(program_id)
                 && item.finish.status() == Status::Success
+                && item.bo.is_unshared()
         });
         let idx = exact.or_else(|| {
             guard.code.iter().position(|item| {
                 item.bo.file_id() == d.id()
                     && item.bo.size() == u64::from(aligned)
                     && item.finish.status() == Status::Success
+                    && item.bo.is_unshared()
             })
         })?;
         let is_exact = exact == Some(idx);
@@ -295,12 +321,16 @@ impl FastCache {
     }
 
     fn take_baked(cache: &Mutex<Self>, d: &Device, key: &BakedKey) -> Option<BakedIndexed> {
-        let mut guard = cache.try_lock().ok()?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         let idx = guard.baked.iter().position(|item| {
             item.key == *key
                 && item.mesh_keep.strong_count() > 0
                 && item.geometry.file_id() == d.id()
                 && item.finish.status() == Status::Success
+                && item.geometry.is_unshared()
+                && item.fragment.is_unshared()
+                && item.code.is_unshared()
+                && item.heap.is_unshared()
         })?;
         let mut item = guard.baked.swap_remove(idx);
         drop(guard);
@@ -340,9 +370,7 @@ impl FastCache {
     fn insert_baked(cache: &Mutex<Self>, entry: BakedIndexed) {
         let mut dropped = Vec::new();
         {
-            let Ok(mut guard) = cache.try_lock() else {
-                return;
-            };
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.baked.retain(|e| {
                 e.mesh_keep.strong_count() > 0
                     && matches!(e.finish.status(), Status::Active | Status::Success)
@@ -390,9 +418,7 @@ impl FastCache {
     ) {
         let mut dropped = Vec::new();
         {
-            let Ok(mut guard) = cache.try_lock() else {
-                return;
-            };
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             // Drop failed/unknown entries opportunistically.
             guard
                 .data

@@ -784,32 +784,12 @@ pub fn swap(handle: P, s: P) -> Result<()> {
     if !current {
         return Err(BAD_SURFACE);
     }
-    static SPROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let sp = *SPROF.get_or_init(|| std::env::var_os("G31_TMP_PROF").is_some());
-    let st0 = sp.then(std::time::Instant::now);
     if !cfg!(any(test, debug_assertions)) && lock(&surface).is_native() {
         swap_current()?;
     } else {
         finish_current()?;
     }
-    let st1 = sp.then(std::time::Instant::now);
-    let res = lock(&surface).swap();
-    if let (Some(a), Some(b)) = (st0, st1) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        static T_SUB: AtomicU64 = AtomicU64::new(0);
-        static T_PUB: AtomicU64 = AtomicU64::new(0);
-        T_SUB.fetch_add((b - a).as_micros() as u64, Ordering::Relaxed);
-        T_PUB.fetch_add(b.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if (N.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(60) {
-            eprintln!(
-                "SPROF n=60 egl_sub={:.1}ms egl_pub={:.1}ms",
-                T_SUB.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                T_PUB.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-            );
-        }
-    }
-    res
+    lock(&surface).swap()
 }
 pub fn current<T>(
     read: bool,

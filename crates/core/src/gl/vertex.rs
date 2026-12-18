@@ -898,7 +898,7 @@ fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
 /// opaque, unclipped, full-viewport draw that covers `[-1, 1]^2` and writes all
 /// channels of every active color attachment without `discard`, prior color
 /// pixels are completely overwritten and tile preload can be skipped.
-fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::framebuffer::Colors) {
+pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::framebuffer::Colors) {
     if cfg!(any(test, debug_assertions))
         || c.inputs.clear.is_some()
         || !c.inputs.clears.is_empty()
@@ -925,7 +925,7 @@ fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::framebuffer::Co
         || prog.may_discard()
         || prog.restores_depth()
         || (prog.output_mask() & slots) != slots
-        || !first.raster.covers_full_target(dst.size, slots)
+        || !first.raster.covers_full_target_geometry(dst.size, slots)
     {
         return;
     }
@@ -950,10 +950,49 @@ fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::framebuffer::Co
             }
             Some(out)
         })
+    } else if let Some(lin) = prog.linear_pos3d() {
+        let raw = if let Some(gm) = &first.general_mesh {
+            gm.attr_xyz_pair(usize::from(lin.attr))
+        } else if lin.attr == 0 && first.vertices.len() == 2 {
+            let mut xyz = [[[0.0f32; 3]; 3]; 2];
+            for ti in 0..2 {
+                for vi in 0..3 {
+                    let z = first
+                        .position_z
+                        .as_ref()
+                        .and_then(|zs| zs.get(ti))
+                        .map_or(0.0, |tz| tz[vi]);
+                    xyz[ti][vi] = [first.vertices[ti][vi][0], first.vertices[ti][vi][1], z];
+                }
+            }
+            Some(xyz)
+        } else {
+            None
+        };
+        raw.and_then(|tris| {
+            let mut out = [[[0.0f32; 2]; 3]; 2];
+            for ti in 0..2 {
+                for vi in 0..3 {
+                    let ndc = lin.eval_ndc(tris[ti][vi], &first.state.values)?;
+                    if ndc[2].abs() > 1.0 + 1e-5 {
+                        return None;
+                    }
+                    out[ti][vi] = [ndc[0], ndc[1]];
+                }
+            }
+            Some(out)
+        })
     } else {
         None
     };
-    if clip_tris.is_some_and(two_tris_cover_unit_square) {
+    let signed_area = |t: [[f32; 2]; 3]| -> f32 {
+        (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])
+    };
+    if let Some(tris) = clip_tris
+        && two_tris_cover_unit_square(tris)
+        && first.raster.keeps_ndc_tri(signed_area(tris[0]))
+        && first.raster.keeps_ndc_tri(signed_area(tris[1]))
+    {
         c.inputs.clear = Some(0);
         c.inputs.load_dirty = true;
     }
@@ -2250,10 +2289,18 @@ impl WaitSource {
     }
 }
 
+struct DeferredRead {
+    slot: handoff::WriteSlot,
+    ids: Vec<u64>,
+}
 struct ChainedWrite {
     target_leases: Option<Vec<g31_linux::ImageWrite>>,
     read_leases: Option<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
+    deferred_reads: Mutex<Vec<DeferredRead>>,
+    deferred_skip_ids: Vec<u64>,
+    deferred_owned: Mutex<Vec<g31_linux::ImageWrite>>,
+    deferred_resolved_ids: Option<Arc<Mutex<Vec<u64>>>>,
 }
 impl ChainedWrite {
     fn new(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
@@ -2261,6 +2308,10 @@ impl ChainedWrite {
             target_leases: Some(leases),
             read_leases: None,
             fs_waits: vec![fs_wait],
+            deferred_reads: Mutex::new(Vec::new()),
+            deferred_skip_ids: Vec::new(),
+            deferred_owned: Mutex::new(Vec::new()),
+            deferred_resolved_ids: None,
         }
     }
     fn new_read(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
@@ -2268,6 +2319,118 @@ impl ChainedWrite {
             target_leases: None,
             read_leases: Some(leases),
             fs_waits: vec![fs_wait],
+            deferred_reads: Mutex::new(Vec::new()),
+            deferred_skip_ids: Vec::new(),
+            deferred_owned: Mutex::new(Vec::new()),
+            deferred_resolved_ids: None,
+        }
+    }
+    fn new_read_only(leases: Vec<g31_linux::ImageWrite>) -> Self {
+        Self {
+            target_leases: None,
+            read_leases: Some(leases),
+            fs_waits: Vec::new(),
+            deferred_reads: Mutex::new(Vec::new()),
+            deferred_skip_ids: Vec::new(),
+            deferred_owned: Mutex::new(Vec::new()),
+            deferred_resolved_ids: None,
+        }
+    }
+    fn new_read_deferred(
+        leases: Vec<g31_linux::ImageWrite>,
+        fs_waits: Vec<WaitSource>,
+        deferred: Vec<(handoff::WriteSlot, Vec<u64>)>,
+    ) -> Self {
+        let mut skip_ids = Vec::new();
+        let mut reads = Vec::with_capacity(deferred.len());
+        for (slot, ids) in deferred {
+            skip_ids.extend_from_slice(&ids);
+            reads.push(DeferredRead { slot, ids });
+        }
+        Self {
+            target_leases: None,
+            read_leases: (!leases.is_empty()).then_some(leases),
+            fs_waits,
+            deferred_reads: Mutex::new(reads),
+            deferred_skip_ids: skip_ids,
+            deferred_owned: Mutex::new(Vec::new()),
+            deferred_resolved_ids: Some(Arc::new(Mutex::new(Vec::new()))),
+        }
+    }
+    fn deferred_skip_ids(&self) -> &[u64] {
+        &self.deferred_skip_ids
+    }
+    fn has_deferred_reads(&self) -> bool {
+        !self
+            .deferred_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+    fn resolved_ids_handle(&self) -> Option<Arc<Mutex<Vec<u64>>>> {
+        self.deferred_resolved_ids.clone()
+    }
+    fn take_deferred_reads(&mut self) -> Vec<(handoff::WriteSlot, Vec<u64>)> {
+        let mut g = self
+            .deferred_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.deferred_skip_ids.clear();
+        g.drain(..).map(|dr| (dr.slot, dr.ids)).collect()
+    }
+    fn resolve_deferred_reads(&self) -> std::io::Result<()> {
+        let pending = {
+            let mut g = self
+                .deferred_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut owned = self
+            .deferred_owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ids_guard = self
+            .deferred_resolved_ids
+            .as_ref()
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()));
+        for dr in pending {
+            let (taken, retired_ok) = handoff::take_write_slot(&dr.slot);
+            if let Some(leases) = taken {
+                owned.extend(leases);
+                if let Some(ids_out) = ids_guard.as_mut() {
+                    ids_out.extend(dr.ids);
+                }
+            } else if retired_ok == Some(true) {
+                continue;
+            } else {
+                return Err(std::io::Error::other("deferred read lease unavailable"));
+            }
+        }
+        Ok(())
+    }
+    fn merge_deferred_reads(&mut self) {
+        let extra = {
+            let mut g = self
+                .deferred_owned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        if !extra.is_empty() {
+            match &mut self.read_leases {
+                Some(existing) => existing.extend(extra),
+                None => self.read_leases = Some(extra),
+            }
+        }
+    }
+    fn add_read_owned(&mut self, lease: g31_linux::ImageWrite) {
+        match &mut self.read_leases {
+            Some(existing) => existing.push(lease),
+            None => self.read_leases = Some(vec![lease]),
         }
     }
     fn add_read(&mut self, leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) {
@@ -2287,9 +2450,11 @@ impl ChainedWrite {
         self.target_leases.take().unwrap_or_default()
     }
     fn take_read_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
+        self.merge_deferred_reads();
         self.read_leases.take().unwrap_or_default()
     }
     fn finish_sync(mut self) -> Result<()> {
+        self.merge_deferred_reads();
         let target = self.target_leases.take();
         let read = self.read_leases.take();
         if target.is_some() || read.is_some() {
@@ -2318,6 +2483,7 @@ impl ChainedWrite {
 }
 impl Drop for ChainedWrite {
     fn drop(&mut self) {
+        self.merge_deferred_reads();
         let mut all = self.target_leases.take().unwrap_or_default();
         if let Some(reads) = self.read_leases.take() {
             all.extend(reads);
@@ -2521,6 +2687,9 @@ fn submit_bound_with(
             return Err(code);
         }
         let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
+        let skip_ids = chained
+            .as_ref()
+            .map_or(&[][..], ChainedWrite::deferred_skip_ids);
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
@@ -2538,11 +2707,12 @@ fn submit_bound_with(
             .texture
             .as_ref()
             .map(|s| {
-                s.prepare_draw_all_except(
+                s.prepare_draw_all_skip(
                     device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
+                    skip_ids,
                 )
             })
             .transpose()
@@ -2843,6 +3013,9 @@ fn submit_bound_with(
                     }
                 }
             }
+            let has_deferred = chained
+                .as_ref()
+                .is_some_and(ChainedWrite::has_deferred_reads);
             let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
                 let mut out = Vec::new();
                 if let Some(prev) = chained.as_ref() {
@@ -2851,11 +3024,16 @@ fn submit_bound_with(
                             out.push(w.resolve()?);
                         }
                     }
+                    prev.resolve_deferred_reads()?;
                 }
                 Ok(out)
             };
             let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
-                has_pending.then_some(&resolve_waits as _);
+                (has_pending || has_deferred).then_some(&resolve_waits as _);
+            let deferred_owned = chained
+                .as_ref()
+                .filter(|_| has_deferred)
+                .map(|prev| &prev.deferred_owned);
             packed_device.submit_lists_deferred_waits(
                 batch,
                 target,
@@ -2865,11 +3043,12 @@ fn submit_bound_with(
                 &ready_waits,
                 wait_fn,
                 chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
+                deferred_owned,
             )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
-            if use_chained && let Some(prev) = chained.as_ref() {
+            if use_chained && let Some(prev) = chained.as_mut() {
                 for w in &prev.fs_waits {
                     match w.resolve() {
                         Ok(f) => resolved_waits.push(f),
@@ -2880,6 +3059,12 @@ fn submit_bound_with(
                         }
                     }
                 }
+                if prev.resolve_deferred_reads().is_err() {
+                    drop(expanded);
+                    i.submitted(false);
+                    return Ok(Flush::Rejected(-1));
+                }
+                prev.merge_deferred_reads();
             }
             let wait_refs: Vec<&g31_linux::Fence> = resolved_waits.iter().collect();
             let owned_writes = if use_chained {

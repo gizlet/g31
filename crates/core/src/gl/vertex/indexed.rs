@@ -376,6 +376,24 @@ impl GeneralCapture {
         Some(tris)
     }
 
+    pub(super) fn attr_xyz_pair(&self, slot: usize) -> Option<[[[f32; 3]; 3]; 2]> {
+        if self.mesh.triangles() != 2
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return None;
+        }
+        let mut tris = [[[0.0f32; 3]; 3]; 2];
+        for (ti, tri) in tris.iter_mut().enumerate() {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            for (k, &v) in verts.iter().enumerate() {
+                let p = self.read_vec4(v, inst, slot);
+                tri[k] = [p[0], p[1], p[2]];
+            }
+        }
+        Some(tris)
+    }
+
     pub(super) fn enqueue(self, c: &mut Binding, state: Recorded) -> Result<()> {
         let tris = self.mesh.triangles();
         let per_instance = tris / self.mesh.instances().max(1);

@@ -182,12 +182,10 @@ impl<'a> PreparedLists<'a> {
             return Ok(None);
         }
         let mut counts = [0; MAX_PACKED_DRAWS];
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(draws.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        for (draw, n) in draws.iter().zip(&mut counts) {
-            groups.push(match draw {
+        let mut groups_stack: [std::mem::MaybeUninit<Group<'_, 'a>>; MAX_PACKED_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
+        for ((slot, draw), n) in groups_stack.iter_mut().zip(draws).zip(&mut counts) {
+            slot.write(match draw {
                 ListDraw::Arrays(a) => {
                     if !a.valid_shape() {
                         return Err(invalid("inconsistent packed attribute arrays"));
@@ -246,8 +244,12 @@ impl<'a> PreparedLists<'a> {
                 }
             });
         }
+        // SAFETY: Group is Copy and the first `draws.len()` entries were initialized above.
+        let groups = unsafe {
+            std::slice::from_raw_parts(groups_stack.as_ptr().cast::<Group<'_, 'a>>(), draws.len())
+        };
         Ok(
-            pack(size, stride, clear, &groups, &counts[..draws.len()], depth)?.map(
+            pack(size, stride, clear, groups, &counts[..draws.len()], depth)?.map(
                 |(draws, lists)| Self {
                     draws,
                     lists,

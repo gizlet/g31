@@ -360,14 +360,19 @@ impl Sample {
         self.level.source.buffer().map(|b| b.mapping().reservation)
     }
 
+    pub(super) fn gpu_buffer(&self) -> Option<&g31_linux::Buffer> {
+        self.level.source.buffer()
+    }
+
     pub(super) fn is_texel_buffer(&self) -> bool {
         self.texels.is_some()
     }
 
-    pub(super) fn prepare_except(
+    pub(super) fn prepare_except_skip(
         &self,
         device: &Device,
         owned_writes: &[g31_linux::ImageWrite],
+        skip_ids: &[u64],
     ) -> std::io::Result<Prepared> {
         // The same level can be recorded before another context fails
         // to finish writing it. Recheck even on a descriptor cache hit.
@@ -377,7 +382,10 @@ impl Sample {
             .level
             .source
             .buffer()
-            .filter(|b| !owned_writes.iter().any(|w| w.owns(b)))
+            .filter(|b| {
+                !owned_writes.iter().any(|w| w.owns(b))
+                    && !skip_ids.contains(&b.mapping().reservation)
+            })
             .map(|b| b.image_read())
             .transpose()?;
         let view = self.descriptor(device)?;
@@ -404,17 +412,28 @@ impl Sample {
         extras: &[Self],
         owned_writes: &[g31_linux::ImageWrite],
     ) -> std::io::Result<Prepared> {
-        let mut first = self.prepare_except(device, owned_writes)?;
+        self.prepare_draw_all_skip(device, second, extras, owned_writes, &[])
+    }
+
+    pub(super) fn prepare_draw_all_skip(
+        &self,
+        device: &Device,
+        second: Option<&Self>,
+        extras: &[Self],
+        owned_writes: &[g31_linux::ImageWrite],
+        skip_ids: &[u64],
+    ) -> std::io::Result<Prepared> {
+        let mut first = self.prepare_except_skip(device, owned_writes, skip_ids)?;
         if second.is_none() && extras.is_empty() {
             return Ok(first);
         }
         let mut preps: Vec<Prepared> =
             Vec::with_capacity(1 + usize::from(second.is_some()) + extras.len());
         if let Some(s) = second {
-            preps.push(s.prepare_except(device, owned_writes)?);
+            preps.push(s.prepare_except_skip(device, owned_writes, skip_ids)?);
         }
         for e in extras {
-            preps.push(e.prepare_except(device, owned_writes)?);
+            preps.push(e.prepare_except_skip(device, owned_writes, skip_ids)?);
         }
         if preps.len() == 1 {
             first.image = device.sample_pair(&first.image, &preps[0].image)?;

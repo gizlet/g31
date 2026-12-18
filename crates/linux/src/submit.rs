@@ -2,20 +2,20 @@
 //! thread observes sync_file results even if nobody waits or submits again.
 use super::{Buffer, Device, Render, drm, invalid, memory, next_id, unsupported};
 use g31_execution::{CheckedChain, Mapping};
-#[cfg(not(target_os = "linux"))]
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-};
 use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
+};
+#[cfg(not(target_os = "linux"))]
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixStream,
 };
 
 const MAX_PENDING: usize = 128;
@@ -181,6 +181,7 @@ struct Signal {
     render: Arc<Render>,
     handle: u32,
     deferred: AtomicBool,
+    status_fast: AtomicU8,
     state: Mutex<SignalState>,
     wake: Condvar,
 }
@@ -234,6 +235,7 @@ impl Fence {
             render: device.0.clone(),
             handle,
             deferred: AtomicBool::new(false),
+            status_fast: AtomicU8::new(u8::from(signaled)),
             state: Mutex::new(SignalState {
                 status: if signaled {
                     Status::Success
@@ -254,11 +256,17 @@ impl Fence {
         Arc::ptr_eq(&self.0.render, &device.0)
     }
     pub fn status(&self) -> Status {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .status
+        match self.0.status_fast.load(Ordering::Acquire) {
+            0 => Status::Active,
+            1 => Status::Success,
+            _ => {
+                self.0
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+            }
+        }
     }
 
     /// Run `cb(ok)` exactly once when this fence reaches a terminal state,
@@ -290,6 +298,12 @@ impl Fence {
             let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.status == Status::Active {
                 guard.status = status;
+                let fast = match status {
+                    Status::Active => 0,
+                    Status::Success => 1,
+                    Status::Failed(_) | Status::Unknown => 2,
+                };
+                self.0.status_fast.store(fast, Ordering::Release);
                 let cb = guard.on_complete.take();
                 self.0.wake.notify_all();
                 cb
@@ -548,13 +562,25 @@ impl SampleReads {
         planes: &[&Buffer],
         owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Self> {
+        Self::acquire_except_extra(planes, owned_writes, &[])
+    }
+
+    pub(super) fn acquire_except_extra(
+        planes: &[&Buffer],
+        owned_writes: &[crate::ImageWrite],
+        extra_owned: &[crate::ImageWrite],
+    ) -> io::Result<Self> {
         let mut reads = Self::default();
         reads
             .0
             .try_reserve_exact(planes.len())
             .map_err(io::Error::other)?;
         for &plane in planes {
-            if owned_writes.iter().any(|w| w.owns(plane)) {
+            if owned_writes
+                .iter()
+                .chain(extra_owned)
+                .any(|w| w.owns(plane))
+            {
                 continue;
             }
             reads.0.push(plane.image_read()?);
@@ -1306,13 +1332,10 @@ impl Device {
         samples: SampleReads,
         fs_waits: &[&Fence],
     ) -> io::Result<Fence> {
-        static IPROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let iprof = *IPROF_ON.get_or_init(|| std::env::var_os("G31_TMP_PROF").is_some());
-        let it0 = iprof.then(std::time::Instant::now);
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        let mut fs_in_syncs = [0u32; 6];
+        let mut fs_in_syncs = [0u32; 12];
         let mut fs_in_count = 1usize;
         let mut deps = Vec::new();
         for &prev in fs_waits {
@@ -1401,13 +1424,11 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
-        let it1 = iprof.then(std::time::Instant::now);
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut vt_req) {
             drop((stack_locks, heap_locks));
             release_syncobj(&self.0, vt_sync, true);
             return Err(e);
         }
-        let it2 = iprof.then(std::time::Instant::now);
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut fs_req) {
             drop((stack_locks, heap_locks));
             // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
@@ -1417,6 +1438,7 @@ impl Device {
                     render: self.0.clone(),
                     handle: vt_sync,
                     deferred: AtomicBool::new(false),
+                    status_fast: AtomicU8::new(0),
                     state: Mutex::new(SignalState {
                         status: Status::Active,
                         on_complete: None,
@@ -1443,7 +1465,6 @@ impl Device {
             }
             return Err(e);
         }
-        let it3 = iprof.then(std::time::Instant::now);
         drop((stack_locks, heap_locks));
         // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
         // g31-retire background thread; Pending::advance() exports it before polling.
@@ -1467,41 +1488,6 @@ impl Device {
             export_attempts: 0,
         };
         progress.enqueue_quiet(pending)?;
-        if let (Some(a), Some(b), Some(c), Some(d)) = (it0, it1, it2, it3) {
-            use std::sync::atomic::AtomicU64;
-            static N: AtomicU64 = AtomicU64::new(0);
-            static PRE: AtomicU64 = AtomicU64::new(0);
-            static VT: AtomicU64 = AtomicU64::new(0);
-            static FS: AtomicU64 = AtomicU64::new(0);
-            static ENQ: AtomicU64 = AtomicU64::new(0);
-            let is_w = std::thread::current().name() == Some("g31-submit");
-            static NW: AtomicU64 = AtomicU64::new(0);
-            static WM: AtomicU64 = AtomicU64::new(0);
-            static WW: AtomicU64 = AtomicU64::new(0);
-            PRE.fetch_add((b - a).as_micros() as u64, Ordering::Relaxed);
-            VT.fetch_add((c - b).as_micros() as u64, Ordering::Relaxed);
-            FS.fetch_add((d - c).as_micros() as u64, Ordering::Relaxed);
-            ENQ.fetch_add(d.elapsed().as_micros() as u64, Ordering::Relaxed);
-            if is_w {
-                NW.fetch_add(1, Ordering::Relaxed);
-                WW.fetch_add(a.elapsed().as_micros() as u64, Ordering::Relaxed);
-            } else {
-                WM.fetch_add(a.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-            if (N.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(120) {
-                let nw = NW.swap(0, Ordering::Relaxed);
-                eprintln!(
-                    "IPROF n=120(w={nw},m={}) pre={:.1}ms vt={:.1}ms fs={:.1}ms enq={:.1}ms | w_tot={:.1}ms m_tot={:.1}ms",
-                    120 - nw,
-                    PRE.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    VT.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    FS.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    ENQ.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    WW.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    WM.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                );
-            }
-        }
         Ok(fence)
     }
 
@@ -1884,6 +1870,7 @@ pub(crate) mod faults {
             render: device.0.clone(),
             handle: id as u32,
             deferred: AtomicBool::new(false),
+            status_fast: AtomicU8::new(0),
             state: Mutex::new(SignalState {
                 status: Status::Active,
                 on_complete: None,

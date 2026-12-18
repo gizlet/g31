@@ -147,6 +147,7 @@ impl Device {
             waits,
             fn_opt,
             owned_writes,
+            None,
         )
     }
 
@@ -161,6 +162,7 @@ impl Device {
         fs_waits: &[&Fence],
         fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
         owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
     ) -> io::Result<Fence> {
         if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
@@ -182,12 +184,28 @@ impl Device {
         {
             return Err(invalid("invalid packed D24S8 attachment"));
         }
-        let mut commands = Vec::new();
-        commands
-            .try_reserve_exact(draws.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        commands.extend(draws.iter().map(|d| d.draw));
-        let mut plan = Plan::new(&commands)?;
+        let mut commands_stack =
+            [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); MAX_PACKED_DRAWS];
+        let mut commands_vec: Vec<BatchDraw<'_>> = Vec::new();
+        let commands: &[BatchDraw<'_>] = if draws.len() <= MAX_PACKED_DRAWS {
+            for (slot, d) in commands_stack.iter_mut().zip(&draws) {
+                slot.write(d.draw);
+            }
+            // SAFETY: BatchDraw is Copy and the first `draws.len()` slots are initialized above.
+            unsafe {
+                std::slice::from_raw_parts(
+                    commands_stack.as_ptr().cast::<BatchDraw<'_>>(),
+                    draws.len(),
+                )
+            }
+        } else {
+            commands_vec
+                .try_reserve_exact(draws.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            commands_vec.extend(draws.iter().map(|d| d.draw));
+            &commands_vec
+        };
+        let mut plan = Plan::new(commands)?;
         if dst.bgra {
             plan.order = StoreOrder::Bgra;
         }
@@ -196,6 +214,7 @@ impl Device {
         plan.fs_waits = fs_waits;
         plan.fs_wait_fn = fs_wait_fn;
         plan.owned_writes = owned_writes;
+        plan.deferred_owned = deferred_owned;
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
@@ -514,18 +533,6 @@ impl UploadRanges {
 
     pub(super) fn copy_lists(&self, dst: &mut [u8], headers: &[u8], lists: &Lists) {
         self.copy(dst, headers, lists.staged_bytes());
-        for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
-            if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
-                dst[at..at + length].copy_from_slice(&mesh.staged()[..length]);
-            }
-        }
-    }
-
-    pub(super) fn copy_payload(&self, dst: &mut [u8], lists: &Lists) {
-        let data = lists.staged_bytes();
-        for &(at, from, length) in &self.spans[..self.count] {
-            dst[at..at + length].copy_from_slice(&data[from..from + length]);
-        }
         for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
             if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
                 dst[at..at + length].copy_from_slice(&mesh.staged()[..length]);
@@ -958,11 +965,16 @@ fn pack<'a>(
         // Balance a long draw so e.g. 1025 primitives do not leave a
         // single trailing primitive. No block ever crosses an API draw.
         let parts = group.jobs(n);
+        let mut first_opt = Some(first);
         let mut offset = 0;
         for k in 0..parts {
             let count = n / parts + usize::from(k < n % parts);
-            let Some(mut rep) = group.head(offset, size, stride) else {
-                return Err(invalid("missing packed list head"));
+            let mut rep = if k == 0 && parts == 1 {
+                first_opt.take().unwrap()
+            } else {
+                group
+                    .head(offset, size, stride)
+                    .ok_or_else(|| invalid("missing packed list head"))?
             };
             let general_mesh = group
                 .general_mesh()

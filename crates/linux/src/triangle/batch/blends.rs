@@ -46,9 +46,8 @@ impl Key {
         }
     }
     fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<Key, std::sync::Arc<[u8]>>>,
-        > = std::sync::OnceLock::new();
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, std::sync::Arc<[u8]>>>> =
+            std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
             && let Some(hit) = guard.get(&self)

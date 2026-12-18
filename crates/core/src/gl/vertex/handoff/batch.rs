@@ -117,24 +117,15 @@ impl MeshLane {
                 .map_err(|_| LOST)?
         };
         let (token, done) = gpu_draw::Running::pair();
-        let write_slot: WriteSlot = Arc::new(Mutex::new(Some(self.write)));
+        let write_slot: WriteSlot = super::new_write_slot(Some(self.write));
         let slot_cb = write_slot.clone();
         let initialized = self.depth.as_ref().map(|p| p.initialized.clone());
         let pass_fence = fence.clone();
         fence.on_complete(move |ok| {
-            let leases = slot_cb.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if ok {
-                if let Some(z) = initialized {
-                    z.publish(crate::gl::framebuffer::DepthPublish::Materialized);
-                }
-                if let Some(leases) = leases {
-                    for lease in leases {
-                        lease.complete();
-                    }
-                }
-            } else {
-                drop(leases);
+            if ok && let Some(z) = initialized {
+                z.publish(crate::gl::framebuffer::DepthPublish::Materialized);
             }
+            super::release_write_slot(&slot_cb, ok);
             done(ok);
         });
         Ok(Pass {
@@ -148,6 +139,8 @@ impl MeshLane {
             extra_held: Vec::new(),
             reads: Vec::new(),
             leases_transferred: false,
+            deferred_write: false,
+            held_deferred_steal: false,
         })
     }
 }

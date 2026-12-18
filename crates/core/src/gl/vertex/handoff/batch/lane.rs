@@ -322,6 +322,8 @@ impl Lane {
             extra_held: Vec::new(),
             reads: Vec::new(),
             leases_transferred: false,
+            deferred_write: false,
+            held_deferred_steal: false,
         })
     }
 }

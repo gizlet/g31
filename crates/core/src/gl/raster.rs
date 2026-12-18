@@ -313,7 +313,7 @@ impl State {
             ..Self::default()
         }
     }
-    pub(super) fn covers_full_target(&self, size: [u32; 2], slots: u8) -> bool {
+    pub(super) fn covers_full_target_geometry(&self, size: [u32; 2], slots: u8) -> bool {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp_ok = self.viewport.is_none_or(|v| v == full);
         let sc_ok = !self.scissor
@@ -325,7 +325,6 @@ impl State {
             });
         vp_ok
             && sc_ok
-            && !self.cull
             && !self.depth
             && !self.stencil
             && !self.logic_enabled
@@ -341,6 +340,16 @@ impl State {
                         && self.blend_mode(self.colors[i]) == BlendMode::Replace
                 }
             })
+    }
+    pub(super) fn keeps_ndc_tri(&self, signed_area: f32) -> bool {
+        if !self.cull {
+            return true;
+        }
+        if self.face == BOTH || signed_area == 0.0 {
+            return false;
+        }
+        let is_front = (signed_area > 0.0) == (self.winding == CCW);
+        (self.face == BACK && is_front) || (self.face == FRONT && !is_front)
     }
     pub(super) fn full_clear(&self, slots: u8) -> bool {
         self.scissor_box().is_none()
