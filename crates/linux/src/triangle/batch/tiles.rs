@@ -90,10 +90,15 @@ impl Device {
             longest = longest.max(n);
             total = total.saturating_add(n.saturating_mul(count as u64));
         }
-        longest >= 1024
+        let (min_longest, budget) = if strict_audit() {
+            (1024, ROW_BUDGET)
+        } else {
+            (4096, 1 << 22)
+        };
+        longest >= min_longest
             && size.into_iter().fold(total, |n, extent| {
                 n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) > ROW_BUDGET
+            }) > budget
     }
 
     /// Try one complete pass. Only a pre-submit decline returns Ok(None).
@@ -174,6 +179,14 @@ impl Device {
             commands.push(cmd);
         }
         let mut plan = Plan::new(&commands)?;
+        plan.color_layout = dst.buffer.storage_layout();
+        if plan.color_layout.is_afbc() {
+            plan.output_bytes = u64::from(
+                g31_bifrost::afbc_tiled_layout(dst.size, 4)
+                    .map_err(io::Error::other)?
+                    .total_bytes,
+            );
+        }
         plan.depth = depth.map(DepthInfo::from);
         plan.output_offset = offset;
         for (state, op) in plan.states.iter_mut().zip(ops) {
@@ -288,7 +301,7 @@ fn partition(
     features: u64,
 ) -> io::Result<Partition> {
     let [geometry, fragment, code, heap, dst] = mappings;
-    let packet = plan.encode(
+    let mut packet = plan.encode(
         Addresses {
             geometry: geometry.gpu_va,
             fragment: fragment.gpu_va,
@@ -329,7 +342,7 @@ fn partition(
         jobs.push(space.check_shared(&second).map_err(io::Error::other)?);
     }
     Ok(Partition {
-        draws: packet.draws,
+        draws: std::mem::take(&mut packet.draws),
         fragments,
         vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
         jobs,
@@ -477,7 +490,7 @@ impl Device {
         } = pool::acquire_tiled(self, plan, bands.jobs(), ordered.is_some())?;
         let textures = ordered.unwrap_or_default();
         if !strict_audit() {
-            let packet = plan.encode(
+            let mut packet = plan.encode(
                 Addresses {
                     geometry: geometry.gpu_va(),
                     fragment: fragment.gpu_va(),
@@ -530,7 +543,7 @@ impl Device {
                 );
             }
             let sealed = Partition {
-                draws: packet.draws,
+                draws: std::mem::take(&mut packet.draws),
                 fragments,
                 vertex,
                 jobs,
@@ -541,7 +554,7 @@ impl Device {
                     geometry.write(0, sealed.draws.as_flattened())?;
                     fragment.write(0, &sealed.fragments)?;
                     if !cache.code_hit() {
-                        code.write(0, &plan.code)?;
+                        plan.write_code(&code)?;
                     }
                     Ok(())
                 },
@@ -611,7 +624,7 @@ impl Device {
                 geometry.write(0, sealed.draws.as_flattened())?;
                 fragment.write(0, &sealed.fragments)?;
                 if !cache.code_hit() {
-                    code.write(0, &plan.code)?;
+                    plan.write_code(&code)?;
                 }
                 Ok(())
             },

@@ -65,6 +65,7 @@ pub(super) enum Group<'s, 'a> {
     Rows(&'s [RenderOp<'a>]),
     Indexed(indexed::Indexed<'s, 'a>),
     Arrays(&'s TriangleArrays<'a>),
+    GeneralMesh(general::GeneralDraw<'s, 'a>),
 }
 impl<'a> Group<'_, 'a> {
     pub(super) fn indexed(self) -> Option<&'a IndexedMesh> {
@@ -73,8 +74,14 @@ impl<'a> Group<'_, 'a> {
             _ => None,
         }
     }
+    pub(super) fn general_mesh(self) -> Option<&'a std::sync::Arc<GeneralMesh>> {
+        match self {
+            Self::GeneralMesh(d) => Some(d.mesh),
+            _ => None,
+        }
+    }
     pub(super) fn jobs(self, n: usize) -> usize {
-        if self.indexed().is_some() {
+        if self.indexed().is_some() || self.general_mesh().is_some() {
             1
         } else {
             n.div_ceil(LIST_LIMIT)
@@ -88,6 +95,7 @@ impl<'a> Group<'_, 'a> {
             },
             Self::Arrays(a) => Some(a.head(index, size, stride)),
             Self::Indexed(d) => (index == 0).then(|| d.head(size, stride)),
+            Self::GeneralMesh(d) => (index == 0).then(|| d.head(size, stride)),
         }
     }
 
@@ -109,14 +117,16 @@ impl<'a> Group<'_, 'a> {
             }
             vertex_bindings(item.draw.program, &item.state)?;
             item.validate_extra()?;
-            Ok(!item
-                .extra
-                .is_some_and(|attrs| attrs[0].iter().any(|normal| normal[3] != 1.)))
+            Ok(matches!(inputs, Inputs::General { .. })
+                || !item
+                    .extra
+                    .is_some_and(|attrs| attrs[0].iter().any(|normal| normal[3] != 1.)))
         };
         let Self::Rows(rows) = self else {
             // Lengths and shared state have been checked. The list writer
             // checks every component for finiteness, including the last row.
-            if let Self::Arrays(array) = self
+            if !matches!(inputs, Inputs::General { .. })
+                && let Self::Arrays(array) = self
                 && array
                     .extra
                     .is_some_and(|attrs| attrs.iter().any(|a| a[0].iter().any(|v| v[3] != 1.)))
@@ -150,6 +160,8 @@ impl<'a> Group<'_, 'a> {
         self,
         index: usize,
         layout: Layout,
+        inputs: Inputs,
+        vpp: usize,
         dst: &mut [u8],
         slot: usize,
     ) -> io::Result<()> {
@@ -166,7 +178,9 @@ impl<'a> Group<'_, 'a> {
                     item.extra,
                 )
             }
-            Self::Indexed(_) => return Err(invalid("indexed draw in linear writer")),
+            Self::Indexed(_) | Self::GeneralMesh(_) => {
+                return Err(invalid("indexed draw in linear writer"));
+            }
             Self::Arrays(a) => (
                 a.points[index],
                 a.z.map(|v| v[index]),
@@ -175,19 +189,66 @@ impl<'a> Group<'_, 'a> {
                 a.extra.map(|v| &v[index]),
             ),
         };
+        let fast_stage = !super::super::strict_audit();
         let position = |j: usize| [points[j][0], points[j][1], z.map_or(0., |v| v[j]), 1.];
-        if let Some(attrs) = extra {
+        if let Inputs::General { attrs, .. } = inputs {
+            let mut rows = [[[0.0f32; 4]; 3]; 4];
+            for (j, slot) in rows[0].iter_mut().enumerate().take(vpp) {
+                *slot = position(j);
+            }
+            if let Some(ex) = extra {
+                let count = usize::from(attrs);
+                rows[1..count].copy_from_slice(&ex[..(count - 1)]);
+            }
+            if fast_stage {
+                if matches!(self, Self::Rows(_))
+                    && rows[..usize::from(attrs)]
+                        .iter()
+                        .any(|r| r.iter().take(vpp).flatten().any(|v| !v.is_finite()))
+                {
+                    return Err(invalid("nonfinite general triangle vertex"));
+                }
+                layout.write_general_prim_fast(dst, slot, vpp, &rows[..usize::from(attrs)])
+            } else {
+                layout.write_general_triangle(dst, slot, &rows[..usize::from(attrs)])
+            }
+        } else if let Some(attrs) = extra {
             let rows =
                 std::array::from_fn(|j| [position(j), attrs[0][j], attrs[1][j], attrs[2][j]]);
-            layout.write_four_triangle(dst, slot, rows)
+            if fast_stage {
+                if matches!(self, Self::Rows(_))
+                    && rows
+                        .iter()
+                        .take(vpp)
+                        .flatten()
+                        .flatten()
+                        .any(|v| !v.is_finite())
+                {
+                    return Err(invalid("nonfinite four-attribute vertex"));
+                }
+                layout.write_four_prim_fast(dst, slot, vpp, rows)
+            } else {
+                layout.write_four_triangle(dst, slot, rows)
+            }
         } else {
             let vertices = std::array::from_fn(|j| Vertex {
                 position: position(j),
                 uv: uv.map_or([0.; 2], |v| v[j]),
                 color: colors.map_or([1.; 4], |v| v[j]),
             });
-            if matches!(self, Self::Arrays(_)) && !super::super::strict_audit() {
-                layout.write_triangle_fast(dst, slot, vertices)
+            if fast_stage {
+                if matches!(self, Self::Rows(_))
+                    && vertices.iter().take(vpp).any(|v| {
+                        v.position
+                            .iter()
+                            .chain(&v.uv)
+                            .chain(&v.color)
+                            .any(|n| !n.is_finite())
+                    })
+                {
+                    return Err(invalid("nonfinite triangle vertex"));
+                }
+                layout.write_prim_fast(dst, slot, vpp, vertices)
             } else {
                 layout.write_triangle(dst, slot, vertices)
             }
@@ -215,7 +276,7 @@ impl<'a> PreparedLists<'a> {
         arrays: &[TriangleArrays<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {
-        if arrays.is_empty() || arrays.len() > MAX_PACKED_DRAWS {
+        if arrays.is_empty() || arrays.len() > max_packed_draws() {
             return Ok(None);
         }
         let mut groups = Vec::new();

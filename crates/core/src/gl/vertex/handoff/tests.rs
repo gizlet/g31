@@ -14,8 +14,14 @@ fn attach() -> impl FnOnce(bool) + Send + 'static {
         c.inputs.detached.push(Pass {
             token,
             outputs: None,
+            extra_outputs: Vec::new(),
             fence: None,
             write_slot: None,
+            held_slot: None,
+            worker: None,
+            extra_held: Vec::new(),
+            reads: Vec::new(),
+            leases_transferred: false,
         });
         Ok(())
     });
@@ -195,8 +201,14 @@ fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
         Pass {
             token,
             outputs,
+            extra_outputs: Vec::new(),
             fence: None,
             write_slot: None,
+            held_slot: None,
+            worker: None,
+            extra_held: Vec::new(),
+            reads: Vec::new(),
+            leases_transferred: false,
         },
         done,
     )

@@ -50,6 +50,7 @@ const LIMIT: usize = 64 << 20;
 // Four full 8192-quad desktop batches. The byte budget below usually
 // binds first for workloads with many small draws and uniform snapshots.
 pub(super) const MAX_TRIANGLES: usize = 65_536;
+
 fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     current(|c| {
         if c.legacy.in_begin() {
@@ -105,7 +106,68 @@ impl Drop for Bytes {
         self.budget.fetch_sub(self.data.len(), Ordering::AcqRel);
     }
 }
-type Store = Arc<Mutex<Bytes>>;
+struct StoreCell {
+    version: std::sync::atomic::AtomicU64,
+    dirty: std::sync::atomic::AtomicBool,
+    inner: Mutex<Bytes>,
+}
+#[cfg(test)]
+impl StoreCell {
+    fn try_lock(&self) -> std::sync::TryLockResult<StoreGuard<'_>> {
+        self.inner
+            .try_lock()
+            .map(|guard| StoreGuard { cell: self, guard })
+            .map_err(|e| match e {
+                std::sync::TryLockError::WouldBlock => std::sync::TryLockError::WouldBlock,
+                std::sync::TryLockError::Poisoned(p) => {
+                    std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(StoreGuard {
+                        cell: self,
+                        guard: p.into_inner(),
+                    }))
+                }
+            })
+    }
+}
+struct StoreGuard<'a> {
+    cell: &'a StoreCell,
+    guard: std::sync::MutexGuard<'a, Bytes>,
+}
+impl std::ops::Deref for StoreGuard<'_> {
+    type Target = Bytes;
+    #[inline]
+    fn deref(&self) -> &Bytes {
+        &self.guard
+    }
+}
+impl std::ops::DerefMut for StoreGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Bytes {
+        &mut self.guard
+    }
+}
+impl Drop for StoreGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cell
+            .version
+            .store(self.guard.version, Ordering::Release);
+        self.cell.dirty.store(
+            self.guard.mapping.is_some() || !self.guard.writes.is_empty(),
+            Ordering::Release,
+        );
+    }
+}
+impl super::objects::LockTarget for StoreCell {
+    type Guard<'a> = StoreGuard<'a>;
+    #[inline]
+    fn acquire(&self) -> StoreGuard<'_> {
+        StoreGuard {
+            cell: self,
+            guard: self.inner.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+}
+type Store = Arc<StoreCell>;
 
 /// A buffer texture retains an object, never a borrowed client pointer or a
 /// lookup by reusable name. Keep the byte store private to vertex code.
@@ -196,17 +258,21 @@ impl Names {
         let slot = self.buffers.get_mut(&k).ok_or(INVALID_OPERATION)?;
         Ok(Some(
             slot.get_or_insert_with(|| {
-                Arc::new(Mutex::new(Bytes {
-                    texels: Default::default(),
-                    mapping: None,
-                    writes: VecDeque::new(),
-                    gpu_budget: self.gpu_budget.clone(),
-                    name: k,
-                    usage: 0x88e4,
-                    version: 0,
-                    data: Vec::new(),
-                    budget: self.budget.clone(),
-                }))
+                Arc::new(StoreCell {
+                    version: std::sync::atomic::AtomicU64::new(0),
+                    dirty: std::sync::atomic::AtomicBool::new(false),
+                    inner: Mutex::new(Bytes {
+                        texels: Default::default(),
+                        mapping: None,
+                        writes: VecDeque::new(),
+                        gpu_budget: self.gpu_budget.clone(),
+                        name: k,
+                        usage: 0x88e4,
+                        version: 0,
+                        data: Vec::new(),
+                        budget: self.budget.clone(),
+                    }),
+                })
             })
             .clone(),
         ))
@@ -267,12 +333,16 @@ struct Packet {
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
     indexed: Option<Box<indexed::Capture>>,
+    general_mesh: Option<Box<indexed::GeneralCapture>>,
 }
 impl Packet {
     fn mesh(&self) -> bool {
-        self.extra.is_some() || self.indexed.is_some()
+        self.extra.is_some() || self.indexed.is_some() || self.general_mesh.is_some()
     }
     fn primitives(&self) -> usize {
+        if let Some(gm) = &self.general_mesh {
+            return gm.mesh.triangles();
+        }
         if let Some(indexed) = &self.indexed {
             return indexed.mesh.triangles();
         }
@@ -553,7 +623,7 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
             b.bump();
         }
         Ok(())
-    })
+    });
 }
 unsafe extern "C" fn attribute(
     index: u32,
@@ -611,7 +681,9 @@ fn append(
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
 ) -> Result<()> {
-    if extra.is_some() != state.program.four_attributes().is_some()
+    let expects_extra = state.program.four_attributes().is_some()
+        || (state.program.is_general() && state.program.general_attributes().len() > 1);
+    if extra.is_some() != expects_extra
         || extra.as_ref().is_some_and(|arrays| {
             arrays.len() != vertices.len()
                 || arrays
@@ -682,6 +754,7 @@ fn append(
         flat_integer,
         extra,
         indexed: None,
+        general_mesh: None,
         raster,
     };
     enqueue(c, packet)
@@ -693,10 +766,197 @@ fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
         .device
         .as_ref()
         .map_or(4096, |d| d.info().page_size as usize);
-    if c.frames.default_bound() && packet.raster.uses_stencil() {
-        c.frames.default_stencil_dirty = true;
+    if packet.raster.uses_stencil() {
+        c.frames.set_stencil_dirty(true);
     }
     c.inputs.push_packet(packet, page)
+}
+
+pub(super) fn can_defer_blit(c: &Binding) -> bool {
+    !c.inputs.submission_failed
+        && c.inputs.flight.is_none()
+        && !c.inputs.feedback_running()
+        && c.inputs.queries.can_detach()
+        && c.inputs.gpu_draw.is_none()
+        && !c.inputs.observed()
+        && c.inputs.barriers.is_empty()
+}
+
+pub(super) fn enqueue_blit_quad(
+    c: &mut Binding,
+    program: Arc<g31_compiler::graphics::Program>,
+    sample: super::texture::Sample,
+    area: [i32; 4],
+    uv: [[f32; 2]; 4],
+    full: bool,
+) -> Result<()> {
+    admit(c, 2)?;
+    if full && c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
+        c.inputs.clear = Some(0);
+        c.inputs.load_dirty = true;
+    }
+    let raster = super::raster::State::for_blit(area, full).routed(1);
+    let state = Recorded {
+        program,
+        locations: [0, 1, 0, 0],
+        all_locations: [0, 1, 0, 0, 0, 0, 0, 0],
+        values: Vec::new(),
+        texture: Some(sample),
+        second_texture: None,
+        extra_textures: Vec::new(),
+        texel_extent: None,
+    };
+    let packet = Packet {
+        occlusion: None,
+        generated: None,
+        per_instance: 2,
+        edges: polygon::Edges::Uniform(7),
+        blends: raster.blends(),
+        state,
+        raster,
+        uv: Some(vec![[uv[0], uv[1], uv[2]], [uv[1], uv[3], uv[2]]]),
+        vertices: vec![
+            [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+        ],
+        position_z: None,
+        position_w: None,
+        colors: None,
+        flat_integer: None,
+        extra: None,
+        indexed: None,
+        general_mesh: None,
+    };
+    enqueue(c, packet)
+}
+
+fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
+    let mut xs = [0.0f32; 2];
+    let mut xn = 0usize;
+    let mut ys = [0.0f32; 2];
+    let mut yn = 0usize;
+    let eps = 1e-4f32;
+    for tri in &tris {
+        for &[x, y] in tri {
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            if !xs[..xn].iter().any(|&v| (v - x).abs() <= eps) {
+                if xn >= 2 {
+                    return false;
+                }
+                xs[xn] = x;
+                xn += 1;
+            }
+            if !ys[..yn].iter().any(|&v| (v - y).abs() <= eps) {
+                if yn >= 2 {
+                    return false;
+                }
+                ys[yn] = y;
+                yn += 1;
+            }
+        }
+    }
+    if xn != 2 || yn != 2 {
+        return false;
+    }
+    let (x0, x1) = if xs[0] < xs[1] {
+        (xs[0], xs[1])
+    } else {
+        (xs[1], xs[0])
+    };
+    let (y0, y1) = if ys[0] < ys[1] {
+        (ys[0], ys[1])
+    } else {
+        (ys[1], ys[0])
+    };
+    if x0 > -1.0 + eps || x1 < 1.0 - eps || y0 > -1.0 + eps || y1 < 1.0 - eps {
+        return false;
+    }
+    let area = |t: [[f32; 2]; 3]| -> f32 {
+        0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+            - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
+            .abs()
+    };
+    let a0 = area(tris[0]);
+    let a1 = area(tris[1]);
+    let rect_area = (x1 - x0) * (y1 - y0);
+    if a0 <= eps || a1 <= eps || ((a0 + a1) - rect_area).abs() > eps * rect_area.max(1.0) {
+        return false;
+    }
+    // Verify all 4 corners appear across the two triangles so a duplicated
+    // triangle with equal area can never pass.
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    corners.iter().all(|c| {
+        tris.iter()
+            .flatten()
+            .any(|p| (p[0] - c[0]).abs() <= eps && (p[1] - c[1]).abs() <= eps)
+    })
+}
+
+/// TBDR load-op elimination: when a `ColorLoad::Keep` pass begins with an
+/// opaque, unclipped, full-viewport draw that covers `[-1, 1]^2` and writes all
+/// channels of every active color attachment without `discard`, prior color
+/// pixels are completely overwritten and tile preload can be skipped.
+fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::framebuffer::Colors) {
+    if cfg!(any(test, debug_assertions))
+        || c.inputs.clear.is_some()
+        || !c.inputs.clears.is_empty()
+        || c.inputs.pending.is_empty()
+        || c.inputs.observed()
+        || c.inputs.gpu_draw.is_some()
+    {
+        return;
+    }
+    let Some(dst) = colors.iter().flatten().next() else {
+        return;
+    };
+    let slots = colors
+        .iter()
+        .enumerate()
+        .fold(0u8, |mask, (i, p)| mask | (u8::from(p.is_some()) << i));
+    if slots == 0 || dst.samples != 0 {
+        return;
+    }
+    let first = &c.inputs.pending[0];
+    let prog = &first.state.program;
+    if first.primitives() != 2
+        || first.per_instance != 2
+        || prog.may_discard()
+        || prog.restores_depth()
+        || (prog.output_mask() & slots) != slots
+        || !first.raster.covers_full_target(dst.size, slots)
+    {
+        return;
+    }
+    let clip_tris = if prog.direct_clip_xy() && first.vertices.len() == 2 {
+        Some([first.vertices[0], first.vertices[1]])
+    } else if let Some(aff) = prog.affine_pos2d()
+        && aff.z_in_clip(&first.state.values)
+    {
+        let raw = if let Some(gm) = &first.general_mesh {
+            gm.attr_xy_pair(usize::from(aff.attr))
+        } else if aff.attr == 0 && first.vertices.len() == 2 {
+            Some([first.vertices[0], first.vertices[1]])
+        } else {
+            None
+        };
+        raw.and_then(|tris| {
+            let mut out = [[[0.0f32; 2]; 3]; 2];
+            for ti in 0..2 {
+                for vi in 0..3 {
+                    out[ti][vi] = aff.eval(tris[ti][vi], &first.state.values)?;
+                }
+            }
+            Some(out)
+        })
+    } else {
+        None
+    };
+    if clip_tris.is_some_and(two_tris_cover_unit_square) {
+        c.inputs.clear = Some(0);
+        c.inputs.load_dirty = true;
+    }
 }
 
 pub(super) type LegacyDraw = (
@@ -952,8 +1212,18 @@ impl Draw {
             return Err(INVALID_OPERATION);
         }
         let dense = state.program.four_attributes().is_some();
+        let general = state.program.is_general();
+        let color3 = indexed::is_color3(&state.program);
         if dense
             && (mode != TRIANGLES
+                || geometry.is_some()
+                || c.raster.polygon_mode()
+                || c.inputs.feedback_running())
+        {
+            return Err(INVALID_OPERATION);
+        }
+        if general
+            && (class != TRIANGLES
                 || geometry.is_some()
                 || c.raster.polygon_mode()
                 || c.inputs.feedback_running())
@@ -986,6 +1256,33 @@ impl Draw {
             };
         if !discard && !restart && mode != PATCHES {
             c.inputs.check_draw(&state, maximum, scratch)?
+        }
+        let restart_key = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
+        if (general || color3)
+            && matches!(mode, TRIANGLES | 5 | 6)
+            && !discard
+            && geometry.is_none()
+            && !c.inputs.feedback_running()
+            && c.mesh_lists
+            && let Some((capture, _static_hit)) = indexed::try_cached_general(
+                c,
+                &state,
+                index,
+                first as usize,
+                count,
+                instances,
+                mode,
+                restart_key,
+                base,
+                maximum,
+            )?
+        {
+            if restart {
+                c.inputs
+                    .check_draw(&state, capture.mesh.triangles(), scratch)?;
+            }
+            capture.enqueue(c, state)?;
+            return Ok(());
         }
         if dense
             && mode == TRIANGLES
@@ -1033,6 +1330,26 @@ impl Draw {
             + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
+        if (general || color3)
+            && matches!(mode, TRIANGLES | 5 | 6)
+            && c.mesh_lists
+            && let Some(capture) = indexed::capture_general(
+                c,
+                &state,
+                &order,
+                index,
+                first as usize,
+                count,
+                mode,
+                restart_key,
+                base,
+                n,
+            )?
+        {
+            let old = c.inputs.budget;
+            capture.enqueue(c, state)?;
+            return Self::complete(c, old, plan, &order, n / order.instances);
+        }
         if dense
             && index.is_some()
             && !restart
@@ -1059,8 +1376,8 @@ impl Draw {
                 flat_integer = Some(unsafe { arrays.gather_integer::<1>(integer, &order, true)? });
                 (zeros(n)?, None, None)
             }
-            2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
-            2 => (zeros(n)?, None, None),
+            1 | 2 if has_position => (unsafe { arrays.gather(position, &order)? }, None, None),
+            1 | 2 => (zeros(n)?, None, None),
             width @ (3 | 4) if has_position => {
                 // Keep XY packed for the existing triangle encoding. Capture
                 // XYZW in one read so VBO updates cannot split a position.
@@ -1125,6 +1442,20 @@ impl Draw {
                 // allocation while accessing the buffers one at a time.
                 unsafe {
                     arrays.gather_with(location, false, &order, |rows| {
+                        dst.next().expect("identical vertex order")[slot] = rows;
+                    })?
+                };
+            }
+            Some(data)
+        } else if general && state.program.general_attributes().len() > 1 {
+            let attr_count = state.program.general_attributes().len();
+            let mut data = zeros::<[[[f32; 4]; 3]; 3]>(n)?;
+            for slot in 0..attr_count - 1 {
+                let loc = usize::from(state.locations[slot + 1]);
+                let mut dst = data.iter_mut();
+                // SAFETY: the VAO is pinned through the draw.
+                unsafe {
+                    arrays.gather_with(loc, false, &order, |rows| {
                         dst.next().expect("identical vertex order")[slot] = rows;
                     })?
                 };
@@ -1331,6 +1662,7 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
         }
         c.frames.default_zs = depth_stencil;
         c.frames.default_stencil_dirty = false;
+        c.frames.default_zs_clear = None;
         c.raster.initialize(w, h);
         c.inputs.depth = 1.;
         c.inputs.stencil = 0;
@@ -1370,20 +1702,33 @@ pub(super) fn clear_bound(
     if mask == 0 || state.scissor_box().is_some_and(|r| r[2] == 0 || r[3] == 0) {
         return Ok(());
     }
-    // When the default D24S8 stencil plane has never been dirtied, clearing
-    // COLOR | DEPTH is bit-identical to resetting D24S8 with stencil = 0.
-    // This keeps standard `glClear(COLOR | DEPTH)` frames on the fast clear
-    // & packed-list path instead of falling back to per-triangle streamed ops.
-    let default_clean_stencil = c.frames.default_bound()
-        && c.frames.default_zs
-        && !c.frames.default_stencil_dirty
+    // When a D24S8 stencil plane has never been dirtied (default or offscreen
+    // FBO), clearing COLOR | DEPTH is bit-identical to resetting D24S8 with
+    // stencil = 0. And clearing COLOR alone at the start of a pass can always
+    // use hardware FBD ColorLoad::Clear while preserving Z/S state.
+    let clean_stencil = zs
+        && depth
+        && stencil
+        && c.frames.stencil_clean()
         && mask == (0x4000 | 0x100)
-        && state.valid_zs_clear(mask);
+        && state.valid_zs_clear(mask)
+        && c.frames.full_zs_view();
+    let color_only_fresh =
+        zs && mask == 0x4000 && c.inputs.pending.is_empty() && c.inputs.clears.is_empty();
+    if mask & 0x4000 != 0
+        && state.full_clear(c.frames.all_slots())
+        && !c.inputs.observed()
+        && color_only_fresh
+    {
+        c.inputs.clear = Some(color);
+        c.inputs.load_dirty = true;
+        return Ok(());
+    }
     if mask & 0x4000 != 0
         && state.full_clear(c.frames.all_slots())
         && !c.inputs.observed()
         && (!zs
-            || (mask == aspects || default_clean_stencil)
+            || (mask == aspects || clean_stencil)
                 && state.valid_zs_clear(mask)
                 && c.frames.full_zs_view())
     {
@@ -1392,13 +1737,13 @@ pub(super) fn clear_bound(
         c.inputs.reset_zs = zs;
         c.inputs.discard_packets();
         let (depth_val, stencil_val) = state.ds_clear();
-        (c.inputs.depth, c.inputs.stencil) = if default_clean_stencil {
+        (c.inputs.depth, c.inputs.stencil) = if clean_stencil {
             (depth_val, 0)
         } else {
             (depth_val, stencil_val)
         };
-        if c.frames.default_bound() && mask & 0x400 != 0 {
-            c.frames.default_stencil_dirty = stencil_val != 0;
+        if mask & 0x400 != 0 {
+            c.frames.set_stencil_dirty(stencil_val != 0);
         }
         return Ok(());
     }
@@ -1409,8 +1754,8 @@ pub(super) fn clear_bound(
     if state.written() == 0 && patch.depth.is_none() && patch.stencil.is_none() {
         return Ok(());
     }
-    if c.frames.default_bound() && patch.stencil.is_some() {
-        c.frames.default_stencil_dirty = true;
+    if patch.stencil.is_some() {
+        c.frames.set_stencil_dirty(true);
     }
     c.inputs.push_clear(state, mask, rgba)
 }
@@ -1658,6 +2003,50 @@ unsafe fn surface(
     preserve: bool,
     wait: bool,
 ) -> i32 {
+    if wait && !render.is_null() && !storage.is_null() {
+        // SAFETY: the caller pins the destination and its render file through return.
+        if let (Some(device), Some(dst)) = (
+            unsafe { render.cast::<g31_linux::Device>().as_ref() },
+            unsafe { storage.cast::<g31_linux::Buffer>().as_ref() },
+        ) && matches!(&format.to_le_bytes(), b"AB24" | b"XB24" | b"AR24" | b"XR24")
+            && width <= 16384
+            && height <= 16384
+        {
+            let target = super::framebuffer::Plane {
+                samples: 0,
+                buffer: dst.clone(),
+                size: [width, height],
+                stride,
+                format,
+                offset: 0,
+                initialized: Arc::default(),
+            };
+            // SAFETY: optional D24S8 token is kept alive by the same surface.
+            let depth = unsafe { aux.cast::<g31_linux::Buffer>().as_ref() }.map(|b| {
+                super::framebuffer::Plane {
+                    samples: 0,
+                    buffer: b.clone(),
+                    stride: (width * 4).next_multiple_of(64),
+                    offset: 0,
+                    size: [width, height],
+                    format: 0x88f0,
+                    initialized: Arc::new(super::framebuffer::DepthState::new(preserve)),
+                }
+            });
+            let mut colors: super::framebuffer::Colors = Default::default();
+            colors[0] = Some(target);
+            if let Some(Some(rc)) = current(|c| {
+                Ok(Some(handoff::submit_default_async(
+                    c,
+                    device,
+                    &colors,
+                    depth.as_ref(),
+                )))
+            }) {
+                return rc;
+            }
+        }
+    }
     if let Some(code) = stream::before_flush(wait) {
         return code;
     }
@@ -1705,6 +2094,7 @@ enum Flush {
     Active {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
+        held: Vec<g31_linux::ImageWrite>,
         depth_publish: super::framebuffer::DepthPublish,
         _reads: Vec<Option<super::texture::Prepared>>,
     },
@@ -1735,6 +2125,7 @@ impl Flush {
             Self::Active {
                 fence,
                 write,
+                held,
                 depth_publish,
                 _reads,
             } => {
@@ -1746,6 +2137,9 @@ impl Flush {
                     zs.initialized.publish(depth_publish)
                 }
                 for lease in write {
+                    lease.complete()
+                }
+                for lease in held {
                     lease.complete()
                 }
                 0
@@ -1834,33 +2228,137 @@ pub(super) fn flush_bound(
     }
 }
 
-pub(super) struct ChainedWrite {
-    leases: Option<Vec<g31_linux::ImageWrite>>,
-    pub(super) fs_wait: g31_linux::Fence,
+#[derive(Clone)]
+enum WaitSource {
+    Ready(g31_linux::Fence),
+    Pending(Arc<handoff::WorkerSlot>),
 }
-impl ChainedWrite {
-    pub(super) fn new(leases: Vec<g31_linux::ImageWrite>, fs_wait: g31_linux::Fence) -> Self {
-        Self {
-            leases: Some(leases),
-            fs_wait,
+impl WaitSource {
+    fn resolve(&self) -> std::io::Result<g31_linux::Fence> {
+        match self {
+            Self::Ready(f) => Ok(f.clone()),
+            Self::Pending(slot) => slot
+                .wait_submitted()
+                .ok_or_else(|| std::io::Error::other("offscreen worker failed")),
         }
     }
-    fn take_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
-        self.leases.take().unwrap_or_default()
+    fn as_ready(&self) -> Option<&g31_linux::Fence> {
+        match self {
+            Self::Ready(f) => Some(f),
+            Self::Pending(_) => None,
+        }
+    }
+}
+
+struct ChainedWrite {
+    target_leases: Option<Vec<g31_linux::ImageWrite>>,
+    read_leases: Option<Vec<g31_linux::ImageWrite>>,
+    fs_waits: Vec<WaitSource>,
+}
+impl ChainedWrite {
+    fn new(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
+        Self {
+            target_leases: Some(leases),
+            read_leases: None,
+            fs_waits: vec![fs_wait],
+        }
+    }
+    fn new_read(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
+        Self {
+            target_leases: None,
+            read_leases: Some(leases),
+            fs_waits: vec![fs_wait],
+        }
+    }
+    fn add_read(&mut self, leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) {
+        match &mut self.read_leases {
+            Some(existing) => existing.extend(leases),
+            None => self.read_leases = Some(leases),
+        }
+        self.fs_waits.push(fs_wait);
+    }
+    fn owned_writes(&self) -> &[g31_linux::ImageWrite] {
+        self.read_leases.as_deref().unwrap_or(&[])
+    }
+    fn has_target_leases(&self) -> bool {
+        self.target_leases.is_some()
+    }
+    fn take_target_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
+        self.target_leases.take().unwrap_or_default()
+    }
+    fn take_read_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
+        self.read_leases.take().unwrap_or_default()
+    }
+    fn finish_sync(mut self) -> Result<()> {
+        let target = self.target_leases.take();
+        let read = self.read_leases.take();
+        if target.is_some() || read.is_some() {
+            for w in &self.fs_waits {
+                let Ok(fence) = w.resolve() else {
+                    drop(target);
+                    drop(read);
+                    return Err(0x507);
+                };
+                if fence.wait(std::time::Duration::from_secs(5)).is_err() {
+                    drop(target);
+                    drop(read);
+                    return Err(0x507);
+                }
+            }
+            for lease in target
+                .into_iter()
+                .flatten()
+                .chain(read.into_iter().flatten())
+            {
+                lease.complete();
+            }
+        }
+        Ok(())
     }
 }
 impl Drop for ChainedWrite {
     fn drop(&mut self) {
-        if let Some(leases) = self.leases.take() {
-            self.fs_wait.on_complete(move |ok| {
+        let mut all = self.target_leases.take().unwrap_or_default();
+        if let Some(reads) = self.read_leases.take() {
+            all.extend(reads);
+        }
+        if all.is_empty() {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(self.fs_waits.len());
+        for w in &self.fs_waits {
+            match w.resolve() {
+                Ok(f) => resolved.push(f),
+                Err(_) => {
+                    drop(all);
+                    return;
+                }
+            }
+        }
+        if resolved.len() == 1 {
+            resolved[0].on_complete(move |ok| {
                 if ok {
-                    for lease in leases {
+                    for lease in all {
                         lease.complete();
                     }
                 } else {
-                    drop(leases);
+                    drop(all);
                 }
             });
+        } else {
+            let mut ok = true;
+            for f in &resolved {
+                if f.wait(std::time::Duration::from_secs(5)).is_err() {
+                    ok = false;
+                }
+            }
+            if ok {
+                for lease in all {
+                    lease.complete();
+                }
+            } else {
+                drop(all);
+            }
         }
     }
 }
@@ -1873,7 +2371,8 @@ fn submit_bound(
     flip_y: bool,
     deferred: bool,
 ) -> Result<Flush> {
-    submit_bound_with(c, device, colors, depth, flip_y, deferred, None)
+    let mut none = None;
+    submit_bound_with(c, device, colors, depth, flip_y, deferred, &mut none)
 }
 
 fn submit_bound_with(
@@ -1883,9 +2382,10 @@ fn submit_bound_with(
     depth: Option<&super::framebuffer::Plane>,
     flip_y: bool,
     deferred: bool,
-    mut chained: Option<ChainedWrite>,
+    chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
+    try_promote_fullscreen_clear(c, colors);
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
         .iter()
@@ -1903,12 +2403,13 @@ fn submit_bound_with(
     let opaque_needs_mrt = dst.opaque()
         && (cfg!(any(test, debug_assertions))
             || c.inputs.pending.iter().any(|p| {
-                matches!(
-                    p.blends[0],
-                    g31_linux::BlendMode::Logic(_)
-                        | g31_linux::BlendMode::Arithmetic(_)
-                        | g31_linux::BlendMode::Advanced(_)
-                )
+                p.blends[0].reads_dst_alpha()
+                    || matches!(
+                        p.blends[0],
+                        g31_linux::BlendMode::Logic(_)
+                            | g31_linux::BlendMode::Arithmetic(_)
+                            | g31_linux::BlendMode::Advanced(_)
+                    )
             }));
     let multi = count > 1
         || opaque_needs_mrt
@@ -1943,7 +2444,7 @@ fn submit_bound_with(
     } else {
         depth.is_some()
     };
-    let mut images = Vec::new();
+    let mut images: Vec<Option<super::texture::Prepared>> = Vec::new();
     if images.try_reserve_exact(i.pending.len()).is_err() {
         return Ok(Flush::Rejected(g31_abi::NO_MEMORY));
     }
@@ -1964,6 +2465,11 @@ fn submit_bound_with(
     };
     let (effective_reset_zs, clear_depth, clear_stencil, prior_materialized) = if i.reset_zs {
         (true, i.depth, i.stencil, false)
+    } else if flip_y
+        && !cfg!(any(test, debug_assertions))
+        && let Some((d, s)) = c.frames.default_zs_clear
+    {
+        (true, d, s, false)
     } else if !flip_y && let Some(p) = depth {
         if let Some((d, s)) = p.initialized.uniform_clear() {
             (true, d, s, false)
@@ -1978,12 +2484,14 @@ fn submit_bound_with(
             depth.is_some_and(|p| p.initialized.is_materialized()),
         )
     };
-    let elide_zs = !flip_y
-        && dst.samples == 0
-        && effective_reset_zs
+    let no_zs_use = dst.samples == 0
         && i.clears.is_empty()
         && depth.is_some_and(|p| !p.buffer.is_imported())
         && i.pending.iter().all(|p| !p.raster.uses_zs());
+    let elide_reset_zs =
+        (!flip_y || !cfg!(any(test, debug_assertions))) && effective_reset_zs && no_zs_use;
+    let elide_untouched_zs = !cfg!(any(test, debug_assertions)) && !effective_reset_zs && no_zs_use;
+    let elide_zs = elide_reset_zs || elide_untouched_zs;
     let ds = if elide_zs {
         None
     } else {
@@ -1994,11 +2502,14 @@ fn submit_bound_with(
             clear_stencil,
         })
     };
-    let depth_publish = if elide_zs {
+    let depth_publish = if elide_reset_zs {
         super::framebuffer::DepthPublish::UniformClear(clear_depth, clear_stencil)
+    } else if elide_untouched_zs {
+        super::framebuffer::DepthPublish::Keep
     } else {
         super::framebuffer::DepthPublish::Materialized
     };
+    let mut last_host: Option<(&super::texture::Sample, usize)> = None;
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
             && let Err(code) = generation.report(device)
@@ -2009,15 +2520,48 @@ fn submit_bound_with(
             }
             return Err(code);
         }
+        let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
+        if packet.state.second_texture.is_none()
+            && packet.state.extra_textures.is_empty()
+            && let Some(s) = packet.state.texture.as_ref()
+            && let Some((prev_s, prev_idx)) = last_host
+            && s.same_host_key(prev_s)
+            && let Some(cloned) = images[prev_idx]
+                .as_ref()
+                .and_then(super::texture::Prepared::clone_host)
+        {
+            images.push(Some(cloned));
+            continue;
+        }
         match packet
             .state
             .texture
             .as_ref()
-            .map(|s| s.prepare_draw(device, packet.state.second_texture.as_deref()))
+            .map(|s| {
+                s.prepare_draw_all_except(
+                    device,
+                    packet.state.second_texture.as_deref(),
+                    &packet.state.extra_textures,
+                    owned_writes,
+                )
+            })
             .transpose()
         {
-            Ok(t) => images.push(t),
-            Err(e) if deferred && e.kind() == std::io::ErrorKind::WouldBlock => {
+            Ok(t) => {
+                if packet.state.second_texture.is_none()
+                    && packet.state.extra_textures.is_empty()
+                    && let Some(s) = packet.state.texture.as_ref()
+                    && t.is_some()
+                    && s.host_snapshot()
+                {
+                    last_host = Some((s, images.len()));
+                }
+                images.push(t);
+            }
+            Err(e)
+                if (deferred || !i.detached.is_empty())
+                    && e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 // A sampled shared image may still have a writer. No
                 // command has escaped and the exact packet can retry.
                 return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -2089,6 +2633,12 @@ fn submit_bound_with(
         && c.batch_encoder.is_none()
         && !i.observed()
         && (ds.is_none() || effective_reset_zs)
+        && chained.as_ref().is_none_or(|ch| {
+            ch.has_target_leases()
+                && ch.read_leases.is_none()
+                && ch.fs_waits.len() == 1
+                && ch.fs_waits[0].as_ready().is_some()
+        })
         && let Some(clear_color) = i.clear
         && i.pending.len() == 1
         && images[0].is_none()
@@ -2110,7 +2660,7 @@ fn submit_bound_with(
                     .iter()
                     .flatten()
                     .map(|p| &p.buffer)
-                    .chain(plane.map(|z| &z.buffer));
+                    .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
                 match super::framebuffer::acquire_writes(buffers) {
                     Ok(write) => write,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2135,15 +2685,24 @@ fn submit_bound_with(
                 u64::from(dst.offset),
                 clear_rgba(clear_color),
                 ds,
-                chained.as_ref().map(|prev| &prev.fs_wait),
+                chained
+                    .as_ref()
+                    .and_then(|prev| prev.fs_waits.first().and_then(WaitSource::as_ready)),
             ) {
                 Ok(Some(fence)) => {
                     drop(expanded);
                     i.submitted(true);
-                    let write = chained.as_mut().map_or(write, ChainedWrite::take_leases);
+                    let write = chained
+                        .as_mut()
+                        .filter(|ch| ch.has_target_leases())
+                        .map_or(write, ChainedWrite::take_target_leases);
+                    let held = chained
+                        .as_mut()
+                        .map_or_else(Vec::new, ChainedWrite::take_read_leases);
                     return Ok(Flush::Active {
                         fence,
                         write,
+                        held,
                         depth_publish,
                         _reads: images,
                     });
@@ -2170,7 +2729,7 @@ fn submit_bound_with(
             && c.packed_triangles
             && !multi
             && dst.samples == 0
-            && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
+            && (!dst.bgra() || (!cfg!(any(test, debug_assertions)) && !indexed::strict_audit()))
             && !needs_bands
             && !c.force_tile_rows
             && (ds.is_none() || effective_reset_zs)
@@ -2197,29 +2756,29 @@ fn submit_bound_with(
         .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
     // Acquire only after preparing the sampled inputs. A busy alias
     // fails without waiting under the context lock or changing storage.
-    // When chaining on the same local FBO via Direct::Lists, reuse the
-    // predecessor's active write leases and chain JS0 on its fence instead.
-    let use_chained = chained.is_some() && matches!(commands, Some(Direct::Lists(_)));
-    if !use_chained && let Some(prev) = chained.take() {
-        if prev
-            .fs_wait
-            .wait(std::time::Duration::from_secs(5))
-            .is_err()
-        {
-            drop(prev);
-            i.submission_failed = true;
-            return Err(0x507);
-        }
-        drop(prev);
+    // Reuse stolen output target leases and chain JS0 on producer/prior fences
+    // across Direct::Lists, single-RT Ordered, and MRT Ordered passes.
+    let use_chained =
+        chained.is_some() && !deferred && dst.samples == 0 && !needs_bands && !c.force_tile_rows;
+    let same_target_chain = use_chained
+        && chained
+            .as_ref()
+            .is_some_and(ChainedWrite::has_target_leases);
+    if !use_chained
+        && let Some(prev) = chained.take()
+        && prev.finish_sync().is_err()
+    {
+        i.submission_failed = true;
+        return Err(0x507);
     }
-    let write = if use_chained {
+    let write = if same_target_chain {
         Vec::new()
     } else {
         let buffers = colors
             .iter()
             .flatten()
             .map(|p| &p.buffer)
-            .chain(plane.map(|z| &z.buffer));
+            .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
         match super::framebuffer::acquire_writes(buffers) {
             Ok(write) => write,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2265,7 +2824,7 @@ fn submit_bound_with(
     let pooled = c
         .batch_pool
         .as_ref()
-        .filter(|_| !multi && dst.samples == 0 && !i.observed() && !restore)
+        .filter(|_| dst.samples == 0 && !i.observed())
         .map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
     let submitted = match commands {
@@ -2273,26 +2832,72 @@ fn submit_bound_with(
             if c.trace_lists {
                 batch.trace_timestamps();
             }
-            packed_device.submit_lists_after(
+            let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
+            let mut has_pending = false;
+            if let Some(prev) = chained.as_ref() {
+                for w in &prev.fs_waits {
+                    if let Some(f) = w.as_ready() {
+                        ready_waits.push(f);
+                    } else {
+                        has_pending = true;
+                    }
+                }
+            }
+            let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
+                let mut out = Vec::new();
+                if let Some(prev) = chained.as_ref() {
+                    for w in &prev.fs_waits {
+                        if w.as_ready().is_none() {
+                            out.push(w.resolve()?);
+                        }
+                    }
+                }
+                Ok(out)
+            };
+            let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
+                has_pending.then_some(&resolve_waits as _);
+            packed_device.submit_lists_deferred_waits(
                 batch,
                 target,
                 u64::from(dst.offset),
                 ds,
                 &[],
-                chained.as_ref().map(|prev| &prev.fs_wait),
+                &ready_waits,
+                wait_fn,
+                chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
             )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
+            let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
+            if use_chained && let Some(prev) = chained.as_ref() {
+                for w in &prev.fs_waits {
+                    match w.resolve() {
+                        Ok(f) => resolved_waits.push(f),
+                        Err(_) => {
+                            drop(expanded);
+                            i.submitted(false);
+                            return Ok(Flush::Rejected(-1));
+                        }
+                    }
+                }
+            }
+            let wait_refs: Vec<&g31_linux::Fence> = resolved_waits.iter().collect();
+            let owned_writes = if use_chained {
+                chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
+            } else {
+                &[]
+            };
             if multi {
                 let targets = colors.each_ref().map(|p| {
                     p.as_ref().map(|plane| MrtColor {
                         opaque: plane.opaque(),
+                        rg16f: plane.rg16f(),
                         target: stream::color(plane),
                         offset: u64::from(plane.offset),
                         load,
                     })
                 });
-                device.render_pass_streamed_mrt_ordered(
+                packed_device.render_pass_streamed_mrt_ordered_chained(
                     &targets[..count],
                     &mrt,
                     ds,
@@ -2300,6 +2905,8 @@ fn submit_bound_with(
                     dst.samples,
                     &[],
                     &i.barriers,
+                    &wait_refs,
+                    owned_writes,
                 )
             } else if dst.samples == 4 {
                 device.render_pass_streamed_msaa4(
@@ -2332,9 +2939,12 @@ fn submit_bound_with(
                 let candidate = match tiled {
                     Ok(None) if needs_bands || c.force_tile_rows => return Err(INVALID_OPERATION),
                     Ok(None)
-                        if c.packed_triangles
+                        if !use_chained
+                            && c.packed_triangles
                             && !restore
-                            && (!dst.bgra() || !cfg!(any(test, debug_assertions)))
+                            && (!dst.bgra()
+                                || (!cfg!(any(test, debug_assertions))
+                                    && !indexed::strict_audit()))
                             && let Some(runs) =
                                 i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
                     {
@@ -2355,9 +2965,17 @@ fn submit_bound_with(
                 // path. A submit error could already have written the attachment.
                 match candidate {
                     Ok(Some(fence)) => Ok(fence),
-                    Ok(None) => {
-                        device.render_pass_streamed(target, offset, load, &ops, ds, restore, &[])
-                    }
+                    Ok(None) => packed_device.render_pass_streamed_chained(
+                        target,
+                        offset,
+                        load,
+                        &ops,
+                        ds,
+                        restore,
+                        &[],
+                        &wait_refs,
+                        owned_writes,
+                    ),
                     Err(e) => Err(e),
                 }
             }
@@ -2366,16 +2984,36 @@ fn submit_bound_with(
     drop(expanded);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.
+    if !cfg!(any(test, debug_assertions))
+        && flip_y
+        && !deferred
+        && submitted.is_ok()
+        && !i.pending.is_empty()
+    {
+        let old = std::mem::take(&mut i.pending);
+        handoff::offload_drop(old);
+    }
     i.submitted(submitted.is_ok());
-    let write = if submitted.is_ok() {
-        chained.as_mut().map_or(write, ChainedWrite::take_leases)
-    } else {
-        write
-    };
+    if submitted.is_ok() && flip_y {
+        if elide_reset_zs {
+            c.frames.default_zs_clear = Some((clear_depth, clear_stencil));
+        } else if ds.is_some() {
+            c.frames.default_zs_clear = None;
+        }
+    }
+    let mut write = write;
+    let mut held = Vec::new();
+    if submitted.is_ok()
+        && let Some(mut ch) = chained.take()
+    {
+        write.extend(ch.take_target_leases());
+        held.extend(ch.take_read_leases());
+    }
     Ok(match submitted {
         Ok(fence) => Flush::Active {
             fence,
             write,
+            held,
             depth_publish,
             _reads: images,
         },

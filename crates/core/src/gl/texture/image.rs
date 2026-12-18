@@ -272,7 +272,7 @@ impl StorePlan {
         if self.prepared.get().is_some() {
             return Err(INVALID_OPERATION);
         }
-        let plane = Plane::texture(device, self.size(), &self.budget)?;
+        let plane = Plane::texture_linear(device, self.size(), &self.budget)?;
         if self.word {
             // Every invocation can touch only one shared word. Even
             // full-sized grids must preserve the counter and its neighbors.

@@ -320,6 +320,7 @@ fn metadata(p: &Program) -> Result<Program> {
             name: owned(&u.name)?,
             word: u.word,
             components: u.components,
+            array_len: u.array_len,
         });
     }
     Ok(Program {
@@ -343,8 +344,15 @@ fn metadata(p: &Program) -> Result<Program> {
         attribute: String::new(),
         attribute_active: false,
         attributes: Vec::new(),
+        general_attributes: Vec::new(),
+        general_streams: 0,
+        samplers: Vec::new(),
+        sampler_kinds: Vec::new(),
+        ubuf_vertex_uniforms: Vec::new(),
+        ubuf_fragment_uniforms: Vec::new(),
         position_width: 4,
         direct_clip_xy: false,
+        affine_pos2d: None,
         locations: [None; 3],
         color: None,
         targets: Vec::new(),
@@ -361,6 +369,7 @@ fn metadata(p: &Program) -> Result<Program> {
         depth_restore: false,
         clip_mask: 0,
         user_discard: false,
+        quad_helpers: false,
         point_size: false,
         point_coord: false,
         flat_mask: 0,

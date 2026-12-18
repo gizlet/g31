@@ -148,7 +148,7 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
         let first = if let Some(old) = raw.uniforms.iter().find(|v| v.name == u.name) {
             old.word
         } else {
-            let first = raw.words as u8;
+            let first = raw.words as u16;
             raw.uniforms.push(Uniform { word: first, ..u });
             raw.words += u.components as usize;
             first
@@ -170,6 +170,7 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
         api.uniforms.push(Uniform {
             name: owned(&u.name)?,
             components: u.components,
+            array_len: u.array_len,
             word: u.word,
         });
     }

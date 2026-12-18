@@ -42,6 +42,8 @@ pub struct SamplerParams {
     pub max_lod: f32,
     pub bias: f32,
     pub border: [f32; 4],
+    /// Post-sample RGBA channel swizzle (`0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0`).
+    pub swizzle: [u8; 4],
 }
 
 impl Default for SamplerParams {
@@ -51,6 +53,7 @@ impl Default for SamplerParams {
             max_lod: 1000.0,
             bias: 0.0,
             border: [0.0; 4],
+            swizzle: [0, 1, 2, 3],
         }
     }
 }
@@ -62,6 +65,7 @@ impl SamplerParams {
             || !self.max_lod.is_finite()
             || !self.bias.is_finite()
             || !self.border.into_iter().all(f32::is_finite)
+            || !self.swizzle.into_iter().all(|c| c <= 5)
         {
             return Err(Error::InvalidSampler);
         }
@@ -161,13 +165,70 @@ impl Texture2D<'_> {
         params: SamplerParams,
         features: [u64; 4],
     ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_swizzled_with_features(gpu, sampler, params, features, params.swizzle)
+    }
+
+    /// Encode with an explicit 4-channel post-swizzle `[R, G, B, A]` where
+    /// each lane is `0=R, 1=G, 2=B, 3=A, 4=ZERO, 5=ONE`.
+    pub fn encode_swizzled_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        swizzle: [u8; 4],
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_array_swizzled_with_features(gpu, sampler, params, features, swizzle, 1)
+    }
+
+    /// Encode a 2D or 2D-array texture (`array_size` in `1..=MAX_MIPS`).
+    /// `self.mips` holds `array_size * levels` surfaces in layer-major order.
+    pub fn encode_array_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        array_size: u16,
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_array_swizzled_with_features(
+            gpu,
+            sampler,
+            params,
+            features,
+            params.swizzle,
+            array_size,
+        )
+    }
+
+    pub fn encode_array_swizzled_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        swizzle: [u8; 4],
+        array_size: u16,
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        if swizzle.iter().any(|&c| c > 5) {
+            return Err(Error::InvalidSampler);
+        }
         params.validate()?;
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
         let [w, h] = self.size;
         if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
             return Err(Error::InvalidExtent);
         }
-        if self.mips.is_empty() || self.mips.len() > w.max(h).ilog2() as usize + 1 {
+        let layers = usize::from(array_size);
+        if layers == 0
+            || self.mips.is_empty()
+            || self.mips.len() > MAX_MIPS
+            || !self.mips.len().is_multiple_of(layers)
+        {
+            return Err(Error::InvalidTarget);
+        }
+        let level_count = self.mips.len() / layers;
+        if level_count > w.max(h).ilog2() as usize + 1 {
             return Err(Error::InvalidTarget);
         }
         let mut image = [0; TEXTURE_BYTES];
@@ -176,9 +237,33 @@ impl Texture2D<'_> {
         let tag = self.format.surface_tag();
         word(&mut image, 0, 2 | (2 << 4) | (format << 10));
         word(&mut image, 4, (w - 1) | ((h - 1) << 16));
-        let max_level = self.mips.len() as u32 - 1;
+        let max_level = level_count as u32 - 1;
         let mut layout = 0;
         for (i, level) in self.mips.iter().enumerate() {
+            let mip = i % level_count;
+            if let Layout::AfbcTiled { ytr } = level.layout {
+                if self.mips.len() != 1
+                    || matches!(self.format, Format::Block(_))
+                    || self.format.block_bytes() != 4
+                {
+                    return Err(Error::InvalidTarget);
+                }
+                let afbc = crate::afbc_tiled_layout([w, h], 4)?;
+                if u64::from(afbc.total_bytes) > level.bytes {
+                    return Err(Error::InvalidAddress);
+                }
+                let stop = end(level.gpu, u64::from(afbc.total_bytes), 4096)?;
+                if level.gpu < last && gpu < stop {
+                    return Err(Error::Overlap);
+                }
+                layout = 12;
+                let afbc_tag = u64::from(ytr) | 8 | 16 | 32;
+                let at = 64 + 16 * i;
+                double(&mut image, at, level.gpu | afbc_tag);
+                word(&mut image, at + 8, afbc.tex_row_stride);
+                word(&mut image, at + 12, afbc.total_bytes);
+                continue;
+            }
             // Minify in texels, then round up to complete compression blocks.
             // Layout::UTiled represents 16x16 texel tiles. Native compressed
             // U-tiling uses 4x4 blocks, so only linear uploads are accepted.
@@ -188,8 +273,8 @@ impl Texture2D<'_> {
                 return Err(Error::InvalidTarget);
             }
             let (block, row, step) = level.layout.checked(
-                (w >> i).max(1).div_ceil(bw),
-                (h >> i).max(1).div_ceil(bh),
+                (w >> mip).max(1).div_ceil(bw),
+                (h >> mip).max(1).div_ceil(bh),
                 self.format.block_bytes(),
             )?;
             if i > 0 && block != layout {
@@ -213,9 +298,18 @@ impl Texture2D<'_> {
             word(&mut image, at + 8, row);
             word(&mut image, at + 12, step);
         }
-        word(&mut image, 8, 0x688 | (layout << 12) | (max_level << 16));
+        let swiz_word = u32::from(swizzle[0])
+            | (u32::from(swizzle[1]) << 3)
+            | (u32::from(swizzle[2]) << 6)
+            | (u32::from(swizzle[3]) << 9);
+        word(
+            &mut image,
+            8,
+            swiz_word | (layout << 12) | (max_level << 16),
+        );
         word(&mut image, 12, max_level << 24);
         double(&mut image, 16, gpu + 64);
+        word(&mut image, 24, u32::from(array_size - 1));
         word(&mut image, 32, sampler.first_word(params));
         // V7 Sampler: two unsigned 5.8 values, separated by the compare
         // function, followed by signed 8.8 bias. Round ties away from zero.

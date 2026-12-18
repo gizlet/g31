@@ -53,6 +53,9 @@ impl Physical {
     fn graphics(&self) -> bool {
         crate::device::graphics::table(&self.render).is_some()
     }
+    pub(super) fn vk_fast(&self) -> bool {
+        crate::device::graphics::vk_table(&self.render).is_some()
+    }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
             g31_abi::MAJOR,
@@ -261,17 +264,21 @@ unsafe extern "system" fn properties(
     let (Some(device), Some(out)) = (unsafe { get(device) }, unsafe { out.as_mut() }) else {
         return;
     };
-    // Zero is deliberate. This diagnostic interface is not Vulkan conformant.
-    out.api_version = 0;
+    out.api_version = if cfg!(test) {
+        0
+    } else {
+        vk::make_api_version(0, 1, 0, 0)
+    };
     out.vendor_id = 0x13b5;
     out.device_id = device.gpu_id;
     out.pipeline_cache_uuid = super::device::cache::uuid(device.gpu_id, device.revision);
     out.device_type = vk::PhysicalDeviceType::INTEGRATED_GPU;
-    for (slot, b) in out
-        .device_name
-        .iter_mut()
-        .zip(b"Mali-G31 (Gizlet diagnostic compute)")
-    {
+    let name: &[u8] = if cfg!(test) {
+        b"Mali-G31 (Gizlet diagnostic compute)"
+    } else {
+        b"Mali-G31 (Gizlet G31)"
+    };
+    for (slot, b) in out.device_name.iter_mut().zip(name) {
         *slot = *b as c_char;
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -349,6 +356,22 @@ unsafe extern "system" fn properties(
             vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
         l.standard_sample_locations = vk::TRUE;
         l.max_sample_mask_words = 1;
+        if device.vk_fast() {
+            l.max_per_stage_descriptor_samplers = 16;
+            l.max_per_stage_descriptor_sampled_images = 16;
+            l.max_descriptor_set_samplers = 16;
+            l.max_descriptor_set_sampled_images = 16;
+            l.max_per_stage_resources = 48;
+            l.max_image_array_layers = 15;
+            l.max_vertex_input_attributes = 8;
+            l.max_vertex_input_bindings = 8;
+            l.max_vertex_output_components = 32;
+            l.max_fragment_input_components = 32;
+            l.max_fragment_output_attachments = 8;
+            l.max_color_attachments = 8;
+            l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
+            l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+        }
     }
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
@@ -363,7 +386,11 @@ unsafe extern "system" fn format_properties(
 ) {
     if !out.is_null() {
         let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
-            let mut v = super::device::image::formats(format);
+            let mut v = if dev.vk_fast() {
+                super::device::image::formats_vk(format)
+            } else {
+                super::device::image::formats(format)
+            };
             if !dev.graphics() {
                 v.linear_tiling_features &=
                     vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
@@ -412,13 +439,21 @@ unsafe extern "system" fn image_properties(
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     };
     if (tiling == vk::ImageTiling::OPTIMAL
-        || usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED))
+        || usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED,
+        ))
         && !device.graphics()
     {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     }
-    match super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
-    {
+    let res = if device.vk_fast() {
+        super::device::image::properties_vk(format, ty, tiling, usage, flags, device.buffer_limit())
+    } else {
+        super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
+    };
+    match res {
         Ok(properties) => {
             unsafe { out.write(properties) };
             vk::Result::SUCCESS

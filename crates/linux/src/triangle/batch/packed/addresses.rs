@@ -42,7 +42,9 @@ impl Block {
         }
         let layout = self.layout()?;
         let length = 16 * self.vertices;
-        let attributes = if p.four_attributes().is_some() {
+        let attributes = if p.is_general() {
+            p.general_attributes().len()
+        } else if p.four_attributes().is_some() {
             4
         } else if p.position_components() == 2 {
             1
@@ -104,7 +106,7 @@ impl Streams {
                 .checked_add(table.bytes)
                 .is_none_or(|end| end > self.input.offset)
             || !data.offset.is_multiple_of(64)
-            || !matches!(stride, 16 | 48 | 64)
+            || !matches!(stride, 16 | 32 | 48 | 64)
             || data.bytes != self.vertices as u64 * u64::from(stride)
             || words[0] & 63 != 1
             || words[1] != (data.bytes << 32) | u64::from(stride)

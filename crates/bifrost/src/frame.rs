@@ -13,6 +13,55 @@ pub enum Layout {
     /// Bytes per logical row as advertised to WSI. The descriptor stores
     /// sixteen times this number, the pitch of a row of 16x16 tiles.
     UTiled { pitch: u32 },
+    /// Bifrost v7 16x16 superblock AFBC with 8x8 tiled headers.
+    AfbcTiled { ytr: bool },
+}
+
+/// Bifrost v7 AFBC Tiled (16x16 superblocks, 8x8 tiled headers) allocation and
+/// descriptor parameters for a single-sample 32-bit surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfbcTiledLayout {
+    /// Superblock columns rounded to 8-superblock tiles (FBD Header Row Stride).
+    pub row_stride: u32,
+    /// Texture `Surface With Stride` row stride in bytes (`row_stride * 128`).
+    pub tex_row_stride: u32,
+    /// Offset in bytes from Header VA to Body VA (4096-byte aligned).
+    pub body_offset: u32,
+    /// Total required bytes (`body_offset + worst_case_body_bytes`).
+    pub total_bytes: u32,
+}
+
+pub fn afbc_tiled_layout(extent: [u32; 2], cpp: u32) -> Result<AfbcTiledLayout, Error> {
+    let [width, height] = extent;
+    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+        return Err(Error::InvalidExtent);
+    }
+    if cpp != 4 {
+        return Err(Error::InvalidTarget);
+    }
+    let sb_x = width.div_ceil(16).next_multiple_of(8);
+    let sb_y = height.div_ceil(16).next_multiple_of(8);
+    if sb_x > 8191 {
+        return Err(Error::InvalidStride);
+    }
+    let blocks = sb_x.checked_mul(sb_y).ok_or(Error::InvalidStride)?;
+    let body_offset = blocks
+        .checked_mul(16)
+        .and_then(|n| n.checked_next_multiple_of(4096))
+        .ok_or(Error::InvalidStride)?;
+    let body_bytes = blocks
+        .checked_mul(16 * 16 * cpp)
+        .ok_or(Error::InvalidStride)?;
+    let total_bytes = body_offset
+        .checked_add(body_bytes)
+        .ok_or(Error::InvalidStride)?;
+    let tex_row_stride = sb_x.checked_mul(128).ok_or(Error::InvalidStride)?;
+    Ok(AfbcTiledLayout {
+        row_stride: sb_x,
+        tex_row_stride,
+        body_offset,
+        total_bytes,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +79,7 @@ struct Plane {
     block: u32,
     row: u32,
     step: u32,
+    afbc: Option<(u32, bool)>,
 }
 
 impl Layout {
@@ -53,6 +103,7 @@ impl Layout {
                 }
                 (1, pitch, height.div_ceil(16), 16)
             }
+            Self::AfbcTiled { .. } => return Err(Error::InvalidTarget),
         };
         if pitch < width * cpp || !pitch.is_multiple_of(64) {
             return Err(Error::InvalidStride);
@@ -81,12 +132,32 @@ impl Layout {
                 }
                 (y / 16) * row + (x / 16 * 256 + morton) * cpp
             }
+            Self::AfbcTiled { .. } => return Err(Error::InvalidTarget),
         })
     }
 }
 
 impl Surface {
     fn plane(self, extent: [u32; 2], cpp: u32, samples: Samples) -> Result<Plane, Error> {
+        if let Layout::AfbcTiled { ytr } = self.layout {
+            if samples != Samples::One {
+                return Err(Error::InvalidSamples);
+            }
+            let afbc = afbc_tiled_layout(extent, cpp)?;
+            let size = u64::from(afbc.total_bytes);
+            end(self.gpu, size, 4096)?;
+            if size > self.bytes {
+                return Err(Error::InvalidAddress);
+            }
+            return Ok(Plane {
+                gpu: self.gpu,
+                size,
+                block: 13,
+                row: afbc.row_stride,
+                step: afbc.total_bytes,
+                afbc: Some((afbc.body_offset, ytr)),
+            });
+        }
         let (block, row, step) = self.layout.checked(extent[0], extent[1], cpp)?;
         let size = u64::from(step) * samples as u64;
         end(self.gpu, size, 64)?;
@@ -99,6 +170,7 @@ impl Surface {
             block,
             row,
             step,
+            afbc: None,
         })
     }
 }
@@ -195,7 +267,7 @@ impl ClearPass<'_> {
     /// Encode one complete JS0 packet without touching the caller's image
     /// on failure. The sample table follows the variable length RT array.
     pub fn encode(&self, job_gpu: u64, output: &mut [u8]) -> Result<usize, Error> {
-        self.encode_pass(job_gpu, None, output)
+        self.encode_pass(job_gpu, None, output, true)
     }
 
     /// Build the JS0 consumer of a JS1 polygon list. The tiler allocation
@@ -207,7 +279,18 @@ impl ClearPass<'_> {
         tiler_gpu: u64,
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        self.encode_pass(job_gpu, Some(tiler_gpu), output)
+        self.encode_pass(job_gpu, Some(tiler_gpu), output, true)
+    }
+
+    /// Build a JS0 consumer that keeps the in-tile Z/S buffer and clear value
+    /// without emitting the 64-byte ZS/CRC extension or writing Z/S to DRAM.
+    pub fn encode_for_tiler_transient_depth(
+        &self,
+        job_gpu: u64,
+        tiler_gpu: u64,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.encode_pass(job_gpu, Some(tiler_gpu), output, false)
     }
 
     fn encode_pass(
@@ -215,8 +298,13 @@ impl ClearPass<'_> {
         job_gpu: u64,
         tiler: Option<u64>,
         output: &mut [u8],
+        store_zs: bool,
     ) -> Result<usize, Error> {
-        self.encoded_len()?;
+        frame_length(
+            self.colors.len(),
+            self.depth.is_some() && store_zs,
+            !self.colors.is_empty(),
+        )?;
         let mut slots = [None; MAX_COLORS];
         for (slot, &rt) in slots.iter_mut().zip(self.colors) {
             *slot = Some(rt);
@@ -227,7 +315,7 @@ impl ClearPass<'_> {
             colors: &slots[..self.colors.len()],
             depth: self.depth,
         }
-        .encode_pass(job_gpu, tiler, output)
+        .encode_pass(job_gpu, tiler, output, store_zs)
     }
 }
 
@@ -241,7 +329,7 @@ impl MrtPass<'_> {
     }
 
     pub fn encode(&self, job_gpu: u64, output: &mut [u8]) -> Result<usize, Error> {
-        self.encode_pass(job_gpu, None, output)
+        self.encode_pass(job_gpu, None, output, true)
     }
 
     pub fn encode_for_tiler(
@@ -250,7 +338,7 @@ impl MrtPass<'_> {
         tiler_gpu: u64,
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        self.encode_pass(job_gpu, Some(tiler_gpu), output)
+        self.encode_pass(job_gpu, Some(tiler_gpu), output, true)
     }
 
     fn encode_pass(
@@ -258,8 +346,14 @@ impl MrtPass<'_> {
         job_gpu: u64,
         tiler: Option<u64>,
         output: &mut [u8],
+        store_zs: bool,
     ) -> Result<usize, Error> {
-        let len = self.encoded_len()?;
+        let emit_zs = self.depth.is_some() && store_zs;
+        let len = frame_length(
+            self.colors.len(),
+            emit_zs,
+            self.colors.iter().take(MAX_COLORS).any(Option::is_some),
+        )?;
         let out = output.get_mut(..len).ok_or(Error::Truncated)?;
         let mut ranges = [(0u64, 0u64); MAX_COLORS + 3];
         ranges[0] = (job_gpu, end(job_gpu, len as u64, 64)?);
@@ -306,17 +400,28 @@ impl MrtPass<'_> {
             if !(0.0..=1.0).contains(&depth_value) {
                 return Err(Error::InvalidTarget);
             }
-            let plane = surface.plane(self.extent, cpp, self.samples)?;
-            retain(plane)?;
             z = depth_value;
-            zs_flags = (1 << 21) | (1 << 18) | (internal << 16) | u32::from(stencil);
-            word(
-                b,
-                base + 12,
-                format | (plane.block << 4) | (layered << 8) | (1 << 10),
-            );
-            plane.encode(&mut b[base + 16..base + 32]);
-            base += 64;
+            if store_zs {
+                let plane = surface.plane(self.extent, cpp, self.samples)?;
+                retain(plane)?;
+                zs_flags = (1 << 21) | (1 << 18) | (internal << 16) | u32::from(stencil);
+                word(
+                    b,
+                    base + 12,
+                    format | (plane.block << 4) | (layered << 8) | (1 << 10),
+                );
+                if let Some((body_offset, _)) = plane.afbc {
+                    double(b, base + 16, plane.gpu);
+                    word(b, base + 24, plane.row);
+                    double(b, base + 32, plane.gpu + u64::from(body_offset));
+                } else {
+                    plane.encode(&mut b[base + 16..base + 32]);
+                }
+                base += 64;
+            } else {
+                // Keep in-tile Z/S buffer and clear values without a ZS/CRC extension.
+                zs_flags = (1 << 18) | (internal << 16) | u32::from(stencil);
+            }
         }
         for i in 0..count as usize {
             let pos = base + i * 64;
@@ -355,7 +460,15 @@ impl MrtPass<'_> {
                     | (format << 3)
                     | 1,
             );
-            plane.encode(&mut b[pos + 32..pos + 48]);
+            if let Some((body_offset, ytr)) = plane.afbc {
+                double(b, pos + 16, plane.gpu);
+                word(b, pos + 24, plane.row);
+                word(b, pos + 28, u32::from(ytr) << 17);
+                double(b, pos + 32, plane.gpu + u64::from(body_offset));
+                word(b, pos + 40, 0);
+            } else {
+                plane.encode(&mut b[pos + 32..pos + 48]);
+            }
             for (lane, packed) in lanes.into_iter().enumerate() {
                 word(b, pos + 48 + lane * 4, packed);
             }
@@ -364,7 +477,7 @@ impl MrtPass<'_> {
         let y = self.extent[1] - 1;
         single(JobType::Fragment, b);
         word(b, 36, (x >> 4) | ((y >> 4) << 16));
-        let tag = 1 | (u64::from(self.depth.is_some()) << 1) | (u64::from(count - 1) << 2);
+        let tag = 1 | (u64::from(emit_zs) << 1) | (u64::from(count - 1) << 2);
         double(b, 40, (job_gpu + 64) | tag);
         let samples_at = len - 256;
         double(b, 80, job_gpu + samples_at as u64);
@@ -535,6 +648,121 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(buf[240..248].try_into().unwrap()),
             crc_clear_color(color.clear)
+        );
+    }
+
+    #[test]
+    fn afbc_tiled_fbd_and_texture_match_v7_hardware_layout() {
+        let l640 = afbc_tiled_layout([640, 480], 4).unwrap();
+        assert_eq!(l640.row_stride, 40);
+        assert_eq!(l640.tex_row_stride, 5120);
+        assert_eq!(l640.body_offset, 0x5000);
+        assert_eq!(l640.total_bytes, 1_331_200);
+
+        let l1024 = afbc_tiled_layout([1024, 1024], 4).unwrap();
+        assert_eq!(l1024.row_stride, 64);
+        assert_eq!(l1024.tex_row_stride, 8192);
+        assert_eq!(l1024.body_offset, 0x10000);
+        assert_eq!(l1024.total_bytes, 4_259_840);
+
+        let color_va = 64u64 << 20;
+        let depth_va = 68u64 << 20;
+        let color = Target {
+            surface: Surface {
+                gpu: color_va,
+                bytes: u64::from(l640.total_bytes),
+                layout: Layout::AfbcTiled { ytr: true },
+            },
+            clear: Color::Rgba8([104, 138, 170, 255]),
+            resolve: false,
+        };
+        let depth = (
+            Surface {
+                gpu: depth_va,
+                bytes: u64::from(l640.total_bytes),
+                layout: Layout::AfbcTiled { ytr: false },
+            },
+            Depth::D24S8(1.0, 0),
+        );
+        let mut buf = [0u8; 576];
+        ClearPass {
+            extent: [640, 480],
+            samples: Samples::One,
+            colors: &[color],
+            depth: Some(depth),
+        }
+        .encode_for_tiler(40 << 20, 44 << 20, &mut buf)
+        .unwrap();
+        // ZS AFBC words (base = 192): w3 = D24S8 | AFBC Tiled (13) | Clean Tile
+        assert_eq!(
+            u32::from_le_bytes(buf[204..208].try_into().unwrap()),
+            5 | (13 << 4) | (1 << 10)
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[208..216].try_into().unwrap()),
+            depth_va
+        );
+        assert_eq!(u32::from_le_bytes(buf[216..220].try_into().unwrap()), 40);
+        assert_eq!(
+            u64::from_le_bytes(buf[224..232].try_into().unwrap()),
+            depth_va + 0x5000
+        );
+        // RT0 AFBC words (pos = 256): w1 has block format 13, w4..5 Header, w6 Row Stride, w7 YTR, w8..9 Body
+        assert_eq!(
+            (u32::from_le_bytes(buf[260..264].try_into().unwrap()) >> 8) & 0xf,
+            13
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[272..280].try_into().unwrap()),
+            color_va
+        );
+        assert_eq!(u32::from_le_bytes(buf[280..284].try_into().unwrap()), 40);
+        assert_eq!(
+            u32::from_le_bytes(buf[284..288].try_into().unwrap()),
+            1 << 17
+        );
+        assert_eq!(
+            u64::from_le_bytes(buf[288..296].try_into().unwrap()),
+            color_va + 0x5000
+        );
+        // CRC overlay must not clobber AFBC ZS Header/Stride/Body
+        let zs_before = buf[204..232].to_vec();
+        let (crc_rs, crc_sz) = crc_layout([640, 480]).unwrap();
+        apply_crc(
+            &mut buf,
+            [640, 480],
+            color.clear,
+            Crc {
+                gpu: 72 << 20,
+                row_stride: crc_rs,
+                bytes: u64::from(crc_sz),
+                read: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(&buf[204..232], &zs_before[..]);
+
+        // AFBC Texture descriptor check
+        let tex = crate::texture::Texture2D {
+            size: [640, 480],
+            format: crate::texture::Format::Rgba8,
+            srgb: false,
+            mips: &[color.surface],
+        }
+        .encode(50 << 20, crate::texture::Sampler::NEAREST)
+        .unwrap();
+        assert_eq!(
+            (u32::from_le_bytes(tex[8..12].try_into().unwrap()) >> 12) & 0xf,
+            12
+        );
+        assert_eq!(
+            u64::from_le_bytes(tex[64..72].try_into().unwrap()),
+            color_va | 0x39
+        );
+        assert_eq!(u32::from_le_bytes(tex[72..76].try_into().unwrap()), 5120);
+        assert_eq!(
+            u32::from_le_bytes(tex[76..80].try_into().unwrap()),
+            1_331_200
         );
     }
 }

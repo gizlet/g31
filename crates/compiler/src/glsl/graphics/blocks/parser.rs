@@ -166,13 +166,63 @@ impl Declarations {
         let line = p.current().line;
         if p.eat("precision") {
             let prec = precision(p).ok_or(error(line, "expected precision"))?;
-            let slot = match p.take()?.text {
-                "float" => 0,
-                "int" => 1,
+            let ty = p.take()?.text;
+            let slot = match ty {
+                "float" => Some(0),
+                "int" => Some(1),
+                "sampler2D"
+                | "sampler3D"
+                | "samplerCube"
+                | "sampler2DShadow"
+                | "samplerCubeShadow"
+                | "sampler2DArray"
+                | "sampler2DArrayShadow"
+                | "samplerCubeArray"
+                | "samplerCubeArrayShadow"
+                | "samplerBuffer"
+                | "sampler2DMS"
+                | "sampler2DMSArray"
+                | "isampler2D"
+                | "isampler3D"
+                | "isamplerCube"
+                | "isampler2DArray"
+                | "isamplerCubeArray"
+                | "isamplerBuffer"
+                | "isampler2DMS"
+                | "isampler2DMSArray"
+                | "usampler2D"
+                | "usampler3D"
+                | "usamplerCube"
+                | "usampler2DArray"
+                | "usamplerCubeArray"
+                | "usamplerBuffer"
+                | "usampler2DMS"
+                | "usampler2DMSArray"
+                | "image2D"
+                | "image3D"
+                | "imageCube"
+                | "image2DArray"
+                | "imageCubeArray"
+                | "imageBuffer"
+                | "iimage2D"
+                | "iimage3D"
+                | "iimageCube"
+                | "iimage2DArray"
+                | "iimageCubeArray"
+                | "iimageBuffer"
+                | "uimage2D"
+                | "uimage3D"
+                | "uimageCube"
+                | "uimage2DArray"
+                | "uimageCubeArray"
+                | "uimageBuffer"
+                | "atomic_uint" => None,
                 _ => return Err(error(line, "unsupported default precision")),
             };
             p.expect(";")?;
-            self.precision[slot] = Some(prec);
+            if let Some(slot) = slot {
+                self.precision[slot] = Some(prec);
+            }
             return Ok(true);
         }
         let structure = p.current().text == "struct";

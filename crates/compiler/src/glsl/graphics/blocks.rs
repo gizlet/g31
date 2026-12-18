@@ -54,7 +54,7 @@ struct Qualifiers {
     binding: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Definition {
     name: String,
     instance: Option<String>,
@@ -67,7 +67,7 @@ struct Definition {
     line: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Declarations {
     stage: Stage,
     language: Language,
@@ -129,6 +129,20 @@ pub struct Interface {
     slots: [Vec<usize>; 2],
 }
 
+/// Flattened uniform-block member descriptor for `Profile::General` dynamic/static UBO loads.
+#[derive(Clone, Debug)]
+pub(super) struct GeneralMember {
+    pub name: String,
+    pub block: usize,
+    pub word_offset: u16,
+    pub width: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub class: super::Class,
+    pub array_len: u16,
+    pub stride_words: u8,
+}
+
 impl Declarations {
     /// Parse a #version directive and a sequence of declarations. Reader can
     /// call `declaration` in its own global loop, keeping a single token stream.
@@ -138,7 +152,7 @@ impl Declarations {
 
     /// Binding count belongs to the context, not the shader language.
     pub fn parse_with_bindings(stage: Stage, source: &str, binding_points: u32) -> Result<Self> {
-        let (mut p, language) = preamble(stage, source)?;
+        let (mut p, language) = preamble(stage, source, false)?;
         let mut result = Self::new(stage, language, binding_points);
         while !p.current().text.is_empty() {
             if !result.declaration(&mut p)? {
@@ -190,5 +204,77 @@ impl Declarations {
 
     pub(super) fn has_blocks(&self) -> bool {
         !self.definitions.is_empty()
+    }
+
+    pub(super) fn set_precision(&mut self, ty: &str, qual: &str) {
+        let p = match qual {
+            "lowp" => Precision::Low,
+            "mediump" => Precision::Medium,
+            "highp" => Precision::High,
+            _ => return,
+        };
+        match ty {
+            "float" => self.precision[0] = Some(p),
+            "int" => self.precision[1] = Some(p),
+            _ => {}
+        }
+    }
+
+    pub(super) fn block_name(&self, idx: usize) -> Option<&str> {
+        self.definitions
+            .iter()
+            .find(|d| idx >= d.first && idx < d.first + d.count as usize)
+            .map(|d| d.name.as_str())
+    }
+
+    pub(super) fn general_members(&self) -> Vec<GeneralMember> {
+        let mut out = Vec::new();
+        for d in &self.definitions {
+            if d.instance.is_some() || d.count != 1 {
+                continue;
+            }
+            for field in d.record.members() {
+                if !field.offset.is_multiple_of(4) || field.offset / 4 > u32::from(u16::MAX) {
+                    continue;
+                }
+                let word_offset = (field.offset / 4) as u16;
+                let (shape, row_major, array_len, stride_words) = match &field.node.kind {
+                    Kind::Value(shape, row_major, _) => (*shape, *row_major, 1u16, 0u8),
+                    Kind::Array(child, count, stride)
+                        if stride.is_multiple_of(4)
+                            && *stride / 4 <= u32::from(u8::MAX)
+                            && *count <= u32::from(u16::MAX) =>
+                    {
+                        let Kind::Value(shape, row_major, _) = &child.kind else {
+                            continue;
+                        };
+                        (*shape, *row_major, *count as u16, (*stride / 4) as u8)
+                    }
+                    _ => continue,
+                };
+                if row_major {
+                    continue;
+                }
+                let class = match shape.scalar {
+                    Scalar::Float | Scalar::Bool => super::Class::Float,
+                    Scalar::Int => super::Class::Sint,
+                    Scalar::Uint => super::Class::Uint,
+                };
+                let columns = usize::from(shape.columns);
+                let rows = usize::from(shape.rows);
+                out.push(GeneralMember {
+                    name: field.name.clone(),
+                    block: d.first,
+                    word_offset,
+                    width: columns * rows,
+                    columns,
+                    rows,
+                    class,
+                    array_len,
+                    stride_words,
+                });
+            }
+        }
+        out
     }
 }

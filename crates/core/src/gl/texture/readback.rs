@@ -72,19 +72,28 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         .map(|p| p.buffer.image_read())
         .transpose()
         .map_err(|_| INVALID_OPERATION)?;
+    let dev = super::super::framebuffer::pooled_device(c);
+    let (view, rect) = match plane.as_ref() {
+        Some(p) => {
+            let (v, r) = p.read_rect(dev.as_ref(), request.rect)?;
+            (Some(v), r)
+        }
+        None => (None, request.rect),
+    };
+    let request = Request { rect, ..request };
     let layout = Layout {
-        size,
+        size: view.as_ref().map_or(size, |v| v.size()),
         top_down: false,
-        offset: plane.as_ref().map_or(0, |p| u64::from(p.offset)),
-        stride: plane.as_ref().map_or(size[0] * 4, |p| p.stride),
-        bgra: plane.as_ref().is_some_and(Plane::bgra),
+        offset: view.as_ref().map_or(0, |v| v.offset()),
+        stride: view.as_ref().map_or(size[0] * 4, |v| v.stride()),
+        bgra: view.as_ref().is_some_and(|v| v.bgra()),
         opaque: level
             .as_ref()
             .is_some_and(|l| word_type(l.internal).is_none() && l.channels() < 4),
     };
     let fetch = |at: u64, row: &mut [u8]| {
-        if let Some(p) = &plane {
-            return p.buffer.read(at, row).map_err(|_| INVALID_OPERATION);
+        if let Some(v) = &view {
+            return v.read_linear(at, row);
         }
         let Some(Source::Owned(pixels)) = level.as_ref().map(|v| &v.source) else {
             return Err(INVALID_OPERATION);

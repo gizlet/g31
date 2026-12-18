@@ -233,7 +233,14 @@ fn check(
 ) -> io::Result<u32> {
     let offset = u32::try_from(at).map_err(io::Error::other)?;
     target.validate(device, offset)?;
-    let bytes = footprint(target.size, target.stride)?
+    let plane_bytes = if target.buffer.is_afbc() {
+        g31_bifrost::afbc_tiled_layout(target.size, 4)
+            .map_err(io::Error::other)?
+            .total_bytes
+    } else {
+        footprint(target.size, target.stride)?
+    };
+    let bytes = plane_bytes
         .checked_mul(mode.color_planes())
         .ok_or(invalid("MRT plane exceeds the GPU address space"))?;
     if !target.buffer.transfer_data() || at + u64::from(bytes) > target.buffer.size() {
@@ -279,6 +286,7 @@ impl<'a> Pass<'a> {
                 target,
                 offset,
                 opaque,
+                rg16f,
                 load,
             }) = slot
             else {
@@ -321,6 +329,8 @@ impl<'a> Pass<'a> {
                 stride: target.stride,
                 bgra: target.bgra,
                 opaque,
+                rg16f,
+                layout: target.buffer.storage_layout(),
                 clear,
             });
         }
@@ -380,9 +390,9 @@ impl<'a> Pass<'a> {
                     || t.stride != primary.target.stride
                     || t.points.iter().flatten().any(|v| !v.is_finite())
                     || d.program.uniform_words() != d.uniforms.len()
-                    || !super::super::raster::pair::matches(
+                    || !super::super::raster::pair::matches_views(
                         d.program,
-                        draw.texture.is_some_and(|image| image.second.is_some()),
+                        draw.texture.map_or(0, |image| image.view_count()),
                     )
                     || !super::super::texel::matches_image(
                         d.program,
@@ -450,6 +460,32 @@ impl Device {
         inputs: &[&Fence],
         barriers: &[usize],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_mrt_ordered_chained(
+            colors,
+            ops,
+            depth,
+            restore,
+            samples,
+            inputs,
+            barriers,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass_streamed_mrt_ordered_chained(
+        &self,
+        colors: &[Option<MrtColor<'_>>],
+        ops: &[MrtOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        samples: u32,
+        inputs: &[&Fence],
+        barriers: &[usize],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         let pass = Pass::new(self, colors, depth, restore, samples, ops)?;
         pass.budget.run(
             ops,
@@ -457,6 +493,7 @@ impl Device {
             barriers,
             |f| f.wait(Duration::from_secs(5)),
             |ops, continued, count, deps| {
+                let waits: &[&Fence] = if continued { &[] } else { fs_waits };
                 pass.submit(
                     self,
                     ops,
@@ -464,6 +501,8 @@ impl Device {
                     restore || continued && depth.is_some(),
                     count,
                     deps,
+                    waits,
+                    owned_writes,
                 )
             },
         )
@@ -523,6 +562,8 @@ impl Device {
                 restore || continued && depth.is_some(),
                 count,
                 deps,
+                &[],
+                &[],
             )
         })
     }

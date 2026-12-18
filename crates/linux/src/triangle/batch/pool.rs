@@ -47,9 +47,9 @@ mod ordered;
 const FAST_DATA_BUDGET: u64 = 64 << 20;
 const FAST_CODE_BUDGET: u64 = 16 << 20;
 const FAST_HEAP_BUDGET: u64 = 512 << 20;
-const FAST_DATA_SLOTS: usize = 24;
-const FAST_CODE_SLOTS: usize = 12;
-const FAST_HEAP_SLOTS: usize = 8;
+const FAST_DATA_SLOTS: usize = 48;
+const FAST_CODE_SLOTS: usize = 24;
+const FAST_HEAP_SLOTS: usize = 12;
 const FAST_BAKED_SLOTS: usize = 6;
 
 struct RetiredBo {
@@ -61,6 +61,7 @@ struct RetiredCode {
     bo: Buffer,
     finish: Fence,
     program_id: Option<u64>,
+    program_ids: Vec<u64>,
     hash: u64,
     source: Vec<u8>,
 }
@@ -128,9 +129,18 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
+fn hash_ids(ids: &[u64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &id in ids {
+        h ^= id;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 impl FastCache {
     fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
-        let max_bytes = needed.saturating_mul(2).max(65536);
+        let max_bytes = needed.saturating_mul(4).max(65536);
         let mut guard = cache.try_lock().ok()?;
         let mut best: Option<(usize, u64)> = None;
         for (idx, item) in guard.data.iter().enumerate() {
@@ -192,37 +202,53 @@ impl FastCache {
     fn take_code(
         cache: &Mutex<Self>,
         d: &Device,
+        code_len: usize,
         source: &[u8],
         program_id: Option<u64>,
+        program_ids: Option<&[u64]>,
         hash: u64,
     ) -> Option<(Buffer, bool, Option<Vec<u8>>)> {
-        let needed = u32::try_from(source.len()).ok()?;
+        let needed = u32::try_from(code_len).ok()?;
         let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
         let mut guard = cache.try_lock().ok()?;
         // Prefer exact code match to skip code.write() and avoid cloning source.
+        // Executable code BOs are strictly read-only once populated, so an exact
+        // hit can be safely shared across overlapping in-flight frames.
         let exact = if program_id.is_some() {
             guard.code.iter().position(|item| {
                 item.bo.file_id() == d.id()
                     && item.program_id == program_id
-                    && item.finish.status() == Status::Success
+                    && matches!(item.finish.status(), Status::Active | Status::Success)
+            })
+        } else if let Some(ids) = program_ids {
+            guard.code.iter().position(|item| {
+                item.bo.file_id() == d.id()
+                    && item.program_id.is_none()
+                    && item.hash == hash
+                    && item.program_ids == ids
+                    && matches!(item.finish.status(), Status::Active | Status::Success)
             })
         } else {
             guard.code.iter().position(|item| {
                 item.bo.file_id() == d.id()
                     && item.program_id.is_none()
+                    && item.program_ids.is_empty()
                     && item.hash == hash
                     && item.source == source
-                    && item.finish.status() == Status::Success
+                    && matches!(item.finish.status(), Status::Active | Status::Success)
             })
         };
-        let idx = exact.or_else(|| {
-            guard.code.iter().position(|item| {
-                item.bo.file_id() == d.id()
-                    && item.bo.size() == u64::from(aligned)
-                    && item.finish.status() == Status::Success
-            })
+        if let Some(idx) = exact {
+            let item = &guard.code[idx];
+            if item.finish.belongs_to(d) && !d.is_lost() {
+                return Some((item.bo.clone(), true, None));
+            }
+        }
+        let idx = guard.code.iter().position(|item| {
+            item.bo.file_id() == d.id()
+                && item.bo.size() == u64::from(aligned)
+                && item.finish.status() == Status::Success
         })?;
-        let is_exact = exact == Some(idx);
         let mut item = guard.code.swap_remove(idx);
         drop(guard);
         if item.finish.belongs_to(d)
@@ -230,7 +256,7 @@ impl FastCache {
             && item.bo.private_batch_storage(d, needed, MemoryKind::Code)
         {
             item.bo.mark_retired();
-            return Some((item.bo, is_exact, is_exact.then_some(item.source)));
+            return Some((item.bo, false, None));
         }
         None
     }
@@ -358,6 +384,7 @@ impl FastCache {
         heap: Buffer,
         source: Vec<u8>,
         program_id: Option<u64>,
+        program_ids: Vec<u64>,
         hash: u64,
         finish: &Fence,
     ) {
@@ -400,11 +427,20 @@ impl FastCache {
                 FAST_HEAP_BUDGET,
                 &mut dropped,
             );
-            if code.size() <= FAST_CODE_BUDGET {
+            if let Some(existing) = guard
+                .code
+                .iter_mut()
+                .find(|e| e.bo.handle() == code.handle())
+            {
+                existing.finish = finish.clone();
+            } else if code.size() <= FAST_CODE_BUDGET
+                && (program_id.is_some() || !program_ids.is_empty() || !source.is_empty())
+            {
                 guard.code.push(RetiredCode {
                     bo: code,
                     finish: finish.clone(),
                     program_id,
+                    program_ids,
                     hash,
                     source,
                 });
@@ -440,6 +476,19 @@ impl FastCache {
 impl BatchPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a fresh independent pool with the same mode flags (used by the
+    /// offscreen submit worker thread so it never contends with the main thread).
+    pub fn fork_sibling(&self) -> Self {
+        Self {
+            slots: Arc::default(),
+            fast: self.fast.as_ref().map(|_| Arc::default()),
+            mesh: self.mesh,
+            ordered: self.ordered,
+            sparse_upload: self.sparse_upload,
+            mixed: self.mixed,
+        }
     }
 
     /// Enable the multi-slot bucketed BO and heap cache (used by release GL contexts).
@@ -738,6 +787,11 @@ impl Device {
             let fs_len = program
                 .push_into(ShaderStage::Fragment, dst.size, frame.uniforms, &mut fs_buf)
                 .map_err(io::Error::other)?;
+            program.fragment_config().patch_fs_push(
+                &mut fs_buf[..fs_len],
+                dst.size[1],
+                mesh_state.flip_y,
+            );
             let mesh_tri = Triangle {
                 size: dst.size,
                 stride: dst.stride,
@@ -807,6 +861,7 @@ impl Device {
             heap: heap_va,
             target: target_va,
         };
+        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         if let Some(d) = depth {
             let tri = Triangle {
@@ -820,6 +875,7 @@ impl Device {
                 tri,
                 StoreOrder::Rgba,
                 SampleMode::Single,
+                color_layout,
                 addrs,
                 &mut frag[..frag_bytes],
             )?;
@@ -827,8 +883,13 @@ impl Device {
             let color = g31_bifrost::Target {
                 surface: g31_bifrost::Surface {
                     gpu: target_va,
-                    bytes: u64::from(dst.stride) * u64::from(dst.size[1]),
-                    layout: g31_bifrost::Layout::Linear { pitch: dst.stride },
+                    bytes: crate::triangle::raster::surface_bytes(
+                        dst.size,
+                        dst.stride,
+                        SampleMode::Single,
+                        color_layout,
+                    )?,
+                    layout: color_layout.to_bifrost(dst.stride),
                 },
                 clear: g31_bifrost::Color::Rgba8(initial_clear),
                 resolve: false,
@@ -931,6 +992,7 @@ impl Device {
                 heap,
                 Vec::new(),
                 Some(code_id),
+                Vec::new(),
                 0,
                 &finish,
             );
@@ -1033,7 +1095,7 @@ impl Device {
                         || program.writes_point_size()
                         || program.reads_point_coord()
                         || program.clip_distance_mask() != 0
-                        || program.flat_mask() != 0
+                        || (program.flat_mask() != 0 && !program.is_general())
                         || program.may_discard()
                         || program.restores_depth()
                         || program.reads_instance_id()
@@ -1210,6 +1272,11 @@ impl Device {
                     let fs_len = program
                         .push_into(ShaderStage::Fragment, dst.size, uniforms, &mut fs_buf)
                         .map_err(io::Error::other)?;
+                    program.fragment_config().patch_fs_push(
+                        &mut fs_buf[..fs_len],
+                        dst.size[1],
+                        state.flip_y,
+                    );
                     let key: QuadTplKey = (
                         std::ptr::from_ref(*program),
                         *state,
@@ -1535,6 +1602,7 @@ impl Device {
             heap: heap_va,
             target: target_va,
         };
+        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         if let Some(d) = depth {
             let tri = Triangle {
@@ -1548,6 +1616,7 @@ impl Device {
                 tri,
                 StoreOrder::Rgba,
                 SampleMode::Single,
+                color_layout,
                 addrs,
                 &mut frag[..frag_bytes],
             )?;
@@ -1555,8 +1624,13 @@ impl Device {
             let color = g31_bifrost::Target {
                 surface: g31_bifrost::Surface {
                     gpu: target_va,
-                    bytes: u64::from(dst.stride) * u64::from(dst.size[1]),
-                    layout: g31_bifrost::Layout::Linear { pitch: dst.stride },
+                    bytes: crate::triangle::raster::surface_bytes(
+                        dst.size,
+                        dst.stride,
+                        SampleMode::Single,
+                        color_layout,
+                    )?,
+                    layout: color_layout.to_bifrost(dst.stride),
                 },
                 clear: g31_bifrost::Color::Rgba8(initial),
                 resolve: false,
@@ -1633,6 +1707,7 @@ impl Device {
                 heap,
                 Vec::new(),
                 Some(code_id),
+                Vec::new(),
                 0,
                 &finish,
             );
@@ -1707,6 +1782,9 @@ impl Device {
             FastCache::insert_baked(fast, slot);
             return Ok(None);
         };
+        program
+            .fragment_config()
+            .patch_fs_push(&mut fs_buf[..fs_len], dst.size[1], state.flip_y);
         if vs_len != slot.vs_push_words || fs_len != slot.fs_push_words {
             FastCache::insert_baked(fast, slot);
             return Ok(None);
@@ -1755,6 +1833,7 @@ impl Device {
         } else {
             StoreOrder::Rgba
         };
+        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         if let Some(d) = depth {
             let tri = Triangle {
@@ -1768,6 +1847,7 @@ impl Device {
                 tri,
                 order,
                 SampleMode::Single,
+                color_layout,
                 addrs,
                 &mut frag[..slot.fragment_bytes],
             )?;
@@ -1775,8 +1855,13 @@ impl Device {
             let color = g31_bifrost::Target {
                 surface: g31_bifrost::Surface {
                     gpu: target_va,
-                    bytes: u64::from(dst.stride) * u64::from(dst.size[1]),
-                    layout: g31_bifrost::Layout::Linear { pitch: dst.stride },
+                    bytes: crate::triangle::raster::surface_bytes(
+                        dst.size,
+                        dst.stride,
+                        SampleMode::Single,
+                        color_layout,
+                    )?,
+                    layout: color_layout.to_bifrost(dst.stride),
                 },
                 clear: if dst.bgra {
                     g31_bifrost::Color::Bgra8(clear)
@@ -2071,6 +2156,7 @@ pub(super) struct Cache<'a> {
     sizes: Lengths,
     source: Vec<u8>,
     program_id: Option<u64>,
+    program_ids: Vec<u64>,
     code_hash: u64,
     hit: bool,
     code_hit: bool,
@@ -2147,7 +2233,7 @@ impl Cache<'_> {
                 }
             }
         }
-        ranges.copy(dst, headers, lists.staged_bytes());
+        ranges.copy_lists(dst, headers, lists);
     }
     // Called only after JS0 acceptance. Until then dropping a checkout
     // cannot republish a partially initialized or partially submitted set.
@@ -2171,6 +2257,7 @@ impl Cache<'_> {
                     heap,
                     self.source,
                     self.program_id,
+                    self.program_ids,
                     self.code_hash,
                     finish,
                 );
@@ -2207,7 +2294,7 @@ fn eligible(plan: &Plan<'_>, external: bool, inputs: &[&Fence], ordered: bool) -
         }
         && inputs.is_empty()
         && plan.mode == SampleMode::Single
-        && plan.mrt.is_none()
+        && plan.mrt.is_none_or(|m| m.polygons.sources.is_empty())
         && !plan.suballocated
         && plan.stream.is_none()
         && plan.queries.buffers().len() == 0
@@ -2218,7 +2305,7 @@ fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
         && !plan.packed.is_some_and(|lists| lists.trace)
         && inputs.is_empty()
         && plan.mode == SampleMode::Single
-        && plan.mrt.is_none()
+        && plan.mrt.is_none_or(|m| m.polygons.sources.is_empty())
         && !plan.suballocated
         && plan.stream.is_none()
         && plan.queries.buffers().len() == 0
@@ -2261,8 +2348,10 @@ pub(super) fn acquire<'a>(
     checkout_with(
         device,
         sizes,
+        plan.code_len(),
         &plan.code,
         plan.single_program_id(),
+        plan.code_program_ids(),
         eligible,
         allocate,
     )
@@ -2300,8 +2389,10 @@ pub(super) fn acquire_tiled<'a>(
     checkout_with(
         device,
         sizes,
+        plan.code_len(),
         &plan.code,
         plan.single_program_id(),
+        plan.code_program_ids(),
         cacheable,
         |n, kind| device.allocate(n, kind),
     )
@@ -2315,14 +2406,26 @@ fn checkout<'a>(
     eligible: bool,
     allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
-    checkout_with(device, sizes, source, None, eligible, allocate)
+    checkout_with(
+        device,
+        sizes,
+        source.len(),
+        source,
+        None,
+        None,
+        eligible,
+        allocate,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn checkout_with<'a>(
     device: &'a Device,
     sizes: Lengths,
+    code_len: usize,
     source: &[u8],
     program_id: Option<u64>,
+    program_ids: Option<&[u64]>,
     eligible: bool,
     mut allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
 ) -> io::Result<Scratch<'a>> {
@@ -2338,31 +2441,49 @@ fn checkout_with<'a>(
     {
         let code_hash = if program_id.is_some() {
             0
+        } else if let Some(ids) = program_ids {
+            hash_ids(ids)
         } else {
             hash_bytes(source)
         };
+        let geom_alloc = if !strict_audit() && sizes.geometry >= 4096 {
+            sizes
+                .geometry
+                .checked_next_power_of_two()
+                .unwrap_or(sizes.geometry)
+        } else {
+            sizes.geometry
+        };
         let (geometry, geom_hit) = match FastCache::take_data(fast, device, sizes.geometry) {
             Some(bo) => (bo, true),
-            None => (allocate(sizes.geometry, MemoryKind::Data)?, false),
+            None => (allocate(geom_alloc, MemoryKind::Data)?, false),
         };
         let fragment = match FastCache::take_data(fast, device, sizes.fragment) {
             Some(bo) => bo,
             None => allocate(sizes.fragment, MemoryKind::Data)?,
         };
-        let (code, code_hit, saved_source) =
-            match FastCache::take_code(fast, device, source, program_id, code_hash) {
-                Some(hit) => hit,
-                None => (
-                    allocate(source.len() as u32, MemoryKind::Code)?,
-                    false,
-                    None,
-                ),
-            };
+        let (code, code_hit, saved_source) = match FastCache::take_code(
+            fast,
+            device,
+            code_len,
+            source,
+            program_id,
+            program_ids,
+            code_hash,
+        ) {
+            Some(hit) => hit,
+            None => (allocate(code_len as u32, MemoryKind::Code)?, false, None),
+        };
         let heap = match FastCache::take_heap(fast, device, sizes.heap) {
             Some(bo) => bo,
             None => allocate(sizes.heap, MemoryKind::TilerHeap)?,
         };
-        let owned_source = if program_id.is_some() {
+        let owned_ids = if program_id.is_some() || code_hit {
+            Vec::new()
+        } else {
+            program_ids.map_or_else(Vec::new, |ids| ids.to_vec())
+        };
+        let owned_source = if program_id.is_some() || code_hit || program_ids.is_some() {
             Vec::new()
         } else {
             match saved_source {
@@ -2381,6 +2502,7 @@ fn checkout_with<'a>(
             sizes,
             source: owned_source,
             program_id,
+            program_ids: owned_ids,
             code_hash,
             hit: geom_hit,
             code_hit,
@@ -2398,6 +2520,7 @@ fn checkout_with<'a>(
         sizes,
         source: Vec::new(),
         program_id: None,
+        program_ids: Vec::new(),
         code_hash: 0,
         hit: false,
         code_hit: false,
@@ -2406,7 +2529,8 @@ fn checkout_with<'a>(
         e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(libc::ENOSPC)
     };
     let mut retry = true;
-    if let Some(pool) = pool
+    if !source.is_empty()
+        && let Some(pool) = pool
         && let Some(entry) = pool.take(device, sizes, source)
     {
         let heap = match entry.heap {
@@ -2440,7 +2564,7 @@ fn checkout_with<'a>(
         Ok::<_, io::Error>((
             allocate(sizes.geometry, MemoryKind::Data)?,
             allocate(sizes.fragment, MemoryKind::Data)?,
-            allocate(source.len() as u32, MemoryKind::Code)?,
+            allocate(code_len as u32, MemoryKind::Code)?,
             allocate(sizes.heap, MemoryKind::TilerHeap)?,
         ))
     };
@@ -2458,7 +2582,8 @@ fn checkout_with<'a>(
         + fragment.size()
         + code.size()
         + if sizes.separate_heap { 0 } else { heap.size() };
-    if pool.is_some()
+    if !source.is_empty()
+        && pool.is_some()
         && retained + source.len() as u64 <= LIMIT
         && cache.source.try_reserve_exact(source.len()).is_ok()
     {

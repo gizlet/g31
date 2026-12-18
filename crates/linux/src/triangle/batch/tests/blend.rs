@@ -146,11 +146,13 @@ fn shared_blend_binary_returns_to_each_callers_actual_next_clause() {
         slots: [None; 8],
     };
     let plane = Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: primary,
         offset: 0,
         stride: 256,
         bgra: false,
         opaque: false,
+        rg16f: false,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(plane);
@@ -288,11 +290,13 @@ fn inactive_high_exports_do_not_require_a_second_advanced_target() {
         count: 8,
     };
     frame.slots[0] = Some(Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: mappings[4],
         offset: 0,
         stride: 256,
         bgra: false,
         opaque: true,
+        rg16f: false,
         clear: INPUT.clear,
     });
     let route = frame.routes(

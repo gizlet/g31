@@ -66,6 +66,33 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 &image,
                 dst.layout.immutable,
             )?));
+        } else if s.ty == Ty::SAMPLED_IMAGE {
+            let info = w.p_image_info;
+            if info.is_null() || !info.is_aligned() {
+                return Err(INVALID);
+            }
+            let image_view = ptr::addr_of!((*info).image_view).read();
+            let image_layout = ptr::addr_of!((*info).image_layout).read();
+            if !matches!(
+                image_layout,
+                vk::ImageLayout::GENERAL
+                    | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    | vk::ImageLayout::READ_ONLY_OPTIMAL
+            ) {
+                return Err(INVALID);
+            }
+            let view = image_view.get()?;
+            view.sample_vk(d)?;
+            data.values[span.start] = Some(Value::SampledImage(Arc::downgrade(view), image_layout));
+        } else if s.ty == Ty::SAMPLER {
+            let info = w.p_image_info;
+            if info.is_null() || !info.is_aligned() {
+                return Err(INVALID);
+            }
+            let sampler_h = ptr::addr_of!((*info).sampler).read();
+            let sampler = sampler_h.get()?;
+            sampler.settings(d)?;
+            data.values[span.start] = Some(Value::Sampler(Arc::downgrade(sampler)));
         } else {
             let descriptors = items(w.p_buffer_info, w.descriptor_count)?;
             for (out, info) in data.values[span].iter_mut().zip(descriptors) {

@@ -140,8 +140,14 @@ impl MeshLane {
         Ok(Pass {
             token,
             outputs: Some(self.target.outputs),
+            extra_outputs: Vec::new(),
             fence: Some(pass_fence),
             write_slot: Some(write_slot),
+            held_slot: None,
+            worker: None,
+            extra_held: Vec::new(),
+            reads: Vec::new(),
+            leases_transferred: false,
         })
     }
 }
@@ -901,11 +907,12 @@ fn try_append_mesh(
     if c.inputs.detached.len() >= 4 {
         advance(c, 1)?;
     }
-    let (write, fs_wait) = if c.inputs.detached.can_chain_same_fbo(outputs)
-        && let Some(mut chained) = c.inputs.detached.steal_chain(outputs)
+    let (write, fs_wait) = if c.inputs.detached.can_chain_same_fbo(outputs, &[])
+        && let Some(mut chained) = c.inputs.detached.steal_chain(outputs, &[])
     {
-        let leases = chained.take_leases();
-        (leases, Some(chained.fs_wait.clone()))
+        let fence = chained.fs_waits[0].resolve().map_err(|_| 0x507u32)?;
+        let leases = chained.take_target_leases();
+        (leases, Some(fence))
     } else {
         let prefix = c.inputs.detached.prefix_capped(Some(outputs), 4);
         if prefix > 0 {
@@ -1073,7 +1080,13 @@ pub(super) fn append(
             .state
             .texture
             .as_ref()
-            .map(|s| s.prepare_draw(device, packet.state.second_texture.as_deref()))
+            .map(|s| {
+                s.prepare_draw_all(
+                    device,
+                    packet.state.second_texture.as_deref(),
+                    &packet.state.extra_textures,
+                )
+            })
             .transpose();
         match image {
             Ok(image) => images.push(image),

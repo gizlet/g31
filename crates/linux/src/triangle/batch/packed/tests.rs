@@ -127,6 +127,7 @@ fn both_layouts_cover_exact_ranges_and_both_job_slots() {
         plan.bind_texture(i, item.texture.unwrap()).unwrap();
     }
     plan.depth = Some(DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: mapping(8, 16384),
         stride: 256,
         depth: 1.,

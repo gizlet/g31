@@ -20,7 +20,7 @@ pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
 pub(in crate::gl) use indirect::dispatch_indirect;
 use std::{
     ops::Range,
-    sync::{MutexGuard, atomic::AtomicBool},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -266,7 +266,7 @@ fn covered(old: &Range<usize>, new: &Range<usize>) -> bool {
     old.start >= new.start && old.end <= new.end
 }
 
-pub(super) fn readable(store: &Store) -> Result<MutexGuard<'_, Bytes>> {
+pub(super) fn readable(store: &Store) -> Result<StoreGuard<'_>> {
     let mut bytes = lock(store);
     if bytes.mapping.is_some() {
         return Err(INVALID_OPERATION);
@@ -302,6 +302,10 @@ pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
 
 pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
     super::handoff::ready(c, all)?;
+    progress_storage_only(c, all)
+}
+
+pub(super) fn progress_storage_only(c: &mut Binding, all: bool) -> Result<()> {
     if c.inputs.submission_failed
         || c.inputs.storage.failed.load(Ordering::Acquire)
         || c.frames.device.as_ref().is_some_and(Device::is_lost)

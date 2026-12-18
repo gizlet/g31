@@ -51,7 +51,7 @@ pub struct Layout {
 // Mesa pan_encoder.h pan_padded_vertex_count. Above 19, choose a
 // representable stride from the leading four bits. Non-IDVS uses the
 // actual range, without the additional four-vertex IDVS alignment.
-fn padded(n: usize) -> usize {
+pub(super) fn padded(n: usize) -> usize {
     match n {
         0..10 => n,
         10..20 => n.next_multiple_of(2),
@@ -70,7 +70,7 @@ fn padded(n: usize) -> usize {
 }
 
 // A v7 padded field encodes (2*P+1)<<R in 3+5 bits.
-fn encode_padded(value: usize) -> u8 {
+pub(super) fn encode_padded(value: usize) -> u8 {
     let r = value.trailing_zeros();
     let p = value >> (r + 1);
     debug_assert!(r < 32 && p < 8);
@@ -79,7 +79,7 @@ fn encode_padded(value: usize) -> u8 {
 
 // Mesa pan_compute_npot_divisor. Hardware restores the implicit high
 // bit of the 32-bit numerator and applies the one-bit correction E.
-fn npot(divisor: usize) -> (u8, u32) {
+pub(super) fn npot(divisor: usize) -> (u8, u32) {
     let r = divisor.ilog2();
     let d = divisor as u64;
     let rounded = (1u64 << (32 + r)) + d / 2;

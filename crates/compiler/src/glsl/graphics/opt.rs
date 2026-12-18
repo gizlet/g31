@@ -30,17 +30,23 @@ struct Builder {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
     gvn: HashMap<Expr, usize>,
+    max_nodes: usize,
 }
 
 impl Builder {
-    fn new(cap: usize) -> Option<Self> {
+    fn new(cap: usize, max_nodes: usize) -> Option<Self> {
         let mut nodes = Vec::new();
         let mut lines = Vec::new();
         let mut gvn = HashMap::new();
         nodes.try_reserve(cap).ok()?;
         lines.try_reserve(cap).ok()?;
         gvn.try_reserve(cap).ok()?;
-        Some(Self { nodes, lines, gvn })
+        Some(Self {
+            nodes,
+            lines,
+            gvn,
+            max_nodes,
+        })
     }
 
     fn push(&mut self, expr: Expr, line: usize) -> Option<usize> {
@@ -48,7 +54,7 @@ impl Builder {
         if let Some(&id) = self.gvn.get(&expr) {
             return Some(id);
         }
-        if self.nodes.len() >= super::MAX_NODES {
+        if self.nodes.len() >= self.max_nodes {
             return None;
         }
         let id = self.nodes.len();
@@ -79,6 +85,23 @@ impl Builder {
 
     fn is_lit(&self, id: usize) -> bool {
         matches!(self.nodes[id], Expr::Literal(Type::F32, _))
+    }
+
+    fn is_bool(&self, id: usize, depth: u8) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let d = depth - 1;
+        match self.nodes[id] {
+            Expr::Literal(Type::F32, bits) => bits == 0 || bits == 1.0f32.to_bits(),
+            Expr::FCompare(..) => true,
+            Expr::FSub(a, b) => self.f32_val(a) == Some(1.0) && self.is_bool(b, d),
+            Expr::FMin(a, b) | Expr::FMax(a, b) | Expr::FMul(a, b) => {
+                self.is_bool(a, d) && self.is_bool(b, d)
+            }
+            Expr::FSelect { yes, no, .. } => self.is_bool(yes, d) && self.is_bool(no, d),
+            _ => false,
+        }
     }
 
     fn order_pair(&self, a: usize, b: usize) -> (usize, usize) {
@@ -164,8 +187,43 @@ impl Builder {
             }
             Floor(a) => self.f32_val(a)?.floor(),
             RoundEven(a) => self.f32_val(a)?.round_ties_even(),
+            FAbs(a) => self.f32_val(a)?.abs(),
             FMin(a, b) => self.f32_val(a)?.min(self.f32_val(b)?),
             FMax(a, b) => self.f32_val(a)?.max(self.f32_val(b)?),
+            FCompare(cmp, a, b) => {
+                use g31_bifrost::isa::FloatCmp;
+                let ok = match cmp {
+                    FloatCmp::Eq | FloatCmp::Gt | FloatCmp::Ge => {
+                        let (x, y) = (self.f32_val(a)?, self.f32_val(b)?);
+                        match cmp {
+                            FloatCmp::Eq => x == y,
+                            FloatCmp::Gt => x > y,
+                            FloatCmp::Ge => x >= y,
+                            _ => unreachable!(),
+                        }
+                    }
+                    FloatCmp::IEq
+                    | FloatCmp::SGt
+                    | FloatCmp::SGe
+                    | FloatCmp::UGt
+                    | FloatCmp::UGe => {
+                        let (Literal(Type::U32 | Type::I32, x), Literal(Type::U32 | Type::I32, y)) =
+                            (self.nodes[a], self.nodes[b])
+                        else {
+                            return None;
+                        };
+                        match cmp {
+                            FloatCmp::IEq => x == y,
+                            FloatCmp::SGt => (x as i32) > (y as i32),
+                            FloatCmp::SGe => (x as i32) >= (y as i32),
+                            FloatCmp::UGt => x > y,
+                            FloatCmp::UGe => x >= y,
+                            _ => unreachable!(),
+                        }
+                    }
+                };
+                if ok { 1.0 } else { 0.0 }
+            }
             SinTable(a) => {
                 let Expr::Literal(Type::F32, bits) = self.nodes[a] else {
                     return None;
@@ -239,7 +297,556 @@ impl Builder {
         if let Some(v) = self.eval_const(expr) {
             return self.lit(v, line);
         }
+        let folded = expr.fold(&self.nodes);
+        if matches!(folded, Literal(Type::U32 | Type::I32, _)) {
+            return self.push(folded, line);
+        }
         match expr {
+            FCompare(cmp, a, b) => {
+                use g31_bifrost::isa::FloatCmp;
+                // Simplify comparisons against `{0.0, 1.0}` booleans.
+                if matches!(cmp, FloatCmp::Gt | FloatCmp::Ge | FloatCmp::Eq) {
+                    if self.is_bool(a, 6)
+                        && let Some(k) = self.f32_val(b)
+                    {
+                        match (cmp, k) {
+                            (FloatCmp::Gt, k) if (0.0..1.0).contains(&k) => return Some(a),
+                            (FloatCmp::Ge, k) if k > 0.0 && k <= 1.0 => return Some(a),
+                            (FloatCmp::Eq, 1.0) => return Some(a),
+                            (FloatCmp::Eq, 0.0) => {
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, a), line, uses);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.is_bool(b, 6)
+                        && let Some(k) = self.f32_val(a)
+                    {
+                        match (cmp, k) {
+                            (FloatCmp::Gt, k) if k > 0.0 && k <= 1.0 => {
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, b), line, uses);
+                            }
+                            (FloatCmp::Ge, k) if (0.0..1.0).contains(&k) => {
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, b), line, uses);
+                            }
+                            (FloatCmp::Eq, 1.0) => return Some(b),
+                            (FloatCmp::Eq, 0.0) => {
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, b), line, uses);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Exact positive power-of-two scale cancellation: (x * s) cmp k -> x cmp (k / s).
+                    if let FMul(u, v) = self.nodes[a]
+                        && let (Some(s), Some(k)) = (self.f32_val(v), self.f32_val(b))
+                        && s > 0.0
+                        && s.is_normal()
+                        && s.to_bits() & 0x7fffff == 0
+                        && k.is_finite()
+                        && (k / s).is_normal()
+                    {
+                        let rhs = self.lit(k / s, line)?;
+                        return self.simplify(FCompare(cmp, u, rhs), line, uses);
+                    }
+                    if let FMul(u, v) = self.nodes[b]
+                        && let (Some(s), Some(k)) = (self.f32_val(v), self.f32_val(a))
+                        && s > 0.0
+                        && s.is_normal()
+                        && s.to_bits() & 0x7fffff == 0
+                        && k.is_finite()
+                        && (k / s).is_normal()
+                    {
+                        let lhs = self.lit(k / s, line)?;
+                        return self.simplify(FCompare(cmp, lhs, u), line, uses);
+                    }
+                    // Interval-based constant comparison elimination (guarding against
+                    // FP32 rounding by using a tiny safety margin when comparing non-literals).
+                    let (al, ah) = super::buffer::float_bounds(&self.nodes, a, 16);
+                    let (bl, bh) = super::buffer::float_bounds(&self.nodes, b, 16);
+                    if al.is_finite() && bh.is_finite() {
+                        let eps = 1e-4 * (1.0 + al.abs().max(bh.abs()));
+                        if al > bh + eps {
+                            return self.lit(
+                                match cmp {
+                                    FloatCmp::Gt | FloatCmp::Ge => 1.0,
+                                    FloatCmp::Eq => 0.0,
+                                    _ => unreachable!(),
+                                },
+                                line,
+                            );
+                        }
+                    }
+                    if ah.is_finite() && bl.is_finite() {
+                        let eps = 1e-4 * (1.0 + ah.abs().max(bl.abs()));
+                        if ah + eps < bl {
+                            return self.lit(0.0, line);
+                        }
+                    }
+                }
+                self.push(FCompare(cmp, a, b), line)
+            }
+            FSelect { cond, yes, no } => {
+                if yes == no {
+                    return Some(yes);
+                }
+                if let Some(c) = self.f32_val(cond) {
+                    return Some(if c > 0.0 { yes } else { no });
+                }
+                if let FSub(one, p) = self.nodes[cond]
+                    && self.f32_val(one) == Some(1.0)
+                    && self.is_bool(p, 6)
+                {
+                    return self.simplify(
+                        FSelect {
+                            cond: p,
+                            yes: no,
+                            no: yes,
+                        },
+                        line,
+                        uses,
+                    );
+                }
+                if let FSelect {
+                    cond: c2,
+                    yes: y2,
+                    no: n2,
+                } = self.nodes[cond]
+                {
+                    if self.f32_val(y2) == Some(1.0) && self.f32_val(n2) == Some(0.0) {
+                        return self.simplify(FSelect { cond: c2, yes, no }, line, uses);
+                    }
+                    if self.f32_val(y2) == Some(0.0) && self.f32_val(n2) == Some(1.0) {
+                        return self.simplify(
+                            FSelect {
+                                cond: c2,
+                                yes: no,
+                                no: yes,
+                            },
+                            line,
+                            uses,
+                        );
+                    }
+                }
+                if self.is_bool(cond, 6) {
+                    let yv = self.f32_val(yes);
+                    let nv = self.f32_val(no);
+                    if yv == Some(1.0) && nv == Some(0.0) {
+                        return Some(cond);
+                    }
+                    if yv == Some(0.0) && nv == Some(1.0) {
+                        let one = self.lit(1.0, line)?;
+                        return self.simplify(FSub(one, cond), line, uses);
+                    }
+                    if nv == Some(0.0) && self.is_bool(yes, 6) {
+                        let cheap_atom = |id: usize| {
+                            matches!(
+                                self.nodes[id],
+                                Literal(..) | Input(..) | FMul(..) | FAdd(..) | FSub(..)
+                            )
+                        };
+                        let cheap_yes = match self.nodes[yes] {
+                            Literal(..) | Input(..) | FMin(..) | FMax(..) => true,
+                            FCompare(_, a, b) => cheap_atom(a) && cheap_atom(b),
+                            FSub(o, p) => {
+                                self.f32_val(o) == Some(1.0)
+                                    && matches!(
+                                        self.nodes[p],
+                                        Literal(..) | Input(..) | FCompare(..)
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if cheap_yes {
+                            return self.simplify(FMin(cond, yes), line, uses);
+                        }
+                    }
+                    if yv == Some(1.0) && self.is_bool(no, 6) {
+                        return self.simplify(FMax(cond, no), line, uses);
+                    }
+                    // c ? (a + k) : a -> Fma(c, k, a) for 0/1 boolean c and constant k.
+                    if let FAdd(u, v) = self.nodes[yes]
+                        && u == no
+                        && self.f32_val(v).is_some()
+                    {
+                        return self.simplify(Fma(cond, v, no), line, uses);
+                    }
+                    if let FAdd(u, v) = self.nodes[no]
+                        && u == yes
+                        && let Some(k) = self.f32_val(v)
+                    {
+                        let base = no;
+                        let nk = self.lit(-k, line)?;
+                        return self.simplify(Fma(cond, nk, base), line, uses);
+                    }
+                }
+                // Factor identical shared addend/subtrahend out of `FSelect`:
+                // c ? (p + b1) : (p + b2) -> p + (c ? b1 : b2)
+                // c ? (b1 - p) : (b2 - p) -> (c ? b1 : b2) - p
+                // c ? (x * k + b1) : (x * k + b2) -> x * k + (c ? b1 : b2)
+                if let (FAdd(p1, b1), FAdd(p2, b2)) = (self.nodes[yes], self.nodes[no])
+                    && p1 == p2
+                {
+                    let sel = self.simplify(
+                        FSelect {
+                            cond,
+                            yes: b1,
+                            no: b2,
+                        },
+                        line,
+                        uses,
+                    )?;
+                    return self.simplify(FAdd(p1, sel), line, uses);
+                }
+                if let (FSub(b1, p1), FSub(b2, p2)) = (self.nodes[yes], self.nodes[no])
+                    && p1 == p2
+                {
+                    let sel = self.simplify(
+                        FSelect {
+                            cond,
+                            yes: b1,
+                            no: b2,
+                        },
+                        line,
+                        uses,
+                    )?;
+                    return self.simplify(FSub(sel, p1), line, uses);
+                }
+                if let (Fma(x1, k1, b1), Fma(x2, k2, b2)) = (self.nodes[yes], self.nodes[no])
+                    && x1 == x2
+                    && k1 == k2
+                {
+                    let sel = self.simplify(
+                        FSelect {
+                            cond,
+                            yes: b1,
+                            no: b2,
+                        },
+                        line,
+                        uses,
+                    )?;
+                    return self.simplify(Fma(x1, k1, sel), line, uses);
+                }
+                if let FSelect {
+                    cond: c2, yes: y2, ..
+                } = self.nodes[yes]
+                    && c2 == cond
+                {
+                    return self.simplify(FSelect { cond, yes: y2, no }, line, uses);
+                }
+                if let FSelect {
+                    cond: c2, no: n2, ..
+                } = self.nodes[no]
+                    && c2 == cond
+                {
+                    return self.simplify(FSelect { cond, yes, no: n2 }, line, uses);
+                }
+                // Collapse `cond ? (base + 1) : ((cond ? (base + 1) : base) + 1)` -> `base + 1`
+                // and similar 1-step integer adds referencing `FSelect(cond, ...)` in either arm.
+                if let SAdd(na, nb) | IAdd(na, nb) = self.nodes[no] {
+                    let is_s = matches!(self.nodes[no], SAdd(..));
+                    let na2 = match self.nodes[na] {
+                        FSelect {
+                            cond: c2, no: n2, ..
+                        } if c2 == cond => n2,
+                        _ => na,
+                    };
+                    let nb2 = match self.nodes[nb] {
+                        FSelect {
+                            cond: c2, no: n2, ..
+                        } if c2 == cond => n2,
+                        _ => nb,
+                    };
+                    if na2 != na || nb2 != nb {
+                        let new_no = self.push(if is_s { SAdd(na2, nb2) } else { IAdd(na2, nb2) }, line)?;
+                        return self.simplify(FSelect { cond, yes, no: new_no }, line, uses);
+                    }
+                }
+                if let SAdd(ya, yb) | IAdd(ya, yb) = self.nodes[yes] {
+                    let is_s = matches!(self.nodes[yes], SAdd(..));
+                    let ya2 = match self.nodes[ya] {
+                        FSelect {
+                            cond: c2, yes: y2, ..
+                        } if c2 == cond => y2,
+                        _ => ya,
+                    };
+                    let yb2 = match self.nodes[yb] {
+                        FSelect {
+                            cond: c2, yes: y2, ..
+                        } if c2 == cond => y2,
+                        _ => yb,
+                    };
+                    if ya2 != ya || yb2 != yb {
+                        let new_yes = self.push(if is_s { SAdd(ya2, yb2) } else { IAdd(ya2, yb2) }, line)?;
+                        return self.simplify(FSelect { cond, yes: new_yes, no }, line, uses);
+                    }
+                }
+                self.push(FSelect { cond, yes, no }, line)
+            }
+            Floor(a) => {
+                if matches!(
+                    self.nodes[a],
+                    IntegerToFloat { .. } | Floor(_) | RoundEven(_)
+                ) {
+                    return Some(a);
+                }
+                // floor(float(exact_int) + c) == float(exact_int) for 0 <= c < 1.
+                if let FAdd(u, v) = self.nodes[a]
+                    && let IntegerToFloat { input, signed } = self.nodes[u]
+                    && let Some(c) = self.f32_val(v)
+                    && (0.0..1.0).contains(&c)
+                {
+                    let (il, ih) = super::buffer::int_bounds(&self.nodes, input, 6);
+                    if (signed || il >= 0) && il >= -(1 << 23) && ih <= (1 << 23) {
+                        return Some(u);
+                    }
+                }
+                let (al, ah) = super::buffer::float_bounds(&self.nodes, a, 16);
+                if al.is_finite() && ah.is_finite() {
+                    let eps = 1e-5 * (1.0 + al.abs().max(ah.abs()));
+                    let fl = (al - eps).floor();
+                    let fh = (ah + eps).floor();
+                    if fl == fh {
+                        return self.lit(fl as f32, line);
+                    }
+                }
+                self.push(Floor(a), line)
+            }
+            FMin(a, b) => {
+                use g31_bifrost::isa::FloatCmp;
+                if a == b {
+                    return Some(a);
+                }
+                if let FMin(p, q) = self.nodes[a]
+                    && (p == b || q == b)
+                {
+                    return Some(a);
+                }
+                if let FMin(p, q) = self.nodes[b]
+                    && (p == a || q == a)
+                {
+                    return Some(b);
+                }
+                // min(a, c ? min(a, b) : a) -> c ? min(a, b) : a (and symmetric).
+                for (u, sel) in [(a, b), (b, a)] {
+                    if let FSelect { yes, no, .. } = self.nodes[sel] {
+                        let le_u = |arm: usize| {
+                            arm == u
+                                || matches!(self.nodes[arm], FMin(p, q) if p == u || q == u)
+                        };
+                        if le_u(yes) && le_u(no) {
+                            return Some(sel);
+                        }
+                    }
+                }
+                let (x, y) = self.order_pair(a, b);
+                if self.is_bool(x, 6) {
+                    if self.f32_val(y) == Some(1.0) {
+                        return Some(x);
+                    }
+                    if self.f32_val(y) == Some(0.0) {
+                        return Some(y);
+                    }
+                }
+                let not_of = |id: usize| -> Option<usize> {
+                    if let FSub(one, p) = self.nodes[id]
+                        && self.f32_val(one) == Some(1.0)
+                        && self.is_bool(p, 5)
+                    {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                };
+                if not_of(x) == Some(y) || not_of(y) == Some(x) {
+                    return self.lit(0.0, line);
+                }
+                // a && !(a && b) -> a && !b
+                for (p, q) in [(x, y), (y, x)] {
+                    if let Some(inner) = not_of(q)
+                        && let FMin(m1, m2) = self.nodes[inner]
+                        && (m1 == p || m2 == p)
+                    {
+                        let other = if m1 == p { m2 } else { m1 };
+                        let one = self.lit(1.0, line)?;
+                        let not_other = self.simplify(FSub(one, other), line, uses)?;
+                        return self.simplify(FMin(p, not_other), line, uses);
+                    }
+                }
+                // !a && !b -> !(a || b)
+                if let (Some(px), Some(py)) = (not_of(x), not_of(y)) {
+                    let or_xy = self.simplify(FMax(px, py), line, uses)?;
+                    let one = self.lit(1.0, line)?;
+                    return self.simplify(FSub(one, or_xy), line, uses);
+                }
+                // (u >= k1) && (u >= k2) -> u >= max(k1, k2)
+                if let (FCompare(c1, u1, v1), FCompare(c2, u2, v2)) = (self.nodes[x], self.nodes[y])
+                    && c1 == c2
+                    && matches!(c1, FloatCmp::Ge | FloatCmp::Gt)
+                    && u1 == u2
+                    && let (Some(k1), Some(k2)) = (self.f32_val(v1), self.f32_val(v2))
+                {
+                    let kv = self.lit(k1.max(k2), line)?;
+                    return self.simplify(FCompare(c1, u1, kv), line, uses);
+                }
+                if let Some(k) = self.f32_val(y)
+                    && k.is_finite()
+                {
+                    let (xl, xh) = super::buffer::float_bounds(&self.nodes, x, 12);
+                    if xh.is_finite() && xh <= f64::from(k) {
+                        return Some(x);
+                    }
+                    if xl.is_finite() && xl >= f64::from(k) {
+                        return Some(y);
+                    }
+                }
+                self.push(FMin(x, y), line)
+            }
+            FMax(a, b) => {
+                use g31_bifrost::isa::FloatCmp;
+                if a == b {
+                    return Some(a);
+                }
+                if let FMax(p, q) = self.nodes[a]
+                    && (p == b || q == b)
+                {
+                    return Some(a);
+                }
+                if let FMax(p, q) = self.nodes[b]
+                    && (p == a || q == a)
+                {
+                    return Some(b);
+                }
+                let (x, y) = self.order_pair(a, b);
+                if self.is_bool(x, 6) {
+                    if self.f32_val(y) == Some(0.0) {
+                        return Some(x);
+                    }
+                    if self.f32_val(y) == Some(1.0) {
+                        return Some(y);
+                    }
+                }
+                let not_of = |id: usize| -> Option<usize> {
+                    if let FSub(one, p) = self.nodes[id]
+                        && self.f32_val(one) == Some(1.0)
+                        && self.is_bool(p, 5)
+                    {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                };
+                if not_of(x) == Some(y) || not_of(y) == Some(x) {
+                    return self.lit(1.0, line);
+                }
+                // (u >= v1) || (u >= v2) -> u >= min(v1, v2) for finite v1, v2.
+                if let (FCompare(c1, u1, v1), FCompare(c2, u2, v2)) = (self.nodes[x], self.nodes[y])
+                    && c1 == c2
+                    && matches!(c1, FloatCmp::Ge | FloatCmp::Gt)
+                    && u1 == u2
+                {
+                    let (l1, h1) = super::buffer::float_bounds(&self.nodes, v1, 12);
+                    let (l2, h2) = super::buffer::float_bounds(&self.nodes, v2, 12);
+                    if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() {
+                        let mv = self.simplify(FMin(v1, v2), line, uses)?;
+                        return self.simplify(FCompare(c1, u1, mv), line, uses);
+                    }
+                }
+                // (u >= v1) || (c && (u >= v2)) -> u >= (c ? min(v1, v2) : v1) for finite v1, v2.
+                for (p, q) in [(x, y), (y, x)] {
+                    if let FCompare(c1, u1, v1) = self.nodes[p]
+                        && matches!(c1, FloatCmp::Ge | FloatCmp::Gt)
+                    {
+                        let guarded = match self.nodes[q] {
+                            FSelect { cond, yes, no }
+                                if self.is_bool(cond, 6) && self.f32_val(no) == Some(0.0) =>
+                            {
+                                Some((cond, yes))
+                            }
+                            FMin(m1, m2) => {
+                                if matches!(self.nodes[m2], FCompare(c2, u2, _) if c2 == c1 && u2 == u1)
+                                    && self.is_bool(m1, 6)
+                                {
+                                    Some((m1, m2))
+                                } else if matches!(self.nodes[m1], FCompare(c2, u2, _) if c2 == c1 && u2 == u1)
+                                    && self.is_bool(m2, 6)
+                                {
+                                    Some((m2, m1))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((cond, inner)) = guarded
+                            && let FCompare(c2, u2, v2) = self.nodes[inner]
+                            && c2 == c1
+                            && u2 == u1
+                        {
+                            let (l1, h1) = super::buffer::float_bounds(&self.nodes, v1, 12);
+                            let (l2, h2) = super::buffer::float_bounds(&self.nodes, v2, 12);
+                            if l1.is_finite()
+                                && h1.is_finite()
+                                && l2.is_finite()
+                                && h2.is_finite()
+                            {
+                                let mv = self.simplify(FMin(v1, v2), line, uses)?;
+                                let lim = self.simplify(
+                                    FSelect {
+                                        cond,
+                                        yes: mv,
+                                        no: v1,
+                                    },
+                                    line,
+                                    uses,
+                                )?;
+                                return self.simplify(FCompare(c1, u1, lim), line, uses);
+                            }
+                        }
+                    }
+                }
+                // max(floor(u), 0.0) -> floor(max(u, 0.0)) so max(u, 0.0) fuses into `.clamp_0_inf`.
+                if self.f32_val(y) == Some(0.0)
+                    && uses.get(x).copied().unwrap_or(2) <= 1
+                    && let Floor(u) = self.nodes[x]
+                    && matches!(
+                        self.nodes[u],
+                        FMul(..)
+                            | Fma(..)
+                            | FNma(..)
+                            | FAdd(..)
+                            | FSub(..)
+                            | FMin(..)
+                            | FMax(..)
+                            | FAbs(..)
+                    )
+                {
+                    let clamped = self.push(FMax(u, y), line)?;
+                    return self.push(Floor(clamped), line);
+                }
+                if let Some(k) = self.f32_val(y)
+                    && k.is_finite()
+                {
+                    let (xl, xh) = super::buffer::float_bounds(&self.nodes, x, 12);
+                    if xl.is_finite() && xl >= f64::from(k) {
+                        return Some(x);
+                    }
+                    if xh.is_finite() && xh <= f64::from(k) {
+                        return Some(y);
+                    }
+                }
+                self.push(FMax(x, y), line)
+            }
+            FloatToInt { input, signed } => {
+                if let Some(v) = self.f32_val(input) {
+                    let bits = if signed { v as i32 as u32 } else { v as u32 };
+                    return self.push(Literal(Type::U32, bits), line);
+                }
+                self.push(FloatToInt { input, signed }, line)
+            }
             FMul(a, b) => {
                 let (x, y) = self.order_pair(a, b);
                 if let Some(c) = self.f32_val(y) {
@@ -337,8 +944,20 @@ impl Builder {
                         return self.simplify(FAdd(a, neg), line, uses);
                     }
                 }
+                // k - (k2 - p) -> p + (k - k2)
+                if let FSub(k2_id, p) = self.nodes[b]
+                    && let (Some(k1), Some(k2)) = (self.f32_val(a), self.f32_val(k2_id))
+                    && (k1 - k2).is_finite()
+                {
+                    let diff = self.lit(k1 - k2, line)?;
+                    return self.simplify(FAdd(p, diff), line, uses);
+                }
                 // c - (p * q) -> Fma(p, -q, c) if const else FNma(p, q, c)
-                if let FMul(p, q) = self.nodes[b] {
+                // Only contract single-use products so multi-use products stay shared
+                // and allow their consumers to run on the ADD pipe (`+FADD.f32`).
+                if uses.get(b).copied().unwrap_or(1) <= 1
+                    && let FMul(p, q) = self.nodes[b]
+                {
                     if let Some(cq) = self.f32_val(q) {
                         let nq = self.lit(-cq, line)?;
                         return self.simplify(Fma(p, nq, a), line, uses);
@@ -421,15 +1040,14 @@ impl Builder {
                         }
                     }
                 }
-                // Prefer contracting a side whose FMul involves a literal (so FmaPair/FmaLiterals can trigger)
-                // or has a single use.
+                // Contract only single-use products so multi-use products stay shared
+                // and leave `FAdd` / `FSub` free to dual-issue on the ADD pipe.
                 let prefer_mul = |id: usize| -> Option<(usize, usize, bool)> {
-                    if let FMul(p, q) = self.nodes[id] {
+                    if let FMul(p, q) = self.nodes[id]
+                        && uses.get(id).copied().unwrap_or(1) <= 1
+                    {
                         let has_lit = self.is_lit(p) || self.is_lit(q);
-                        let single = uses.get(id).copied().unwrap_or(1) <= 1;
-                        if has_lit || single {
-                            return Some((p, q, has_lit));
-                        }
+                        return Some((p, q, has_lit));
                     }
                     None
                 };
@@ -558,8 +1176,9 @@ fn run_pass(
     nodes: &[Expr],
     lines: &[usize],
     roots: &mut [usize],
+    max_nodes: usize,
 ) -> Option<(Vec<Expr>, Vec<usize>)> {
-    let mut b = Builder::new(nodes.len().min(super::MAX_NODES))?;
+    let mut b = Builder::new(nodes.len().min(max_nodes), max_nodes)?;
     let mut map = vec![0usize; nodes.len()];
     let old_uses = count_uses(nodes, roots);
     let mut new_uses = Vec::new();
@@ -644,6 +1263,24 @@ fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
     for c in shader.clip.into_iter().flatten() {
         roots.push(c);
     }
+    for (_, _, val) in &shader.general_varyings_out {
+        if let Some(v) = val {
+            roots.extend_from_slice(&v.idx[..v.len]);
+        }
+    }
+    for l in &shader.lookups {
+        l.for_each_source(|s| roots.push(s));
+    }
+    for lp in &shader.general_loops {
+        roots.extend_from_slice(&lp.init);
+        roots.extend_from_slice(&lp.phis);
+        roots.push(lp.cond);
+        roots.extend_from_slice(&lp.next);
+        if let Some(b) = lp.broken {
+            roots.push(b);
+        }
+        roots.extend_from_slice(&lp.outs);
+    }
     roots
 }
 
@@ -686,6 +1323,34 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     for slot in shader.clip.iter_mut().flatten() {
         *slot = next();
     }
+    for (_, _, val) in &mut shader.general_varyings_out {
+        if let Some(v) = val {
+            for lane in &mut v.idx[..v.len] {
+                *lane = next();
+            }
+        }
+    }
+    for l in &mut shader.lookups {
+        l.map_sources(|_| next());
+    }
+    for lp in &mut shader.general_loops {
+        for x in &mut lp.init {
+            *x = next();
+        }
+        for x in &mut lp.phis {
+            *x = next();
+        }
+        lp.cond = next();
+        for x in &mut lp.next {
+            *x = next();
+        }
+        if let Some(b) = &mut lp.broken {
+            *b = next();
+        }
+        for x in &mut lp.outs {
+            *x = next();
+        }
+    }
     debug_assert_eq!(at, roots.len());
 }
 
@@ -694,7 +1359,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         || shader.language == Language::Spirv
         || !shader.block_nodes.is_empty()
         || !shader.tables.is_empty()
-        || !shader.lookups.is_empty()
+        || (!shader.general && !shader.lookups.is_empty())
     {
         return None;
     }
@@ -705,7 +1370,12 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     for &(res, x, is_cos) in &shader.trig_ops {
         trig_by_result.insert(res, (x, is_cos));
     }
-    let mut b = Builder::new(shader.nodes.len().min(super::MAX_NODES))?;
+    let max_nodes = if shader.general {
+        super::general::MAX_GENERAL_NODES
+    } else {
+        super::MAX_NODES
+    };
+    let mut b = Builder::new(shader.nodes.len().min(max_nodes), max_nodes)?;
     let mut map = vec![0usize; shader.nodes.len()];
     let mut trig_cache = HashMap::<usize, SharedTrig>::new();
     let old_uses = count_uses(&shader.nodes, &roots);
@@ -733,7 +1403,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     // Pass 2: Iterated algebraic simplification, constant distribution, FMA contraction, and GVN.
     for _ in 0..3 {
         let prev_len = nodes.len();
-        let (next_nodes, next_lines) = run_pass(&nodes, &lines, &mut roots)?;
+        let (next_nodes, next_lines) = run_pass(&nodes, &lines, &mut roots, max_nodes)?;
         let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
         nodes = comp_nodes;
         lines = comp_lines;
@@ -746,7 +1416,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         stage: shader.stage,
         language: shader.language,
         uniforms: shader.uniforms.clone(),
-        blocks: blocks::Declarations::new(shader.stage, shader.language, 0),
+        blocks: shader.blocks.clone(),
         block_nodes: Vec::new(),
         tables: Vec::new(),
         integer: shader.integer.clone(),
@@ -773,7 +1443,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         varying: shader.varying,
         sampler: shader.sampler,
         second_sampler: shader.second_sampler,
-        lookups: Vec::new(),
+        lookups: shader.lookups.clone(),
         buffer_sampler: shader.buffer_sampler,
         fetch: shader.fetch,
         sampled_binding: shader.sampled_binding,
@@ -784,9 +1454,377 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         attributes: shader.attributes.clone(),
         clip: shader.clip,
         clip_count: shader.clip_count,
+        general: shader.general,
+        general_attrs: shader.general_attrs.clone(),
+        general_varyings_in: shader.general_varyings_in.clone(),
+        general_varyings_out: shader.general_varyings_out.clone(),
+        general_samplers: shader.general_samplers.clone(),
+        general_uniforms: shader.general_uniforms.clone(),
+        general_ubo_members: shader.general_ubo_members.clone(),
+        general_loops: shader.general_loops.clone(),
     };
     write_roots(&mut out, &roots);
+    if !out.general_loops.is_empty() && optimize_general_loops(&mut out, max_nodes) {
+        let mut roots = collect_roots(&out);
+        let mut nodes = std::mem::take(&mut out.nodes);
+        let mut lines = std::mem::take(&mut out.lines);
+        let (c_nodes, c_lines) = compact_live(&nodes, &lines, &mut roots)?;
+        nodes = c_nodes;
+        lines = c_lines;
+        for _ in 0..3 {
+            let prev_len = nodes.len();
+            let (next_nodes, next_lines) = run_pass(&nodes, &lines, &mut roots, max_nodes)?;
+            let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+            nodes = comp_nodes;
+            lines = comp_lines;
+            if nodes.len() >= prev_len {
+                break;
+            }
+        }
+        out.nodes = nodes;
+        out.lines = lines;
+        write_roots(&mut out, &roots);
+    }
     Some(out)
+}
+
+fn is_bool_slice(nodes: &[Expr], id: usize, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(&e) = nodes.get(id) else {
+        return false;
+    };
+    let d = depth - 1;
+    match e {
+        Expr::FCompare(..) => true,
+        Expr::Literal(Type::F32, bits) => {
+            let v = f32::from_bits(bits);
+            v == 0.0 || v == 1.0
+        }
+        Expr::FMin(a, b) | Expr::FMax(a, b) => {
+            is_bool_slice(nodes, a, d) && is_bool_slice(nodes, b, d)
+        }
+        Expr::FSelect { yes, no, .. } => {
+            is_bool_slice(nodes, yes, d) && is_bool_slice(nodes, no, d)
+        }
+        Expr::FSub(one, p) => {
+            matches!(nodes.get(one), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == 1.0)
+                && is_bool_slice(nodes, p, d)
+        }
+        _ => false,
+    }
+}
+
+fn cond_implies_true(nodes: &[Expr], c: usize, b: usize, depth: u8) -> bool {
+    if c == b {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let d = depth - 1;
+    match nodes.get(c).copied() {
+        Some(Expr::FMax(x, y)) => {
+            cond_implies_true(nodes, x, b, d) || cond_implies_true(nodes, y, b, d)
+        }
+        Some(Expr::FSelect { cond, yes, no }) => {
+            let y_one = matches!(nodes.get(yes), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == 1.0);
+            (y_one && cond_implies_true(nodes, cond, b, d))
+                || cond_implies_true(nodes, no, b, d)
+        }
+        _ => false,
+    }
+}
+
+fn is_preserved_when_true(nodes: &[Expr], expr: usize, phi: usize, b: usize, depth: u8) -> bool {
+    if expr == phi {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let d = depth - 1;
+    let fval = |id: usize| match nodes.get(id) {
+        Some(&Expr::Literal(Type::F32, bits)) => Some(f32::from_bits(bits)),
+        _ => None,
+    };
+    match nodes.get(expr).copied() {
+        Some(Expr::FSelect { cond, yes, no }) => {
+            if cond_implies_true(nodes, cond, b, 6) {
+                is_preserved_when_true(nodes, yes, phi, b, d)
+            } else if let Some(Expr::FSub(one, inner)) = nodes.get(cond).copied()
+                && fval(one) == Some(1.0)
+                && cond_implies_true(nodes, inner, b, 6)
+            {
+                is_preserved_when_true(nodes, no, phi, b, d)
+            } else {
+                is_preserved_when_true(nodes, yes, phi, b, d)
+                    && is_preserved_when_true(nodes, no, phi, b, d)
+            }
+        }
+        // `opt` folds `c ? a : (a + k)` into `Fma(c, -k, FAdd(a, k))`.
+        Some(Expr::Fma(c, nk, base)) => {
+            if cond_implies_true(nodes, c, b, 6)
+                && let (Some(nkv), Some(Expr::FAdd(u, kv_id))) = (fval(nk), nodes.get(base).copied())
+                && u == phi
+                && fval(kv_id) == Some(-nkv)
+            {
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn collect_false_implied(nodes: &[Expr], b: usize, out: &mut Vec<usize>, depth: u8) {
+    if out.contains(&b) {
+        return;
+    }
+    out.push(b);
+    if depth == 0 {
+        return;
+    }
+    if let Some(&Expr::FMax(x, y)) = nodes.get(b)
+        && is_bool_slice(nodes, x, 6)
+        && is_bool_slice(nodes, y, 6)
+    {
+        collect_false_implied(nodes, x, out, depth - 1);
+        collect_false_implied(nodes, y, out, depth - 1);
+    }
+}
+
+fn subst_node(
+    nodes: &mut Vec<Expr>,
+    lines: &mut Vec<usize>,
+    id: usize,
+    zero_id: usize,
+    zeros: &[usize],
+    memo: &mut HashMap<usize, usize>,
+    max_nodes: usize,
+) -> Option<usize> {
+    if zeros.contains(&id) {
+        return Some(zero_id);
+    }
+    if let Some(&hit) = memo.get(&id) {
+        return Some(hit);
+    }
+    let expr = nodes[id];
+    let line = lines[id];
+    let mut changed = false;
+    let mut map_src = |s: usize| -> Option<usize> {
+        let r = subst_node(nodes, lines, s, zero_id, zeros, memo, max_nodes)?;
+        if r != s {
+            changed = true;
+        }
+        Some(r)
+    };
+    let mut remap_pairs = [0usize; 4];
+    let mut orig_srcs = [0usize; 4];
+    let mut slen = 0usize;
+    for s in expr.sources() {
+        orig_srcs[slen] = s;
+        remap_pairs[slen] = map_src(s)?;
+        slen += 1;
+    }
+    let res = if !changed {
+        id
+    } else {
+        if nodes.len() >= max_nodes {
+            return None;
+        }
+        let mut tbl = vec![0usize; id + 1];
+        for k in 0..slen {
+            tbl[orig_srcs[k]] = remap_pairs[k];
+        }
+        let nid = nodes.len();
+        nodes.push(expr.remap(&tbl));
+        lines.push(line);
+        nid
+    };
+    memo.insert(id, res);
+    Some(res)
+}
+
+fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
+    let n = shader.nodes.len();
+    let nloops = shader.general_loops.len();
+    let mut live_lanes: Vec<Vec<bool>> = shader
+        .general_loops
+        .iter()
+        .map(|lp| vec![false; lp.phis.len()])
+        .collect();
+    let mut used_out_node = vec![false; n];
+    // Mark all roots outside loop bodies.
+    let mut ext_roots = Vec::new();
+    ext_roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
+    if let Some(v) = &shader.varying {
+        ext_roots.extend_from_slice(&v.idx[..v.len]);
+    }
+    for (_, val) in &shader.extra {
+        if let Some(v) = val {
+            ext_roots.extend_from_slice(&v.idx[..v.len]);
+        }
+    }
+    for entry in &shader.outputs.entries {
+        if let Some(v) = &entry.value {
+            ext_roots.extend_from_slice(&v.idx[..v.len]);
+        }
+    }
+    for d in &shader.discards {
+        ext_roots.push(d.left);
+        ext_roots.push(d.right);
+    }
+    if let Some(ps) = shader.point_size {
+        ext_roots.push(ps);
+    }
+    for c in shader.clip.into_iter().flatten() {
+        ext_roots.push(c);
+    }
+    for (_, _, val) in &shader.general_varyings_out {
+        if let Some(v) = val {
+            ext_roots.extend_from_slice(&v.idx[..v.len]);
+        }
+    }
+    for l in &shader.lookups {
+        l.for_each_source(|s| ext_roots.push(s));
+    }
+    for lp in &shader.general_loops {
+        ext_roots.push(lp.cond);
+        if let Some(b) = lp.broken {
+            ext_roots.push(b);
+        }
+    }
+    let mut ext_live = vec![false; n];
+    for &r in &ext_roots {
+        if r < n {
+            ext_live[r] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for i in (0..n).rev() {
+            if ext_live[i] {
+                for s in shader.nodes[i].sources() {
+                    if !ext_live[s] {
+                        ext_live[s] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for lid in 0..nloops {
+            let lp = &shader.general_loops[lid];
+            for j in 0..lp.phis.len() {
+                if !live_lanes[lid][j] && (ext_live[lp.outs[j]] || ext_live[lp.phis[j]]) {
+                    live_lanes[lid][j] = true;
+                    if ext_live[lp.outs[j]] {
+                        used_out_node[lp.outs[j]] = true;
+                    }
+                    ext_live[lp.init[j]] = true;
+                    ext_live[lp.next[j]] = true;
+                    changed = true;
+                } else if ext_live[lp.outs[j]] {
+                    used_out_node[lp.outs[j]] = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut any_changed = false;
+    // 1. Drop dead loop-carried lanes (never read outside and never read by cond/broken/live next).
+    for lid in 0..nloops {
+        let lp = &mut shader.general_loops[lid];
+        let keep_cnt = live_lanes[lid].iter().filter(|&&b| b).count();
+        if keep_cnt > 0 && keep_cnt < lp.phis.len() {
+            let mut j = 0;
+            let mask = &live_lanes[lid];
+            lp.init.retain(|_| { let k = mask[j]; j += 1; k });
+            j = 0;
+            lp.phis.retain(|_| { let k = mask[j]; j += 1; k });
+            j = 0;
+            lp.next.retain(|_| { let k = mask[j]; j += 1; k });
+            j = 0;
+            lp.outs.retain(|_| { let k = mask[j]; j += 1; k });
+            any_changed = true;
+        }
+    }
+
+    // 2. Hoist `lp.broken` to an early exit at the top of the loop body whenever every
+    //    live-out lane is guaranteed preserved on break, then substitute `broken = 0.0`
+    //    into `lp.next` so per-iteration break guards fold away.
+    for lid in 0..nloops {
+        let (b, early, phis, nexts, outs) = {
+            let lp = &shader.general_loops[lid];
+            (
+                lp.broken,
+                lp.early_break,
+                lp.phis.clone(),
+                lp.next.clone(),
+                lp.outs.clone(),
+            )
+        };
+        let Some(b) = b else {
+            continue;
+        };
+        if early {
+            continue;
+        }
+        let all_preserved = (0..phis.len()).all(|j| {
+            !used_out_node[outs[j]] || is_preserved_when_true(&shader.nodes, nexts[j], phis[j], b, 8)
+        });
+        if !all_preserved {
+            continue;
+        }
+        let mut zeros = Vec::new();
+        collect_false_implied(&shader.nodes, b, &mut zeros, 6);
+        let zero_id = match shader
+            .nodes
+            .iter()
+            .position(|e| matches!(e, Expr::Literal(Type::F32, 0)))
+        {
+            Some(id) => id,
+            None => {
+                if shader.nodes.len() >= max_nodes {
+                    continue;
+                }
+                let id = shader.nodes.len();
+                shader.nodes.push(Expr::Literal(Type::F32, 0));
+                shader.lines.push(shader.general_loops[lid].line);
+                id
+            }
+        };
+        let mut memo = HashMap::new();
+        let mut new_nexts = Vec::with_capacity(nexts.len());
+        let mut ok = true;
+        for &nx in &nexts {
+            if let Some(rn) = subst_node(
+                &mut shader.nodes,
+                &mut shader.lines,
+                nx,
+                zero_id,
+                &zeros,
+                &mut memo,
+                max_nodes,
+            ) {
+                new_nexts.push(rn);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            shader.general_loops[lid].next = new_nexts;
+            shader.general_loops[lid].early_break = true;
+            any_changed = true;
+        }
+    }
+    any_changed
 }
 
 #[cfg(test)]

@@ -116,6 +116,7 @@ impl Sampling {
             max_lod: self.max_lod,
             bias: self.bias,
             border: self.border.normalized(),
+            swizzle: [0, 1, 2, 3],
         })
     }
 }

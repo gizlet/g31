@@ -13,7 +13,9 @@ pub(super) fn queue_stages(stages: Stage) -> Result {
         | Stage::INDEX_INPUT
         | Stage::VERTEX_ATTRIBUTE_INPUT
         | Stage::VERTEX_SHADER
+        | Stage::EARLY_FRAGMENT_TESTS
         | Stage::FRAGMENT_SHADER
+        | Stage::LATE_FRAGMENT_TESTS
         | Stage::COLOR_ATTACHMENT_OUTPUT
         | Stage::ALL_GRAPHICS
         | Stage::PRE_RASTERIZATION_SHADERS
@@ -45,6 +47,9 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
     }
     if graphics || stage.contains(Stage::COLOR_ATTACHMENT_OUTPUT) {
         valid |= Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE;
+    }
+    if graphics || stage.intersects(Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS) {
+        valid |= Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
     }
     if graphics
         || stage.intersects(

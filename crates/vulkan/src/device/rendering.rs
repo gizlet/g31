@@ -23,6 +23,20 @@ fn color_format(format: F) -> Result {
     }
 }
 
+fn color_format_vk(format: F) -> Result {
+    match format {
+        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16_SFLOAT => Ok(()),
+        _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+    }
+}
+
+fn depth_format_vk(format: F) -> Result {
+    match format {
+        F::D24_UNORM_S8_UINT => Ok(()),
+        _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
+    }
+}
+
 fn attachment_layout(layout: L, sync2: bool) -> Result {
     match layout {
         L::GENERAL | L::COLOR_ATTACHMENT_OPTIMAL => Ok(()),
@@ -97,6 +111,11 @@ unsafe fn prepare<H: Handle>(device: vk::Device, out: *mut H) -> Result {
 pub(super) struct View {
     pub(super) first: u32,
     pub(super) count: u32,
+    pub(super) view_type: vk::ImageViewType,
+    pub(super) base_layer: u32,
+    pub(super) layer_count: u32,
+    pub(super) swizzle: [u8; 4],
+    pub(super) is_depth: bool,
     pub(super) device: vk::Device,
     image: Weak<image::Binding>,
 }
@@ -107,6 +126,7 @@ impl View {
     pub(super) fn sample(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
         if self.device != device
+            || self.is_depth
             || !image.usage.contains(U::SAMPLED)
             || image.samples != Samples::TYPE_1
             || !image::sampled(image.format)
@@ -115,8 +135,20 @@ impl View {
         }
         Ok(image)
     }
-    fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
-        if self.device != device || self.first != 0 || self.count != 1 {
+    pub(super) fn sample_vk(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
+        if self.device != device
+            || self.is_depth
+            || !image.usage.contains(U::SAMPLED)
+            || image.samples != Samples::TYPE_1
+            || !image::sampled_vk(image.format)
+        {
+            return Err(INVALID);
+        }
+        Ok(image)
+    }
+    pub(super) fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        if self.device != device || self.is_depth || self.first != 0 || self.count != 1 {
             return Err(INVALID);
         }
         self.image
@@ -124,6 +156,29 @@ impl View {
             .filter(|i| i.live() && i.usage.contains(U::COLOR_ATTACHMENT))
             .ok_or(INVALID)
     }
+    pub(super) fn binding_depth(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        if self.device != device || !self.is_depth || self.first != 0 || self.count != 1 {
+            return Err(INVALID);
+        }
+        self.image
+            .upgrade()
+            .filter(|i| i.live() && i.usage.contains(U::DEPTH_STENCIL_ATTACHMENT))
+            .ok_or(INVALID)
+    }
+}
+
+fn map_swizzle(c: vk::ComponentSwizzle, lane: u8) -> Result<u8> {
+    use vk::ComponentSwizzle as C;
+    Ok(match c {
+        C::IDENTITY => lane,
+        C::ZERO => 4,
+        C::ONE => 5,
+        C::R => 0,
+        C::G => 1,
+        C::B => 2,
+        C::A => 3,
+        _ => return Err(UNSUPPORTED),
+    })
 }
 
 unsafe extern "system" fn create_view(
@@ -138,36 +193,81 @@ unsafe extern "system" fn create_view(
         if info.s_type != vk::StructureType::IMAGE_VIEW_CREATE_INFO {
             return Err(INVALID);
         }
-        if !info.flags.is_empty()
-            || !info.p_next.is_null()
-            || info.view_type != vk::ImageViewType::TYPE_2D
-        {
+        let vk_fast = d.get()?.vk_fast;
+        let vt_ok = info.view_type == vk::ImageViewType::TYPE_2D
+            || (vk_fast
+                && matches!(
+                    info.view_type,
+                    vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::CUBE
+                ));
+        if !info.flags.is_empty() || !info.p_next.is_null() || !vt_ok {
             return Err(UNSUPPORTED);
         }
+        let target = info.image.get()?.binding(d, U::empty())?;
+        let is_depth = vk_fast && info.format == F::D24_UNORM_S8_UINT;
         let r = info.subresource_range;
-        if r.aspect_mask != vk::ImageAspectFlags::COLOR
-            || r.base_array_layer != 0
-            || !matches!(r.layer_count, 1 | vk::REMAINING_ARRAY_LAYERS)
-        {
+        let aspect_ok = if is_depth {
+            let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
+        } else {
+            r.aspect_mask == vk::ImageAspectFlags::COLOR
+        };
+        let layer_rem = target
+            .array_layers
+            .checked_sub(r.base_array_layer)
+            .ok_or(INVALID)?;
+        let layer_count = if r.layer_count == vk::REMAINING_ARRAY_LAYERS {
+            layer_rem
+        } else {
+            r.layer_count
+        };
+        let layer_ok = if vk_fast {
+            layer_count > 0
+                && layer_count <= layer_rem
+                && (info.view_type != vk::ImageViewType::TYPE_2D || layer_count == 1)
+                && (info.view_type != vk::ImageViewType::CUBE
+                    || (target.cube_compatible && layer_count == 6))
+        } else {
+            r.base_array_layer == 0 && layer_count == 1
+        };
+        if !aspect_ok || !layer_ok {
             return Err(INVALID);
         }
         use vk::ComponentSwizzle as C;
         let c = info.components;
-        if !matches!(c.r, C::IDENTITY | C::R)
-            || !matches!(c.g, C::IDENTITY | C::G)
-            || !matches!(c.b, C::IDENTITY | C::B)
-            || !matches!(c.a, C::IDENTITY | C::A)
-        {
-            return Err(UNSUPPORTED);
-        }
-        let target = info.image.get()?.binding(d, U::empty())?;
-        if info.format != target.format
-            || !target.usage.intersects(U::SAMPLED | U::COLOR_ATTACHMENT)
-        {
+        let swizzle = if vk_fast {
+            [
+                map_swizzle(c.r, 0)?,
+                map_swizzle(c.g, 1)?,
+                map_swizzle(c.b, 2)?,
+                map_swizzle(c.a, 3)?,
+            ]
+        } else {
+            if !matches!(c.r, C::IDENTITY | C::R)
+                || !matches!(c.g, C::IDENTITY | C::G)
+                || !matches!(c.b, C::IDENTITY | C::B)
+                || !matches!(c.a, C::IDENTITY | C::A)
+            {
+                return Err(UNSUPPORTED);
+            }
+            [0, 1, 2, 3]
+        };
+        let need_usage = if is_depth {
+            U::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            U::SAMPLED | U::COLOR_ATTACHMENT
+        };
+        if info.format != target.format || !target.usage.intersects(need_usage) {
             return Err(INVALID);
         }
-        if !target.usage.contains(U::SAMPLED) {
-            color_format(info.format)?;
+        if is_depth {
+            depth_format_vk(info.format)?;
+        } else if !target.usage.contains(U::SAMPLED) {
+            if vk_fast {
+                color_format_vk(info.format)?;
+            } else {
+                color_format(info.format)?;
+            }
         }
         let remaining = target
             .levels()
@@ -187,6 +287,11 @@ unsafe extern "system" fn create_view(
             Arc::new(View {
                 first: r.base_mip_level,
                 count,
+                view_type: info.view_type,
+                base_layer: r.base_array_layer,
+                layer_count,
+                swizzle,
+                is_depth,
                 device: d,
                 image: Arc::downgrade(target),
             }),
@@ -220,6 +325,19 @@ pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result
     Ok(pass.color.description.samples)
 }
 
+pub(super) unsafe fn pass_vk_info(
+    d: vk::Device,
+    pass: vk::RenderPass,
+) -> Result<(Vec<F>, Option<F>, Samples)> {
+    let pass = unsafe { pass.get()? };
+    if pass.device != d {
+        return Err(INVALID);
+    }
+    let colors = pass.colors.iter().map(|c| c.description.format).collect();
+    let depth = pass.depth.as_ref().map(|z| z.description.format);
+    Ok((colors, depth, pass.color.description.samples))
+}
+
 #[derive(Clone)]
 pub(crate) struct Target {
     view: Weak<View>,
@@ -235,6 +353,23 @@ impl Target {
         let view = self.view.upgrade().ok_or(Error::StaleObject)?;
         view.binding(view.device).map_err(|_| Error::StaleObject)
     }
+    pub(crate) fn resolve_depth(&self) -> std::result::Result<Arc<image::Binding>, Error> {
+        if let Some((pass, fb)) = &self.traditional
+            && (pass.strong_count() == 0 || fb.strong_count() == 0)
+        {
+            return Err(Error::StaleObject);
+        }
+        let view = self.view.upgrade().ok_or(Error::StaleObject)?;
+        view.binding_depth(view.device)
+            .map_err(|_| Error::StaleObject)
+    }
+}
+
+pub(super) struct ExtraLayout {
+    pub(super) image: Arc<image::Binding>,
+    pub(super) initial: Option<L>,
+    pub(super) active: L,
+    pub(super) final_layout: Option<L>,
 }
 
 pub(super) struct Scope {
@@ -247,6 +382,8 @@ pub(super) struct Scope {
     active: L,
     references: Target,
     resolve: Option<Resolve>,
+    pub(super) extra_layouts: Vec<ExtraLayout>,
+    pub(super) vk: Option<graphics::vk_fast::ScopeData>,
 }
 
 struct Resolve {
@@ -264,6 +401,9 @@ impl Scope {
     // In a partial pass the pending load must not be folded into a
     // full-target draw. Emit it independently, including on empty passes.
     pub(super) fn begin_load(&mut self, stream: &queue::Buffer, device: &super::Logical) -> Result {
+        if self.vk.as_ref().is_some_and(|v| v.required) {
+            return Ok(());
+        }
         if self.partial()
             && let Some(word) = self.clear.take()
         {
@@ -311,6 +451,11 @@ impl Scope {
                 .image_layout(&r.image, r.initial, (!self.dynamic).then_some(r.active))
                 .map_err(error)?;
         }
+        for ex in &self.extra_layouts {
+            stream
+                .image_layout(&ex.image, ex.initial, (!self.dynamic).then_some(ex.active))
+                .map_err(error)?;
+        }
         Ok(())
     }
     pub fn end(&self, stream: &queue::Buffer) -> Result {
@@ -326,6 +471,11 @@ impl Scope {
                 .map_err(error)?;
             stream
                 .image_layout(&r.image, Some(r.active), r.final_layout)
+                .map_err(error)?;
+        }
+        for ex in &self.extra_layouts {
+            stream
+                .image_layout(&ex.image, Some(ex.active), ex.final_layout)
                 .map_err(error)?;
         }
         stream
@@ -418,6 +568,8 @@ unsafe fn dynamic_scope(
             traditional: None,
         },
         resolve,
+        extra_layouts: Vec::new(),
+        vk: None,
     })
 }
 

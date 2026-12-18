@@ -32,6 +32,8 @@ fn target<'a>(
         }),
         restore: false,
         mode,
+        fs_waits: &[],
+        owned_writes: &[],
     }
 }
 

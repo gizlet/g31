@@ -96,7 +96,7 @@ impl Plan {
             return self.host(pixels, area).map(Source::Owned);
         }
         let device = device.ok_or(INVALID_OPERATION)?;
-        let dst = Plane::texture(device, self.size, &self.budget)?;
+        let dst = Plane::texture_linear(device, self.size, &self.budget)?;
         if let Some(old) = preserved {
             image::seed_word(device, old, &dst)?;
         } else if !area.covers(self.size) {

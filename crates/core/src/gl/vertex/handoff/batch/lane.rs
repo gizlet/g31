@@ -314,8 +314,14 @@ impl Lane {
         Ok(Pass {
             token,
             outputs,
+            extra_outputs: Vec::new(),
             fence: None,
             write_slot: None,
+            held_slot: None,
+            worker: None,
+            extra_held: Vec::new(),
+            reads: Vec::new(),
+            leases_transferred: false,
         })
     }
 }

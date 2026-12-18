@@ -42,7 +42,7 @@ impl LoadPlan {
                     let Source::Owned(pixels) = &level.source else {
                         unreachable!()
                     };
-                    let plane = Plane::texture(device, level.size, &pixels.budget)?;
+                    let plane = Plane::texture_linear(device, level.size, &pixels.budget)?;
                     seed_word(device, level, &plane)?;
                     Ok(plane)
                 })?;

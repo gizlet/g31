@@ -200,7 +200,20 @@ impl Layout {
             .try_reserve_exact(packets.len())
             .map_err(|_| OUT_OF_MEMORY)?;
         for (packet, image) in packets.iter().zip(images) {
-            let state = self.raster(packet, size[1], 0)?;
+            let mut state = self.raster(packet, size[1], 0)?;
+            if let Some(gm) = &packet.general_mesh {
+                state.uv = None;
+                state.colors = None;
+                state.position_z = None;
+                arrays.push(g31_linux::ListDraw::GeneralMesh {
+                    mesh: &gm.mesh,
+                    program: &packet.state.program,
+                    uniforms: &packet.state.values,
+                    texture: image.as_ref().map(|t| &t.image),
+                    state,
+                });
+                continue;
+            }
             let (mut state, external) =
                 polygon::state_for(packet, state, 0, 0, size, self.has_depth)?;
             if external {
@@ -302,6 +315,15 @@ impl Layout {
                         polygon::state_for(packet, state, v, side, dst.size, has_depth)?;
                     if let Some(z) = z {
                         native.position_z = Some(z);
+                    }
+                    if let Some(w) = packet.fallback_position_w(v) {
+                        native.position_w = Some(w);
+                    }
+                    if let Some(uv) = packet.fallback_uv(v) {
+                        native.uv = Some(uv);
+                    }
+                    if let Some(colors) = packet.fallback_colors(v) {
+                        native.colors = Some(colors);
                     }
                     let draw = RasterDraw {
                         extra: extra.map(|rows| &rows[v]),
@@ -422,6 +444,7 @@ impl Batch {
             let targets = self.colors.each_ref().map(|p| {
                 p.as_ref().map(|plane| MrtColor {
                     opaque: plane.opaque(),
+                    rg16f: plane.rg16f(),
                     target: color(plane),
                     offset: u64::from(plane.offset),
                     load,

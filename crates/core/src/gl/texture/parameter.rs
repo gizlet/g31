@@ -11,6 +11,34 @@ pub(super) const COMPARE_MODE: u32 = 0x884c;
 pub(super) const COMPARE_FUNC: u32 = 0x884d;
 pub(super) const BORDER_COLOR: u32 = 0x1004;
 pub(super) const BORDER: i32 = 0x812d;
+pub(super) const SWIZZLE_R: u32 = 0x8e42;
+pub(super) const SWIZZLE_G: u32 = 0x8e43;
+pub(super) const SWIZZLE_B: u32 = 0x8e44;
+pub(super) const SWIZZLE_A: u32 = 0x8e45;
+pub(super) const SWIZZLE_RGBA: u32 = 0x8e46;
+
+fn gl_to_swizzle(v: i32) -> Result<u8> {
+    Ok(match v {
+        0x1903 => 0, // GL_RED
+        0x1904 => 1, // GL_GREEN
+        0x1905 => 2, // GL_BLUE
+        0x1906 => 3, // GL_ALPHA
+        0 => 4,      // GL_ZERO
+        1 => 5,      // GL_ONE
+        _ => return Err(INVALID_ENUM),
+    })
+}
+
+fn swizzle_to_gl(c: u8) -> i32 {
+    match c {
+        0 => 0x1903,
+        1 => 0x1904,
+        2 => 0x1905,
+        3 => 0x1906,
+        4 => 0,
+        _ => 1,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gl) enum Color {
@@ -40,6 +68,7 @@ pub(in crate::gl) enum Value {
     Integer(i32),
     Float(f32),
     Border(Color),
+    Swizzle([i32; 4]),
 }
 impl Value {
     pub(super) fn integer(self) -> Result<i32> {
@@ -47,7 +76,7 @@ impl Value {
             Self::Integer(v) => Ok(v),
             Self::Float(v) if v.is_finite() => Ok(v.round() as i32),
             Self::Float(_) => Err(INVALID_VALUE),
-            Self::Border(_) => Err(INVALID_ENUM),
+            Self::Border(_) | Self::Swizzle(_) => Err(INVALID_ENUM),
         }
     }
     pub(super) fn float(self) -> Result<f32> {
@@ -55,7 +84,7 @@ impl Value {
             Self::Float(v) if v.is_finite() => Ok(v),
             Self::Float(_) => Err(INVALID_VALUE),
             Self::Integer(v) => Ok(v as f32),
-            Self::Border(_) => Err(INVALID_ENUM),
+            Self::Border(_) | Self::Swizzle(_) => Err(INVALID_ENUM),
         }
     }
     pub(super) fn color(self) -> Result<Color> {
@@ -72,6 +101,7 @@ pub(super) struct Params {
     pub sampling: sampler::Sampling,
     pub base_level: i32,
     pub max_level: i32,
+    pub swizzle: [u8; 4],
 }
 impl Default for Params {
     fn default() -> Self {
@@ -79,6 +109,7 @@ impl Default for Params {
             sampling: Default::default(),
             base_level: 0,
             max_level: 1000,
+            swizzle: [0, 1, 2, 3],
         }
     }
 }
@@ -94,6 +125,20 @@ impl Params {
             } else {
                 self.max_level = v;
             }
+            Ok(())
+        } else if matches!(p, SWIZZLE_R | SWIZZLE_G | SWIZZLE_B | SWIZZLE_A) {
+            let s = gl_to_swizzle(value.integer()?)?;
+            self.swizzle[(p - SWIZZLE_R) as usize] = s;
+            Ok(())
+        } else if p == SWIZZLE_RGBA {
+            let Value::Swizzle(raw) = value else {
+                return Err(INVALID_ENUM);
+            };
+            let mut next = [0u8; 4];
+            for (dst, v) in next.iter_mut().zip(raw) {
+                *dst = gl_to_swizzle(v)?;
+            }
+            self.swizzle = next;
             Ok(())
         } else {
             self.sampling.set(client, p, value)
@@ -118,7 +163,7 @@ fn apply<const OBJECT: bool>(c: &mut Binding, name: u32, p: u32, value: Value) -
         let object = sampler_object(c, name)?;
         return lock(&object.state).set(c.client, p, value);
     }
-    if name != TARGET {
+    if !matches!(name, TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY) {
         return Err(INVALID_ENUM);
     }
     if c.compatibility {
@@ -136,14 +181,18 @@ fn query<const OBJECT: bool>(c: &Binding, name: u32, p: u32) -> Result<Value> {
         return lock(&object.state).get(c.client, p);
     }
     let texture = lock(c.textures.active(name)?);
-    Ok(Value::Integer(match p {
-        BASE_LEVEL => texture.params.base_level,
-        MAX_LEVEL => texture.params.max_level,
-        0x912f => i32::from(texture.immutable),
-        0x82df => texture.immutable_levels() as i32,
-        0x90c7 if c.client == Client::Es => 0x90c8,
+    Ok(match p {
+        BASE_LEVEL => Value::Integer(texture.params.base_level),
+        MAX_LEVEL => Value::Integer(texture.params.max_level),
+        SWIZZLE_R | SWIZZLE_G | SWIZZLE_B | SWIZZLE_A => Value::Integer(swizzle_to_gl(
+            texture.params.swizzle[(p - SWIZZLE_R) as usize],
+        )),
+        SWIZZLE_RGBA => Value::Swizzle(texture.params.swizzle.map(swizzle_to_gl)),
+        0x912f => Value::Integer(i32::from(texture.immutable)),
+        0x82df => Value::Integer(texture.immutable_levels() as i32),
+        0x90c7 if c.client == Client::Es => Value::Integer(0x90c8),
         _ => return texture.params.sampling.get(c.client, p),
-    }))
+    })
 }
 
 extern "C" fn set_i<const OBJECT: bool>(name: u32, p: u32, v: i32) {
@@ -171,7 +220,19 @@ unsafe extern "C" fn set_v<const OBJECT: bool, const FORMAT: u8>(
         // SAFETY: all GL parameter components here are 32-bit. A border
         // color supplies four values and all other selectors supply one.
         let value = unsafe {
-            if p == BORDER_COLOR {
+            if p == SWIZZLE_RGBA {
+                if OBJECT {
+                    return Err(INVALID_ENUM);
+                }
+                Value::Swizzle(match FORMAT {
+                    FLOAT => ptr
+                        .cast::<[f32; 4]>()
+                        .read_unaligned()
+                        .map(|x| x.round() as i32),
+                    RAW_UINT => ptr.cast::<[u32; 4]>().read_unaligned().map(|x| x as i32),
+                    _ => ptr.cast::<[i32; 4]>().read_unaligned(),
+                })
+            } else if p == BORDER_COLOR {
                 Value::Border(match FORMAT {
                     FLOAT => Color::Float(ptr.cast::<[f32; 4]>().read_unaligned()),
                     INT => Color::Float(
@@ -219,6 +280,12 @@ unsafe extern "C" fn get_v<const OBJECT: bool, const FORMAT: u8>(
         // four output components. Raw integer colors keep their original bits.
         unsafe {
             match value {
+                Value::Swizzle(raw) => match FORMAT {
+                    FLOAT => out
+                        .cast::<[f32; 4]>()
+                        .write_unaligned(raw.map(|x| x as f32)),
+                    _ => out.cast::<[i32; 4]>().write_unaligned(raw),
+                },
                 Value::Border(color) => match FORMAT {
                     FLOAT => out.cast::<[f32; 4]>().write_unaligned(color.normalized()),
                     INT => out

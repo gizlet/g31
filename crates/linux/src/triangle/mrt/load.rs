@@ -39,9 +39,39 @@ impl Loads<'_> {
         slot: Option<usize>,
         src: ColorAttachment<'_>,
         offset: u32,
+        rg16f: bool,
     ) -> io::Result<()> {
         let layers = self.mode.color_planes();
-        let step = footprint(src.size, src.stride)?;
+        if self.mode == SampleMode::Single && !super::super::batch::strict_audit() {
+            let (program, image, raster) = if let Some(index) = slot {
+                let view = if rg16f {
+                    src.load_view_rg16f(self.device, offset)?
+                } else {
+                    src.load_view(self.device, offset)?
+                };
+                (program(index, true)?, view, RasterState::default())
+            } else {
+                (
+                    restore_shader()?,
+                    self.device
+                        .depth_pair(src.buffer, offset, src.size, src.stride)?,
+                    RasterState::depth_restore(),
+                )
+            };
+            self.seeds.push(Seed {
+                program,
+                image,
+                raster,
+            });
+            return Ok(());
+        }
+        let step = if src.buffer.is_afbc() {
+            g31_bifrost::afbc_tiled_layout(src.size, 4)
+                .map_err(io::Error::other)?
+                .total_bytes
+        } else {
+            footprint(src.size, src.stride)?
+        };
         let bytes = step
             .checked_mul(layers)
             .ok_or(invalid("MRT snapshot overflow"))?;
@@ -63,11 +93,12 @@ impl Loads<'_> {
         for layer in 0..layers {
             let offset = layer * step;
             let (program, image, mut raster) = if let Some(index) = slot {
-                (
-                    program(index, true)?,
-                    snapshot.load_view(self.device, offset)?,
-                    RasterState::default(),
-                )
+                let view = if rg16f {
+                    snapshot.load_view_rg16f(self.device, offset)?
+                } else {
+                    snapshot.load_view(self.device, offset)?
+                };
+                (program(index, true)?, view, RasterState::default())
             } else {
                 (
                     restore_shader()?,
@@ -90,6 +121,7 @@ impl Loads<'_> {
 }
 
 impl Pass<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn submit(
         &self,
         d: &Device,
@@ -98,12 +130,23 @@ impl Pass<'_> {
         restore: bool,
         count: usize,
         inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Fence> {
         let dst = self.primary.target;
         let mut frame = self.frame;
+        let needs_snapshot = self.mode != SampleMode::Single || super::super::batch::strict_audit();
+        let mut snap_inputs = Vec::new();
+        let load_inputs: &[&Fence] = if needs_snapshot && !fs_waits.is_empty() {
+            snap_inputs.extend_from_slice(inputs);
+            snap_inputs.extend_from_slice(fs_waits);
+            &snap_inputs
+        } else {
+            inputs
+        };
         let mut loads = Loads {
             device: d,
-            inputs,
+            inputs: load_inputs,
             mode: self.mode,
             previous: None,
             seeds: Vec::new(),
@@ -131,16 +174,23 @@ impl Pass<'_> {
             };
             match load {
                 ColorLoad::Clear(_) => (),
-                ColorLoad::Keep => loads.restore(Some(slot), color.target, color.offset as u32)?,
+                ColorLoad::Keep => {
+                    loads.restore(Some(slot), color.target, color.offset as u32, color.rg16f)?
+                }
                 ColorLoad::From(src) | ColorLoad::FromAt(src, _) => {
                     let at = if let ColorLoad::FromAt(_, at) = load {
                         at
                     } else {
                         0
                     };
+                    let image = if color.rg16f {
+                        src.load_view_rg16f(d, at)?
+                    } else {
+                        src.load_view(d, at)?
+                    };
                     loads.seeds.push(Seed {
                         program: program(slot, true)?,
-                        image: src.load_view(d, at)?,
+                        image,
                         raster: RasterState::default(),
                     });
                 }
@@ -157,6 +207,7 @@ impl Pass<'_> {
                     bgra: false,
                 },
                 0,
+                false,
             )?;
         }
         let initial = frame
@@ -267,13 +318,13 @@ impl Pass<'_> {
             polygons,
         };
         let wait;
-        let deps = if let Some(f) = &loads.previous {
+        let (deps, pass_fs_waits): (&[&Fence], &[&Fence]) = if let Some(f) = &loads.previous {
             wait = [f];
-            &wait[..]
+            (&wait[..], &[])
         } else {
-            inputs
+            (inputs, fs_waits)
         };
-        d.submit_raster_at(
+        d.submit_raster_at_chained(
             &draws,
             dst.buffer,
             self.primary.offset as u32,
@@ -284,6 +335,8 @@ impl Pass<'_> {
             self.mode,
             Some(&batch),
             Default::default(),
+            pass_fs_waits,
+            owned_writes,
         )
         .map(|s| s.finish)
     }

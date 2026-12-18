@@ -88,6 +88,7 @@ pub(in crate::glsl) fn parse(source: &str) -> Result<Parser<'_>> {
         names: Vec::new(),
         nodes: Vec::new(),
         lines: Vec::new(),
+        max_nodes: super::super::MAX_NODES,
     })
 }
 

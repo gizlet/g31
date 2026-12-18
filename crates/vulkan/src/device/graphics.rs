@@ -8,6 +8,7 @@ mod indexed;
 mod indirect;
 pub(crate) use indexed::Gather;
 mod robust;
+pub(crate) mod vk_fast;
 use super::*;
 use crate::queue::Render;
 use g31_abi::{Graphics, GraphicsDraw, GraphicsRegion, GraphicsTarget, Handle as Token};
@@ -28,6 +29,14 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
     }
     // SAFETY: a matching core retains its immutable ABI for process life.
     unsafe { (api.graphics)().as_ref() }
+}
+
+pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
+    if render.device.is_null() {
+        return None;
+    }
+    // SAFETY: a matching core retains its immutable ABI for process life.
+    unsafe { render.api.graphics_vk() }
 }
 
 // A recorder's device token has no native Device behind it.
@@ -91,16 +100,20 @@ pub(super) struct Pipeline {
 #[derive(Default)]
 pub(super) struct State {
     pipeline: Weak<Pipeline>,
+    pub(super) vk_pipeline: Weak<vk_fast::VkPipeline>,
     pub(super) sets: [Option<binding::Bound>; pipeline::MAX_SETS],
     input: Option<Input>,
+    pub(super) inputs: [Option<Input>; g31_abi::vk::MAX_VERTEX_BINDINGS],
     dynamic_stride: Option<u32>,
     index: Option<(Input, u32)>,
     viewport: Option<[u32; 2]>,
+    pub(super) vk_viewport: Option<([f32; 4], [f32; 2])>,
     scissor: Option<[u32; 4]>,
 }
 impl State {
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {
         self.pipeline = Arc::downgrade(pipeline);
+        self.vk_pipeline = Weak::new();
         if !pipeline.dynamic_stride {
             self.dynamic_stride = None;
         }
@@ -110,6 +123,11 @@ impl State {
         if pipeline.scissor.is_some() {
             self.scissor = None
         }
+    }
+
+    pub(super) fn bind_vk(&mut self, pipeline: &Arc<vk_fast::VkPipeline>) {
+        self.vk_pipeline = Arc::downgrade(pipeline);
+        self.pipeline = Weak::new();
     }
 
     fn stride(&self, pipeline: &Pipeline) -> Result<u32> {
@@ -132,7 +150,7 @@ impl State {
         }
     }
 }
-struct Input {
+pub(super) struct Input {
     binding: Weak<memory::Backing>,
     offset: u64,
     end: u64,
@@ -801,7 +819,24 @@ unsafe extern "system" fn set_viewport(
             if first != 0 || count != 1 {
                 return Err(UNSUPPORTED);
             }
-            s.viewport = Some(viewport(&items(values, 1)?[0])?);
+            let v = &items(values, 1)?[0];
+            if cmd.get()?.device.get()?.vk_fast {
+                if !v.x.is_finite()
+                    || !v.y.is_finite()
+                    || !v.width.is_finite()
+                    || !v.height.is_finite()
+                    || v.width <= 0.0
+                    || v.height <= 0.0
+                    || !(0.0..=1.0).contains(&v.min_depth)
+                    || !(0.0..=1.0).contains(&v.max_depth)
+                {
+                    return Err(UNSUPPORTED);
+                }
+                s.vk_viewport = Some(([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]));
+                s.viewport = viewport(v).ok();
+            } else {
+                s.viewport = Some(viewport(v)?);
+            }
             Ok(())
         })
     }
@@ -845,7 +880,15 @@ unsafe extern "system" fn bind2(
 ) {
     unsafe {
         command::record_graphics(cmd, |_, state, _| {
-            if first != 0 || n > 1 {
+            let vk_fast = cmd.get()?.device.get()?.vk_fast;
+            if !vk_fast && (first != 0 || n > 1) {
+                return Err(UNSUPPORTED);
+            }
+            if vk_fast
+                && first
+                    .checked_add(n)
+                    .is_none_or(|e| e as usize > g31_abi::vk::MAX_VERTEX_BINDINGS)
+            {
                 return Err(UNSUPPORTED);
             }
             if n == 0 {
@@ -855,39 +898,63 @@ unsafe extern "system" fn bind2(
                     Err(INVALID)
                 };
             }
-            let buf = items(buffers, 1)?[0].get()?;
-            let start = items(offsets, 1)?[0];
-            let backing = buf.backing(cmd.get()?.device, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-            if start >= buf.size {
-                return Err(INVALID);
-            }
-            let size = if sizes.is_null() {
-                vk::WHOLE_SIZE
+            let bufs = items(buffers, n)?;
+            let offs = items(offsets, n)?;
+            let szs = if sizes.is_null() {
+                None
             } else {
-                items(sizes, 1)?[0]
+                Some(items(sizes, n)?)
             };
-            let available = buf.size - start;
-            let bytes = if size == vk::WHOLE_SIZE {
-                available
-            } else if size <= available {
-                size
+            let strs = if strides.is_null() {
+                None
             } else {
-                return Err(INVALID);
+                Some(items(strides, n)?)
             };
-            let offset = backing.offset.checked_add(start).ok_or(INVALID)?;
-            let end = offset.checked_add(bytes).ok_or(INVALID)?;
-            if !strides.is_null() {
-                let stride = items(strides, 1)?[0];
-                if stride > 2048 {
+            let device = cmd.get()?.device;
+            for i in 0..n as usize {
+                let slot = first as usize + i;
+                let buf = bufs[i].get()?;
+                let start = offs[i];
+                let backing = buf.backing(device, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+                if start >= buf.size {
                     return Err(INVALID);
                 }
-                state.dynamic_stride = Some(stride as u32);
+                let size = szs.map_or(vk::WHOLE_SIZE, |s| s[i]);
+                let available = buf.size - start;
+                let bytes = if size == vk::WHOLE_SIZE {
+                    available
+                } else if size <= available {
+                    size
+                } else {
+                    return Err(INVALID);
+                };
+                let offset = backing.offset.checked_add(start).ok_or(INVALID)?;
+                let end = offset.checked_add(bytes).ok_or(INVALID)?;
+                if let Some(st) = strs {
+                    let stride = st[i];
+                    if stride > 2048 {
+                        return Err(INVALID);
+                    }
+                    if slot == 0 {
+                        state.dynamic_stride = Some(stride as u32);
+                    }
+                }
+                let inp = Input {
+                    binding: Arc::downgrade(backing),
+                    offset,
+                    end,
+                };
+                if slot == 0 {
+                    state.input = Some(Input {
+                        binding: inp.binding.clone(),
+                        offset: inp.offset,
+                        end: inp.end,
+                    });
+                }
+                if slot < g31_abi::vk::MAX_VERTEX_BINDINGS {
+                    state.inputs[slot] = Some(inp);
+                }
             }
-            state.input = Some(Input {
-                binding: Arc::downgrade(backing),
-                offset,
-                end,
-            });
             Ok(())
         })
     }

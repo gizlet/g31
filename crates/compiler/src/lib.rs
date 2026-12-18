@@ -97,6 +97,51 @@ pub enum Expr {
     Fma(usize, usize, usize),
     /// Fused multiply-add with negated product: -a * b + c.
     FNma(usize, usize, usize),
+    /// `CSEL.f32.<cmp>(a, b, 1.0, 0.0)` -> 1.0 or 0.0 (`F32`).
+    FCompare(isa::FloatCmp, usize, usize),
+    /// `CSEL.f32.gt(cond, 0.0, yes, no)` (`F32`).
+    FSelect {
+        cond: usize,
+        yes: usize,
+        no: usize,
+    },
+    /// Truncate `F32` toward zero to signed/unsigned 32-bit integer.
+    FloatToInt {
+        input: usize,
+        signed: bool,
+    },
+    /// Round `F32` to nearest-even signed 32-bit integer (`+F32_TO_S32`).
+    FloatToIntNearest(usize),
+    /// Bifrost hardware `2^(scaled / 2^24)` (`+FEXP.f32(fixed, scaled)`).
+    FExp {
+        fixed: usize,
+        scaled: usize,
+    },
+    /// Bifrost hardware `FREXPE.f32.log` unbiased exponent extraction.
+    FrexpeLog(usize),
+    /// Bifrost hardware `*FADD_LSCALE.f32(a, x)` (`-1.0 + mantissa`).
+    FAddLScale(usize, usize),
+    /// Bifrost hardware `+FLOGD.f32(x)` (`log2(m) / (m - 1.0)`).
+    FLogD(usize),
+    /// Bifrost hardware `*FADD.f32 dst, src.abs, #0.neg` (`abs(x)`).
+    FAbs(usize),
+    /// Unsigned bounds clamp: `input >= limit ? 0 : input` (`U32`/`I32`).
+    ClampIndex {
+        input: usize,
+        limit: u32,
+    },
+    /// Load one `F32` lane from the draw's uniform buffer at `base_word + index * stride_words + lane`.
+    UniformLoad {
+        base_word: u16,
+        dynamic_index: Option<usize>,
+        stride_words: u8,
+        lane: u8,
+        array_len: u16,
+    },
+    /// Hardware 2x2 fragment quad lane ID (`0..=3`, `FAU = 0x01` `lane_id.x`).
+    LaneId,
+    /// Cross-lane permute (`CLPER_OLD.i32`) within the 2x2 fragment quad (`data`, `lane`).
+    ClperOld(usize, usize),
 }
 
 impl Expr {
@@ -105,13 +150,32 @@ impl Expr {
         match self {
             Input(t, _) | Literal(t, _) => t,
             SAdd(..) | SSub(..) | SMul(..) | ToSigned(..) => Type::I32,
-            ToUnsigned(..) | GlobalInvocationX | IAdd(..) | ISub(..) | IMul(..) | Bitwise(..) => {
-                Type::U32
-            }
-            IntegerToFloat { .. } => Type::F32,
-            FAdd(..) | FSub(..) | FMul(..) | Fma(..) | FNma(..) | Reciprocal(_)
-            | ReciprocalSqrt(_) | Floor(_) | RoundEven(_) | SinTable(_) | CosTable(_)
-            | FMin(..) | FMax(..) => Type::F32,
+            FloatToInt { signed: true, .. } | FloatToIntNearest(_) | FrexpeLog(_) => Type::I32,
+            FloatToInt { signed: false, .. } | ClampIndex { .. } => Type::U32,
+            ToUnsigned(..) | GlobalInvocationX | LaneId | IAdd(..) | ISub(..) | IMul(..)
+            | Bitwise(..) => Type::U32,
+            IntegerToFloat { .. }
+            | UniformLoad { .. }
+            | ClperOld(..)
+            | FExp { .. }
+            | FAddLScale(..)
+            | FLogD(_)
+            | FAbs(_) => Type::F32,
+            FAdd(..)
+            | FSub(..)
+            | FMul(..)
+            | Fma(..)
+            | FNma(..)
+            | Reciprocal(_)
+            | ReciprocalSqrt(_)
+            | Floor(_)
+            | RoundEven(_)
+            | SinTable(_)
+            | CosTable(_)
+            | FMin(..)
+            | FMax(..)
+            | FCompare(..)
+            | FSelect { .. } => Type::F32,
         }
     }
 
@@ -119,10 +183,27 @@ impl Expr {
         use Expr::*;
         let mut src = [0; 3];
         let n = match self {
-            GlobalInvocationX | Input(..) | Literal(..) => 0,
+            GlobalInvocationX | LaneId | Input(..) | Literal(..) => 0,
+            UniformLoad {
+                dynamic_index: None,
+                ..
+            } => 0,
+            UniformLoad {
+                dynamic_index: Some(idx),
+                ..
+            } => {
+                src[0] = idx;
+                1
+            }
             ToSigned(input)
             | ToUnsigned(input)
             | IntegerToFloat { input, .. }
+            | FloatToInt { input, .. }
+            | FloatToIntNearest(input)
+            | FrexpeLog(input)
+            | FLogD(input)
+            | FAbs(input)
+            | ClampIndex { input, .. }
             | Reciprocal(input)
             | ReciprocalSqrt(input)
             | SinTable(input)
@@ -143,11 +224,24 @@ impl Expr {
             | FSub(a, b)
             | FMin(a, b)
             | FMax(a, b)
-            | FMul(a, b) => {
+            | FMul(a, b)
+            | FCompare(_, a, b)
+            | FExp {
+                fixed: a,
+                scaled: b,
+            }
+            | FAddLScale(a, b)
+            | ClperOld(a, b) => {
                 src[..2].copy_from_slice(&[a, b]);
                 2
             }
-            Fma(a, b, c) | FNma(a, b, c) => {
+            Fma(a, b, c)
+            | FNma(a, b, c)
+            | FSelect {
+                cond: a,
+                yes: b,
+                no: c,
+            } => {
                 src = [a, b, c];
                 3
             }
@@ -158,7 +252,7 @@ impl Expr {
     fn remap(self, map: &[usize]) -> Self {
         use Expr::*;
         match self {
-            GlobalInvocationX | Input(..) | Literal(..) => self,
+            GlobalInvocationX | LaneId | Input(..) | Literal(..) => self,
             ToSigned(a) => ToSigned(map[a]),
             ToUnsigned(a) => ToUnsigned(map[a]),
             SAdd(a, b) => SAdd(map[a], map[b]),
@@ -171,6 +265,36 @@ impl Expr {
             IntegerToFloat { input, signed } => IntegerToFloat {
                 input: map[input],
                 signed,
+            },
+            FloatToInt { input, signed } => FloatToInt {
+                input: map[input],
+                signed,
+            },
+            FloatToIntNearest(a) => FloatToIntNearest(map[a]),
+            FExp { fixed, scaled } => FExp {
+                fixed: map[fixed],
+                scaled: map[scaled],
+            },
+            FrexpeLog(a) => FrexpeLog(map[a]),
+            FAddLScale(a, b) => FAddLScale(map[a], map[b]),
+            FLogD(a) => FLogD(map[a]),
+            FAbs(a) => FAbs(map[a]),
+            ClampIndex { input, limit } => ClampIndex {
+                input: map[input],
+                limit,
+            },
+            UniformLoad {
+                base_word,
+                dynamic_index,
+                stride_words,
+                lane,
+                array_len,
+            } => UniformLoad {
+                base_word,
+                dynamic_index: dynamic_index.map(|i| map[i]),
+                stride_words,
+                lane,
+                array_len,
             },
             FAdd(a, b) => FAdd(map[a], map[b]),
             FSub(a, b) => FSub(map[a], map[b]),
@@ -185,6 +309,13 @@ impl Expr {
             FMax(a, b) => FMax(map[a], map[b]),
             Fma(a, b, c) => Fma(map[a], map[b], map[c]),
             FNma(a, b, c) => FNma(map[a], map[b], map[c]),
+            FCompare(cmp, a, b) => FCompare(cmp, map[a], map[b]),
+            ClperOld(a, b) => ClperOld(map[a], map[b]),
+            FSelect { cond, yes, no } => FSelect {
+                cond: map[cond],
+                yes: map[yes],
+                no: map[no],
+            },
         }
     }
 
@@ -537,7 +668,22 @@ fn emit(
             Expr::FMin(a, b) => Alu::FMin(r(a), r(b)),
             Expr::FMax(a, b) => Alu::FMax(r(a), r(b)),
             Expr::Fma(a, b, c) => Alu::Fma(r(a), r(b), r(c)),
-            Expr::FNma(..) => unreachable!("negated fma is graphics-only"),
+            Expr::FNma(..)
+            | Expr::FCompare(..)
+            | Expr::FSelect { .. }
+            | Expr::FloatToInt { .. }
+            | Expr::FloatToIntNearest(_)
+            | Expr::FExp { .. }
+            | Expr::FrexpeLog(_)
+            | Expr::FAddLScale(..)
+            | Expr::FLogD(_)
+            | Expr::FAbs(_)
+            | Expr::ClampIndex { .. }
+            | Expr::UniformLoad { .. }
+            | Expr::LaneId
+            | Expr::ClperOld(..) => {
+                unreachable!("graphics-only expression in scalar compute")
+            }
         };
         code.extend_from_slice(&isa::alu(dst, op, i == output && !indexed)?);
         // Do not overlap a three-read FMA's last read and its write.

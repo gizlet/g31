@@ -150,6 +150,10 @@ fn linear_size(width: u32, height: u32) -> Option<(u32, u32)> {
     Some((pitch, pitch.checked_mul(height)?))
 }
 impl Surface {
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self.target, Target::Native(..))
+    }
+
     pub(crate) fn native_key(&self) -> Option<(usize, u64)> {
         match &self.target {
             Target::Native(w, _) => Some((w.native as usize, w.generation)),

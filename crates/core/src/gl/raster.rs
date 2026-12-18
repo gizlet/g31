@@ -47,21 +47,10 @@ impl Color {
         if let Some(mode) = self.advanced {
             return BlendMode::Advanced(mode);
         }
-        // These six combinations map directly to v7 A+B*C. Keep all
-        // other equations in full precision until the tile store.
-        if self.rgb.equation == Equation::Add && self.alpha.equation == Equation::Add {
-            use Factor::*;
-            match [self.rgb.src, self.rgb.dst, self.alpha.src, self.alpha.dst] {
-                [One, Zero, One, Zero] => return BlendMode::Replace,
-                [SrcAlpha, OneMinusSrcAlpha, SrcAlpha, OneMinusSrcAlpha] => {
-                    return BlendMode::SrcAlpha;
-                }
-                [SrcAlpha, OneMinusSrcAlpha, One, OneMinusSrcAlpha] => return BlendMode::SrcOver,
-                [One, OneMinusSrcAlpha, One, OneMinusSrcAlpha] => return BlendMode::Premultiplied,
-                [One, One, One, One] => return BlendMode::Additive,
-                [SrcAlpha, One, SrcAlpha, One] => return BlendMode::AdditiveAlpha,
-                _ => (),
-            }
+        // Map any channel pair representable in Bifrost v7's native A+B*C
+        // fixed-function blender; keep all others in full-precision blend shaders.
+        if let Some(mode) = BlendMode::from_channels(self.rgb, self.alpha) {
+            return mode;
         }
         BlendMode::Arithmetic(Arithmetic {
             rgb: self.rgb,
@@ -315,6 +304,43 @@ impl State {
         };
         self.shape.apply(&mut native);
         Ok(native)
+    }
+    pub(super) fn for_blit(area: [i32; 4], full: bool) -> Self {
+        Self {
+            viewport: Some(area),
+            clip: (!full).then_some(area),
+            scissor: !full,
+            ..Self::default()
+        }
+    }
+    pub(super) fn covers_full_target(&self, size: [u32; 2], slots: u8) -> bool {
+        let full = [0, 0, size[0] as i32, size[1] as i32];
+        let vp_ok = self.viewport.is_none_or(|v| v == full);
+        let sc_ok = !self.scissor
+            || self.clip.is_some_and(|r| {
+                r[0] <= 0
+                    && r[1] <= 0
+                    && r[2] >= full[2].saturating_sub(r[0])
+                    && r[3] >= full[3].saturating_sub(r[1])
+            });
+        vp_ok
+            && sc_ok
+            && !self.cull
+            && !self.depth
+            && !self.stencil
+            && !self.logic_enabled
+            && !self.expands()
+            && self.passes() == 1
+            && self.samples.is_full()
+            && slots != 0
+            && (0..8).all(|i| {
+                if slots & (1 << i) == 0 {
+                    true
+                } else {
+                    self.colors[i].mask == 15
+                        && self.blend_mode(self.colors[i]) == BlendMode::Replace
+                }
+            })
     }
     pub(super) fn full_clear(&self, slots: u8) -> bool {
         self.scissor_box().is_none()

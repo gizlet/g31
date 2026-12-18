@@ -125,7 +125,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     let outputs = draw.program.output_mask();
     let fixed = Fixed {
         occlusion: c.inputs.queries.occlusion(),
-        program: draw.program,
+        program: draw.program.clone(),
         raster: c
             .raster
             .for_primitive(c.client, TRIANGLES, false)?

@@ -518,7 +518,7 @@ mod tests {
             current(|c| {
                 let base = c.feedback_program()?;
                 c.clip_mask = 0x81;
-                let variant = c.record()?.program;
+                let variant = c.record()?.program.clone();
                 assert_eq!(variant.clip_distance_mask(), 0x81);
                 let feedback = variant.feedback().unwrap();
                 assert_eq!(feedback.strides(), [32]);

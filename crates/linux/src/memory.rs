@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -159,6 +159,45 @@ impl Drop for TextureCharge {
     }
 }
 
+/// Storage layout of a private GPU render target or depth attachment BO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StorageLayout {
+    #[default]
+    Linear = 0,
+    UTiled = 1,
+    AfbcColor = 2,
+    AfbcDepth = 3,
+}
+
+impl StorageLayout {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::UTiled,
+            2 => Self::AfbcColor,
+            3 => Self::AfbcDepth,
+            _ => Self::Linear,
+        }
+    }
+    pub fn is_afbc(self) -> bool {
+        matches!(self, Self::AfbcColor | Self::AfbcDepth)
+    }
+    pub fn is_utiled(self) -> bool {
+        self == Self::UTiled
+    }
+    pub fn ytr(self) -> bool {
+        self == Self::AfbcColor
+    }
+    pub fn to_bifrost(self, pitch: u32) -> g31_bifrost::Layout {
+        match self {
+            Self::Linear => g31_bifrost::Layout::Linear { pitch },
+            Self::UTiled => g31_bifrost::Layout::UTiled { pitch },
+            Self::AfbcColor => g31_bifrost::Layout::AfbcTiled { ytr: true },
+            Self::AfbcDepth => g31_bifrost::Layout::AfbcTiled { ytr: false },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer(pub(super) Arc<Storage>);
 
@@ -182,6 +221,8 @@ pub(super) struct Storage {
     // Tracks whether this private BO may have been submitted to the GPU since
     // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
     submitted: AtomicBool,
+    // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
+    storage_layout: AtomicU8,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -337,6 +378,7 @@ impl Device {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(imported),
+            storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -456,6 +498,7 @@ impl Buffer {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(false),
+            storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         }))
     }
     pub(crate) fn mark_submitted(&self) {
@@ -585,6 +628,28 @@ impl Buffer {
     }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
+    }
+    pub fn storage_layout(&self) -> StorageLayout {
+        StorageLayout::from_u8(self.0.storage_layout.load(Ordering::Relaxed))
+    }
+    pub fn set_storage_layout(&self, layout: StorageLayout) {
+        self.0.storage_layout.store(layout as u8, Ordering::Relaxed);
+    }
+    pub fn set_utiled(&self, tiled: bool) {
+        self.set_storage_layout(if tiled {
+            StorageLayout::UTiled
+        } else {
+            StorageLayout::Linear
+        });
+    }
+    pub fn is_utiled(&self) -> bool {
+        self.storage_layout().is_utiled()
+    }
+    pub fn is_afbc(&self) -> bool {
+        self.storage_layout().is_afbc()
+    }
+    pub fn owner_device(&self) -> Device {
+        Device(self.0.device.clone(), crate::View::default())
     }
 
     /// Charge redirected image stores independently of the destination.
@@ -729,6 +794,41 @@ impl Buffer {
     /// refuses pending implicit GPU accesses without stalling a worker.
     pub fn write(&self, offset: u64, src: &[u8]) -> io::Result<()> {
         self.write_with(offset, src, None)
+    }
+
+    /// Populate a freshly bump-allocated, 64-byte-aligned disjoint slice of a
+    /// private write-combined read-only mesh slab without waiting on earlier
+    /// GPU reads from unrelated slices of the same BO.
+    pub(crate) fn write_arena_slice(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        if !self.transfer_data()
+            || self.is_imported()
+            || self.is_write_back()
+            || !offset.is_multiple_of(64)
+            || offset
+                .checked_add(src.len() as u64)
+                .is_none_or(|end| end > self.size())
+        {
+            return Err(invalid("invalid mesh arena slice write"));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.lock()?;
+        let map = match &*guard {
+            Some(map) => map,
+            None => guard.insert(Mapping::new(&self.0)?),
+        };
+        // SAFETY: verified disjoint range within private WC mapping; lock
+        // serializes mapping initialization and barrier flushes WC buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                map.ptr.as_ptr().add(offset as usize),
+                src.len(),
+            );
+        }
+        memory_barrier();
+        Ok(())
     }
     pub(super) fn write_with(
         &self,

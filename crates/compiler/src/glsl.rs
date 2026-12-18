@@ -138,29 +138,59 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
-        } else if c.is_ascii_digit() {
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(1).is_some_and(u8::is_ascii_digit)) {
+            let mut has_dot = c == b'.';
             while b.get(end).is_some_and(u8::is_ascii_digit) {
                 end += 1;
             }
-            if b.get(end) == Some(&b'.') {
+            if !has_dot && b.get(end) == Some(&b'.') {
+                has_dot = true;
                 end += 1;
                 while b.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+            }
+            let mut has_exp = false;
+            if matches!(b.get(end), Some(b'e' | b'E')) {
+                end += 1;
+                if matches!(b.get(end), Some(b'+' | b'-')) {
+                    end += 1;
+                }
+                let digits_start = end;
+                while b.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                if end == digits_start {
+                    return Err(error(line, "malformed float exponent"));
+                }
+                has_exp = true;
+            }
+            if has_dot || has_exp {
+                if matches!(b.get(end), Some(b'f' | b'F')) {
                     end += 1;
                 }
             } else if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
+        } else if matches!(b, [b'<', b'<', b'=', ..] | [b'>', b'>', b'=', ..]) {
+            end = 3;
         } else if matches!(
             b,
             [b'<', b'<' | b'=', ..]
                 | [b'>', b'>' | b'=', ..]
-                | [b'+' | b'-' | b'*' | b'/', b'=', ..]
+                | [
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
+                    b'=',
+                    ..
+                ]
                 | [b'+', b'+', ..]
+                | [b'-', b'-', ..]
                 | [b'=' | b'!', b'=', ..]
+                | [b'&', b'&', ..]
                 | [b'|', b'|', ..]
         ) {
             end = 2;
-        } else if !b"#(){}[]=,;+*-/.&|^<>".contains(&c) || b.starts_with(b"--") {
+        } else if !b"#(){}[]=,;+*-/.&|^<>?:!%~".contains(&c) {
             return Err(error(line, "unsupported token"));
         }
         if end > 128 {
@@ -181,6 +211,7 @@ struct Parser<'a> {
     names: Vec<(&'a str, usize)>,
     nodes: Vec<Expr>,
     lines: Vec<usize>,
+    max_nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -301,7 +332,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn push(&mut self, e: Expr, line: usize) -> Result<usize> {
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.max_nodes {
             return Err(error(line, "expression size limit"));
         }
         self.nodes.push(e);
@@ -371,10 +402,18 @@ impl<'a> Parser<'a> {
                 };
                 self.push(negate, t.line)?
             }
-        } else if t.text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        } else if t
+            .text
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+        {
             let n = self.take()?;
-            let literal = if n.text.contains('.') {
-                let value: f32 = n.text.parse().map_err(|_| error(n.line, "invalid float"))?;
+            let is_hex = n.text.starts_with("0x") || n.text.starts_with("0X");
+            let is_float = !is_hex && (n.text.contains('.') || n.text.contains(['e', 'E']));
+            let literal = if is_float {
+                let s = n.text.strip_suffix(['f', 'F']).unwrap_or(n.text);
+                let value: f32 = s.parse().map_err(|_| error(n.line, "invalid float"))?;
                 if !value.is_finite() {
                     return Err(error(n.line, "float out of range"));
                 }

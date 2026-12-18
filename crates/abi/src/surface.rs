@@ -3,7 +3,7 @@
 //! from redirecting an EGL window to a replacement native surface.
 use super::Handle;
 
-pub const SLOTS: usize = 3;
+pub const SLOTS: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

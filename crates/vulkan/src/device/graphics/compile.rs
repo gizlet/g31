@@ -48,6 +48,11 @@ impl Description for vk::GraphicsPipelineCreateInfo<'_> {
         (self.flags, self.p_next)
     }
     unsafe fn build(&self, request: &mut Request<'_>) -> Result<pipeline::Pipeline> {
+        if request.logical.vk_fast
+            && let Ok(p) = unsafe { vk_fast::try_compile(self, request) }
+        {
+            return Ok(p);
+        }
         unsafe { compile(self, request) }
     }
 }

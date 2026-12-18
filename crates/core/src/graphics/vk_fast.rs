@@ -1,0 +1,2743 @@
+//! General Vulkan graphics fast path backed by `g31-compiler`'s SPIR-V -> GLSL
+//! ES 3.00 optimizing frontend and `g31-linux`'s pooled/chained render passes.
+use g31_abi::{Handle, allocate, release, vk as abi};
+use g31_compiler::graphics::{
+    Program, SamplerKind, SpirvProgram, compile_sampled_fragment, compile_uv_vertex, link,
+    link_spirv_general,
+};
+use g31_linux::{
+    Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
+    Compare, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter, GeneralMesh,
+    ImageWrite, ListDraw, MAX_PACKED_DRAWS, MrtColor, MrtOp, PreparedLists, Primitive, RasterDraw,
+    RasterState, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest,
+    StorageLayout, TextureCharge, TextureFormat, Triangle, Wrap, afbc_tiled_layout,
+    utiled_texture_bytes,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    ffi::{CStr, c_char},
+    io,
+    ptr::null_mut,
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
+    time::{Duration, Instant},
+};
+
+const MAX_INFLIGHT: usize = 4;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const TEX_BUDGET_BYTES: usize = 96 << 20;
+const TEX_CACHE_CAP: usize = 64;
+const MULTI_TEX_CACHE_CAP: usize = 32;
+const MESH_CACHE_CAP: usize = 64;
+const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
+
+const VK_FMT_R8_UNORM: u32 = 9;
+const VK_FMT_R8G8_UNORM: u32 = 16;
+const VK_FMT_R8G8B8A8_UNORM: u32 = 37;
+const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
+const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FMT_R16_SFLOAT: u32 = 76;
+const VK_FMT_R16G16_SFLOAT: u32 = 83;
+const VK_FMT_R16G16B16A16_SFLOAT: u32 = 97;
+const VK_FMT_R32_UINT: u32 = 98;
+const VK_FMT_R32_SINT: u32 = 99;
+const VK_FMT_R32_SFLOAT: u32 = 100;
+const VK_FMT_R32G32_UINT: u32 = 101;
+const VK_FMT_R32G32_SINT: u32 = 102;
+const VK_FMT_R32G32_SFLOAT: u32 = 103;
+const VK_FMT_R32G32B32_SFLOAT: u32 = 106;
+const VK_FMT_R32G32B32A32_UINT: u32 = 107;
+const VK_FMT_R32G32B32A32_SINT: u32 = 108;
+const VK_FMT_R32G32B32A32_SFLOAT: u32 = 109;
+
+struct VkProgram {
+    inner: SpirvProgram,
+    /// Distinct `(set, binding)` UBO pairs referenced by `uniform_copies`.
+    ubos: Vec<(u32, u32)>,
+    /// Maximum end byte (`(src_word + words) * 4`) read from each UBO.
+    ubo_max_bytes: Vec<usize>,
+    /// `input_mask` bitmask of active vertex input locations.
+    input_mask: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SamplerKey {
+    min: u8,
+    mag: u8,
+    mip: u8,
+    wu: u8,
+    wv: u8,
+    border: u8,
+    min_lod: u32,
+    max_lod: u32,
+    bias: u32,
+    swizzle: [u8; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexImageKey {
+    uid: u64,
+    generation: u64,
+    base_offset: u64,
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    base_layer: u32,
+    layer_count: u32,
+    format: u32,
+    view_type: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexKey {
+    image: TexImageKey,
+    sampler: SamplerKey,
+}
+
+struct CachedTex {
+    key: TexKey,
+    view: SampledImage,
+    _charge: Option<Arc<TextureCharge>>,
+}
+
+struct CachedMultiTex {
+    keys: Vec<TexKey>,
+    view: SampledImage,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MeshKey {
+    prog_id: usize,
+    vb_gens: [u64; abi::MAX_VERTEX_BINDINGS],
+    vb_offsets: [u64; abi::MAX_VERTEX_BINDINGS],
+    vb_strides: [u32; abi::MAX_VERTEX_BINDINGS],
+    vb_rates: [u32; abi::MAX_VERTEX_BINDINGS],
+    vb_divisors: [u32; abi::MAX_VERTEX_BINDINGS],
+    vb_count: u32,
+    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
+    attr_count: u32,
+    ib_gen: u64,
+    ib_offset: u64,
+    index_width: u32,
+    topology: u32,
+    primitive_restart: u32,
+    count: u32,
+    instances: u32,
+    first: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+}
+
+struct MeshSnapshot {
+    /// `(slot_kind: 0=vb, 1=ib, slot_idx, byte_offset, expected_bytes)`
+    spans: Vec<(u8, u8, u64, Vec<u8>)>,
+    last_submit_id: u64,
+}
+
+struct CachedMesh {
+    key_hash: u64,
+    key: MeshKey,
+    mesh: Arc<GeneralMesh>,
+    /// Extracted first-draw xy pair for affine fullscreen-clear check (when `tris == 2`).
+    xy_pair: Option<[[[f32; 2]; 3]; 2]>,
+    snapshot: MeshSnapshot,
+}
+
+fn mesh_key_hash(k: &MeshKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, k.prog_id as u64);
+    mix(&mut h, k.vb_gens[0]);
+    mix(&mut h, k.vb_offsets[0]);
+    mix(&mut h, k.ib_gen);
+    mix(&mut h, k.ib_offset);
+    mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.instances));
+    mix(
+        &mut h,
+        (u64::from(k.first) << 32) | u64::from(k.first_instance),
+    );
+    h
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InlineBuf {
+    Stack([u8; 512], usize),
+    Heap(Vec<u8>),
+}
+
+impl InlineBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Stack(a, n) => &a[..*n],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+    fn read_from(bo: &Buffer, off: u64, len: usize) -> io::Result<Self> {
+        if len <= 512 {
+            let mut a = [0u8; 512];
+            bo.read(off, &mut a[..len])?;
+            Ok(Self::Stack(a, len))
+        } else {
+            let mut v = vec![0u8; len];
+            bo.read(off, &mut v)?;
+            Ok(Self::Heap(v))
+        }
+    }
+}
+
+struct SessionState {
+    inflight: VecDeque<Fence>,
+    active_writes: Vec<ImageWrite>,
+    active_write_dirty: Vec<bool>,
+    last_fence: HashMap<u64, Fence>,
+    /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
+    /// when no draw has modified depth/stencil since the clear.
+    depth_uniform: HashMap<u64, (u32, u8)>,
+    tex_cache: Vec<CachedTex>,
+    multi_tex_cache: Vec<CachedMultiTex>,
+    mesh_cache: Vec<CachedMesh>,
+    mesh_seen: VecDeque<u64>,
+    scratch: Vec<u8>,
+}
+
+struct VkSession {
+    device: Device,
+    pool: BatchPool,
+    budget: Arc<AtomicUsize>,
+    state: Mutex<SessionState>,
+}
+
+impl Drop for VkSession {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.state.lock() {
+            let _ = st.drain_all();
+        }
+    }
+}
+
+impl SessionState {
+    fn release_writes(&mut self, ok: bool) {
+        for (w, dirty) in self
+            .active_writes
+            .drain(..)
+            .zip(self.active_write_dirty.drain(..))
+        {
+            if ok || !dirty {
+                w.complete();
+            }
+        }
+    }
+
+    fn poll_completed(&mut self) -> io::Result<()> {
+        while let Some(front) = self.inflight.front() {
+            match front.status() {
+                Status::Active => break,
+                Status::Success => {
+                    self.inflight.pop_front();
+                }
+                other => {
+                    self.inflight.pop_front();
+                    self.release_writes(false);
+                    self.last_fence.clear();
+                    return Err(io::Error::other(format!("vk fence failed: {other:?}")));
+                }
+            }
+        }
+        // Keep `active_writes` retained across passes within the submission until
+        // `drain_all()` so ring-buffered render targets are not repeatedly released
+        // and re-locked by `SampleReads::acquire_except`.
+        if self.inflight.is_empty() {
+            self.last_fence.clear();
+        }
+        Ok(())
+    }
+
+    fn drain_all(&mut self) -> io::Result<()> {
+        let mut first_err: Option<io::Error> = None;
+        while let Some(f) = self.inflight.pop_front() {
+            if let Err(e) = f.wait(WAIT_TIMEOUT)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        self.last_fence.clear();
+        match first_err {
+            None => {
+                self.release_writes(true);
+                Ok(())
+            }
+            Some(e) => {
+                self.release_writes(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn throttle(&mut self) -> io::Result<()> {
+        self.poll_completed()?;
+        while self.inflight.len() >= MAX_INFLIGHT {
+            if let Some(f) = self.inflight.pop_front()
+                && let Err(e) = f.wait(WAIT_TIMEOUT)
+            {
+                let _ = self.drain_all();
+                return Err(e);
+            }
+        }
+        self.poll_completed()
+    }
+
+    fn try_hold_rt(&mut self, bo: &Buffer) {
+        if self.active_writes.iter().any(|w| w.owns(bo)) {
+            return;
+        }
+        if let Ok(w) = bo.begin_image_write(None) {
+            self.active_writes.push(w);
+            self.active_write_dirty.push(false);
+        }
+    }
+
+    fn ensure_write(&mut self, bo: &Buffer, dirty: bool) -> io::Result<bool> {
+        if let Some(pos) = self.active_writes.iter().position(|w| w.owns(bo)) {
+            if dirty {
+                self.active_write_dirty[pos] = true;
+            }
+            return Ok(false);
+        }
+        match bo.begin_image_write(None) {
+            Ok(w) => {
+                self.active_writes.push(w);
+                self.active_write_dirty.push(dirty);
+                return Ok(true);
+            }
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+            Err(_) => {}
+        }
+        // A prior pass may still hold an `ImageRead` on this BO (or its retirement
+        // thread is dropping it right after setting fence status). Retire only the
+        // oldest in-flight fence(s) needed without dropping unrelated `active_writes`.
+        while let Some(f) = self.inflight.pop_front() {
+            if let Err(e) = f.wait(WAIT_TIMEOUT) {
+                let _ = self.drain_all();
+                return Err(e);
+            }
+            for attempt in 0u32..16 {
+                match bo.begin_image_write(None) {
+                    Ok(w) => {
+                        self.active_writes.push(w);
+                        self.active_write_dirty.push(dirty);
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                    Err(_) if attempt < 4 => std::thread::yield_now(),
+                    Err(_) => std::thread::sleep(Duration::from_micros(50)),
+                }
+            }
+        }
+        self.last_fence.clear();
+        let start = Instant::now();
+        for attempt in 0u32..200 {
+            match bo.begin_image_write(None) {
+                Ok(w) => {
+                    self.active_writes.push(w);
+                    self.active_write_dirty.push(dirty);
+                    return Ok(true);
+                }
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                Err(_) => {
+                    if start.elapsed() > Duration::from_millis(250) {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    if attempt < 8 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                }
+            }
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    fn rollback_new_writes(&mut self, old_len: usize) {
+        let mut dirty_tail = self.active_write_dirty.split_off(old_len);
+        for (w, dirty) in self
+            .active_writes
+            .drain(old_len..)
+            .zip(dirty_tail.drain(..))
+        {
+            if !dirty {
+                w.complete();
+            }
+        }
+    }
+
+    fn record_fence(&mut self, fence: Fence, reservations: &[u64]) {
+        for &res in reservations {
+            self.last_fence.insert(res, fence.clone());
+        }
+        self.inflight.push_back(fence);
+    }
+}
+
+fn copy_uv_shader() -> io::Result<&'static Program> {
+    static COPY_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = COPY_UV.get() {
+        return Ok(p);
+    }
+    let vs = compile_uv_vertex(
+        "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+    )
+    .map_err(io::Error::other)?;
+    let fs = compile_sampled_fragment(
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
+    )
+    .map_err(io::Error::other)?;
+    let program = link(&vs, &fs).map_err(io::Error::other)?;
+    Ok(COPY_UV.get_or_init(|| program))
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x3ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127i32 - 14;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | (0xff << 23) | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn levels_for(size: [u32; 2]) -> u32 {
+    size[0].max(size[1]).checked_ilog2().map_or(0, |n| n + 1)
+}
+
+fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, SamplerKey)> {
+    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+    if tex.has_sampler == 0 {
+        let has_mips = tex.mip_count > 1;
+        let params = SamplerParams {
+            swizzle: tex.swizzle,
+            min_lod: if has_mips { 0.0 } else { -1000.0 },
+            max_lod: if has_mips {
+                tex.mip_count.saturating_sub(1) as f32
+            } else {
+                1000.0
+            },
+            ..SamplerParams::default()
+        };
+        let sampler = Sampler {
+            min: Filter::Nearest,
+            mag: Filter::Nearest,
+            mip: has_mips.then_some(Filter::Nearest),
+            wrap: [Wrap::Clamp; 2],
+        };
+        let key = SamplerKey {
+            min: 0,
+            mag: 0,
+            mip: u8::from(has_mips),
+            wu: 2,
+            wv: 2,
+            border: 0,
+            min_lod: params.min_lod.to_bits(),
+            max_lod: params.max_lod.to_bits(),
+            bias: params.bias.to_bits(),
+            swizzle: tex.swizzle,
+        };
+        return Ok((sampler, params, key));
+    }
+    let s = &tex.sampler;
+    let filter = |v: u32| match v {
+        0 => Ok(Filter::Nearest),
+        1 => Ok(Filter::Linear),
+        _ => Err(inv()),
+    };
+    let wrap = |v: u32| match v {
+        0 => Ok(Wrap::Repeat),
+        1 => Ok(Wrap::Mirrored),
+        2 => Ok(Wrap::Clamp),
+        3 => Ok(Wrap::Border),
+        _ => Err(inv()),
+    };
+    let border = match s.border_color {
+        0 => [0.0; 4],
+        2 => [0.0, 0.0, 0.0, 1.0],
+        4 => [1.0; 4],
+        _ => [0.0; 4],
+    };
+    let wrap = [wrap(s.address_u)?, wrap(s.address_v)?];
+    let sampler = Sampler {
+        min: filter(s.min_filter)?,
+        mag: filter(s.mag_filter)?,
+        mip: (tex.mip_count > 1).then_some(filter(s.mipmap_mode)?),
+        wrap,
+    };
+    let (min_lod, max_lod, bias) = if sampler.mip.is_some() {
+        (s.min_lod, s.max_lod, s.mip_lod_bias)
+    } else {
+        (-1000.0, 1000.0, 0.0)
+    };
+    let border = if wrap[0] == Wrap::Border || wrap[1] == Wrap::Border {
+        border
+    } else {
+        [0.0; 4]
+    };
+    let params = SamplerParams {
+        min_lod,
+        max_lod,
+        bias,
+        border,
+        swizzle: tex.swizzle,
+    };
+    params.validate().map_err(|_| inv())?;
+    let key = SamplerKey {
+        min: s.min_filter as u8,
+        mag: s.mag_filter as u8,
+        mip: if sampler.mip.is_some() {
+            s.mipmap_mode as u8 + 1
+        } else {
+            0
+        },
+        wu: s.address_u as u8,
+        wv: s.address_v as u8,
+        border: s.border_color as u8,
+        min_lod: s.min_lod.to_bits(),
+        max_lod: s.max_lod.to_bits(),
+        bias: s.mip_lod_bias.to_bits(),
+        swizzle: tex.swizzle,
+    };
+    Ok((sampler, params, key))
+}
+
+fn format_src_bpp(fmt: u32) -> io::Result<usize> {
+    match fmt {
+        VK_FMT_R8_UNORM => Ok(1),
+        VK_FMT_R8G8_UNORM => Ok(2),
+        VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_R8G8B8A8_SRGB
+        | VK_FMT_B8G8R8A8_UNORM
+        | VK_FMT_R16G16_SFLOAT => Ok(4),
+        VK_FMT_R16G16B16A16_SFLOAT => Ok(8),
+        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
+fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io::Result<Vec<u8>> {
+    match fmt {
+        VK_FMT_R8_UNORM => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let r = src[y * pitch + x];
+                    let d = (y * w + x) * 4;
+                    out[d] = r;
+                    out[d + 3] = 255;
+                }
+            }
+            Ok(out)
+        }
+        VK_FMT_R8G8_UNORM => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = y * pitch + x * 2;
+                    let d = (y * w + x) * 4;
+                    out[d] = src[s];
+                    out[d + 1] = src[s + 1];
+                    out[d + 3] = 255;
+                }
+            }
+            Ok(out)
+        }
+        VK_FMT_B8G8R8A8_UNORM => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = y * pitch + x * 4;
+                    let d = (y * w + x) * 4;
+                    out[d] = src[s + 2];
+                    out[d + 1] = src[s + 1];
+                    out[d + 2] = src[s];
+                    out[d + 3] = src[s + 3];
+                }
+            }
+            Ok(out)
+        }
+        VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_R8G8B8A8_SRGB
+        | VK_FMT_R16G16_SFLOAT
+        | VK_FMT_R16G16B16A16_SFLOAT => {
+            let bpp = format_src_bpp(fmt)?;
+            let row = w * bpp;
+            if pitch == row && src.len() >= row * h {
+                Ok(src[..row * h].to_vec())
+            } else {
+                let mut out = vec![0u8; row * h];
+                for y in 0..h {
+                    out[y * row..y * row + row].copy_from_slice(&src[y * pitch..y * pitch + row]);
+                }
+                Ok(out)
+            }
+        }
+        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
+fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
+    match fmt {
+        VK_FMT_R8_UNORM | VK_FMT_R8G8_UNORM | VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => {
+            Ok((TextureFormat::Rgba8, false))
+        }
+        VK_FMT_R8G8B8A8_SRGB => Ok((TextureFormat::Rgba8, true)),
+        VK_FMT_R16G16_SFLOAT => Ok((TextureFormat::Rg16Float, false)),
+        VK_FMT_R16G16B16A16_SFLOAT => Ok((TextureFormat::Rgba16Float, false)),
+        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+}
+
+fn resolve_single_texture(
+    device: &Device,
+    budget: &Arc<AtomicUsize>,
+    st: &mut SessionState,
+    tex: &abi::BoundTexture,
+) -> io::Result<(SampledImage, TexKey, Option<u64>)> {
+    if tex.bo.is_null() || !tex.bo.cast::<Buffer>().is_aligned() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: caller keeps BO handle live across the FFI call.
+    let bo = unsafe { &*tex.bo.cast::<Buffer>() };
+    let (sampler, params, skey) = map_sampler(tex)?;
+    let ikey = TexImageKey {
+        uid: tex.image_uid,
+        generation: tex.image_gen,
+        base_offset: tex.mip_offsets[0],
+        width: tex.width,
+        height: tex.height,
+        mip_count: tex.mip_count,
+        base_layer: tex.base_layer,
+        layer_count: tex.layer_count,
+        format: tex.format,
+        view_type: tex.view_type,
+    };
+    let key = TexKey {
+        image: ikey,
+        sampler: skey,
+    };
+    let rt_direct = tex.is_render_target != 0
+        && tex.view_type == abi::VIEW_TYPE_2D
+        && tex.mip_count == 1
+        && tex.layer_count == 1
+        && tex.base_layer == 0
+        && matches!(
+            tex.format,
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM | VK_FMT_R16G16_SFLOAT
+        );
+    if rt_direct {
+        let fourcc = match tex.format {
+            VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
+            VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
+            _ => u32::from_le_bytes(*b"AB24"),
+        };
+        let mut view = device.sample_linear_with_sampler(
+            bo,
+            tex.mip_offsets[0] as u32,
+            [tex.width, tex.height],
+            tex.mip_pitches[0],
+            fourcc,
+            sampler,
+        )?;
+        if params != SamplerParams::default() {
+            view = device.resample(&view, sampler, params)?;
+        }
+        return Ok((view, key, Some(bo.mapping().reservation)));
+    }
+    // Check exact cache hit.
+    if let Some(pos) = st.tex_cache.iter().position(|e| e.key == key) {
+        if pos != 0 {
+            let e = st.tex_cache.remove(pos);
+            let view = e.view.clone();
+            st.tex_cache.insert(0, e);
+            return Ok((view, key, None));
+        }
+        return Ok((st.tex_cache[0].view.clone(), key, None));
+    }
+    // Check same-image hit with different sampler (resample shares texel BO,
+    // which already carries `base_view`'s texture charge).
+    if let Some(pos) = st.tex_cache.iter().position(|e| e.key.image == ikey) {
+        let base_view = st.tex_cache[pos].view.clone();
+        let view = device.resample(&base_view, sampler, params)?;
+        if st.tex_cache.len() >= TEX_CACHE_CAP {
+            st.tex_cache.pop();
+        }
+        st.tex_cache.insert(
+            0,
+            CachedTex {
+                key,
+                view: view.clone(),
+                _charge: None,
+            },
+        );
+        return Ok((view, key, None));
+    }
+    // Static / uploaded texture: read linear bytes from `bo` and upload.
+    if st.active_writes.iter().any(|w| w.owns(bo)) {
+        st.drain_all()?;
+    }
+    let (fmt, srgb) = target_tex_format(tex.format)?;
+    let (view, charge) = if matches!(tex.view_type, abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE) {
+        let layers = tex.layer_count as usize;
+        if !(1..=abi::MAX_MIPS).contains(&layers) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let w = tex.width as usize;
+        let h = tex.height as usize;
+        let pitch = tex.mip_pitches[0] as usize;
+        let mut owned = Vec::with_capacity(layers);
+        let plane_bytes = pitch * h;
+        st.scratch.resize(plane_bytes, 0);
+        for l in 0..layers {
+            let off = tex.mip_offsets[0] + u64::from(tex.base_layer + l as u32) * tex.layer_stride;
+            bo.read(off, &mut st.scratch[..plane_bytes])?;
+            owned.push(convert_texels(
+                tex.format,
+                &st.scratch[..plane_bytes],
+                w,
+                h,
+                pitch,
+            )?);
+        }
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let img = device.upload_array_with_format(
+            [tex.width, tex.height],
+            &refs,
+            sampler,
+            params,
+            fmt,
+            srgb,
+        )?;
+        (img, None)
+    } else {
+        let mips = tex.mip_count as usize;
+        if !(1..=abi::MAX_MIPS).contains(&mips) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let mut owned = Vec::with_capacity(mips);
+        for m in 0..mips {
+            let w = (tex.width >> m).max(1) as usize;
+            let h = (tex.height >> m).max(1) as usize;
+            let pitch = tex.mip_pitches[m] as usize;
+            let plane_bytes = pitch * h;
+            if st.scratch.len() < plane_bytes {
+                st.scratch.resize(plane_bytes, 0);
+            }
+            let off = tex.mip_offsets[m] + u64::from(tex.base_layer) * tex.layer_stride;
+            bo.read(off, &mut st.scratch[..plane_bytes])?;
+            owned.push(convert_texels(
+                tex.format,
+                &st.scratch[..plane_bytes],
+                w,
+                h,
+                pitch,
+            )?);
+        }
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let use_utiled = fmt == TextureFormat::Rgba8
+            && !srgb
+            && tex.width >= 32
+            && tex.height >= 32
+            && (tex.mip_count == 1 || tex.mip_count == levels_for([tex.width, tex.height]));
+        if use_utiled
+            && let Ok(bytes) = utiled_texture_bytes([tex.width, tex.height], mips)
+            && let Ok(charge) =
+                TextureCharge::reserve(budget, TEX_BUDGET_BYTES, bytes, device.info().page_size)
+            && let Ok(img) =
+                device.upload_utiled_rgba8([tex.width, tex.height], &refs, sampler, params, &charge)
+        {
+            (img, Some(charge))
+        } else {
+            let img = device.upload_levels_with_format(
+                [tex.width, tex.height],
+                &refs,
+                sampler,
+                params,
+                fmt,
+                srgb,
+            )?;
+            (img, None)
+        }
+    };
+    // Evict stale generations for the same `uid`.
+    st.tex_cache
+        .retain(|e| e.key.image.uid != tex.image_uid || e.key.image.generation == tex.image_gen);
+    if st.tex_cache.len() >= TEX_CACHE_CAP {
+        st.tex_cache.pop();
+    }
+    st.tex_cache.insert(
+        0,
+        CachedTex {
+            key,
+            view: view.clone(),
+            _charge: charge,
+        },
+    );
+    Ok((view, key, None))
+}
+
+fn resolve_draw_texture(
+    device: &Device,
+    budget: &Arc<AtomicUsize>,
+    st: &mut SessionState,
+    textures: &[abi::BoundTexture],
+    sampled_rt_res: &mut Vec<(u64, Handle)>,
+) -> io::Result<Option<SampledImage>> {
+    if textures.is_empty() {
+        return Ok(None);
+    }
+    if textures.len() == 1 {
+        let (view, _, rt) = resolve_single_texture(device, budget, st, &textures[0])?;
+        if let Some(r) = rt {
+            sampled_rt_res.push((r, textures[0].bo));
+        }
+        return Ok(Some(view));
+    }
+    let mut views = Vec::with_capacity(textures.len());
+    let mut keys = Vec::with_capacity(textures.len());
+    let mut all_static = true;
+    for t in textures {
+        let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
+        if let Some(r) = rt {
+            sampled_rt_res.push((r, t.bo));
+            all_static = false;
+        }
+        views.push(v);
+        keys.push(k);
+    }
+    if all_static && let Some(pos) = st.multi_tex_cache.iter().position(|e| e.keys == keys) {
+        if pos != 0 {
+            let e = st.multi_tex_cache.remove(pos);
+            let v = e.view.clone();
+            st.multi_tex_cache.insert(0, e);
+            return Ok(Some(v));
+        }
+        return Ok(Some(st.multi_tex_cache[0].view.clone()));
+    }
+    let refs: Vec<&SampledImage> = views.iter().collect();
+    let combined = device.sample_multi(&refs)?;
+    if all_static {
+        if st.multi_tex_cache.len() >= MULTI_TEX_CACHE_CAP {
+            st.multi_tex_cache.pop();
+        }
+        st.multi_tex_cache.insert(
+            0,
+            CachedMultiTex {
+                keys,
+                view: combined.clone(),
+            },
+        );
+    }
+    Ok(Some(combined))
+}
+
+fn attr_size(fmt: u32) -> io::Result<usize> {
+    Ok(match fmt {
+        VK_FMT_R8_UNORM => 1,
+        VK_FMT_R8G8_UNORM | VK_FMT_R16_SFLOAT => 2,
+        VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_R16G16_SFLOAT
+        | VK_FMT_R32_UINT
+        | VK_FMT_R32_SINT
+        | VK_FMT_R32_SFLOAT => 4,
+        VK_FMT_R16G16B16A16_SFLOAT
+        | VK_FMT_R32G32_UINT
+        | VK_FMT_R32G32_SINT
+        | VK_FMT_R32G32_SFLOAT => 8,
+        VK_FMT_R32G32B32_SFLOAT => 12,
+        VK_FMT_R32G32B32A32_UINT | VK_FMT_R32G32B32A32_SINT | VK_FMT_R32G32B32A32_SFLOAT => 16,
+        _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+    })
+}
+
+#[inline]
+fn decode_attr_bytes(fmt: u32, src: &[u8], is_int: bool) -> [u8; 16] {
+    let mut out = if is_int {
+        let mut b = [0u8; 16];
+        b[12..16].copy_from_slice(&1u32.to_le_bytes());
+        b
+    } else {
+        let mut b = [0u8; 16];
+        b[12..16].copy_from_slice(&1.0f32.to_le_bytes());
+        b
+    };
+    let put_f = |o: &mut [u8; 16], lane: usize, v: f32| {
+        o[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    match fmt {
+        VK_FMT_R32_SFLOAT | VK_FMT_R32_UINT | VK_FMT_R32_SINT => {
+            out[0..4].copy_from_slice(&src[0..4]);
+        }
+        VK_FMT_R32G32_SFLOAT | VK_FMT_R32G32_UINT | VK_FMT_R32G32_SINT => {
+            out[0..8].copy_from_slice(&src[0..8]);
+        }
+        VK_FMT_R32G32B32_SFLOAT => {
+            out[0..12].copy_from_slice(&src[0..12]);
+        }
+        VK_FMT_R32G32B32A32_SFLOAT | VK_FMT_R32G32B32A32_UINT | VK_FMT_R32G32B32A32_SINT => {
+            out[0..16].copy_from_slice(&src[0..16]);
+        }
+        VK_FMT_R16_SFLOAT => {
+            put_f(
+                &mut out,
+                0,
+                f16_to_f32(u16::from_le_bytes([src[0], src[1]])),
+            );
+        }
+        VK_FMT_R16G16_SFLOAT => {
+            put_f(
+                &mut out,
+                0,
+                f16_to_f32(u16::from_le_bytes([src[0], src[1]])),
+            );
+            put_f(
+                &mut out,
+                1,
+                f16_to_f32(u16::from_le_bytes([src[2], src[3]])),
+            );
+        }
+        VK_FMT_R16G16B16A16_SFLOAT => {
+            for i in 0..4 {
+                put_f(
+                    &mut out,
+                    i,
+                    f16_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]])),
+                );
+            }
+        }
+        VK_FMT_R8_UNORM => {
+            put_f(&mut out, 0, f32::from(src[0]) / 255.0);
+        }
+        VK_FMT_R8G8_UNORM => {
+            put_f(&mut out, 0, f32::from(src[0]) / 255.0);
+            put_f(&mut out, 1, f32::from(src[1]) / 255.0);
+        }
+        VK_FMT_R8G8B8A8_UNORM => {
+            for (i, &byte) in src.iter().take(4).enumerate() {
+                put_f(&mut out, i, f32::from(byte) / 255.0);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn map_compare(v: u32) -> Compare {
+    match v {
+        0 => Compare::Never,
+        1 => Compare::Less,
+        2 => Compare::Equal,
+        3 => Compare::LessEqual,
+        4 => Compare::Greater,
+        5 => Compare::NotEqual,
+        6 => Compare::GreaterEqual,
+        _ => Compare::Always,
+    }
+}
+
+fn map_stencil_op(v: u32) -> StencilOp {
+    match v {
+        0 => StencilOp::Keep,
+        1 => StencilOp::Zero,
+        2 => StencilOp::Replace,
+        3 => StencilOp::IncrementClamp,
+        4 => StencilOp::DecrementClamp,
+        5 => StencilOp::Invert,
+        6 => StencilOp::IncrementWrap,
+        7 => StencilOp::DecrementWrap,
+        _ => StencilOp::Keep,
+    }
+}
+
+fn map_factor(v: u8) -> Factor {
+    match v {
+        0 => Factor::Zero,
+        1 => Factor::One,
+        2 => Factor::SrcColor,
+        3 => Factor::OneMinusSrcColor,
+        4 => Factor::DstColor,
+        5 => Factor::OneMinusDstColor,
+        6 => Factor::SrcAlpha,
+        7 => Factor::OneMinusSrcAlpha,
+        8 => Factor::DstAlpha,
+        9 => Factor::OneMinusDstAlpha,
+        10 => Factor::ConstantColor,
+        11 => Factor::OneMinusConstantColor,
+        12 => Factor::ConstantAlpha,
+        13 => Factor::OneMinusConstantAlpha,
+        14 => Factor::SrcAlphaSaturate,
+        15 => Factor::Src1Color,
+        16 => Factor::OneMinusSrc1Color,
+        17 => Factor::Src1Alpha,
+        18 => Factor::OneMinusSrc1Alpha,
+        _ => Factor::One,
+    }
+}
+
+fn map_blend_op(v: u8) -> Equation {
+    match v {
+        0 => Equation::Add,
+        1 => Equation::Subtract,
+        2 => Equation::ReverseSubtract,
+        3 => Equation::Min,
+        4 => Equation::Max,
+        _ => Equation::Add,
+    }
+}
+
+fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
+    if b.enable == 0 {
+        return BlendMode::Replace;
+    }
+    let rgb = Channel {
+        src: map_factor(b.src_rgb),
+        dst: map_factor(b.dst_rgb),
+        equation: map_blend_op(b.op_rgb),
+    };
+    let alpha = Channel {
+        src: map_factor(b.src_a),
+        dst: map_factor(b.dst_a),
+        equation: map_blend_op(b.op_a),
+    };
+    if let Some(mode) = BlendMode::from_channels(rgb, alpha) {
+        return mode;
+    }
+    BlendMode::Arithmetic(Arithmetic {
+        rgb,
+        alpha,
+        constant: constants.map(|v| v.clamp(0.0, 1.0).to_bits()),
+    })
+}
+
+fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
+    let mut xs = [0.0f32; 2];
+    let mut xn = 0usize;
+    let mut ys = [0.0f32; 2];
+    let mut yn = 0usize;
+    let eps = 1e-4f32;
+    for tri in &tris {
+        for &[x, y] in tri {
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            if !xs[..xn].iter().any(|&v| (v - x).abs() <= eps) {
+                if xn >= 2 {
+                    return false;
+                }
+                xs[xn] = x;
+                xn += 1;
+            }
+            if !ys[..yn].iter().any(|&v| (v - y).abs() <= eps) {
+                if yn >= 2 {
+                    return false;
+                }
+                ys[yn] = y;
+                yn += 1;
+            }
+        }
+    }
+    if xn != 2 || yn != 2 {
+        return false;
+    }
+    let (x0, x1) = if xs[0] < xs[1] {
+        (xs[0], xs[1])
+    } else {
+        (xs[1], xs[0])
+    };
+    let (y0, y1) = if ys[0] < ys[1] {
+        (ys[0], ys[1])
+    } else {
+        (ys[1], ys[0])
+    };
+    if x0 > -1.0 + eps || x1 < 1.0 - eps || y0 > -1.0 + eps || y1 < 1.0 - eps {
+        return false;
+    }
+    let area = |t: [[f32; 2]; 3]| -> f32 {
+        0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+            - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
+            .abs()
+    };
+    let a0 = area(tris[0]);
+    let a1 = area(tris[1]);
+    let rect_area = (x1 - x0) * (y1 - y0);
+    if a0 <= eps || a1 <= eps || ((a0 + a1) - rect_area).abs() > eps * rect_area.max(1.0) {
+        return false;
+    }
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    corners.iter().all(|c| {
+        tris.iter()
+            .flatten()
+            .any(|p| (p[0] - c[0]).abs() <= eps && (p[1] - c[1]).abs() <= eps)
+    })
+}
+
+fn build_uniforms(
+    prog: &VkProgram,
+    ubos: &[abi::BoundUbo],
+    scratch: &mut Vec<u8>,
+) -> io::Result<Vec<f32>> {
+    let n_words = prog.inner.program.uniform_words();
+    let mut words = vec![0.0f32; n_words];
+    if prog.ubos.is_empty() {
+        return Ok(words);
+    }
+    // Read each distinct referenced UBO once (contiguous span up to `max_bytes`).
+    let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(prog.ubos.len());
+    scratch.clear();
+    for (&(set, binding), &max_b) in prog.ubos.iter().zip(&prog.ubo_max_bytes) {
+        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        // SAFETY: caller keeps BO live during submission.
+        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+        let to_read = max_b
+            .min(bound.range as usize)
+            .min(bo.size().saturating_sub(bound.offset) as usize);
+        let start = scratch.len();
+        scratch.resize(start + max_b, 0);
+        if to_read > 0 {
+            bo.read(bound.offset, &mut scratch[start..start + to_read])?;
+        }
+        slices.push((set, binding, start, max_b));
+    }
+    for copy in &prog.inner.uniform_copies {
+        if let Some(&(_, _, start, len)) = slices
+            .iter()
+            .find(|&&(s, b, _, _)| s == copy.set && b == copy.binding)
+        {
+            for w in 0..copy.words as usize {
+                let s_off = (copy.src_word as usize + w) * 4;
+                let d_idx = copy.dst_word as usize + w;
+                if s_off + 4 <= len && d_idx < n_words {
+                    let bits = u32::from_le_bytes([
+                        scratch[start + s_off],
+                        scratch[start + s_off + 1],
+                        scratch[start + s_off + 2],
+                        scratch[start + s_off + 3],
+                    ]);
+                    words[d_idx] = f32::from_bits(bits);
+                }
+            }
+        }
+    }
+    Ok(words)
+}
+
+fn read_indices_as_tris(
+    draw: &abi::DrawDesc,
+    ib_bytes: Option<&[u8]>,
+) -> io::Result<(Vec<u32>, u32)> {
+    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+    let mut raw: Vec<u32> = Vec::with_capacity(draw.count as usize);
+    let restart_val = if draw.index_width == 2 {
+        u32::from(u16::MAX)
+    } else {
+        u32::MAX
+    };
+    if let Some(bytes) = ib_bytes {
+        let w = draw.index_width as usize;
+        if w != 2 && w != 4 {
+            return Err(inv());
+        }
+        let need = (draw.count as usize) * w;
+        if bytes.len() < need {
+            return Err(inv());
+        }
+        if w == 2 {
+            for i in 0..draw.count as usize {
+                raw.push(u32::from(u16::from_le_bytes([
+                    bytes[i * 2],
+                    bytes[i * 2 + 1],
+                ])));
+            }
+        } else {
+            for i in 0..draw.count as usize {
+                raw.push(u32::from_le_bytes([
+                    bytes[i * 4],
+                    bytes[i * 4 + 1],
+                    bytes[i * 4 + 2],
+                    bytes[i * 4 + 3],
+                ]));
+            }
+        }
+    } else {
+        for i in 0..draw.count {
+            raw.push(draw.first + i);
+        }
+    }
+    let is_indexed = ib_bytes.is_some();
+    let restart = is_indexed && draw.primitive_restart != 0;
+    let mut tris: Vec<u32> = Vec::new();
+    let mut max_v: u32 = 0;
+    let push_v = |v: u32, tris: &mut Vec<u32>, max_v: &mut u32| -> io::Result<()> {
+        let vi = if is_indexed {
+            let signed = i64::from(v) + i64::from(draw.vertex_offset);
+            u32::try_from(signed).map_err(|_| inv())?
+        } else {
+            v
+        };
+        if vi > *max_v {
+            *max_v = vi;
+        }
+        tris.push(vi);
+        Ok(())
+    };
+    match draw.topology {
+        3 => {
+            // TRIANGLE_LIST
+            let mut run = [0u32; 3];
+            let mut rlen = 0usize;
+            for v in raw {
+                if restart && v == restart_val {
+                    rlen = 0;
+                    continue;
+                }
+                run[rlen] = v;
+                rlen += 1;
+                if rlen == 3 {
+                    push_v(run[0], &mut tris, &mut max_v)?;
+                    push_v(run[1], &mut tris, &mut max_v)?;
+                    push_v(run[2], &mut tris, &mut max_v)?;
+                    rlen = 0;
+                }
+            }
+        }
+        4 => {
+            // TRIANGLE_STRIP (Vulkan §21.1.5: odd triangle flips (i, i+2, i+1))
+            let mut prev0 = 0u32;
+            let mut prev1 = 0u32;
+            let mut rlen = 0usize;
+            for v in raw {
+                if restart && v == restart_val {
+                    rlen = 0;
+                    continue;
+                }
+                if rlen < 2 {
+                    if rlen == 0 {
+                        prev0 = v;
+                    } else {
+                        prev1 = v;
+                    }
+                    rlen += 1;
+                } else {
+                    let tri_idx = rlen - 2;
+                    if (tri_idx & 1) == 0 {
+                        push_v(prev0, &mut tris, &mut max_v)?;
+                        push_v(prev1, &mut tris, &mut max_v)?;
+                        push_v(v, &mut tris, &mut max_v)?;
+                    } else {
+                        push_v(prev0, &mut tris, &mut max_v)?;
+                        push_v(v, &mut tris, &mut max_v)?;
+                        push_v(prev1, &mut tris, &mut max_v)?;
+                    }
+                    prev0 = prev1;
+                    prev1 = v;
+                    rlen += 1;
+                }
+            }
+        }
+        _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+    }
+    Ok((tris, max_v))
+}
+
+struct PreparedDraw<'a> {
+    prog: &'a VkProgram,
+    desc: &'a abi::DrawDesc,
+    uniforms: Vec<f32>,
+    texture: Option<SampledImage>,
+    state: RasterState,
+    blends: [BlendMode; 8],
+    masks: [u8; 8],
+    mesh: Option<Arc<GeneralMesh>>,
+    xy_pair: Option<[[[f32; 2]; 3]; 2]>,
+}
+
+fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Vec<u8>) -> bool {
+    for (kind, slot, off, expected) in &snap.spans {
+        let bo_h = if *kind == 0 {
+            draw.vbs[*slot as usize].bo
+        } else {
+            draw.ib_bo
+        };
+        if bo_h.is_null() {
+            return false;
+        }
+        // SAFETY: caller keeps BO live during submission.
+        let bo = unsafe { &*bo_h.cast::<Buffer>() };
+        if scratch.len() < expected.len() {
+            scratch.resize(expected.len(), 0);
+        }
+        if bo.read(*off, &mut scratch[..expected.len()]).is_err() {
+            return false;
+        }
+        if &scratch[..expected.len()] != expected.as_slice() {
+            return false;
+        }
+    }
+    true
+}
+
+type XyPair = [[[f32; 2]; 3]; 2];
+type MeshResult = Option<(Arc<GeneralMesh>, Option<XyPair>)>;
+
+fn build_or_get_mesh(
+    st: &mut SessionState,
+    submit_id: u64,
+    prog: &VkProgram,
+    draw: &abi::DrawDesc,
+    want_xy_pair: bool,
+) -> io::Result<MeshResult> {
+    let n_attrs = prog.inner.inputs.len();
+    if draw.instances == 0 || draw.count < 3 || n_attrs == 0 || n_attrs > 8 {
+        return Ok(None);
+    }
+    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
+    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
+    let mut vb_gens = [0u64; abi::MAX_VERTEX_BINDINGS];
+    let mut vb_offsets = [0u64; abi::MAX_VERTEX_BINDINGS];
+    let mut vb_strides = [0u32; abi::MAX_VERTEX_BINDINGS];
+    let mut vb_rates = [0u32; abi::MAX_VERTEX_BINDINGS];
+    let mut vb_divisors = [0u32; abi::MAX_VERTEX_BINDINGS];
+    for i in 0..vb_count {
+        let vb = &draw.vbs[i];
+        if !vb.bo.is_null() && vb.bo.cast::<Buffer>().is_aligned() {
+            // SAFETY: caller keeps BO live during submission.
+            vb_gens[i] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
+        }
+        vb_offsets[i] = vb.offset;
+        vb_strides[i] = vb.stride;
+        vb_rates[i] = vb.rate;
+        vb_divisors[i] = vb.divisor.max(1);
+    }
+    let ib_gen = if !draw.ib_bo.is_null() && draw.ib_bo.cast::<Buffer>().is_aligned() {
+        // SAFETY: caller keeps BO live during submission.
+        unsafe { &*draw.ib_bo.cast::<Buffer>() }.generation()
+    } else {
+        0
+    };
+    let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
+    attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
+    let key = MeshKey {
+        prog_id: std::ptr::from_ref(prog) as usize,
+        vb_gens,
+        vb_offsets,
+        vb_strides,
+        vb_rates,
+        vb_divisors,
+        vb_count: vb_count as u32,
+        attrs: attrs_norm,
+        attr_count: attr_count as u32,
+        ib_gen,
+        ib_offset: draw.ib_offset,
+        index_width: draw.index_width,
+        topology: draw.topology,
+        primitive_restart: draw.primitive_restart,
+        count: draw.count,
+        instances: draw.instances,
+        first: draw.first,
+        vertex_offset: draw.vertex_offset,
+        first_instance: draw.first_instance,
+    };
+    let key_hash = mesh_key_hash(&key);
+    if let Some(pos) = st
+        .mesh_cache
+        .iter()
+        .position(|e| e.key_hash == key_hash && e.key == key)
+    {
+        let same_submit = st.mesh_cache[pos].snapshot.last_submit_id == submit_id;
+        let valid = if same_submit {
+            true
+        } else {
+            let entry = &st.mesh_cache[pos];
+            validate_snapshot(draw, &entry.snapshot, &mut st.scratch)
+        };
+        if valid {
+            st.mesh_cache[pos].snapshot.last_submit_id = submit_id;
+            if pos != 0 {
+                let e = st.mesh_cache.remove(pos);
+                let out = (e.mesh.clone(), e.xy_pair);
+                st.mesh_cache.insert(0, e);
+                return Ok(Some(out));
+            }
+            let e = &st.mesh_cache[0];
+            return Ok(Some((e.mesh.clone(), e.xy_pair)));
+        } else {
+            st.mesh_cache.remove(pos);
+        }
+    }
+
+    // Read index buffer if indexed. Use a 2-hit admission filter so one-shot
+    // streaming vertex buffers do not churn `mesh_cache` or clone snapshots.
+    let seen_before = st.mesh_seen.contains(&key_hash);
+    if !seen_before {
+        if st.mesh_seen.len() >= MESH_CACHE_CAP {
+            st.mesh_seen.pop_front();
+        }
+        st.mesh_seen.push_back(key_hash);
+    }
+    let mut spans: Vec<(u8, u8, u64, Vec<u8>)> = Vec::new();
+    let mut total_snap = 0usize;
+    let mut cacheable = seen_before;
+    let ib_data = if !draw.ib_bo.is_null() {
+        let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+        let start = draw.ib_offset + u64::from(draw.first) * u64::from(draw.index_width);
+        let len = (draw.count as usize) * (draw.index_width as usize);
+        if start + len as u64 > draw.ib_end || start + len as u64 > bo.size() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let buf = InlineBuf::read_from(bo, start, len)?;
+        if cacheable {
+            total_snap += len;
+            if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
+                spans.push((1, 0, start, buf.as_slice().to_vec()));
+            } else {
+                cacheable = false;
+                spans.clear();
+            }
+        }
+        Some(buf)
+    } else {
+        None
+    };
+
+    let (tris, max_v) = read_indices_as_tris(draw, ib_data.as_ref().map(InlineBuf::as_slice))?;
+    if tris.is_empty() {
+        return Ok(None);
+    }
+    if usize::from(u16::MAX) <= max_v as usize {
+        // Fallback to non-indexed expansion when vertex index exceeds u16::MAX.
+        return Ok(None);
+    }
+    let n_verts = (max_v as usize + 1).max(3);
+    let instances = draw.instances as usize;
+
+    // Map each shader input `(loc, hw_idx, comps, is_int)` to `(vb_idx, attr)`.
+    let mut slot_bind: Vec<(usize, abi::VertexAttr, bool)> = Vec::with_capacity(n_attrs);
+    let mut inst_mask: u8 = 0;
+    for &(loc, _hw, _comps, is_int) in &prog.inner.inputs {
+        let Some(&attr) = attrs_norm[..attr_count].iter().find(|a| a.location == loc) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let Some(vb_idx) = (0..vb_count).find(|&i| draw.vbs[i].binding == attr.binding) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let slot = slot_bind.len();
+        if instances > 1 && draw.vbs[vb_idx].rate == 1 {
+            inst_mask |= 1 << slot;
+        }
+        slot_bind.push((vb_idx, attr, is_int));
+    }
+
+    // Read needed contiguous slice of each referenced VB.
+    let mut vb_data: [Option<(u64, InlineBuf)>; abi::MAX_VERTEX_BINDINGS] =
+        std::array::from_fn(|_| None);
+    for &(vb_idx, attr, _) in &slot_bind {
+        if vb_data[vb_idx].is_some() {
+            continue;
+        }
+        let vb = &draw.vbs[vb_idx];
+        if vb.bo.is_null() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let bo = unsafe { &*vb.bo.cast::<Buffer>() };
+        let max_elem = if vb.rate == 1 {
+            let div = vb.divisor.max(1);
+            (draw.first_instance + draw.instances - 1) / div
+        } else {
+            max_v
+        };
+        let min_elem = if vb.rate == 1 {
+            let div = vb.divisor.max(1);
+            draw.first_instance / div
+        } else {
+            0
+        };
+        let asz = attr_size(attr.format)? as u64;
+        // Find widest attr end on this VB.
+        let mut max_attr_end = u64::from(attr.offset) + asz;
+        for &(vi2, a2, _) in &slot_bind {
+            if vi2 == vb_idx {
+                max_attr_end =
+                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
+            }
+        }
+        let byte_start = u64::from(min_elem) * u64::from(vb.stride);
+        let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
+        let len = (byte_end - byte_start) as usize;
+        let abs_start = vb.offset + byte_start;
+        if abs_start + len as u64 > vb.end || abs_start + len as u64 > bo.size() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let buf = InlineBuf::read_from(bo, abs_start, len)?;
+        if cacheable {
+            total_snap += len;
+            if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
+                spans.push((0, vb_idx as u8, abs_start, buf.as_slice().to_vec()));
+            } else {
+                cacheable = false;
+                spans.clear();
+            }
+        }
+        vb_data[vb_idx] = Some((byte_start, buf));
+    }
+
+    let indices_len = tris.len();
+    let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
+        GeneralMesh::staged_layout_instanced(
+            n_verts,
+            indices_len,
+            instances,
+            n_attrs as u8,
+            inst_mask,
+        )
+    else {
+        return Ok(None);
+    };
+    let mut staged = GeneralMesh::take_staged_buf(total_bytes)?;
+    staged.resize(total_bytes, 0);
+
+    let mut v_slot = 0usize;
+    let mut i_slot = 0usize;
+    for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
+        let vb = &draw.vbs[vb_idx];
+        let (base_rel, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
+        let buf = buf_ref.as_slice();
+        let stride = vb.stride as usize;
+        let aoff = attr.offset as usize;
+        if instances > 1 && (inst_mask & (1 << slot)) != 0 {
+            let div = vb.divisor.max(1) as usize;
+            for inst in 0..instances {
+                let elem = (draw.first_instance as usize + inst) / div;
+                let rel = elem * stride + aoff - *base_rel as usize;
+                let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
+                let dst = i_off + inst * i_stride + i_slot * 16;
+                staged[dst..dst + 16].copy_from_slice(&packed);
+            }
+            i_slot += 1;
+        } else if vb.rate == 1 {
+            // `instances == 1`: replicate instance attribute into every vertex.
+            let div = vb.divisor.max(1) as usize;
+            let elem = (draw.first_instance as usize) / div;
+            let rel = elem * stride + aoff - *base_rel as usize;
+            let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
+            for v in 0..n_verts {
+                let dst = v * v_stride + v_slot * 16;
+                staged[dst..dst + 16].copy_from_slice(&packed);
+            }
+            v_slot += 1;
+        } else {
+            // Fast path for tightly packed R32G32B32A32 / R32G32B32 / R32G32.
+            let count_v = (max_v as usize) + 1;
+            for v in 0..count_v {
+                let rel = v * stride + aoff - *base_rel as usize;
+                let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
+                let dst = v * v_stride + v_slot * 16;
+                staged[dst..dst + 16].copy_from_slice(&packed);
+            }
+            v_slot += 1;
+        }
+    }
+
+    // Write u16 indices.
+    for (i, &vi) in tris.iter().enumerate() {
+        let off = idx_off + i * 2;
+        staged[off..off + 2].copy_from_slice(&(vi as u16).to_le_bytes());
+    }
+
+    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    for v in 0..3 {
+        let vi = tris[v] as usize;
+        let mut vs = 0usize;
+        let mut is_ = 0usize;
+        for (slot, &(_, _, is_int)) in slot_bind.iter().enumerate() {
+            let at = if instances > 1 && (inst_mask & (1 << slot)) != 0 {
+                let a = i_off + is_ * 16;
+                is_ += 1;
+                a
+            } else {
+                let a = vi * v_stride + vs * 16;
+                vs += 1;
+                a
+            };
+            if is_int {
+                first_tri[slot][v] = [0.0; 4];
+            } else {
+                for lane in 0..4 {
+                    first_tri[slot][v][lane] = f32::from_le_bytes(
+                        staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    let xy_pair = if want_xy_pair && indices_len == 6 && instances == 1 {
+        let aff_slot = prog
+            .inner
+            .program
+            .affine_pos2d()
+            .map(|a| usize::from(a.attr))
+            .unwrap_or(0);
+        if aff_slot < n_attrs && (inst_mask & (1 << aff_slot)) == 0 {
+            let vslot = (0..aff_slot).filter(|s| inst_mask & (1 << s) == 0).count();
+            let mut pair = [[[0.0f32; 2]; 3]; 2];
+            for ti in 0..2 {
+                for vi in 0..3 {
+                    let idx = tris[ti * 3 + vi] as usize;
+                    let at = idx * v_stride + vslot * 16;
+                    pair[ti][vi] = [
+                        f32::from_le_bytes(staged[at..at + 4].try_into().unwrap()),
+                        f32::from_le_bytes(staged[at + 4..at + 8].try_into().unwrap()),
+                    ];
+                }
+            }
+            Some(pair)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mesh = Arc::new(GeneralMesh::new_instanced(
+        n_verts,
+        instances,
+        n_attrs as u8,
+        inst_mask,
+        indices_len,
+        staged,
+        first_tri,
+        !cacheable,
+    )?);
+    if cacheable {
+        if st.mesh_cache.len() >= MESH_CACHE_CAP {
+            st.mesh_cache.pop();
+        }
+        st.mesh_cache.insert(
+            0,
+            CachedMesh {
+                key_hash,
+                key,
+                mesh: mesh.clone(),
+                xy_pair,
+                snapshot: MeshSnapshot {
+                    spans,
+                    last_submit_id: submit_id,
+                },
+            },
+        );
+    }
+    Ok(Some((mesh, xy_pair)))
+}
+
+struct ExpandedTris {
+    points: Vec<[[f32; 2]; 3]>,
+    z: Vec<[f32; 3]>,
+    w: Vec<[f32; 3]>,
+    extra: Vec<[[[f32; 4]; 3]; 3]>,
+}
+
+fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<ExpandedTris> {
+    let n_attrs = prog.inner.inputs.len();
+    if draw.instances == 0 || draw.count < 3 {
+        return Ok(ExpandedTris {
+            points: Vec::new(),
+            z: Vec::new(),
+            w: Vec::new(),
+            extra: Vec::new(),
+        });
+    }
+    if n_attrs > 4 {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
+    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
+    let ib_data = if !draw.ib_bo.is_null() {
+        let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+        let start = draw.ib_offset + u64::from(draw.first) * u64::from(draw.index_width);
+        let len = (draw.count as usize) * (draw.index_width as usize);
+        let mut buf = vec![0u8; len];
+        bo.read(start, &mut buf)?;
+        Some(buf)
+    } else {
+        None
+    };
+    let (tris, max_v) = read_indices_as_tris(draw, ib_data.as_deref())?;
+    let mut slot_bind: Vec<(usize, abi::VertexAttr, bool)> = Vec::with_capacity(n_attrs);
+    for &(loc, _, _, is_int) in &prog.inner.inputs {
+        let attr = draw.attrs[..attr_count]
+            .iter()
+            .copied()
+            .find(|a| a.location == loc)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let vb_idx = (0..vb_count)
+            .find(|&i| draw.vbs[i].binding == attr.binding)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        slot_bind.push((vb_idx, attr, is_int));
+    }
+    let mut vb_data: Vec<Option<(u64, Vec<u8>)>> = vec![None; vb_count];
+    for &(vb_idx, attr, _) in &slot_bind {
+        if vb_data[vb_idx].is_some() {
+            continue;
+        }
+        let vb = &draw.vbs[vb_idx];
+        let bo = unsafe { &*vb.bo.cast::<Buffer>() };
+        let div = vb.divisor.max(1);
+        let max_elem = if vb.rate == 1 {
+            (draw.first_instance + draw.instances - 1) / div
+        } else {
+            max_v
+        };
+        let min_elem = if vb.rate == 1 {
+            draw.first_instance / div
+        } else {
+            0
+        };
+        let mut max_attr_end = u64::from(attr.offset) + attr_size(attr.format)? as u64;
+        for &(vi2, a2, _) in &slot_bind {
+            if vi2 == vb_idx {
+                max_attr_end =
+                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
+            }
+        }
+        let byte_start = u64::from(min_elem) * u64::from(vb.stride);
+        let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
+        let len = (byte_end - byte_start) as usize;
+        let mut buf = vec![0u8; len];
+        bo.read(vb.offset + byte_start, &mut buf)?;
+        vb_data[vb_idx] = Some((byte_start, buf));
+    }
+    let n_tris = (tris.len() / 3) * draw.instances as usize;
+    let mut points = Vec::with_capacity(n_tris);
+    let mut z = Vec::with_capacity(n_tris);
+    let mut w = Vec::with_capacity(n_tris);
+    let want_extra = n_attrs > 1 || prog.inner.program.general_attributes().len() > 1;
+    let mut extra = Vec::with_capacity(if want_extra { n_tris } else { 0 });
+    for inst in 0..draw.instances {
+        for tri in tris.as_chunks::<3>().0 {
+            let mut p = [[0.0f32; 2]; 3];
+            let mut pz = [0.0f32; 3];
+            let mut pw = [1.0f32; 3];
+            let mut ex = [[[0.0f32; 4]; 3]; 3];
+            for vi in 0..3 {
+                for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
+                    let vb = &draw.vbs[vb_idx];
+                    let (base_rel, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
+                    let buf = buf_ref.as_slice();
+                    let elem = if vb.rate == 1 {
+                        (draw.first_instance + inst) / vb.divisor.max(1)
+                    } else {
+                        tri[vi]
+                    };
+                    let rel = elem as usize * vb.stride as usize + attr.offset as usize
+                        - *base_rel as usize;
+                    let raw = decode_attr_bytes(attr.format, &buf[rel..], is_int);
+                    let f = [
+                        f32::from_le_bytes(raw[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                        f32::from_le_bytes(raw[8..12].try_into().unwrap()),
+                        f32::from_le_bytes(raw[12..16].try_into().unwrap()),
+                    ];
+                    if slot == 0 {
+                        p[vi] = [f[0], f[1]];
+                        pz[vi] = f[2];
+                        pw[vi] = f[3];
+                    } else {
+                        ex[slot - 1][vi] = f;
+                    }
+                }
+            }
+            points.push(p);
+            z.push(pz);
+            w.push(pw);
+            if want_extra {
+                extra.push(ex);
+            }
+        }
+    }
+    Ok(ExpandedTris {
+        points,
+        z,
+        w,
+        extra,
+    })
+}
+
+fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usize) -> bool {
+    let prog = &first.prog.inner.program;
+    let slots = ((1u16 << color_count) - 1) as u8;
+    if prog.may_discard() || prog.restores_depth() || (prog.output_mask() & slots) != slots {
+        return false;
+    }
+    if first.state.depth.is_some()
+        || first.state.stencil.is_some()
+        || first.state.cull_front
+        || first.state.cull_back
+        || first.state.alpha_to_coverage
+    {
+        return false;
+    }
+    for i in 0..color_count {
+        if first.blends[i] != BlendMode::Replace || (first.masks[i] & 0xf) != 0xf {
+            return false;
+        }
+    }
+    let full = [0, 0, size[0] as i32, size[1] as i32];
+    if first.state.viewport.is_some_and(|v| v != full)
+        || first
+            .state
+            .scissor
+            .is_some_and(|s| s[0] > 0 || s[1] > 0 || s[2] < full[2] || s[3] < full[3])
+    {
+        return false;
+    }
+    let Some(raw) = first.xy_pair else {
+        return false;
+    };
+    let Some(aff) = prog.affine_pos2d() else {
+        return false;
+    };
+    if !aff.z_in_clip(&first.uniforms) {
+        return false;
+    }
+    let mut out = [[[0.0f32; 2]; 3]; 2];
+    for ti in 0..2 {
+        for vi in 0..3 {
+            let Some(p) = aff.eval(raw[ti][vi], &first.uniforms) else {
+                return false;
+            };
+            out[ti][vi] = p;
+        }
+    }
+    two_tris_cover_unit_square(out)
+}
+
+fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()> {
+    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+    let color_count = pass.color_count as usize;
+    if !(1..=abi::MAX_COLOR_ATTACHMENTS).contains(&color_count) || pass.colors.is_null() {
+        return Err(inv());
+    }
+    // SAFETY: caller borrows color, depth, and draw slices for this call.
+    let colors = unsafe { std::slice::from_raw_parts(pass.colors, color_count) };
+    let depth = if pass.depth.is_null() {
+        None
+    } else {
+        Some(unsafe { &*pass.depth })
+    };
+    let draws = if pass.draw_count == 0 {
+        &[][..]
+    } else {
+        if pass.draws.is_null() {
+            return Err(inv());
+        }
+        unsafe { std::slice::from_raw_parts(pass.draws, pass.draw_count as usize) }
+    };
+    let size = [pass.width, pass.height];
+
+    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.throttle()?;
+
+    let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
+    let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
+    let mut any_zs_used = false;
+    let mut any_zs_written = false;
+
+    for d in draws.iter() {
+        if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
+            return Err(inv());
+        }
+        if d.instances == 0 || d.count < 3 {
+            continue;
+        }
+        let di = prepared.len();
+        let prog = unsafe { &*d.program.cast::<VkProgram>() };
+        let ubos = if d.ubo_count == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(d.ubos, d.ubo_count as usize) }
+        };
+        let uniforms = build_uniforms(prog, ubos, &mut st.scratch)?;
+        let tex_slice = if d.texture_count == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) }
+        };
+        let texture = resolve_draw_texture(
+            &session.device,
+            &session.budget,
+            &mut st,
+            tex_slice,
+            &mut sampled_rt_res,
+        )?;
+        let depth_test = if depth.is_some() && d.depth_test != 0 {
+            any_zs_used = true;
+            if d.depth_write != 0 {
+                any_zs_written = true;
+            }
+            Some(DepthTest {
+                compare: map_compare(d.depth_compare),
+                write: d.depth_write != 0,
+            })
+        } else {
+            None
+        };
+        let mk_stencil = |s: abi::StencilDesc| StencilTest {
+            compare: map_compare(s.compare),
+            reference: s.reference,
+            compare_mask: s.compare_mask,
+            write_mask: s.write_mask,
+            fail: map_stencil_op(s.fail),
+            depth_fail: map_stencil_op(s.depth_fail),
+            pass: map_stencil_op(s.pass),
+        };
+        let (stencil_test, stencil_back) = if depth.is_some() && d.stencil_test != 0 {
+            any_zs_used = true;
+            for s in [d.stencil, d.stencil_back] {
+                if s.write_mask != 0 && (s.fail != 0 || s.depth_fail != 0 || s.pass != 0) {
+                    any_zs_written = true;
+                }
+            }
+            let front = mk_stencil(d.stencil);
+            let back = mk_stencil(d.stencil_back);
+            (Some(front), (back != front).then_some(back))
+        } else {
+            (None, None)
+        };
+        let mut blends = [BlendMode::Replace; 8];
+        let mut masks = [0xfu8; 8];
+        let bc = (d.blend_count as usize).min(8);
+        for i in 0..bc {
+            blends[i] = map_blend(d.blends[i], d.blend_constants);
+            masks[i] = d.blends[i].mask & 0xf;
+        }
+        let vp = [
+            d.viewport[0].round() as i32,
+            d.viewport[1].round() as i32,
+            d.viewport[2].round() as i32,
+            d.viewport[3].round() as i32,
+        ];
+        let full = [0, 0, size[0] as i32, size[1] as i32];
+        let sc = [
+            d.scissor[0].max(0),
+            d.scissor[1].max(0),
+            d.scissor[2].max(0),
+            d.scissor[3].max(0),
+        ];
+        let state = RasterState {
+            primitive: Primitive::Triangles,
+            flip_y: false,
+            front_ccw: d.front_face == 0,
+            cull_front: (d.cull_mode & 1) != 0,
+            cull_back: (d.cull_mode & 2) != 0,
+            viewport: (vp != full).then_some(vp),
+            scissor: (sc[0] > 0 || sc[1] > 0 || sc[0] + sc[2] < full[2] || sc[1] + sc[3] < full[3])
+                .then_some(sc),
+            depth_range: [
+                d.depth_range[0].clamp(0.0, 1.0),
+                d.depth_range[1].clamp(0.0, 1.0),
+            ],
+            blend: blends[0],
+            color_mask: masks[0],
+            depth: depth_test,
+            stencil: stencil_test,
+            stencil_back,
+            first_provoking: true,
+            ..RasterState::default()
+        };
+        let want_xy = di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
+        let mesh_res = if color_count == 1
+            && colors[0].format != VK_FMT_R16G16_SFLOAT
+            && d.instances > 0
+            && d.count >= 3
+        {
+            build_or_get_mesh(&mut st, pass.submit_id, prog, d, want_xy)?
+        } else {
+            None
+        };
+        let (mesh, xy_pair) = match mesh_res {
+            Some((m, xy)) => (Some(m), xy),
+            None => (None, None),
+        };
+        prepared.push(PreparedDraw {
+            prog,
+            desc: d,
+            uniforms,
+            texture,
+            state,
+            blends,
+            masks,
+            mesh,
+            xy_pair,
+        });
+    }
+
+    // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
+    let mut color_bos: Vec<&Buffer> = Vec::with_capacity(color_count);
+    let mut touched_res: Vec<u64> = Vec::with_capacity(color_count + 1 + sampled_rt_res.len());
+    for c in colors {
+        if c.bo.is_null() || !c.bo.cast::<Buffer>().is_aligned() {
+            return Err(inv());
+        }
+        let bo = unsafe { &*c.bo.cast::<Buffer>() };
+        color_bos.push(bo);
+        touched_res.push(bo.mapping().reservation);
+    }
+    let depth_bo = if let Some(d) = depth {
+        if d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned() {
+            return Err(inv());
+        }
+        let bo = unsafe { &*d.bo.cast::<Buffer>() };
+        touched_res.push(bo.mapping().reservation);
+        Some(bo)
+    } else {
+        None
+    };
+    for &(res, _) in &sampled_rt_res {
+        touched_res.push(res);
+    }
+
+    // Exact depth elision: if depth is already known to hold `(clear_depth, clear_stencil)`
+    // and this pass neither tests nor writes depth/stencil, omit the D24S8 attachment.
+    let mut restore_depth = false;
+    let mut elide_depth = false;
+    if let (Some(d), Some(dbo)) = (depth, depth_bo) {
+        let generation = dbo.generation();
+        let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
+        let s_val = d.clear_stencil;
+        if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
+            if !any_zs_used && !any_zs_written {
+                elide_depth = true;
+            } else {
+                restore_depth = true;
+            }
+        } else if !any_zs_used
+            && !any_zs_written
+            && st.depth_uniform.get(&generation) == Some(&(d_bits, s_val))
+        {
+            elide_depth = true;
+        }
+    }
+
+    let old_writes = st.active_writes.len();
+    for &bo in &color_bos {
+        if let Err(e) = st.ensure_write(bo, true) {
+            st.rollback_new_writes(old_writes);
+            return Err(e);
+        }
+    }
+    if !elide_depth
+        && let Some(dbo) = depth_bo
+        && let Err(e) = st.ensure_write(dbo, true)
+    {
+        st.rollback_new_writes(old_writes);
+        return Err(e);
+    }
+    for &(_, bo_h) in &sampled_rt_res {
+        if !bo_h.is_null() {
+            // SAFETY: caller keeps sampled RT BO live during submission.
+            st.try_hold_rt(unsafe { &*bo_h.cast::<Buffer>() });
+        }
+    }
+    let mut waits: Vec<Fence> = Vec::new();
+    for &res in &touched_res {
+        if let Some(f) = st.last_fence.get(&res)
+            && !waits.iter().any(|w| w.id() == f.id())
+        {
+            waits.push(f.clone());
+        }
+    }
+    let wait_refs: Vec<&Fence> = waits.iter().collect();
+
+    let ds = if elide_depth {
+        None
+    } else {
+        depth.zip(depth_bo).map(|(d, bo)| DepthStencil {
+            buffer: bo,
+            stride: d.stride,
+            clear_depth: d.clear_depth.clamp(0.0, 1.0),
+            clear_stencil: d.clear_stencil,
+        })
+    };
+
+    let any_blend_or_mask = prepared.iter().any(|p| {
+        p.prog.inner.program.may_discard()
+            || (0..color_count)
+                .any(|i| p.blends[i] != BlendMode::Replace || (p.masks[i] & 0xf) != 0xf)
+    });
+    let base_dev = if !any_blend_or_mask {
+        session.device.with_forward_pixel_kill()
+    } else {
+        session.device.clone()
+    };
+    let pooled = base_dev.with_batch_pool(&session.pool);
+    let owned_writes = &st.active_writes;
+
+    let fence_res = if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT {
+        let c = &colors[0];
+        let target = ColorAttachment {
+            buffer: color_bos[0],
+            size,
+            stride: c.stride,
+            bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+        };
+        let mut load = match c.load_op {
+            abi::LOAD_OP_CLEAR => ColorLoad::Clear(c.clear_rgba),
+            abi::LOAD_OP_DONT_CARE => ColorLoad::Clear([0; 4]),
+            _ => ColorLoad::Keep,
+        };
+        if matches!(load, ColorLoad::Keep)
+            && let Some(first) = prepared.first()
+            && try_promote_clear(first, size, 1)
+        {
+            load = ColorLoad::Clear([0; 4]);
+        }
+
+        // Fast `PreparedLists` (`GeneralMesh`) path for single-RT clear passes.
+        let mut submitted = None;
+        if let ColorLoad::Clear(clear_rgba) = load
+            && !restore_depth
+            && !prepared.is_empty()
+            && prepared.len() <= MAX_PACKED_DRAWS
+            && prepared.iter().all(|p| p.mesh.is_some())
+        {
+            let mut list_draws: Vec<ListDraw<'_>> = Vec::with_capacity(prepared.len());
+            for p in &prepared {
+                list_draws.push(ListDraw::GeneralMesh {
+                    mesh: p.mesh.as_ref().unwrap(),
+                    program: &p.prog.inner.program,
+                    uniforms: &p.uniforms,
+                    texture: p.texture.as_ref(),
+                    state: p.state,
+                });
+            }
+            if let Ok(Some(batch)) =
+                PreparedLists::prepare_draws(size, c.stride, clear_rgba, &list_draws, ds.is_some())
+            {
+                submitted = Some(pooled.submit_lists_deferred_waits(
+                    batch,
+                    target,
+                    c.offset,
+                    ds,
+                    &[],
+                    &wait_refs,
+                    None,
+                    owned_writes,
+                ));
+            }
+        }
+        match submitted {
+            Some(r) => r,
+            None => {
+                // Streamed per-triangle fallback (`Keep`, `restore_depth`, or `>128` draws / blend shader).
+                let expanded: Vec<ExpandedTris> = prepared
+                    .iter()
+                    .map(|p| expand_draw_tris(p.prog, p.desc))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
+                let mut ops: Vec<RenderOp<'_>> = Vec::with_capacity(total_tris);
+                for (p, ex) in prepared.iter().zip(&expanded) {
+                    let pos_c = p.prog.inner.program.position_components();
+                    let has_extra = p.prog.inner.program.general_attributes().len() > 1;
+                    for ti in 0..ex.points.len() {
+                        ops.push(RenderOp::Draw(RasterDraw {
+                            extra: has_extra.then(|| &ex.extra[ti]),
+                            occlusion: None,
+                            draw: BatchDraw {
+                                program: &p.prog.inner.program,
+                                uniforms: &p.uniforms,
+                                triangle: Triangle {
+                                    size,
+                                    stride: c.stride,
+                                    clear: [0; 4],
+                                    points: ex.points[ti],
+                                    color: [0; 4],
+                                },
+                            },
+                            state: RasterState {
+                                position_z: (pos_c >= 3).then_some(ex.z[ti]),
+                                position_w: (pos_c == 4).then_some(ex.w[ti]),
+                                ..p.state
+                            },
+                            texture: p.texture.as_ref(),
+                        }));
+                    }
+                }
+                pooled.render_pass_streamed_chained(
+                    target,
+                    c.offset,
+                    load,
+                    &ops,
+                    ds,
+                    restore_depth,
+                    &[],
+                    &wait_refs,
+                    owned_writes,
+                )
+            }
+        }
+    } else {
+        // MRT (or single RG16F target) path.
+        let mut targets: [Option<MrtColor<'_>>; 8] = [None; 8];
+        for (i, (c, &bo)) in colors.iter().zip(&color_bos).enumerate() {
+            let load = match c.load_op {
+                abi::LOAD_OP_CLEAR => ColorLoad::Clear(c.clear_rgba),
+                abi::LOAD_OP_DONT_CARE => ColorLoad::Clear([0; 4]),
+                _ => ColorLoad::Keep,
+            };
+            targets[i] = Some(MrtColor {
+                target: ColorAttachment {
+                    buffer: bo,
+                    size,
+                    stride: c.stride,
+                    bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+                },
+                opaque: false,
+                rg16f: c.format == VK_FMT_R16G16_SFLOAT,
+                offset: c.offset,
+                load,
+            });
+        }
+        let expanded: Vec<ExpandedTris> = prepared
+            .iter()
+            .map(|p| expand_draw_tris(p.prog, p.desc))
+            .collect::<io::Result<Vec<_>>>()?;
+        let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
+        let stride0 = colors[0].stride;
+        let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris);
+        for (p, ex) in prepared.iter().zip(&expanded) {
+            let pos_c = p.prog.inner.program.position_components();
+            let has_extra = p.prog.inner.program.general_attributes().len() > 1;
+            for ti in 0..ex.points.len() {
+                ops.push(MrtOp::Draw {
+                    draw: RasterDraw {
+                        extra: has_extra.then(|| &ex.extra[ti]),
+                        occlusion: None,
+                        draw: BatchDraw {
+                            program: &p.prog.inner.program,
+                            uniforms: &p.uniforms,
+                            triangle: Triangle {
+                                size,
+                                stride: stride0,
+                                clear: [0; 4],
+                                points: ex.points[ti],
+                                color: [0; 4],
+                            },
+                        },
+                        state: RasterState {
+                            position_z: (pos_c >= 3).then_some(ex.z[ti]),
+                            position_w: (pos_c == 4).then_some(ex.w[ti]),
+                            ..p.state
+                        },
+                        texture: p.texture.as_ref(),
+                    },
+                    blend: &p.blends,
+                    masks: p.masks,
+                });
+            }
+        }
+        pooled.render_pass_streamed_mrt_ordered_chained(
+            &targets[..color_count],
+            &ops,
+            ds,
+            restore_depth,
+            0,
+            &[],
+            &[],
+            &wait_refs,
+            owned_writes,
+        )
+    };
+
+    match fence_res {
+        Ok(fence) => {
+            if let (Some(d), Some(dbo)) = (depth, depth_bo) {
+                let generation = dbo.generation();
+                if any_zs_written {
+                    st.depth_uniform.remove(&generation);
+                } else if !elide_depth
+                    && d.load_op == abi::LOAD_OP_CLEAR
+                    && d.stencil_load_op == abi::LOAD_OP_CLEAR
+                {
+                    st.depth_uniform.insert(
+                        generation,
+                        (d.clear_depth.clamp(0.0, 1.0).to_bits(), d.clear_stencil),
+                    );
+                }
+            }
+            st.record_fence(fence, &touched_res);
+            Ok(())
+        }
+        Err(e) => {
+            st.rollback_new_writes(old_writes);
+            Err(e)
+        }
+    }
+}
+
+fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
+    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+    if b.src_bo.is_null()
+        || b.dst_bo.is_null()
+        || b.src_width == 0
+        || b.src_height == 0
+        || b.dst_width == 0
+        || b.dst_height == 0
+    {
+        return Err(inv());
+    }
+    let src_bo = unsafe { &*b.src_bo.cast::<Buffer>() };
+    let dst_bo = unsafe { &*b.dst_bo.cast::<Buffer>() };
+    let filter = if b.filter == 1 {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let sampler = Sampler {
+        min: filter,
+        mag: filter,
+        mip: None,
+        wrap: [Wrap::Clamp; 2],
+    };
+    let fourcc = match b.src_format {
+        VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
+        VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
+        _ => u32::from_le_bytes(*b"AB24"),
+    };
+    let view = session.device.sample_linear_with_sampler(
+        src_bo,
+        b.src_offset as u32,
+        [b.src_width, b.src_height],
+        b.src_stride,
+        fourcc,
+        sampler,
+    )?;
+    let prog = copy_uv_shader()?;
+    let sw = b.src_width as f32;
+    let sh = b.src_height as f32;
+    let dw = b.dst_width as f32;
+    let dh = b.dst_height as f32;
+    let u0 = b.src_rect[0] as f32 / sw;
+    let v0 = b.src_rect[1] as f32 / sh;
+    let u1 = b.src_rect[2] as f32 / sw;
+    let v1 = b.src_rect[3] as f32 / sh;
+    let x0 = b.dst_rect[0] as f32 / dw * 2.0 - 1.0;
+    let y0 = b.dst_rect[1] as f32 / dh * 2.0 - 1.0;
+    let x1 = b.dst_rect[2] as f32 / dw * 2.0 - 1.0;
+    let y1 = b.dst_rect[3] as f32 / dh * 2.0 - 1.0;
+    let pts = [
+        [[x0, y0], [x1, y0], [x0, y1]],
+        [[x1, y0], [x1, y1], [x0, y1]],
+    ];
+    let uvs = [
+        [[u0, v0], [u1, v0], [u0, v1]],
+        [[u1, v0], [u1, v1], [u0, v1]],
+    ];
+    let dst_size = [b.dst_width, b.dst_height];
+    let ops: [RenderOp<'_>; 2] = [0, 1].map(|i| {
+        RenderOp::Draw(RasterDraw {
+            extra: None,
+            occlusion: None,
+            draw: BatchDraw {
+                program: prog,
+                uniforms: &[],
+                triangle: Triangle {
+                    size: dst_size,
+                    stride: b.dst_stride,
+                    clear: [0; 4],
+                    points: pts[i],
+                    color: [0; 4],
+                },
+            },
+            state: RasterState {
+                uv: Some(uvs[i]),
+                ..RasterState::default()
+            },
+            texture: Some(&view),
+        })
+    });
+    let full = b.dst_rect[0].min(b.dst_rect[2]) == 0
+        && b.dst_rect[1].min(b.dst_rect[3]) == 0
+        && b.dst_rect[0].max(b.dst_rect[2]) == b.dst_width as i32
+        && b.dst_rect[1].max(b.dst_rect[3]) == b.dst_height as i32;
+    let load = if full {
+        ColorLoad::Clear([0; 4])
+    } else {
+        ColorLoad::Keep
+    };
+    let target = ColorAttachment {
+        buffer: dst_bo,
+        size: dst_size,
+        stride: b.dst_stride,
+        bgra: b.dst_format == VK_FMT_B8G8R8A8_UNORM,
+    };
+
+    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.throttle()?;
+    let old_writes = st.active_writes.len();
+    if let Err(e) = st.ensure_write(dst_bo, true) {
+        st.rollback_new_writes(old_writes);
+        return Err(e);
+    }
+    st.try_hold_rt(src_bo);
+    let src_res = src_bo.mapping().reservation;
+    let dst_res = dst_bo.mapping().reservation;
+    let mut waits = Vec::new();
+    for &res in &[src_res, dst_res] {
+        if let Some(f) = st.last_fence.get(&res)
+            && !waits.iter().any(|w: &Fence| w.id() == f.id())
+        {
+            waits.push(f.clone());
+        }
+    }
+    let wait_refs: Vec<&Fence> = waits.iter().collect();
+    let pooled = session.device.with_batch_pool(&session.pool);
+    match pooled.render_pass_streamed_chained(
+        target,
+        b.dst_offset,
+        load,
+        &ops,
+        None,
+        false,
+        &[],
+        &wait_refs,
+        &st.active_writes,
+    ) {
+        Ok(fence) => {
+            st.record_fence(fence, &[src_res, dst_res]);
+            Ok(())
+        }
+        Err(e) => {
+            st.rollback_new_writes(old_writes);
+            Err(e)
+        }
+    }
+}
+
+fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io::Result<()> {
+    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+    if c.buffer_bo.is_null() || c.image_bo.is_null() || c.width == 0 || c.height == 0 || c.bpp == 0
+    {
+        return Err(inv());
+    }
+    let buf_bo = unsafe { &*c.buffer_bo.cast::<Buffer>() };
+    let img_bo = unsafe { &*c.image_bo.cast::<Buffer>() };
+    let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.drain_all()?;
+    let row_bytes = (c.width as usize) * (c.bpp as usize);
+    let h = c.height as usize;
+    let bp = c.buffer_row_pitch as usize;
+    let ip = c.image_row_pitch as usize;
+    if c.upload != 0 {
+        if img_bo.is_afbc() {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        if bp == row_bytes && ip == row_bytes {
+            let total = row_bytes * h;
+            if st.scratch.len() < total {
+                st.scratch.resize(total, 0);
+            }
+            buf_bo.read(c.buffer_offset, &mut st.scratch[..total])?;
+            let dst_off =
+                c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
+            img_bo.write(dst_off, &st.scratch[..total])?;
+        } else {
+            let src_span = (h - 1) * bp + row_bytes;
+            let mut src_tmp = vec![0u8; src_span];
+            buf_bo.read(c.buffer_offset, &mut src_tmp)?;
+            for y in 0..h {
+                let s0 = y * bp;
+                let dst_off = c.image_offset
+                    + (u64::from(c.y) + y as u64) * ip as u64
+                    + u64::from(c.x) * c.bpp as u64;
+                img_bo.write(dst_off, &src_tmp[s0..s0 + row_bytes])?;
+            }
+        }
+    } else if img_bo.is_afbc() {
+        let pooled = session.device.with_batch_pool(&session.pool);
+        let src = ColorAttachment {
+            buffer: img_bo,
+            size: [c.image_width, c.image_height],
+            stride: c.image_row_pitch,
+            bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+        };
+        let (lin, lin_stride) =
+            pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?;
+        let ls = lin_stride as usize;
+        for y in 0..h {
+            buf_bo.write(
+                c.buffer_offset + (y * bp) as u64,
+                &lin[y * ls..y * ls + row_bytes],
+            )?;
+        }
+    } else if bp == row_bytes && ip == row_bytes {
+        let total = row_bytes * h;
+        if st.scratch.len() < total {
+            st.scratch.resize(total, 0);
+        }
+        let src_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
+        img_bo.read(src_off, &mut st.scratch[..total])?;
+        buf_bo.write(c.buffer_offset, &st.scratch[..total])?;
+    } else {
+        if st.scratch.len() < row_bytes {
+            st.scratch.resize(row_bytes, 0);
+        }
+        for y in 0..h {
+            let src_off = c.image_offset
+                + (u64::from(c.y) + y as u64) * ip as u64
+                + u64::from(c.x) * c.bpp as u64;
+            img_bo.read(src_off, &mut st.scratch[..row_bytes])?;
+            buf_bo.write(c.buffer_offset + (y * bp) as u64, &st.scratch[..row_bytes])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) unsafe extern "C" fn compile_vk(
+    vs: *const u32,
+    vwords: usize,
+    ventry: *const c_char,
+    fs: *const u32,
+    fwords: usize,
+    fentry: *const c_char,
+) -> Handle {
+    if vs.is_null()
+        || fs.is_null()
+        || !vs.is_aligned()
+        || !fs.is_aligned()
+        || !(5..=65536).contains(&vwords)
+        || !(5..=65536).contains(&fwords)
+        || ventry.is_null()
+        || fentry.is_null()
+    {
+        return null_mut();
+    }
+    let (Ok(vertex), Ok(fragment)) = (unsafe {
+        (
+            CStr::from_ptr(ventry).to_str(),
+            CStr::from_ptr(fentry).to_str(),
+        )
+    }) else {
+        return null_mut();
+    };
+    let vs = unsafe { std::slice::from_raw_parts(vs, vwords) };
+    let fs = unsafe { std::slice::from_raw_parts(fs, fwords) };
+    let Ok(inner) = link_spirv_general(vs, vertex, fs, fragment) else {
+        return null_mut();
+    };
+    let mut ubos: Vec<(u32, u32)> = Vec::new();
+    let mut ubo_max_bytes: Vec<usize> = Vec::new();
+    for c in &inner.uniform_copies {
+        let end_b = (c.src_word as usize + c.words as usize) * 4;
+        if let Some(pos) = ubos.iter().position(|&sb| sb == (c.set, c.binding)) {
+            ubo_max_bytes[pos] = ubo_max_bytes[pos].max(end_b);
+        } else {
+            ubos.push((c.set, c.binding));
+            ubo_max_bytes.push(end_b);
+        }
+    }
+    if ubos.len() > abi::MAX_UBOS || inner.samplers.len() > abi::MAX_SAMPLERS {
+        return null_mut();
+    }
+    let mut input_mask = 0u32;
+    for &(loc, _, _, _) in &inner.inputs {
+        if loc < 32 {
+            input_mask |= 1u32 << loc;
+        }
+    }
+    allocate(VkProgram {
+        inner,
+        ubos,
+        ubo_max_bytes,
+        input_mask,
+    })
+    .cast()
+}
+
+pub(super) unsafe extern "C" fn destroy_vk_program(program: Handle) {
+    unsafe { release(program.cast::<VkProgram>()) }
+}
+
+pub(super) unsafe extern "C" fn program_vk_info(
+    program: Handle,
+    out: *mut abi::ProgramInfo,
+) -> bool {
+    if program.is_null()
+        || !program.cast::<VkProgram>().is_aligned()
+        || out.is_null()
+        || !out.is_aligned()
+    {
+        return false;
+    }
+    let p = unsafe { &*program.cast::<VkProgram>() };
+    let mut info = abi::ProgramInfo {
+        output_mask: u32::from(p.inner.program.output_mask()),
+        input_mask: p.input_mask,
+        sampler_count: p.inner.samplers.len() as u32,
+        ubo_count: p.ubos.len() as u32,
+        ..Default::default()
+    };
+    for (i, s) in p.inner.samplers.iter().enumerate() {
+        info.samplers[i] = abi::SamplerBinding {
+            img_set: s.img_set,
+            img_binding: s.img_binding,
+            smp_set: s.smp_set,
+            smp_binding: s.smp_binding,
+            has_sampler: u32::from(s.has_sampler),
+            kind: match s.kind {
+                SamplerKind::Tex2D => 0,
+                SamplerKind::Tex2DArray => 1,
+                SamplerKind::Cube => 2,
+            },
+        };
+    }
+    for (i, &(set, binding)) in p.ubos.iter().enumerate() {
+        info.ubos[i] = abi::UboBinding { set, binding };
+    }
+    unsafe { out.write(info) };
+    true
+}
+
+pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
+    if device.is_null() || !device.cast::<Device>().is_aligned() {
+        return null_mut();
+    }
+    let dev = unsafe { &*device.cast::<Device>() }.clone();
+    allocate(VkSession {
+        device: dev,
+        pool: BatchPool::with_retained_heaps()
+            .with_sparse_upload()
+            .with_fast_cache(),
+        budget: Arc::new(AtomicUsize::new(0)),
+        state: Mutex::new(SessionState {
+            inflight: VecDeque::with_capacity(MAX_INFLIGHT),
+            active_writes: Vec::new(),
+            active_write_dirty: Vec::new(),
+            last_fence: HashMap::new(),
+            depth_uniform: HashMap::new(),
+            tex_cache: Vec::new(),
+            multi_tex_cache: Vec::new(),
+            mesh_cache: Vec::new(),
+            mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
+            scratch: Vec::new(),
+        }),
+    })
+    .cast()
+}
+
+pub(super) unsafe extern "C" fn destroy_vk_session(session: Handle) {
+    unsafe { release(session.cast::<VkSession>()) }
+}
+
+pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
+    if session.is_null() || !session.cast::<VkSession>().is_aligned() {
+        return -1;
+    }
+    let s = unsafe { &*session.cast::<VkSession>() };
+    let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.drain_all().is_ok() { 0 } else { -1 }
+}
+
+pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi::PassDesc) -> i32 {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || pass.is_null()
+        || !pass.is_aligned()
+    {
+        return -1;
+    }
+    let s = unsafe { &*session.cast::<VkSession>() };
+    let p = unsafe { &*pass };
+    if submit_pass_inner(s, p).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi::BlitDesc) -> i32 {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || blit.is_null()
+        || !blit.is_aligned()
+    {
+        return -1;
+    }
+    let s = unsafe { &*session.cast::<VkSession>() };
+    let b = unsafe { &*blit };
+    if blit_inner(s, b).is_ok() { 0 } else { -1 }
+}
+
+pub(super) unsafe extern "C" fn copy_vk_image_buffer(
+    session: Handle,
+    copy: *const abi::ImageBufferCopy,
+) -> i32 {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || copy.is_null()
+        || !copy.is_aligned()
+    {
+        return -1;
+    }
+    let s = unsafe { &*session.cast::<VkSession>() };
+    let c = unsafe { &*copy };
+    if copy_image_buffer_inner(s, c).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub(super) unsafe extern "C" fn afbc_bytes(width: u32, height: u32) -> u32 {
+    afbc_tiled_layout([width, height], 4).map_or(0, |l| l.total_bytes)
+}
+
+pub(super) unsafe extern "C" fn mark_image_afbc(
+    bo: Handle,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> i32 {
+    if bo.is_null() || !bo.cast::<Buffer>().is_aligned() {
+        return -1;
+    }
+    let Ok(layout) = afbc_tiled_layout([width, height], 4) else {
+        return -1;
+    };
+    let buf = unsafe { &*bo.cast::<Buffer>() };
+    if buf.size() < u64::from(layout.total_bytes) {
+        return -1;
+    }
+    buf.set_storage_layout(if depth != 0 {
+        StorageLayout::AfbcDepth
+    } else {
+        StorageLayout::AfbcColor
+    });
+    0
+}

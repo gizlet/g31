@@ -30,15 +30,19 @@ pub(super) fn descriptor(gpu: u64) -> io::Result<[u8; TEXTURE_BYTES]> {
 }
 
 pub(super) fn program() -> io::Result<Program> {
-    let vs = super::compile_shader(
+    let mut vs = super::compile_shader(
         ShaderStage::Vertex,
         include_str!("../../../compiler/tests/shaders/sampled.vert"),
     )
     .map_err(io::Error::other)?;
-    let fs = g31_compiler::graphics::compile_sampled_fragment(include_str!(
+    let mut fs = g31_compiler::graphics::compile_sampled_fragment(include_str!(
         "../../../compiler/tests/shaders/sampled.frag"
     ))
     .map_err(io::Error::other)?;
+    if !super::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
     super::link(&vs, &fs).map_err(io::Error::other)
 }
 

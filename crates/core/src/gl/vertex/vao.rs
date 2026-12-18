@@ -56,6 +56,9 @@ pub(super) struct Array {
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
+    general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
+    index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
+    quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
 }
 
 #[derive(Clone, Copy)]
@@ -141,10 +144,13 @@ impl Arrays {
             .ok_or(INVALID_OPERATION)
     }
     fn unmapped_attributes(&self) -> Result<&Array> {
+        let array = self.active()?;
+        if !buffer::any_mapped() {
+            return Ok(array);
+        }
         // Non-persistent mappings invalidate every enabled array, including
         // locations omitted by the linked executable. Drop each lock before
         // touching another binding since stores can alias.
-        let array = self.active()?;
         for attr in array.attrs.iter().chain(array.conventional.values()) {
             if attr.enabled
                 && let Some(store) = &attr.buffer
@@ -1098,6 +1104,30 @@ impl Attribute {
         }
         if self.size == BGRA {
             out.swap(0, 2)
+        }
+        Ok(out)
+    }
+
+    unsafe fn read_raw_words(&self, data: Option<&[u8]>, index: usize) -> Result<[u32; 4]> {
+        let word = scalar_bytes(self.ty)?;
+        let count = self.size as usize;
+        if !(1..=4).contains(&count) {
+            return Err(INVALID_OPERATION);
+        }
+        let bytes = word * count;
+        // SAFETY: the source remains live for this draw.
+        let src = unsafe { self.row(data, index, bytes)? };
+        let mut out = [0u32, 0, 0, 1];
+        for (dst, lane) in out.iter_mut().zip(src.chunks_exact(word)) {
+            *dst = match self.ty {
+                0x1400 => i32::from(lane[0] as i8) as u32,
+                0x1401 => u32::from(lane[0]),
+                0x1402 => i32::from(i16::from_le_bytes(lane.try_into().unwrap())) as u32,
+                0x1403 => u32::from(u16::from_le_bytes(lane.try_into().unwrap())),
+                0x1404 => u32::from_le_bytes(lane.try_into().unwrap()),
+                0x1405 => u32::from_le_bytes(lane.try_into().unwrap()),
+                _ => return Err(INVALID_ENUM),
+            };
         }
         Ok(out)
     }

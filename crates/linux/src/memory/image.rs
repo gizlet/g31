@@ -227,7 +227,7 @@ impl ImageWrite {
 
     // Only the holder of a pending writer may initialize or inspect
     // its own private output without acquiring a conflicting read lease.
-    pub(super) fn owns(&self, output: &Buffer) -> bool {
+    pub fn owns(&self, output: &Buffer) -> bool {
         !self.completed && self.depth.is_none() && Arc::ptr_eq(&self.color, &output.0.image)
     }
 }

@@ -8,6 +8,8 @@ fn queue() -> Queue {
         service: Device::new(16, 1).unwrap(),
         domain: Arc::new(Mutex::new(())),
         render: None,
+        vk_session: None,
+        submit_seq: AtomicU64::new(0),
     }
 }
 

@@ -14,6 +14,13 @@ const READ_ONLY: u32 = 0x88b8;
 const WRITE_ONLY: u32 = 0x88b9;
 const READ_WRITE: u32 = 0x88ba;
 
+static MAPPED_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn any_mapped() -> bool {
+    MAPPED_BUFFERS.load(Ordering::Acquire) != 0
+}
+
 pub(super) struct Mapping {
     staging: Vec<u8>,
     start: usize,
@@ -24,6 +31,7 @@ pub(super) struct Mapping {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
+        MAPPED_BUFFERS.fetch_sub(1, Ordering::AcqRel);
         self.budget.fetch_sub(self.staging.len(), Ordering::AcqRel);
     }
 }
@@ -73,6 +81,7 @@ impl Mapping {
         if access & (INVALIDATE_RANGE | INVALIDATE_BUFFER) == 0 {
             staging[start..start + r.len()].copy_from_slice(&store.data[r.clone()]);
         }
+        MAPPED_BUFFERS.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             staging,
             start,

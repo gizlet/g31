@@ -69,6 +69,7 @@ impl View {
                 4 => [1.; 4],
                 _ => return Err(INVALID.into()),
             },
+            swizzle: [0, 1, 2, 3],
         };
         params.validate().map_err(|_| INVALID)?;
         let mut mips = [LinearMip::default(); MAX_LEVELS];

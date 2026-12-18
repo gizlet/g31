@@ -135,6 +135,24 @@ unsafe extern "system" fn wait(
         }
         let start = Instant::now();
         let budget = Duration::from_nanos(ns);
+        if handles.len() == 1 {
+            queue.check_live()?;
+            let pending = {
+                let guard = handles[0].get()?.on(queue)?.lock().unwrap();
+                match &*guard {
+                    Fence::Signaled => return Ok(()),
+                    Fence::Pending(t) => Some(t.clone()),
+                    Fence::Unsignaled => None,
+                }
+            };
+            if let Some(ticket) = pending {
+                return match ticket.wait(budget) {
+                    Ok(()) => Ok(()),
+                    Err(g31_execution::Error::Timeout) => Err(vk::Result::TIMEOUT),
+                    Err(e) => Err(error(e)),
+                };
+            }
+        }
         loop {
             queue.check_live()?;
             let mut ready = 0;

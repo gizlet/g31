@@ -19,8 +19,45 @@ pub const INVALID_VALUE: u32 = 0x501;
 pub const INVALID_OPERATION: u32 = 0x502;
 pub const OUT_OF_MEMORY: u32 = 0x505;
 pub type Result<T> = std::result::Result<T, u32>;
-pub fn lock<T>(v: &Mutex<T>) -> MutexGuard<'_, T> {
-    v.lock().unwrap_or_else(|p| p.into_inner())
+pub trait LockTarget {
+    type Guard<'a>
+    where
+        Self: 'a;
+    fn acquire(&self) -> Self::Guard<'_>;
+}
+impl<T> LockTarget for Mutex<T> {
+    type Guard<'a>
+        = MutexGuard<'a, T>
+    where
+        T: 'a;
+    #[inline]
+    fn acquire(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+impl<T: LockTarget + ?Sized> LockTarget for Arc<T> {
+    type Guard<'a>
+        = T::Guard<'a>
+    where
+        T: 'a;
+    #[inline]
+    fn acquire(&self) -> T::Guard<'_> {
+        (**self).acquire()
+    }
+}
+impl<T: LockTarget + ?Sized> LockTarget for &T {
+    type Guard<'a>
+        = T::Guard<'a>
+    where
+        Self: 'a;
+    #[inline]
+    fn acquire(&self) -> T::Guard<'_> {
+        (**self).acquire()
+    }
+}
+#[inline]
+pub fn lock<M: LockTarget + ?Sized>(v: &M) -> M::Guard<'_> {
+    v.acquire()
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Client {
@@ -33,16 +70,17 @@ fn compile_stage(
     source: &str,
     compatibility: bool,
 ) -> std::result::Result<graphics::Shader<'_>, g31_compiler::glsl::Diagnostic> {
-    graphics::compile_shader(stage, source).or_else(|initial| match stage {
-        Stage::Vertex if compatibility => {
-            graphics::compile_uv_vertex(source).or_else(|_| graphics::compile_compat_vertex(source))
-        }
-        Stage::Vertex => graphics::compile_uv_vertex(source).map_err(|_| initial),
-        Stage::Fragment if compatibility => graphics::compile_compat_fragment(source)
-            .or_else(|_| graphics::compile_sampled_fragment(source))
-            .map_err(|_| initial),
-        Stage::Fragment => graphics::compile_sampled_fragment(source).map_err(|_| initial),
-    })
+    graphics::compile_shader(stage, source)
+        .or_else(|initial| match stage {
+            Stage::Vertex if compatibility => graphics::compile_uv_vertex(source)
+                .or_else(|_| graphics::compile_compat_vertex(source)),
+            Stage::Vertex => graphics::compile_uv_vertex(source).map_err(|_| initial),
+            Stage::Fragment if compatibility => graphics::compile_compat_fragment(source)
+                .or_else(|_| graphics::compile_sampled_fragment(source))
+                .map_err(|_| initial),
+            Stage::Fragment => graphics::compile_sampled_fragment(source).map_err(|_| initial),
+        })
+        .or_else(|initial| graphics::compile_general_shader(stage, source).map_err(|_| initial))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +230,7 @@ struct Executable {
     sample_alu: graphics::SampleAlu,
     trig: Option<graphics::TrigTable>,
     locations: [u8; 4],
+    all_locations: [u8; 8],
     // A variant belongs to the last successful link, not to the current
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
@@ -223,7 +262,10 @@ impl Executable {
             1
         };
         if self.program.vertex_only()
-            || (mask == 0 && broadcast == 1 && alpha.is_none() && !fp32_blend)
+            || (mask == 0
+                && broadcast == 1
+                && alpha.is_none()
+                && (!fp32_blend || !self.program.fragment_config().fp16_blend))
         {
             return Ok(self.program.clone());
         }
@@ -277,16 +319,31 @@ impl Executable {
             .into_iter()
             .flat_map(|f| f.varyings().iter().map(|v| v.name.as_str()))
             .collect();
-        let mut compiled = graphics::link_with_feedback(
-            &vs,
-            Some(&fs),
-            mask,
-            &slots[..self.program.indexed_targets().len()],
-            broadcast,
-            &names,
-            capture.is_none_or(|f| f.interleaved()),
-        )
-        .map_err(|_| INVALID_OPERATION)?;
+        let mut compiled = if self.program.is_general() {
+            let gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0])
+                .map_err(|_| INVALID_OPERATION)?;
+            let gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1])
+                .map_err(|_| INVALID_OPERATION)?;
+            graphics::link_with_indexed_targets(
+                &gvs,
+                &gfs,
+                mask,
+                &slots[..self.program.indexed_targets().len()],
+                broadcast,
+            )
+            .map_err(|_| INVALID_OPERATION)?
+        } else {
+            graphics::link_with_feedback(
+                &vs,
+                Some(&fs),
+                mask,
+                &slots[..self.program.indexed_targets().len()],
+                broadcast,
+                &names,
+                capture.is_none_or(|f| f.interleaved()),
+            )
+            .map_err(|_| INVALID_OPERATION)?
+        };
         // Variants retain the capture policy of their linked generation.
         if self.program.texel_count_slot().is_some() {
             compiled.require_texel_storage();
@@ -295,11 +352,13 @@ impl Executable {
             || compiled.blocks() != self.program.blocks()
             || compiled.sampler() != self.program.sampler()
             || compiled.second_sampler() != self.program.second_sampler()
+            || compiled.sampler_count() != self.program.sampler_count()
             || compiled.buffer_sampler_type() != self.program.buffer_sampler_type()
             || compiled.size_only() != self.program.size_only()
             || compiled.flat_integer_attribute() != self.program.flat_integer_attribute()
             || compiled.flat_integer_location() != self.program.flat_integer_location()
             || compiled.four_attributes() != self.program.four_attributes()
+            || compiled.general_attributes() != self.program.general_attributes()
             || compiled.uniform_words()
                 != self.program.uniform_words() + usize::from(alpha.is_some())
             || !compiled
@@ -321,7 +380,7 @@ impl Executable {
 struct Values {
     bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
-    samplers: [i32; 2],
+    samplers: [i32; 8],
 }
 #[derive(Clone)]
 enum Installed {
@@ -419,7 +478,7 @@ impl Link {
             .graphics()?;
         Ok(super::interface::attributes(&executable.program)
             .find(|a| a.name.as_bytes() == name)
-            .map(|a| executable.locations[a.index] as i32))
+            .map(|a| executable.all_locations[a.index] as i32))
     }
     pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
         let binary = self.executable.as_ref().ok_or(INVALID_OPERATION)?;
@@ -427,18 +486,24 @@ impl Link {
             return bin.value(location);
         }
         let bin = binary.graphics()?;
-        let index = location as usize;
+        if location < 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let elem = ((location as u32) >> 16) as usize;
+        let index = ((location as u32) & 0xffff) as usize;
         let values = lock(&bin.values);
-        if let Some(ordinal) = index.checked_sub(bin.program.uniforms().len())
+        if elem == 0
+            && let Some(ordinal) = index.checked_sub(bin.program.uniforms().len())
             && ordinal < bin.program.sampler_count()
         {
             return Ok(UniformValue::Sampler(values.samplers[ordinal]));
         }
         let u = bin.program.uniforms().get(index).ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_") {
+        if u.name.starts_with("gl_") || elem >= usize::from(u.array_len) {
             return Err(INVALID_OPERATION);
         }
-        let (start, count) = (u.word as usize, u.components as usize);
+        let count = usize::from(u.components);
+        let start = usize::from(u.word) + elem * count;
         let mut out = [0.; 16];
         out[..count].copy_from_slice(&values.numeric[start..start + count]);
         Ok(UniformValue::Numeric(out, count))
@@ -784,21 +849,47 @@ impl Objects {
         let fragment = (ids.len() == 2)
             .then(|| stage(Stage::Fragment))
             .transpose()?;
-        graphics::link_with_feedback(
-            &vertex,
-            fragment.as_ref().map(|(s, _)| s),
-            0,
-            &self.programs[&p].outputs.requests()?,
-            1,
-            &feedback.names()?,
-            !feedback.separate,
-        )
-        .map(|program| Stages {
+        let output_req = self.programs[&p].outputs.requests()?;
+        let fb_names = feedback.names()?;
+        let linked = if let Some((ref frag, ref b)) = fragment
+            && (vertex.is_general() || frag.is_general())
+            && fb_names.is_empty()
+        {
+            let gvs =
+                graphics::compile_general_shader(Stage::Vertex, &a).map_err(|d| d.to_string())?;
+            let gfs =
+                graphics::compile_general_shader(Stage::Fragment, b).map_err(|d| d.to_string())?;
+            graphics::link_with_indexed_targets(&gvs, &gfs, 0, &output_req, 1)
+                .map_err(|d| d.to_string())
+        } else {
+            graphics::link_with_feedback(
+                &vertex,
+                fragment.as_ref().map(|(s, _)| s),
+                0,
+                &output_req,
+                1,
+                &fb_names,
+                !feedback.separate,
+            )
+            .map_err(|d| d.to_string())
+            .or_else(|legacy_err| {
+                if fb_names.is_empty()
+                    && let Some((_, ref b)) = fragment
+                    && let Ok(gvs) = graphics::compile_general_shader(Stage::Vertex, &a)
+                    && let Ok(gfs) = graphics::compile_general_shader(Stage::Fragment, b)
+                {
+                    graphics::link_with_indexed_targets(&gvs, &gfs, 0, &output_req, 1)
+                        .map_err(|_| legacy_err)
+                } else {
+                    Err(legacy_err)
+                }
+            })
+        };
+        linked.map(|program| Stages {
             program,
             sources: [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
             geometry: None,
         })
-        .map_err(|d| d.to_string())
     }
 }
 pub type Group = Arc<Mutex<Objects>>;
@@ -807,6 +898,7 @@ pub struct Binding {
     pub(super) compatibility: bool,
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) batch_pool: Option<g31_linux::BatchPool>,
+    pub(super) fbo_worker_pool: Option<g31_linux::BatchPool>,
     pub(super) clear_pool: bool,
     pub(super) clear_work: bool,
     pub(super) clip_budget: bool,
@@ -845,14 +937,48 @@ pub struct Binding {
     pub(super) patch_vertices: u32,
     bound: Option<(u32, Installed)>,
 }
+static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn take_values_buf(needed: usize) -> Result<Vec<f32>> {
+    if needed > 0
+        && needed <= 4096
+        && let Ok(mut pool) = VALUES_POOL.try_lock()
+        && let Some(pos) = pool.iter().rposition(|v| v.capacity() >= needed)
+    {
+        let mut v = pool.swap_remove(pos);
+        v.clear();
+        return Ok(v);
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(needed).map_err(|_| OUT_OF_MEMORY)?;
+    Ok(v)
+}
+
 pub struct Recorded {
     pub program: Arc<Program>,
     pub(super) locations: [u8; 4],
+    pub(super) all_locations: [u8; 8],
     pub values: Vec<f32>,
     pub(super) texture: Option<super::texture::Sample>,
     pub(super) second_texture: Option<Box<super::texture::Sample>>,
+    pub(super) extra_textures: Vec<super::texture::Sample>,
     // Count-only samplerBuffer programs require no sampled image.
     pub(super) texel_extent: Option<u32>,
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        if self.values.capacity() > 0
+            && self.values.capacity() <= 4096
+            && let Ok(mut pool) = VALUES_POOL.try_lock()
+            && pool.len() < 64
+        {
+            let mut v = std::mem::take(&mut self.values);
+            v.clear();
+            pool.push(v);
+        }
+    }
 }
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
@@ -861,6 +987,7 @@ impl Binding {
             compatibility: false,
             batch_encoder: None,
             batch_pool: None,
+            fbo_worker_pool: None,
             clear_pool: false,
             clear_work: false,
             clip_budget: false,
@@ -1045,14 +1172,15 @@ impl Binding {
                     sample_alu: self.sample_alu,
                     trig: self.trig.clone(),
                     program: Arc::new(program),
-                    locations,
+                    locations: [locations[0], locations[1], locations[2], locations[3]],
+                    all_locations: locations,
                     sources,
                     variants: Mutex::default(),
                     gather,
                     values: Mutex::new(Values {
                         bindings,
                         numeric: values,
-                        samplers: [0; 2],
+                        samplers: [0; 8],
                     }),
                 }));
                 link.log.clear();
@@ -1097,27 +1225,83 @@ impl Binding {
         Ok(())
     }
     pub fn uniform(&self, location: i32, values: &[f32]) -> Result<()> {
+        self.uniform_array(location, values.len(), 1, values)
+    }
+
+    pub fn check_uniform_array(&self, location: i32, width: usize, count: usize) -> Result<()> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         if location == -1 {
             return Ok(());
         }
+        if location < 0 {
+            return Err(INVALID_OPERATION);
+        }
+        if let Installed::Compute(_) = bin {
+            return if width == 1 && count == 1 {
+                Ok(())
+            } else {
+                Err(INVALID_OPERATION)
+            };
+        }
+        let bin = bin.graphics()?;
+        let elem = ((location as u32) >> 16) as usize;
+        let idx = ((location as u32) & 0xffff) as usize;
+        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
+        if u.name.starts_with("gl_")
+            || width != usize::from(u.components)
+            || elem >= usize::from(u.array_len)
+            || (u.array_len == 1 && count != 1)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(())
+    }
+
+    pub fn uniform_array(
+        &self,
+        location: i32,
+        width: usize,
+        count: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        self.uniform_array_inner(location, width, count, values)
+    }
+
+    fn uniform_array_inner(
+        &self,
+        location: i32,
+        width: usize,
+        count: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        if location == -1 {
+            return Ok(());
+        }
+        if location < 0 {
+            return Err(INVALID_OPERATION);
+        }
         if let Installed::Compute(program) = bin {
-            if values.len() != 1 {
+            if width != 1 || count != 1 || values.len() != 1 {
                 return Err(INVALID_OPERATION);
             }
             return program.set(location, g31_compiler::Type::F32, values[0].to_bits());
         }
         let bin = bin.graphics()?;
-        let u = bin
-            .program
-            .uniforms()
-            .get(location as usize)
-            .ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_") || values.len() != usize::from(u.components) {
+        let elem = ((location as u32) >> 16) as usize;
+        let idx = ((location as u32) & 0xffff) as usize;
+        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
+        if u.name.starts_with("gl_")
+            || width != usize::from(u.components)
+            || elem >= usize::from(u.array_len)
+            || (u.array_len == 1 && count != 1)
+        {
             return Err(INVALID_OPERATION);
         }
-        let start = usize::from(u.word);
-        lock(&bin.values).numeric[start..start + values.len()].copy_from_slice(values);
+        let write_elems = count.min(usize::from(u.array_len) - elem);
+        let start = usize::from(u.word) + elem * width;
+        let n = write_elems * width;
+        lock(&bin.values).numeric[start..start + n].copy_from_slice(&values[..n]);
         Ok(())
     }
     pub(super) fn integer_uniform(&self, location: i32, value: i32) -> Result<()> {
@@ -1184,11 +1368,8 @@ impl Binding {
         } else {
             bin.variant(self.clip_mask, self.frames.draw_slots())?
         };
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(program.uniform_words())
-            .map_err(|_| OUT_OF_MEMORY)?;
-        let ([sampler, other], bindings) = {
+        let mut values = take_values_buf(program.uniform_words())?;
+        let (samplers, bindings) = {
             let src = lock(&bin.values);
             values.extend_from_slice(&src.numeric);
             if alpha.is_some() {
@@ -1196,6 +1377,8 @@ impl Binding {
             }
             (src.samplers, (!bin.gather.is_empty()).then(|| src.bindings))
         };
+        let sampler = samplers[0];
+        let other = samplers[1];
         // Never wait on an SSBO producer or texture while holding a
         // shared program lock. The installed executable pins this layout.
         if let Some(bindings) = bindings {
@@ -1224,8 +1407,11 @@ impl Binding {
                 let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                 super::texture::capture_texels(self, sampler, class)?
             } else {
-                super::vertex::handoff::before_sample(self, sampler)?;
-                self.textures.capture(sampler)?
+                let kind0 = program.sampler_kind(0);
+                if kind0 == g31_compiler::graphics::SamplerKind::Tex2D {
+                    super::vertex::handoff::before_sample(self, sampler)?;
+                }
+                self.textures.capture_kind(sampler, kind0)?
             };
             (Some(image), None)
         } else {
@@ -1233,16 +1419,31 @@ impl Binding {
         };
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
-        let second_texture = if !discard && program.second_sampler().is_some() {
-            super::vertex::handoff::before_sample(self, other)?;
-            Some(Box::new(self.textures.capture(other)?))
+        let second_texture = if !discard && program.sampler_count() >= 2 {
+            let kind1 = program.sampler_kind(1);
+            if kind1 == g31_compiler::graphics::SamplerKind::Tex2D {
+                super::vertex::handoff::before_sample(self, other)?;
+            }
+            Some(Box::new(self.textures.capture_kind(other, kind1)?))
         } else {
             None
         };
+        let mut extra_textures = Vec::new();
+        if !discard && program.sampler_count() > 2 {
+            for (offset, &unit) in samplers[2..program.sampler_count()].iter().enumerate() {
+                let kind = program.sampler_kind(2 + offset);
+                if kind == g31_compiler::graphics::SamplerKind::Tex2D {
+                    super::vertex::handoff::before_sample(self, unit)?;
+                }
+                extra_textures.push(self.textures.capture_kind(unit, kind)?);
+            }
+        }
         Ok(Recorded {
             second_texture,
+            extra_textures,
             program,
             locations: bin.locations,
+            all_locations: bin.all_locations,
             values,
             texture,
             texel_extent,

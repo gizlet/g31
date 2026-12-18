@@ -566,16 +566,14 @@ unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *
         if i == -1 || count == 0 {
             return Ok(());
         }
-        // All numeric uniforms in this language subset are non-array.
-        if count != 1 {
-            return Err(INVALID_OPERATION);
-        }
+        let count = count as usize;
+        c.check_uniform_array(i, N, count)?;
         if value.is_null() {
             return Err(INVALID_VALUE);
         }
-        // SAFETY: GL requires N values, consumed before return even if the
-        // client changes the source before the next draw.
-        c.uniform(i, &unsafe { value.cast::<[f32; N]>().read_unaligned() })
+        // SAFETY: GL requires `count * N` floats readable for this call.
+        let slice = unsafe { std::slice::from_raw_parts(value, count * N) };
+        c.uniform_array(i, N, count, slice)
     })
 }
 
@@ -787,7 +785,14 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         .ok_or(INVALID_VALUE)?;
         string_output(var.name, capacity, length, name)?;
         let count = if UNIFORM {
-            link.member(var.index).map_or(1, |u| u.array_size as i32)
+            if let Some(m) = link.member(var.index) {
+                m.array_size as i32
+            } else {
+                link.binary()
+                    .ok()
+                    .and_then(|prog| prog.uniforms().get(var.index))
+                    .map_or(1, |u| i32::from(u.array_len))
+            }
         } else {
             1
         };
@@ -856,7 +861,21 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
             return Ok(None);
         }
         if uniform {
-            Ok(interface::uniforms(link.binary()?)
+            let prog = link.binary()?;
+            if let Some(base) = name.strip_suffix(b"]")
+                && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
+                && let Ok(elem_str) = std::str::from_utf8(&base[bracket + 1..])
+                && let Ok(elem) = elem_str.parse::<usize>()
+            {
+                let stem = &base[..bracket];
+                return Ok(prog
+                    .uniforms()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
+                    .map(|(idx, _)| (idx as i32) | ((elem as i32) << 16)));
+            }
+            Ok(interface::uniforms(prog)
                 .find(|v| v.name.as_bytes() == name)
                 .map(|v| v.index as i32))
         } else {
@@ -916,13 +935,32 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         ctx.uniform(location, &value)
     })
 }
+const EXTENSIONS_STR: &std::ffi::CStr =
+    c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays";
+const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
+    c"GL_OES_EGL_image",
+    c"GL_OES_packed_depth_stencil",
+    c"GL_OES_standard_derivatives",
+    c"GL_EXT_instanced_arrays",
+];
+
 extern "C" fn get_string(name: u32) -> *const u8 {
-    current(|_| match name {
+    current(|c| match name {
         0x1f00 => Ok(c"Gizlet".as_ptr().cast()),
         0x1f01 => Ok(c"Mali-G31 (Gizlet G31)".as_ptr().cast()),
-        // No version claim can be inferred from the loader interface.
-        0x1f03 => Ok(c"GL_OES_EGL_image".as_ptr().cast()),
-        0x1f02 | 0x8b8c => Err(INVALID_OPERATION),
+        0x1f02 => Ok(match c.client {
+            Client::Es => c"OpenGL ES 3.1 Gizlet G31",
+            Client::Desktop => c"3.3.0 Gizlet G31",
+        }
+        .as_ptr()
+        .cast()),
+        0x8b8c => Ok(match c.client {
+            Client::Es => c"OpenGL ES GLSL ES 3.10",
+            Client::Desktop => c"3.30",
+        }
+        .as_ptr()
+        .cast()),
+        0x1f03 => Ok(EXTENSIONS_STR.as_ptr().cast()),
         _ => Err(INVALID_ENUM),
     })
 }
@@ -931,10 +969,10 @@ extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
         if name != 0x1f03 {
             return Err(INVALID_ENUM);
         }
-        if index != 0 {
-            return Err(INVALID_VALUE);
-        }
-        Ok(c"GL_OES_EGL_image".as_ptr().cast())
+        EXTENSIONS_LIST
+            .get(index as usize)
+            .map(|s| s.as_ptr().cast())
+            .ok_or(INVALID_VALUE)
     })
 }
 pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
@@ -942,7 +980,12 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         return Err(INVALID_OPERATION);
     }
     Ok(match name {
-        0x821d => 1,
+        0x821b => 3,
+        0x821c => match c.client {
+            Client::Es => 1,
+            Client::Desktop => 3,
+        },
+        0x821d => EXTENSIONS_LIST.len() as i32,
         0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
@@ -1299,7 +1342,10 @@ mod tests {
             link(p);
             use_program(p);
             assert_eq!(get_error(), 0);
-            let code = current(|c| c.record_discard().map(Some)).unwrap().program;
+            let code = current(|c| c.record_discard().map(Some))
+                .unwrap()
+                .program
+                .clone();
             let clauses = (code.code().len() - code.fragment_entry() - 112) / 16;
             assert!(!code.may_discard());
             assert_eq!(clauses, if staged { 16 } else { 8 });

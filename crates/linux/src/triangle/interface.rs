@@ -44,7 +44,9 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     let fragment = rest
         .get(..fs_end.saturating_sub(p.fragment_entry()))
         .ok_or(invalid("invalid fragment end"))?;
-    let inputs = if p.four_attributes().is_some() {
+    let inputs = if p.is_general() {
+        p.general_attributes().len()
+    } else if p.four_attributes().is_some() {
         4
     } else if p.polygon_input() {
         1 + p.interpolator_count() + usize::from(p.writes_point_size())
@@ -58,7 +60,7 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     let Some(ordinary) = streams.checked_sub(clip) else {
         return Err(invalid("missing clip varying"));
     };
-    if streams > 3 || ordinary > 2 || p.flat_mask() >> ordinary != 0 {
+    if streams > 3 || ordinary > 3 || p.flat_mask() >> ordinary != 0 {
         return Err(invalid("invalid flat interpolation mask"));
     }
     if p.fast_scheduled() {

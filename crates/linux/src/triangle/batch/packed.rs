@@ -78,6 +78,90 @@ impl Device {
         inputs: &[&Fence],
         fs_wait: Option<&Fence>,
     ) -> io::Result<Fence> {
+        self.submit_lists_chained(batch, dst, offset, depth, inputs, fs_wait, &[])
+    }
+
+    /// Submit one prepared clear pass whose fragment stage waits on `fs_wait`
+    /// and may sample planes whose exclusive `ImageWrite` leases are already
+    /// held by `owned_writes` (released only after this pass completes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_chained(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_wait: Option<&Fence>,
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.submit_lists_deferred_wait(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            fs_wait,
+            None,
+            owned_writes,
+        )
+    }
+
+    /// Submit one prepared clear pass whose fragment dependency can be
+    /// resolved lazily right before the kernel submission ioctl, allowing
+    /// CPU descriptor encoding and buffer uploads to overlap a producer worker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_deferred_wait(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_wait: Option<&Fence>,
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Fence>>,
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        let one;
+        let waits: &[&Fence] = match fs_wait {
+            Some(f) => {
+                one = [f];
+                &one
+            }
+            None => &[],
+        };
+        let resolve = || -> io::Result<Vec<Fence>> {
+            match fs_wait_fn {
+                Some(f) => Ok(vec![f()?]),
+                None => Ok(Vec::new()),
+            }
+        };
+        let fn_opt: Option<&dyn Fn() -> io::Result<Vec<Fence>>> =
+            fs_wait_fn.map(|_| &resolve as &dyn Fn() -> io::Result<Vec<Fence>>);
+        self.submit_lists_deferred_waits(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            waits,
+            fn_opt,
+            owned_writes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_deferred_waits(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
             || dst.stride != batch.stride
@@ -109,7 +193,9 @@ impl Device {
         }
         plan.forward = forward::Policy::new(self.1.forward_pixels);
         plan.packed = Some(&lists);
-        plan.fs_wait = fs_wait;
+        plan.fs_waits = fs_waits;
+        plan.fs_wait_fn = fs_wait_fn;
+        plan.owned_writes = owned_writes;
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
@@ -123,6 +209,8 @@ mod addresses;
 mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
+mod general;
+pub use general::GeneralMesh;
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -131,10 +219,18 @@ pub use indexed::{IndexedMesh, ListDraw};
 #[cfg(test)]
 mod tests;
 
+fn max_packed_draws() -> usize {
+    if super::strict_audit() {
+        64
+    } else {
+        MAX_PACKED_DRAWS
+    }
+}
+
 /// Maximum triangle count represented by one packed VS/Tiler pair.
 pub const MAX_PACKED_TRIANGLES: usize = 64;
-/// Maximum application draws in one packed pass.
-pub const MAX_PACKED_DRAWS: usize = 64;
+/// Maximum application draws in one packed pass (release builds; strict audit caps at 64).
+pub const MAX_PACKED_DRAWS: usize = 128;
 /// A tighter per-pass limit applies when the scissor does not restrict coverage.
 pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
 
@@ -145,10 +241,9 @@ pub const MAX_MESH_PASS_TRIANGLES: usize = 32 * input::MAX_BATCH_DRAWS;
 const LIST_LIMIT: usize = triangle::list::MAX_TRIANGLES;
 const _: () = assert!(MAX_PACKED_TRIANGLES <= LIST_LIMIT && LIST_LIMIT <= input::MAX_BATCH_DRAWS);
 
-// Even the four-input path uses at most 96 bytes per vertex, including
-// the writable position and varying. Each span has <= 48 bytes padding.
+// Up to 8 vec4 attrs + 1 pos + 3 vec4 varyings = 192 bytes per vertex.
 const LIMIT: usize =
-    MAX_MESH_PASS_TRIANGLES * 3 * 96 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
+    MAX_MESH_PASS_TRIANGLES * 3 * 192 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inputs {
@@ -156,10 +251,19 @@ enum Inputs {
     Color,
     Four,
     Position,
+    General { attrs: u8, streams: u8 },
 }
 
 impl Inputs {
     fn for_program(p: &Program) -> Option<Self> {
+        if p.is_general() {
+            let attrs = p.general_attributes().len();
+            let streams = p.general_streams();
+            return ((1..=8).contains(&attrs) && streams <= 3).then_some(Self::General {
+                attrs: attrs as u8,
+                streams,
+            });
+        }
         if p.four_attributes().is_some() {
             return (p.interpolator_count() == 1
                 && !p.needs_sampled_image()
@@ -175,7 +279,7 @@ impl Inputs {
             p.interpolator_count(),
             p.needs_sampled_image(),
         ) {
-            (2, true, false, 1, true) => Some(Self::Quad),
+            (2, true, false, 1, _) => Some(Self::Quad),
             (3, true, true, 2, true) => Some(Self::Color),
             (3, false, false, 1, false) => Some(Self::Position),
             _ => None,
@@ -183,16 +287,22 @@ impl Inputs {
     }
 
     fn streams(self) -> usize {
-        if self == Self::Color { 2 } else { 1 }
+        match self {
+            Self::Color => 2,
+            Self::General { streams, .. } => usize::from(streams),
+            _ => 1,
+        }
     }
 
-    fn layout(self, vertices: usize) -> io::Result<Layout> {
-        match self {
-            Self::Four => Layout::four_attributes(vertices),
-            Self::Position => Layout::position(vertices, 3, false),
-            Self::Quad | Self::Color => Layout::new(vertices, self.streams()),
-        }
-        .map_err(io::Error::other)
+    fn layout_prim(self, vertices: usize, vpp: usize) -> io::Result<Layout> {
+        let inputs = match self {
+            Self::Four => triangle::list::Inputs::Four,
+            Self::Position => triangle::list::Inputs::Xyz,
+            Self::Quad => triangle::list::Inputs::XyUv,
+            Self::Color => triangle::list::Inputs::PositionUvColor,
+            Self::General { attrs, streams } => triangle::list::Inputs::General { attrs, streams },
+        };
+        Layout::with_primitive(vertices, inputs, vpp).map_err(io::Error::other)
     }
 }
 
@@ -206,18 +316,32 @@ pub(in crate::triangle) struct Block {
     // Always count the complete application work for tile and heap bounds.
     // For an indexed draw this is index_count * instance_count.
     pub(in crate::triangle) vertices: usize,
+    verts_per_prim: u8,
     native: Option<triangle::native::Layout>,
+    pub(in crate::triangle) general_mesh: Option<triangle::list::GeneralMeshLayout>,
+    general_inline: bool,
 }
 
 impl Block {
     fn staged_bytes(self) -> io::Result<usize> {
+        if self.general_mesh.is_some() {
+            return Ok(0);
+        }
         match self.native {
             Some(layout) => Ok(layout.input_bytes()),
+            None if !super::strict_audit() => Ok(self.layout()?.input_bytes()),
             None => self.bytes(),
         }
     }
 
     fn bytes(self) -> io::Result<usize> {
+        if let Some(layout) = self.general_mesh {
+            return Ok(if self.general_inline {
+                layout.input_bytes().next_multiple_of(64) + layout.output_bytes()
+            } else {
+                layout.output_bytes()
+            });
+        }
         if let Some(layout) = self.native {
             if self.inputs != Inputs::Four
                 || self.vertices != layout.indices() * layout.instances()
@@ -231,14 +355,17 @@ impl Block {
         }
     }
     fn layout(self) -> io::Result<Layout> {
-        let min_verts = if super::strict_audit() { 6 } else { 3 };
+        let vpp = usize::from(self.verts_per_prim);
+        let min_verts = if super::strict_audit() { 6 } else { vpp };
         if self.native.is_some()
+            || self.general_mesh.is_some()
+            || !matches!(vpp, 1..=3)
             || !(min_verts..=LIST_LIMIT * 3).contains(&self.vertices)
-            || !self.vertices.is_multiple_of(3)
+            || !self.vertices.is_multiple_of(vpp)
         {
             return Err(invalid("invalid packed draw dimensions"));
         }
-        self.inputs.layout(self.vertices)
+        self.inputs.layout_prim(self.vertices, vpp)
     }
     fn arena(self, base: u64) -> io::Result<u64> {
         base.checked_add(self.start as u64)
@@ -251,7 +378,28 @@ impl Block {
         base: u64,
         lists: &Lists,
         idvs: Option<(u64, u64)>,
+        external_va: Option<u64>,
     ) -> io::Result<()> {
+        if let Some(layout) = self.general_mesh {
+            let (inputs_va, outputs_va) = if self.general_inline {
+                let inputs_va = self.arena(base)?;
+                let outputs_va = inputs_va + layout.input_bytes().next_multiple_of(64) as u64;
+                (inputs_va, outputs_va)
+            } else {
+                let inputs_va = external_va.ok_or(invalid("missing general mesh GPU buffer"))?;
+                (inputs_va, self.arena(base)?)
+            };
+            if !super::strict_audit()
+                && let Some((pos_va, var_va)) = idvs
+                && layout.indices > 0
+                && layout.idvs_aligned()
+            {
+                layout.bind_idvs_fast(b, geometry, inputs_va, outputs_va, pos_va, var_va);
+            } else {
+                layout.bind_split_fast(b, geometry, inputs_va, outputs_va);
+            }
+            return Ok(());
+        }
         if let Some(layout) = self.native {
             if !super::strict_audit() {
                 if let Some((pos_va, var_va)) = idvs
@@ -313,11 +461,15 @@ pub(super) struct Lists {
     pub(super) blocks: Vec<Block>,
     pub(super) data: Vec<u8>,
     pub(super) shared: Option<std::sync::Arc<[u8]>>,
+    pub(super) external_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
+    pub(super) inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
 }
 
 pub(super) struct UploadRanges {
     count: usize,
     spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
+    inline_count: usize,
+    inline_spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
 }
 impl UploadRanges {
     /// Reinitialize the gaps between complete VS outputs. The closed
@@ -325,7 +477,12 @@ impl UploadRanges {
     /// varying before the dependent tiler reads them. An instanced list
     /// strides over padded vertices which do not run the VS.
     pub(super) fn reset_padding(&self, dst: &mut [u8], lists: &Lists) {
-        for (block, &(at, _, bytes)) in lists.blocks.iter().zip(&self.spans[..self.count]) {
+        for (block, &(at, _, bytes)) in lists
+            .blocks
+            .iter()
+            .filter(|b| b.general_mesh.is_none())
+            .zip(&self.spans[..self.count])
+        {
             let input_end = at + bytes;
             let start = input_end.next_multiple_of(64);
             dst[input_end..start].fill(0);
@@ -347,10 +504,32 @@ impl UploadRanges {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
         dst[..headers.len()].copy_from_slice(headers);
         for &(at, from, length) in &self.spans[..self.count] {
             dst[at..at + length].copy_from_slice(&data[from..from + length]);
+        }
+    }
+
+    pub(super) fn copy_lists(&self, dst: &mut [u8], headers: &[u8], lists: &Lists) {
+        self.copy(dst, headers, lists.staged_bytes());
+        for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
+            if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
+                dst[at..at + length].copy_from_slice(&mesh.staged()[..length]);
+            }
+        }
+    }
+
+    pub(super) fn copy_payload(&self, dst: &mut [u8], lists: &Lists) {
+        let data = lists.staged_bytes();
+        for &(at, from, length) in &self.spans[..self.count] {
+            dst[at..at + length].copy_from_slice(&data[from..from + length]);
+        }
+        for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
+            if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
+                dst[at..at + length].copy_from_slice(&mesh.staged()[..length]);
+            }
         }
     }
 }
@@ -384,9 +563,28 @@ impl Lists {
         let mut ranges = UploadRanges {
             count: 0,
             spans: [(0, 0, 0); MAX_PACKED_DRAWS],
+            inline_count: 0,
+            inline_spans: [(0, 0, 0); MAX_PACKED_DRAWS],
         };
         self.validate(self.blocks.len())?;
-        for block in &self.blocks {
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            if let Some(layout) = block.general_mesh {
+                if !block.general_inline {
+                    continue;
+                }
+                let length = layout.input_bytes();
+                let staged_len = self
+                    .inline_meshes
+                    .get(block_idx)
+                    .and_then(|o| o.as_ref())
+                    .map_or(0, |m| m.staged().len());
+                if length > block.bytes()? || length > staged_len {
+                    return Err(invalid("general vertex upload exceeds its arena"));
+                }
+                ranges.inline_spans[ranges.inline_count] = (block.start, block_idx, length);
+                ranges.inline_count += 1;
+                continue;
+            }
             let length = if let Some(layout) = block.native {
                 layout.index_offset() + layout.indices() * size_of::<u16>()
             } else {
@@ -403,6 +601,42 @@ impl Lists {
     pub(super) fn staged_bytes(&self) -> &[u8] {
         self.shared.as_deref().unwrap_or(&self.data)
     }
+
+    /// Copy all inline/staged vertex/index payloads directly into a pre-validated
+    /// geometry BO slice without allocating/zeroing a 6 KB `UploadRanges` table.
+    pub(super) fn copy_payload_direct(&self, dst: &mut [u8]) -> io::Result<()> {
+        let data = self.staged_bytes();
+        for (block_idx, block) in self.blocks.iter().enumerate() {
+            if let Some(layout) = block.general_mesh {
+                if !block.general_inline {
+                    continue;
+                }
+                let length = layout.input_bytes();
+                let staged = self
+                    .inline_meshes
+                    .get(block_idx)
+                    .and_then(|o| o.as_ref())
+                    .map(|m| m.staged())
+                    .unwrap_or(&[]);
+                if length > block.bytes()? || length > staged.len() {
+                    return Err(invalid("general vertex upload exceeds its arena"));
+                }
+                dst[block.start..block.start + length].copy_from_slice(&staged[..length]);
+                continue;
+            }
+            let length = if let Some(layout) = block.native {
+                layout.index_offset() + layout.indices() * size_of::<u16>()
+            } else {
+                block.vertices * block.layout()?.stride()
+            };
+            if length > block.bytes()? || length > block.staged_bytes()? {
+                return Err(invalid("vertex upload exceeds its arena"));
+            }
+            dst[block.start..block.start + length]
+                .copy_from_slice(&data[block.source..block.source + length]);
+        }
+        Ok(())
+    }
     fn payload(&self, block: Block) -> io::Result<&[u8]> {
         let bytes = block.staged_bytes()?;
         self.staged_bytes()
@@ -418,7 +652,7 @@ impl Lists {
     }
     /// Verify both layouts and return the full geometry BO size with headers.
     pub(super) fn validate(&self, draws: usize) -> io::Result<usize> {
-        if draws == 0 || draws > MAX_PACKED_DRAWS || self.blocks.len() != draws {
+        if draws == 0 || draws > max_packed_draws() || self.blocks.len() != draws {
             return Err(invalid("packed draw count mismatch"));
         }
         let mut next = draws * GEOMETRY_BYTES;
@@ -432,14 +666,18 @@ impl Lists {
             staged += block.staged_bytes()?;
             total += block.vertices / 3;
         }
-        let limit =
-            if !super::strict_audit() || self.blocks.iter().any(|b| b.inputs == Inputs::Four) {
-                MAX_MESH_PASS_TRIANGLES
-            } else if self.scissored && !super::strict_audit() {
-                MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
-            } else {
-                MAX_PACKED_PASS_TRIANGLES
-            };
+        let limit = if !super::strict_audit()
+            || self
+                .blocks
+                .iter()
+                .any(|b| matches!(b.inputs, Inputs::Four | Inputs::General { .. }))
+        {
+            MAX_MESH_PASS_TRIANGLES
+        } else if self.scissored && !super::strict_audit() {
+            MAX_PACKED_DRAWS * MAX_PACKED_TRIANGLES
+        } else {
+            MAX_PACKED_PASS_TRIANGLES
+        };
         if total > limit || next > LIMIT || self.staged_bytes().len() != staged {
             return Err(invalid("truncated packed vertex data"));
         }
@@ -474,6 +712,26 @@ fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
     span(x, s, w) * span(y, t, h)
 }
 
+/// Returns true if `(p, state)` can enter the packed-lists fast path.
+pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
+    let colors = blends::single(state);
+    let blend_ok = !colors[0].is_some_and(|c| c.needs_shader())
+        || (!super::strict_audit() && blends::validate(p, &colors, 1).is_ok());
+    let prim_ok = state.primitive == crate::Primitive::Triangles
+        || (!super::strict_audit()
+            && matches!(
+                state.primitive,
+                crate::Primitive::Lines | crate::Primitive::Points
+            ));
+    compatible(p)
+        && prim_ok
+        && !(state.position_w.is_some() && !p.is_general())
+        && state.flat_integer.is_none()
+        && state.texel_extent.is_none()
+        && !state.programmable_point_size
+        && blend_ok
+}
+
 fn compatible(p: &Program) -> bool {
     Inputs::for_program(p).is_some()
         && !p.buffer_sampler()
@@ -484,8 +742,8 @@ fn compatible(p: &Program) -> bool {
         && !p.writes_point_size()
         && !p.reads_point_coord()
         && p.clip_distance_mask() == 0
-        && p.flat_mask() == 0
-        && !p.may_discard()
+        && (p.flat_mask() == 0 || (p.is_general() && !super::strict_audit()))
+        && (!p.may_discard() || (p.is_general() && !super::strict_audit()))
         && !p.restores_depth()
         && !p.reads_instance_id()
         && !p.reads_primitive_id()
@@ -534,7 +792,7 @@ fn capture<'a>(
     sizes: &[usize],
     depth: bool,
 ) -> io::Result<Option<(Vec<RasterDraw<'a>>, Lists)>> {
-    if sizes.is_empty() || sizes.len() > MAX_PACKED_DRAWS || ops.len() > MAX_MESH_PASS_TRIANGLES {
+    if sizes.is_empty() || sizes.len() > max_packed_draws() || ops.len() > MAX_MESH_PASS_TRIANGLES {
         return Ok(None);
     }
     let mut groups = Vec::new();
@@ -575,8 +833,10 @@ fn pack<'a>(
         return Ok(None);
     }
     let mesh = groups.iter().any(|g| {
-        g.head(0, size, stride)
-            .is_some_and(|d| d.draw.program.four_attributes().is_some())
+        g.general_mesh().is_some()
+            || g.head(0, size, stride).is_some_and(|d| {
+                d.draw.program.four_attributes().is_some() || d.draw.program.is_general()
+            })
     });
     let jobs = groups
         .iter()
@@ -591,7 +851,7 @@ fn pack<'a>(
             g.head(0, size, stride)
                 .is_some_and(|d| d.state.scissor.is_some())
         });
-    if jobs > MAX_PACKED_DRAWS
+    if jobs > max_packed_draws()
         || !mesh
             && super::strict_audit()
             && ((total > MAX_PACKED_PASS_TRIANGLES && !scissored)
@@ -612,6 +872,24 @@ fn pack<'a>(
     let mut budget = blends::CodeBudget::default();
     let mut reps = Vec::new();
     let mut blocks = Vec::new();
+    let mut external_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>> = Vec::new();
+    let mut inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>> = Vec::new();
+    let has_external_mesh = groups
+        .iter()
+        .any(|g| g.general_mesh().is_some_and(|m| !m.is_inline()));
+    let has_inline_mesh = groups
+        .iter()
+        .any(|g| g.general_mesh().is_some_and(|m| m.is_inline()));
+    if has_external_mesh {
+        external_meshes
+            .try_reserve_exact(jobs)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    }
+    if has_inline_mesh {
+        inline_meshes
+            .try_reserve_exact(jobs)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    }
     reps.try_reserve_exact(jobs)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     blocks
@@ -627,17 +905,25 @@ fn pack<'a>(
         let p = first.draw.program;
         let state = first.state;
         let colors = blends::single(&state);
+        let prim_ok = state.primitive == crate::Primitive::Triangles
+            || (!super::strict_audit()
+                && matches!(
+                    state.primitive,
+                    crate::Primitive::Lines | crate::Primitive::Points
+                )
+                && group.indexed().is_none()
+                && group.general_mesh().is_none());
         if !compatible(p)
             || first.texture.is_some() != p.needs_sampled_image()
             || first
                 .texture
                 .is_some_and(|s| s.attachment_load || s.info.texels().is_some())
-            || state.primitive != crate::Primitive::Triangles
-            || state.position_w.is_some()
+            || !prim_ok
+            || (state.position_w.is_some() && !p.is_general())
             || state.flat_integer.is_some()
             || state.texel_extent.is_some()
             || state.programmable_point_size
-            || colors[0].is_some_and(|c| c.needs_shader())
+            || (super::strict_audit() && colors[0].is_some_and(|c| c.needs_shader()))
             || !budget.admit(&first, colors, SampleMode::Single)?
         {
             return Ok(None);
@@ -646,17 +932,27 @@ fn pack<'a>(
             return Ok(None);
         };
         remaining = left;
-        state
-            .validate_raster(size, depth)
-            .map_err(io::Error::other)?;
-        blends::validate(p, &colors, 1)?;
+        let fast_gm = !super::strict_audit() && group.general_mesh().is_some();
+        if !fast_gm {
+            state
+                .validate_raster(size, depth)
+                .map_err(io::Error::other)?;
+            blends::validate(p, &colors, 1)?;
+        } else if colors[0].is_some_and(|c| c.needs_shader()) {
+            blends::validate(p, &colors, 1)?;
+        }
         let Some(inputs) = Inputs::for_program(p) else {
             return Ok(None);
         };
+        if matches!(inputs, Inputs::General { attrs, .. } if attrs > 4)
+            && group.general_mesh().is_none()
+        {
+            return Ok(None);
+        }
         if !mesh && super::strict_audit() && inputs == Inputs::Position {
             return Ok(None);
         }
-        if !group.check(&first, size, stride, inputs)? {
+        if !fast_gm && !group.check(&first, size, stride, inputs)? {
             return Ok(None);
         }
         // Balance a long draw so e.g. 1025 primitives do not leave a
@@ -668,12 +964,21 @@ fn pack<'a>(
             let Some(mut rep) = group.head(offset, size, stride) else {
                 return Err(invalid("missing packed list head"));
             };
+            let general_mesh = group
+                .general_mesh()
+                .map(|m| m.layout(inputs.streams() as u8))
+                .transpose()?;
+            let general_inline = group.general_mesh().is_some_and(|m| m.is_inline());
+            let vpp = state.primitive.vertices();
             let block = Block {
                 start: end,
                 source: staged,
                 inputs,
-                vertices: count * 3,
+                vertices: count * vpp,
+                verts_per_prim: vpp as u8,
                 native: group.indexed().map(IndexedMesh::layout),
+                general_mesh,
+                general_inline,
             };
             end = end
                 .checked_add(block.bytes()?)
@@ -683,6 +988,12 @@ fn pack<'a>(
             }
             staged += block.staged_bytes()?;
             blocks.push(block);
+            if has_external_mesh {
+                external_meshes.push(group.general_mesh().filter(|m| !m.is_inline()).cloned());
+            }
+            if has_inline_mesh {
+                inline_meshes.push(group.general_mesh().filter(|m| m.is_inline()).cloned());
+            }
             // List headers start at offset zero. All source IDs were
             // checked above and cannot be observed by either shader.
             rep.state.primitive_id = 0;
@@ -703,30 +1014,38 @@ fn pack<'a>(
                 blocks,
                 data: Vec::new(),
                 shared: Some(mesh.staged_arc()),
+                external_meshes: Vec::new(),
+                inline_meshes: Vec::new(),
                 trace: false,
                 scissored: false,
             },
         )));
     }
     let mut data = Vec::new();
-    data.try_reserve_exact(staged)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-    data.resize(staged, 0);
-    let mut remaining = blocks.iter();
-    for (&group, &n) in groups.iter().zip(sizes) {
-        let mut index = 0;
-        while index < n {
-            let block = remaining.next().ok_or(invalid("missing packed block"))?;
-            let start = block.source;
-            let dst = &mut data[start..start + block.staged_bytes()?];
-            if let Some(mesh) = group.indexed() {
-                mesh.write(dst)?;
-                break;
-            }
-            let layout = block.layout()?;
-            for i in 0..block.vertices / 3 {
-                group.write(index, layout, dst, i)?;
-                index += 1;
+    if staged > 0 {
+        data.try_reserve_exact(staged)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        data.resize(staged, 0);
+        let mut remaining = blocks.iter();
+        for (&group, &n) in groups.iter().zip(sizes) {
+            let mut index = 0;
+            while index < n {
+                let block = remaining.next().ok_or(invalid("missing packed block"))?;
+                if block.general_mesh.is_some() {
+                    break;
+                }
+                let start = block.source;
+                let dst = &mut data[start..start + block.staged_bytes()?];
+                if let Some(mesh) = group.indexed() {
+                    mesh.write(dst)?;
+                    break;
+                }
+                let layout = block.layout()?;
+                let vpp = usize::from(block.verts_per_prim);
+                for i in 0..block.vertices / vpp {
+                    group.write(index, layout, block.inputs, vpp, dst, i)?;
+                    index += 1;
+                }
             }
         }
     }
@@ -736,6 +1055,8 @@ fn pack<'a>(
             blocks,
             data,
             shared: None,
+            external_meshes,
+            inline_meshes,
             trace: false,
             scissored,
         },

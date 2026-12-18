@@ -13,7 +13,12 @@ fn identifier(s: &str) -> bool {
         && s != "defined"
 }
 
-pub(super) fn apply(p: &mut Parser<'_>, source: &str, highp: bool) -> Result<()> {
+pub(super) fn apply(
+    p: &mut Parser<'_>,
+    source: &str,
+    highp: bool,
+    allow_numeric: bool,
+) -> Result<()> {
     if !p.tokens[p.at..].iter().any(|t| t.text == "#") {
         return Ok(());
     }
@@ -53,12 +58,17 @@ pub(super) fn apply(p: &mut Parser<'_>, source: &str, highp: bool) -> Result<()>
         match &p.tokens[first + 1..src] {
             [directive, name, value] if directive.text == "define" => {
                 let (name, value) = (name.text, value.text);
-                if !identifier(name) || !identifier(value) || name.starts_with("gl_") {
-                    return Err(error(t.line, "expected a single identifier alias"));
+                let is_num =
+                    allow_numeric && value.as_bytes().first().is_some_and(u8::is_ascii_digit);
+                if !identifier(name) || !(identifier(value) || is_num) || name.starts_with("gl_") {
+                    return Err(error(
+                        t.line,
+                        "expected a single identifier or numeric alias",
+                    ));
                 }
                 if !skip {
                     if name == value
-                        || matches!(aliases.get(value), Some(Some(_)))
+                        || (!is_num && matches!(aliases.get(value), Some(Some(_))))
                         || aliases.get(name).is_some_and(|old| *old != Some(value))
                     {
                         return Err(error(
@@ -70,9 +80,16 @@ pub(super) fn apply(p: &mut Parser<'_>, source: &str, highp: bool) -> Result<()>
                         .try_reserve(2)
                         .map_err(|_| error(t.line, "out of memory"))?;
                     aliases.insert(name, Some(value));
-                    aliases.insert(value, None);
+                    if !is_num {
+                        aliases.insert(value, None);
+                    }
                 }
             }
+            [directive, ext, colon, behavior]
+                if directive.text == "extension"
+                    && colon.text == ":"
+                    && ext.text == "GL_OES_standard_derivatives"
+                    && matches!(behavior.text, "enable" | "require" | "warn" | "disable") => {}
             [directive, flag]
                 if highp
                     && start.is_none()

@@ -111,7 +111,8 @@ fn callbacks(enabled: bool) -> &'static Api {
             | g31_abi::GRAPHICS_INDIRECT
             | g31_abi::GRAPHICS_COUNT
             | g31_abi::GRAPHICS_CLEAR
-            | g31_abi::GRAPHICS_SCISSOR);
+            | g31_abi::GRAPHICS_SCISSOR
+            | g31_abi::GRAPHICS_VK);
         if !enabled {
             header.features &= !g31_abi::BUFFER_TRANSFER;
         }

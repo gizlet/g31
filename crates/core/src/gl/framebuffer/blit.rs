@@ -308,6 +308,8 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
     if vertex::lost(c) || d.is_lost() {
         return Err(LOST);
     }
+    let pooled = super::pooled_device(c);
+    let d = pooled.as_ref().unwrap_or(d);
     let prepare = |depth: bool, channels: u8| {
         let a = source.plane(d, depth, None, src)?;
         let mut targets = Vec::new();
@@ -333,6 +335,86 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
     Ok((if slots != 0 { COLOR } else { 0 })
         | (if zs & 7 != 0 { Z } else { 0 })
         | (if zs & 8 != 0 { S } else { 0 }))
+}
+
+fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
+    static PROG: std::sync::OnceLock<Arc<g31_compiler::graphics::Program>> =
+        std::sync::OnceLock::new();
+    if let Some(p) = PROG.get() {
+        return Ok(p.clone());
+    }
+    let vertex = g31_compiler::graphics::compile_uv_vertex(
+        "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+    )
+    .map_err(|_| INVALID_OPERATION)?;
+    let fragment = g31_compiler::graphics::compile_sampled_fragment(
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 dst0; void main(){dst0=texture(source,uv);}",
+    )
+    .map_err(|_| INVALID_OPERATION)?;
+    let linked = g31_compiler::graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
+    Ok(PROG.get_or_init(|| Arc::new(linked)).clone())
+}
+
+fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
+    if cfg!(any(test, debug_assertions))
+        || c.fbo_handoff == vertex::handoff::Mode::Off
+        || c.frames.read == 0
+        || c.frames.draw == 0
+        || c.frames.read == c.frames.draw
+        || r.mask & (Z | S) != 0
+        || !vertex::can_defer_blit(c)
+    {
+        return Ok(None);
+    }
+    let (selection, src_sample, dst_size) = {
+        let src = unsafe { Side::select(&c.frames, READ, std::ptr::null()) }?;
+        let dst = unsafe { Side::select(&c.frames, DRAW, std::ptr::null()) }?;
+        let Some(sel) = select(c, r, &src, &dst)? else {
+            return Ok(Some(0));
+        };
+        if sel.zs != 0
+            || sel.slots != 1
+            || sel.src.samples != 0
+            || sel.dst.samples != 0
+            || sel.src.color != RGBA8
+            || sel.dst.color != RGBA8
+            || src.same_image(&dst, Some(0))
+        {
+            return Ok(None);
+        }
+        let Side::Object(rf) = src else {
+            return Ok(None);
+        };
+        let Side::Object(df) = dst else {
+            return Ok(None);
+        };
+        if !matches!(df.draw_attachment(0), Some(Attachment::Texture(slot, level)) if texture::local_target(slot, *level))
+        {
+            return Ok(None);
+        }
+        let Some(Attachment::Texture(src_slot, src_level)) = rf.read_attachment() else {
+            return Ok(None);
+        };
+        let Some(sample) = texture::blit_sample(src_slot, *src_level, sel.linear) else {
+            return Ok(None);
+        };
+        let dst_size = sel.dst.size;
+        (sel, sample, dst_size)
+    };
+    if !vertex::handoff::storage_ready(c)? {
+        return Ok(None);
+    }
+    let program = deferred_blit_program()?;
+    let full = selection.region.area == [0, 0, dst_size[0] as i32, dst_size[1] as i32];
+    vertex::enqueue_blit_quad(
+        c,
+        program,
+        src_sample,
+        selection.region.area,
+        selection.region.uv,
+        full,
+    )?;
+    Ok(Some(COLOR))
 }
 
 /// # Safety
@@ -361,6 +443,10 @@ pub(super) unsafe extern "C" fn invoke(
         if vertex::lost(c) {
             return Err(LOST);
         }
+        if let Some(mask) = try_defer_color_blit(c, r)? {
+            return Ok(mask);
+        }
+        vertex::handoff::prior(c)?;
         vertex::handoff::join(c)?;
         if vertex::has_work(c) {
             // Bad or empty blits must not consume queued draws. Recheck
@@ -387,13 +473,24 @@ pub(super) unsafe extern "C" fn invoke(
         // SAFETY: the caller pins both surface buffers synchronously.
         let src = unsafe { Side::select(&c.frames, READ, read) }?;
         let dst = unsafe { Side::select(&c.frames, DRAW, draw) }?;
+        if let Some((d, s)) = c.frames.default_zs_clear {
+            if let Side::Default { depth: Some(z), .. } = &src {
+                z.initialized.set_uniform_clear(d, s);
+            }
+            if let Side::Default { depth: Some(z), .. } = &dst {
+                z.initialized.set_uniform_clear(d, s);
+            }
+        }
         perform(c, r, src, dst)
     };
     current(|c| {
         let code = match run(c) {
             Ok(mask) => {
-                if c.frames.default_bound() && (mask & S) != 0 {
-                    c.frames.default_stencil_dirty = true;
+                if (mask & S) != 0 {
+                    c.frames.set_stencil_dirty(true);
+                }
+                if c.frames.default_bound() && (mask & (Z | S)) != 0 {
+                    c.frames.default_zs_clear = None;
                 }
                 if !written.is_null() {
                     // SAFETY: publish only aspects whose final fences succeeded.

@@ -178,4 +178,34 @@ impl Interface {
     pub fn slots(&self, stage: Stage) -> &[usize] {
         &self.slots[usize::from(stage == Stage::Fragment)]
     }
+
+    /// Populate `self.words` with every 32-bit word of each live uniform block
+    /// referenced by `Profile::General`, returning each linked block's starting
+    /// word index within `self.words`.
+    pub(in super::super) fn register_general_block_words(
+        &mut self,
+        block_active: &[(bool, bool)],
+    ) -> Vec<Option<u16>> {
+        let mut starts = vec![None; self.blocks.len()];
+        self.words.clear();
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let (v, f) = block_active.get(i).copied().unwrap_or((false, false));
+            block.vertex = v;
+            block.fragment = f;
+            if v || f {
+                let start = self.words.len();
+                debug_assert!(start.is_multiple_of(4));
+                starts[i] = Some(start as u16);
+                let nwords = (block.size / 4) as usize;
+                for w in 0..nwords {
+                    self.words.push(super::Word {
+                        block: i,
+                        offset: (w as u32) * 4,
+                        scalar: super::Scalar::Float,
+                    });
+                }
+            }
+        }
+        starts
+    }
 }

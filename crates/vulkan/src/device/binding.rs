@@ -28,6 +28,8 @@ pub(super) enum Uniform {
 enum Value {
     Buffer(Descriptor),
     Texture(sampling::Descriptor),
+    SampledImage(std::sync::Weak<rendering::View>, vk::ImageLayout),
+    Sampler(std::sync::Weak<sampling::Sampler>),
 }
 
 struct Contents {
@@ -212,6 +214,8 @@ impl Bound {
                 .is_some_and(|view| match view {
                     Value::Buffer(v) => v.shifted(self.delta(s)).is_ok(),
                     Value::Texture(v) => v.resolve().is_ok(),
+                    Value::SampledImage(v, _) => v.upgrade().is_some(),
+                    Value::Sampler(v) => v.upgrade().is_some(),
                 })
         })
     }
@@ -231,6 +235,66 @@ impl Bound {
         let s = self.primary(pipeline, index)?;
         match &self.contents(pipeline, index)?.values[usize::from(s.first)] {
             Some(Value::Texture(v)) => v.resolve(),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn uniform_buffer(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+        binding: u32,
+    ) -> Result<View> {
+        let s = pipeline
+            .sets
+            .get(index)
+            .ok_or(INVALID)?
+            .slot(binding)
+            .ok_or(INVALID)?;
+        if !s.uniform() {
+            return Err(INVALID);
+        }
+        let data = self.contents(pipeline, index)?;
+        match &data.values[usize::from(s.first)] {
+            Some(Value::Buffer(v)) => v.shifted(self.delta(s)),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn image_view(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+        binding: u32,
+    ) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
+        let s = pipeline
+            .sets
+            .get(index)
+            .ok_or(INVALID)?
+            .slot(binding)
+            .ok_or(INVALID)?;
+        let data = self.contents(pipeline, index)?;
+        match &data.values[usize::from(s.first)] {
+            Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),
+            Some(Value::Texture(t)) => t.view_and_layout(),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn sampler_settings(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+        binding: u32,
+        device: vk::Device,
+    ) -> Result<sampling::Settings> {
+        let s = pipeline
+            .sets
+            .get(index)
+            .ok_or(INVALID)?
+            .slot(binding)
+            .ok_or(INVALID)?;
+        let data = self.contents(pipeline, index)?;
+        match &data.values[usize::from(s.first)] {
+            Some(Value::Sampler(smp)) => smp.upgrade().ok_or(INVALID)?.settings(device),
+            Some(Value::Texture(t)) => t.resolve().map(|r| r.settings),
             _ => Err(INVALID),
         }
     }

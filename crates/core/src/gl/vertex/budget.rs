@@ -4,7 +4,7 @@ use super::super::texture::Prepared;
 use super::*;
 use g31_linux::RenderOp;
 
-const MAX_BYTES: usize = 32 << 20;
+const MAX_BYTES: usize = 34 << 20;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Usage {
@@ -105,17 +105,25 @@ impl Inputs {
         // Reject an oversized draw before reading even the first client
         // index. The per-vertex streams have tight, independent allocations.
         self.budget.check_count(n)?;
+        let extra_lanes = if state.program.four_attributes().is_some()
+            || (state.program.is_general() && state.program.general_attributes().len() > 1)
+        {
+            12
+        } else {
+            0
+        };
         let lanes = usize::from(state.program.position_components())
             + 2 * usize::from(state.program.uv_attribute().is_some())
             + 4 * usize::from(state.program.color_attribute().is_some())
             + usize::from(state.program.flat_integer_attribute().is_some())
-            + 12 * usize::from(state.program.four_attributes().is_some());
+            + extra_lanes;
         let streams = allocation(&state.values)
             + n * 3 * lanes * size_of::<f32>()
             + state
                 .second_texture
                 .as_deref()
-                .map_or(0, std::mem::size_of_val);
+                .map_or(0, std::mem::size_of_val)
+            + allocation(&state.extra_textures);
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
         self.projected(n, streams, Entry::Draw, scratch, self.budget.expansion)
             .map(|_| ())
@@ -141,6 +149,20 @@ impl Inputs {
         )
         .is_ok()
     }
+    pub(super) fn general_mesh_fits(
+        &self,
+        state: &Recorded,
+        capture: &indexed::GeneralCapture,
+    ) -> bool {
+        self.projected(
+            capture.mesh.triangles(),
+            allocation(&state.values) + capture.reserved_bytes(),
+            Entry::Draw,
+            0,
+            self.budget.expansion,
+        )
+        .is_ok()
+    }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
         let streams = packet.generated.as_ref().map_or(0, |g| {
             size_of::<geometry::Generated>() + allocation(&g.outputs)
@@ -151,6 +173,7 @@ impl Inputs {
                 .second_texture
                 .as_deref()
                 .map_or(0, std::mem::size_of_val)
+            + allocation(&packet.state.extra_textures)
             + allocation(&packet.vertices)
             + packet.position_z.as_ref().map_or(0, allocation)
             + packet.position_w.as_ref().map_or(0, allocation)
@@ -160,6 +183,10 @@ impl Inputs {
             + packet.extra.as_ref().map_or(0, allocation)
             + packet
                 .indexed
+                .as_ref()
+                .map_or(0, |mesh| mesh.reserved_bytes())
+            + packet
+                .general_mesh
                 .as_ref()
                 .map_or(0, |mesh| mesh.reserved_bytes());
         let next = self.projected(

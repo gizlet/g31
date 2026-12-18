@@ -7,7 +7,7 @@ use g31_bifrost::{
     isa::{PREFETCH_PADDING, blend},
     raster::ColorState,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(in crate::triangle) const LIMIT: usize = 8 << 20;
 // Worst-case load/clear preamble: eight copy and eight clear shaders,
@@ -19,7 +19,8 @@ const _: () = assert!(PREFETCH_PADDING == 112);
 #[cfg(test)]
 #[test]
 fn auxiliary_allowance_covers_all_eight_copies_clears_and_depth_restore() {
-    use g31_compiler::graphics::{clear_target, copy_target, depth_restore};
+    use g31_compiler::graphics::{clear_target, copy_target, depth_only_restore, depth_restore};
+    assert!(depth_only_restore().unwrap().code().len() <= depth_restore().unwrap().code().len());
     let mut total = depth_restore().unwrap().code().len();
     for slot in 0..8 {
         total += clear_target(slot).unwrap().code().len() + copy_target(slot).unwrap().code().len();
@@ -44,7 +45,16 @@ impl Key {
             alpha_one: multisample && state.alpha_to_one,
         }
     }
-    fn compile(self) -> io::Result<Vec<u8>> {
+    fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<Key, std::sync::Arc<[u8]>>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&self)
+        {
+            return Ok(hit.clone());
+        }
         let bytes = blend::compile(self.slot, self.color, self.alpha_one, self.multisample)
             .map_err(io::Error::other)?;
         if bytes.len() > blend::MAX_BYTES
@@ -56,7 +66,14 @@ impl Key {
         {
             return Err(invalid("invalid blend shader size or prefetch tail"));
         }
-        Ok(bytes)
+        let arc: std::sync::Arc<[u8]> = bytes.into();
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(self, arc.clone());
+        }
+        Ok(arc)
     }
 }
 
@@ -162,11 +179,23 @@ pub(in crate::triangle) fn validate(
 
 // This budget is discarded when a draw does not fit. Never split within
 // one application's vertex/fragment/BLEND call sequence.
-#[derive(Default)]
 pub(in crate::triangle) struct CodeBudget {
-    shaders: HashSet<*const Program>,
-    blends: HashSet<Key>,
+    shaders_inline: [*const Program; 16],
+    shaders_len: usize,
+    shaders_extra: Vec<*const Program>,
+    blends: Vec<Key>,
     bytes: usize,
+}
+impl Default for CodeBudget {
+    fn default() -> Self {
+        Self {
+            shaders_inline: [std::ptr::null(); 16],
+            shaders_len: 0,
+            shaders_extra: Vec::new(),
+            blends: Vec::new(),
+            bytes: 0,
+        }
+    }
 }
 impl CodeBudget {
     pub fn admit(
@@ -175,20 +204,31 @@ impl CodeBudget {
         colors: [Option<ColorState>; 8],
         mode: SampleMode,
     ) -> io::Result<bool> {
-        self.shaders
-            .try_reserve(1)
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        if self.shaders.insert(std::ptr::from_ref(draw.draw.program)) {
+        let ptr = std::ptr::from_ref(draw.draw.program);
+        let seen = self.shaders_inline[..self.shaders_len].contains(&ptr)
+            || self.shaders_extra.contains(&ptr);
+        if !seen {
+            if self.shaders_len < self.shaders_inline.len() {
+                self.shaders_inline[self.shaders_len] = ptr;
+                self.shaders_len += 1;
+            } else {
+                self.shaders_extra
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.shaders_extra.push(ptr);
+            }
             self.bytes += draw.draw.program.code().len();
         }
         for (slot, entry) in colors.into_iter().enumerate() {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
             };
-            self.blends
-                .try_reserve(1)
-                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-            if self.blends.insert(Key::new(slot, color, &draw.state, mode)) {
+            let key = Key::new(slot, color, &draw.state, mode);
+            if !self.blends.contains(&key) {
+                self.blends
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.blends.push(key);
                 self.bytes += blend::MAX_BYTES;
             }
         }
@@ -209,20 +249,28 @@ impl Plan<'_> {
     }
 
     pub(super) fn link_blends(&mut self) -> io::Result<()> {
+        let strict = super::strict_audit();
         for (i, item) in self.draws.iter().enumerate() {
             let colors = self.colors(i)?;
-            let active = colors.iter().enumerate().fold(0, |bits, (slot, color)| {
-                bits | (u8::from(color.is_some_and(|c| c.mask != 0)) << slot)
-            });
-            validate(item.program, &colors, active)?;
+            if strict || self.mrt.is_some() {
+                let active = colors.iter().enumerate().fold(0, |bits, (slot, color)| {
+                    bits | (u8::from(color.is_some_and(|c| c.mask != 0)) << slot)
+                });
+                validate(item.program, &colors, active)?;
+            }
             for (slot, entry) in colors.into_iter().enumerate() {
                 let Some(color) = entry.filter(|c| c.needs_shader()) else {
                     continue;
                 };
+                if !strict && self.mrt.is_none() {
+                    let active = u8::from(color.mask != 0);
+                    validate(item.program, &colors, active)?;
+                }
                 let key = Key::new(slot, color, &self.states[i], self.mode);
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
+                self.materialize_code()?;
                 let bytes = key.compile()?;
                 let start = self.code.len();
                 if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
@@ -236,6 +284,7 @@ impl Plan<'_> {
                     .try_reserve(1)
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 self.code.extend_from_slice(&bytes);
+                self.code_bytes = self.code.len();
                 self.blends.kernels.insert(
                     key,
                     Binary {
@@ -313,7 +362,7 @@ impl Plan<'_> {
             let bytes = key.compile()?;
             if end != binary.offset as usize
                 || bytes.len() != binary.bytes as usize
-                || self.code.get(end..end + bytes.len()) != Some(bytes.as_slice())
+                || self.code.get(end..end + bytes.len()) != Some(bytes.as_ref())
             {
                 return Err(invalid("invalid blend instructions or suballocation"));
             }

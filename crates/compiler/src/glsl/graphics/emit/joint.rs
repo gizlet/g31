@@ -7,9 +7,9 @@ mod trig;
 
 pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Result<Alu> {
     Ok(match e {
-        Expr::IAdd(x, y) => Alu::Add(r(x), r(y)),
-        Expr::ISub(x, y) => Alu::Sub(r(x), r(y)),
-        Expr::IMul(x, y) => Alu::Mul(r(x), r(y)),
+        Expr::IAdd(x, y) | Expr::SAdd(x, y) => Alu::Add(r(x), r(y)),
+        Expr::ISub(x, y) | Expr::SSub(x, y) => Alu::Sub(r(x), r(y)),
+        Expr::IMul(x, y) | Expr::SMul(x, y) => Alu::Mul(r(x), r(y)),
         Expr::Bitwise(op, x, y) => Alu::Bitwise {
             op,
             left: r(x),
@@ -18,6 +18,29 @@ pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Resul
         Expr::IntegerToFloat { input, signed } => Alu::IntegerToFloat {
             src: r(input),
             signed,
+        },
+        Expr::FloatToInt { input, signed } => Alu::FloatToInt {
+            src: r(input),
+            signed,
+        },
+        Expr::FloatToIntNearest(x) => Alu::FloatToIntNearest(r(x)),
+        Expr::FExp { fixed, scaled } => Alu::FExp {
+            fixed: r(fixed),
+            scaled: r(scaled),
+        },
+        Expr::FrexpeLog(x) => Alu::FrexpeLog(r(x)),
+        Expr::FAddLScale(a, b) => Alu::FAddLScale(r(a), r(b)),
+        Expr::FLogD(x) => Alu::FLogD(r(x)),
+        Expr::FAbs(x) => Alu::FAbs(r(x)),
+        Expr::FCompare(cmp, x, y) => Alu::FCompare(cmp, r(x), r(y)),
+        Expr::FSelect { cond, yes, no } => Alu::FSelect {
+            cond: r(cond),
+            yes: r(yes),
+            no: r(no),
+        },
+        Expr::ClampIndex { input, limit } => Alu::ClampIndex {
+            src: r(input),
+            limit,
         },
         Expr::FAdd(x, y) => Alu::FAdd(r(x), r(y)),
         Expr::FSub(x, y) => Alu::FSub(r(x), r(y)),
@@ -31,6 +54,11 @@ pub(super) fn arithmetic(e: Expr, r: impl Fn(usize) -> u8, line: usize) -> Resul
         Expr::FMin(x, y) => Alu::FMin(r(x), r(y)),
         Expr::FMax(x, y) => Alu::FMax(r(x), r(y)),
         Expr::Fma(x, y, z) => Alu::Fma(r(x), r(y), r(z)),
+        Expr::LaneId => Alu::LaneId,
+        Expr::ClperOld(data, lane) => Alu::ClperOld {
+            data: r(data),
+            lane: r(lane),
+        },
         _ => return Err(error(line, "invalid graphics instruction type")),
     })
 }

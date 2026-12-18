@@ -33,6 +33,20 @@ pub enum Bitwise {
     Xor,
 }
 
+/// Floating-point and integer comparison mode for Bifrost `CSEL.<type>.<cmp>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum FloatCmp {
+    Eq = 0,
+    Gt = 1,
+    Ge = 2,
+    IEq = 3,
+    SGt = 4,
+    SGe = 5,
+    UGt = 6,
+    UGe = 7,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alu {
     Bitwise {
@@ -44,6 +58,46 @@ pub enum Alu {
     IntegerToFloat {
         src: u8,
         signed: bool,
+    },
+    /// Truncate an f32 register toward zero into signed or unsigned i32 (`general::encode`).
+    FloatToInt {
+        src: u8,
+        signed: bool,
+    },
+    /// Round an f32 register to nearest-even signed i32 (`+F32_TO_S32`, `general::encode`).
+    FloatToIntNearest(u8),
+    /// Bifrost hardware `2^(scaled / 2^24)` (`+FEXP.f32 fixed, scaled`).
+    FExp {
+        fixed: u8,
+        scaled: u8,
+    },
+    /// Bifrost hardware `FREXPE.f32.log` exponent extraction for `log2(x)`.
+    FrexpeLog(u8),
+    /// Bifrost hardware `*FADD_LSCALE.f32(a, x)` (`-1.0 + mantissa` for `log2(x)`).
+    FAddLScale(u8, u8),
+    /// Bifrost hardware `+FLOGD.f32(x)` (`log2(m) / (m - 1.0)`).
+    FLogD(u8),
+    /// Bifrost hardware `*FADD.f32 dst, src.abs, #0.neg` (`general::encode`).
+    FAbs(u8),
+    /// `CSEL.f32.<cmp>(a, b, 1.0, 0.0)` (`general::encode`).
+    FCompare(FloatCmp, u8, u8),
+    /// `CSEL.f32.gt(cond, 0.0, yes, no)` (`general::encode`).
+    FSelect {
+        cond: u8,
+        yes: u8,
+        no: u8,
+    },
+    /// Unsigned clamp `CSEL.u32.ge(src, limit, 0, src)` (`general::encode`).
+    ClampIndex {
+        src: u8,
+        limit: u32,
+    },
+    /// Warp/quad lane index `0..=3` from FAU `lane_id.x` (`general::encode`).
+    LaneId,
+    /// Cross-lane permute `CLPER_OLD.i32(data, lane)` (`general::encode`).
+    ClperOld {
+        data: u8,
+        lane: u8,
     },
 
     Uniform(u8),
@@ -325,6 +379,20 @@ fn encode_alu(
             let (regs, src) = ports(dst, &[x, y, z], false)?;
             (regs, src, ADD_NOP)
         }
+        FloatToInt { .. }
+        | FloatToIntNearest(_)
+        | FExp { .. }
+        | FrexpeLog(_)
+        | FAddLScale(..)
+        | FLogD(_)
+        | FAbs(_)
+        | FCompare(..)
+        | FSelect { .. }
+        | ClampIndex { .. }
+        | LaneId
+        | ClperOld { .. } => {
+            return Err(Error::InvalidJob);
+        }
     };
     // NBTB with no reconvergence and prefetch of the linear successor.
     let mut header = 3 << 11 | 1 << 16;
@@ -490,14 +558,46 @@ pub enum GraphicsOp {
     InterpolateClip(u8),
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
     InterpolateFlat(u8),
+    /// Load a smooth or flat vec4 varying `slot` (0..3) into `r[dst_base..dst_base+4]`.
+    /// Only encoded by `general::encode`.
+    InterpolateInto {
+        slot: u8,
+        dst_base: u8,
+        flat: bool,
+    },
     DiscardNegative(u8),
     /// Remove coverage without writing either source.
     Discard(DiscardComparison, u8, u8),
     /// Sample unit zero using normalized coordinates r8,r9. Write r0..r3.
     Sample2D,
-    /// A linked ordinary sampler slot (0 or 1), independent of the API
+    /// A linked ordinary sampler slot (0..4), independent of the API
     /// unit number. Consume normalized r8,r9 and stage RGBA in r0..3.
     Sample2DAt(u8),
+    /// Sample unit `0..8` into `r[dst_base..dst_base+4]` using normalized FP32
+    /// coordinates from `uv`. Only encoded by `general::encode`.
+    Sample2DInto {
+        unit: u8,
+        dst_base: u8,
+        uv: [u8; 2],
+    },
+    /// General `TEXC` message (`0xd7000 | s0 | s1<<3 | s2<<6`): reads `(uv[0], uv[1], desc_reg)`
+    /// plus `sr_count` (`0..=4`) staging regs at `dst_base..dst_base+sr_count` and writes 4 regs
+    /// at `dst_base..dst_base+4`. Only encoded by `general::encode`.
+    Texc {
+        dst_base: u8,
+        uv: [u8; 2],
+        desc_reg: u8,
+        sr_count: u8,
+        implicit_lod: bool,
+    },
+    /// Global uniform buffer load (`LOAD.i32` or `LOAD.i128`) from `(r[addr_lo], FAU[hi_word])`
+    /// into `r[dst_base]` (or `r[dst_base..dst_base+4]` when `quad`). Only encoded by `general::encode`.
+    LoadUniform {
+        quad: bool,
+        dst_base: u8,
+        addr_lo: u8,
+        hi_word: u8,
+    },
     /// Multiply a sampled component in r0..3 by one FP32 push word.
     Tint {
         lane: u8,
@@ -639,6 +739,19 @@ pub enum GraphicsOp {
     },
     /// `BLEND` reading packed FP16 RGBA from `r0:r1` for attachment 0..7.
     BlendTargetF16(u8),
+    /// Branch target label for `general::encode`.
+    Label(u16),
+    /// Conditional branch (`+BRANCHZ.i32.eq` when `!invert`, `+BRANCHZ.i32.ne` when `invert`).
+    /// Only encoded by `general::encode`.
+    BranchIfZero {
+        cond: u8,
+        invert: bool,
+        target: u16,
+    },
+    /// Unconditional branch (`+JUMP`) to `Label(target)`. Only encoded by `general::encode`.
+    Jump {
+        target: u16,
+    },
     Blend,
 }
 
@@ -650,12 +763,17 @@ impl GraphicsOp {
             | Self::AttributeInto { .. }
             | Self::VaryingAddress(_) => 2,
             Self::TexelAddress => 2,
-            Self::TexelLoad => 5,
+            Self::TexelLoad | Self::LoadUniform { .. } => 5,
             Self::Interpolate
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
+            | Self::InterpolateInto { .. }
             | Self::PointCoord => 1,
-            Self::Sample2D | Self::Sample2DAt(_) | Self::SampleDepth => 3,
+            Self::Sample2D
+            | Self::Sample2DAt(_)
+            | Self::Sample2DInto { .. }
+            | Self::Texc { .. }
+            | Self::SampleDepth => 3,
             Self::EmitDepthStencil => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
             Self::AlphaTest => 13,
@@ -740,12 +858,19 @@ impl GraphicsOp {
             | FmaLiterals { .. }
             | ForwardLiteral { .. }
             | AttributeInto { .. }
+            | InterpolateInto { .. }
+            | Sample2DInto { .. }
+            | Texc { .. }
+            | LoadUniform { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
             | FAddV2F16 { .. }
             | FmaV2F16Literals { .. }
             | AlphaTestF16 { .. }
-            | BlendTargetF16(_) => {
+            | BlendTargetF16(_)
+            | Label(_)
+            | BranchIfZero { .. }
+            | Jump { .. } => {
                 return Err(Error::InvalidJob);
             }
             Attribute => clause(ids, FMA_NOP, 0x43808, header | (8 << 18)),
@@ -886,7 +1011,10 @@ impl GraphicsOp {
             Sample2D | Sample2DAt(_) => {
                 // TEXS_2D.f32 pairs the texture at bits 6..8 with the
                 // sampler at bits 10..12. Keep bit 13 clear for implicit LOD.
-                let index = u32::from(matches!(self, Sample2DAt(1)));
+                let index = match self {
+                    Sample2DAt(i) => u32::from(i),
+                    _ => 0,
+                };
                 clause(
                     (8 << 20) | (9 << 25) | (8 << 31),
                     FMA_NOP,

@@ -6,6 +6,7 @@ mod buffer;
 mod directives;
 mod discard;
 mod emit;
+mod general;
 mod integer;
 mod keywords;
 mod lookups;
@@ -15,14 +16,18 @@ mod opt;
 mod size;
 use g31_bifrost::texel::Class;
 mod spirv;
+mod spirv_glsl;
 mod targets;
 pub use emit::{
     AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
-    Program, Uniform, clear_target, copy_target, depth_restore, link, link_evaluation,
+    Program, Uniform, clear_target, copy_target, depth_only_restore, depth_restore, link,
+    link_evaluation,
     link_geometry, link_with_broadcast, link_with_clip_distances, link_with_feedback,
     link_with_indexed_targets, link_with_targets,
 };
+pub use general::compile_general_shader;
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
+pub use spirv_glsl::{SpirvProgram, SpirvSampler, SpirvUniformCopy, link_spirv_general};
 use targets::{Builtin, Outputs};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};
@@ -69,6 +74,7 @@ struct Value {
     // One column for scalars and vectors. A mat2 and a vec4 both have
     // four scalar nodes, so length alone cannot describe an operand.
     columns: usize,
+    struct_id: Option<u16>,
 }
 
 impl Value {
@@ -78,6 +84,7 @@ impl Value {
             idx: [0; 16],
             len,
             columns,
+            struct_id: None,
         }
     }
     fn single(i: usize) -> Self {
@@ -86,6 +93,7 @@ impl Value {
             idx: [i; 16],
             len: 1,
             columns: 1,
+            struct_id: None,
         }
     }
     fn component(self, lane: usize) -> usize {
@@ -133,6 +141,15 @@ struct Predicate {
     cmp: g31_bifrost::isa::DiscardComparison,
     left: usize,
     right: usize,
+}
+
+/// Dimensionality of a declared GLSL sampler uniform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SamplerKind {
+    #[default]
+    Tex2D,
+    Tex2DArray,
+    Cube,
 }
 
 /// Independent opt-ins for pure GLSL fragment arithmetic.
@@ -203,6 +220,14 @@ pub struct Shader<'a> {
     attributes: Vec<(Decl<'a>, Option<u8>)>,
     clip: [Option<usize>; 8],
     clip_count: u8,
+    general: bool,
+    general_attrs: Vec<(Decl<'a>, Option<u8>)>,
+    general_varyings_in: Vec<(Decl<'a>, Class)>,
+    general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
+    general_samplers: Vec<(&'a str, SamplerKind)>,
+    general_uniforms: Vec<general::GeneralUniform<'a>>,
+    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_loops: Vec<general::GeneralLoop>,
 }
 
 impl Shader<'_> {
@@ -269,6 +294,9 @@ impl Shader<'_> {
     pub fn stage(&self) -> Stage {
         self.stage
     }
+    pub fn is_general(&self) -> bool {
+        self.general
+    }
     pub fn clip_outputs(&self) -> u8 {
         self.clip
             .iter()
@@ -296,6 +324,7 @@ enum Profile {
     SeparateAttributes,
     FourAttributes,
     Sampled,
+    General,
 }
 
 /// Conventional vertex and state uniform exposed only by the desktop
@@ -364,6 +393,21 @@ struct Reader<'a> {
     locations: [Option<u8>; 3],
     attributes: Vec<(Decl<'a>, Option<u8>)>,
     trig_ops: Vec<(usize, usize, bool)>,
+    general_attrs: Vec<(Decl<'a>, Option<u8>)>,
+    general_varyings_in: Vec<(Decl<'a>, Class)>,
+    general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
+    general_samplers: Vec<(&'a str, SamplerKind)>,
+    general_uniforms: Vec<general::GeneralUniform<'a>>,
+    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_loops: Vec<general::GeneralLoop>,
+    helpers: Vec<general::HelperFunc<'a>>,
+    structs: Vec<general::StructDef<'a>>,
+    local_arrays: Vec<general::LocalArray<'a>>,
+    general_locals: [bool; MAX_NAMES],
+    cf: general::CtrlFlow,
+    path_conds: Vec<(usize, bool)>,
+    loop_tmp_bounds: Vec<(u8, i64, i64)>,
+    globals_len: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -610,6 +654,7 @@ impl<'a> Reader<'a> {
     fn lookup(&self, name: &str) -> Option<Value> {
         self.names
             .iter()
+            .rev()
             .find_map(|&(s, v)| (name == s).then_some(v))
     }
 
@@ -759,6 +804,9 @@ impl<'a> Reader<'a> {
     }
 
     fn expr(&mut self, minimum: u8, depth: usize) -> Result<Value> {
+        if self.profile == Profile::General {
+            return self.general_expr(minimum, depth);
+        }
         if depth >= MAX_DEPTH {
             return Err(error(self.p.current().line, "expression nesting limit"));
         }
@@ -1114,7 +1162,29 @@ impl<'a> Reader<'a> {
             let arg = if class == Class::Float {
                 self.cast_float(arg, line)?
             } else if arg.class == Class::Float {
-                return Err(error(line, "float to integer constructor unsupported"));
+                if self.profile == Profile::General {
+                    let signed = class == Class::Sint;
+                    let mut conv = arg;
+                    conv.class = class;
+                    for lane in &mut conv.idx[..conv.len] {
+                        if let Expr::Literal(Type::F32, bits) = self.p.nodes[*lane] {
+                            let f = f32::from_bits(bits);
+                            let w = if signed { f as i32 as u32 } else { f as u32 };
+                            *lane = self.p.push(Expr::Literal(Type::U32, w), line)?;
+                        } else {
+                            *lane = self.p.push(
+                                Expr::FloatToInt {
+                                    input: *lane,
+                                    signed,
+                                },
+                                line,
+                            )?;
+                        }
+                    }
+                    conv
+                } else {
+                    return Err(error(line, "float to integer constructor unsupported"));
+                }
             } else {
                 // Integer constructors retain the low 32 bits of each component.
                 arg
@@ -1452,6 +1522,14 @@ impl<'a> Reader<'a> {
                 },
                 |n| n as u8,
             ),
+            general: false,
+            general_attrs: Vec::new(),
+            general_varyings_in: Vec::new(),
+            general_varyings_out: Vec::new(),
+            general_samplers: Vec::new(),
+            general_uniforms: Vec::new(),
+            general_ubo_members: Vec::new(),
+            general_loops: Vec::new(),
         };
         shader.check_integer(tail.line)?;
         if self.profile == Profile::Sampled {
@@ -1477,7 +1555,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn preamble(stage: Stage, source: &str) -> Result<(Parser<'_>, Language)> {
+fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'_>, Language)> {
+    let max_nodes = if allow_numeric {
+        general::MAX_GENERAL_NODES
+    } else {
+        MAX_NODES
+    };
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
@@ -1485,6 +1568,7 @@ fn preamble(stage: Stage, source: &str) -> Result<(Parser<'_>, Language)> {
         names: Vec::new(),
         nodes: reserve(MAX_NODES).map_err(|_| error(1, "out of memory"))?,
         lines: reserve(MAX_NODES).map_err(|_| error(1, "out of memory"))?,
+        max_nodes,
     };
     let first = p.current().line;
     p.expect("#")?;
@@ -1511,6 +1595,7 @@ fn preamble(stage: Stage, source: &str) -> Result<(Parser<'_>, Language)> {
         &mut p,
         source,
         stage == Stage::Fragment && matches!(language, Language::Es(_)),
+        allow_numeric,
     )?;
     Ok((p, language))
 }
@@ -1544,7 +1629,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
 }
 
 fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
-    let (p, language) = preamble(stage, source)?;
+    let (p, language) = preamble(stage, source, false)?;
     let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
@@ -1620,6 +1705,21 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         locations: [None; 3],
         attributes: Vec::new(),
         trig_ops: Vec::new(),
+        general_attrs: Vec::new(),
+        general_varyings_in: Vec::new(),
+        general_varyings_out: Vec::new(),
+        general_samplers: Vec::new(),
+        general_uniforms: Vec::new(),
+        general_ubo_members: Vec::new(),
+        general_loops: Vec::new(),
+        helpers: Vec::new(),
+        structs: Vec::new(),
+        local_arrays: Vec::new(),
+        general_locals: [false; MAX_NAMES],
+        cf: general::CtrlFlow::default(),
+        path_conds: Vec::new(),
+        loop_tmp_bounds: Vec::new(),
+        globals_len: 0,
     }
     .parse()
 }

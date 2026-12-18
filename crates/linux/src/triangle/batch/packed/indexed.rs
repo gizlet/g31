@@ -128,6 +128,13 @@ pub enum ListDraw<'a> {
         uniforms: &'a [f32],
         state: RasterState,
     },
+    GeneralMesh {
+        mesh: &'a Arc<GeneralMesh>,
+        program: &'a Program,
+        uniforms: &'a [f32],
+        texture: Option<&'a crate::SampledImage>,
+        state: RasterState,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -171,7 +178,7 @@ impl<'a> PreparedLists<'a> {
         draws: &[ListDraw<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {
-        if draws.is_empty() || draws.len() > MAX_PACKED_DRAWS {
+        if draws.is_empty() || draws.len() > max_packed_draws() {
             return Ok(None);
         }
         let mut counts = [0; MAX_PACKED_DRAWS];
@@ -206,6 +213,34 @@ impl<'a> PreparedLists<'a> {
                         mesh,
                         program,
                         uniforms,
+                        state,
+                    })
+                }
+                ListDraw::GeneralMesh {
+                    mesh,
+                    program,
+                    uniforms,
+                    texture,
+                    state,
+                } => {
+                    let ok_prog = if program.is_general() {
+                        program.general_attributes().len() == usize::from(mesh.attrs())
+                    } else {
+                        Inputs::for_program(program) == Some(Inputs::Color) && mesh.attrs() == 3
+                    };
+                    if super::super::strict_audit()
+                        || !compatible(program)
+                        || !ok_prog
+                        || *state != fixed(*state)
+                    {
+                        return Ok(None);
+                    }
+                    *n = mesh.triangles();
+                    Group::GeneralMesh(general::GeneralDraw {
+                        mesh,
+                        program,
+                        uniforms,
+                        texture: *texture,
                         state,
                     })
                 }

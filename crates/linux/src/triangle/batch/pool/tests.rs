@@ -351,6 +351,8 @@ fn disabled_or_segmented_paths_do_not_consume_or_refill_the_pool() {
         blocks: vec![],
         data: vec![],
         shared: None,
+        external_meshes: Vec::new(),
+        inline_meshes: Vec::new(),
     };
     let (markers, ordinary) = (lists(true), lists(false));
     plan.packed = Some(&markers);

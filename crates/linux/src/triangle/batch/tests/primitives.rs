@@ -55,6 +55,7 @@ fn mixed_topologies_retain_the_vs_size_output_but_only_points_may_read_it() {
         plan.mode = mode;
         let mappings = maps(mode);
         plan.depth = Some(DepthInfo {
+            layout: crate::StorageLayout::Linear,
             mapping: aux(6, mappings[4].size),
             stride: 256,
             depth: 1.,
@@ -185,11 +186,13 @@ fn clipped_point_and_line_exports_keep_all_interpolation_lanes_and_mrt_addresses
         slots: [None; 8],
     };
     let first = Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: mappings[4],
         offset: 0,
         stride: 256,
         bgra: false,
         opaque: false,
+        rg16f: false,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(first);

@@ -383,6 +383,7 @@ fn reader_hooks_preserve_unrelated_tokens_and_static_operand_boundaries() {
       layout(std140) uniform View {mat4 proj;} b;
       layout(location=0) in vec2 pos; uniform vec4 x;
       b.proj[1].x + x",
+        false,
     )
     .unwrap();
     let mut v = Declarations::new(Stage::Vertex, lang, 36);

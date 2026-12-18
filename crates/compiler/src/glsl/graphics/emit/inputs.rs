@@ -135,8 +135,11 @@ impl Program {
             if self.words >= 112 {
                 return Err(error(1, "linked uniform limit"));
             }
-            *reference = Push::Uniform(self.words as u8);
+            *reference = Push::Uniform(self.words as u16);
             self.words += 1;
+        }
+        if self.is_general() {
+            return Ok(self);
         }
         if !vertex.blocks.has_blocks() && fragment.is_none_or(|f| !f.blocks.has_blocks()) {
             if let Some(f) = self.capture.as_mut() {
@@ -172,7 +175,7 @@ impl Program {
                         .copied()
                         .flatten()
                         .ok_or(error(1, "invalid uniform block slot"))?;
-                    *input = Push::Uniform((base + word) as u8);
+                    *input = Push::Uniform((base + word) as u16);
                 }
             }
             Ok(())

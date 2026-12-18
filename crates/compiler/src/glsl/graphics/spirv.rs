@@ -603,6 +603,14 @@ impl<'a> Module<'a> {
             attributes: Vec::new(),
             locations: [vertex.then_some(0), None, None],
             clip: [None; 8],
+            general: false,
+            general_attrs: Vec::new(),
+            general_varyings_in: Vec::new(),
+            general_varyings_out: Vec::new(),
+            general_samplers: Vec::new(),
+            general_uniforms: Vec::new(),
+            general_ubo_members: Vec::new(),
+            general_loops: Vec::new(),
         })
     }
 }

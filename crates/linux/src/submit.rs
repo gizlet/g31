@@ -2,12 +2,14 @@
 //! thread observes sync_file results even if nobody waits or submits again.
 use super::{Buffer, Device, Render, drm, invalid, memory, next_id, unsupported};
 use g31_execution::{CheckedChain, Mapping};
+#[cfg(not(target_os = "linux"))]
 use std::{
-    io::{self, Read, Write},
-    os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+};
+use std::{
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -304,6 +306,9 @@ impl Fence {
     pub fn wait(&self, timeout: Duration) -> io::Result<()> {
         let start = Instant::now();
         let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.status == Status::Active {
+            self.0.render.wake_retire();
+        }
         while guard.status == Status::Active {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -536,12 +541,22 @@ pub(super) enum ImageUse<'a> {
 pub(super) struct SampleReads(Vec<crate::ImageRead>);
 impl SampleReads {
     pub(super) fn acquire(planes: &[&Buffer]) -> io::Result<Self> {
+        Self::acquire_except(planes, &[])
+    }
+
+    pub(super) fn acquire_except(
+        planes: &[&Buffer],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Self> {
         let mut reads = Self::default();
         reads
             .0
             .try_reserve_exact(planes.len())
             .map_err(io::Error::other)?;
         for &plane in planes {
+            if owned_writes.iter().any(|w| w.owns(plane)) {
+                continue;
+            }
             reads.0.push(plane.image_read()?);
         }
         Ok(reads)
@@ -906,9 +921,77 @@ impl Drop for Accepted {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct Waker(std::os::fd::OwnedFd);
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct WakeReader(std::os::fd::OwnedFd);
+#[cfg(target_os = "linux")]
+fn wake_pair() -> io::Result<(Waker, WakeReader)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: eventfd returns a fresh descriptor or -1 on error.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is owned and valid.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let dup = owned.try_clone()?;
+    Ok((Waker(owned), WakeReader(dup)))
+}
+#[cfg(target_os = "linux")]
+impl Waker {
+    fn wake(&self) {
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: self.0 is a valid eventfd; 8-byte write increments counter.
+        let _ = unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    }
+}
+#[cfg(target_os = "linux")]
+impl WakeReader {
+    fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+    fn drain(&mut self) {
+        let mut buf = [0u8; 8];
+        // SAFETY: self.0 is a valid nonblocking eventfd.
+        let _ = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Waker(UnixStream);
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct WakeReader(UnixStream);
+#[cfg(not(target_os = "linux"))]
+fn wake_pair() -> io::Result<(Waker, WakeReader)> {
+    let (wake, reader) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    reader.set_nonblocking(true)?;
+    Ok((Waker(wake), WakeReader(reader)))
+}
+#[cfg(not(target_os = "linux"))]
+impl Waker {
+    fn wake(&self) {
+        let _ = (&self.0).write(&[1]);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+impl WakeReader {
+    fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+    fn drain(&mut self) {
+        let _ = self.0.read(&mut [0; MAX_PENDING]);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Progress {
-    wake: UnixStream,
+    wake: Waker,
     in_poll: Arc<AtomicBool>,
     sender: mpsc::Sender<Accepted>,
     logical: Arc<AtomicUsize>,
@@ -919,9 +1002,7 @@ pub(super) struct Progress {
 
 impl Progress {
     fn new() -> io::Result<Self> {
-        let (wake, reader) = UnixStream::pair()?;
-        wake.set_nonblocking(true)?;
-        reader.set_nonblocking(true)?;
+        let (wake, reader) = wake_pair()?;
         let in_poll = Arc::new(AtomicBool::new(false));
         let poll_flag = in_poll.clone();
         let (sender, receiver) = mpsc::channel();
@@ -942,27 +1023,55 @@ impl Progress {
     }
 
     fn enqueue(&self, pending: Pending) -> io::Result<()> {
-        self.send(Accepted {
-            job: Some(pending),
-            stream: None,
-            quarantine: self.quarantine.clone(),
-        })
+        self.send_inner(
+            Accepted {
+                job: Some(pending),
+                stream: None,
+                quarantine: self.quarantine.clone(),
+            },
+            true,
+        )
+    }
+
+    fn enqueue_quiet(&self, pending: Pending) -> io::Result<()> {
+        self.send_inner(
+            Accepted {
+                job: Some(pending),
+                stream: None,
+                quarantine: self.quarantine.clone(),
+            },
+            false,
+        )
+    }
+
+    pub(super) fn wake(&self) {
+        if self.in_poll.swap(false, Ordering::SeqCst) {
+            self.wake.wake();
+        }
     }
 
     fn send(&self, accepted: Accepted) -> io::Result<()> {
+        self.send_inner(accepted, true)
+    }
+
+    fn send_inner(&self, accepted: Accepted, wake_if_polling: bool) -> io::Result<()> {
         self.sender
             .send(accepted)
             .map_err(|_| io::Error::other("GPU completion service stopped"))?;
         // Only issue a wake syscall when the observer is parked in poll().
         // SeqCst pairs with retire's store(true)+try_recv to prevent lost wakes.
-        if self.in_poll.swap(false, Ordering::SeqCst) {
-            let _ = (&self.wake).write(&[1]);
+        // Back-to-back graphics pairs pass `wake_if_polling = false`: when
+        // `jobs` is empty `retire` wakes from `receiver.recv()` directly; when
+        // `jobs` is non-empty `retire` wakes when the earlier sync_file signals
+        // (or on `Fence::wait` -> `wake_retire()`).
+        if wake_if_polling && self.in_poll.swap(false, Ordering::SeqCst) {
+            self.wake.wake();
         }
         Ok(())
     }
 }
 
-fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
     let mut jobs: Vec<Accepted> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     loop {
@@ -989,7 +1098,7 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
             revents: 0,
         };
         fds.clear();
-        fds.push(poll(wake.as_raw_fd()));
+        fds.push(poll(wake.raw_fd()));
         for job in jobs.iter().filter_map(|owner| owner.job.as_ref()) {
             if let Some(fd) = &job.file {
                 fds.push(poll(fd.as_raw_fd()));
@@ -1022,7 +1131,7 @@ fn retire(mut wake: UnixStream, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
         in_poll.store(false, Ordering::Release);
         if ready > 0 && fds[0].revents != 0 {
-            let _ = wake.read(&mut [0; MAX_PENDING]);
+            wake.drain();
         }
     }
 }
@@ -1062,6 +1171,16 @@ pub(crate) fn validate(chain: &CheckedChain<'_>, file: u64, buffers: &[Mapping])
 }
 
 pub(super) type CompletionCheck = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+impl Render {
+    pub(super) fn wake_retire(&self) {
+        if let Ok(guard) = self.progress.try_lock()
+            && let Some(service) = guard.as_ref()
+        {
+            service.wake();
+        }
+    }
+}
 
 impl Device {
     fn progress(&self) -> io::Result<Arc<Progress>> {
@@ -1163,13 +1282,40 @@ impl Device {
         samples: SampleReads,
         fs_wait: Option<&Fence>,
     ) -> io::Result<Fence> {
+        let one;
+        let waits: &[&Fence] = match fs_wait {
+            Some(f) => {
+                one = [f];
+                &one
+            }
+            None => &[],
+        };
+        self.submit_graphics_pair_waits(
+            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, waits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_graphics_pair_waits(
+        &self,
+        vt_jc: u64,
+        vt_handles: &[u32],
+        fs_jc: u64,
+        fs_handles: &[u32],
+        buffers: Vec<Buffer>,
+        samples: SampleReads,
+        fs_waits: &[&Fence],
+    ) -> io::Result<Fence> {
+        static IPROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let iprof = *IPROF_ON.get_or_init(|| std::env::var_os("G31_TMP_PROF").is_some());
+        let it0 = iprof.then(std::time::Instant::now);
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        let mut fs_in_syncs = [0u32; 2];
-        let mut fs_in_count = 1u32;
+        let mut fs_in_syncs = [0u32; 6];
+        let mut fs_in_count = 1usize;
         let mut deps = Vec::new();
-        if let Some(prev) = fs_wait {
+        for &prev in fs_waits {
             if prev.0.render.id != self.id() {
                 return Err(invalid("foreign syncobj"));
             }
@@ -1177,12 +1323,16 @@ impl Device {
             let status = prev.status();
             if status != Status::Active {
                 status.result()?;
-            } else {
-                fs_in_syncs[1] = prev.0.handle;
-                fs_in_count = 2;
+            } else if !fs_in_syncs[1..fs_in_count].contains(&prev.0.handle) {
+                if fs_in_count >= fs_in_syncs.len() {
+                    return Err(invalid("too many fragment wait fences"));
+                }
+                fs_in_syncs[fs_in_count] = prev.0.handle;
+                fs_in_count += 1;
                 deps.push(prev.clone());
             }
         }
+        let fs_in_count = fs_in_count as u32;
         let progress = self.progress()?;
         let permit = progress.take()?;
         let vt_sync = acquire_syncobj(self)?;
@@ -1251,11 +1401,13 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
+        let it1 = iprof.then(std::time::Instant::now);
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut vt_req) {
             drop((stack_locks, heap_locks));
             release_syncobj(&self.0, vt_sync, true);
             return Err(e);
         }
+        let it2 = iprof.then(std::time::Instant::now);
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut fs_req) {
             drop((stack_locks, heap_locks));
             // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
@@ -1291,6 +1443,7 @@ impl Device {
             }
             return Err(e);
         }
+        let it3 = iprof.then(std::time::Instant::now);
         drop((stack_locks, heap_locks));
         // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
         // g31-retire background thread; Pending::advance() exports it before polling.
@@ -1313,7 +1466,42 @@ impl Device {
             observed: Status::Active,
             export_attempts: 0,
         };
-        progress.enqueue(pending)?;
+        progress.enqueue_quiet(pending)?;
+        if let (Some(a), Some(b), Some(c), Some(d)) = (it0, it1, it2, it3) {
+            use std::sync::atomic::AtomicU64;
+            static N: AtomicU64 = AtomicU64::new(0);
+            static PRE: AtomicU64 = AtomicU64::new(0);
+            static VT: AtomicU64 = AtomicU64::new(0);
+            static FS: AtomicU64 = AtomicU64::new(0);
+            static ENQ: AtomicU64 = AtomicU64::new(0);
+            let is_w = std::thread::current().name() == Some("g31-submit");
+            static NW: AtomicU64 = AtomicU64::new(0);
+            static WM: AtomicU64 = AtomicU64::new(0);
+            static WW: AtomicU64 = AtomicU64::new(0);
+            PRE.fetch_add((b - a).as_micros() as u64, Ordering::Relaxed);
+            VT.fetch_add((c - b).as_micros() as u64, Ordering::Relaxed);
+            FS.fetch_add((d - c).as_micros() as u64, Ordering::Relaxed);
+            ENQ.fetch_add(d.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if is_w {
+                NW.fetch_add(1, Ordering::Relaxed);
+                WW.fetch_add(a.elapsed().as_micros() as u64, Ordering::Relaxed);
+            } else {
+                WM.fetch_add(a.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            if (N.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(120) {
+                let nw = NW.swap(0, Ordering::Relaxed);
+                eprintln!(
+                    "IPROF n=120(w={nw},m={}) pre={:.1}ms vt={:.1}ms fs={:.1}ms enq={:.1}ms | w_tot={:.1}ms m_tot={:.1}ms",
+                    120 - nw,
+                    PRE.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                    VT.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                    FS.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                    ENQ.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                    WW.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                    WM.swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                );
+            }
+        }
         Ok(fence)
     }
 
@@ -1661,6 +1849,10 @@ pub(crate) mod faults {
             image_scratch: Default::default(),
             progress: Default::default(),
             syncobj_pool: Default::default(),
+            mesh_arena: Default::default(),
+            linear_scratch: Default::default(),
+            linear_pool: std::sync::OnceLock::new(),
+            view_cache: Default::default(),
             lost: Default::default(),
             workgroup: None,
             timestamp: None,
@@ -1761,7 +1953,7 @@ pub(crate) mod faults {
     fn manual_service(device: &Device) -> (Arc<Progress>, mpsc::Receiver<Accepted>) {
         let (sender, receiver) = mpsc::channel();
         let service = Arc::new(Progress {
-            wake: UnixStream::pair().unwrap().0,
+            wake: wake_pair().unwrap().0,
             in_poll: Arc::new(AtomicBool::new(false)),
             sender,
             logical: Arc::new(AtomicUsize::new(0)),

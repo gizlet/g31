@@ -1,0 +1,1151 @@
+//! General Vulkan graphics bridge over `g31_abi::GraphicsVk`.
+//! Compiled programs, render-pass batching, texture caching, and async `fs_waits`
+//! chaining all execute inside `g31-core` / `g31-linux`.
+use super::*;
+use g31_abi::{GraphicsVk, Handle as Token, vk as abi};
+use std::sync::{Weak, atomic::Ordering};
+use vk::StructureType as Ty;
+
+pub(crate) struct Session {
+    _render: Arc<Render>,
+    ops: &'static GraphicsVk,
+    raw: Token,
+}
+
+// SAFETY: `VkSession` internally synchronizes all mutable state behind a Mutex,
+// and `render` keeps the underlying `Device` alive past `destroy_vk_session`.
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
+
+impl Session {
+    pub(crate) fn new(render: Arc<Render>, ops: &'static GraphicsVk) -> Option<Arc<Self>> {
+        if render.device.is_null() {
+            return None;
+        }
+        // SAFETY: `render.device` is live and `ops` matches the negotiated table.
+        let raw = unsafe { (ops.create_vk_session)(render.device) };
+        if raw.is_null() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            _render: render,
+            ops,
+            raw,
+        }))
+    }
+
+    pub(crate) fn wait(&self) -> std::result::Result<(), Error> {
+        let rc = unsafe { (self.ops.wait_vk_session)(self.raw) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+
+    pub(crate) fn submit_pass(&self, desc: &abi::PassDesc) -> std::result::Result<(), Error> {
+        let rc = unsafe { (self.ops.submit_vk_pass)(self.raw, desc) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+
+    pub(crate) fn blit(&self, desc: &abi::BlitDesc) -> std::result::Result<(), Error> {
+        let rc = unsafe { (self.ops.blit_vk_image)(self.raw, desc) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+
+    pub(crate) fn copy_image_buffer(
+        &self,
+        desc: &abi::ImageBufferCopy,
+    ) -> std::result::Result<(), Error> {
+        let rc = unsafe { (self.ops.copy_vk_image_buffer)(self.raw, desc) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::DeviceLost)
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: sole owner, destroyed before `self.render` drops.
+        unsafe { (self.ops.destroy_vk_session)(self.raw) };
+    }
+}
+
+pub(super) struct Program {
+    ops: &'static GraphicsVk,
+    pub(super) raw: Token,
+    pub(super) info: abi::ProgramInfo,
+}
+
+unsafe impl Send for Program {}
+unsafe impl Sync for Program {}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        unsafe { (self.ops.destroy_vk_program)(self.raw) };
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BindingInfo {
+    pub binding: u32,
+    pub stride: u32,
+    pub rate: u32,
+    pub divisor: u32,
+}
+
+pub(in crate::device) struct VkPipeline {
+    pub(in crate::device) device: vk::Device,
+    program: Arc<Program>,
+    layout: Arc<pipeline::PipelineLayout>,
+    bindings: Vec<BindingInfo>,
+    attrs: Vec<abi::VertexAttr>,
+    topology: u32,
+    primitive_restart: bool,
+    cull_mode: u32,
+    front_face: u32,
+    depth_test: bool,
+    depth_write: bool,
+    depth_compare: u32,
+    stencil_test: bool,
+    stencil: abi::StencilDesc,
+    stencil_back: abi::StencilDesc,
+    blends: Vec<abi::BlendDesc>,
+    blend_constants: [f32; 4],
+    static_viewport: Option<([f32; 4], [f32; 2])>,
+    static_scissor: Option<[i32; 4]>,
+    color_count: usize,
+    has_depth: bool,
+}
+
+unsafe impl Send for VkPipeline {}
+unsafe impl Sync for VkPipeline {}
+
+pub(super) unsafe fn try_compile(
+    info: &vk::GraphicsPipelineCreateInfo<'_>,
+    request: &mut pipeline::creation::Request<'_>,
+) -> Result<pipeline::Pipeline> {
+    let render = request
+        .logical
+        .queue
+        .backend
+        .render
+        .as_ref()
+        .ok_or(UNSUPPORTED)?;
+    let ops = vk_table(render).ok_or(UNSUPPORTED)?;
+    let device = request.device;
+    if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || info.stage_count != 2 {
+        return Err(UNSUPPORTED);
+    }
+    if info.render_pass == vk::RenderPass::null()
+        || info.subpass != 0
+        || request.rendering.is_some()
+    {
+        return Err(UNSUPPORTED);
+    }
+    let (color_formats, depth_format, rp_samples) =
+        unsafe { rendering::pass_vk_info(device, info.render_pass)? };
+    if rp_samples != vk::SampleCountFlags::TYPE_1 {
+        return Err(UNSUPPORTED);
+    }
+    let layout = unsafe { info.layout.get()? };
+    if layout.device != device {
+        return Err(INVALID);
+    }
+    unsafe {
+        let vi = &items(info.p_vertex_input_state, 1)?[0];
+        if vi.s_type != Ty::PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO || !vi.flags.is_empty() {
+            return Err(INVALID);
+        }
+        let mut divisors: Vec<(u32, u32)> = Vec::new();
+        chain(vi.p_next, |kind, p| {
+            if kind == Ty::PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT {
+                let d = &*p.cast::<vk::PipelineVertexInputDivisorStateCreateInfoEXT<'_>>();
+                for e in items(d.p_vertex_binding_divisors, d.vertex_binding_divisor_count)? {
+                    divisors.push((e.binding, e.divisor.max(1)));
+                }
+                Ok(())
+            } else {
+                Err(UNSUPPORTED)
+            }
+        })?;
+        if vi.vertex_binding_description_count as usize > abi::MAX_VERTEX_BINDINGS
+            || vi.vertex_attribute_description_count as usize > abi::MAX_VERTEX_ATTRS
+        {
+            return Err(UNSUPPORTED);
+        }
+        let mut bindings = Vec::new();
+        for b in items(
+            vi.p_vertex_binding_descriptions,
+            vi.vertex_binding_description_count,
+        )? {
+            let rate = match b.input_rate {
+                vk::VertexInputRate::VERTEX => 0,
+                vk::VertexInputRate::INSTANCE => 1,
+                _ => return Err(UNSUPPORTED),
+            };
+            let divisor = divisors
+                .iter()
+                .find(|&&(bind, _)| bind == b.binding)
+                .map_or(1, |&(_, div)| div);
+            bindings.push(BindingInfo {
+                binding: b.binding,
+                stride: b.stride,
+                rate,
+                divisor,
+            });
+        }
+        let mut attrs = Vec::new();
+        for a in items(
+            vi.p_vertex_attribute_descriptions,
+            vi.vertex_attribute_description_count,
+        )? {
+            attrs.push(abi::VertexAttr {
+                location: a.location,
+                binding: a.binding,
+                format: a.format.as_raw() as u32,
+                offset: a.offset,
+            });
+        }
+
+        let ia = &items(info.p_input_assembly_state, 1)?[0];
+        if ia.s_type != Ty::PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO {
+            return Err(INVALID);
+        }
+        let topology = match ia.topology {
+            vk::PrimitiveTopology::TRIANGLE_LIST => 3,
+            vk::PrimitiveTopology::TRIANGLE_STRIP => 4,
+            _ => return Err(UNSUPPORTED),
+        };
+        let primitive_restart = ia.primitive_restart_enable != 0;
+
+        let rs = &items(info.p_rasterization_state, 1)?[0];
+        if rs.s_type != Ty::PIPELINE_RASTERIZATION_STATE_CREATE_INFO
+            || rs.polygon_mode != vk::PolygonMode::FILL
+            || rs.rasterizer_discard_enable != 0
+            || rs.depth_clamp_enable != 0
+            || rs.depth_bias_enable != 0
+        {
+            return Err(UNSUPPORTED);
+        }
+        let cull_mode = rs.cull_mode.as_raw();
+        let front_face = if rs.front_face == vk::FrontFace::CLOCKWISE {
+            1
+        } else {
+            0
+        };
+
+        let ms = &items(info.p_multisample_state, 1)?[0];
+        if ms.rasterization_samples != vk::SampleCountFlags::TYPE_1
+            || ms.sample_shading_enable != 0
+            || ms.alpha_to_coverage_enable != 0
+            || ms.alpha_to_one_enable != 0
+        {
+            return Err(UNSUPPORTED);
+        }
+
+        let (depth_test, depth_write, depth_compare, stencil_test, stencil, stencil_back) =
+            if depth_format.is_some() && !info.p_depth_stencil_state.is_null() {
+                let ds = &items(info.p_depth_stencil_state, 1)?[0];
+                if ds.s_type != Ty::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+                    || ds.depth_bounds_test_enable != 0
+                {
+                    return Err(UNSUPPORTED);
+                }
+                let mk_st = |f: vk::StencilOpState| abi::StencilDesc {
+                    compare: f.compare_op.as_raw() as u32,
+                    fail: f.fail_op.as_raw() as u32,
+                    depth_fail: f.depth_fail_op.as_raw() as u32,
+                    pass: f.pass_op.as_raw() as u32,
+                    compare_mask: f.compare_mask as u8,
+                    write_mask: f.write_mask as u8,
+                    reference: f.reference as u8,
+                    reserved: 0,
+                };
+                (
+                    ds.depth_test_enable != 0,
+                    ds.depth_write_enable != 0,
+                    ds.depth_compare_op.as_raw() as u32,
+                    ds.stencil_test_enable != 0,
+                    mk_st(ds.front),
+                    mk_st(ds.back),
+                )
+            } else {
+                (
+                    false,
+                    false,
+                    1,
+                    false,
+                    abi::StencilDesc::default(),
+                    abi::StencilDesc::default(),
+                )
+            };
+
+        let cb = &items(info.p_color_blend_state, 1)?[0];
+        if cb.s_type != Ty::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
+            || cb.logic_op_enable != 0
+            || cb.attachment_count as usize != color_formats.len()
+        {
+            return Err(UNSUPPORTED);
+        }
+        let mut blends = Vec::with_capacity(color_formats.len());
+        for a in items(cb.p_attachments, cb.attachment_count)? {
+            blends.push(abi::BlendDesc {
+                enable: u8::from(a.blend_enable != 0),
+                src_rgb: a.src_color_blend_factor.as_raw() as u8,
+                dst_rgb: a.dst_color_blend_factor.as_raw() as u8,
+                op_rgb: a.color_blend_op.as_raw() as u8,
+                src_a: a.src_alpha_blend_factor.as_raw() as u8,
+                dst_a: a.dst_alpha_blend_factor.as_raw() as u8,
+                op_a: a.alpha_blend_op.as_raw() as u8,
+                mask: a.color_write_mask.as_raw() as u8 & 0xf,
+            });
+        }
+
+        let (mut dyn_vp, mut dyn_sc) = (false, false);
+        if !info.p_dynamic_state.is_null() {
+            let ds = &items(info.p_dynamic_state, 1)?[0];
+            for &s in items(ds.p_dynamic_states, ds.dynamic_state_count)? {
+                match s {
+                    vk::DynamicState::VIEWPORT => dyn_vp = true,
+                    vk::DynamicState::SCISSOR => dyn_sc = true,
+                    _ => return Err(UNSUPPORTED),
+                }
+            }
+        }
+        let vs_state = &items(info.p_viewport_state, 1)?[0];
+        if vs_state.viewport_count != 1 || vs_state.scissor_count != 1 {
+            return Err(UNSUPPORTED);
+        }
+        let static_viewport = if dyn_vp {
+            None
+        } else {
+            let v = &items(vs_state.p_viewports, 1)?[0];
+            Some(([v.x, v.y, v.width, v.height], [v.min_depth, v.max_depth]))
+        };
+        let static_scissor = if dyn_sc {
+            None
+        } else {
+            let r = &items(vs_state.p_scissors, 1)?[0];
+            Some([
+                r.offset.x,
+                r.offset.y,
+                r.extent.width as i32,
+                r.extent.height as i32,
+            ])
+        };
+
+        let mut stages = [None; 2];
+        for st in items(info.p_stages, 2)? {
+            if st.s_type != Ty::PIPELINE_SHADER_STAGE_CREATE_INFO || st.p_name.is_null() {
+                return Err(INVALID);
+            }
+            let idx = match st.stage {
+                vk::ShaderStageFlags::VERTEX => 0,
+                vk::ShaderStageFlags::FRAGMENT => 1,
+                _ => return Err(UNSUPPORTED),
+            };
+            let module = st.module.get()?;
+            if module.device != device || stages[idx].is_some() {
+                return Err(INVALID);
+            }
+            stages[idx] = Some((&module.words, st.p_name));
+        }
+        let [Some((vw, vn)), Some((fw, fn_))] = stages else {
+            return Err(INVALID);
+        };
+        let raw = (ops.compile_vk)(vw.as_ptr(), vw.len(), vn, fw.as_ptr(), fw.len(), fn_);
+        if raw.is_null() {
+            return Err(UNSUPPORTED);
+        }
+        let mut pinfo = abi::ProgramInfo::default();
+        if !(ops.program_vk_info)(raw, &mut pinfo) {
+            (ops.destroy_vk_program)(raw);
+            return Err(UNSUPPORTED);
+        }
+        let program = Arc::new(Program {
+            ops,
+            raw,
+            info: pinfo,
+        });
+        Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
+            device,
+            program,
+            layout: layout.clone(),
+            bindings,
+            attrs,
+            topology,
+            primitive_restart,
+            cull_mode,
+            front_face,
+            depth_test,
+            depth_write,
+            depth_compare,
+            stencil_test,
+            stencil,
+            stencil_back,
+            blends,
+            blend_constants: cb.blend_constants,
+            static_viewport,
+            static_scissor,
+            color_count: color_formats.len(),
+            has_depth: depth_format.is_some(),
+        })))
+    }
+}
+
+pub(in crate::device) struct ColorTarget {
+    pub target: rendering::Target,
+    pub load_op: u32,
+    pub clear_rgba: [u8; 4],
+}
+
+pub(in crate::device) struct DepthTarget {
+    pub target: rendering::Target,
+    pub load_op: u32,
+    pub stencil_load_op: u32,
+    pub clear_depth: f32,
+    pub clear_stencil: u8,
+}
+
+struct RecordedVb {
+    binding: Weak<memory::Backing>,
+    offset: u64,
+    end: u64,
+}
+
+pub(super) struct RecordedDraw {
+    pipeline: Weak<VkPipeline>,
+    sets: [Option<binding::Bound>; pipeline::MAX_SETS],
+    vbs: [Option<RecordedVb>; abi::MAX_VERTEX_BINDINGS],
+    index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
+    viewport: ([f32; 4], [f32; 2]),
+    scissor: [i32; 4],
+    count: u32,
+    instances: u32,
+    first: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+}
+
+pub(in crate::device) struct ScopeData {
+    size: [u32; 2],
+    colors: Vec<ColorTarget>,
+    depth: Option<DepthTarget>,
+    draws: Vec<RecordedDraw>,
+    pub required: bool,
+    pub used: bool,
+}
+
+impl ScopeData {
+    pub(in crate::device) fn new(
+        size: [u32; 2],
+        colors: Vec<ColorTarget>,
+        depth: Option<DepthTarget>,
+        required: bool,
+    ) -> Self {
+        Self {
+            size,
+            colors,
+            depth,
+            draws: Vec::new(),
+            required,
+            used: false,
+        }
+    }
+
+    pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
+        self.used = true;
+        self.draws.push(draw);
+    }
+
+    pub(in crate::device) fn should_emit(&self) -> bool {
+        self.used || self.required
+    }
+
+    pub(in crate::device) fn finish(self) -> RecordedPass {
+        RecordedPass {
+            size: self.size,
+            colors: self.colors,
+            depth: self.depth,
+            draws: self.draws,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_draw(
+    p: &Arc<VkPipeline>,
+    state: &State,
+    scope: &mut rendering::Scope,
+    count: u32,
+    instances: u32,
+    first: u32,
+    base: Option<i32>,
+    first_instance: u32,
+) -> Result {
+    let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
+    if vk_scope.colors.len() != p.color_count || vk_scope.depth.is_some() != p.has_depth {
+        return Err(INVALID);
+    }
+    let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
+    let scissor = p
+        .static_scissor
+        .or(state
+            .scissor
+            .map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]))
+        .ok_or(INVALID)?;
+    let index = if let Some(b) = base {
+        let (inp, width) = state.index.as_ref().ok_or(INVALID)?;
+        Some((inp.binding.clone(), inp.offset, inp.end, *width, b))
+    } else {
+        None
+    };
+    let mut vbs: [Option<RecordedVb>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    for bi in &p.bindings {
+        let slot = bi.binding as usize;
+        if slot < abi::MAX_VERTEX_BINDINGS
+            && let Some(inp) = &state.inputs[slot]
+        {
+            vbs[slot] = Some(RecordedVb {
+                binding: inp.binding.clone(),
+                offset: inp.offset,
+                end: inp.end,
+            });
+        }
+    }
+    let (idx_pair, vertex_offset) = match index {
+        Some((bk, off, end, w, b)) => (Some((bk, off, end, w)), b),
+        None => (None, 0),
+    };
+    vk_scope.push_draw(RecordedDraw {
+        pipeline: Arc::downgrade(p),
+        sets: state.sets.clone(),
+        vbs,
+        index: idx_pair,
+        viewport,
+        scissor,
+        count,
+        instances,
+        first,
+        vertex_offset,
+        first_instance,
+    });
+    Ok(())
+}
+
+pub(crate) struct RecordedPass {
+    size: [u32; 2],
+    colors: Vec<ColorTarget>,
+    depth: Option<DepthTarget>,
+    draws: Vec<RecordedDraw>,
+}
+
+struct ResolvedUbo {
+    set: u32,
+    binding: u32,
+    memory: Arc<memory::Allocation>,
+    offset: u64,
+    range: u64,
+}
+
+struct ResolvedTex {
+    image: Arc<image::Binding>,
+    view: Arc<rendering::View>,
+    layout: vk::ImageLayout,
+    sampler: Option<sampling::Settings>,
+}
+
+struct ResolvedDraw {
+    pipeline: Arc<VkPipeline>,
+    ubos: Vec<ResolvedUbo>,
+    textures: Vec<ResolvedTex>,
+    vbs: Vec<(BindingInfo, Arc<memory::Allocation>, u64, u64)>,
+    index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
+    viewport: ([f32; 4], [f32; 2]),
+    scissor: [i32; 4],
+    count: u32,
+    instances: u32,
+    first: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+}
+
+pub(crate) struct ResolvedPass {
+    size: [u32; 2],
+    colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
+    depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
+    draws: Vec<ResolvedDraw>,
+}
+
+impl RecordedPass {
+    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
+        let mut colors = Vec::with_capacity(self.colors.len());
+        for c in &self.colors {
+            colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
+        }
+        let depth = if let Some(d) = &self.depth {
+            Some((
+                d.target.resolve_depth()?,
+                d.load_op,
+                d.stencil_load_op,
+                d.clear_depth,
+                d.clear_stencil,
+            ))
+        } else {
+            None
+        };
+        let mut draws = Vec::with_capacity(self.draws.len());
+        for d in &self.draws {
+            let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
+            let pinfo = &p.program.info;
+            let mut ubos = Vec::with_capacity(pinfo.ubo_count as usize);
+            for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+                let bound = d
+                    .sets
+                    .get(u.set as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(Error::StaleObject)?;
+                let view = bound
+                    .uniform_buffer(&p.layout, u.set as usize, u.binding)
+                    .map_err(|_| Error::StaleObject)?;
+                ubos.push(ResolvedUbo {
+                    set: u.set,
+                    binding: u.binding,
+                    memory: view.memory,
+                    offset: view.offset,
+                    range: view.range,
+                });
+            }
+            let mut textures = Vec::with_capacity(pinfo.sampler_count as usize);
+            for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
+                let ibound = d
+                    .sets
+                    .get(s.img_set as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(Error::StaleObject)?;
+                let (view, layout) = ibound
+                    .image_view(&p.layout, s.img_set as usize, s.img_binding)
+                    .map_err(|_| Error::StaleObject)?;
+                let image = view.sample_vk(p.device).map_err(|_| Error::StaleObject)?;
+                let sampler = if s.has_sampler != 0 {
+                    let sbound = d
+                        .sets
+                        .get(s.smp_set as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(Error::StaleObject)?;
+                    Some(
+                        sbound
+                            .sampler_settings(
+                                &p.layout,
+                                s.smp_set as usize,
+                                s.smp_binding,
+                                p.device,
+                            )
+                            .map_err(|_| Error::StaleObject)?,
+                    )
+                } else {
+                    None
+                };
+                textures.push(ResolvedTex {
+                    image,
+                    view,
+                    layout,
+                    sampler,
+                });
+            }
+            let mut vbs = Vec::with_capacity(p.bindings.len());
+            for &bi in &p.bindings {
+                let rv = d
+                    .vbs
+                    .get(bi.binding as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(Error::StaleObject)?;
+                let bk = rv
+                    .binding
+                    .upgrade()
+                    .filter(|b| b.memory.live())
+                    .ok_or(Error::StaleObject)?;
+                vbs.push((bi, bk.memory.clone(), rv.offset, rv.end));
+            }
+            let index = if let Some((bk, off, end, w)) = &d.index {
+                let bk = bk
+                    .upgrade()
+                    .filter(|b| b.memory.live())
+                    .ok_or(Error::StaleObject)?;
+                Some((bk.memory.clone(), *off, *end, *w))
+            } else {
+                None
+            };
+            draws.push(ResolvedDraw {
+                pipeline: p,
+                ubos,
+                textures,
+                vbs,
+                index,
+                viewport: d.viewport,
+                scissor: d.scissor,
+                count: d.count,
+                instances: d.instances,
+                first: d.first,
+                vertex_offset: d.vertex_offset,
+                first_instance: d.first_instance,
+            });
+        }
+        Ok(ResolvedPass {
+            size: self.size,
+            colors,
+            depth,
+            draws,
+        })
+    }
+}
+
+impl ResolvedPass {
+    pub(crate) fn sampled_levels(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
+        self.draws.iter().flat_map(|d| {
+            d.textures.iter().map(|t| {
+                (
+                    &t.image,
+                    t.view.first..t.view.first + t.view.count,
+                    t.layout,
+                )
+            })
+        })
+    }
+
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        let ok =
+            |m: &Arc<memory::Allocation>| m.render.as_ref().is_some_and(|r| Arc::ptr_eq(r, render));
+        self.colors.iter().all(|(c, _, _)| ok(&c.backing.memory))
+            && self
+                .depth
+                .as_ref()
+                .is_none_or(|(z, ..)| ok(&z.backing.memory))
+            && self.draws.iter().all(|d| {
+                d.ubos.iter().all(|u| ok(&u.memory))
+                    && d.textures.iter().all(|t| ok(&t.image.backing.memory))
+                    && d.vbs.iter().all(|(_, m, ..)| ok(m))
+                    && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
+            })
+    }
+
+    pub(crate) fn execute(
+        &self,
+        session: &Session,
+        submit_id: u64,
+    ) -> std::result::Result<(), Error> {
+        let color_descs: Vec<abi::ColorAttachment> = self
+            .colors
+            .iter()
+            .map(|(img, load_op, clear_rgba)| abi::ColorAttachment {
+                bo: img.backing.memory.bo,
+                offset: img.backing.offset,
+                width: img.size[0],
+                height: img.size[1],
+                stride: img.stride as u32,
+                format: img.format.as_raw() as u32,
+                load_op: *load_op,
+                clear_rgba: *clear_rgba,
+                image_uid: img.uid,
+            })
+            .collect();
+        let depth_desc = self.depth.as_ref().map(
+            |(img, load_op, stencil_load_op, clear_depth, clear_stencil)| abi::DepthAttachment {
+                bo: img.backing.memory.bo,
+                offset: img.backing.offset,
+                stride: img.stride as u32,
+                load_op: *load_op,
+                stencil_load_op: *stencil_load_op,
+                clear_depth: *clear_depth,
+                clear_stencil: *clear_stencil,
+                reserved: [0; 3],
+            },
+        );
+        let mut all_ubos: Vec<abi::BoundUbo> = Vec::new();
+        let mut all_texs: Vec<abi::BoundTexture> = Vec::new();
+        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(self.draws.len());
+        for d in &self.draws {
+            let u0 = all_ubos.len();
+            for u in &d.ubos {
+                all_ubos.push(abi::BoundUbo {
+                    set: u.set,
+                    binding: u.binding,
+                    bo: u.memory.bo,
+                    offset: u.offset,
+                    range: u.range,
+                });
+            }
+            let u1 = all_ubos.len();
+            let t0 = all_texs.len();
+            for t in &d.textures {
+                let mut mip_offsets = [0u64; abi::MAX_MIPS];
+                let mut mip_pitches = [0u32; abi::MAX_MIPS];
+                let cnt = (t.view.count as usize).min(abi::MAX_MIPS);
+                for i in 0..cnt {
+                    let lvl = t
+                        .image
+                        .level(t.view.first + i as u32)
+                        .map_err(|_| Error::InvalidRange)?;
+                    mip_offsets[i] = t.image.backing.offset + lvl.offset;
+                    mip_pitches[i] = lvl.stride as u32;
+                }
+                let base_size = t
+                    .image
+                    .level(t.view.first)
+                    .map_err(|_| Error::InvalidRange)?
+                    .size;
+                let (has_sampler, sampler) = match t.sampler {
+                    Some(s) => (
+                        1u32,
+                        abi::SamplerDesc {
+                            min_filter: s.min.as_raw() as u32,
+                            mag_filter: s.mag.as_raw() as u32,
+                            mipmap_mode: s.mip.as_raw() as u32,
+                            address_u: s.wrap[0].as_raw() as u32,
+                            address_v: s.wrap[1].as_raw() as u32,
+                            border_color: s.border.as_raw() as u32,
+                            min_lod: f32::from_bits(s.min_lod),
+                            max_lod: f32::from_bits(s.max_lod),
+                            mip_lod_bias: f32::from_bits(s.bias),
+                        },
+                    ),
+                    None => (0u32, abi::SamplerDesc::default()),
+                };
+                all_texs.push(abi::BoundTexture {
+                    bo: t.image.backing.memory.bo,
+                    base_offset: mip_offsets[0],
+                    image_uid: t.image.uid,
+                    image_gen: t.image.generation.load(Ordering::Acquire),
+                    width: base_size[0],
+                    height: base_size[1],
+                    mip_count: cnt as u32,
+                    base_layer: t.view.base_layer,
+                    layer_count: t.view.layer_count,
+                    format: t.image.format.as_raw() as u32,
+                    view_type: t.view.view_type.as_raw() as u32,
+                    is_render_target: u32::from(
+                        t.image
+                            .usage
+                            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                    ),
+                    swizzle: t.view.swizzle,
+                    has_sampler,
+                    layer_stride: t.image.layer_stride,
+                    mip_offsets,
+                    mip_pitches,
+                    sampler,
+                });
+            }
+            let t1 = all_texs.len();
+            ranges.push((u0, u1 - u0, t0, t1 - t0));
+        }
+        let mut draw_descs: Vec<abi::DrawDesc> = Vec::with_capacity(self.draws.len());
+        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(&ranges) {
+            let p = &d.pipeline;
+            let mut vbs = [abi::BoundVb::default(); abi::MAX_VERTEX_BINDINGS];
+            for (i, (bi, mem, off, end)) in d.vbs.iter().enumerate() {
+                vbs[i] = abi::BoundVb {
+                    binding: bi.binding,
+                    stride: bi.stride,
+                    rate: bi.rate,
+                    divisor: bi.divisor,
+                    bo: mem.bo,
+                    offset: *off,
+                    end: *end,
+                };
+            }
+            let mut attrs = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
+            for (i, &a) in p.attrs.iter().enumerate() {
+                attrs[i] = a;
+            }
+            let mut blends = [abi::BlendDesc::default(); abi::MAX_COLOR_ATTACHMENTS];
+            for (i, &b) in p.blends.iter().enumerate() {
+                blends[i] = b;
+            }
+            let (ib_bo, ib_offset, ib_end, index_width) = match &d.index {
+                Some((mem, off, end, w)) => (mem.bo, *off, *end, *w),
+                None => (ptr::null_mut(), 0, 0, 0),
+            };
+            draw_descs.push(abi::DrawDesc {
+                program: p.program.raw,
+                ubos: if un == 0 {
+                    ptr::null()
+                } else {
+                    unsafe { all_ubos.as_ptr().add(u0) }
+                },
+                ubo_count: un as u32,
+                texture_count: tn as u32,
+                textures: if tn == 0 {
+                    ptr::null()
+                } else {
+                    unsafe { all_texs.as_ptr().add(t0) }
+                },
+                vb_count: d.vbs.len() as u32,
+                attr_count: p.attrs.len() as u32,
+                vbs,
+                attrs,
+                ib_bo,
+                ib_offset,
+                ib_end,
+                index_width,
+                topology: p.topology,
+                primitive_restart: u32::from(p.primitive_restart),
+                count: d.count,
+                instances: d.instances,
+                first: d.first,
+                vertex_offset: d.vertex_offset,
+                first_instance: d.first_instance,
+                viewport: d.viewport.0,
+                depth_range: d.viewport.1,
+                scissor: d.scissor,
+                cull_mode: p.cull_mode,
+                front_face: p.front_face,
+                depth_test: u32::from(p.depth_test),
+                depth_write: u32::from(p.depth_write),
+                depth_compare: p.depth_compare,
+                stencil_test: u32::from(p.stencil_test),
+                stencil: p.stencil,
+                stencil_back: p.stencil_back,
+                blend_count: p.blends.len() as u32,
+                blends,
+                blend_constants: p.blend_constants,
+            });
+        }
+        let pass_desc = abi::PassDesc {
+            submit_id,
+            width: self.size[0],
+            height: self.size[1],
+            color_count: color_descs.len() as u32,
+            draw_count: draw_descs.len() as u32,
+            colors: color_descs.as_ptr(),
+            depth: depth_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
+            draws: if draw_descs.is_empty() {
+                ptr::null()
+            } else {
+                draw_descs.as_ptr()
+            },
+        };
+        session.submit_pass(&pass_desc)?;
+        for (img, _, _) in &self.colors {
+            img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct RecordedBlit {
+    pub(super) src: Weak<image::Binding>,
+    pub(super) src_mip: u32,
+    pub(super) src_layout: vk::ImageLayout,
+    pub(super) dst: Weak<image::Binding>,
+    pub(super) dst_mip: u32,
+    pub(super) src_rect: [i32; 4],
+    pub(super) dst_rect: [i32; 4],
+    pub(super) filter: u32,
+}
+
+pub(crate) struct ResolvedBlit {
+    pub(crate) src: Arc<image::Binding>,
+    pub(crate) src_mip: u32,
+    pub(crate) src_layout: vk::ImageLayout,
+    dst: Arc<image::Binding>,
+    dst_mip: u32,
+    src_rect: [i32; 4],
+    dst_rect: [i32; 4],
+    filter: u32,
+}
+
+impl RecordedBlit {
+    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedBlit, Error> {
+        let src = self
+            .src
+            .upgrade()
+            .filter(|i| i.live())
+            .ok_or(Error::StaleObject)?;
+        let dst = self
+            .dst
+            .upgrade()
+            .filter(|i| i.live())
+            .ok_or(Error::StaleObject)?;
+        Ok(ResolvedBlit {
+            src,
+            src_mip: self.src_mip,
+            src_layout: self.src_layout,
+            dst,
+            dst_mip: self.dst_mip,
+            src_rect: self.src_rect,
+            dst_rect: self.dst_rect,
+            filter: self.filter,
+        })
+    }
+}
+
+impl ResolvedBlit {
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        self.src
+            .backing
+            .memory
+            .render
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, render))
+            && self
+                .dst
+                .backing
+                .memory
+                .render
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, render))
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        let sl = self
+            .src
+            .level(self.src_mip)
+            .map_err(|_| Error::InvalidRange)?;
+        let dl = self
+            .dst
+            .level(self.dst_mip)
+            .map_err(|_| Error::InvalidRange)?;
+        let desc = abi::BlitDesc {
+            src_bo: self.src.backing.memory.bo,
+            src_offset: self.src.backing.offset + sl.offset,
+            src_width: sl.size[0],
+            src_height: sl.size[1],
+            src_stride: sl.stride as u32,
+            src_format: self.src.format.as_raw() as u32,
+            dst_bo: self.dst.backing.memory.bo,
+            dst_offset: self.dst.backing.offset + dl.offset,
+            dst_width: dl.size[0],
+            dst_height: dl.size[1],
+            dst_stride: dl.stride as u32,
+            dst_format: self.dst.format.as_raw() as u32,
+            src_rect: self.src_rect,
+            dst_rect: self.dst_rect,
+            filter: self.filter,
+            reserved: 0,
+        };
+        session.blit(&desc)?;
+        self.dst.generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+pub(crate) struct RecordedCopy {
+    pub(in crate::device) upload: bool,
+    pub(in crate::device) bpp: u32,
+    pub(in crate::device) buffer: Weak<memory::Backing>,
+    pub(in crate::device) buffer_offset: u64,
+    pub(in crate::device) buffer_row_pitch: u32,
+    pub(in crate::device) image: Weak<image::Binding>,
+    pub(in crate::device) image_offset: u64,
+    pub(in crate::device) image_row_pitch: u32,
+    pub(in crate::device) image_size: [u32; 2],
+    pub(in crate::device) x: u32,
+    pub(in crate::device) y: u32,
+    pub(in crate::device) width: u32,
+    pub(in crate::device) height: u32,
+    pub(in crate::device) format: u32,
+}
+
+pub(crate) struct ResolvedCopy {
+    upload: bool,
+    bpp: u32,
+    buffer: Arc<memory::Allocation>,
+    buffer_offset: u64,
+    buffer_row_pitch: u32,
+    image: Arc<image::Binding>,
+    image_offset: u64,
+    image_row_pitch: u32,
+    image_size: [u32; 2],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+}
+
+impl RecordedCopy {
+    pub(crate) fn resolve(&self) -> std::result::Result<ResolvedCopy, Error> {
+        let buf = self
+            .buffer
+            .upgrade()
+            .filter(|b| b.memory.live())
+            .ok_or(Error::StaleObject)?;
+        let image = self
+            .image
+            .upgrade()
+            .filter(|i| i.live())
+            .ok_or(Error::StaleObject)?;
+        Ok(ResolvedCopy {
+            upload: self.upload,
+            bpp: self.bpp,
+            buffer: buf.memory.clone(),
+            buffer_offset: self.buffer_offset,
+            buffer_row_pitch: self.buffer_row_pitch,
+            image,
+            image_offset: self.image_offset,
+            image_row_pitch: self.image_row_pitch,
+            image_size: self.image_size,
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+        })
+    }
+}
+
+impl ResolvedCopy {
+    pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
+        self.buffer
+            .render
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, render))
+            && self
+                .image
+                .backing
+                .memory
+                .render
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, render))
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        let desc = abi::ImageBufferCopy {
+            upload: u32::from(self.upload),
+            bpp: self.bpp,
+            buffer_bo: self.buffer.bo,
+            buffer_offset: self.buffer_offset,
+            buffer_row_pitch: self.buffer_row_pitch,
+            image_row_pitch: self.image_row_pitch,
+            image_bo: self.image.backing.memory.bo,
+            image_offset: self.image_offset,
+            image_width: self.image_size[0],
+            image_height: self.image_size[1],
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            reserved: 0,
+        };
+        session.copy_image_buffer(&desc)?;
+        if self.upload {
+            self.image.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}

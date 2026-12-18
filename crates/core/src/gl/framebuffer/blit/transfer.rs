@@ -231,7 +231,12 @@ impl Copy {
             // Desktop GL allows non-overlapping rectangles of one image.
             // An aliased source is already reserved for exclusive access.
             // Preserve its original bytes before any destination is modified.
-            let mut temp = Plane::storage(device, src.size, if reduce { 0 } else { src.samples })?;
+            let mut temp = Plane::storage_for_format(
+                device,
+                src.size,
+                if reduce { 0 } else { src.samples },
+                !depth,
+            )?;
             let a = attachment(&src);
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
@@ -340,6 +345,7 @@ impl Copy {
                 target: attachment(image),
                 offset: image.offset.into(),
                 opaque: image.opaque(),
+                rg16f: image.rg16f(),
                 load,
             });
         }

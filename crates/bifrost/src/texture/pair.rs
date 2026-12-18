@@ -34,11 +34,13 @@ fn check(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
     }
     for input in inputs {
         let levels = 1 + ((ptr(input, 8) >> 16) & 31);
+        let layers = 1 + (ptr(input, 24) & 0xffff);
+        let surfaces = levels.saturating_mul(layers);
         let address = ptr(input, 16);
-        if ptr(input, 0) & 0x3ff != 0x22 || levels > MAX_MIPS as u64 || address == 0 {
+        if ptr(input, 0) & 0x3ff != 0x22 || surfaces > MAX_MIPS as u64 || address == 0 {
             return Err(Error::InvalidSampler);
         }
-        let stop = end(address, 16 * levels, 16)?;
+        let stop = end(address, 16 * surfaces, 16)?;
         if address < limit && base < stop {
             return Err(Error::Overlap);
         }
@@ -82,5 +84,49 @@ pub fn validate(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
             return Err(Error::InvalidSampler);
         }
     }
+    Ok(())
+}
+
+/// Size of an external multi-sampler descriptor table holding up to 8
+/// 32-byte texture headers (`0..256`) and 8 32-byte samplers (`256..512`).
+pub const MULTI_TABLE_BYTES: usize = 512;
+pub const MAX_MULTI_SAMPLERS: usize = 8;
+
+/// Pack `1..=8` immutable texture/sampler descriptor records into an external
+/// 512-byte descriptor table. Each mip surface array stays at its original VA.
+pub fn encode_multi_table(
+    inputs: &[[u8; TEXTURE_BYTES]],
+) -> Result<[u8; MULTI_TABLE_BYTES], Error> {
+    if inputs.is_empty() || inputs.len() > MAX_MULTI_SAMPLERS {
+        return Err(Error::InvalidSampler);
+    }
+    let mut table = [0u8; MULTI_TABLE_BYTES];
+    for (i, input) in inputs.iter().enumerate() {
+        let levels = 1 + ((ptr(input, 8) >> 16) & 31);
+        let layers = 1 + (ptr(input, 24) & 0xffff);
+        let surfaces = levels.saturating_mul(layers);
+        let address = ptr(input, 16);
+        if ptr(input, 0) & 0x3ff != 0x22 || surfaces > MAX_MIPS as u64 || address == 0 {
+            return Err(Error::InvalidSampler);
+        }
+        let h = 32 * i;
+        let s = 256 + 32 * i;
+        table[h..h + 32].copy_from_slice(&input[..32]);
+        table[s..s + 32].copy_from_slice(&input[32..64]);
+    }
+    Ok(table)
+}
+
+/// Bind an external 512-byte multi-sampler table (`1..=8` textures + samplers)
+/// without touching `CLIP_BUFFERS`, allowing 3 varyings and up to 8 samplers.
+pub fn bind_multi_table(g: &mut Record, table_gpu: u64, count: usize) -> Result<(), Error> {
+    if count == 0 || count > MAX_MULTI_SAMPLERS {
+        return Err(Error::InvalidSampler);
+    }
+    end(table_gpu, MULTI_TABLE_BYTES as u64, 64)?;
+    double(g, 352, table_gpu);
+    double(g, 360, table_gpu + 256);
+    let c = count as u32;
+    word(g, 520, (c << 16) | c);
     Ok(())
 }

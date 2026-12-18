@@ -396,18 +396,21 @@ mod tests {
         assert_eq!(ring.lock(), None);
         let second = ring.begin(2).unwrap();
         let third = ring.begin(3).unwrap();
+        let fourth = ring.begin(4).unwrap();
         assert_ne!(second, first);
         assert_ne!(third, first);
-        assert_eq!(ring.begin(4), None);
+        assert_ne!(fourth, first);
+        assert_eq!(ring.begin(5), None);
         assert!(ring.finish(2, true));
         assert!(ring.finish(3, true));
+        assert!(ring.finish(4, true));
         assert!(!ring.finish(2, false));
-        assert_eq!(ring.lock(), Some(third));
-        assert_eq!(ring.begin(4), Some(second));
+        assert_eq!(ring.lock(), Some(fourth));
+        assert_eq!(ring.begin(5), Some(second));
         assert!(ring.release(first));
         assert!(!ring.release(first));
         assert!(ring.busy());
-        assert!(ring.finish(4, false));
+        assert!(ring.finish(5, false));
         assert!(!ring.busy());
     }
 

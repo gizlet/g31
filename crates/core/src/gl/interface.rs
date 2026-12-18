@@ -28,17 +28,20 @@ impl Bindings {
         Ok(())
     }
 
-    pub fn resolve(&self, program: &Program) -> std::result::Result<[u8; 4], String> {
+    pub fn resolve(&self, program: &Program) -> std::result::Result<[u8; 8], String> {
         let [position, uv, color] = program.attribute_locations();
         let flat = program
             .flat_integer_location()
             .map(u8::try_from)
             .transpose()
             .map_err(|_| "integer attribute location out of range")?;
-        let mut assigned = if let Some(attrs) = program.four_attributes() {
-            std::array::from_fn(|i| attrs[i].1)
+        let mut assigned: [Option<u8>; 8] = if program.is_general() {
+            let attrs = program.general_attributes();
+            std::array::from_fn(|i| attrs.get(i).and_then(|a| a.1))
+        } else if let Some(attrs) = program.four_attributes() {
+            std::array::from_fn(|i| attrs.get(i).and_then(|a| a.1))
         } else {
-            [position, uv, color, flat]
+            [position, uv, color, flat, None, None, None, None]
         };
         let mut used = [false; MAX_ATTRIBS];
         // Ignore inactive names. Reserve all active explicit locations and
@@ -91,10 +94,19 @@ fn float_type(components: u8) -> u32 {
 }
 
 pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
-    let attrs: [Option<Variable<'_>>; 4] = if let Some(extra) = p.four_attributes() {
+    let attrs: [Option<Variable<'_>>; 8] = if p.is_general() {
+        let general = p.general_attributes();
         std::array::from_fn(|i| {
-            Some(Variable {
-                name: &extra[i].0,
+            general.get(i).map(|(name, _, width)| Variable {
+                name,
+                ty: float_type(*width),
+                index: i,
+            })
+        })
+    } else if let Some(extra) = p.four_attributes() {
+        std::array::from_fn(|i| {
+            extra.get(i).map(|a| Variable {
+                name: &a.0,
                 ty: float_type([3, 3, 4, 4][i]),
                 index: i,
             })
@@ -116,6 +128,10 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
                 ty: 0x1404,
                 index: 3,
             }),
+            None,
+            None,
+            None,
+            None,
         ]
     };
     attrs.into_iter().flatten()
@@ -130,17 +146,13 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
             ty: float_type(u.components),
             index,
         })
-        .chain(
-            p.sampler()
-                .into_iter()
-                .chain(p.second_sampler())
-                .enumerate()
-                .map(|(i, name)| Variable {
-                    name,
-                    ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
-                    index: p.uniforms().len() + i,
-                }),
-        )
+        .chain((0..p.sampler_count()).filter_map(|i| {
+            p.sampler_at(i).map(|name| Variable {
+                name,
+                ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
+                index: p.uniforms().len() + i,
+            })
+        }))
 }
 
 pub(super) fn max_name<'a>(vars: impl Iterator<Item = Variable<'a>>) -> i32 {

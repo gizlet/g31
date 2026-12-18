@@ -95,7 +95,7 @@ impl Object for vk::Sampler {
     type Data = Arc<Sampler>;
 }
 impl Sampler {
-    fn settings(&self, device: vk::Device) -> Result<Settings> {
+    pub(super) fn settings(&self, device: vk::Device) -> Result<Settings> {
         (self.device == device)
             .then_some(self.settings)
             .ok_or(INVALID)
@@ -181,6 +181,9 @@ impl Descriptor {
             self.source = Source::Immutable(s);
         }
         self
+    }
+    pub fn view_and_layout(&self) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
+        Ok((self.view.upgrade().ok_or(INVALID)?, self.layout))
     }
     pub fn resolve(&self) -> Result<Resolved> {
         let view = self.view.upgrade().ok_or(INVALID)?;

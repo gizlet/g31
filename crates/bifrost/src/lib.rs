@@ -22,8 +22,8 @@ pub mod image;
 pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{
-    ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target, apply_crc,
-    crc_clear_color, crc_layout,
+    AfbcTiledLayout, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface,
+    Target, afbc_tiled_layout, apply_crc, crc_clear_color, crc_layout,
 };
 pub mod isa;
 pub mod occlusion;

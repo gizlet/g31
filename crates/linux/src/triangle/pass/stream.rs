@@ -43,6 +43,7 @@ struct Plane {
     offset: u64,
     bgra: bool,
     opaque: bool,
+    rg16f: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,6 +79,7 @@ impl Identity {
                     offset: c.offset,
                     bgra: c.target.bgra,
                     opaque: c.opaque,
+                    rg16f: c.rg16f,
                 })
             }),
             depth: depth.map(|z| (z.buffer.generation(), z.stride)),
@@ -254,6 +256,8 @@ struct Target<'a> {
     depth: Option<DepthStencil<'a>>,
     restore: bool,
     mode: SampleMode,
+    fs_waits: &'a [&'a Fence],
+    owned_writes: &'a [crate::ImageWrite],
 }
 
 impl Target<'_> {
@@ -302,11 +306,29 @@ impl Target<'_> {
             let zs = self
                 .depth
                 .ok_or(invalid("cannot restore a missing depth attachment"))?;
-            self.device
-                .render_pass_keep_depth(self.dst, offset, load, batch, zs, deps)
+            let waits: &[&Fence] = if deps.is_empty() { self.fs_waits } else { &[] };
+            self.device.render_pass_keep_depth_chained(
+                self.dst,
+                offset,
+                load,
+                batch,
+                zs,
+                deps,
+                waits,
+                self.owned_writes,
+            )
         } else {
-            self.device
-                .render_pass_at(self.dst, offset, load, batch, self.depth, deps)
+            let waits: &[&Fence] = if deps.is_empty() { self.fs_waits } else { &[] };
+            self.device.render_pass_at_chained(
+                self.dst,
+                offset,
+                load,
+                batch,
+                self.depth,
+                deps,
+                waits,
+                self.owned_writes,
+            )
         }
     }
 
@@ -357,6 +379,7 @@ impl Target<'_> {
         let color = crate::MrtColor {
             target: self.dst,
             opaque: false,
+            rg16f: false,
             offset: self.offset,
             load,
         };
@@ -411,6 +434,22 @@ impl Device {
         restore: bool,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_chained(dst, offset, load, ops, depth, restore, inputs, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass_streamed_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         Target {
             device: self,
             dst,
@@ -418,6 +457,8 @@ impl Device {
             depth,
             restore,
             mode: SampleMode::Single,
+            fs_waits,
+            owned_writes,
         }
         .run(load, ops, inputs)
     }
@@ -449,6 +490,8 @@ impl Device {
             depth,
             restore,
             mode: SampleMode::Layered4,
+            fs_waits: &[],
+            owned_writes: &[],
         }
         .run(load, ops, inputs)
     }
@@ -478,6 +521,8 @@ impl Device {
             depth,
             restore,
             mode: SampleMode::Single,
+            fs_waits: &[],
+            owned_writes: &[],
         }
         .step(load, ops, cursor, previous)
     }
@@ -505,6 +550,8 @@ impl Device {
             depth,
             restore,
             mode: SampleMode::Layered4,
+            fs_waits: &[],
+            owned_writes: &[],
         }
         .step(load, ops, cursor, previous)
     }

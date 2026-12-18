@@ -228,6 +228,7 @@ struct Logical {
     update_after_bind: bool,
     sampled_update: bool,
     sampled: bool,
+    pub(super) vk_fast: bool,
     etc2: bool,
     astc: bool,
     timeline: bool,
@@ -296,6 +297,7 @@ impl Logical {
             .render
             .as_ref()
             .is_some_and(|r| graphics::table(r).is_some());
+        let vk_fast = backend.vk_session.is_some();
         // Query the optional tail only through the root ABI, including for
         // test renderers which may provide a different compiler table.
         let uniform_ops = backend
@@ -315,6 +317,7 @@ impl Logical {
         Self {
             robust: false,
             sampled,
+            vk_fast,
             private: private::State::default(),
             addresses: None,
             arithmetic: arithmetic::Enabled::default(),

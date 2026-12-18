@@ -69,6 +69,22 @@ unsafe fn record(
     unsafe {
         command::record_graphics(cmd, |stream, state, scope| {
             let scope = scope.ok_or(INVALID)?;
+            if let Some(vp) = state.vk_pipeline.upgrade() {
+                return vk_fast::record_draw(
+                    &vp,
+                    state,
+                    scope,
+                    count,
+                    instances,
+                    first,
+                    base,
+                    first_instance,
+                );
+            }
+            if scope.vk.as_ref().is_some_and(|v| v.used) {
+                return Err(UNSUPPORTED);
+            }
+            scope.vk = None;
             let (p, active_stride, rect) = state.draw_state(scope)?;
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.

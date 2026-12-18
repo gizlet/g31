@@ -31,12 +31,19 @@ use std::{
 
 const INVALID_ENUM: u32 = 0x500;
 const TARGET: u32 = 0x0de1;
+const TEXTURE_CUBE_MAP: u32 = 0x8513;
+const TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
+const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
+const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
 pub(super) const R32I: u32 = 0x8235;
 pub(super) const R32UI: u32 = 0x8236;
+pub(super) const RG16F: u32 = 0x822f;
+pub(super) const RGBA16F: u32 = 0x881a;
+const HALF_FLOAT: u32 = 0x140b;
 const RED_INTEGER: u32 = 0x8d94;
 const RGBA_INTEGER: u32 = 0x8d99;
 const INT: u32 = 0x1404;
@@ -152,6 +159,7 @@ impl Level {
             && (!legacy_color(self.internal) && !legacy_color(other.internal)
                 || self.internal == other.internal)
             && word_type(self.internal) == word_type(other.internal)
+            && half_float_bpp(self.internal) == half_float_bpp(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
     }
@@ -160,7 +168,9 @@ impl Level {
     fn renderable(&self) -> bool {
         self.block().is_none()
             && !self.srgb()
-            && (self.channels() == 4 || matches!(self.source, Source::External(_)))
+            && ((self.channels() == 4 && self.internal != RGBA16F)
+                || self.internal == RG16F
+                || matches!(self.source, Source::External(_)))
     }
 }
 // Storage determines the signedness of host uploads and readbacks.
@@ -172,18 +182,32 @@ pub(super) fn word_type(internal: u32) -> Option<u32> {
         _ => None,
     }
 }
+pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
+    match internal {
+        RG16F => Some(4),
+        RGBA16F => Some(8),
+        _ => None,
+    }
+}
 fn legacy_color(format: u32) -> bool {
     matches!(format, ALPHA | LUMINANCE | LUMINANCE_ALPHA)
 }
 fn components(format: u32) -> u32 {
     match format {
         ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
-        LUMINANCE_ALPHA | RG | RG8 => 2,
+        LUMINANCE_ALPHA | RG | RG8 | RG16F => 2,
         RGB | RGB8 | SRGB8 => 3,
         _ => 4,
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
+    if let Some(bpp) = half_float_bpp(internal) {
+        let len = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|v| v.checked_mul(bpp))
+            .ok_or(OUT_OF_MEMORY)?;
+        return Pixels::allocate(budget, len);
+    }
     let mut pixels = Pixels::new(budget, size)?;
     if word_type(internal).is_none()
         && components(internal) < 4
@@ -201,8 +225,15 @@ pub(super) struct Sample {
     texels: Option<g31_linux::TexelFormat>,
     level: Arc<Level>,
     chain: Option<Arc<Mips>>,
+    array: Option<Arc<ArrayLayers>>,
     sampler: Sampler,
     params: SamplerParams,
+}
+struct ArrayLayers {
+    size: [u32; 2],
+    internal: u32,
+    layers: Vec<Arc<Level>>,
+    gpu: Mutex<Cache>,
 }
 struct Mips {
     first: usize,
@@ -213,10 +244,34 @@ struct Mips {
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
     pub(super) image: SampledImage,
-    _read: [Option<g31_linux::ImageRead>; 2],
-    _charge: [Option<Arc<blocks::gpu::Charge>>; 2],
+    _read: [Option<g31_linux::ImageRead>; 8],
+    _charge: [Option<Arc<blocks::gpu::Charge>>; 8],
+}
+impl Prepared {
+    pub(super) fn clone_host(&self) -> Option<Self> {
+        if self._read.iter().any(Option::is_some) {
+            return None;
+        }
+        Some(Self {
+            image: self.image.clone(),
+            _read: std::array::from_fn(|_| None),
+            _charge: self._charge.clone(),
+        })
+    }
 }
 impl Sample {
+    pub(super) fn same_host_key(&self, other: &Self) -> bool {
+        self.utiled == other.utiled
+            && self.texels == other.texels
+            && self.sampler == other.sampler
+            && self.params == other.params
+            && self.chain.is_none()
+            && other.chain.is_none()
+            && self.array.is_none()
+            && other.array.is_none()
+            && Arc::ptr_eq(&self.level, &other.level)
+            && self.level.source.buffer().is_none()
+    }
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
     // lock. Only a complete, private RGBA8 pyramid starting at zero fits.
@@ -301,39 +356,133 @@ impl Sample {
             })
     }
 
-    pub(super) fn prepare(&self, device: &Device) -> std::io::Result<Prepared> {
+    pub(super) fn gpu_reservation(&self) -> Option<u64> {
+        self.level.source.buffer().map(|b| b.mapping().reservation)
+    }
+
+    pub(super) fn is_texel_buffer(&self) -> bool {
+        self.texels.is_some()
+    }
+
+    pub(super) fn prepare_except(
+        &self,
+        device: &Device,
+        owned_writes: &[g31_linux::ImageWrite],
+    ) -> std::io::Result<Prepared> {
         // The same level can be recorded before another context fails
         // to finish writing it. Recheck even on a descriptor cache hit.
+        // Skip acquiring a read lease when the caller already owns the
+        // exclusive GPU write lease for this exact image and chains via fs_wait.
         let pin = self
             .level
             .source
             .buffer()
+            .filter(|b| !owned_writes.iter().any(|w| w.owns(b)))
             .map(|b| b.image_read())
             .transpose()?;
         let view = self.descriptor(device)?;
         Ok(Prepared {
             image: view.image,
-            _read: [pin, None],
-            _charge: [view.charge, None],
+            _read: [pin, None, None, None, None, None, None, None],
+            _charge: [view.charge, None, None, None, None, None, None, None],
         })
     }
 
-    pub(super) fn prepare_draw(
+    pub(super) fn prepare_draw_all(
         &self,
         device: &Device,
-        other: Option<&Self>,
+        second: Option<&Self>,
+        extras: &[Self],
     ) -> std::io::Result<Prepared> {
-        let mut first = self.prepare(device)?;
-        if let Some(second) = other {
-            let mut next = second.prepare(device)?;
-            first.image = device.sample_pair(&first.image, &next.image)?;
-            first._read[1] = next._read[0].take();
-            first._charge[1] = next._charge[0].take();
+        self.prepare_draw_all_except(device, second, extras, &[])
+    }
+
+    pub(super) fn prepare_draw_all_except(
+        &self,
+        device: &Device,
+        second: Option<&Self>,
+        extras: &[Self],
+        owned_writes: &[g31_linux::ImageWrite],
+    ) -> std::io::Result<Prepared> {
+        let mut first = self.prepare_except(device, owned_writes)?;
+        if second.is_none() && extras.is_empty() {
+            return Ok(first);
+        }
+        let mut preps: Vec<Prepared> =
+            Vec::with_capacity(1 + usize::from(second.is_some()) + extras.len());
+        if let Some(s) = second {
+            preps.push(s.prepare_except(device, owned_writes)?);
+        }
+        for e in extras {
+            preps.push(e.prepare_except(device, owned_writes)?);
+        }
+        if preps.len() == 1 {
+            first.image = device.sample_pair(&first.image, &preps[0].image)?;
+            first._read[1] = preps[0]._read[0].take();
+            first._charge[1] = preps[0]._charge[0].take();
+        } else {
+            let mut refs: Vec<&SampledImage> = Vec::with_capacity(1 + preps.len());
+            refs.push(&first.image);
+            for p in &preps {
+                refs.push(&p.image);
+            }
+            first.image = device.sample_multi(&refs)?;
+            for (i, p) in preps.iter_mut().enumerate() {
+                if i + 1 < 8 {
+                    first._read[i + 1] = p._read[0].take();
+                    first._charge[i + 1] = p._charge[0].take();
+                }
+            }
         }
         Ok(first)
     }
 
     fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        if let Some(arr) = &self.array {
+            let page = device.info().page_size;
+            let fmt = match arr.internal {
+                RGBA16F => g31_linux::TextureFormat::Rgba16Float,
+                RG16F => g31_linux::TextureFormat::Rg16Float,
+                _ => g31_linux::TextureFormat::Rgba8,
+            };
+            let srgb = matches!(arr.internal, SRGB8 | SRGB8_ALPHA8);
+            return lock(&arr.gpu).resolve(
+                (device.id(), Some(fmt), false),
+                page,
+                self.sampler,
+                self.params,
+                || {
+                    let mut slices: [&[u8]; 15] = [&[]; 15];
+                    if arr.layers.is_empty() || arr.layers.len() > slices.len() {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    for (dst, layer) in slices.iter_mut().zip(&arr.layers) {
+                        let Source::Owned(p) = &layer.source else {
+                            return Err(std::io::ErrorKind::Unsupported.into());
+                        };
+                        *dst = &p.bytes;
+                    }
+                    Ok(blocks::gpu::View {
+                        image: device.upload_array_with_format(
+                            arr.size,
+                            &slices[..arr.layers.len()],
+                            self.sampler,
+                            self.params,
+                            fmt,
+                            srgb,
+                        )?,
+                        charge: None,
+                    })
+                },
+                |image, charge| {
+                    let view = device.resample(image, self.sampler, self.params)?;
+                    match charge {
+                        Some(token) => view.with_texture_charge(token),
+                        None => Ok(view),
+                    }
+                },
+            );
+        }
         let (cache, levels) = match &self.chain {
             Some(mips) => (&mips.gpu, mips.levels.as_slice()),
             None => (&self.level.gpu, std::slice::from_ref(&self.level)),
@@ -418,6 +567,26 @@ impl Sample {
                         return Err(std::io::ErrorKind::Unsupported.into());
                     };
                     *dst = &data.bytes;
+                }
+                if level.internal == RGBA16F {
+                    return device.upload_levels_with_format(
+                        level.size,
+                        &src[..levels.len()],
+                        self.sampler,
+                        self.params,
+                        g31_linux::TextureFormat::Rgba16Float,
+                        false,
+                    );
+                }
+                if level.internal == RG16F {
+                    return device.upload_levels_with_format(
+                        level.size,
+                        &src[..levels.len()],
+                        self.sampler,
+                        self.params,
+                        g31_linux::TextureFormat::Rg16Float,
+                        false,
+                    );
                 }
                 return device.upload_levels_with_encoding(
                     level.size,
@@ -531,6 +700,8 @@ impl<T: Clone, P> Cache<T, P> {
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
+    // Non-zero once bound to TEXTURE_CUBE_MAP or TEXTURE_2D_ARRAY.
+    target: u32,
     // The outer option fixes the target. Detaching only resets the view.
     buffer: Option<buffer::State>,
     plane_budget: Option<Arc<AtomicUsize>>,
@@ -538,6 +709,9 @@ pub(super) struct Texture {
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
     chain: Option<Arc<Mips>>,
+    cube_faces: [Option<Arc<Level>>; 6],
+    cube_cache: Option<Arc<ArrayLayers>>,
+    array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
 }
 fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
@@ -597,6 +771,7 @@ impl Texture {
         // generated or sampled. Prevent shared writers across the entire
         // read and charge the resulting shadow to the share group.
         let _pin = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let plane = plane.linear_view()?;
         let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
         let pixels = readback::copy_plane(
             budget,
@@ -605,12 +780,7 @@ impl Texture {
             plane.offset,
             plane.bgra(),
             word_type(image.internal).is_none() && image.channels() < 4,
-            |offset, dst| {
-                plane
-                    .buffer
-                    .read(offset, dst)
-                    .map_err(|_| INVALID_OPERATION)
-            },
+            |offset, dst| plane.read_linear(offset, dst),
         )?;
         Ok(Arc::new(Level::new(
             image.size,
@@ -678,6 +848,7 @@ impl Texture {
         // logical texture's missing components to the captured border only.
         // One sampler can be used with several different base formats.
         let mut params = sampling.params()?;
+        params.swizzle = self.params.swizzle;
         let components = base.channels() as usize;
         let [l, _, _, a] = params.border;
         match base.internal {
@@ -695,7 +866,79 @@ impl Texture {
             texels: None,
             level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
             chain,
+            array: None,
             sampler: sampling.sampler(mip),
+            params,
+        }))
+    }
+
+    fn snapshot_cube(
+        &mut self,
+        override_state: Option<sampler::Sampling>,
+    ) -> Result<Option<Sample>> {
+        let sampling = override_state.unwrap_or(self.params.sampling);
+        let Some(first) = self.cube_faces[0].as_ref() else {
+            return Ok(None);
+        };
+        if first.size.contains(&0) || first.size[0] != first.size[1] {
+            return Ok(None);
+        }
+        for face in &self.cube_faces[1..] {
+            let Some(f) = face.as_ref() else {
+                return Ok(None);
+            };
+            if f.size != first.size || f.internal != first.internal {
+                return Ok(None);
+            }
+        }
+        if self.cube_cache.is_none() {
+            let mut layers = Vec::with_capacity(6);
+            for face in &self.cube_faces {
+                layers.push(face.clone().unwrap());
+            }
+            self.cube_cache = Some(Arc::new(ArrayLayers {
+                size: first.size,
+                internal: first.internal,
+                layers,
+                gpu: Mutex::default(),
+            }));
+        }
+        let arr = self.cube_cache.clone().unwrap();
+        let mut params = sampling.params()?;
+        params.swizzle = self.params.swizzle;
+        let mut sampler = sampling.sampler(false);
+        sampler.wrap = [Wrap::Clamp, Wrap::Clamp];
+        Ok(Some(Sample {
+            utiled: false,
+            texels: None,
+            level: arr.layers[0].clone(),
+            chain: None,
+            array: Some(arr),
+            sampler,
+            params,
+        }))
+    }
+
+    fn snapshot_array(
+        &mut self,
+        override_state: Option<sampler::Sampling>,
+    ) -> Result<Option<Sample>> {
+        let sampling = override_state.unwrap_or(self.params.sampling);
+        let Some(arr) = self.array_layers.clone() else {
+            return Ok(None);
+        };
+        if arr.size.contains(&0) || arr.layers.is_empty() {
+            return Ok(None);
+        }
+        let mut params = sampling.params()?;
+        params.swizzle = self.params.swizzle;
+        Ok(Some(Sample {
+            utiled: false,
+            texels: None,
+            level: arr.layers[0].clone(),
+            chain: None,
+            array: Some(arr),
+            sampler: sampling.sampler(false),
             params,
         }))
     }
@@ -759,20 +1002,61 @@ pub(super) fn local_target(slot: &Slot, level: i32) -> bool {
 pub(super) fn backing(slot: &Slot, level: i32) -> Option<g31_linux::Buffer> {
     lock(slot).at(level as usize)?.source.buffer().cloned()
 }
+pub(super) fn has_gpu_storage(slot: &Slot) -> bool {
+    let t = lock(slot);
+    t.level
+        .iter()
+        .chain(t.higher.iter().flatten())
+        .any(|v| v.source.buffer().is_some())
+}
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
     image.color_attachment().then_some(image.size)
 }
 pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
-    let image = lock(slot)
-        .at(level as usize)
-        .cloned()
-        .ok_or(INVALID_OPERATION)?;
-    image_plane(&image, device)
+    let tex = lock(slot);
+    let immutable = tex.immutable;
+    let image = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
+    drop(tex);
+    image_plane(&image, device, immutable)
 }
 
-fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
+pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?.clone();
+    drop(tex);
+    if image.srgb() || !matches!(image.internal, RGBA | RGBA8) {
+        return None;
+    }
+    let Source::Rendered(plane) = &image.source else {
+        return None;
+    };
+    if plane.samples != 0 || plane.opaque() || plane.bgra() || plane.rg16f() {
+        return None;
+    }
+    let filter = if linear {
+        g31_linux::Filter::Linear
+    } else {
+        g31_linux::Filter::Nearest
+    };
+    Some(Sample {
+        utiled: false,
+        texels: None,
+        level: image,
+        chain: None,
+        array: None,
+        sampler: Sampler {
+            min: filter,
+            mag: filter,
+            wrap: [Wrap::Clamp, Wrap::Clamp],
+            ..Sampler::NEAREST
+        },
+        params: SamplerParams::default(),
+    })
+}
+
+fn image_plane(old: &Level, device: &Device, immutable: bool) -> Result<Plane> {
     if !old.renderable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
@@ -781,7 +1065,14 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
-            let plane = Plane::texture(device, old.size, &store.budget)?;
+            let is_rg16f = old.internal == RG16F;
+            let allow_tiled =
+                !immutable && !old.srgb() && !is_rg16f && word_type(old.internal).is_none();
+            let mut plane =
+                Plane::texture_with_layout(device, old.size, &store.budget, allow_tiled)?;
+            if is_rg16f {
+                plane.format = super::framebuffer::RG16F_FOURCC;
+            }
             copy::seed(device, old, &plane)?;
             Ok(plane)
         }
@@ -792,8 +1083,9 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
+    let immutable = tex.immutable;
     let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
-    let plane = image_plane(&old, device)?;
+    let plane = image_plane(&old, device, immutable)?;
     tex.chain = None;
     if let Source::Owned(store) = &old.source {
         tex.plane_budget = Some(store.budget.clone());
@@ -802,6 +1094,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
             old.internal,
             Source::Rendered(plane.clone()),
         )));
+        super::framebuffer::invalidate_completeness();
     }
     Ok(plane)
 }
@@ -891,20 +1184,32 @@ struct Rows {
     row_bytes: usize,
     format: u32,
     integer: Option<u32>,
+    half_float: bool,
 }
 impl Unpack {
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        let half_float = ty == HALF_FLOAT;
         if (format == RED_INTEGER && !matches!(ty, INT | UINT))
-            || (format != RED_INTEGER && ty != U8)
+            || (format != RED_INTEGER && ty != U8 && !half_float)
         {
             return Err(INVALID_ENUM);
         }
-        let bpp = match format {
-            RED_INTEGER | RGBA | BGRA => 4,
-            RGB => 3,
-            ALPHA | LUMINANCE | RED => 1,
-            LUMINANCE_ALPHA | RG => 2,
-            _ => return Err(INVALID_ENUM),
+        let bpp = if half_float {
+            match format {
+                RED => 2,
+                RG => 4,
+                RGB => 6,
+                RGBA => 8,
+                _ => return Err(INVALID_ENUM),
+            }
+        } else {
+            match format {
+                RED_INTEGER | RGBA | BGRA => 4,
+                RGB => 3,
+                ALPHA | LUMINANCE | RED => 1,
+                LUMINANCE_ALPHA | RG => 2,
+                _ => return Err(INVALID_ENUM),
+            }
         };
         let [w, h] = size.map(|n| n as usize);
         let width = if self.row_length == 0 {
@@ -938,6 +1243,7 @@ impl Unpack {
             row_bytes,
             format,
             integer: (format == RED_INTEGER).then_some(ty),
+            half_float,
         })
     }
 }
@@ -957,6 +1263,36 @@ impl Rows {
             return;
         }
         let w = size[0] as usize;
+        if self.half_float {
+            let dst_bpp = if channels == 2 { 4usize } else { 8usize };
+            let src_bpp = self.row_bytes / w;
+            let one_f16 = 0x3c00u16.to_le_bytes();
+            for y in 0..size[1] as usize {
+                let from = self.start + y * self.pitch;
+                let offset = dst_bpp * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+                let output = &mut dst[offset..offset + dst_bpp * w];
+                // SAFETY: checked end arithmetic, caller guarantees active rows.
+                let row = unsafe {
+                    std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
+                };
+                if src_bpp == dst_bpp {
+                    output.copy_from_slice(row);
+                    continue;
+                }
+                for (p, out) in row
+                    .chunks_exact(src_bpp)
+                    .zip(output.chunks_exact_mut(dst_bpp))
+                {
+                    out.fill(0);
+                    let copy_n = src_bpp.min(dst_bpp);
+                    out[..copy_n].copy_from_slice(&p[..copy_n]);
+                    if dst_bpp == 8 && src_bpp < 8 {
+                        out[6..8].copy_from_slice(&one_f16);
+                    }
+                }
+            }
+            return;
+        }
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -999,10 +1335,16 @@ pub(super) struct Units {
     images: [image::Unit; image::LIMIT as usize],
     active: usize,
     ids: [u32; UNITS],
+    cube_ids: [u32; UNITS],
+    array_ids: [u32; UNITS],
     samplers: [Option<Arc<sampler::Object>>; UNITS],
     black: std::sync::OnceLock<Arc<Level>>,
     default_texture: Slot,
+    default_cube: Slot,
+    default_array: Slot,
     textures: [Option<Slot>; UNITS],
+    cubes: [Option<Slot>; UNITS],
+    arrays: [Option<Slot>; UNITS],
     buffers: [Option<Slot>; UNITS],
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
@@ -1011,21 +1353,57 @@ impl Units {
     fn unit(&self, i: usize) -> &Slot {
         self.textures[i].as_ref().unwrap_or(&self.default_texture)
     }
-    fn active(&self, target: u32) -> Result<&Slot> {
-        if target != TARGET {
-            return Err(INVALID_ENUM);
-        }
-        Ok(self.unit(self.active))
+    fn cube_unit(&self, i: usize) -> &Slot {
+        self.cubes[i].as_ref().unwrap_or(&self.default_cube)
     }
-    pub(super) fn has_gpu_level(&self, index: i32) -> bool {
+    fn array_unit(&self, i: usize) -> &Slot {
+        self.arrays[i].as_ref().unwrap_or(&self.default_array)
+    }
+    fn active(&self, target: u32) -> Result<&Slot> {
+        match target {
+            TARGET => Ok(self.unit(self.active)),
+            TEXTURE_CUBE_MAP | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                Ok(self.cube_unit(self.active))
+            }
+            TEXTURE_2D_ARRAY => Ok(self.array_unit(self.active)),
+            _ => Err(INVALID_ENUM),
+        }
+    }
+    /// True only when capturing `index` will read back a GPU-rendered level on
+    /// the CPU to assemble a mipmap chain. Single-level sampling defers sync to
+    /// submission so draw recording overlaps in-flight FBO rendering.
+    pub(super) fn needs_mip_sync(&self, index: i32) -> bool {
         if !(0..UNITS as i32).contains(&index) {
             return false;
         }
+        let override_state = self.samplers[index as usize]
+            .as_ref()
+            .map(|s| *lock(&s.state));
         let t = lock(self.unit(index as usize));
-        t.level
-            .iter()
-            .chain(t.higher.iter().flatten())
-            .any(|v| v.source.buffer().is_some())
+        let sampling = override_state.unwrap_or(t.params.sampling);
+        if sampling.min < 0x2700 {
+            return false;
+        }
+        let (first, last) = t.window();
+        let Some(base) = t.at(first) else {
+            return false;
+        };
+        if base.size.contains(&0) || first > last {
+            return false;
+        }
+        let n = levels_for(base.size).min(last - first + 1);
+        if n <= 1 {
+            return false;
+        }
+        let needs_chain = t.chain.as_ref().is_none_or(|chain| {
+            chain.levels.len() != n
+                || chain.first != first
+                || matches!(base.source, Source::External(_))
+        });
+        if !needs_chain {
+            return false;
+        }
+        (0..n).any(|i| t.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
     }
     pub(super) fn selected(&self, index: i32) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {
@@ -1062,9 +1440,67 @@ impl Units {
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
             chain: None,
+            array: None,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
         })
+    }
+    pub(super) fn capture_kind(
+        &self,
+        index: i32,
+        kind: g31_compiler::graphics::SamplerKind,
+    ) -> Result<Sample> {
+        use g31_compiler::graphics::SamplerKind;
+        match kind {
+            SamplerKind::Tex2D => self.capture(index),
+            SamplerKind::Cube | SamplerKind::Tex2DArray => {
+                if !(0..UNITS as i32).contains(&index) {
+                    return Err(INVALID_OPERATION);
+                }
+                let state = self.samplers[index as usize]
+                    .as_ref()
+                    .map(|s| *lock(&s.state));
+                let slot = if kind == SamplerKind::Cube {
+                    self.cube_unit(index as usize)
+                } else {
+                    self.array_unit(index as usize)
+                };
+                let mut texture = lock(slot);
+                let snap = if kind == SamplerKind::Cube {
+                    texture.snapshot_cube(state)?
+                } else {
+                    texture.snapshot_array(state)?
+                };
+                if let Some(sample) = snap {
+                    return Ok(sample);
+                }
+                drop(texture);
+                let fallback_layers = if kind == SamplerKind::Cube { 6 } else { 1 };
+                if self.black.get().is_none() {
+                    let mut data = Pixels::new(&Arc::default(), [1, 1])?;
+                    data.bytes[3] = 255;
+                    let _ =
+                        self.black
+                            .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
+                }
+                let lvl = self.black.get().ok_or(OUT_OF_MEMORY)?.clone();
+                let arr = Arc::new(ArrayLayers {
+                    size: [1, 1],
+                    internal: RGBA8,
+                    layers: vec![lvl.clone(); fallback_layers],
+                    gpu: Mutex::default(),
+                });
+                Ok(Sample {
+                    utiled: false,
+                    texels: None,
+                    level: lvl,
+                    chain: None,
+                    array: Some(arr),
+                    sampler: Sampler::NEAREST,
+                    params: SamplerParams::default(),
+                })
+            }
+        }
     }
 }
 unsafe extern "C" fn generate(n: i32, out: *mut u32) {
@@ -1115,6 +1551,18 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                         }
                     }
                 }
+                for (unit, slot) in c.textures.cubes.iter_mut().enumerate() {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                        c.textures.cube_ids[unit] = 0;
+                    }
+                }
+                for (unit, slot) in c.textures.arrays.iter_mut().enumerate() {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                        c.textures.array_ids[unit] = 0;
+                    }
+                }
             }
         }
         Ok(())
@@ -1134,7 +1582,10 @@ extern "C" fn is_texture(id: u32) -> u8 {
 }
 extern "C" fn bind(target: u32, id: u32) {
     current(|c| {
-        if !matches!(target, TARGET | buffer::TARGET) {
+        if !matches!(
+            target,
+            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY
+        ) {
             return Err(INVALID_ENUM);
         }
         if c.compatibility {
@@ -1153,13 +1604,32 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
             c.compatibility || c.client == Client::Es,
             is_buffer,
         )?;
-        if lock(&tex).buffer.is_some() != is_buffer {
+        let mut locked = lock(&tex);
+        if locked.buffer.is_some() != is_buffer {
             return Err(INVALID_OPERATION);
         }
+        if !is_buffer {
+            if locked.target == 0 {
+                locked.target = target;
+            } else if locked.target != target {
+                return Err(INVALID_OPERATION);
+            }
+        }
+        drop(locked);
         Some(tex)
     };
     if target == buffer::TARGET {
         c.textures.buffers[c.textures.active] = tex;
+        return Ok(());
+    }
+    if target == TEXTURE_CUBE_MAP {
+        c.textures.cubes[c.textures.active] = tex;
+        c.textures.cube_ids[c.textures.active] = id;
+        return Ok(());
+    }
+    if target == TEXTURE_2D_ARRAY {
+        c.textures.arrays[c.textures.active] = tex;
+        c.textures.array_ids[c.textures.active] = id;
         return Ok(());
     }
     c.textures.textures[c.textures.active] = tex;
@@ -1211,7 +1681,13 @@ extern "C" fn pixel_store(name: u32, value: i32) {
     })
 }
 pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
-    lock(c.textures.active(target)?).params.set(c.client, p, v)
+    lock(c.textures.active(target)?)
+        .params
+        .set(c.client, p, v)?;
+    if matches!(p, BASE_LEVEL | MAX_LEVEL) {
+        super::framebuffer::invalidate_completeness();
+    }
+    Ok(())
 }
 #[cfg(test)]
 fn param(target: u32, p: u32, v: i32) {
@@ -1247,7 +1723,7 @@ fn extent(width: i32, height: i32) -> Result<[u32; 2]> {
 }
 mod upload;
 pub(super) use upload::Upload;
-use upload::{image, sub};
+use upload::{image, image_3d, sub, sub_3d};
 extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
     current(|c| {
         if c.legacy.in_begin() {
@@ -1260,7 +1736,10 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         let compressed = blocks::supported(c.client, format);
         if compressed.is_none()
             && !(word_type(format).is_some() && c.client == Client::Es)
-            && !matches!(format, R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8)
+            && !matches!(
+                format,
+                R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
+            )
         {
             return Err(INVALID_ENUM);
         }
@@ -1294,6 +1773,7 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
             *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, source)));
         }
         *tex = next;
+        super::framebuffer::invalidate_completeness();
         Ok(())
     })
 }
@@ -1333,6 +1813,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
             },
             Source::External(img),
         )));
+        super::framebuffer::invalidate_completeness();
         Ok(())
     })
 }
@@ -1423,6 +1904,7 @@ extern "C" fn generate_mipmap(target: u32) {
         }
         tex.higher = levels;
         tex.chain = None;
+        super::framebuffer::invalidate_completeness();
         Ok(())
     })
 }
@@ -1443,6 +1925,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glGetCompressedTexImage" | b"glGetCompressedTexImageARB" => blocks::readback as _,
         b"glTexImage2D" => image as _,
         b"glTexSubImage2D" => sub as _,
+        b"glTexImage3D" => image_3d as _,
+        b"glTexSubImage3D" => sub_3d as _,
         b"glTexStorage2D" => storage as _,
         b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,

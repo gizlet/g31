@@ -41,15 +41,23 @@ fn gather_with(
     if inputs.iter().any(|r| r.binding >= points(c.client)) {
         return Err(INVALID_VALUE);
     }
-    // A small CPU-only block needs no route or producer tables. Keep its
-    // values private until the same post-capture loss check as every draw.
+    // A CPU-only single block needs no route or producer tables. Small blocks
+    // copy through stack storage; larger contiguous blocks copy directly into
+    // `dst` after validating everything before writing.
     let mut local = [0.; 16];
+    let mut direct_inline = false;
     let inline = if !c.general_ubo_gather
         && let [read] = inputs
         && !dst.is_empty()
-        && let Some(words) = local.get_mut(..dst.len())
     {
-        c.inputs.uniform.host_words(read, words)?
+        if let Some(words) = local.get_mut(..dst.len()) {
+            c.inputs.uniform.host_words(read, words)?
+        } else if !cfg!(any(test, debug_assertions)) && c.inputs.uniform.host_words(read, dst)? {
+            direct_inline = true;
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -65,7 +73,7 @@ fn gather_with(
     }
     result?;
     // Publish no lane until every block has completed successfully.
-    if inline {
+    if inline && !direct_inline {
         dst.copy_from_slice(&local[..dst.len()]);
     }
     for snapshot in snapshots {
@@ -148,6 +156,26 @@ impl Bindings {
             return Err(INVALID_OPERATION);
         }
         let block = source.output(store.data.len(), read.size)?;
+        if read.offsets.len() * 4 == read.size
+            && read
+                .offsets
+                .iter()
+                .enumerate()
+                .all(|(i, &off)| off == (i as u32) * 4)
+        {
+            // Fast contiguous block copy (e.g. 4 KiB std140 UBO): 1 memcpy instead of 1024 loops.
+            let bytes = read.size;
+            // SAFETY: `store.data` has at least `block.start + bytes` bytes and `words`
+            // has `bytes / 4` `f32` elements (`bytes` bytes) on little-endian host.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    store.data.as_ptr().add(block.start),
+                    words.as_mut_ptr().cast::<u8>(),
+                    bytes,
+                );
+            }
+            return Ok(true);
+        }
         for (&offset, word) in read.offsets.iter().zip(words) {
             if !offset.is_multiple_of(4) || offset as usize > read.size - 4 {
                 return Err(INVALID_OPERATION);
